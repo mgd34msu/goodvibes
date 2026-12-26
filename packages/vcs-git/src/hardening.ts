@@ -1,7 +1,7 @@
 import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, type Dirent } from 'node:fs';
-import { freemem, homedir } from 'node:os';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
-import { isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
+import { freeMemory, isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
 import { fileStamp, isSettled, readSubmodules, type HashSize, type Submodules } from './index-file.ts';
 
 /** A path fits into this, and nothing else stands in these files. */
@@ -234,7 +234,7 @@ function readBoundedRegularTextFile(
     throw new GitHardeningError(`Refusing non-regular ${label} at "${filePath}"`);
   }
   // To ask for the free memory takes longer than to read a small file.
-  const maxBytes = mostBytes ?? (st.size < SMALL_CONFIG_BYTES ? SMALL_CONFIG_BYTES : Math.floor(freemem() / CONFIG_MEMORY));
+  const maxBytes = mostBytes ?? (st.size < SMALL_CONFIG_BYTES ? SMALL_CONFIG_BYTES : Math.floor(freeMemory() / CONFIG_MEMORY));
   if (st.size > maxBytes) {
     throw new GitHardeningError(`${label} at "${filePath}" exceeds maximum safe size (${st.size} > ${maxBytes} bytes)`);
   }

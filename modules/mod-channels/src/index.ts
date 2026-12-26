@@ -25,13 +25,16 @@ import {
   discordHistory, discordMessageId, discordTime, MissedMessages, ntfyMessageId, seenOnNtfy, slackHistory, slackMessageId,
   type OwnMessages, type SeenOnNtfy,
 } from './missed-messages.ts';
-import { movedText, refusalOf, refusalSaid, serviceName, unreachableText } from './refusals.ts';
+import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
+import { deliver, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
+import { errorText, movedText, refusalOf, refusalSaid, serviceName } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature } from './whatsapp-ntfy.ts';
 
-import { isExtendedChannelKind, registerExtendedChannelRpcs, sendExtendedChannelMessage, validateExtendedChannelTarget, type ExtendedChannelKind, type IrcTransportFn } from './extended-adapters.ts';
+import { extendedRoute, isExtendedChannelKind, registerExtendedChannelRpcs, validateExtendedChannelTarget, type ExtendedChannelKind } from './extended-adapters.ts';
+import type { IrcTransportFn } from './irc.ts';
 export * from './discord-gateway.ts';
 export * from './dlq-health.ts';
 export * from './extended-adapters.ts';
@@ -113,12 +116,35 @@ interface ChannelInboundPort {
   readonly isInSession?: ((messageId: string) => boolean) | undefined;
 }
 
-interface SendOptions {
+interface SendOptions extends DeliveryOptions {
+  /** What does not arrive is not kept among the messages that did not. */
   readonly skipDlq?: boolean | undefined;
+  /** For whoever sends it again after an error. One that may have arrived is kept instead, so that it does not come twice. */
   readonly throwOnUndelivered?: boolean | undefined;
-  /** The same each time this text is sent, for when it isn't known whether it arrived: Discord takes it only once. */
-  readonly onceId?: string | undefined;
 }
+
+const aborted = (signal: AbortSignal): Promise<void> => new Promise((resolve) => {
+  if (signal.aborted) resolve();
+  else signal.addEventListener('abort', () => resolve(), { once: true });
+});
+
+/** What the apps show of a delivery. */
+const outcomeOf = ({ delivered, error }: Delivery): Pick<Delivery, 'delivered' | 'error'> => ({ delivered, ...(error === undefined ? {} : { error }) });
+
+/** What one message holds, as each service counts it. */
+const TELEGRAM_CHARS = 4_096;
+const DISCORD_CHARS = 2_000;
+const WHATSAPP_CHARS = 4_096;
+const NTFY_BYTES = 4_096;
+/** Slack itself makes several messages of a text over 4,000 characters, and counts some of them as more than one. */
+const SLACK_CHARS = 3_800;
+/** The way to a phone takes 4,096 bytes with everything that Home Assistant adds. */
+const PHONE_BYTES = 3_000;
+/** Discord makes no second message of one it got in the past few minutes. */
+const DISCORD_ONCE_FOR_MS = 2 * 60_000;
+const utf8Bytes = (text: string): number => Buffer.byteLength(text);
+
+const SlackSaidSchema = z.object({ ok: z.boolean().optional(), error: z.string().optional(), ts: z.string().optional() });
 
 const messageIdOf = ({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): string =>
   `chm_${createHash('sha256').update([place, id].join('\0')).digest('hex').slice(0, 32)}`;
@@ -392,17 +418,19 @@ export class ChannelManager implements MessageTaker {
   readonly haChat: HomeAssistantChatRuntime;
 
   private disposed = false;
-  /** It sends nothing any more, and keeps no message that was not delivered. */
-  get isOver(): boolean {
-    return this.disposed;
-  }
+  /** Nothing is on its way any more, and nothing more is kept. */
+  private isClosed = false;
   private readonly slackSockets = new Map<string, SlackSocketModeClient>();
   private readonly discordGateways = new Map<string, DiscordGatewayClient>();
   private readonly ntfySubscribers = new Map<string, NtfySubscriber>();
   /** What was written on Slack and Discord while nothing listened, by the channel. */
   private readonly missed = new Map<string, MissedMessages>();
-  /** What is being sent right now. */
-  private readonly sending = new Set<Promise<void>>();
+  /** The last text of each channel that is being sent; the next one waits for it. */
+  private readonly sending = new Map<string, Promise<void>>();
+  /** The messages that a service has not answered yet. */
+  private readonly asking = new Set<Promise<void>>();
+  /** GoodVibes ends. */
+  private readonly end = new AbortController();
   private readonly slackStartGen = new Map<string, number>();
   private readonly discordStartGen = new Map<string, number>();
   private readonly ntfyStartGen = new Map<string, number>();
@@ -1144,7 +1172,7 @@ export class ChannelManager implements MessageTaker {
       isFromHere: async (id) => {
         if (this.isTaken({ place, id })) return true;
         // It may be there already while the service has not answered yet.
-        await Promise.all(this.sending);
+        await Promise.all(this.asking);
         return this.isTaken({ place, id });
       },
       isFromLinked: async (id) => await this.options?.sharing?.isKnown({ place, id }) === true,
@@ -1159,7 +1187,8 @@ export class ChannelManager implements MessageTaker {
     // The user's account is still to be added here.
     if (accountCodeIn(message.content) !== undefined) return void await this.pass(message, channelId);
     if (this.isTaken(message) || !this.accepts(message)) return;
-    const isAnswered = await this.options?.sharing?.isKnown(message) === true;
+    const { sharing } = this.options ?? {};
+    const isAnswered = sharing?.isSharedWithEarlier(message.place) === true || await sharing?.isKnown(message) === true;
     this.db.transaction(() => {
       this.noteTaken(message);
       if (!isAnswered) this.heard.leaveOut(channelId, writtenAt);
@@ -1596,7 +1625,7 @@ export class ChannelManager implements MessageTaker {
       }
     } catch (err) {
       if (stopped.aborted || !isCurrent()) return undefined;
-      throw new Error(maskChannelTarget(unreachableText('Telegram', err, false), pollErrorSecrets));
+      throw new Error(maskChannelTarget(errorText('Telegram', err), pollErrorSecrets));
     }
     if (!isCurrent()) {
       await resp.body?.cancel().catch(() => {});
@@ -2544,11 +2573,38 @@ export class ChannelManager implements MessageTaker {
     this.onChanged?.();
   }
 
-  send(channelId: string, text: string, opts?: SendOptions): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
-    const sent = this.sendText(channelId, text, opts);
-    const settled = sent.then(() => {}, () => {}).then(() => { this.sending.delete(settled); });
-    this.sending.add(settled);
-    return sent;
+  /**
+   * Sends a text of any length, in as many messages as the channel needs. The texts of a channel go out one after the
+   * other. Throws when it was not even tried, as without a token.
+   */
+  async send(channelId: string, text: string, opts: SendOptions = {}): Promise<Delivery> {
+    const before = this.sending.get(channelId);
+    const { stop } = opts;
+    const sent = (async (): Promise<Delivery> => {
+      // Stopped while others go out, it doesn't wait for them.
+      if (before) await Promise.race([before, ...(stop ? [aborted(stop)] : [])]);
+      return await this.sendText(channelId, text, opts);
+    })();
+    const settled = sent.then(() => before, () => before);
+    this.sending.set(channelId, settled);
+    try {
+      return await sent;
+    } finally {
+      if (this.sending.get(channelId) === settled) this.sending.delete(channelId);
+    }
+  }
+
+  /** Lets the messages that are on their way arrive, and sends no more. What is left of a text is kept. */
+  async stopSending(): Promise<void> {
+    this.end.abort();
+    await Promise.all(this.sending.values());
+  }
+
+  /** What the service answers may be the number of a message that is shown in the channel already. */
+  private async onItsWay<T>(request: Promise<T>): Promise<T> {
+    const settled = request.then(() => {}, () => {}).then(() => { this.asking.delete(settled); });
+    this.asking.add(settled);
+    return request;
   }
 
   /** Later, a message of GoodVibes that is not known here is one of another run of it. */
@@ -2558,8 +2614,8 @@ export class ChannelManager implements MessageTaker {
     else this.noteTaken({ place: `${kind}:${target.trim()}`, id: messageId });
   }
 
-  private async sendText(channelId: string, text: string, opts?: SendOptions): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
-    if (this.disposed) {
+  private async sendText(channelId: string, text: string, opts: SendOptions): Promise<Delivery> {
+    if (this.isClosed) {
       throw new Error('ChannelManager has been disposed');
     }
     const profile = this.getRawProfile(channelId);
@@ -2571,71 +2627,77 @@ export class ChannelManager implements MessageTaker {
       if (trimmed && trimmed.length >= 4) errorSecrets.push(trimmed);
     };
 
-    const recordOk = (delivered: boolean, errDetail?: string): { readonly delivered: boolean; readonly error?: string | undefined } => {
-      if (delivered) {
-        if (!this.disposed) {
-          const peers = this.healthyPeerChannelIds(profile.id);
-          const alert = this.health.recordSuccess(profile, peers);
-          if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
-        }
-        return { delivered: true };
+    const onceId = opts.onceId ?? randomUUID();
+    const record = (delivery: Delivery): Delivery => {
+      if (delivery.delivered) {
+        const alert = this.health.recordSuccess(profile, this.healthyPeerChannelIds(profile.id));
+        if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
+        return delivery;
       }
-      const reason = errDetail ? maskChannelTarget(errDetail, errorSecrets) : 'Channel endpoint rejected delivery';
-      if (this.disposed) {
-        return { delivered: false, error: reason };
-      }
-      const peers = this.healthyPeerChannelIds(profile.id);
-      if (!opts?.skipDlq) {
+      const error = delivery.error ? maskChannelTarget(delivery.error, errorSecrets) : 'Channel endpoint rejected delivery';
+      const { rest = text, triedAt, isStopped, isCutShort } = delivery;
+      const undelivered = { ...delivery, error };
+      if (isStopped) return undelivered;
+      const isKept = !opts.skipDlq || (opts.throwOnUndelivered === true && triedAt !== undefined);
+      if (isKept && !(isCutShort && opts.onMessage)) {
         this.dlq.enqueue({
           channelId: profile.id,
           maskedTarget: maskChannelTarget(profile.target, errorSecrets),
           rawTarget: profile.target,
-          text,
-          errorReason: reason,
+          text: rest,
+          errorReason: error,
+          onceId,
+          triedAt,
         });
         this.onChanged?.();
       }
-      const alert = this.health.recordFailure(profile, reason, peers);
+      if (isCutShort) return undelivered;
+      const alert = this.health.recordFailure(profile, error, this.healthyPeerChannelIds(profile.id));
       if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
-      return { delivered: false, error: reason };
+      return undelivered;
+    };
+    const notTried = (err: unknown): Error =>
+      new Error(`Channel delivery failed: ${record({ delivered: false, error: err instanceof Error ? err.message : String(err) }).error}`);
+    const finalize = (delivery: Delivery): Delivery => {
+      if (!delivery.delivered && opts.throwOnUndelivered && delivery.triedAt === undefined) throw new Error(`Channel delivery failed: ${delivery.error}`);
+      return delivery;
     };
 
-    const finalize = (
-      res: { readonly delivered: boolean; readonly error?: string | undefined },
-    ): { readonly delivered: boolean; readonly error?: string | undefined } => {
-      if (!res.delivered && opts?.throwOnUndelivered) {
-        throw new Error(`Channel delivery failed: ${res.error ?? 'unknown error'}`);
-      }
-      return res;
-    };
+    if (this.end.signal.aborted) return finalize(record({ delivered: false, error: 'GoodVibes ended before it was sent.', triedAt: opts.triedAt, isCutShort: true }));
 
     if (this.outbound) {
-      let outboundRes: { readonly delivered: boolean; readonly error?: string | undefined };
+      let outcome: Delivery;
       try {
-        const r = await this.outbound(profile, text);
-        outboundRes = recordOk(r.delivered);
+        outcome = record(await this.outbound(profile, text));
       } catch (err) {
-        const rawMsg = err instanceof Error ? err.message : String(err);
-        const res = recordOk(false, rawMsg);
-        throw new Error(`Channel delivery failed: ${res.error ?? 'Channel endpoint rejected delivery'}`);
+        throw notTried(err);
       }
-      return finalize(outboundRes);
+      return finalize(outcome);
     }
 
     const fetchImpl = this.options?.fetchImpl ?? fetch;
     const isUrl = /^https?:\/\//i.test(profile.target);
     const service = serviceName(profile.kind);
 
-    const postPinnedPublic = (rawUrl: string, headers: Record<string, string>, body: string, requireHttps = false): Promise<Response> =>
-      this.requestPublic('POST', rawUrl, { headers, body }, requireHttps, service);
+    const post = (rawUrl: string, headers: Readonly<Record<string, string>>, body: string, stop: AbortSignal | undefined, requireHttps = true): Promise<Response> =>
+      this.requestPublic('POST', rawUrl, { headers, body, ...(stop ? { signal: stop } : {}) }, requireHttps, service);
 
-    const record = async (resp: Response, meaning?: Parameters<typeof refusalOf>[2]): Promise<ReturnType<typeof recordOk>> => {
-      if (!resp.ok) return recordOk(false, (await refusalOf(service, resp, meaning)).text);
+    const sentOf = async (resp: Response, meaning?: Parameters<typeof refusalOf>[2]): Promise<Sent> => {
+      if (!resp.ok) return { refusal: await refusalOf(service, resp, meaning) };
       await resp.body?.cancel().catch(() => {});
-      return recordOk(true);
+      return {};
     };
+    /** What is asked about a message whose answer got lost. */
+    const asked = (messageId: (id: string) => string, message: string, id: string, since: number): Asked => ({
+      call: this.callService,
+      id,
+      text: message,
+      since,
+      onFound: (found) => this.noteSent(profile, messageId(found)),
+      isAnother: (found) => this.isTaken({ place: `${profile.kind}:${profile.target.trim()}`, id: messageId(found) }),
+    });
 
-    let deliveryResult: { readonly delivered: boolean; readonly error?: string | undefined };
+    let route: Route;
     try {
       if (profile.kind === 'telegram' && !isUrl) {
         const rawToken = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
@@ -2644,33 +2706,48 @@ export class ChannelManager implements MessageTaker {
         const token = assertValidTelegramToken(rawToken);
         addErrorSecret(token);
         const telegramChatId = parseTelegramTarget(profile.target).chatId;
-        const resp = await postPinnedPublic(
-          `https://api.telegram.org/bot${token}/sendMessage`,
-          { 'content-type': 'application/json' },
-          JSON.stringify({ chat_id: telegramChatId, text }),
-          true,
-        );
-        deliveryResult = await record(resp, TELEGRAM_STATUSES);
+        route = {
+          service,
+          limit: TELEGRAM_CHARS,
+          send: async (message, _id, stop) => sentOf(await post(
+            `https://api.telegram.org/bot${token}/sendMessage`,
+            { 'content-type': 'application/json' },
+            JSON.stringify({ chat_id: telegramChatId, text: message }),
+            stop,
+          ), TELEGRAM_STATUSES),
+        };
       } else if (profile.kind === 'slack' && !isUrl) {
         const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');
         addErrorSecret(token);
         if (!token) throw new Error('SLACK_BOT_TOKEN is missing');
-        const resp = await postPinnedPublic(
-          'https://slack.com/api/chat.postMessage',
-          { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-          JSON.stringify({ channel: profile.target, text }),
-          true,
-        );
-        if (!resp.ok) {
-          deliveryResult = await record(resp);
-        } else {
-          const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack API');
-          const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
-            ? (rawData as { ok?: unknown; error?: unknown; ts?: unknown })
-            : {};
-          if (data.ok === true && typeof data.ts === 'string') this.noteSent(profile, slackMessageId(profile.target.trim(), { ts: data.ts })!);
-          deliveryResult = recordOk(data.ok === true, refusalSaid(service, typeof data.error === 'string' ? data.error : undefined));
-        }
+        const channel = profile.target.trim();
+        const messageId = (ts: string): string => slackMessageId(channel, { ts })!;
+        // Slack gives it back only to an app, which a token of another kind may not be.
+        let isMarked = true;
+        const send = async (message: string, id: string, stop: AbortSignal | undefined): Promise<Sent> => {
+          const resp = await post(
+            'https://slack.com/api/chat.postMessage',
+            { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+            JSON.stringify({ channel, text: message, ...(isMarked ? { metadata: { event_type: SLACK_MESSAGE, event_payload: { id } } } : {}) }),
+            stop,
+          );
+          if (!resp.ok) return sentOf(resp);
+          const { ok, error, ts } = SlackSaidSchema.catch({}).parse(await readBoundedJsonStrict(resp, 64 * 1024, 'Slack API'));
+          if (ok) {
+            if (ts !== undefined) this.noteSent(profile, messageId(ts));
+            return {};
+          }
+          // With one of these, Slack may have done it all the same.
+          if (!isMarked || !error?.includes('metadata')) return { refusal: refusalSaid(service, error), isEndUnknown: /^(?:fatal|internal)_error$/.test(error ?? '') };
+          isMarked = false;
+          return send(message, id, stop);
+        };
+        route = {
+          service,
+          limit: SLACK_CHARS,
+          send,
+          isThere: async (message, id, since) => (isMarked ? hasArrivedInSlack(asked(messageId, message, id, since), token, channel) : undefined),
+        };
       } else if (profile.kind === 'discord' && !isUrl) {
         const token = await this.lookupSecretAsync('DISCORD_BOT_TOKEN');
         addErrorSecret(token);
@@ -2679,19 +2756,24 @@ export class ChannelManager implements MessageTaker {
         if (!/^\d{1,32}$/.test(safeChan)) {
           throw new Error('Invalid Discord channel ID: expected a 1-32 digit numeric snowflake');
         }
-        const resp = await postPinnedPublic(
-          `https://discord.com/api/v10/channels/${safeChan}/messages`,
-          { 'content-type': 'application/json', authorization: `Bot ${token}` },
-          JSON.stringify({ content: text, ...(opts?.onceId ? { nonce: opts.onceId, enforce_nonce: true } : {}) }),
-          true,
-        );
-        if (resp.ok) {
-          const said = await readBoundedJsonStrict(resp, 1024 * 1024, 'Discord').catch(() => undefined) as { readonly id?: unknown } | null | undefined;
-          if (typeof said?.id === 'string') this.noteSent(profile, discordMessageId(said.id));
-          deliveryResult = recordOk(true);
-        } else {
-          deliveryResult = await record(resp);
-        }
+        route = {
+          service,
+          limit: DISCORD_CHARS,
+          onceForMs: DISCORD_ONCE_FOR_MS,
+          send: async (message, id, stop) => {
+            const resp = await post(
+              `https://discord.com/api/v10/channels/${safeChan}/messages`,
+              { 'content-type': 'application/json', authorization: `Bot ${token}` },
+              JSON.stringify({ content: message, nonce: id, enforce_nonce: true }),
+              stop,
+            );
+            if (!resp.ok) return sentOf(resp);
+            const said = await readBoundedJsonStrict(resp, 1024 * 1024, 'Discord').catch(() => undefined) as { readonly id?: unknown } | null | undefined;
+            if (typeof said?.id === 'string') this.noteSent(profile, discordMessageId(said.id));
+            return {};
+          },
+          isThere: (message, id, since) => hasArrivedInDiscord(asked(discordMessageId, message, id, since), token, safeChan),
+        };
       } else if (profile.kind === 'whatsapp') {
         const accessToken = await this.lookupSecretAsync('WHATSAPP_ACCESS_TOKEN');
         addErrorSecret(accessToken);
@@ -2702,27 +2784,41 @@ export class ChannelManager implements MessageTaker {
         if (!phoneNumberId || !to || to === '*' || !/^\d{5,20}$/.test(normalizeWhatsAppPhone(to))) {
           throw new Error('WhatsApp outbound target must be "<phoneNumberId>:<recipientPhone>" (wildcard "*" is inbound-only)');
         }
-        const res = await sendWhatsAppMessage({
-          phoneNumberId,
-          to,
-          text,
-          accessToken,
-          fetchImpl,
-          dnsLookupFn: this.options?.dnsLookupFn,
-        });
-        deliveryResult = recordOk(res.delivered, res.error);
+        route = {
+          service,
+          limit: WHATSAPP_CHARS,
+          send: (message, _id, stop) => sendWhatsAppMessage({
+            phoneNumberId,
+            to,
+            text: message,
+            accessToken,
+            fetchImpl,
+            dnsLookupFn: this.options?.dnsLookupFn,
+            stop,
+          }),
+        };
       } else if (profile.kind === 'ntfy') {
         const accessToken = await this.resolvePinnedNtfyAccessTokenAsync(profile.target);
         addErrorSecret(accessToken);
-        const res = await publishNtfy({
-          topicUrl: profile.target,
-          message: text,
-          ...(accessToken ? { accessToken } : {}),
-          fetchImpl,
-          dnsLookupFn: this.options?.dnsLookupFn,
-        });
-        if (res.id !== undefined) this.noteSent(profile, ntfyMessageId(res.id));
-        deliveryResult = recordOk(res.delivered, res.error);
+        route = {
+          service,
+          limit: NTFY_BYTES,
+          sizeOf: utf8Bytes,
+          send: async (message, id, stop) => {
+            const { id: ntfyId, ...sent } = await publishNtfy({
+              topicUrl: profile.target,
+              message,
+              ...(accessToken ? { accessToken } : {}),
+              fetchImpl,
+              dnsLookupFn: this.options?.dnsLookupFn,
+              sequenceId: id,
+              stop,
+            });
+            if (ntfyId !== undefined) this.noteSent(profile, ntfyMessageId(ntfyId));
+            return sent;
+          },
+          isThere: (message, id, since) => hasArrivedOnNtfy(asked(ntfyMessageId, message, id, since), accessToken, profile.target),
+        };
       } else if (profile.kind === 'homeassistant') {
         const persistedHaUrl = this.options?.resolveHomeAssistantBaseUrl?.()?.trim() || undefined;
         const haUrlKeys = ['HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL'] as const;
@@ -2817,6 +2913,7 @@ export class ChannelManager implements MessageTaker {
         const safeHaBase = `${haDest.url.origin}${haDest.url.pathname.replace(/\/$/, '')}`;
         const target = profile.target.trim();
         const isPersistent = target === 'persistent_notification' || target === 'persistent_notification.create';
+        const isPhone = target.replace(/^notify\./, '').startsWith('mobile_app_');
         let endpoint: string;
         if (isPersistent) {
           endpoint = `${safeHaBase}/api/services/persistent_notification/create`;
@@ -2828,69 +2925,69 @@ export class ChannelManager implements MessageTaker {
           endpoint = `${safeHaBase}/api/services/notify/${serviceName}`;
         }
         const headers = { authorization: `Bearer ${haToken}`, 'content-type': 'application/json' };
-        const body = JSON.stringify(isPersistent ? { title: profile.label, message: text } : { message: text });
-        const signal = AbortSignal.timeout(15_000);
-        let resp: Response;
-        if (fetchImpl === fetch && haDest.addresses.length > 0) {
-          resp = await pinnedHttpRequestAnyAddress(new URL(endpoint), haDest.addresses, {
-            method: 'POST',
-            headers,
-            body,
-            signal,
-          });
-          if (resp.status >= 300 && resp.status < 400) {
-            await resp.body?.cancel().catch(() => {});
-            throw new Error(movedText(service, resp.status));
-          }
-        } else {
-          resp = await fetchImpl(endpoint, {
-            method: 'POST',
-            redirect: 'error',
-            headers,
-            signal,
-            body,
-          });
-        }
-        deliveryResult = await record(resp);
+        const isPinned = fetchImpl === fetch && haDest.addresses.length > 0;
+        route = {
+          service,
+          ...(isPhone ? { limit: PHONE_BYTES, sizeOf: utf8Bytes } : {}),
+          // One with the same number takes the place of the first.
+          ...(isPersistent || isPhone ? { onceForMs: Number.POSITIVE_INFINITY } : {}),
+          send: async (message, id, stop) => {
+            const body = JSON.stringify(isPersistent ? { title: profile.label, message, notification_id: id } : { message, ...(isPhone ? { data: { tag: id } } : {}) });
+            const init = { method: 'POST', headers, body };
+            const resp = await requestUntilSilent(service, (signal) => (isPinned
+              ? pinnedHttpRequestAnyAddress(new URL(endpoint), haDest.addresses, { ...init, signal })
+              : fetchImpl(endpoint, { ...init, redirect: 'error', signal })), stop);
+            if (isPinned && resp.status >= 300 && resp.status < 400) {
+              await resp.body?.cancel().catch(() => {});
+              throw new Error(movedText(service, resp.status));
+            }
+            return sentOf(resp);
+          },
+        };
       } else if (isExtendedChannelKind(profile.kind)) {
         const hasVault = Boolean(this.options?.vaultSecretResolverAsync || this.options?.secretResolver || this.options?.secretStore);
         const lookupLegacySecretAsync = !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync
           ? async (k: string): Promise<string | undefined> => { const r = (await this.options!.secretResolverAsync!(k))?.trim(); return r ? this.resolveExternalRefOrThrow(k, r) : undefined; }
           : undefined;
-        const res = await sendExtendedChannelMessage({ kind: profile.kind, target: profile.target, text, lookupSecretAsync: (k) => this.lookupSecretAsync(k), ...(hasVault ? { lookupVaultSecretAsync: (k) => this.lookupVaultSecretAsync(k) } : {}), ...(lookupLegacySecretAsync ? { lookupLegacySecretAsync } : {}), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport });
-        deliveryResult = recordOk(res.delivered, res.error);
+        route = await extendedRoute({ kind: profile.kind, target: profile.target, lookupSecretAsync: (k) => this.lookupSecretAsync(k), ...(hasVault ? { lookupVaultSecretAsync: (k) => this.lookupVaultSecretAsync(k) } : {}), ...(lookupLegacySecretAsync ? { lookupLegacySecretAsync } : {}), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport, post });
       } else {
         // Webhook / URL delivery with full SSRF + DNS rebinding guard (always validated synchronously even with injected fetchImpl)
         const requireHttps = requiresHttpsUrlTarget(profile.kind);
         const parsed = requireHttps
           ? assertSafePublicHttpsUrl(profile.target)
           : assertSafePublicHttpUrl(profile.target);
-        const payload =
+        const payload = (message: string): object =>
           profile.kind === 'discord'
-            ? { content: text }
+            ? { content: message }
             : profile.kind === 'telegram'
-              ? { chat_id: parsed.searchParams.get('chat_id') ?? undefined, text }
-              : { text, content: text };
-        const resp = await postPinnedPublic(
-          parsed.toString(),
-          { 'content-type': 'application/json' },
-          JSON.stringify(payload),
-          requireHttps,
-        );
-        deliveryResult = await record(resp);
+              ? { chat_id: parsed.searchParams.get('chat_id') ?? undefined, text: message }
+              : { text: message, content: message };
+        route = {
+          service,
+          limit: profile.kind === 'discord' ? DISCORD_CHARS : profile.kind === 'telegram' ? TELEGRAM_CHARS : profile.kind === 'slack' ? SLACK_CHARS : undefined,
+          send: async (message, _id, stop) =>
+            sentOf(await post(parsed.toString(), { 'content-type': 'application/json' }, JSON.stringify(payload(message)), stop, requireHttps)),
+        };
       }
     } catch (err) {
-      const res = recordOk(false, unreachableText(service, err));
-      throw new Error(`Channel delivery failed: ${res.error ?? 'Channel endpoint rejected delivery'}`);
+      throw notTried(err);
     }
-    return finalize(deliveryResult);
+    const { isThere } = route;
+    const delivery = await deliver({
+      ...route,
+      send: (...message) => this.onItsWay(route.send(...message)),
+      ...(isThere ? { isThere: (...message) => this.onItsWay(isThere(...message)) } : {}),
+    }, text, this.end.signal, { ...opts, onceId });
+    // Nothing of it went out, and it was not the service's fault.
+    if (delivery.isFault && delivery.rest === text) throw notTried(new Error(delivery.error));
+    return finalize(record(delivery));
   }
 
   /**
    * Replay a dead-lettered message. Enforces destination-changed guard: if the channel's target
    * changed since the original failure, requires explicit `toCurrent: true`.
    */
-  async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined }): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
+  async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined; readonly stop?: AbortSignal | undefined }): Promise<Delivery> {
     if (this.disposed) {
       throw new Error('ChannelManager has been disposed');
     }
@@ -2910,13 +3007,25 @@ export class ChannelManager implements MessageTaker {
     }
     this.dlqReplayInFlight.add(dlqId);
     try {
-      const res = await this.send(item.channelId, item.text, { skipDlq: true });
-      if (this.disposed) return res;
-      if (res.delivered) this.dlq.markReplayed(dlqId);
-      else this.dlq.recordReplayFailure(dlqId, res.error ?? 'The channel did not take the message.');
+      // One for another address can't have arrived there.
+      const isSamePlace = hashChannelTarget(profile.target) === item.originalTargetHash;
+      const res = await this.send(item.channelId, item.text, {
+        skipDlq: true,
+        onceId: item.onceId,
+        ...(isSamePlace ? { triedAt: item.triedAt, mayRepeat: true } : {}),
+        onMessage: (rest, triedAt) => this.dlq.keepRest(dlqId, rest, triedAt),
+        stop: options?.stop,
+      });
+      if (res.delivered) {
+        this.dlq.markReplayed(dlqId);
+      } else {
+        this.dlq.keepRest(dlqId, res.rest ?? item.text, res.triedAt);
+        this.dlq.recordReplayFailure(dlqId, res.error ?? 'The channel did not take the message.');
+      }
       return res;
     } catch (err) {
-      if (!this.disposed) {
+      if (!this.isClosed) {
+        this.dlq.keepRest(dlqId, item.text, item.triedAt);
         this.dlq.recordReplayFailure(dlqId, err instanceof Error ? err.message : String(err));
       }
       throw err;
@@ -2926,7 +3035,8 @@ export class ChannelManager implements MessageTaker {
     }
   }
 
-  dispose(): void {
+  /** Settles when what was on its way has arrived, and what was not sent is kept. */
+  async dispose(): Promise<void> {
     this.disposed = true;
     for (const k of this.slackStartGen.keys()) this.bumpStartGen(this.slackStartGen, k);
     for (const k of this.discordStartGen.keys()) this.bumpStartGen(this.discordStartGen, k);
@@ -2950,6 +3060,9 @@ export class ChannelManager implements MessageTaker {
     this.telegramPolling.clear();
     for (const timer of this.retries.values()) clearTimeout(timer);
     this.retries.clear();
+    this.end.abort();
+    if (this.sending.size > 0) await this.stopSending();
+    this.isClosed = true;
   }
 }
 
@@ -3154,11 +3267,11 @@ export function createChannelsModule(
       ctx.registerRpc({
         method: 'channels.send',
         riskClass: 'admin',
-        description: 'Send a message through an enabled channel profile (auto-DLQs & tracks health on failure)',
-        inputSchema: z.object({ channelId: z.string().min(1), text: z.string().min(1).max(65_536) }),
-        handler: async (p) => {
+        description: 'Send a text of any length through an enabled channel profile, in as many messages as it needs. What does not arrive is kept in the dead letters.',
+        inputSchema: z.object({ channelId: z.string().min(1), text: z.string().min(1) }),
+        handler: async (p, call) => {
           assertOwnerSession('channels.send');
-          return getManager().send(p.channelId, p.text);
+          return outcomeOf(await getManager().send(p.channelId, p.text, { stop: call?.signal }));
         },
       });
       ctx.registerRpc({
@@ -3182,9 +3295,9 @@ export function createChannelsModule(
         riskClass: 'admin',
         description: 'Replay a dead-lettered channel message (requires toCurrent: true if target changed)',
         inputSchema: z.object({ id: z.string().min(1), toCurrent: z.boolean().optional() }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           assertOwnerSession('channels.dlq.replay');
-          return getManager().replayDeadLetter(p.id, { toCurrent: p.toCurrent });
+          return outcomeOf(await getManager().replayDeadLetter(p.id, { toCurrent: p.toCurrent, stop: call?.signal }));
         },
       });
       ctx.registerRpc({
@@ -3403,7 +3516,7 @@ export function createChannelsModule(
         name: 'channel_send',
         description: 'Send a message through an enabled GoodVibes messaging channel (Slack, Discord, Telegram, WhatsApp, ntfy, Home Assistant, Webhook, Matrix, Teams, Mattermost, IRC).',
         riskClass: 'network',
-        inputSchema: z.object({ channelId: z.string().min(1), text: z.string().min(1).max(65_536) }),
+        inputSchema: z.object({ channelId: z.string().min(1), text: z.string().min(1).describe('Of any length. A long text arrives as several messages.') }),
         activityLabel: (input) => `Sending message to channel ${(input as { channelId?: string }).channelId ?? ''}`,
         execute: async (input, toolCtx) => {
           const toolSessionId = (toolCtx?.sessionId ?? '').trim();
@@ -3428,18 +3541,21 @@ export function createChannelsModule(
             };
           }
           const p = input as { channelId: string; text: string };
-          const res = await getManager().send(p.channelId, p.text);
-          return { output: res.delivered ? `Delivered to ${p.channelId}` : `Delivery to ${p.channelId} was not accepted`, isError: !res.delivered };
+          const { delivered, error, isStopped } = await getManager().send(p.channelId, p.text, { stop: toolCtx?.signal });
+          if (delivered) return { output: `Delivered to ${p.channelId}`, isError: false };
+          const kept = 'What did not arrive is kept in GoodVibes, where the user can send it again, so do not send it once more.';
+          return { output: `Not delivered to ${p.channelId}: ${error}${isStopped ? '' : ` ${kept}`}`, isError: true };
         },
       });
     },
-    dispose() {
+    async dispose() {
       disposed = true;
       enqueueChannelOutbound = null;
       options?.onReady?.(null);
-      manager?.dispose();
+      const ended = manager?.dispose();
       manager = null;
       options?.sharing?.placesChanged();
+      await ended;
     },
   });
 }

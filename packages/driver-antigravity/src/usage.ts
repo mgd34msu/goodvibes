@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import type { DriverUsageLimits, DriverUsageWindow } from '@goodvibes/driver-core';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
@@ -226,7 +227,7 @@ export class AntigravityUsage {
       }
       if (/please sign in/i.test(errors)) return without(ANTIGRAVITY_SIGN_IN_FIRST, { unauthenticated: true });
       if (errors.includes('unexpected argument "usage"')) return updateNeeded();
-      throw new Error(`it ${endedWith(exitCode)}. ${errors.trim().split('\n').at(-1)?.slice(0, 300) ?? ''}`);
+      throw new Error(`it ${endedWith(exitCode)}. ${firstChars(errors.trim().split('\n').at(-1) ?? '', 300)}`);
     } finally {
       late.removeEventListener('abort', end);
       removeTreeSync(home);

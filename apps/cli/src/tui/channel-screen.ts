@@ -343,7 +343,7 @@ function newAddressView(message: UndeliveredMessage | undefined, { label, target
     lines: [{ text: newAddressText(label) }, { text: `Then: ${message.originalTarget}` }, { text: `Now: ${target}` }],
     rows: [
       { id: 'leave', label: 'Leave it as it is', run: (visit) => visit.back() },
-      { id: 'there', label: 'Send there', run: (visit) => visit.sendAgain(message, label, true) },
+      { id: 'there', label: 'Send there', decides: true, run: (visit) => visit.sendAgain(message, label, true) },
     ],
   };
 }
@@ -359,7 +359,7 @@ function heldView(message: HeldMessage | undefined, label: string): View {
       ],
       rows: [
         { id: 'answer', label: 'Have it answered', decides: true, run: (visit) => visit.decide(message, 'approved') },
-        { id: 'remove', label: 'Remove it', run: (visit) => visit.decide(message, 'denied') },
+        { id: 'remove', label: 'Remove it', decides: true, run: (visit) => visit.decide(message, 'denied') },
       ],
       written: message,
     };
@@ -372,7 +372,7 @@ function heldView(message: HeldMessage | undefined, label: string): View {
     ],
     rows: [
       { id: 'approve', label: 'Approve', decides: true, run: (visit) => visit.decide(message, 'approved') },
-      { id: 'reject', label: 'Reject', isDanger: true, run: (visit) => visit.decide(message, 'denied') },
+      { id: 'reject', label: 'Reject', isDanger: true, decides: true, run: (visit) => visit.decide(message, 'denied') },
     ],
     written: message,
   };

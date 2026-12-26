@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { nameOfProgram, readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
@@ -18,7 +18,18 @@ import {
 } from '@goodvibes/contracts';
 import { removeUnfinishedFiles, runContained, writeFileAtomic } from '@goodvibes/sandbox';
 // Not by way of the whole service, which takes a while to load.
-import { LAUNCHD_LABEL, lifeOfService, resolveServiceFilePath, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
+import {
+  dropUnreadEntry,
+  findServiceFile,
+  LAUNCHD_LABEL,
+  lifeOfService,
+  moveUnreadEntry,
+  SYSTEMD_UNIT,
+  systemdCommand,
+  systemdVariable,
+  watchEndOfService,
+  type ServiceFile,
+} from '../../daemon/src/service-entry.ts';
 import { emitUsageError } from './cli-args.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { projectToStartIn } from './session-folder.ts';
@@ -27,6 +38,7 @@ import { PASTE_INACTIVITY_TIMEOUT_MS } from './tui/composer.ts';
 import { TerminalInputDecoder, type TerminalEvent } from './tui/compositor.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
+import { MODE_MEANINGS } from './tui/setting-switches.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
 import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
@@ -84,20 +96,6 @@ function escapeXml(value: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
 }
-
-function escapeSystemdValue(value: string): string {
-  if (/[\x00-\x1f\x7f]/.test(value)) {
-    throw new Error('A path in the service file contains invalid control characters');
-  }
-  const escaped = value
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/%/g, '%%');
-  return /[\s'"]/.test(value) ? `"${escaped}"` : escaped;
-}
-
-/** Only in a command does `$` stand for a variable. */
-const escapeSystemdExecArg = (value: string): string => escapeSystemdValue(value).replace(/\$/g, () => '$$');
 
 function isDedicatedDaemonBinary(binPath: string): boolean {
   const base = basename(binPath).toLowerCase();
@@ -171,9 +169,6 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '',
     ].join('\n');
   }
-  const execStart = dedicatedDaemon
-    ? escapeSystemdExecArg(binPath)
-    : `${escapeSystemdExecArg(binPath)} daemon`;
   return [
     '[Unit]',
     'Description=GoodVibes v4 Local Daemon',
@@ -182,8 +177,8 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     '[Service]',
     'Type=simple',
     'Environment=GOODVIBES_SUPERVISED=1',
-    ...(home ? [`Environment=${escapeSystemdValue(`GOODVIBES_HOME=${home}`)}`] : []),
-    `ExecStart=${execStart}`,
+    ...(home ? [systemdVariable('GOODVIBES_HOME', home)] : []),
+    `ExecStart=${systemdCommand(dedicatedDaemon ? [binPath] : [binPath, 'daemon'])}`,
     'Restart=on-failure',
     ...lifeOfService(kind),
     '',
@@ -356,7 +351,6 @@ export async function handleServiceSubcommand(
   const action = (subArgs[0] ?? 'print').toLowerCase();
   const explicitKind = subArgs.find((a) => a === 'systemd' || a === 'launchd') as 'systemd' | 'launchd' | undefined;
   const kind: 'systemd' | 'launchd' = explicitKind ?? (process.platform === 'darwin' ? 'launchd' : 'systemd');
-  const unitPath = opts?.unitPathOverride ?? resolveServiceFilePath(kind);
   const whichFn = opts?.whichImpl ?? ((cmd: string) => Bun.which(cmd));
   const runContainedFn = opts?.runContainedImpl ?? runContained;
   const resolveBinaryFn = opts?.resolveBinaryImpl ?? (() => resolvePreferredServiceBinary({ which: whichFn }));
@@ -365,12 +359,20 @@ export async function handleServiceSubcommand(
   const home = ownHome ? resolve(cwd, ownHome) : undefined;
   /** For what ends when the service has ended, and that has stored everything first. */
   const whileWaiting = async <T>(job: Promise<T>): Promise<T> => {
-    const notice = setTimeout(() => errOut('Waiting until GoodVibes has stored everything and ended…\n'), 1_000);
-    try {
-      return await job;
-    } finally {
-      clearTimeout(notice);
+    let isDone = false;
+    const done = job.then(() => { isDone = true; }, () => { isDone = true; });
+    const doneOrLater = async (): Promise<void> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([done, new Promise<void>((wake) => { timer = setTimeout(wake, 1_000); })]);
+      clearTimeout(timer);
+    };
+    await doneOrLater();
+    if (!isDone) errOut('Waiting until GoodVibes has stored everything and ended…\n');
+    const watch = watchEndOfService((line) => errOut(`${line}\n`));
+    for (; !isDone; await doneOrLater()) {
+      if (kind === 'systemd') await watch();
     }
+    return job;
   };
   const run = (argv: readonly string[]): ReturnType<typeof runContained> => runContained(argv, { cwd, useBubblewrap: false });
 
@@ -378,8 +380,14 @@ export async function handleServiceSubcommand(
     out(generateServiceConfig(kind, binPath, home));
     return 0;
   }
+  const serviceFile: ServiceFile = opts?.unitPathOverride === undefined ? await findServiceFile(kind) : { path: opts.unitPathOverride };
+  const { path: unitPath } = serviceFile;
   if (action === 'check') {
     const installed = existsSync(unitPath);
+    if (!installed && serviceFile.unread !== undefined) {
+      out(`Service (${kind}): installed at ${serviceFile.unread}, where systemd does not look for it. This puts it in the right folder: goodvibes service install\n`);
+      return 1;
+    }
     out(`Service (${kind}): ${installed ? `installed at ${unitPath}` : `not installed (${unitPath})`}\n`);
     return installed ? 0 : 1;
   }
@@ -401,6 +409,7 @@ export async function handleServiceSubcommand(
     }
     removeUnfinishedFiles(dirname(unitPath), 'project');
     writeFileAtomic(unitPath, generateServiceConfig(kind, resolvedBin, home), { mode: 0o600, ensurePrivateParent: false });
+    dropUnreadEntry(serviceFile);
     let systemdEnabled = false;
     if (kind === 'systemd' && whichFn('systemctl')) {
       await runContainedFn(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false }).catch(() => {});
@@ -437,14 +446,20 @@ export async function handleServiceSubcommand(
       });
     }
     if (existsSync(unitPath)) rmSync(unitPath, { force: true });
+    dropUnreadEntry(serviceFile);
     out(`Removed ${kind} service (${unitPath}).\n`);
     return 0;
   }
   if (action === 'status' || action === 'start' || action === 'stop' || action === 'restart') {
     if (kind === 'systemd') {
       if (!Bun.which('systemctl')) { errOut('systemctl not found in PATH\n'); return 1; }
+      if (action !== 'status' && moveUnreadEntry(serviceFile)) {
+        await run(['systemctl', '--user', 'daemon-reload']);
+        await run(['systemctl', '--user', 'enable', SYSTEMD_UNIT]);
+      }
       const job = run(['systemctl', '--user', action, SYSTEMD_UNIT]);
-      const res = await (action === 'stop' || action === 'restart' ? whileWaiting(job) : job);
+      // A start, too, waits for the end of one that is still ending.
+      const res = await (action === 'status' ? job : whileWaiting(job));
       if (res.stdout) out(res.stdout);
       if (res.stderr) errOut(res.stderr);
       return res.exitCode;
@@ -557,6 +572,8 @@ export async function handleExtendedSubcommand(input: {
   readonly client: GoodVibesClient;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
+  /** Where these two write to, for what isn't text. */
+  readonly streams?: readonly [NodeJS.WriteStream, NodeJS.WriteStream] | undefined;
 }): Promise<number | null> {
   const { command, subArgs, showAll, wide, flat, quiet, watch, sortBy, timeoutMs, readStdin, yes, stdin, stdinText, isTty, accessible, noColor, pickerImpl, output, cwd, client, out, errOut } = input;
   const printVal = (val: unknown): void => {
@@ -644,12 +661,12 @@ export async function handleExtendedSubcommand(input: {
           .filter((d) => d.id === 'native' || d.installed)
           .map((d) => ({
             id: d.id,
-            label: d.id === 'native' ? 'GoodVibes Native (recommended default)' : `${d.id} (CLI harness)`,
-            category: d.authenticated ? 'Ready' : 'Installed',
+            label: d.id === 'native' ? 'GoodVibes (recommended)' : nameOfProgram(d.id),
+            category: d.authenticated ? 'Signed in' : 'Installed',
             detail: d.id === snap.defaultDriver ? 'current' : undefined,
           }));
         const pickedDriver = await invokeSetupPicker({
-          title: 'GoodVibes Quick Setup (1/2) — Default Driver',
+          title: 'GoodVibes Quick Setup (1/2) — Who Answers in Your Chats',
           items: driverChoices,
           out,
           accessible: effectiveAccessible,
@@ -664,10 +681,10 @@ export async function handleExtendedSubcommand(input: {
           const pickedMode = await invokeSetupPicker({
             title: 'GoodVibes Quick Setup (2/2) — Permission Mode',
             items: [
-              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Policy', detail: 'System One decision model' },
-              { id: 'ask', label: 'ask', category: 'Policy', detail: 'Prompt on writes, commands, and network' },
-              { id: 'just-vibes', label: 'just-vibes', category: 'Policy', detail: 'Run everything but purchases without asking' },
-              { id: 'plan', label: 'plan', category: 'Policy', detail: 'Read-only planning mode' },
+              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Mode', detail: MODE_MEANINGS['jev-decides'] },
+              { id: 'ask', label: 'ask', category: 'Mode', detail: MODE_MEANINGS.ask },
+              { id: 'just-vibes', label: 'just-vibes', category: 'Mode', detail: MODE_MEANINGS['just-vibes'] },
+              { id: 'plan', label: 'plan', category: 'Mode', detail: MODE_MEANINGS.plan },
             ],
             out,
             accessible: effectiveAccessible,
@@ -705,17 +722,17 @@ export async function handleExtendedSubcommand(input: {
       configuredProviders,
       installedDrivers,
       nextSteps: configuredProviders.length === 0
-        ? ['Run `goodvibes auth set OPENAI_API_KEY --stdin` (or omit the value on a TTY for a hidden prompt) to configure GoodVibes Native.']
-        : ['GoodVibes is ready. Launch `goodvibes` for TUI or `goodvibes web` for the WebUI.'],
+        ? ['GoodVibes needs the key of a provider to answer itself, such as `goodvibes auth set OPENAI_API_KEY`. It asks for the key without showing it.']
+        : ['GoodVibes is ready. Open it with `goodvibes` here, or with `goodvibes web` in the browser.'],
     };
     if (output === 'json') printVal(summary);
     else {
       out([
         'GoodVibes v4 Setup Check:',
-        `  Default Driver:       ${sanitizeDisplayText(summary.defaultDriver)}`,
-        `  Permission Mode:      ${sanitizeDisplayText(summary.permissionMode)}`,
-        `  Installed Drivers:    ${installedDrivers.map(sanitizeDisplayText).join(', ') || 'native'}`,
-        `  Configured Providers: ${configuredProviders.map(sanitizeDisplayText).join(', ') || '(none yet)'}`,
+        `  Answers in your chats:   ${sanitizeDisplayText(nameOfProgram(summary.defaultDriver))}`,
+        `  Permission mode:         ${sanitizeDisplayText(summary.permissionMode)}`,
+        `  Programs installed:      ${installedDrivers.map((id) => sanitizeDisplayText(nameOfProgram(id))).join(', ') || nameOfProgram('native')}`,
+        `  Providers ready for use: ${configuredProviders.map(sanitizeDisplayText).join(', ') || 'none yet'}`,
         ...summary.nextSteps.map((s) => `  Next: ${s}`),
         '',
       ].join('\n'));
@@ -1387,7 +1404,11 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || subArgs.length < 3) {
         return emitUsageError('Usage: goodvibes channels send <channelId> <text>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-channels', 'channels.send', { channelId: subArgs[1], text: subArgs.slice(2).join(' ') }));
+      const sent = await ensureModuleRpc<{ readonly delivered?: boolean; readonly error?: string }>(
+        client, 'mod-channels', 'channels.send', { channelId: subArgs[1], text: subArgs.slice(2).join(' ') },
+      );
+      if (sent.delivered === false) throw new Error(sent.error ?? 'It was not delivered.');
+      printVal(sent);
       return 0;
     }
     if (act !== undefined && act !== 'list') {
@@ -1416,9 +1437,9 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || subArgs.length < 3) {
         return emitUsageError('Usage: goodvibes ssh exec <hostId> <command>', output, out, errOut);
       }
-      const ran = await ensureModuleRpc<{ exitCode?: number }>(client, 'mod-ssh', 'ssh.exec', { hostId: subArgs[1], command: subArgs.slice(2).join(' ') });
-      printVal(ran);
-      return ran.exitCode === 0 ? 0 : 1;
+      await ensureModuleRpc(client, 'mod-ssh', 'ssh.hosts.list');
+      const { runSshHostCommand } = await import('./ssh-host-command.ts');
+      return runSshHostCommand({ client, hostId: subArgs[1], command: subArgs.slice(2).join(' '), isJson: output !== 'text', streams: input.streams, out, errOut });
     }
     if (act !== undefined && act !== 'list' && act !== 'hosts') {
       return emitUsageError(`Unknown ssh subcommand "${act}". Usage: goodvibes ssh [list|exec <hostId> <command>]`, output, out, errOut);

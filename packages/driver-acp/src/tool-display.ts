@@ -1,4 +1,4 @@
-import { diffOutput, diffText, MAX_TOOL_OUTPUT_KEPT_CHARS, type ToolOutput } from '@goodvibes/contracts';
+import { diffOutput, diffText, firstChars, MAX_TOOL_OUTPUT_KEPT_CHARS, type ToolOutput } from '@goodvibes/contracts';
 import { displayPath } from '@goodvibes/driver-core';
 import { linesOfEdits, type Edit } from './edit-lines.ts';
 import { asRecord, extractAcpPlainText } from './protocol.ts';
@@ -96,7 +96,7 @@ export function mergeAcpToolCall(prev: AcpToolCallState | undefined, update: Rec
   return {
     status: reopens ? prev.status : sent || (prev?.status ?? 'in_progress'),
     title: title || prev?.title,
-    label: title && title !== prev?.title ? title.slice(0, 200) : prev?.label ?? 'Tool activity',
+    label: title && title !== prev?.title ? firstChars(title, 200) : prev?.label ?? 'Tool activity',
     kind,
     startedAt: prev?.startedAt ?? Date.now(),
     rawInput: saysNothing(update['rawInput']) ? prev?.rawInput : update['rawInput'],

@@ -1,4 +1,5 @@
 import { createInterface, emitKeypressEvents } from 'node:readline';
+import { firstChars } from '@goodvibes/contracts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { getTerminalWidth } from './renderer.ts';
 import { ansiBold, ansiWrap, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
@@ -9,16 +10,18 @@ export interface PickerItem {
   readonly label: string;
   readonly category?: string | undefined;
   readonly detail?: string | undefined;
+  /** What is searched where the label is only the beginning of it, in small letters. */
+  readonly wholeSmall?: string | undefined;
 }
 
 /** Any few letters are somewhere in a longer text, in any order. */
 const MAX_SCATTERED_CHARS = 1_000;
 
 /** Case-insensitive subsequence/substring score for instant fuzzy filtering in TUI modals. */
-export function fuzzyScore(query: string, text: string): number {
-  const q = query.trim().toLowerCase();
+export const fuzzyScore = (query: string, text: string): number => scoreOfSmall(query.trim().toLowerCase(), text.toLowerCase());
+
+function scoreOfSmall(q: string, t: string): number {
   if (!q) return 1;
-  const t = text.toLowerCase();
   const idx = t.indexOf(q);
   if (idx === 0) return 100;
   if (idx > 0) return 75 - Math.min(idx, 30);
@@ -30,10 +33,10 @@ export function fuzzyScore(query: string, text: string): number {
   return qi === q.length ? 30 : 0;
 }
 
-/** Labels in small letters. Every key looks through all of them, and a prompt from before can be megabytes long. */
+/** Labels in small letters. Every key looks through all of them. */
 const smallLabels = new WeakMap<PickerItem, string>();
 const smallLabelOf = (item: PickerItem): string => {
-  const known = smallLabels.get(item);
+  const known = item.wholeSmall ?? smallLabels.get(item);
   if (known !== undefined) return known;
   const small = item.label.toLowerCase();
   smallLabels.set(item, small);
@@ -41,7 +44,7 @@ const smallLabelOf = (item: PickerItem): string => {
 };
 
 /** What of a label can be on a row. */
-export const shownLabel = (item: PickerItem): string => sanitizeDisplayText(item.label.slice(0, 1_000));
+export const shownLabel = (item: PickerItem): string => sanitizeDisplayText(firstChars(item.label, 1_000));
 
 export function filterPickerItems(items: readonly PickerItem[], query: string): PickerItem[] {
   const q = query.trim();
@@ -49,7 +52,7 @@ export function filterPickerItems(items: readonly PickerItem[], query: string): 
   const qLower = q.toLowerCase();
   return items
     .map((item) => {
-      const labelScore = fuzzyScore(q, smallLabelOf(item));
+      const labelScore = scoreOfSmall(qLower, smallLabelOf(item));
       const idScore = fuzzyScore(q, item.id);
       const catScore = item.category?.toLowerCase().includes(qLower) ? 55 : 0;
       const detailScore = item.detail?.toLowerCase().includes(qLower) ? 45 : 0;
@@ -58,6 +61,12 @@ export function filterPickerItems(items: readonly PickerItem[], query: string): 
     .filter((x) => x.score > 0)
     .sort((a, b) => b.score - a.score)
     .map((x) => x.item);
+}
+
+/** Where the focused item is once the list was read again. */
+export function indexInNewItems(items: readonly PickerItem[], query: string, index: number, next: readonly PickerItem[]): number {
+  const focused = filterPickerItems(items, query)[index]?.id;
+  return Math.max(0, filterPickerItems(next, query).findIndex(({ id }) => id === focused));
 }
 
 export function renderInteractivePickerLines(input: {
@@ -128,6 +137,8 @@ export function renderInteractivePickerLines(input: {
 export async function runInteractivePicker(options: {
   readonly title: string;
   readonly items: readonly PickerItem[];
+  /** The same items with more to search in, once that is read. */
+  readonly later?: Promise<readonly PickerItem[]> | undefined;
   readonly placeholder?: string | undefined;
   readonly theme?: TuiThemePalette | undefined;
   readonly out: (s: string) => void;
@@ -153,7 +164,7 @@ export async function runInteractivePicker(options: {
       options.out(`  (... showing ${shown.length} of ${options.items.length} items — type filter text to match any item)\n`);
     }
     options.out('Enter number or filter text (blank to cancel): ');
-    const resolveAccessibleSelection = (line: string | null): PickerItem | null => {
+    const resolveAccessibleSelection = async (line: string | null): Promise<PickerItem | null> => {
       if (line === null) return null;
       const trimmed = line.trim();
       if (!trimmed) return null;
@@ -161,7 +172,7 @@ export async function runInteractivePicker(options: {
       if (/^\d+$/.test(trimmed) && num >= 1 && num <= shown.length) {
         return shown[num - 1] ?? null;
       }
-      const hits = filterPickerItems(options.items, trimmed);
+      const hits = filterPickerItems(await (options.later ?? options.items), trimmed);
       return hits[0] ?? null;
     };
     if (options.readLine) {
@@ -182,7 +193,9 @@ export async function runInteractivePicker(options: {
         resolvePicker(choice);
       };
       const onLine = (line: string): void => {
-        finish(resolveAccessibleSelection(line));
+        // The input may end with this line.
+        rl.off('close', onClose);
+        void resolveAccessibleSelection(line).then(finish);
       };
       const onClose = (): void => {
         finish(null);
@@ -200,6 +213,7 @@ export async function runInteractivePicker(options: {
   }
   if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
   const theme = options.theme ?? resolveTuiTheme();
+  let { items } = options;
   let query = '';
   let cursor = 0;
   const maxVisible = 10;
@@ -208,7 +222,7 @@ export async function runInteractivePicker(options: {
 
   const render = (): void => {
     width = getTerminalWidth();
-    const filtered = filterPickerItems(options.items, query);
+    const filtered = filterPickerItems(items, query);
     if (cursor >= filtered.length) cursor = Math.max(0, filtered.length - 1);
     const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), Math.max(0, filtered.length - maxVisible)));
     const visible = filtered.slice(start, start + maxVisible);
@@ -217,7 +231,7 @@ export async function runInteractivePicker(options: {
       title: options.title,
       placeholder: options.placeholder,
       query,
-      items: options.items,
+      items,
       filtered,
       visible,
       start,
@@ -279,7 +293,7 @@ export async function runInteractivePicker(options: {
 
     const onKey = (str: string, key?: { name?: string; ctrl?: boolean; meta?: boolean }): void => {
       try {
-        const filtered = filterPickerItems(options.items, query);
+        const filtered = filterPickerItems(items, query);
         if ((key?.ctrl && key.name === 'c') || str === '\x03') {
           if (!settled) options.onAbort?.();
           finish(null);
@@ -337,5 +351,11 @@ export async function runInteractivePicker(options: {
     } catch {
       finish(null);
     }
+    void options.later?.then((read) => {
+      if (settled) return;
+      cursor = indexInNewItems(items, query, cursor, read);
+      items = read;
+      onResize();
+    });
   });
 }

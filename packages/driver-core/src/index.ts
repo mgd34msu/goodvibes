@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
-import { fileSizeText, HISTORY_AS_TEXT } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, HISTORY_AS_TEXT } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
 import type { DriverBackgroundWork } from './background-work.ts';
@@ -118,7 +118,8 @@ export {
 } from './env.ts';
 export { containedTmpFolder, remainsEnded, spawnExternalProgram, type ExternalProgramOptions } from './spawn-program.ts';
 export { stopLeftoverPrograms } from './program-ledger.ts';
-export { endWholeProgram, markedLaunch, PROGRAM_STOP_GRACE_MS } from './program-remains.ts';
+export { endWholeProgram, markedLaunch, PROGRAM_STOP_GRACE_MS, type NotEnded } from './program-remains.ts';
+export { AFTER_A_CRASH, endRestOfUnit, freeEndedUnit, programsInEndingUnit } from './unit-remains.ts';
 export { hasServerRunning, noteMessage, workForSession } from './session-programs.ts';
 export {
   discoverAcpPresets,
@@ -160,6 +161,7 @@ export interface DriverApprovalRequest {
   readonly summary: string;
   readonly command?: string | undefined;
   readonly targetPaths?: readonly string[] | undefined;
+  readonly placesThere?: ReadonlyMap<string, string> | undefined;
   readonly kind?: 'command' | 'file-change' | 'permissions' | 'tool' | undefined;
   readonly acpKind?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
@@ -525,6 +527,8 @@ export interface DriverTurnPoint {
   readonly messageId: string;
   /** What the program calls the turn, or the message it begins or ends with. Only its driver reads it. */
   readonly nativeId: string;
+  /** Messages of the turn that GoodVibes or the program itself wrote, where the program does not tell who did. */
+  readonly writtenIds?: readonly string[] | undefined;
 }
 
 export interface DriverUsageWindow {
@@ -1051,7 +1055,7 @@ export function newestWithin<M extends { readonly content: string }>(
     from -= 1;
     const message = messages[from]!;
     if (!message.content.trim()) continue;
-    recent.unshift(message.content.length > left ? { ...message, content: `${message.content.slice(0, left)}…` } : message);
+    recent.unshift(message.content.length > left ? { ...message, content: `${firstChars(message.content, left)}…` } : message);
     left -= message.content.length;
   }
   return { recent, from };
@@ -1094,7 +1098,7 @@ export function normalizeAdditionalWorkspaceRoots(
 export function sanitizeDriverErrorText(raw: unknown, maxChars = MAX_DRIVER_ERROR_CHARS): string {
   const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
   const limit = Math.max(16, maxChars);
-  return str.length <= limit ? str : `${str.slice(0, limit - 3)}...`;
+  return str.length <= limit ? str : `${firstChars(str, limit - 3)}...`;
 }
 
 /** Drain a child stderr/stdout stream quietly (optionally capturing a bounded tail into `ringBuffer`) so OS pipe buffers never deadlock. Cancels the reader immediately when `signal` aborts so inherited pipe FDs never leak locks/closures. */

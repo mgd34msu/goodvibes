@@ -18,6 +18,7 @@ import {
   type ContainedProcessHandle,
   type ContainedRunResult,
 } from '@goodvibes/sandbox';
+import { firstChars } from '@goodvibes/contracts';
 import { openMuse } from './stored-conversations.ts';
 
 /**
@@ -33,7 +34,7 @@ const MAX_MUSE_PROBE_ERROR_CHARS = 512;
 
 function sanitizeDriverErrorText(raw: unknown): string {
   const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
-  return str.length <= MAX_MUSE_PROBE_ERROR_CHARS ? str : `${str.slice(0, MAX_MUSE_PROBE_ERROR_CHARS - 3)}...`;
+  return str.length <= MAX_MUSE_PROBE_ERROR_CHARS ? str : `${firstChars(str, MAX_MUSE_PROBE_ERROR_CHARS - 3)}...`;
 }
 
 export type MuseCommandRunner = (

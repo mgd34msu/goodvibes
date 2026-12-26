@@ -173,7 +173,17 @@ function isAuthGateResponse(resp) {
   return Boolean(resp && (resp.status === 401 || resp.status === 403 || resp.status === 407));
 }
 
-function networkFirstShell(req) {
+/**
+ * The page finds its files next to itself, so it opens only at its own address. As the service does, this sends the
+ * browser there from any other one, with the token of a link behind the `#`.
+ */
+function getPageUrl(url) {
+  const [, first, token] = (stripScopeBasePath(url.pathname) || '').split('/');
+  const link = first === 'share' && token ? `#/share/${token}` : '';
+  return new URL(`${getScopeBasePath()}/${url.search}${link}`, self.location.origin).toString();
+}
+
+function networkFirstShell(req, url) {
   // On loopback origins, always fetch live HTML from the local daemon so every top-level
   // navigation receives a fresh per-boot `<meta name="gv-local-bootstrap">` nonce (never
   // serving a stale or nonce-less cached HTML shell across daemon restarts).
@@ -228,7 +238,7 @@ function networkFirstShell(req) {
 
     const cache = await cachePromise;
     const cached = await cache.match(shellKey, { ignoreSearch: true });
-    if (cached) return cached;
+    if (cached) return isHtmlShellUrl(url.pathname) ? cached : Response.redirect(getPageUrl(url), 302);
 
     const fresh = first !== undefined ? first : await networkPromise;
     return fresh || offlineDocument();
@@ -416,7 +426,7 @@ self.addEventListener('fetch', (event) => {
   if (shouldNeverCache(url, req)) return;
 
   if (req.mode === 'navigate') {
-    const { response, background } = url.pathname === getFramePageUrl() ? framePage(url) : networkFirstShell(req);
+    const { response, background } = url.pathname === getFramePageUrl() ? framePage(url) : networkFirstShell(req, url);
     event.respondWith(response);
     event.waitUntil(background);
     return;

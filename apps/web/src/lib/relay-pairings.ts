@@ -1,7 +1,7 @@
 /**
  * The pairings over a relay that this browser keeps, so that they are there after a reload and after the page was closed.
  * A pairing is kept encrypted. The key for it is made here and lies in the browser's database as one that cannot be read
- * out. Signing out deletes the pairings and the key.
+ * out. Signing out deletes the pairings and the key. The desktop app keeps what it signs in to other computers with here too.
  */
 import { relayBase64UrlDecode, type ParsedRelayPairingPayload } from '@goodvibes/client-runtime';
 import {
@@ -22,10 +22,13 @@ export interface RelayPairing {
   readonly relay: ParsedRelayPairingPayload;
 }
 
-interface KeptPairing {
-  readonly environmentId: string;
+interface Sealed {
   readonly iv: Uint8Array<ArrayBuffer>;
   readonly sealed: ArrayBuffer;
+}
+
+interface KeptPairing extends Sealed {
+  readonly environmentId: string;
 }
 
 const KEY_ID = 'key';
@@ -56,10 +59,44 @@ async function encryptionKey(): Promise<CryptoKey | undefined> {
   return now instanceof CryptoKey ? now : undefined;
 }
 
-function isKeptPairing(value: unknown): value is KeptPairing {
-  return typeof value === 'object' && value !== null && !(value instanceof CryptoKey) && 'environmentId' in value
-    && typeof value.environmentId === 'string' && 'iv' in value && value.iv instanceof Uint8Array
-    && 'sealed' in value && value.sealed instanceof ArrayBuffer;
+const isSealed = (value: unknown): value is Sealed =>
+  typeof value === 'object' && value !== null && 'iv' in value && value.iv instanceof Uint8Array
+  && 'sealed' in value && value.sealed instanceof ArrayBuffer;
+
+const isKeptPairing = (value: unknown): value is KeptPairing =>
+  isSealed(value) && 'environmentId' in value && typeof value.environmentId === 'string';
+
+const bytesOf = (text: string): Uint8Array<ArrayBuffer> => new TextEncoder().encode(text);
+
+/** @param name what it belongs to. Under another name it can't be opened. */
+async function seal(key: CryptoKey, name: string, what: unknown): Promise<Sealed> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  return { iv, sealed: await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: bytesOf(name) }, key, bytesOf(JSON.stringify(what))) };
+}
+
+async function unseal(key: CryptoKey, name: string, { iv, sealed }: Sealed): Promise<unknown> {
+  const text = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: bytesOf(name) }, key, sealed);
+  return JSON.parse(new TextDecoder().decode(text));
+}
+
+/** Whether this browser can keep something encrypted at all. */
+export const canKeepSealed = (): Promise<boolean> => inTurn(encryptionKey).then((key) => key !== undefined, () => false);
+
+/** Keeps something else the way a pairing is kept. False when it could not be kept. */
+export function keepSealed(name: string, what: unknown): Promise<boolean> {
+  return inTurn(async () => {
+    const key = await encryptionKey();
+    if (!key) return false;
+    const kept = await seal(key, name, what);
+    return await withPairings('readwrite', (store) => store.put(kept, name)) !== undefined;
+  }).catch(() => false);
+}
+
+export function readSealed(name: string): Promise<unknown> {
+  return inTurn(async () => {
+    const [key, kept] = await Promise.all([KEY_ID, name].map((id) => withPairings<unknown>('readonly', (store) => store.get(id))));
+    return key instanceof CryptoKey && isSealed(kept) ? await unseal(key, name, kept) : undefined;
+  }).catch(() => undefined);
 }
 
 /** False when this browser cannot keep it: the pairing then ends with the page. */
@@ -68,14 +105,7 @@ export function keepRelayPairing({ environmentId, routeId, label, token, relay }
     const key = await encryptionKey();
     if (!key) return false;
     const { daemonStaticPub: _bytes, ...rest } = relay;
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const text = new TextEncoder().encode(JSON.stringify({ routeId, label, token, relay: rest }));
-    const sealed = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(environmentId) },
-      key,
-      text,
-    );
-    const kept: KeptPairing = { environmentId, iv, sealed };
+    const kept: KeptPairing = { environmentId, ...await seal(key, environmentId, { routeId, label, token, relay: rest }) };
     return await withPairings('readwrite', (store) => store.put(kept, `pairing:${environmentId}`)) !== undefined;
   }).catch(() => false);
 }
@@ -85,11 +115,9 @@ export function readRelayPairings(): Promise<readonly RelayPairing[]> {
     const all = await withPairings<unknown[]>('readonly', (store) => store.getAll()) ?? [];
     const key = all.find((entry) => entry instanceof CryptoKey);
     if (!key) return [];
-    const pairings = await Promise.all(all.filter(isKeptPairing).map(async ({ environmentId, iv, sealed }) => {
+    const pairings = await Promise.all(all.filter(isKeptPairing).map(async ({ environmentId, ...kept }) => {
       try {
-        const additionalData = new TextEncoder().encode(environmentId);
-        const text = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData }, key, sealed);
-        const { routeId, label, token, relay } = JSON.parse(new TextDecoder().decode(text)) as Omit<RelayPairing, 'environmentId'>;
+        const { routeId, label, token, relay } = await unseal(key, environmentId, kept) as Omit<RelayPairing, 'environmentId'>;
         const daemonStaticPub = relayBase64UrlDecode(relay.daemonStaticPubBase64Url);
         return { environmentId, routeId, label, token, relay: { ...relay, daemonStaticPub } };
       } catch {
@@ -100,10 +128,12 @@ export function readRelayPairings(): Promise<readonly RelayPairing[]> {
   }).catch(() => []);
 }
 
-/** For one that GoodVibes refuses, as after its device was removed there. */
-export function forgetRelayPairing(environmentId: string): void {
-  void inTurn(() => withPairings('readwrite', (store) => store.delete(`pairing:${environmentId}`)));
+export function forgetSealed(name: string): void {
+  void inTurn(() => withPairings('readwrite', (store) => store.delete(name)));
 }
+
+/** For one that GoodVibes refuses, as after its device was removed there. */
+export const forgetRelayPairing = (environmentId: string): void => forgetSealed(`pairing:${environmentId}`);
 
 /** For a sign-out. The other tabs of this browser end theirs too. */
 export function forgetAllRelayPairings(): void {

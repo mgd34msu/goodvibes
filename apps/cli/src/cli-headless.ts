@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, PURCHASE_TOOL, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -481,7 +481,7 @@ const STREAM_JSON_STRIPPED_TOOL_KEYS = new Set(['args', 'rawArgs', 'arguments', 
 function boundStreamJsonFreeText(value: unknown): unknown {
   if (typeof value !== 'string') return value;
   return value.length > MAX_STREAM_JSON_FREE_TEXT_CHARS
-    ? `${value.slice(0, MAX_STREAM_JSON_FREE_TEXT_CHARS)}...`
+    ? `${firstChars(value, MAX_STREAM_JSON_FREE_TEXT_CHARS)}...`
     : value;
 }
 

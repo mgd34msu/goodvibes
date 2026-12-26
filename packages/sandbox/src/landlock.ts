@@ -6,8 +6,10 @@ import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper } from './landlock-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { IS_COMPILED, LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import {
   assertNotForbiddenSystemCwd,
+  closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
   ensurePrivateSafeTmpCwd,
@@ -25,7 +27,6 @@ import {
   listGoodVibesProductHomes,
   remembered,
   resolveRealOrParent,
-  SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
@@ -63,11 +64,19 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const libc = dlopen(libName, {',
   '  open: { args: [FFIType.cstring, FFIType.i32], returns: FFIType.i32 },',
   '  close: { args: [FFIType.i32], returns: FFIType.i32 },',
+  '  fchdir: { args: [FFIType.i32], returns: FFIType.i32 },',
+  '  chdir: { args: [FFIType.cstring], returns: FFIType.i32 },',
   '  prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },',
   '  setenv: { args: [FFIType.cstring, FFIType.cstring, FFIType.i32], returns: FFIType.i32 },',
   '  unsetenv: { args: [FFIType.cstring], returns: FFIType.i32 },',
   '  execvp: { args: [FFIType.cstring, FFIType.ptr], returns: FFIType.i32 },',
   '}).symbols;',
+  '// Back to the folder that the shell above has kept.',
+  'if (libc.fchdir(9) !== 0 && libc.chdir(Buffer.from((process.env.PWD ?? "") + "\\0")) !== 0) {',
+  '  process.stderr.write("landlock-launcher: the folder of the command can\'t be opened\\n");',
+  '  process.exit(126);',
+  '}',
+  'libc.close(9);',
   'const abi = Number(cfg.abi || 1);',
   'let fsAll = (1n << 13n) - 1n;',
   'if (abi >= 2) fsAll |= 1n << 13n;',
@@ -199,6 +208,8 @@ export function buildLandlockWrappedCommand(
     readonly homeDir?: string | undefined;
     /** Repositories around the shown folders (`gitAccessFor`): readable, and no more writable than without them. */
     readonly around?: readonly string[] | undefined;
+    /** The file of GoodVibes itself, for a command that it runs as Bun. It can lie in a folder that is closed. */
+    readonly ownProgram?: string | undefined;
     /** The folder of `gitIdentityFolder`. */
     readonly gitIdentity?: string | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
@@ -241,7 +252,7 @@ export function buildLandlockWrappedCommand(
   const relocatedWriteDeniedEntries = collectRelocatedWriteDeniedEnvPaths(realHome || rawHome);
   const isRealCwdGoodVibesWorktree = isV4GoodVibesWorktreePath(realCwd, realHome);
   const deniedTargets = [
-    ...(realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : []),
+    ...(realHome ? closedInHome(realHome).map((s) => join(realHome, s)) : []),
     ...productHomes,
     ...relocatedEnvEntries.map((e) => e.path),
   ];
@@ -404,7 +415,7 @@ export function buildLandlockWrappedCommand(
   };
 
   const effectiveArgv = [...argv];
-  if (effectiveArgv[0] === 'bun' && process.execPath && existsSync(process.execPath)) {
+  if (effectiveArgv[0] === 'bun' && !IS_COMPILED && process.execPath && existsSync(process.execPath)) {
     effectiveArgv[0] = resolveRealOrParent(process.execPath);
   }
   const effectiveBin = effectiveArgv[0];
@@ -622,6 +633,7 @@ export function buildLandlockWrappedCommand(
   }
 
   if (options.ownHome) rwSet.add(options.ownHome);
+  if (options.ownProgram) roSet.add(options.ownProgram);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   for (const path of options.gitCommand?.readable ?? []) roSet.add(path);
   for (const path of [...(options.gitCommand?.writable ?? []), ...(options.gitCommand?.socket ? [options.gitCommand.socket] : [])]) rwSet.add(path);
@@ -711,5 +723,5 @@ export function buildLandlockWrappedCommand(
   // A longer argument isn't possible. Without these folders a command that writes there gets an error.
   const configJson = Buffer.byteLength(withOwnFolders) < MAX_CONFIG_BYTES ? withOwnFolders : withoutOwnFolders;
   const launcherPath = options.launcherPath?.trim() || process.execPath;
-  return [launcherPath, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
+  return ['/bin/sh', '-c', SHELL_STARTS, 'sh', launcherPath, ...LEAVING_BUN_ARGS, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
 }

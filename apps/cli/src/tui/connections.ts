@@ -207,11 +207,12 @@ function connectionView(connection: Connection, isTesting: boolean): View {
       ...(isUsable
         ? [
             isTesting
-              ? { id: 'test', label: 'Stop the test', run: (visit: ConnectionVisit) => visit.stopTest() }
+              ? { id: 'stop', label: 'Stop the test', decides: true, run: (visit: ConnectionVisit) => visit.stopTest() }
               : {
                   id: 'test',
                   label: 'Test it',
                   isMuted: check === 'running',
+                  decides: true,
                   run: (visit: ConnectionVisit) => {
                     if (check !== 'running') visit.test(connection);
                   },
@@ -265,7 +266,7 @@ function connectionView(connection: Connection, isTesting: boolean): View {
           },
         }),
       },
-      ...(key === 'none' ? [] : [{ id: 'no-key', label: 'Use it without a key', run: (visit: ConnectionVisit) => visit.change({ key: null }) }]),
+      ...(key === 'none' ? [] : [{ id: 'no-key', label: 'Use it without a key', decides: true, run: (visit: ConnectionVisit) => visit.change({ key: null }) }]),
       { id: 'format', label: 'Format', right: CONNECTION_FORMAT_NAMES[format], run: (visit) => visit.open({ at: 'format' }, CONNECTION_FORMATS.indexOf(format)) },
       {
         id: 'models',
@@ -286,7 +287,7 @@ function connectionView(connection: Connection, isTesting: boolean): View {
 function formatView(connection: Connection): View {
   return {
     title: `${connection.name}: format`,
-    lines: [{ text: 'It is recognised when you save an address. Choose another one if that went wrong.' }],
+    lines: [{ text: 'GoodVibes finds it out when you save an address. Choose another one if that went wrong.' }],
     rows: CONNECTION_FORMATS.map((format): Row => ({
       id: format,
       label: CONNECTION_FORMAT_NAMES[format],
@@ -305,7 +306,7 @@ function removeView(connection: Connection): View {
     lines: [{ text: 'Its key is deleted. Conversations with its models stay. To go on in one, choose another model there.' }],
     rows: [
       { id: 'keep', label: 'Leave it as it is', run: (visit) => visit.back() },
-      { id: 'remove', label: 'Remove', isDanger: true, run: (visit) => visit.remove(connection) },
+      { id: 'remove', label: 'Remove', isDanger: true, decides: true, run: (visit) => visit.remove(connection) },
     ],
   };
 }

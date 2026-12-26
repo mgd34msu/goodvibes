@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, lastChars, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AcpHostError, acpInitializeParams, AcpRequestError, type AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { ProgramSignInNeededError, type DriverAuthFlowSnapshot } from '@goodvibes/driver-core';
@@ -337,7 +337,7 @@ export class AntigravityAuthFlowManager {
         signIn.programAnswered();
         const page = /https:\/\/accounts\.google\.com\/\S*/.exec(line)?.[0];
         if (!page) {
-          lastWords = `${lastWords}\n${line}`.slice(-2_000);
+          lastWords = lastChars(`${lastWords}\n${line}`, 2_000);
           return;
         }
         try {
@@ -351,7 +351,7 @@ export class AntigravityAuthFlowManager {
       if (code === 0 || signal.aborted) return code === 0;
       await Promise.race([output, new Promise((resolve) => { unrefTimer(setTimeout(resolve, LAST_WORDS_MS)); })]);
       if (/SUBSCRIPTION_REQUIRED|access_denied|denied access|cancelled/.test(lastWords)) throw new Error(lastWords);
-      const words = lastWords.trim().split('\n').at(-1)?.slice(0, 300);
+      const words = firstChars(lastWords.trim().split('\n').at(-1) ?? '', 300);
       throw new AntigravityError(`Antigravity ${endedWith(code)}, so it is not signed in.${words ? ` It said: ${words}` : ''}`);
     } finally {
       signal.removeEventListener('abort', end);
@@ -424,7 +424,7 @@ export class AntigravityAuthFlowManager {
         const { id, result, error } = parseAnswer(line);
         if (id !== 1 && id !== 2) return;
         if (error) {
-          failure = `It says: ${String(error['message']).slice(0, 300)}`;
+          failure = `It says: ${firstChars(String(error['message']), 300)}`;
           return true;
         }
         if (id === 2) {

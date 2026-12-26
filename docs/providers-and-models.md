@@ -54,25 +54,24 @@ Connections are kept in `~/.goodvibes/v4/providers.json` (JSON array or `{ "prov
 - An id must not be that of a built-in provider or `multi`, and must not contain `/`, `:`, or whitespace. An entry that can't be used is shown in the settings with the reason.
 - The address must be `http` or `https`. Addresses that give out the credentials of a cloud machine are refused.
 
-### Provider-First Navigation & Separated Search
+### Finding a Model
 
-Opening `/model` shows the **Provider List** first (`Multi-Provider Synthetic`, configured providers, and catalog providers):
+Opening `/model` shows the providers first: the ones that are ready (with a key or a sign-in), then the others. **Several Providers** holds the models that more than one of them has.
 
-- Press `Enter` on a provider to browse its models (`Esc` or `←` steps back to the provider list).
-- Start typing at any time to search globally with **strict visual separation**:
-  1. **`✦ providers`** — matched strictly on provider ID and display name (so searching `open` lists `openai`, `openai-codex`, `opencode-go`, `opencode-zen`, `openrouter` without noise from nested model paths).
-  2. **`✦ multi-provider synthetic`** — matching `multi/<slug>` failover pools.
-  3. **`✦ models`** — matched strictly on the bare model name (never provider or upstream vendor prefixes).
+- Press `Enter` on a provider to see its models (`Esc` or `←` goes back to the providers).
+- Start typing at any time to search in all of them. What is found stands in three groups:
+  1. **`✦ providers`**: found by the ID and name of the provider, so `open` lists `openai`, `openai-codex`, `opencode-go`, `opencode-zen` and `openrouter`.
+  2. **`✦ several providers`**: models that more than one provider has (`multi/<name>`).
+  3. **`✦ models`**: found by the name of the model alone, not by that of its provider.
 
 ---
 
-## Same-Tier Multi-Provider Synthetic Failover (`multi/<slug>`)
+## The Same Model at Several Providers (`multi/<name>`)
 
-When the same canonical model is available from **two or more providers in the same billing tier** (`free`, `paid`, or `subscription`), GoodVibes automatically synthesizes a failover pool named `multi/<slug>` (for example, `multi/gpt-oss-120b` across configured free backends):
+When **two or more of your providers** have the same model and bill it the same way (`free`, `paid`, or `subscription`), GoodVibes offers it once more as `multi/<name>`, for example `multi/gpt-oss-120b`. When the provider that answers is overloaded (`429`) or fails (`5xx`), the next one goes on.
 
-- **Strict billing-tier isolation**: A `free` synthetic pool **never** fails over onto a `paid` backend, and `subscription` pools stay within `subscription` backends.
-- **Executable in `NativeAgentDriver`**: Selecting a `multi/<slug>` model automatically expands into ordered configured backends and fails over cleanly on rate limits (`429`) or provider outages (`5xx`).
-- Pools show live readiness counts (`ready/total providers`) inside `/model`.
+- A free one is never followed by a paid one, and a subscription only by another subscription.
+- `/model` shows how many of the providers are ready.
 
 ---
 
@@ -173,7 +172,7 @@ Claude Code, Codex, OpenCode, Muse, Antigravity and ACP agents run on your compu
 - **Task list**: The list a program keeps of its steps is shown as the plan.
 - **Its own commands**: Type `/` to see them after the program has run once in the folder. A command goes to the program alone, as the next message. `/compact` lets the program shorten its own conversation. An ACP agent that has no such command starts again from a shortened transcript.
 - **Long conversations**: Each program shortens its conversation by itself before the model's memory is full. Codex from 0.164 and OpenCode from 2.3.1 write the summary while they go on working, so that you do not wait for it. Codex does this only with OpenAI's own models. GoodVibes turns it on there, unless your settings of Codex say something about `features.async_compaction`. In OpenCode it is on unless your settings turn `compaction.background` off.
-- **Rewind**: Claude Code, Codex and OpenCode go back inside their own conversation. What Claude Code wrote into its memory in the part you take back is undone too, unless it was changed since. Muse, Antigravity and ACP agents start again with the messages that are left.
+- **Rewind**: Claude Code, Codex and OpenCode go back inside their own conversation. If you wrote something in OpenCode's own app in the part you take back, that conversation stays as it is and the chat goes on in a copy of it. What Claude Code wrote into its memory in the part you take back is undone too, unless it was changed since. Muse, Antigravity and ACP agents start again with the messages that are left.
 - **Stop**: A program can take some seconds to stop. Until then the button in the web app reads **Stopping…**, and the terminal says the same above the message box. Press it again, or `Esc` in the terminal, to end the program at once; its conversation goes on with your next message. OpenCode and Codex have 10 seconds to end a reply; after that GoodVibes ends the program.
 - **Work that goes on after a reply**: A line above the message box says what a program still does in the background, such as commands, helpers or a server. **Stop** beside it, or `Esc` in the terminal, ends that work. Claude Code learns with your next message what is gone. GoodVibes does not take the work up again by itself.
 - **Replies nobody asked for**: When a helper or a command in the background has ended, a monitor has something to say or a wake-up is due, a program goes on without a message from you. That is a reply of its own in the conversation, with its text, tools, requests, time and cost. Where your message would stand, one line says what it was and how it ended, for example **Helper finished: Look through the tests**. In the web app a long command opens under the line, and a button leads to the helper. A reply about a helper joins the reply that started it.
@@ -208,7 +207,7 @@ Each program is used with one account, and you can set how it is started. In the
   - **Antigravity**: the sign-in method, and the API key or the Google Cloud project and location it needs.
   - **ACP agents**: the command, its arguments, and the way to sign in that is tried first.
 - **When a change counts**: From the next message. A reply that is running is finished as it began.
-- **Models**: You can hide models, put them in another order, mark favourites, which come first in the list, and add a model the program does not list.
+- **Models**: You can hide models, put them in another order, mark favorites, which come first in the list, and add a model the program does not list.
 - **Secret values**: Keys, passwords and the variables you mark as secret are stored encrypted. No screen shows them again; you can replace or delete them. With the 1Password module you can type a reference such as `op://vault/item/field` instead. It is read when the program starts. While 1Password is locked, the program's row says so and **Read again** tries once more.
 - **On and off**: A program that is off answers no conversation. You can also leave it out of a single project. When the program of a conversation is off or cannot start, your message is not sent, and you see why.
 - **Going on in another folder or program**: When you give Claude Code or Codex another folder, or switch a conversation to another program, a new conversation of the program begins, and the newest messages go along as text. **Settings → Harnesses & Routing** sets how much, 16,000 tokens at first. The files you attached to these messages are named in them, so the program can open them; thinking and tool results are not in it. A conversation you hand to another machine goes on there with the account of that machine.

@@ -52,7 +52,7 @@ fn folder() -> PathBuf {
     resolve_v4_home().join("dictation")
 }
 
-fn ms_since_1970(at: SystemTime) -> u64 {
+pub(crate) fn ms_since_1970(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH)
         .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(0))
 }

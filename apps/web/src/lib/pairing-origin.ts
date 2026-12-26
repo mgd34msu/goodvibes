@@ -52,15 +52,23 @@ function defaultRoutePairingBaseUrl(clientOrScope?: PairingScopeInput): string |
   return normalizePairingBaseUrl(asHttp);
 }
 
+/** The one the person entered for this host. */
+function savedPairingOrigin(clientOrScope?: PairingScopeInput): string | undefined {
+  const saved = safeGetLocalStorage(pairingOriginStorageKey(clientOrScope))?.trim();
+  const parsed = saved ? parseSafeDaemonUrl(saved) : undefined;
+  return parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? normalizePairingBaseUrl(parsed) : undefined;
+}
+
+export const isThroughRelay = (client: Pick<GoodVibesClient, 'getActiveRoute'> | null): boolean => client?.getActiveRoute()?.kind === 'relay';
+
+/** Where a browser opens this host. Nothing over the relay until the person entered it, because the relay shows no pages. */
+export function addressForLinks(client: Pick<GoodVibesClient, 'getActiveRoute'> | null): string {
+  return isThroughRelay(client) ? savedPairingOrigin(client) ?? '' : getDefaultPairingOrigin(client);
+}
+
 export function getDefaultPairingOrigin(clientOrScope?: PairingScopeInput): string {
-  const key = pairingOriginStorageKey(clientOrScope);
-  const saved = safeGetLocalStorage(key)?.trim();
-  if (saved) {
-    const parsed = parseSafeDaemonUrl(saved);
-    if (parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
-      return normalizePairingBaseUrl(parsed);
-    }
-  }
+  const saved = savedPairingOrigin(clientOrScope);
+  if (saved) return saved;
   const routeBase = defaultRoutePairingBaseUrl(clientOrScope);
   if (routeBase) {
     return routeBase;

@@ -59,7 +59,8 @@ export interface UseDeepLinksParams {
   readonly setPlacesInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<'mcp' | 'phone'> | undefined>>;
   readonly setWorkInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<WorkSubTab> | undefined>>;
   readonly setFocusApprovalId: Dispatch<SetStateAction<string | undefined>>;
-  readonly onSwitchHost?: ((hostId: string) => void) | undefined;
+  /** Answers whether the window is on that host now. */
+  readonly onSwitchHost: (hostId: string) => Promise<boolean>;
   readonly onSelectPluginPage?: ((panelKey: string | undefined) => void) | undefined;
   readonly openInspector: (tab?: InspectorTab) => void;
   readonly openSettingsTab: (tab?: SettingsSection) => void;
@@ -120,13 +121,24 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
         const slashIdx = tail.indexOf('/');
         const hostId = (slashIdx >= 0 ? tail.slice(0, slashIdx) : tail).trim();
         const subroute = (slashIdx >= 0 ? tail.slice(slashIdx + 1) : '').replace(/^\/+/, '').trim();
-        if (hostId) {
-          onSwitchHost?.(hostId);
-        }
-        if (subroute && !subroute.startsWith('host/')) {
+        if (!hostId) return;
+        const setHash = (from: string, to: string): void => {
+          if (normalizeDeepLinkPath(window.location.hash) !== from) return;
+          try {
+            window.history.replaceState(null, '', to);
+          } catch {
+            // Restricted history API
+          }
+        };
+        // Loaded again later, the page stays on the host it is on by then
+        setHash(stripped, '#/chat');
+        // What the link shows is on that host and nowhere else
+        void onSwitchHost(hostId).then((isThere) => {
+          if (!isThere || !subroute || subroute.startsWith('host/')) return;
           const nextHash = queryStr ? `#/${subroute}?${queryStr}` : `#/${subroute}`;
           applyDeepLinkHash(nextHash, opts);
-        }
+          if (!subroute.startsWith('session/')) setHash('chat', `#/${subroute}`);
+        });
         return;
       }
       if (clean === 'settings') {

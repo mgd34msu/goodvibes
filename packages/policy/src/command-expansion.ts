@@ -6,7 +6,7 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute } from 'node:path';
-import { assertWithinWorkspace, isWindowsStylePath, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, BROWSER_FOLDERS, isWindowsStylePath, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import { extractRawInputPaths, normalizeCandidatePath } from './product-reach.ts';
 import {
@@ -425,6 +425,21 @@ export const DESTRUCTIVE_COMMAND_PATTERNS: ReadonlyArray<{ readonly test: (s: st
   },
 ];
 
+/** The folders of browsers that the sandbox closes to commands, as they are named in a command or a path. */
+function browserFolders(): RegExp {
+  const byFolder = new Map<string, string[]>();
+  for (const path of BROWSER_FOLDERS) {
+    const folder = path.slice(0, path.lastIndexOf('/') + 1);
+    byFolder.set(folder, [...(byFolder.get(folder) ?? []), path.slice(folder.length)]);
+  }
+  const names = [...byFolder].map(([folder, inside]) => {
+    const any = `${folder}(?:${inside.join('|')})`.replaceAll('.', '\\.');
+    // A project can have a folder of this name too. Only in the home folder does it hold the data of programs.
+    return folder === 'snap/' ? `(?:~|\\$HOME|\\$\\{HOME\\}|/root|/home/[^/\\s]+)/${any}|${any}/(?:common|current|x?\\d+)` : any;
+  });
+  return new RegExp(`(?:^|[\\s/"'=<>(\`;|&:])(?:${names.join('|')})(?:/|$|[\\s"';|&><)\`*?[\\]{}])`, 'i');
+}
+
 const SENSITIVE_PATH_PATTERNS: ReadonlyArray<RegExp> = [
   /(?:^|[\s/"'=<>(`;|&:])\.ssh(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])\.aws(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
@@ -448,7 +463,8 @@ const SENSITIVE_PATH_PATTERNS: ReadonlyArray<RegExp> = [
   /(?:^|[\s/"'=<>(`;|&:])\.yarnrc(?:\.yml)?(?=$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])\.local\/share\/fish\/fish_history(?=$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])\.(?:npmrc|netrc|pgpass|pypirc|git-credentials|bash_history|zsh_history|python_history|node_repl_history|psql_history|mysql_history)(?=$|[\s"';|&><)`*?[\]{}])/i,
-  /(?:^|[\s/"'=<>(`;|&:])(?:Library\/(?:Keychains|Cookies|Messages|Mail|Safari)|Library\/Application Support\/(?:Google\/Chrome|Chromium|BraveSoftware|Firefox)|\.(?:config|cache)\/(?:google-chrome|chromium|BraveSoftware|microsoft-edge)|\.(?:cache\/)?mozilla|Google\/Chrome|BraveSoftware|Mozilla\/Firefox)(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
+  /(?:^|[\s/"'=<>(`;|&:])(?:Library\/(?:Keychains|Cookies|Messages|Mail)|Google\/Chrome|BraveSoftware|Mozilla\/Firefox)(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
+  browserFolders(),
   /(?:^|[\s/"'=<>(`;|&:])\/etc\/(?:shadow|master\.passwd)(?=$|[\s"';|&><)`*?[\]{}])/i,
   /(?:^|[\s/"'=<>(`;|&:])(?:goodvibes\.db|decisions\.db|daemon\.json|secrets\.enc|secrets\.key|backups)(?:\/|$|[\s"';|&><)`*?[\]{}])/i,
   /\.(?:pem|key|p12|pfx|gvbackup)(?=$|[\s"';|&><)`*?[\]{}])/i,

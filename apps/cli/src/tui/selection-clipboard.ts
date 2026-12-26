@@ -6,7 +6,7 @@ import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { CopySource, Line, TerminalBuffer } from './cell-grid.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { getDisplayWidth } from './width.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * In-TUI mouse & keyboard text selection (chrome-stripped, soft-wrap-rejoining),
@@ -517,7 +517,7 @@ export class BookmarkStore {
       this.save(data);
       return { bookmarked: false };
     }
-    const safeLabel = sanitizeDisplayText(label).slice(0, 120);
+    const safeLabel = firstChars(sanitizeDisplayText(label), 120);
     const rec: BookmarkRecord = { key, label: safeLabel, createdAt: new Date().toISOString() };
     data.items.unshift(rec);
     this.save(data);
@@ -545,13 +545,13 @@ export class BookmarkStore {
         const existing = data.items[idx]!;
         data.items[idx] = {
           ...existing,
-          label: sanitizeDisplayText(existing.label).slice(0, 120),
+          label: firstChars(sanitizeDisplayText(existing.label), 120),
           savedPath: outPath,
         };
       } else {
         data.items.unshift({
           key,
-          label: sanitizeDisplayText(rawContent.trim().split('\n', 1)[0] ?? '').slice(0, 80) || key,
+          label: firstChars(sanitizeDisplayText(rawContent.trim().split('\n', 1)[0] ?? ''), 80) || key,
           savedPath: outPath,
           createdAt: new Date().toISOString(),
         });

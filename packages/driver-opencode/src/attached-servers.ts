@@ -6,7 +6,7 @@ import { unrefTimer } from '@goodvibes/contracts';
 import { doneOrAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { readData } from './event-stream.ts';
 import { discardBody } from './session-controls.ts';
-import { withinConnectLimit, type ServerList } from './session-servers.ts';
+import { untilOffered, withinConnectLimit, type ServerList } from './session-servers.ts';
 
 const FIRST_WAIT_MS = 500;
 const LONGEST_WAIT_MS = 10_000;
@@ -74,7 +74,7 @@ class AttachedServer {
       const wasTaken = this.isTaken;
       this.isTaken = false;
       this.settling.resolve(reason || `the connection was closed (${code})`);
-      // One that OpenCode never took, such as an OpenCode before 2.2, is not tried again by itself.
+      // One that OpenCode never took, such as an OpenCode before 2.1.4, is not tried again by itself.
       if (this.isClosed || !wasTaken) return;
       this.reconnect();
     };
@@ -134,27 +134,31 @@ export class AttachedServers {
 
   /** The names of those OpenCode took. Their names have to be ones it takes. */
   async open(specs: readonly DriverMcpServerSpec[], signal?: AbortSignal): Promise<readonly string[]> {
-    const added = specs.filter(({ url }) => url !== undefined).map((spec) => new AttachedServer(this.list, spec));
-    this.servers.push(...added);
-    const all = Promise.all(added.map(async (server) => {
-      const problem = await server.attach();
-      if (problem !== undefined) console.warn(`[goodvibes] OpenCode did not take the MCP server "${server.spec.id}": ${problem}`);
-    }));
-    await doneOrAborted(all, withinConnectLimit(signal));
-    return added.filter(({ isTaken }) => isTaken).map(({ spec }) => spec.id);
+    const tried = specs.filter(({ url }) => url !== undefined).map((spec) => this.of(spec));
+    await doneOrAborted(Promise.all(tried.map((server) => server.attach())), withinConnectLimit(signal));
+    const taken = tried.filter(({ isTaken }) => isTaken).map(({ spec }) => spec.id);
+    await untilOffered(this.list, taken, signal);
+    return taken;
   }
 
   /** Before each message, those that were taken are there again. */
-  async ensure(names: readonly string[]): Promise<void> {
-    const all = Promise.all(this.servers.map((server) => (names.includes(server.spec.id) ? server.attach() : undefined)));
-    await doneOrAborted(all, withinConnectLimit());
-  }
-
-  has(name: string): boolean {
-    return this.servers.some(({ spec }) => spec.id === name);
+  async ensure(names: readonly string[], signal: AbortSignal): Promise<void> {
+    const gone = this.servers.filter(({ isTaken, spec }) => !isTaken && names.includes(spec.id));
+    if (gone.length === 0) return;
+    await doneOrAborted(Promise.all(gone.map((server) => server.attach())), withinConnectLimit(signal));
+    await untilOffered(this.list, gone.filter(({ isTaken }) => isTaken).map(({ spec }) => spec.id), signal);
   }
 
   close(): void {
     for (const server of this.servers) server.close();
+  }
+
+  /** One that OpenCode did not take before is tried again. */
+  private of(spec: DriverMcpServerSpec): AttachedServer {
+    const known = this.servers.find((server) => server.spec.id === spec.id);
+    if (known) return known;
+    const server = new AttachedServer(this.list, spec);
+    this.servers.push(server);
+    return server;
   }
 }

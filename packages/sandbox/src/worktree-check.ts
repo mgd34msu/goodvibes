@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, type Stats, unlinkSync, writeFileSync } from 'node:fs';
-import { freemem } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
 import { MEMORY_SHARE } from './git-settings.ts';
 import { FolderRights, isRefused, openForOwner, removeAllSync } from './rights.ts';
@@ -118,7 +118,7 @@ function textOf(path: string, longest = MORE_BYTES): Text | undefined {
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.size > longest || (st.size > MORE_BYTES && st.size > freemem() / MEMORY_SHARE)) return unread;
+    if (!st.isFile() || st.size > longest || (st.size > MORE_BYTES && st.size > freeMemory() / MEMORY_SHARE)) return unread;
     return readStart(fd, st.size).toString('latin1');
   } catch {
     return unread;

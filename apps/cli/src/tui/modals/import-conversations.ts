@@ -146,6 +146,7 @@ export function buildImportModal(input: {
         muted: row.isFolderGone === true && !row.sessionId,
         selected: idx === at,
         hitId: `import:${row.key}`,
+        of: row.key,
       };
     }),
   ];

@@ -200,13 +200,3 @@ where
     }
     fallback
 }
-
-pub(crate) fn extract_host_id_from_hash_route(hash_route: &str) -> Option<&str> {
-    let tail = hash_route.strip_prefix("#/host/")?;
-    let host_id = tail.split('/').next()?;
-    if is_valid_safe_host_id(host_id) {
-        Some(host_id)
-    } else {
-        None
-    }
-}

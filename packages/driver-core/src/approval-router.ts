@@ -1,4 +1,4 @@
-import type { RiskClass } from '@goodvibes/contracts';
+import { firstChars, type RiskClass } from '@goodvibes/contracts';
 import { extractCommandCandidatesFromRawInput } from '@goodvibes/policy';
 
 /** What a program's approval request says about the call: the commands, paths and risk in it. */
@@ -30,7 +30,7 @@ function hasNonEmptyStringField(obj: Readonly<Record<string, unknown>>, key: str
 /**
  * Built-in GoodVibes `riskClass: 'exec'` tools whose executable payload is a structured
  * non-shell schema (QuickJS/Python code, REPL expression, subagent prompt, workflow ID,
- * or `bg_exec` inspection/stop actions) rather than a shell `command` string.
+ * or `bg_exec` and `ssh_exec` inspection/stop actions) rather than a shell `command` string.
  * External shell wrappers and unknown `exec` tools remain strictly bound to command verification.
  */
 function isVerifiedNonShellExecTool(
@@ -53,7 +53,8 @@ function isVerifiedNonShellExecTool(
     }
     case 'delegate':
       return hasNonEmptyStringField(rawInput, 'prompt');
-    case 'bg_exec': {
+    case 'bg_exec':
+    case 'ssh_exec': {
       const action = rawInput['action'];
       return action === 'list' || action === 'output' || action === 'stop';
     }
@@ -821,7 +822,7 @@ export function parsePatchTargetPaths(
       if (tabIdx !== -1) {
         const afterTab = candidateField.slice(tabIdx + 1);
         if (!isSafeDiffHeaderTabMetadata(afterTab)) {
-          unverifiableReason ??= `Suspicious tab-delimited suffix in patch header "${candidateField.slice(0, 80)}"`;
+          unverifiableReason ??= `Suspicious tab-delimited suffix in patch header "${firstChars(candidateField, 80)}"`;
           // Still inspect the post-tab segment so product-reach probes see smuggled paths
           const trimmedAfter = afterTab.trim();
           if (trimmedAfter) pushPath(trimmedAfter);
@@ -835,7 +836,7 @@ export function parsePatchTargetPaths(
       return 'error';
     }
     if (/[\x00-\x1f\x7f]/.test(candidateField)) {
-      unverifiableReason ??= `Control character in patch header path "${candidateField.slice(0, 80)}"`;
+      unverifiableReason ??= `Control character in patch header path "${firstChars(candidateField, 80)}"`;
       for (const seg of candidateField.split(/[\x00-\x1f\x7f]+/)) {
         const st = seg.trim();
         if (st && st !== '/dev/null') pushPath(st);
@@ -847,10 +848,10 @@ export function parsePatchTargetPaths(
 
     const { decoded, wasQuotedOrEscaped } = decodePatchHeaderPath(candidateField);
     if (wasQuotedOrEscaped) {
-      unverifiableReason ??= `Quoted or escaped path "${candidateField.slice(0, 80)}" in patch header`;
+      unverifiableReason ??= `Quoted or escaped path "${firstChars(candidateField, 80)}" in patch header`;
     }
     if (/[\x00-\x1f\x7f]/.test(decoded)) {
-      unverifiableReason ??= `Control character in decoded patch header path "${candidateField.slice(0, 80)}"`;
+      unverifiableReason ??= `Control character in decoded patch header path "${firstChars(candidateField, 80)}"`;
     }
 
     const strippedTs = allowDiffMeta ? stripStrictDiffTimestamp(decoded) : decoded.trim();
@@ -865,7 +866,7 @@ export function parsePatchTargetPaths(
         ? candidate.startsWith('a/') || candidate.startsWith('b/')
         : Boolean(stripPrefix && candidate.startsWith(stripPrefix));
     if (/\s/.test(strippedTs) && /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(strippedTs)) {
-      unverifiableReason ??= `Ambiguous whitespace traversal "${strippedTs.slice(0, 80)}" in patch header`;
+      unverifiableReason ??= `Ambiguous whitespace traversal "${firstChars(strippedTs, 80)}" in patch header`;
       const firstTok = strippedTs.split(/\s+/)[0]?.trim();
       if (firstTok) {
         if (matchesStripPrefix(firstTok)) {
@@ -980,7 +981,7 @@ export function parsePatchTargetPaths(
         recordTarget(`a/${diffGitMatch[1]!}`, { stripPrefix: 'a/', allowDiffMeta: false, allowDevNull: false });
         recordTarget(`b/${diffGitMatch[2]!}`, { stripPrefix: 'b/', allowDiffMeta: false, allowDevNull: false });
       } else {
-        unverifiableReason ??= `Unverifiable or quoted "diff --git" header "${line.slice(0, 80)}"`;
+        unverifiableReason ??= `Unverifiable or quoted "diff --git" header "${firstChars(line, 80)}"`;
         const tokens = splitDiffGitTokens(rest);
         if (tokens[0]) recordTarget(tokens[0], { stripPrefix: 'a/', allowDiffMeta: false, allowDevNull: false });
         if (tokens[1]) recordTarget(tokens[1], { stripPrefix: 'b/', allowDiffMeta: false, allowDevNull: false });

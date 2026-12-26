@@ -1,9 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import type { EventSink } from '@goodvibes/kernel';
-import {
-  isLoopbackPeerSameOwner,
-  type LoopbackPeerOwnerOptions,
-} from '@goodvibes/sandbox';
+import { isUsersConnection, ownLoopbackPeerSockets } from '@goodvibes/sandbox';
 import {
   FORWARDING_HEADERS,
   hasRelayedHeader,
@@ -11,6 +7,7 @@ import {
   isLoopbackHostName,
   type WsData,
 } from '../auth-principals.ts';
+import type { DaemonContext } from '../daemon-context.ts';
 
 export const LOCAL_BOOTSTRAP_HEADER = 'x-goodvibes-local-bootstrap';
 export const LOCAL_BOOTSTRAP_META_NAME = 'gv-local-bootstrap';
@@ -22,41 +19,11 @@ export interface HttpRequestContext {
   readonly upgradeWs?: ((r: Request, opts: { readonly headers?: Record<string, string> | undefined; readonly data: WsData }) => boolean) | undefined;
 }
 
-export interface LoopbackPeerSameUidOptions extends LoopbackPeerOwnerOptions {
-  /** Legacy alias for `currentUid` preserved for daemon test compatibility. */
-  readonly myUid?: number | undefined;
-}
-
 export function constantTimeEqualUtf8(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
-}
-
-/**
- * Synchronously verify via `@goodvibes/sandbox`'s native peer-owner check
- * (Linux/WSL2 `/proc/net/tcp*`, macOS `libSystem.B.dylib`)
- * that an incoming loopback TCP connection belongs to the same OS user/owner as the daemon
- * process, blocking cross-user local privilege escalation and different-owner port-forwarders.
- *
- * Strictly fail-closed when OS-level verification is unavailable or fails (callers fall back
- * to explicit bearer-token login).
- */
-export function isLoopbackPeerSameUid(
-  remoteAddress: string,
-  remotePort: number | undefined,
-  boundPort: number,
-  opts?: LoopbackPeerSameUidOptions,
-): boolean {
-  const currentUid = opts?.currentUid ?? opts?.myUid;
-  return isLoopbackPeerSameOwner(remoteAddress, remotePort, boundPort, {
-    ...(opts?.platform !== undefined ? { platform: opts.platform } : {}),
-    ...(currentUid !== undefined ? { currentUid } : {}),
-    ...(opts?.readProcFile !== undefined ? { readProcFile: opts.readProcFile } : {}),
-    ...(opts?.byteOrder !== undefined ? { byteOrder: opts.byteOrder } : {}),
-    ...(opts?.darwinSocketProbe !== undefined ? { darwinSocketProbe: opts.darwinSocketProbe } : {}),
-  });
 }
 
 export function injectLocalBootstrapMeta(html: string, bootstrapToken: string): string {
@@ -79,17 +46,21 @@ export function isOwnPageFetch(headers: Headers): boolean {
     && headers.get('sec-fetch-dest') === 'empty';
 }
 
-export function canUseLocalSessionBootstrap(
-  host: string,
-  sink: EventSink,
+/**
+ * Whether this request may sign in as the user without a code or a key: it comes from a browser that the user started on this
+ * computer, not from another account or from anything the service started. The last look goes through all processes, so it comes last.
+ */
+export async function canUseLocalSessionBootstrap(
+  { host, sink, pty, options }: Pick<DaemonContext, 'host' | 'sink' | 'pty' | 'options'>,
   req: Request,
-  httpCtx: HttpRequestContext,
+  { remoteAddress, remotePort, boundPort }: HttpRequestContext,
   isRelayed: boolean,
-): boolean {
+): Promise<boolean> {
   const hasForwardingHeader = FORWARDING_HEADERS.some((h) => req.headers.has(h));
   if (
     !isLoopbackHostName(host)
-    || !isLoopbackAddress(httpCtx.remoteAddress)
+    || !isLoopbackAddress(remoteAddress)
+    || remotePort === undefined
     || hasForwardingHeader
     || isRelayed
     || hasRelayedHeader(req.headers)
@@ -99,5 +70,6 @@ export function canUseLocalSessionBootstrap(
   if (sink.getSetting<boolean>('daemon.localSessionAutoLogin', true) === false) {
     return false;
   }
-  return isLoopbackPeerSameUid(httpCtx.remoteAddress, httpCtx.remotePort, httpCtx.boundPort);
+  if (options.ownRequestsAreUsers === true) return ownLoopbackPeerSockets(remoteAddress, remotePort, boundPort).length > 0;
+  return isUsersConnection({ remoteAddress, remotePort, boundPort, terminals: pty.usersTerminals() });
 }

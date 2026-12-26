@@ -10,7 +10,7 @@ import {
   replyStart,
   type MailOnServer,
 } from '@goodvibes/client-runtime';
-import { fileText } from '@goodvibes/contracts';
+import { fileText, firstChars } from '@goodvibes/contracts';
 import { openWithDesktop } from './full-table.ts';
 import { NEW_MAIL, openDraftDeletion, openMailForm, unsentMail, type MailFormStart } from './mail-form.ts';
 import { openMailboxes } from './mailboxes.ts';
@@ -28,6 +28,7 @@ import {
   type OlderMails,
   type OpenedMail,
 } from './modals/mail.ts';
+import { saysAway } from './modals/notice.ts';
 import { PagedRows, READ_AHEAD } from './paged-rows.ts';
 import { placeToOpen, saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
@@ -140,6 +141,7 @@ export function refreshMails(tui: TuiSessionState, actions: TuiSessionActions): 
   const screen = tui.activeWorkspaceModal;
   if (screen?.kind !== 'mail') return;
   if (screen.older) screen.older.error = undefined;
+  if (saysAway(screen.notice?.text)) screen.notice = undefined;
   void readMails(tui, actions, screen);
 }
 
@@ -286,7 +288,7 @@ function openFile(tui: TuiSessionState, actions: TuiSessionActions, screen: Mail
       scroll: 0,
       shownFile: {
         name: file.filename,
-        text: text.length > MAX_TEXT_CHARS ? `${text.slice(0, MAX_TEXT_CHARS)}\n\n[The file goes on. Save it to read the rest.]` : text,
+        text: text.length > MAX_TEXT_CHARS ? `${firstChars(text, MAX_TEXT_CHARS)}\n\n[The file goes on. Save it to read the rest.]` : text,
       },
     };
     screen.notice = undefined;
@@ -305,7 +307,7 @@ function handleOpenedKey(tui: TuiSessionState, actions: TuiSessionActions, scree
     else openDraftDeletion(tui, actions.renderNow, opened.mail, backToMails(tui, actions, screen, () => { screen.opened = undefined; }));
     return;
   }
-  if (ev.char === 's' && !ev.ctrl && !ev.alt && row?.does === 'open') {
+  if (ev.char === 's' && !ev.ctrl && !ev.alt && row?.does === 'open' && !row.file.link) {
     const { file } = row;
     void withFile(tui, actions, screen, file, async (read) => {
       const path = await saveToDownloads(file.filename, await read());

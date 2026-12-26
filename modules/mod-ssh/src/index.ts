@@ -4,15 +4,18 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
+import type { SshRun, SshRunOutput } from '@goodvibes/contracts/ssh-runs';
 import {
   assertNotGoodVibesProductHome,
-  ensurePrivateSafeTmpCwd,
   isCloudMetadataHost,
   resolveSafeServiceDestination,
-  runContained,
+  sessionFolder,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
+import { SshCommands, type SshRunner, type SshTarget } from './commands.ts';
+
+export type { SshRunner } from './commands.ts';
 
 export interface SshHostProfile {
   readonly id: string;
@@ -31,19 +34,20 @@ export interface SshExecResult {
   readonly stderr: string;
   readonly timedOut?: boolean | undefined;
   readonly truncated?: boolean | undefined;
+  /** The id by which `ssh.output` gives all of the output, until GoodVibes ends. */
+  readonly runId: string;
+  /** How it ended, as a sentence. */
+  readonly ending: string;
 }
 
-export type SshRunner = (
-  args: readonly string[],
-  timeoutMs: number,
-  signal?: AbortSignal,
-) => Promise<{
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly timedOut?: boolean | undefined;
-  readonly truncated?: boolean | undefined;
-}>;
+export interface SshCommandInput {
+  readonly hostId: string;
+  readonly command: string;
+  /** Without one, it runs until it is done or stopped. */
+  readonly timeoutMs?: number | undefined;
+  readonly acceptNewHostKey?: boolean | undefined;
+  readonly sessionId?: string | undefined;
+}
 
 export interface SshExposurePort {
   record(sessionId: string, source: string, detail?: string): void;
@@ -61,7 +65,22 @@ export interface SshServiceOptions {
   readonly taintLedger?: SshTaintLedgerPort | undefined;
   readonly homeDir?: string | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  /** For the outputs of commands. */
+  readonly dataDir?: string | undefined;
+  /** Each time a command begins, ends or goes from the list. */
+  readonly onRuns?: ((areRunning: boolean) => void) | undefined;
 }
+
+/** What `ssh.exec` shows of each stream when it waits for the end. */
+const SHOWN_OF_EACH = 512 * 1024;
+const LONGEST_TIMER_MS = 2_147_483_647;
+/** So long `ssh.output` waits for something new, before it is asked again. */
+const LONGEST_WAIT_MS = 20_000;
+
+/** As long as a program's argument can be. */
+const commandSchema = z.string().trim().min(1).max(120_000);
+
+const stateOf = ({ state, ending = 'ended' }: SshRun): string => (state === 'ended' ? ending : state);
 
 const SAFE_HOST_RE = /^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,252}|:[A-Fa-f0-9:.]{1,44})$/;
 const SAFE_USER_RE = /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/;
@@ -114,18 +133,6 @@ async function resolveSafeSshTarget(
     return { connectHosts: uniqueAddrs };
   }
   return { connectHosts: uniqueAddrs, hostKeyAlias: normalizedHost };
-}
-
-const SSH_CONNECT_FALLBACK_ERR_RE = /(?:Connection refused|Network is unreachable|No route to host|Connection timed out|Operation timed out|Address family not supported|Can(?:not|'t) assign requested address)/i;
-
-function isRetryableSshConnectFailure(res: {
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}): boolean {
-  return res.exitCode === 255
-    && res.stdout.length === 0
-    && SSH_CONNECT_FALLBACK_ERR_RE.test(res.stderr);
 }
 
 function validateSshUser(raw: string): string {
@@ -229,8 +236,7 @@ function validateIdentityFile(raw: string, homeDir?: string): string {
 
 export class SshService {
   private disposed = false;
-  private readonly activeControllers = new Set<AbortController>();
-  private readonly runner: SshRunner;
+  readonly commands: SshCommands;
   private readonly isDefaultRunner: boolean;
 
   constructor(
@@ -239,21 +245,7 @@ export class SshService {
     private readonly options?: SshServiceOptions,
   ) {
     this.isDefaultRunner = runner === undefined;
-    this.runner = runner ?? (async (args, timeoutMs, signal) => {
-      const res = await runContained(['ssh', ...args], {
-        cwd: ensurePrivateSafeTmpCwd('goodvibes-ssh'),
-        timeoutMs,
-        longOutput: { shown: 512 * 1024 },
-        ...(signal ? { signal } : {}),
-      });
-      return {
-        exitCode: res.exitCode,
-        stdout: res.stdout,
-        stderr: res.stderr,
-        timedOut: res.timedOut,
-        truncated: res.truncated,
-      };
-    });
+    this.commands = new SshCommands(runner, () => options?.onRuns?.(this.commands.areRunning));
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_ssh_hosts (
         id TEXT PRIMARY KEY,
@@ -334,12 +326,11 @@ export class SshService {
     return undefined;
   }
 
-  dispose(): void {
+  /** Ends the commands that still run. */
+  async dispose(): Promise<void> {
     this.disposed = true;
-    for (const controller of this.activeControllers) {
-      controller.abort(new Error('SSH service disposed'));
-    }
-    this.activeControllers.clear();
+    await this.commands.dispose();
+    this.options?.onRuns?.(false);
   }
 
   upsertHost(input: {
@@ -409,19 +400,37 @@ export class SshService {
     return this.db.query('DELETE FROM mod_ssh_hosts WHERE id = ?').run(id).changes > 0;
   }
 
-  async exec(input: {
-    readonly hostId: string;
-    readonly command: string;
-    readonly timeoutMs?: number | undefined;
-    readonly acceptNewHostKey?: boolean | undefined;
-    readonly sessionId?: string | undefined;
-  }): Promise<SshExecResult> {
+  /** Runs a command until it is done, or until `signal` stops it. */
+  async exec(input: SshCommandInput, signal?: AbortSignal): Promise<SshExecResult> {
+    const { id, hostId, sessionId } = await this.start(input, SHOWN_OF_EACH);
+    const stop = (): void => void this.commands.stop(id).catch(() => {});
+    if (signal?.aborted) stop();
+    else signal?.addEventListener('abort', stop, { once: true });
+    const { exitCode, ending = '' } = await this.commands.ended(id).finally(() => signal?.removeEventListener('abort', stop));
     this.assertNotDisposed();
-    const cleanSessionId = this.assertAllowed('ssh.exec', input.sessionId);
+    const result = this.commands.resultOf(id, `All of it can be read with ssh.output and the id ${id}`);
+    // For callers that show only the output: why there is no exit code of the command
+    const stderr = result.stderr || (exitCode === undefined ? ending : '');
+    this.remember(id, [result.stdout, stderr].filter(Boolean).join('\n'), sessionId);
+    return { hostId, ...result, stderr, runId: id, ending };
+  }
+
+  /** What a conversation has read of an output. */
+  remember(id: string, text: string, sessionId: string | undefined): void {
+    if (!sessionId || !text || (this.hasSessionVerifier() && !this.isVerifiedSession(sessionId))) return;
+    const origin = this.commands.originOf(id);
+    this.options?.exposure?.record(sessionId, 'ssh', origin);
+    this.options?.taintLedger?.recordRead(sessionId, 'ssh', origin, text);
+  }
+
+  /** Starts a command, which runs until it is done or stopped. */
+  async start(input: SshCommandInput, shownOfEach?: number): Promise<SshRun> {
+    this.assertNotDisposed();
+    const sessionId = this.assertAllowed('ssh.exec', input.sessionId);
     const r = this.db.query<
-      { id: string; host: string; port: number; username: string; identity_file: string | null },
+      { id: string; label: string; host: string; port: number; username: string; identity_file: string | null },
       [string]
-    >('SELECT id, host, port, username, identity_file FROM mod_ssh_hosts WHERE id = ?').get(input.hostId);
+    >('SELECT id, label, host, port, username, identity_file FROM mod_ssh_hosts WHERE id = ?').get(input.hostId);
     if (!r) throw new Error(`Unknown SSH host: ${input.hostId}`);
     if (/[\0]/.test(input.command) || !input.command.trim()) {
       throw new Error('SSH command cannot be empty or contain NUL bytes');
@@ -432,8 +441,6 @@ export class SshService {
       throw new Error(`Invalid persisted SSH port: ${r.port}`);
     }
     const identityFile = r.identity_file !== null ? validateIdentityFile(r.identity_file, this.options?.homeDir) : undefined;
-    const rawTimeoutMs = input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) ? input.timeoutMs : 30_000;
-    const timeoutMs = Math.max(1_000, Math.min(120_000, Math.floor(rawTimeoutMs)));
     const hostKeyChecking = input.acceptNewHostKey === true ? 'accept-new' : 'yes';
 
     // Fail-closed DNS resolution & IP pinning whenever executing real `ssh` or when a custom dnsLookupFn is provided.
@@ -448,17 +455,13 @@ export class SshService {
       hostKeyAlias = resolved.hostKeyAlias;
     }
 
-    const baseArgs: string[] = [
+    const options: string[] = [
       '-F', '/dev/null',
       '-T',
-      '-n',
       '-o', 'BatchMode=yes',
-      '-o', 'ConnectTimeout=10',
       '-o', `StrictHostKeyChecking=${hostKeyChecking}`,
       '-o', 'UpdateHostKeys=no',
       '-o', 'CanonicalizeHostname=no',
-      '-o', 'ControlMaster=no',
-      '-o', 'ControlPath=none',
       '-o', 'IdentitiesOnly=yes',
       '-o', 'PermitLocalCommand=no',
       '-o', 'ClearAllForwardings=yes',
@@ -467,59 +470,29 @@ export class SshService {
       '-p', String(r.port),
     ];
     if (hostKeyAlias !== undefined) {
-      baseArgs.push('-o', `HostKeyAlias=${hostKeyAlias}`);
+      options.push('-o', `HostKeyAlias=${hostKeyAlias}`);
     }
     if (identityFile) {
-      baseArgs.push('-i', identityFile);
+      options.push('-i', identityFile);
     }
-    const controller = new AbortController();
-    this.activeControllers.add(controller);
-    const deadlineMs = Date.now() + timeoutMs;
-    let res: {
-      readonly exitCode: number;
-      readonly stdout: string;
-      readonly stderr: string;
-      readonly timedOut?: boolean | undefined;
-      readonly truncated?: boolean | undefined;
-    } | undefined;
-    try {
-      for (let i = 0; i < targetHosts.length; i += 1) {
-        if (this.disposed || controller.signal.aborted) {
-          throw new Error('SSH service disposed');
-        }
-        const remainingMs = Math.max(1_000, deadlineMs - Date.now());
-        // `--` stops OpenSSH option parsing before target and remote command
-        const attemptArgs = [...baseArgs, '--', `${username}@${targetHosts[i]!}`, input.command];
-        res = await this.runner(attemptArgs, remainingMs, controller.signal);
-        if (this.disposed || controller.signal.aborted) {
-          throw new Error('SSH service disposed');
-        }
-        const hasMore = i + 1 < targetHosts.length;
-        if (!hasMore || !isRetryableSshConnectFailure(res) || Date.now() >= deadlineMs) {
-          break;
-        }
-      }
-    } finally {
-      this.activeControllers.delete(controller);
-    }
-    if (this.disposed || controller.signal.aborted || !res) {
-      throw new Error('SSH service disposed');
-    }
-    const { stdout, stderr } = res;
-    const combinedOutput = [stdout, stderr].filter(Boolean).join('\n');
-    if (cleanSessionId && combinedOutput && (!this.hasSessionVerifier() || this.isVerifiedSession(cleanSessionId))) {
-      const origin = `ssh:${r.id}:${username}@${host}:${r.port}`;
-      this.options?.exposure?.record(cleanSessionId, 'ssh', origin);
-      this.options?.taintLedger?.recordRead(cleanSessionId, 'ssh', origin, combinedOutput);
-    }
-    return {
+    const target: SshTarget = {
       hostId: r.id,
-      exitCode: res.exitCode,
-      stdout,
-      stderr,
-      ...(res.timedOut !== undefined ? { timedOut: res.timedOut } : {}),
-      ...(res.truncated !== undefined ? { truncated: res.truncated } : {}),
+      host: r.label,
+      origin: `ssh:${r.id}:${username}@${host}:${r.port}`,
+      username,
+      addresses: targetHosts,
+      options,
     };
+    const { dataDir } = this.options ?? {};
+    // The commands and tools of the conversation can read what is in there. Without one, it goes with the next start.
+    const folder = dataDir === undefined ? undefined : sessionFolder(sessionId ?? 'no-session', dataDir);
+    const { timeoutMs } = input;
+    return this.commands.start(target, input.command, {
+      sessionId,
+      folder: folder && join(folder, 'tmp'),
+      timeoutMs: timeoutMs !== undefined && Number.isFinite(timeoutMs) ? Math.max(1_000, Math.min(LONGEST_TIMER_MS, Math.floor(timeoutMs))) : undefined,
+      shownOfEach,
+    });
   }
 }
 
@@ -538,7 +511,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
       version: '4.4.0',
       kind: 'tool-pack',
       description: 'Registry and contained command runner for remote SSH hosts with strict option-injection protection',
-      capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec'],
+      capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec', 'ssh.runs', 'ssh.output', 'ssh.stop', 'ssh.forget'],
     },
     setup(ctx) {
       disposed = false;
@@ -617,17 +590,127 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
       ctx.registerRpc({
         method: 'ssh.exec',
         riskClass: 'exec',
-        description: 'Execute a command on a registered SSH host via contained ssh',
+        description: 'Run a command on a registered SSH host until it is done, or with wait: false start it and follow it with ssh.output',
         inputSchema: z.object({
           hostId: z.string().min(1),
-          command: z.string().trim().min(1).max(8192),
-          timeoutMs: z.number().int().min(1000).max(120000).optional(),
+          command: commandSchema,
+          timeoutMs: z.number().int().min(1000).max(LONGEST_TIMER_MS).optional(),
           acceptNewHostKey: z.boolean().optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
+          wait: z.boolean().optional(),
         }),
-        handler: async (p) => {
-          const sid = assertOwnerSession('ssh.exec', p.sessionId);
-          return assertActive().exec({ ...p, ...(sid !== undefined ? { sessionId: sid } : {}) });
+        handler: async ({ wait = true, ...p }, call): Promise<SshExecResult | { readonly run: SshRun }> => {
+          const sessionId = assertOwnerSession('ssh.exec', p.sessionId);
+          const active = assertActive();
+          return wait ? active.exec({ ...p, sessionId }, call?.signal) : { run: await active.start({ ...p, sessionId }) };
+        },
+      });
+      const runSchema = z.object({ runId: z.string().min(1).max(64), sessionId: z.string().trim().min(1).max(256).optional() });
+      /** The command, if the conversation that asks may know of it: only of its own. Without a conversation it is the person. */
+      const runFor = (method: string, { runId, sessionId }: z.infer<typeof runSchema>): SshRun => {
+        const caller = assertOwnerSession(method, sessionId);
+        const run = assertActive().commands.get(runId);
+        if (caller !== undefined && run.sessionId !== caller) throw new Error(`Refused ${method}: ${runId} belongs to another conversation.`);
+        return run;
+      };
+      ctx.registerRpc({
+        method: 'ssh.runs',
+        riskClass: 'read',
+        description: 'List the commands on SSH hosts that run or have ended since GoodVibes started',
+        inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
+        handler: async (p): Promise<{ readonly runs: readonly SshRun[] }> => {
+          const caller = assertOwnerSession('ssh.runs', p?.sessionId);
+          return { runs: assertActive().commands.list(caller) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'ssh.output',
+        riskClass: 'read',
+        description: 'Read what a command on an SSH host has written, from a byte on or the last bytes, and wait up to waitMs for more',
+        inputSchema: runSchema.extend({ from: z.number().int().optional(), waitMs: z.number().int().min(0).max(LONGEST_WAIT_MS).optional() }),
+        handler: async ({ from = 0, waitMs = 0, ...p }, call): Promise<SshRunOutput> => {
+          const { id } = runFor('ssh.output', p);
+          const active = assertActive();
+          const part = await active.commands.read(id, from, waitMs, call?.signal);
+          const reader = assertOwnerSession('ssh.output', p.sessionId);
+          if (reader) active.remember(id, Buffer.concat(part.pieces.map(({ base64 }) => Buffer.from(base64, 'base64'))).toString('utf8'), reader);
+          return part;
+        },
+      });
+      ctx.registerRpc({
+        method: 'ssh.stop',
+        riskClass: 'exec',
+        description: 'End a command on an SSH host with everything it has started there',
+        inputSchema: runSchema,
+        handler: async (p): Promise<{ readonly run: SshRun }> => ({ run: await assertActive().commands.stop(runFor('ssh.stop', p).id) }),
+      });
+      ctx.registerRpc({
+        method: 'ssh.forget',
+        riskClass: 'write',
+        description: 'Take a command that has ended out of the list, with its output',
+        inputSchema: runSchema,
+        handler: async (p): Promise<{ readonly forgotten: true }> => {
+          assertActive().commands.forget(runFor('ssh.forget', p).id);
+          return { forgotten: true };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'ssh_exec',
+        description: 'Run a command on a registered SSH host (ssh_hosts lists them). action="run" waits until it is done, however long that takes. "start" lets it run on by itself, for servers and other things that don\'t end. Then "output" shows what it has written, "list" what runs or has ended, and "stop" ends it with everything it started.',
+        riskClass: 'exec',
+        inputSchema: z.object({
+          action: z.enum(['run', 'start', 'list', 'output', 'stop']).describe('What to do'),
+          hostId: z.string().min(1).optional().describe('The host, for "run" and "start"'),
+          command: commandSchema.optional().describe('The command, for "run" and "start"'),
+          id: z.string().min(1).max(64).optional().describe('Which command, for "output" and "stop"'),
+        }),
+        activityLabel: (input) => {
+          const { action, command = '' } = input as { readonly action?: string; readonly command?: string };
+          const on = 'on an SSH host';
+          if (action === 'list') return `Listing commands ${on}`;
+          if (action === 'output') return `Reading the output of a command ${on}`;
+          if (action === 'stop') return `Stopping a command ${on}`;
+          return `Running ${on}: ${firstChars(command.replace(/\s+/g, ' ').trim(), 120)}`;
+        },
+        execute: async (input, toolCtx) => {
+          const { action, hostId, command, id } = input as {
+            readonly action: 'run' | 'start' | 'list' | 'output' | 'stop';
+            readonly hostId?: string;
+            readonly command?: string;
+            readonly id?: string;
+          };
+          const failed = (output: string) => ({ output, isError: true });
+          try {
+            const sessionId = assertOwnerSession('ssh_exec', toolCtx?.sessionId);
+            const active = assertActive();
+            const { commands } = active;
+            if (action === 'list') {
+              const runs = commands.list(sessionId);
+              return { output: runs.map((run) => `- ${run.id} on ${run.host} [${stateOf(run)}] ${run.command}`).join('\n') || '(no commands)', detail: `${runs.length} commands` };
+            }
+            if (action === 'output' || action === 'stop') {
+              if (!id) return failed(`"${action}" needs the id of the command.`);
+              const run = runFor('ssh_exec', { runId: id, sessionId });
+              const now = action === 'stop' ? await commands.stop(run.id) : run;
+              const text = await commands.textOf(run.id);
+              active.remember(run.id, text, sessionId);
+              return { output: `[${stateOf(now)}]\n${text || '(no output)'}`, detail: stateOf(now) };
+            }
+            if (!hostId || !command) return failed(`"${action}" needs a hostId and a command.`);
+            const { id: runId } = await active.start({ hostId, command, sessionId });
+            if (action === 'start') return { output: `It runs as ${runId}.`, detail: runId };
+            const stop = (): void => void commands.stop(runId).catch(() => {});
+            if (toolCtx?.signal?.aborted) stop();
+            else toolCtx?.signal?.addEventListener('abort', stop, { once: true });
+            const run = await commands.ended(runId).finally(() => toolCtx?.signal?.removeEventListener('abort', stop));
+            const text = await commands.textOf(runId);
+            active.remember(runId, text, sessionId);
+            return run.exitCode === 0
+              ? { output: text || '(no output)', detail: stateOf(run) }
+              : { output: `${text}${text && !text.endsWith('\n') ? '\n' : ''}[${stateOf(run)}]`, detail: stateOf(run), isError: true };
+          } catch (err) {
+            return failed(err instanceof Error ? err.message : String(err));
+          }
         },
       });
       ctx.registerTool?.({
@@ -664,11 +747,12 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         },
       });
     },
-    dispose() {
+    async dispose() {
       disposed = true;
       generation += 1;
-      service?.dispose();
+      const ending = service?.dispose();
       service = null;
+      await ending;
     },
   });
 }

@@ -1,4 +1,4 @@
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 const MAX_SAID_CHARS = 200;
 
@@ -20,7 +20,7 @@ export function describeMcpProgress(params: unknown): string | undefined {
     ? total === 100 || (total === 1 && !Number.isInteger(progress)) ? `${Math.round((progress / total) * 100)}%` : `${numberText(progress)} of ${numberText(total)}`
     : isCounted && !said ? numberText(progress) : '';
   const text = [count, said].filter(Boolean).join(' · ');
-  return text ? text.slice(0, MAX_SAID_CHARS) : undefined;
+  return text ? firstChars(text, MAX_SAID_CHARS) : undefined;
 }
 
 export interface CallProgress {

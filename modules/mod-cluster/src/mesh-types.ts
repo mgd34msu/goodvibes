@@ -43,6 +43,8 @@ export interface InboundAuthDecision {
   readonly rejectionNoticeRaw?: string | undefined;
   /** When true alongside `rejectionNoticeRaw`, immediately close the inbound socket (`1008`) after sending the notice. */
   readonly closeAfterNotice?: boolean | undefined;
+  /** It is who it says, and isn't wanted: nothing more is to come over this connection. */
+  readonly closeNow?: boolean | undefined;
 }
 
 export type InboundPeerAuthenticator = (attempt: InboundAuthAttempt) => InboundAuthDecision;
@@ -223,6 +225,10 @@ export interface ClusterGroupRuntimeOptions {
   readonly clock?: ClusterClock | undefined;
   readonly transport?: ClusterTransport | undefined;
   readonly graceWindowMs?: number | undefined;
+  /** The group, its machines, its settings or anything else that is signed for all of them has changed. */
+  readonly onChanged?: (() => void) | undefined;
+  /** Whether the user has disconnected that machine here. */
+  readonly isDisconnected?: ((nodeId: string) => boolean) | undefined;
 }
 
 export interface ClusterRuntimeTelemetry {

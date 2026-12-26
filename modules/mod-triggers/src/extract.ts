@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
 
 export type TriggerValue =
@@ -41,7 +42,7 @@ const MAX_REGEX_INPUT_CHARS = 65_536;
 
 /** The text the rules read: JSON in its compact form, and never more than `MAX_TRIGGER_PAYLOAD_CHARS`. */
 export function payloadForExtraction(payloadText: string): string {
-  if (payloadText.length > MAX_TRIGGER_PAYLOAD_CHARS) return payloadText.slice(0, MAX_TRIGGER_PAYLOAD_CHARS);
+  if (payloadText.length > MAX_TRIGGER_PAYLOAD_CHARS) return firstChars(payloadText, MAX_TRIGGER_PAYLOAD_CHARS);
   if (/^\s*[{["]/.test(payloadText)) {
     try {
       return JSON.stringify(JSON.parse(payloadText));
@@ -122,7 +123,7 @@ export function toObservation(raw: TriggerValue, at = Date.now()): TriggerObserv
 
 export function storedObservation(observation: TriggerObservation): TriggerObservation {
   if (observation.text.length <= OBSERVATION_SAMPLE_CHARS) return observation;
-  const sample = observation.text.slice(0, OBSERVATION_SAMPLE_CHARS);
+  const sample = firstChars(observation.text, OBSERVATION_SAMPLE_CHARS);
   return {
     at: observation.at,
     value: sample,

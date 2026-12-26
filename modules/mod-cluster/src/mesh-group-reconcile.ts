@@ -284,6 +284,7 @@ export abstract class ClusterGroupReconciliationBase extends ClusterGroupStateBa
       this.lastRejectionReason = `Invalid Ed25519 signature on mesh.auth from "${frame.nodeId}"`;
       return { authenticated: false, consumed: true };
     }
+    if (this.opts.isDisconnected?.(frame.nodeId)) return { authenticated: false, consumed: true, closeNow: true };
     const ackUnsigned = {
       kind: 'mesh.auth.ok' as const,
       groupId: this.material.groupId,

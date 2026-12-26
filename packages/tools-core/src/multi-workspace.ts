@@ -9,8 +9,9 @@ import {
   openInPlace,
   resolvePathThroughSymlinks,
 } from '@goodvibes/sandbox';
+import { firstChars } from '@goodvibes/contracts';
 import { readableFileText } from './file-text.ts';
-import { isSensitiveWorkspaceFilePath, sliceUtf16SafeStart } from './sensitive-files.ts';
+import { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 
 export interface MultiWorkspaceContextLike {
   readonly workspaceRoot: string;
@@ -36,6 +37,15 @@ export interface ResolvedWorkspaceRoots {
   readonly readOnlyRoots: readonly string[];
   readonly extraRwBinds: readonly string[];
   readonly extraRoBinds: readonly string[];
+}
+
+export interface InspectionOptions {
+  /** The path as the agent knows it, for what is said about it. */
+  readonly displayPath?: string | undefined;
+  readonly requireExisting?: boolean | undefined;
+  readonly requireWritable?: boolean | undefined;
+  readonly maxBytes?: number | undefined;
+  readonly actionLabel?: string | undefined;
 }
 
 /** Where a file was found just now, for `openInPlace` and `openOrMakeFolder`. */
@@ -76,7 +86,7 @@ function joinRawRootPath(baseDir: string, rawPath: string): string {
   return `${baseDir}${sep}${rawPath}`;
 }
 
-function canonicalizeRootBestEffort(rawRoot: string, baseDir?: string): string {
+export function canonicalizeRootBestEffort(rawRoot: string, baseDir?: string): string {
   const abs = baseDir ? resolve(baseDir, rawRoot) : resolve(rawRoot);
   const uncollapsed = isAbsolute(rawRoot)
     ? rawRoot
@@ -309,12 +319,7 @@ export function resolveMultiWorkspaceTarget(
 export function inspectWorkspacePathNoSymlinks(
   workspaceRoot: string,
   rawPath: string,
-  opts?: {
-    readonly displayPath?: string | undefined;
-    readonly requireExisting?: boolean | undefined;
-    readonly maxBytes?: number | undefined;
-    readonly actionLabel?: string | undefined;
-  },
+  opts?: Omit<InspectionOptions, 'requireWritable'>,
 ): WorkspacePathInspection {
   const label = opts?.displayPath ?? rawPath;
   const actionLabel = opts?.actionLabel ?? 'access';
@@ -557,13 +562,7 @@ export function inspectWorkspacePathNoSymlinks(
 export function inspectMultiWorkspacePathNoSymlinks(
   ctx: MultiWorkspaceContextLike,
   rawPath: string,
-  opts?: {
-    readonly displayPath?: string | undefined;
-    readonly requireExisting?: boolean | undefined;
-    readonly requireWritable?: boolean | undefined;
-    readonly maxBytes?: number | undefined;
-    readonly actionLabel?: string | undefined;
-  },
+  opts?: InspectionOptions,
 ): WorkspacePathInspection {
   const label = opts?.displayPath ?? rawPath;
   const actionLabel = opts?.actionLabel ?? (opts?.requireWritable ? 'write' : 'access');
@@ -847,7 +846,7 @@ export function expandWorkspaceAtFileMentions(
         warnings.push(`Skipped @${rawRel}: binary file`);
         continue;
       }
-      const content = sliceUtf16SafeStart(readableFileText(windowSlice), maxFileBytes).replace(/<\/file>/gi, '<\\/file>');
+      const content = firstChars(readableFileText(windowSlice), maxFileBytes).replace(/<\/file>/gi, '<\\/file>');
       const safePath = rawRel.replace(/"/g, '&quot;');
       blocks.push(`<file path="${safePath}"${truncated ? ' truncated="true"' : ''}>\n${content}\n</file>`);
       attachedFiles.push(rawRel);

@@ -489,6 +489,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly db: Database;
   /** Does one write of a very long text, so that nothing else waits for the disk because of it. */
   readonly writeLarge?: ((write: () => void) => void) | undefined;
+  /** Does many writes, one small piece of `writes` after the other. */
+  readonly writeInSteps?: ((writes: Iterator<void>) => Promise<void>) | undefined;
   readonly dataDir?: string | undefined;
   readonly exposure: ExposureTracker;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -553,6 +555,8 @@ export function createDefaultOptInCatalog(deps: {
   /** What was dictated and is kept, each time that changes. */
   readonly onRecordings?: ((recordings: readonly KeptRecording[]) => void) | undefined;
   readonly onRecordingsReady?: ((recordings: Recordings) => void) | undefined;
+  /** Each time a command on an SSH host begins, ends or goes from their list. */
+  readonly onSshRuns?: ((areRunning: boolean) => void) | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
   readonly getEmbeddingProvider?: (() => EmbeddingProvider) | undefined;
@@ -1296,6 +1300,7 @@ export function createDefaultOptInCatalog(deps: {
         } : {}),
         onAccounts: deps.onEmailAccounts,
         onMailsChanged: deps.onMailsChanged,
+        writeInSteps: deps.writeInSteps,
       }));
     }),
     entry('mod-calendar', async () => {
@@ -1498,6 +1503,8 @@ export function createDefaultOptInCatalog(deps: {
         resolveCallerSessionId: deps.resolveCallerSessionId,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
+        dataDir: deps.dataDir,
+        onRuns: deps.onSshRuns,
       });
     }),
     entry('mod-peer-links', async () => {

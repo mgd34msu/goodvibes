@@ -1,7 +1,8 @@
 /** Shows a command typed with `!` where what is written stays: with `--inline`, with `--accessible` and without a terminal. */
-import { formatRunning } from '@goodvibes/client-runtime';
+import { asDrawn, formatRunning, linesAsDrawn } from '@goodvibes/client-runtime';
+import { firstChars } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
-import { asDrawn, type CommandView, type RunningCommand } from '../typed-command.ts';
+import type { CommandView, RunningCommand } from '../typed-command.ts';
 
 /** After as long without output, the line that says what runs is below it again. */
 const QUIET_MS = 300;
@@ -41,7 +42,7 @@ export function commandInLines({ write, isAtLineStart, canDraw, isTyped, drawPro
     onStart: ({ command, startedAt }: RunningCommand) => {
       if (!isTyped) return;
       const whole = sanitizeDisplayText(command);
-      const name = whole.length > MAX_NAME_CHARS ? `${whole.slice(0, MAX_NAME_CHARS)}…` : whole;
+      const name = whole.length > MAX_NAME_CHARS ? `${firstChars(whole, MAX_NAME_CHARS)}…` : whole;
       show = () => {
         const ranMs = Date.now() - startedAt;
         const ran = formatRunning(ranMs);
@@ -68,7 +69,7 @@ export function commandInLines({ write, isAtLineStart, canDraw, isTyped, drawPro
       const end = all.lastIndexOf('\n') + 1;
       const isLong = all.length - end > MAX_BEGUN_CHARS;
       begun[stream] = isLong ? '' : all.slice(end);
-      write((isLong ? all : all.slice(0, end)).split('\n').map(asDrawn).join('\n'), isError);
+      write(linesAsDrawn(isLong ? all : all.slice(0, end)), isError);
     },
     onEnd: (_command, note) => {
       clearTimeout(timer);

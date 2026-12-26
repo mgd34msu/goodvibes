@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { act, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -12,20 +10,16 @@ import {
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
-import { resolveDesktopHostSwitchAction } from '../app/useClientPool.ts';
 import { useDeepLinks, type PendingApprovalActionState } from '../app/useDeepLinks.ts';
 import { decodeBase64Bytes, parseSafeZipArchive } from '../lib/document-parsers.ts';
 import { encodeKeyboardEventToVt, feedGhosttyWasmExports } from '../lib/ghostty-terminal-backend.ts';
-import { CloudflareOperatorPanel } from './CloudflareOperatorPanel.tsx';
-import { AcpAgentsPanel } from './AcpAgentsPanel.tsx';
-import { DaemonOpsPanel } from './DaemonOpsPanel.tsx';
+import { OutboxList } from './OutboxList.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
-import { OidcAdminPanel, OidcSsoLoginButton } from './OidcSsoControls.tsx';
+import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
 import { PluginsManagerTab } from './PluginsManagerTab.tsx';
+import { FramedPreview } from './PreviewPage.tsx';
 import { SecretPromptCard } from './SecretPromptCard.tsx';
-import { SessionOpsPanel } from './SessionOpsPanel.tsx';
-import { SessionTreeAndWorkspacesPanel, normalizeTreeNodes } from './SessionTreeAndWorkspacesPanel.tsx';
 
 function flushMicrotasks(): Promise<void> {
   return Promise.resolve()
@@ -60,19 +54,6 @@ const STRICT_DAEMON_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     sessionId: z.string().min(1),
     context: z.unknown(),
   }).strict(),
-  'session.tree': z.object({
-    sessionId: z.string().min(1),
-  }).strict(),
-  'session.branch.switch': z.object({
-    sessionId: z.string().min(1),
-    targetLeafId: z.string().min(1),
-  }).strict(),
-  'session.branch.summarize': z.object({
-    sessionId: z.string().min(1),
-    branchId: z.string().min(1).optional(),
-    leafMessageId: z.string().min(1).optional(),
-    summary: z.string().optional(),
-  }).strict(),
   'plugins.trust.set': z.object({
     id: z.string().min(1),
     tier: z.enum(['untrusted', 'limited', 'trusted']),
@@ -86,14 +67,6 @@ const STRICT_DAEMON_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
     publicKeyPem: z.string().min(1).optional(),
     requireCodeDigests: z.boolean().optional(),
   }).strict(),
-  'acp.agents.install': z.object({
-    id: z.string().trim().min(1).max(64).optional(),
-    name: z.string().trim().min(1).max(128).optional(),
-    command: z.string().trim().min(1).max(512).optional(),
-    args: z.array(z.string()).max(64).optional(),
-    registryUrl: z.string().url().optional(),
-    agentId: z.string().trim().min(1).max(64).optional(),
-  }).strict(),
   'secretPrompt.submit': z.object({
     promptId: z.string().min(1),
     value: z.string().min(1),
@@ -103,34 +76,6 @@ const STRICT_DAEMON_SCHEMAS: Readonly<Record<string, z.ZodTypeAny>> = {
   'secretPrompt.cancel': z.object({
     promptId: z.string().min(1),
     reason: z.string().max(256).optional(),
-  }).strict(),
-  'power.policy.set': z.object({
-    mode: z.enum(['off', 'while-active', 'always-while-remote-enabled', 'manual']),
-    allowOnBattery: z.boolean().optional(),
-  }).strict(),
-  'session.handoff': z.object({
-    sessionId: z.string().min(1),
-    peerId: z.string().min(1).optional(),
-    targetUrl: z.string().min(1).optional(),
-    targetBearerToken: z.string().min(1).optional(),
-    includeDiff: z.boolean().optional(),
-    includeGit: z.boolean().optional(),
-    version: z.union([z.literal(1), z.literal(2)]).optional(),
-  }).strict(),
-  'session.handoff.init': z.object({
-    handoffId: z.string().min(1),
-    totalBytes: z.number().int().min(1),
-    totalChunks: z.number().int().min(1),
-    sha256: z.string().min(1),
-  }).strict(),
-  'session.handoff.chunk': z.object({
-    transferId: z.string().min(1),
-    index: z.number().int().min(0),
-    dataBase64: z.string().min(1),
-  }).strict(),
-  'session.handoff.commit': z.object({
-    transferId: z.string().min(1),
-    sha256: z.string().min(1),
   }).strict(),
 };
 
@@ -752,59 +697,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     await act(async () => { root.unmount(); });
   });
 
-  test('SessionTreeAndWorkspacesPanel parses canonical nested message nodes and sends targetLeafId on branch switch', async () => {
-    const parsed = normalizeTreeNodes({
-      ok: true,
-      sessionId: 'sess_1',
-      activeLeafId: 'msg_2',
-      nodes: [
-        { message: { id: 'msg_1', role: 'user', content: 'Hello', createdAt: 1000 }, branchId: 'main', childrenIds: ['msg_2'], depth: 0 },
-        { message: { id: 'msg_2', role: 'assistant', content: 'World', createdAt: 1001 }, parentId: 'msg_1', branchId: 'main', childrenIds: [], depth: 1 },
-      ],
-      summaries: [],
-    });
-    expect(parsed).toHaveLength(2);
-    expect(parsed[1]?.id).toBe('msg_2');
-    expect(parsed[1]?.content).toBe('World');
-
-    const { rootEl } = installMiniDom();
-    const client = new SchemaValidatingClient({
-      'session.tree': () => ({
-        ok: true,
-        sessionId: 'sess_1',
-        activeLeafId: 'msg_1',
-        nodes: [
-          { message: { id: 'msg_1', role: 'user', content: 'Root prompt', createdAt: 1000 }, branchId: 'main', childrenIds: ['msg_2'], depth: 0 },
-          { message: { id: 'msg_2', role: 'assistant', content: 'Alt leaf', createdAt: 1001 }, parentId: 'msg_1', branchId: 'alt', childrenIds: [], depth: 1 },
-        ],
-        summaries: [],
-      }),
-      'session.branch.switch': () => ({ ok: true, activeLeafId: 'msg_2' }),
-    });
-
-    const root = createRoot(toDomContainer(rootEl));
-    await act(async () => {
-      root.render(
-        <SessionTreeAndWorkspacesPanel client={client} activeSessionId="sess_1" onNotify={() => {}} />,
-      );
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Load Tree');
-      await flushMicrotasks();
-    });
-    expect(rootEl.textContent).toContain('Alt leaf');
-    const switchButtons = rootEl.querySelectorAll('button').filter((b) => b.textContent.trim() === 'Switch');
-    expect(switchButtons.length).toBe(2);
-    await act(async () => {
-      clickElement(switchButtons[1]!);
-      await flushMicrotasks();
-    });
-    expect(client.calls.some((c) => c.method === 'session.branch.switch' && c.params?.['targetLeafId'] === 'msg_2')).toBe(true);
-    await act(async () => { root.unmount(); });
-  });
-
-  test('PluginsManagerTab uses confirmed/publicKeyPem; AcpAgentsPanel uses registryUrl', async () => {
+  test('PluginsManagerTab sends the public key that was typed', async () => {
     const { rootEl } = installMiniDom();
     const client = new SchemaValidatingClient({
       'plugins.status': () => ({ plugins: [{ id: 'p1', name: 'P1', version: '1.0.0', state: 'active', trustTier: 'limited', capabilities: [] }] }),
@@ -812,7 +705,6 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       'plugins.trust.list': () => ({ records: [] }),
       'plugins.verify': () => ({ valid: true, ok: true }),
       'plugins.trust.set': () => ({ ok: true }),
-      'acp.agents.install': () => ({ ok: true, installed: [{ id: 'goose' }] }),
     });
 
     const root = createRoot(toDomContainer(rootEl));
@@ -837,52 +729,14 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     });
     expect(client.calls.some((c) => c.method === 'plugins.verify' && typeof c.params?.['publicKeyPem'] === 'string')).toBe(true);
 
-    await act(async () => {
-      root.render(
-        <AcpAgentsPanel client={client} connected onNotify={() => {}} />,
-      );
-      await flushMicrotasks();
-    });
-
-    const regInput = rootEl.querySelector('input[placeholder*="registry manifest"]')!;
-    await act(async () => {
-      changeInput(regInput, 'https://registry.example/acp.json');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Install ACP Agent');
-      await flushMicrotasks();
-    });
-    expect(client.calls.some((c) => c.method === 'acp.agents.install' && c.params?.['registryUrl'] === 'https://registry.example/acp.json')).toBe(true);
-
-    const registerCursorBtn = rootEl.querySelector('[data-acp-preset-register="cursor-agent"]');
-    expect(registerCursorBtn).not.toBeNull();
-    await act(async () => {
-      clickElement(registerCursorBtn!);
-      await flushMicrotasks();
-    });
-    expect(client.calls.some((c) => (
-      c.method === 'acp.agents.install'
-      && c.params?.['id'] === 'cursor-agent'
-      && c.params?.['name'] === 'Cursor Agent (ACP)'
-      && c.params?.['command'] === 'cursor-agent'
-      && Array.isArray(c.params?.['args'])
-      && (c.params?.['args'] as unknown[])[0] === 'acp'
-    ))).toBe(true);
-
     await act(async () => { root.unmount(); });
   });
 
-  test('SecretPromptCard uses saveToVaultKey/saveToVaultScope (no sessionId); DaemonOpsPanel uses valid mod-power modes; SessionOpsPanel isolates chunked v2 to Receive card', async () => {
+  test('SecretPromptCard uses saveToVaultKey/saveToVaultScope (no sessionId)', async () => {
     const { win, rootEl } = installMiniDom();
     const client = new SchemaValidatingClient({
       'secretPrompt.submit': () => ({ ok: true, savedToVault: true }),
       'secretPrompt.cancel': () => ({ ok: true, cancelled: true }),
-      'power.policy.set': () => ({ ok: true }),
-      'session.handoff': () => ({ ok: true }),
-      'session.handoff.init': () => ({ transferId: 'tr_1' }),
-      'session.handoff.chunk': () => ({ ok: true }),
-      'session.handoff.commit': () => ({ ok: true }),
     });
 
     const prompt: OneUseSecretPromptRecord = {
@@ -925,86 +779,10 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       },
     });
 
-    await act(async () => {
-      root.render(<DaemonOpsPanel client={client} connected focus="power" />);
-      await flushMicrotasks();
-    });
-    const modeSelect = rootEl.querySelector('select[aria-label="Power policy mode"]')!;
-    const optionValues = modeSelect.querySelectorAll('option').map((o) => o.value);
-    expect(optionValues).toEqual(['off', 'while-active', 'always-while-remote-enabled', 'manual']);
-    await act(async () => {
-      clickBtnByText(rootEl, 'Apply Policy');
-      await flushMicrotasks();
-    });
-    expect(client.calls.some((c) => c.method === 'power.policy.set' && c.params?.['mode'] === 'while-active')).toBe(true);
-
-    await act(async () => {
-      root.render(<SessionOpsPanel client={client} activeSessionId="sess_1" onNotify={() => {}} />);
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Handoff');
-      await flushMicrotasks();
-    });
-    const peerInput = rootEl.querySelector('input[placeholder*="Peer Link ID"]')!;
-    const bundleArea = rootEl.querySelector('textarea')!;
-    const chunkLabel = rootEl.querySelectorAll('label').find((l) => (l.textContent ?? '').includes('Use chunked v2'))!;
-    const chunkCheckbox = chunkLabel.querySelector('input[type="checkbox"]')!;
-    await act(async () => {
-      changeInput(peerInput, 'peer-gpu-1');
-      changeInput(bundleArea, '{"sourceSessionId":"sess_old","title":"T","messages":[]}');
-      toggleCheckbox(chunkCheckbox, true);
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Send Handoff');
-      await flushMicrotasks();
-    });
-    expect(client.calls.some((c) => c.method === 'session.handoff' && c.params?.['sessionId'] === 'sess_1' && c.params?.['peerId'] === 'peer-gpu-1')).toBe(true);
-    await act(async () => {
-      clickBtnByText(rootEl, 'Receive Handoff');
-      await flushMicrotasks();
-    });
-    expect(client.calls.some((c) => c.method === 'session.handoff.init')).toBe(true);
-    expect(client.calls.some((c) => c.method === 'session.handoff.chunk')).toBe(true);
-    expect(client.calls.some((c) => c.method === 'session.handoff.commit')).toBe(true);
-
     await act(async () => { root.unmount(); });
   });
 
-  test('resolveDesktopHostSwitchAction maps local/tailscale/relay cleanly and useDeepLinks handles host/<id>/<subroute>', async () => {
-    expect(resolveDesktopHostSwitchAction({
-      id: 'local',
-      label: 'Local Daemon',
-      url: 'http://127.0.0.1:4878',
-      routeTier: 'local',
-    })).toEqual({ action: 'local', url: 'http://127.0.0.1:4878' });
-
-    const tsAction = resolveDesktopHostSwitchAction({
-      id: 'prod-ts',
-      label: 'Prod Tailscale',
-      url: 'https://prod.ts.net:4878',
-      route_tier: 'tailscale',
-    });
-    expect(tsAction?.action).toBe('cluster');
-    if (tsAction?.action === 'cluster') {
-      expect(tsAction.route.kind).toBe('tailnet');
-      expect(tsAction.route.nodeId).toBe('prod-ts');
-    }
-
-    const relayAction = resolveDesktopHostSwitchAction({
-      id: 'relayed-mac',
-      label: 'Relayed Mac',
-      url: 'wss://relay.example/ws',
-      relay_url: 'gvrelay1.eyJ2IjoxfQ',
-      route_tier: 'relay',
-    });
-    expect(relayAction?.action).toBe('cluster');
-    if (relayAction?.action === 'cluster') {
-      expect(relayAction.route.kind).toBe('relay');
-      expect(relayAction.route.relayPayload).toBe('gvrelay1.eyJ2IjoxfQ');
-    }
-
+  test('a link to something on a host shows it only once the window is on that host', async () => {
     const { win, rootEl } = installMiniDom();
     const switchedHosts: string[] = [];
     const destinations: string[] = [];
@@ -1035,7 +813,10 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
         setPlacesInitialTab: () => {},
         setWorkInitialTab: () => {},
         setFocusApprovalId: () => {},
-        onSwitchHost: (hostId) => { switchedHosts.push(hostId); },
+        onSwitchHost: async (hostId) => {
+          switchedHosts.push(hostId);
+          return hostId !== 'away';
+        },
         openInspector: () => {},
         openSettingsTab: () => {},
         callWithStepUp: async <TResult = unknown>(): Promise<TResult> => ({}) as TResult,
@@ -1052,9 +833,10 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     await act(async () => {
       win.dispatchEvent(new MiniEvent('goodvibes:deep-link', { detail: '#/host/prod/work' }));
       win.dispatchEvent(new MiniEvent('goodvibes:deep-link', { detail: '#/host/local/session/sess_9' }));
+      win.dispatchEvent(new MiniEvent('goodvibes:deep-link', { detail: '#/host/away/session/sess_of_another_computer' }));
       await flushMicrotasks();
     });
-    expect(switchedHosts).toEqual(['prod', 'local']);
+    expect(switchedHosts).toEqual(['prod', 'local', 'away']);
     expect(destinations).toEqual(['work', 'chat']);
     expect(sessions).toEqual(['sess_9']);
 
@@ -1108,7 +890,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     expect(decodeBase64Bytes(hugeBase64)).toBeNull();
   });
 
-  test('Host-switch guards drop stale Host A responses, clear secrets on submit, and OidcSsoLoginButton requires enabled=true', async () => {
+  test('Host-switch guards drop stale Host A responses, and OidcSsoLoginButton requires enabled=true', async () => {
     const { rootEl } = installMiniDom();
     let resolveHostA!: (v: unknown) => void;
     const hostAPromise = new Promise((r) => { resolveHostA = r; });
@@ -1118,29 +900,27 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       'auth.oidc.status': () => ({ configured: true, enabled: false, providerName: 'DisabledIdP' }),
     });
     const clientB = new SchemaValidatingClient({
+      'daemon.outbox.deadLetters': () => ({ rows: [], total: 0 }),
       'auth.oidc.status': () => ({ configured: true, enabled: true, providerName: 'ActiveIdP' }),
-      'auth.oidc.configure': () => ({ ok: true }),
-      'cloudflare.token.create': () => ({ ok: true }),
-      'cloudflare.access.jwt.verify': () => ({ ok: true }),
     });
 
     const root = createRoot(toDomContainer(rootEl));
 
-    // 1. Mid-flight host switch in DaemonOpsPanel ignores Host A completion
+    // 1. Mid-flight host switch in the list of what was not delivered ignores Host A completion
+    const daemonPanel = (client: SchemaValidatingClient) => (
+      <OutboxList list="failed" client={client} call={(method, params) => client.call(method, params)} isConnected onNotify={() => {}} />
+    );
     await act(async () => {
-      root.render(<DaemonOpsPanel client={clientA} connected focus="daemon" />);
+      root.render(daemonPanel(clientA));
+      await flushMicrotasks();
+    });
+    expect(clientA.calls.some(({ method }) => method === 'daemon.outbox.deadLetters')).toBe(true);
+    await act(async () => {
+      root.render(daemonPanel(clientB));
       await flushMicrotasks();
     });
     await act(async () => {
-      clickBtnByText(rootEl, 'List Dead Letters');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      root.render(<DaemonOpsPanel client={clientB} connected focus="daemon" />);
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      resolveHostA({ rows: [{ id: 99, kind: 'host-a-stale-row', status: 'dead' }] });
+      resolveHostA({ rows: [{ id: 99, kind: 'host-a-stale-row', payload: {}, attempts: 3 }], total: 1 });
       await flushMicrotasks();
     });
     expect(rootEl.textContent).not.toContain('host-a-stale-row');
@@ -1157,43 +937,6 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
       await flushMicrotasks();
     });
     expect(rootEl.querySelector('[data-testid="oidc-sso-login-btn"]')?.textContent).toContain('ActiveIdP');
-
-    // 3. Secret inputs cleared immediately on submit in OidcAdminPanel and CloudflareOperatorPanel
-    await act(async () => {
-      root.render(<OidcAdminPanel client={clientB} connected />);
-      await flushMicrotasks();
-    });
-    const issuerIn = rootEl.querySelector('input[placeholder*="Issuer URL"]')!;
-    const cidIn = rootEl.querySelector('input[placeholder="Client ID"]')!;
-    const secIn = rootEl.querySelector('input[type="password"]')!;
-    const redirIn = rootEl.querySelector('input[placeholder*="Redirect URI"]')!;
-    await act(async () => {
-      changeInput(issuerIn, 'https://idp.example');
-      changeInput(cidIn, 'client-1');
-      changeInput(secIn, 'oidc-secret-val');
-      changeInput(redirIn, 'https://daemon.example/api/auth/oidc/callback');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Save OIDC Config');
-      await flushMicrotasks();
-    });
-    expect(secIn.value).toBe('');
-
-    await act(async () => {
-      root.render(<CloudflareOperatorPanel client={clientB} accountId="acc_1" onChangeAccountId={() => {}} onNotify={() => {}} />);
-      await flushMicrotasks();
-    });
-    const bootIn = rootEl.querySelector('input[placeholder*="Bootstrap token"]')!;
-    await act(async () => {
-      changeInput(bootIn, 'cf-boot-secret');
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      clickBtnByText(rootEl, 'Mint Operational Token');
-      await flushMicrotasks();
-    });
-    expect(bootIn.value).toBe('');
 
     await act(async () => { root.unmount(); });
   });
@@ -1220,12 +963,15 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     }, 1, new Uint8Array([1, 2, 3]))).toThrow('feed boom');
     expect(freed).toBe(1);
 
-    const inspectorSrc = readFileSync(resolve(import.meta.dir, 'InspectorPanels.tsx'), 'utf8');
-    const previewIframeMatches = inspectorSrc.match(/className="gv-preview-iframe"/g) ?? [];
-    expect(previewIframeMatches.length).toBeGreaterThanOrEqual(2);
-    expect(inspectorSrc).toContain('src={effectivePreviewUrl}\n                        sandbox="allow-scripts allow-forms"\n                        referrerPolicy="no-referrer"');
-
     const { win, rootEl } = installMiniDom();
+    const previewRoot = createRoot(toDomContainer(rootEl));
+    await act(async () => { previewRoot.render(<FramedPreview url="http://127.0.0.1:5173/" title="Dev server" viewportMode="full" />); });
+    const preview = rootEl.querySelector('iframe')!;
+    expect(preview.getAttribute('src')).toBe('http://127.0.0.1:5173/');
+    expect(preview.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+    expect(preview.referrerPolicy).toBe('no-referrer');
+    await act(async () => { previewRoot.unmount(); });
+
     const prevFetch = globalThis.fetch;
     const seenHeaders: string[] = [];
     globalThis.fetch = Object.assign(

@@ -220,7 +220,8 @@ export class VoiceStreamClient {
     };
   }
 
-  async startCapture(options?: VoiceCaptureStartOptions): Promise<VoiceCaptureStartResult> {
+  /** Answers once the first sound has come, or `signal` ends the wait for it. */
+  async startCapture(options?: VoiceCaptureStartOptions, signal?: AbortSignal): Promise<VoiceCaptureStartResult> {
     if (this.disposed) {
       return { mode: 'fallback', reason: 'Voice client disposed' };
     }
@@ -243,7 +244,7 @@ export class VoiceStreamClient {
       const res = await this.client.call<{
         captureId: string;
         spec: VoiceCaptureSpec;
-      }>('voice.capture.start', payload);
+      }>('voice.capture.start', payload, { signal, isShown: signal !== undefined });
 
       if (this.disposed || this.captureGeneration !== gen) {
         await this.client.call('voice.capture.cancel', { captureId: res.captureId }).catch(() => {});

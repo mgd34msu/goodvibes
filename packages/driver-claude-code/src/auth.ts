@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isSignInOver, isThisComputer, unrefTimer, type SignInMethod } from '@goodvibes/contracts';
+import { isSignInOver, isThisComputer, lastChars, unrefTimer, type SignInMethod } from '@goodvibes/contracts';
 import {
   resolveHarnessBinary,
   resolveSafeProbeCwd,
@@ -232,7 +232,7 @@ class SignIn {
     if (hasBrowser) this.watchForPage();
     const read = Promise.all([
       this.read(program.stdout, () => {}),
-      this.read(program.stderr, (part) => { this.complaint = (this.complaint + part).slice(-KEPT_LINE_LENGTH); }),
+      this.read(program.stderr, (part) => { this.complaint = lastChars(this.complaint + part, KEPT_LINE_LENGTH); }),
     ]);
     void this.judge(read);
   }

@@ -88,7 +88,7 @@ function rowsOf(screen: ContractChangeScreen): PageRow[] {
   return [
     ...draft.map((criterion, idx): PageRow => {
       const mark = criterion.isDropped ? 'dropped' : !criterion.id ? 'new' : change.reword[criterion.id] !== undefined ? 'reworded' : undefined;
-      return { id: `criterion:${idx}`, label: criterion.text, ...(mark ? { right: mark } : {}), isMuted: criterion.isDropped };
+      return { id: `criterion:${criterion.id ?? idx}`, label: criterion.text, ...(mark ? { right: mark } : {}), isMuted: criterion.isDropped };
     }),
     { id: 'add', label: 'Add a criterion' },
     {
@@ -189,8 +189,11 @@ function load(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
     shown: () => screen.attempts,
     show: (attempts) => {
       if (newestLoad.get(screen) !== ticket) return false;
+      const selected = rowsOf(screen)[screen.selectedIndex]?.id;
       screen.attempts = attempts;
       showFreshCriteria(screen);
+      const at = rowsOf(screen).findIndex(({ id }) => id === selected);
+      if (at >= 0) screen.selectedIndex = at;
       if (isShown()) actions.renderNow();
       return true;
     },
@@ -278,6 +281,7 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
   leftUnsaved.set(client, left.set(contractId, screen));
   const isHere = (): boolean => !tui.closed && tui.hostGen === hostGen;
   const isShown = whileShown(tui, screen);
+  const spendAgain = tui.onePress.spend();
   void client.call('contracts.amend', { contractId, instruction, add, reword, dropIds }, { idempotencyKey: newIdempotencyKey() }).then(async () => {
     left.delete(contractId);
     await showContracts(tui, actions, screen.list);
@@ -291,7 +295,7 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
       const wasRefused = !(err instanceof LostAnswerError);
       tellAfterLeaving(tui, actions, `Your changes to "${before.title}"${wasRefused ? ' were not saved, and' : ''} are still in it: ${messageOf(err)}`, failedNotice);
     }
-  });
+  }).finally(spendAgain);
 }
 
 function run(tui: TuiSessionState, actions: Actions, screen: ContractChangeScreen): void {
@@ -300,7 +304,9 @@ function run(tui: TuiSessionState, actions: Actions, screen: ContractChangeScree
   screen.isLaunching = true;
   const { hostGen } = tui;
   const isShown = whileShown(tui, screen);
+  const spendAgain = tui.onePress.spend();
   const end = (text: string, mark: (text: string) => string): void => {
+    spendAgain();
     screen.isLaunching = false;
     screen.statusNotice = mark(text);
     if (isShown()) actions.renderNow();

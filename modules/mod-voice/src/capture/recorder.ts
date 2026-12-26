@@ -10,7 +10,7 @@ import {
   type NoiseSuppressionStage,
 } from './noise-suppression.ts';
 import { Loudness, SILENCE_RMS } from './recordings.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 export type RecorderBackendKind = 'pw-record' | 'parecord' | 'arecord' | 'ffmpeg' | 'sox';
 
@@ -22,7 +22,7 @@ export interface RecorderCommandSpec {
 }
 
 export interface RecorderFailureDiagnosis {
-  readonly cause: 'device_missing' | 'permission_denied' | 'device_busy' | 'backend_missing' | 'unknown';
+  readonly cause: 'sound_system_missing' | 'device_missing' | 'permission_denied' | 'device_busy' | 'backend_missing' | 'unknown';
   readonly summary: string;
 }
 
@@ -194,6 +194,10 @@ export function diagnoseRecorderFailure(stderr: string): RecorderFailureDiagnosi
   const lower = stderr.toLowerCase();
   // These programs don't write this themselves. It is how a program that is missing is told, which has "no such file" in it too
   if (lower.includes('enoent')) return { cause: 'backend_missing', summary: NO_RECORDER };
+  // As in a container, or when GoodVibes runs without a desktop
+  if (/pw_context_connect|pa_context_connect|connection failure|connection refused|host is down/.test(lower)) {
+    return { cause: 'sound_system_missing', summary: 'GoodVibes can\'t reach the sound system of this computer' };
+  }
   // A microphone that isn't there is a file or a node to some of these programs
   if (/no such (?:device|file|entity)|no target node|node not found|cannot find card|no audio|cannot open audio/.test(lower)) {
     return { cause: 'device_missing', summary: 'No microphone was found' };
@@ -471,7 +475,7 @@ export class PushToTalkSession {
       if (this.maxDurationMs !== undefined) {
         const timer = setTimeout(() => {
           this.maxDurationTimer = null;
-          this.endByItself('The recording is as long as it was meant to be');
+          this.endByItself(this.receivedSamples > 0 ? 'The recording is as long as it was meant to be' : this.why('No sound comes from the microphone'));
         }, this.maxDurationMs);
         unrefTimer(timer);
         this.maxDurationTimer = timer;
@@ -516,7 +520,7 @@ export class PushToTalkSession {
               if (done || this.cancelled) break;
               if (value && this.stderrText.length < 16_384) {
                 this.stderrText += decoder.decode(value, { stream: true });
-                if (this.stderrText.length > 16_384) this.stderrText = this.stderrText.slice(0, 16_384);
+                if (this.stderrText.length > 16_384) this.stderrText = firstChars(this.stderrText, 16_384);
               }
             }
           } catch { /* closed */ } finally {

@@ -1303,7 +1303,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           { id: '__modal:bookmarks', label: 'Bookmarks', category: 'Screen', detail: 'The replies and pieces of code you saved' },
           { id: '__modal:mcp', label: 'MCP Servers', category: 'Screen', detail: 'Servers that bring tools along' },
           { id: '__modal:sessions', label: 'Chats', category: 'Screen', detail: 'Open another chat' },
-          { id: '__modal:theme', label: 'Themes', category: 'Screen', detail: 'The colours of this app' },
+          { id: '__modal:theme', label: 'Themes', category: 'Screen', detail: 'The colors of this app' },
           { id: '__modal:modules', label: 'Modules', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
           { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
           { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'What matters at first: model, sign-in, autonomy and more' },
@@ -1528,7 +1528,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           const tPicked = await invokePicker({
             title: 'Themes',
             items: [
-              { id: 'auto', label: 'The colours of your terminal', category: 'Theme', detail: 'auto' },
+              { id: 'auto', label: 'The colors of your terminal', category: 'Theme', detail: 'auto' },
               ...getAllTuiThemes(dataDir).map((t) => ({ id: t.id, label: t.name, category: 'Theme', detail: t.id })),
             ],
             theme: getEffectiveTheme(),

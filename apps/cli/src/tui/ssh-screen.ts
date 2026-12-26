@@ -162,7 +162,7 @@ class SshScreen extends PagesScreen<SshPage> {
       title: '',
       lines: problem !== undefined ? [{ text: `This could not be loaded: ${problem}`, isWarning: true }]
         : !hosts ? [{ text: 'Loading…' }]
-        : hosts.length === 0 ? [{ text: 'No SSH hosts registered.' }] : [],
+        : hosts.length === 0 ? [{ text: 'There are none yet. Add one in the web app under Places, Machines, SSH Hosts.' }] : [],
       rows: [
         ...(problem === undefined ? [] : [{ id: 'again', label: 'Try again', run: () => void this.load() }]),
         ...headed('Run a command on', (hosts ?? []).map((host) => ({

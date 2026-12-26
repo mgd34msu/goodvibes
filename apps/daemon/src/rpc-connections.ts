@@ -46,7 +46,7 @@ export function registerConnectionRpcs(ctx: ModuleContext, connections: Connecti
   ctx.registerRpc({
     method: 'providers.connections.check',
     riskClass: 'admin',
-    description: 'Read the list of models of an address and recognise its format',
+    description: 'Read the list of models of an address and find out its format',
     inputSchema: QuestionSchema,
     handler: (p, call) => service().check(p, call?.signal),
   });
@@ -98,7 +98,7 @@ const ChangeSchema = z.object({
   id: IdSchema.optional().describe('The connection to change or remove; leave out to add one'),
   name: NameSchema.optional(),
   address: AddressSchema.optional(),
-  format: FormatSchema.optional().describe('Only when it is not recognised'),
+  format: FormatSchema.optional().describe('Only when it is not found out by itself'),
   key: KeySchema.nullable().optional().describe('For the server at the address alone: another address needs its own. null removes the key'),
   models: ModelsSchema.optional().describe('Only for an address without a list of models'),
 });

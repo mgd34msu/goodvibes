@@ -1250,15 +1250,15 @@ export function InspectorPanels(props: {
                     <strong>{wt.branch}</strong> {wt.isMain ? '(main)' : ''} · <code>{wt.path}</code>
                   </span>
                   <div className="gv-row" style={{ gap: 4 }}>
-                    {isDesktopShell() && activeCwd && (
+                    {isDesktopShell() && (
                       <button
                         type="button"
                         className="gv-icon-btn"
-                        title="Reveal in folder"
-                        aria-label={`Reveal worktree ${wt.branch} in folder`}
+                        title="Show in the file manager"
+                        aria-label={`Show the worktree ${wt.branch} in the file manager`}
                         onClick={() => {
-                          void revealInFileManager(wt.path, activeCwd).then((ok) => {
-                            if (!ok) onNotify('Path is outside the active workspace root', 'error');
+                          void revealInFileManager(wt.path, wt.path).then((ok) => {
+                            if (!ok) onNotify('This folder is not on this computer', 'error');
                           });
                         }}
                       >

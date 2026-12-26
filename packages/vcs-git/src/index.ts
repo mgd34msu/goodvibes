@@ -463,6 +463,8 @@ export interface GitExecOptions extends VcsContainmentOptions {
   readonly exactFiles?: boolean | undefined;
   /** The hooks to run around a commit of the user. */
   readonly hookRun?: CommitHookRun | undefined;
+  /** Told once Git runs. */
+  readonly onStart?: ((pid: number) => void) | undefined;
 }
 
 function pickContainment(opts?: VcsContainmentOptions): VcsContainmentOptions {
@@ -695,6 +697,7 @@ async function runPreparedGit(
       ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });
+    options?.onStart?.(handle.pid);
     hookRun?.begun(handle.pid);
     filters.begun(handle.pid);
 
@@ -739,6 +742,7 @@ async function runPreparedGit(
     useBubblewrap: false,
     allowDangerousEnvKeys: allowedGitEnvKeys,
     onStart: (pid) => {
+      options?.onStart?.(pid);
       hookRun?.begun(pid);
       filters.begun(pid);
     },
@@ -2970,10 +2974,17 @@ async function readStagedFolder(cwd: string, folder: string, c: VcsContainmentOp
 export async function commitStaged(
   cwd: string,
   message: string,
-  options?: VcsContainmentOptions & { readonly hookRun?: CommitHookRun | undefined },
+  options?: VcsContainmentOptions & {
+    readonly hookRun?: CommitHookRun | undefined;
+    /** The date of the commit, as Git takes it. */
+    readonly date?: string | undefined;
+    /** Told once Git runs. `meant` is the tree that is committed when only a part of what is staged is. */
+    readonly onStart?: ((pid: number, meant: string | undefined) => void) | undefined;
+  },
 ): Promise<{ readonly sha: string; readonly summary: string }> {
   const c = pickContainment(options);
-  const hookRun = options?.hookRun;
+  const { hookRun, onStart } = options ?? {};
+  const dates: Record<string, string> = options?.date === undefined ? {} : { GIT_AUTHOR_DATE: options.date, GIT_COMMITTER_DATE: options.date };
   const cleanMsg = message.trim();
   if (!cleanMsg) throw new Error('Commit message cannot be empty');
   const args = ['commit', '--no-gpg-sign', '-m', cleanMsg];
@@ -2982,30 +2993,37 @@ export async function commitStaged(
   if (await isMoreStagedThanFolder(cwd, folder, c)) {
     const tmpDir = await createTempCheckpointIndexDir(cwd, c);
     try {
-      const indexOpts: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'index') }, extraRwBinds: [tmpDir] };
+      const indexEnv = { GIT_INDEX_FILE: join(tmpDir, 'index') };
+      const indexOpts: GitExecOptions = { ...c, env: indexEnv, extraRwBinds: [tmpDir] };
       await readStagedFolder(cwd, folder, c, indexOpts);
-      const meant = hookRun ? await git(cwd, ['write-tree'], indexOpts) : undefined;
-      res = await git(cwd, args, { ...indexOpts, hookRun });
-      // What a hook has staged is only in the temporary index. In the other one it would now show as taken back.
-      const top = discoverRepoLayout(cwd).worktreeRoot;
-      if (res.ok && meant?.ok && top) {
-        const changed = await listNameBytes(top, ['diff-tree', '-r', '--name-only', meant.stdout.trim(), 'HEAD'], c);
-        if (changed.length > 0) {
-          await unstageNames(top, changed, c).catch((err: unknown) => {
-            throw new Error(`The commit is made, but files that a hook has changed still show as staged: ${err instanceof Error ? err.message : String(err)}`);
-          });
-        }
-      }
+      const tree = hookRun ? await git(cwd, ['write-tree'], indexOpts) : undefined;
+      const meant = tree?.ok ? tree.stdout.trim() : undefined;
+      res = await git(cwd, args, { ...indexOpts, env: { ...indexEnv, ...dates }, hookRun, onStart: (pid) => onStart?.(pid, meant) });
+      if (res.ok && meant) await unstageHookChanges(cwd, meant, 'HEAD', c);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   } else {
-    res = await git(cwd, args, { ...c, hookRun });
+    res = await git(cwd, args, { ...c, env: dates, hookRun, onStart: (pid) => onStart?.(pid, undefined) });
   }
   if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
   const head = await git(cwd, ['rev-parse', 'HEAD'], c);
   if (!head.ok) throw new Error(`git rev-parse HEAD failed: ${head.stderr || head.stdout}`);
   return { sha: head.stdout.trim(), summary: res.stdout.trim().split('\n')[0] ?? 'Committed' };
+}
+
+/**
+ * When only a part of what is staged is committed, what a hook has staged is only in the temporary index. In the other
+ * one it would now show as taken back.
+ */
+export async function unstageHookChanges(cwd: string, meant: string, commit: string, c: VcsContainmentOptions): Promise<void> {
+  const top = discoverRepoLayout(cwd).worktreeRoot;
+  if (!top) return;
+  const changed = await listNameBytes(top, ['diff-tree', '-r', '--name-only', meant, commit], c);
+  if (changed.length === 0) return;
+  await unstageNames(top, changed, c).catch((err: unknown) => {
+    throw new Error(`The commit is made, but files that a hook has changed still show as staged: ${err instanceof Error ? err.message : String(err)}`);
+  });
 }
 
 /** Whether `file` is there, also as a link that leads nowhere. */

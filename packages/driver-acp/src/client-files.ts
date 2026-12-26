@@ -1,15 +1,15 @@
 /** `fs/read_text_file`: a file an agent has GoodVibes read instead of opening it itself. */
-import { closeSync, fstatSync, readFileSync } from 'node:fs';
+import { closeSync, fstatSync, readSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { isGoodVibesDatabaseFile, isPathAtOrInside, openInPlace, whyNotThere } from '@goodvibes/sandbox';
+import { hasRoom, isGoodVibesDatabaseFile, isPathAtOrInside, openInPlace, Pace, roomForGrowing, sizeText, whyNotThere } from '@goodvibes/sandbox';
 import { AcpRequestError } from './protocol.ts';
 
 const BAD_REQUEST = -32602;
 const NOT_FOUND = -32002;
 const FAILED = -32603;
 
-const MAX_MEBIBYTES = 8;
+const PIECE_BYTES = 1024 * 1024;
 
 /**
  * Where a path leads, every link followed. For a file that is not there it is the nearest folder that
@@ -30,6 +30,39 @@ async function leadsTo(path: string): Promise<{ readonly place: string; readonly
 /** A place in the text that is given as a number of lines; anything else says nothing. */
 function lineCount(value: unknown, least: number): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(least, Math.floor(value)) : undefined;
+}
+
+/** Some lines of a text that comes in pieces: those from `first` on, the first being 0, and before `end`. */
+class Lines {
+  private line = 0;
+
+  constructor(private readonly first: number, private readonly end: number) {}
+
+  /** What comes now is not asked for any more. */
+  get isOver(): boolean {
+    return this.line >= this.end;
+  }
+
+  of(piece: string): string {
+    let from = 0;
+    for (; this.line < this.first; this.line += 1) {
+      const end = piece.indexOf('\n', from);
+      if (end < 0) return '';
+      from = end + 1;
+    }
+    if (this.end === Infinity) return piece.slice(from);
+    for (let at = from; !this.isOver; this.line += 1) {
+      const end = piece.indexOf('\n', at);
+      if (end < 0) return piece.slice(from);
+      // The break after the last line is not part of it.
+      if (this.line === this.end - 1) {
+        this.line = this.end;
+        return piece.slice(from, end);
+      }
+      at = end + 1;
+    }
+    return '';
+  }
 }
 
 /** `roots`: the folders an agent may read from. */
@@ -58,15 +91,39 @@ export async function readClientFile(
   if (found.isMissing) return refuse('does not exist', NOT_FOUND);
   if (isGoodVibesDatabaseFile(found.place)) return refuse('is not a text file');
 
-  // What was looked at is what is read: the place itself, not the path that led there.
-  let bytes: Buffer;
+  const first = (lineCount(params['line'], 1) ?? 1) - 1;
+  const limit = lineCount(params['limit'], 0);
+  const lines = new Lines(first, first + (limit ?? Infinity));
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const hasRoomFor = roomForGrowing();
+  let content = '';
   try {
+    // What was looked at is what is read: the place itself, not the path that led there.
     const fd = openInPlace(found.place);
     try {
       const info = fstatSync(fd);
       if (!info.isFile()) return refuse('is not a file');
-      if (info.size > MAX_MEBIBYTES * 1024 * 1024) return refuse(`is larger than ${MAX_MEBIBYTES} MB`);
-      bytes = readFileSync(fd);
+      const refuseSize = (): never => refuse(
+        `is too large for the free memory of this computer (${sizeText(info.size)}). Ask for a part of it with "line" and "limit"`,
+        FAILED,
+      );
+      if (first === 0 && limit === undefined && !hasRoom(info.size)) return refuseSize();
+      const piece = Buffer.alloc(Math.min(PIECE_BYTES, Math.max(4096, info.size + 1)));
+      const pace = new Pace();
+      while (!lines.isOver) {
+        const bytes = piece.subarray(0, readSync(fd, piece));
+        if (bytes.includes(0)) return refuse('is not a text file');
+        let text: string;
+        try {
+          text = decoder.decode(bytes, { stream: bytes.length > 0 });
+        } catch {
+          return refuse('is not a text file in UTF-8');
+        }
+        content += lines.of(text);
+        if (!hasRoomFor(content.length)) return refuseSize();
+        if (bytes.length === 0) break;
+        if (pace.isDue()) await pace.rest();
+      }
     } finally {
       closeSync(fd);
     }
@@ -74,17 +131,5 @@ export async function readClientFile(
     if (err instanceof AcpRequestError) throw err;
     return refuse('could not be read', FAILED);
   }
-  if (bytes.includes(0)) return refuse('is not a text file');
-  let content: string;
-  try {
-    content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-  } catch {
-    return refuse('is not a text file in UTF-8');
-  }
-
-  const from = lineCount(params['line'], 1);
-  const limit = lineCount(params['limit'], 0);
-  if (from === undefined && limit === undefined) return { content };
-  const start = (from ?? 1) - 1;
-  return { content: content.split('\n').slice(start, limit === undefined ? undefined : start + limit).join('\n') };
+  return { content };
 }

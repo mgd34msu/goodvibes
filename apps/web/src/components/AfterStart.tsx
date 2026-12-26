@@ -4,6 +4,7 @@ import { endingLine, loadRelayParts, stopWaitingLabel, waitingLine, waitingWork,
 import { X } from 'lucide-react';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { useBegunCommits } from '../lib/folder-commits.ts';
+import { keepParts } from '../lib/keep-parts.ts';
 import { loadAhead } from '../lib/lazy-part.ts';
 import { useBegunUpdate } from '../lib/update-watch.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
@@ -61,6 +62,7 @@ export function AfterStart({ client, computer, store, isConnected, onNotify }: {
   useBegunUpdate(client, onNotify);
   useBegunCommits(client, computer, onNotify);
   useEffect(() => { void loadAhead(loadRelayParts); }, []);
+  useEffect(() => { if (isConnected) keepParts(); }, [isConnected]);
   return (
     <>
       <Ending store={store} />

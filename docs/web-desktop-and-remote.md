@@ -133,6 +133,7 @@ Enable only the remote transport modules you need via `/modules` or **Settings �
   - A browser that signed in to another computer by its address stays signed in the same way. It keeps the token encrypted once that computer has let it in. A page opened over plain HTTP can't keep one, because browsers offer no encryption there, and says so.
   - Signing out also ends the pairing of a browser that was paired without a relay, and of every computer in its list of connections. Devices paired with a code from that browser stay paired. If a computer can't be reached at that moment, the browser tells it later: while the page is open, or when it is opened again.
   - Switch it on under **Places → Remote Access → Through a relay**: enter the address of the relay, then **Show the code for it** pairs a new device or lets a paired one connect that way. The same card says whether the relay answers, and ends a code. In the terminal app it stands under **Remote Access** in the menu.
+  - A page that was opened over HTTPS, such as with Tailscale Serve, keeps all its parts in the browser. Away from that network it still opens whole and reaches the computer over the relay.
   - Self-host your own relay anywhere with:
     ```sh
     goodvibes relay serve --hostname 0.0.0.0 --port 4880

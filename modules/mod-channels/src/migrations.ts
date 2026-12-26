@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_CHANNEL_PROFILES_DDL } from '@goodvibes/contracts';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_CHANNEL_MESSAGES_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_channel_messages (
@@ -39,7 +39,7 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
     name: 'mod_channels_profiles_v1_baseline',
     checksumSource: `${MOD_CHANNEL_PROFILES_DDL}\n${MOD_CHANNEL_MESSAGES_V1_DDL}\n-- additive-v1:project_id,listener_enabled`,
     up(db: Database): void {
-      db.exec(`
+      runStatements(db, `
         ${MOD_CHANNEL_PROFILES_DDL}
         ${MOD_CHANNEL_MESSAGES_V1_DDL}
       `);

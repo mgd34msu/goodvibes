@@ -9,6 +9,7 @@ export {
   isCloudMetadataHost,
   isRestrictedHost,
   NoAnswerError,
+  ONLY_TO_SAVE,
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
   pinnedHttpsFetch,
@@ -42,6 +43,7 @@ export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
+export { runStatements } from './sql-statements.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,
@@ -90,6 +92,7 @@ export {
   listV4GoodVibesWorktreeRoots,
   matchesForbiddenSystemPath,
   resolvePathThroughSymlinks,
+  startIn,
 } from './paths.ts';
 export {
   buildSanitizedEnv,

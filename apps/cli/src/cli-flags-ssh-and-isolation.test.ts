@@ -199,10 +199,10 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
     }
   });
 
-  test('M11: SSH remote read streams lines beyond 128 KiB with accurate totalLines and truncated indicator', async () => {
+  test('M11: a file on another computer is read to its end, however long it is', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-ssh-read-'));
     try {
-      // Create a ~200 KiB file (> 128 KiB cap)
+      // More than there is room for in one answer.
       const lines = Array.from({ length: 2_500 }, (_, i) => `line-${String(i + 1).padStart(4, '0')}-${'x'.repeat(70)}`);
       writeFileSync(join(dir, 'big.txt'), `${lines.join('\n')}\n`, 'utf8');
 
@@ -247,12 +247,17 @@ describe('SSH Isolation, Env Scrubbing, Remote Read Pagination & Lock Safety (M7
         expect(farSlice.ok).toBe(true);
         expect(farSlice.output).toContain('2490: line-2490-');
         expect(farSlice.output).toContain('2500: line-2500-');
-        expect(farSlice.summary).toContain('2500 total lines');
+        expect(farSlice.summary).toBe('big.txt (11/2500 lines) over SSH');
 
-        // Reading full prefix exceeding 128 KiB reports truncated
-        const fullPrefix = await sshClient.invokeTool('read', { path: 'big.txt' }) as { truncated?: boolean; totalLines?: number };
-        expect(fullPrefix.truncated).toBe(true);
-        expect(fullPrefix.totalLines).toBe(2500);
+        // What there is no room for comes with the next call.
+        const read = async (startLine: number) => (await readTool.execute(
+          { path: 'big.txt', startLine, endLine: 2500 },
+          { workspaceRoot: dir, sessionId: 's1', signal: new AbortController().signal },
+        )).output;
+        const begun = await read(1);
+        const next = Number(/Pass startLine=(\d+) to read more/.exec(begun)?.[1]);
+        expect(begun).toContain(`\n${next - 1}: ${lines[next - 2]}\n[Showing lines 1-${next - 1} of 2500.`);
+        expect((await read(next)).startsWith(`${next}: ${lines[next - 1]}\n`)).toBe(true);
       } finally {
         await sshClient.close();
       }

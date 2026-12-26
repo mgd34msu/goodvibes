@@ -3,7 +3,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, ran
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { pinnedHttpRequestAnyAddress, resolveSafePublicDestination, type DnsLookupFn } from '@goodvibes/sandbox';
+import { pinnedHttpRequestAnyAddress, resolveSafePublicDestination, runStatements, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   canonicalNativePushEndpoint,
   decodeAndValidateWebPushKeys,
@@ -165,7 +165,7 @@ export class RemoteAccessService {
     this.getExtraSecrets = options?.getExtraSecrets;
     this.pushDnsLookupFn = options?.pushDnsLookupFn;
     this.pushRequestFn = options?.pushRequestFn;
-    this.db.exec(`
+    runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_pairing_codes (
         id TEXT PRIMARY KEY,
         code_hash TEXT NOT NULL UNIQUE,

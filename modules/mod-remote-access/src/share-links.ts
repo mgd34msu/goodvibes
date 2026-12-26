@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
-import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 export type ShareLinkRole = 'view' | 'comment' | 'participate';
 
@@ -50,7 +50,7 @@ const MOD_SHARE_LINKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: `${MOD_SHARE_LINKS_V1_DDL}\n${MOD_SHARE_LINKS_V1_INDEXES}`,
     up(db: Database): void {
       db.exec(MOD_SHARE_LINKS_V1_DDL);
-      db.exec(MOD_SHARE_LINKS_V1_INDEXES);
+      runStatements(db, MOD_SHARE_LINKS_V1_INDEXES);
     },
   },
 ];

@@ -4,6 +4,7 @@ import {
   encodeWebAuthnStepUpAssertion,
   mintStepUpChallenge,
   nextStepUpPromptId,
+  untilRunning,
   type CallRpcWithStepUpOptions,
   type StepUpAssertionPayload,
   type StepUpChallengeContext,
@@ -62,7 +63,7 @@ export interface PendingGlobalStepUpEntry {
   readonly envId: string;
   readonly hostEpoch: number;
   readonly prompt: StepUpChallengePrompt;
-  readonly retryWithAssertion: (assertion: StepUpAssertionPayload) => Promise<unknown>;
+  readonly retryWithAssertion: StepUpChallengeContext['retryWithAssertion'];
   readonly resolve: (value: StepUpAssertionPayload | null | undefined) => void;
 }
 
@@ -166,7 +167,7 @@ export function useStepUpQueue(params: UseStepUpQueueParams): UseStepUpQueueResu
         return;
       }
       try {
-        await entry.retryWithAssertion(assertion);
+        await untilRunning((onRunning) => entry.retryWithAssertion(assertion, onRunning));
       } catch (err) {
         if (
           globalStepUpQueueRef.current[0] !== entry

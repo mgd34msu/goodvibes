@@ -3,14 +3,26 @@ import { GitBranch, RefreshCw, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
-import { parseUnifiedDiff } from '../lib/diff-parser.ts';
+import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges } from '../lib/changed-files.ts';
 import { computeLineDiff } from '../lib/line-diff.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
+import { DiffFileCard } from './DiffFileCard.tsx';
+import { ListEnd } from './ListEnd.tsx';
 
 export { collectBranchLineage };
 export const DEFAULT_VISIBLE_DIFF_ROWS = 800;
+
+/** The files that differ between two branches, and which ones these are. */
+interface BranchDiff {
+  readonly cwd: string;
+  readonly baseRef: string;
+  readonly targetRef: string;
+  readonly files: readonly ChangedFile[];
+}
+const NO_DIFF: BranchDiff = { cwd: '', baseRef: '', targetRef: '', files: [] };
 
 export function BranchCompareDrawer(props: {
   readonly open: boolean;
@@ -49,7 +61,10 @@ export function BranchCompareDrawer(props: {
   const [currentGitBranch, setCurrentGitBranch] = useState('');
   const [baseRef, setBaseRef] = useState('');
   const [targetRef, setTargetRef] = useState('');
-  const [gitDiffText, setGitDiffText] = useState('');
+  const [gitDiff, setGitDiff] = useState<BranchDiff>(NO_DIFF);
+  const [gitError, setGitError] = useState('');
+  const [collapsedFiles, setCollapsedFiles] = useState<Readonly<Record<string, boolean>>>({});
+  const [drawnFiles, setDrawnFiles] = useState(LIST_PAGE_ROWS);
   const [loadingGit, setLoadingGit] = useState(false);
   const [diffRefreshNonce, setDiffRefreshNonce] = useState(0);
   const portalTarget = useModalPortalTarget();
@@ -87,7 +102,8 @@ export function BranchCompareDrawer(props: {
       setCurrentGitBranch('');
       setBaseRef('');
       setTargetRef('');
-      setGitDiffText('');
+      setGitDiff(NO_DIFF);
+      setGitError('');
       setLoadingGit(false);
     }
   }, [client, initialMode]);
@@ -200,7 +216,8 @@ export function BranchCompareDrawer(props: {
   useEffect(() => {
     setBaseRef('');
     setTargetRef('');
-    setGitDiffText('');
+    setGitDiff(NO_DIFF);
+    setGitError('');
     if (open && mode === 'git') {
       void loadGitBranches();
     } else {
@@ -219,15 +236,18 @@ export function BranchCompareDrawer(props: {
     const reqClient = client;
     let cancelled = false;
     setLoadingGit(true);
+    setGitError('');
     void reqClient
-      .call<{ diff: string }>('git.diff', { cwd: activeCwd, baseRef, targetRef })
+      .call<GitChanges>('git.diff', { cwd: activeCwd, baseRef, targetRef })
       .then((res) => {
-        if (!cancelled && activeClientRef.current === reqClient) setGitDiffText(res.diff ?? '');
+        if (cancelled || activeClientRef.current !== reqClient) return;
+        setGitDiff({ cwd: activeCwd, baseRef, targetRef, files: listChangedFiles(res, [], 'head') });
+        setDrawnFiles(LIST_PAGE_ROWS);
       })
       .catch((err) => {
         if (!cancelled && activeClientRef.current === reqClient) {
-          setGitDiffText('');
-          if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+          setGitDiff(NO_DIFF);
+          setGitError(errMsg(err));
         }
       })
       .finally(() => {
@@ -254,7 +274,19 @@ export function BranchCompareDrawer(props: {
   );
   const hiddenRowCount = Math.max(0, chatDiff.rows.length - visibleChatRows.length);
 
-  const parsedGitFiles = useMemo(() => parseUnifiedDiff(gitDiffText), [gitDiffText]);
+  const toggleFile = useCallback((path: string): void => setCollapsedFiles((prev) => ({ ...prev, [path]: !prev[path] })), []);
+  /** Gets the lines of a file that did not fit in with the others. */
+  const loadFile = useStableCallback((path: string): void => {
+    const file = gitDiff.files.find((one) => one.path === path);
+    if (!client || !file) return;
+    const { cwd, baseRef: from, targetRef: to } = gitDiff;
+    client.call<GitChanges>('git.diff', { cwd, baseRef: from, targetRef: to, filePath: path, ...(file.oldPath ? { oldPath: file.oldPath } : {}) })
+      .then((changes) => {
+        const whole = withAllLines(file, changes);
+        setGitDiff((prev) => ({ ...prev, files: prev.files.map((one) => (one === file ? whole : one)) }));
+      })
+      .catch((err: unknown) => onNotify(errMsg(err), 'error'));
+  });
 
   if (!open) return null;
 
@@ -378,25 +410,25 @@ export function BranchCompareDrawer(props: {
             <div className="gv-branch-diff-scroll" style={{ padding: 8 }}>
               {loadingGit ? (
                 <div className="gv-muted">Loading git diff…</div>
-              ) : parsedGitFiles.length === 0 ? (
+              ) : gitError ? (
+                <div className="gv-banner-warn" role="alert">{gitError}</div>
+              ) : gitDiff.files.length === 0 ? (
                 <div className="gv-muted">No differences between <code>{baseRef}</code> and <code>{targetRef}</code>.</div>
               ) : (
-                parsedGitFiles.map((file) => (
-                  <div key={file.path} className="gv-diff-file" style={{ marginBottom: 8 }}>
-                    <div className="gv-diff-file-head">
-                      <span className="gv-mono">{file.path}</span>
-                      <span>
-                        <span className="gv-text-success">+{file.additions}</span>{' '}
-                        <span className="gv-text-danger">-{file.deletions}</span>
-                      </span>
-                    </div>
-                    <div className="gv-diff-body">
-                      {file.lines.map((line, i) => (
-                        <div key={i} className={`gv-diff-line ${line.kind}`}>{line.text || ' '}</div>
-                      ))}
-                    </div>
-                  </div>
-                ))
+                <div className="gv-dest-stack">
+                  <div className="gv-muted">{gitDiff.files.length.toLocaleString()} changed file{gitDiff.files.length === 1 ? '' : 's'}</div>
+                  {gitDiff.files.slice(0, drawnFiles).map((file) => (
+                    <DiffFileCard
+                      key={file.path}
+                      file={file}
+                      collapsed={Boolean(collapsedFiles[file.path])}
+                      isCut={file.isCut}
+                      onLoadLines={loadFile}
+                      onToggleCollapse={toggleFile}
+                    />
+                  ))}
+                  <ListEnd shown={drawnFiles} hasMore={drawnFiles < gitDiff.files.length} onMore={() => setDrawnFiles((n) => n + LIST_PAGE_ROWS)} />
+                </div>
               )}
             </div>
           </>

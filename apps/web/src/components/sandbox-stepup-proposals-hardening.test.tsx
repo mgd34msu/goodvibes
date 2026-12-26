@@ -1647,6 +1647,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         return { ok: true };
       },
       'usage.conversation': () => ({ figures: {}, uncounted: [] }),
+      'voice.recordings.list': () => ({ recordings: [] }),
     });
 
     const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];

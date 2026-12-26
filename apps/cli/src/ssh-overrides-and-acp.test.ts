@@ -214,7 +214,7 @@ describe('ssh overrides and acp', () => {
       const readParsed = readTool.inputSchema.parse({ path: 'notes.txt', startLine: 2, endLine: 3 });
       const readRes = await readTool.execute(readParsed, ctx);
       expect(readRes.ok).toBe(true);
-      expect(readRes.output).toBe('2: line2\n3: line3');
+      expect(readRes.output).toBe('2: line2\n3: line3\n[Showing lines 2-3 of 4. Pass startLine=4 to read more.]');
 
       // 2. `edit` using real tools-core schema: target / replacement + find_base64 / replace_base64
       const editTool = registry.get('edit')!;

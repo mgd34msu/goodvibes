@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { unrefTimer } from '@goodvibes/contracts';
+import { runStatements } from '@goodvibes/kernel';
 
 /**
  * Inbound daemon email triage & expectation supervisor lifted from v3 `platform/email/inbound-supervisor.ts`:
@@ -156,7 +157,7 @@ export class InboundMailSupervisor {
     private readonly onNotice?: (notice: InboundTriageNotice) => void,
     private readonly options?: InboundMailSupervisorOptions,
   ) {
-    this.db.exec(`
+    runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_email_cursors (
         account_id TEXT NOT NULL,
         mailbox TEXT NOT NULL,

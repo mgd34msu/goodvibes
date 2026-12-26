@@ -69,6 +69,7 @@ export interface StepUpClientCallOptions {
   readonly timeoutMs?: number | undefined;
   readonly stepUpAssertion?: string | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly isShown?: boolean | undefined;
 }
 
 export type StepUpRpcClient = Pick<GoodVibesClient, 'call'> & {
@@ -90,6 +91,8 @@ export interface CallRpcWithStepUpOptions {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly timeoutMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly isShown?: boolean | undefined;
+  readonly onRunning?: (() => void) | undefined;
 }
 
 export type StepUpAssertionPayload = string | WebAuthnStepUpAssertionPayload;
@@ -107,8 +110,15 @@ export interface StepUpChallengeContext {
    * `onVerified` callback can await the retried RPC before closing the modal (so retry
    * errors surface in-modal); `createStepUpAwareClientProxy` then resolves the original
    * `client.call(...)` with the exact retried result without issuing a duplicate RPC.
+   * `onRunning` says that the service works on it: from then on the modal isn't needed, and the original call
+   * ends as the retried one does.
    */
-  readonly retryWithAssertion: (assertion: StepUpAssertionPayload) => Promise<unknown>;
+  readonly retryWithAssertion: (assertion: StepUpAssertionPayload, onRunning?: () => void) => Promise<unknown>;
+}
+
+/** Ends with a call, or as soon as the service works on it: what takes long goes on without the question for the passkey. */
+export function untilRunning(call: (onRunning: () => void) => Promise<unknown>): Promise<void> {
+  return new Promise((resolve, reject) => { call(resolve).then(() => resolve(), reject); });
 }
 
 export type StepUpChallengeHandler = (
@@ -828,6 +838,8 @@ export async function callRpcWithStepUp<TResult = unknown>(
     ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
     ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.isShown ? { isShown: true } : {}),
+    ...(options?.onRunning ? { onRunning: options.onRunning } : {}),
   };
   if (!stepUpAssertion) {
     return Object.keys(callOptions).length > 0
@@ -951,6 +963,7 @@ export function createStepUpAwareClientProxy(
       ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
       ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
       ...(optsObj?.signal ? { signal: optsObj.signal } : {}),
+      ...(optsObj?.isShown ? { isShown: true } : {}),
     };
     const existingAssertion = typeof optsObj?.stepUpAssertion === 'string' && optsObj.stepUpAssertion.trim().length > 0
       ? optsObj.stepUpAssertion.trim()
@@ -986,13 +999,23 @@ export function createStepUpAwareClientProxy(
       }
       let retryCompleted = false;
       let retriedResult: TResult | undefined;
+      let running: Promise<TResult> | undefined;
 
-      const retryWithAssertion = async (assertionPayload: StepUpAssertionPayload): Promise<TResult> => {
+      const retryWithAssertion = async (assertionPayload: StepUpAssertionPayload, onRunning?: () => void): Promise<TResult> => {
         const encodedAssertion = encodeAssertionPayload(assertionPayload);
         if (!encodedAssertion) {
           throw new StepUpCancelledError();
         }
-        const result = await callRpcWithStepUp<TResult>(underlying, method, paramRecord, encodedAssertion, optionsWithAssertion);
+        const retry: Promise<TResult> = callRpcWithStepUp<TResult>(underlying, method, paramRecord, encodedAssertion, {
+          ...optionsWithAssertion,
+          ...(onRunning ? {
+            onRunning: () => {
+              running = retry;
+              onRunning();
+            },
+          } : {}),
+        });
+        const result = await retry;
         retryCompleted = true;
         retriedResult = result;
         return result;
@@ -1010,6 +1033,7 @@ export function createStepUpAwareClientProxy(
       if (retryCompleted) {
         return retriedResult as TResult;
       }
+      if (running) return running;
       if (assertionPayload === null || assertionPayload === undefined) {
         throw new StepUpCancelledError();
       }

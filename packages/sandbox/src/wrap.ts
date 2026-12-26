@@ -16,10 +16,12 @@ import { gitIdentityFolder, gitSettingsFiles } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { detectLandlockHelper } from './landlock-helper.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
+import { withCheckedMounts } from './mount-check.ts';
 import { detectMountHelper, helperArgs, helperList, mountArgs, mountsOf, type Mount } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import { linksInOwnHome } from './own-home.ts';
 import {
+  assertIsFolder,
   assertNotForbiddenSystemCwd,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
@@ -33,6 +35,7 @@ import {
   isPathStrictlyInside,
   isProtectedCoverRoot,
   isV4GoodVibesWorktreePath,
+  leadsElsewhere,
   listGoodVibesProductHomes,
   matchesForbiddenSystemPath,
   pathEntryLstat as readPathEntry,
@@ -134,6 +137,11 @@ export function wrapContainedCommand(
   argv: readonly string[],
   options: {
     readonly cwd: string;
+    /**
+     * The caller has checked where `cwd` really is, this is that path, and the command is started there. When it leads
+     * somewhere else by now, there is an error instead.
+     */
+    readonly isCheckedCwd?: boolean | undefined;
     /** The command's environment has Git leave out the settings of the computer. */
     readonly withoutSystemGitSettings?: boolean | undefined;
     readonly useBubblewrap?: boolean | undefined;
@@ -170,6 +178,7 @@ export function wrapContainedCommand(
 ): WrappedCommand {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
   const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
+  assertIsFolder(options.cwd);
   if (wantSandbox) {
     assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
   }
@@ -207,6 +216,7 @@ export function wrapContainedCommand(
       return pathEntryLstat(path)?.isSymbolicLink() ? readRealPath(path) : join(folder === '/' ? folder : resolveRealOrParent(folder), name);
     });
     const realCwd = assertNotForbiddenSystemCwd(options.cwd, 'sandbox working directory');
+    if (options.isCheckedCwd && realCwd !== options.cwd) throw leadsElsewhere(options.cwd);
     const rawHome = process.env['HOME']?.trim() || homedir();
     const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
     const productHomes = listGoodVibesProductHomes(realHome);
@@ -341,6 +351,8 @@ export function wrapContainedCommand(
         return false;
       };
       const addedRoBinds: string[] = [];
+      /** Where one of them really is, if programs look for it under another path. That one was checked, so that one is shown. */
+      const realPlaces = new Map<string, string>();
       const seenRoBinds = new Set<string>(['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc', '/tmp', '/proc', '/dev']);
       const effectiveArgv = [...argv];
       const binArg = effectiveArgv[0];
@@ -390,6 +402,7 @@ export function wrapContainedCommand(
               if ((parentDir === '/tmp' || isBlockedAutoBindDir(parentDir)) && !seenRoBinds.has(p)) {
                 seenRoBinds.add(p);
                 addedRoBinds.push(p);
+                realPlaces.set(p, realBin);
               }
             }
           }
@@ -433,6 +446,7 @@ export function wrapContainedCommand(
             }
             seenRoBinds.add(candidate);
             addedRoBinds.push(candidate);
+            realPlaces.set(candidate, realCandidate);
           }
         }
       }
@@ -451,6 +465,7 @@ export function wrapContainedCommand(
         if (isDenied(at) || (source !== at && isDenied(source))) continue;
         seenRoBinds.add(at);
         addedRoBinds.push(at);
+        realPlaces.set(at, source);
       }
 
       // If /etc/resolv.conf is a symlink into /run (e.g. systemd-resolved), bind ONLY that resolved file
@@ -600,6 +615,17 @@ export function wrapContainedCommand(
       const hostBoundRoots: ReadonlySet<string> = new Set([realCwd, ...addedRoBinds, ...addedRwBinds, ...aroundToShow]);
       const writableBoundRoots: ReadonlySet<string> = new Set(cwdIsReadOnly ? addedRwBinds : [realCwd, ...addedRwBinds]);
       const isStrictlyInsideAnyRoot = (targetPath: string, roots: ReadonlySet<string>): boolean => isInOneOf(dirname(resolve(targetPath)), roots);
+      const isShown = (path: string): boolean => isInOneOf(path, hostBoundRoots);
+      const shownLinks = ownFolders.length > 0 ? linksToFolders([rawHome], isShown) : [];
+      /**
+       * Something is mounted without following a link. In what the command sees anyway there can be links on the way to it,
+       * and one of `shownLinks` can lead there.
+       */
+      const placeInView = (path: string): string => {
+        const link = shownLinks.find((one) => isPathStrictlyInside(path, one.path));
+        const at = link ? join(link.source, relative(link.path, path)) : path;
+        return isStrictlyInsideAnyRoot(at, hostBoundRoots) ? resolveRealOrParent(at) : at;
+      };
       const cwdIsNestedReadOnly = cwdIsReadOnly && isStrictlyInsideAnyRoot(realCwd, writableBoundRoots);
       // Partition read-only binds so any RO bind strictly inside realCwd (or extraRwBinds) —
       // including a read-only cwd nested inside an extraRwBinds ancestor — is emitted AFTER
@@ -611,7 +637,7 @@ export function wrapContainedCommand(
         if (isStrictlyInsideAnyRoot(roPath, writableBoundRoots)) {
           postRwRoBindPaths.push(roPath);
         } else {
-          preRwRoBinds.push('--ro-bind', roPath, roPath);
+          preRwRoBinds.push('--ro-bind', realPlaces.get(roPath) ?? roPath, placeInView(roPath));
         }
       }
       if (cwdIsNestedReadOnly && !postRwRoBindPaths.some((p) => isPathEqual(p, realCwd))) {
@@ -643,7 +669,7 @@ export function wrapContainedCommand(
       }
       const postRwRoBinds: string[] = [];
       for (const roPath of postRwRoBindPaths) {
-        postRwRoBinds.push('--ro-bind', roPath, roPath);
+        postRwRoBinds.push('--ro-bind', realPlaces.get(roPath) ?? roPath, realPlaces.has(roPath) ? placeInView(roPath) : roPath);
       }
       const sensitiveCovers: string[] = [];
       const seenCovers = new Set<string>();
@@ -651,7 +677,9 @@ export function wrapContainedCommand(
         if (isProtectedCoverRoot(targetPath) || targetPath === realCwd) return;
         if (seenCovers.has(targetPath)) return;
         seenCovers.add(targetPath);
-        if (roBindSource !== undefined) sensitiveCovers.push('--ro-bind', roBindSource, targetPath);
+        const source = roBindSource === undefined ? undefined : resolveRealOrParent(roBindSource);
+        const mayBeRead = source !== undefined && (source === roBindSource || !expandedDeniedTargets.some((denied) => isPathAtOrInside(source, denied)));
+        if (mayBeRead) sensitiveCovers.push('--ro-bind', source, targetPath);
         else if (isDir) sensitiveCovers.push('--tmpfs', targetPath);
         else sensitiveCovers.push('--ro-bind', '/dev/null', targetPath);
       };
@@ -928,7 +956,7 @@ export function wrapContainedCommand(
         sortedParentOverlays.some((overlayDir) => isPathStrictlyInside(targetPath, overlayDir));
       const hasUncoveredSymlinkAncestor = (targetPath: string): boolean => {
         let cur = dirname(targetPath);
-        while (isStrictlyInsideAnyRoot(cur, writableBoundRoots) && !isProtectedCoverRoot(cur)) {
+        while (isStrictlyInsideAnyRoot(cur, hostBoundRoots) && !isProtectedCoverRoot(cur)) {
           const curSt = pathEntryLstat(cur);
           if (curSt?.isSymbolicLink() && !overlayDirs.has(cur)) return true;
           const next = dirname(cur);
@@ -1161,7 +1189,6 @@ export function wrapContainedCommand(
         ...mountsOf(cwdIsNestedReadOnly ? [] : [cwdIsReadOnly ? '--ro-bind' : '--bind', realCwd, realCwd]),
       ];
       const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]);
-      const isShown = (path: string): boolean => isInOneOf(path, hostBoundRoots);
 
       // In place of the settings of the computer, so that every other setting still comes before it. Only where Git leaves
       // those out, or the person's own settings files are covered, it takes their place: Git gives up when it can't open them.
@@ -1193,7 +1220,7 @@ export function wrapContainedCommand(
           ...(sessionFolder ? sessionMounts(sessionFolder) : []),
           ...databases,
           ...(ownHome ? [{ kind: 'bind' as const, source: ownHome, path: ownHome, folder: true }] : []),
-          ...(ownFolders.length > 0 ? linksToFolders([rawHome], isShown) : []),
+          ...shownLinks,
         ].map((mount) => ({ mount, depth: depthOf(mount.path) })).sort((a, b) => a.depth - b.depth).map(({ mount }) => mount);
       }
       if (sessionFolder) {
@@ -1228,7 +1255,7 @@ export function wrapContainedCommand(
       const sharedCovers = helper?.canWatch
         ? covers.flatMap(({ kind, source, path }) => {
             const root = overlayDirs.has(dirname(path)) ? undefined : [...writableBoundRoots].find((folder) => isPathStrictlyInside(path, folder));
-            return root && pathEntryLstat(path) ? [{ path, root, isReadable: kind === 'ro-bind' && source === path }] : [];
+            return root && pathEntryLstat(path) ? [{ path, root, isReadable: kind === 'ro-bind' && source !== '/dev/null' }] : [];
           })
         : [];
       const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers);
@@ -1270,7 +1297,7 @@ export function wrapContainedCommand(
                 '--chdir', realCwd,
                 '--cap-drop', 'ALL',
                 '--',
-                ...(options.isDetached ? inOwnSession([...before, ...effectiveArgv]) : [...before, ...effectiveArgv]),
+                ...withCheckedMounts(realCwd, mounts, options.isDetached ? inOwnSession([...before, ...effectiveArgv]) : [...before, ...effectiveArgv]),
               ],
           sandboxedWithBwrap: true,
           sandboxBackend: 'bwrap',
@@ -1355,7 +1382,7 @@ export function wrapContainedCommand(
               readOnlyCwd: options.readOnlyCwd,
             }),
             '--',
-            ...seatbeltStart({ GIT_CONFIG_GLOBAL: gitSettingsFile, ...gitCommand?.env }, gitCommand?.folder, seatbeltRoFiles),
+            ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, { GIT_CONFIG_GLOBAL: gitSettingsFile, ...gitCommand?.env }, gitCommand?.folder, seatbeltRoFiles),
             ...before,
             ...command,
           ],
@@ -1377,6 +1404,7 @@ export function wrapContainedCommand(
             launcherPath: landlock.launcherPath,
             abiVersion: landlock.abiVersion,
             cwd: realCwd,
+            isCheckedCwd: options.isCheckedCwd,
             isolateNetwork: options.isolateNetwork,
             privateTmpDir: effectivePrivateTmpDir,
             around,

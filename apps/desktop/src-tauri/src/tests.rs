@@ -1607,13 +1607,7 @@ fn selects_screenshot_backends_and_enforces_png_size_and_format_bounds() {
 }
 
 #[test]
-fn validates_speech_timeout_bounds_and_backend_selection() {
-    assert_eq!(clamp_speech_timeout_secs(None), DEFAULT_SPEECH_TIMEOUT_SECS);
-    assert_eq!(clamp_speech_timeout_secs(Some(0)), MIN_SPEECH_TIMEOUT_SECS);
-    assert_eq!(clamp_speech_timeout_secs(Some(1)), MIN_SPEECH_TIMEOUT_SECS);
-    assert_eq!(clamp_speech_timeout_secs(Some(20)), 20);
-    assert_eq!(clamp_speech_timeout_secs(Some(999)), MAX_SPEECH_TIMEOUT_SECS);
-
+fn validates_speech_backend_selection() {
     let model = PathBuf::from("/tmp/ggml-base.en.bin");
     let whisper_plan = select_speech_backend(
         "linux",

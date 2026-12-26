@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import type { Database } from 'bun:sqlite';
-import { chmodPrivateFile } from '@goodvibes/sandbox';
+import { chmodPrivateFile, runStatements } from '@goodvibes/sandbox';
 
 /**
  * bun:sqlite is a Bun-only builtin, and a static import of it makes the whole
@@ -223,13 +223,13 @@ export function openLog(path: string): Database {
       // Inspect only after acquiring the writer lock: another process may
       // have initialized or migrated this database while we were waiting.
       if (rowsOf(db, 'SELECT 1 FROM sqlite_master').length === 0) {
-        db.exec(SCHEMA);
+        runStatements(db, SCHEMA);
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
         return;
       }
       let [{ user_version: version }] = rowsOf<{ user_version: number }>(db, 'PRAGMA user_version') as [{ user_version: number }];
       while (version !== SCHEMA_VERSION && MIGRATIONS[version] !== undefined) {
-        db.exec(MIGRATIONS[version]!);
+        runStatements(db, MIGRATIONS[version]!);
         db.exec(`PRAGMA user_version = ${++version};`);
       }
       if (version !== SCHEMA_VERSION) {

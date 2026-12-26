@@ -1,6 +1,31 @@
 import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 
 /**
+ * How a helper in Perl opens the paths it was given. They were checked some time ago, and a command may have put a link in the
+ * way since. 38 and 1: the kernel, or what GoodVibes itself runs in, doesn't have the call for it.
+ */
+export const PERL_OPEN = String.raw`
+# Opens a path only to refer to it, and not if there is a link in it.
+sub open_exactly {
+  my ($path) = @_;
+  my $how = pack 'Q3', 0x280000, 0, 4;
+  return syscall($n{openat2}, -100, $path, $how, 24);
+}
+# The same on every kernel.
+sub open_in_place {
+  my ($path) = @_;
+  my $open = open_exactly($path);
+  return $open if $open >= 0 || $! != 38 && $! != 1;
+  $open = syscall($n{openat}, -100, $path, 0x280000 | $n{nofollow}, 0);
+  return $open if $open < 0 || (readlink("/proc/self/fd/$open") // '') eq $path;
+  syscall($n{close}, $open);
+  $! = 40;
+  return -1;
+}
+sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by now: there is a link in its way that was not there before\n"; exit 126 }
+`;
+
+/**
  * The programs that set up a sandbox from the inside (see `mounts.ts`). Both do the same: Perl starts in 2 ms, and the one in
  * JavaScript is for computers without Perl.
  *
@@ -26,6 +51,9 @@ import { BUN_TREES, PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
  *
  * All of it goes by names read once and folders known by their number, never by what a path leads to a moment later.
  * The first process keeps the rights it needs for that. The command has none, and can't look into it.
+ *
+ * Other commands may be at work in the same folders while the mounts are made. So what is mounted, and what it is mounted on,
+ * are opened first, and not if there is a link on the way: the list has only real paths.
  */
 export const PERL_HELPER = String.raw`
 my ($list, $watching, $host, $cwd, $numbers, $filter, $watcher) = splice @ARGV, 0, 7;
@@ -42,7 +70,8 @@ if (!$command) {
   close $said;
   close $tell;
   make_mounts(fields($watching));
-  chdir $cwd or failed($cwd);
+  my $start = open_in_place($cwd);
+  $start >= 0 && chdir "/proc/self/fd/$start" or failed($cwd);
   my $listener = -1;
   if ($watching) {
     my $code = pack 'H*', $filter;
@@ -102,8 +131,16 @@ while (1) {
   read_changes() if $changed;
 }
 
-sub failed { print STDERR "goodvibes: the sandbox could not be set up: $_[0]: $!\n"; exit 126 }
-
+sub failed {
+  my ($error, $path) = ($! + 0, $_[0] =~ s{\A\Q$host\E/real}{}r);
+  leads_elsewhere($path) if $error == 40;
+  $! = $error;
+  print STDERR $error == 2 && $path eq $cwd
+    ? "goodvibes: The folder \"$path\" isn't there, so nothing can be started in it.\n"
+    : "goodvibes: the sandbox could not be set up: $_[0]: $!\n";
+  exit 126;
+}
+${PERL_OPEN}
 # The texts of the list from one place to another. For the first try on a computer, the list itself is given.
 sub fields {
   my ($from, $length) = @_;
@@ -127,28 +164,59 @@ sub rights {
   return syscall($n{capset}, $who, $rights) == 0;
 }
 
+# Opens a folder, and makes it first if it is missing.
+sub folder_at {
+  my ($path) = @_;
+  my $open = open_in_place($path);
+  return $open if $open >= 0 || $! != 2;
+  my ($above, $name) = cut($path);
+  my $in = folder_at($above);
+  return $in if $in < 0;
+  syscall($n{mkdirat}, $in, $name, 0755);
+  syscall($n{close}, $in);
+  return open_in_place($path);
+}
+sub cut { my ($above, $name) = $_[0] =~ m{\A(.*)/([^/]+)\z}s; return ($above eq '' ? '/' : $above, $name) }
 # Makes something to mount on.
 sub place {
   my ($path, $folder, $is_mark) = @_;
-  my $at = '';
-  my @parts = split m{/}, substr($path, 1);
-  pop @parts;
-  for (@parts) { $at .= "/$_"; mkdir $at, 0755 unless -d $at }
-  return make_mark($path, $folder) if $is_mark;
-  if ($folder) { mkdir $path, 0755 }
-  else { open my $file, '>>', $path }
+  my ($above, $name) = cut($path);
+  my $in = folder_at($above);
+  return if $in < 0;
+  make_mark($name, $folder, $in, $is_mark ? () : (0755, 0644));
+  syscall($n{close}, $in);
 }
 # In a folder of the command's own, it has permissions that tell it from what the command makes (MOUNT_POINT_MODE).
 sub make_mark {
-  my ($path, $folder) = @_;
-  return mkdir $path, 0400 if $folder;
-  my $open = syscall($n{openat}, -100, $path, 0300, 0100);
+  my ($path, $folder, $in, $for_folder, $for_file) = @_;
+  $in //= -100;
+  return syscall($n{mkdirat}, $in, $path, $for_folder // 0400) == 0 if $folder;
+  my $open = syscall($n{openat}, $in, $path, 0300, $for_file // 0100);
   return $open >= 0 && syscall($n{close}, $open) == 0;
 }
 sub attach {
   my ($kind, $source, $path) = @_;
-  return syscall($n{mount}, $tmpfs, $path, $tmpfs, 6, $mode) if $kind eq 'tmpfs';
-  return syscall($n{mount}, $source, $path, 0, 20480, 0);
+  my ($from, $tree, $result) = ($kind eq 'tmpfs' ? 0 : open_in_place($source), -1, -1);
+  my $to = $from < 0 ? -1 : open_in_place($path);
+  my ($what, $at) = ("/proc/self/fd/$from", "/proc/self/fd/$to");
+  if ($to < 0) { }
+  elsif ($kind eq 'tmpfs') { $result = syscall($n{mount}, $tmpfs, $at, $tmpfs, 6, $mode) }
+  else {
+    # Read-only before it is there. Needs Linux 5.12.
+    if ($kind eq 'ro') {
+      my $closed = pack 'Q4', 1, 0, 0, 0;
+      $tree = syscall($n{open_tree}, $from, $itself, 0x89001);
+      $result = syscall($n{move_mount}, $tree, $itself, $to, $itself, 0x44) if $tree >= 0 && syscall($n{mount_setattr}, $tree, $itself, 0x9000, $closed, 32) == 0;
+    }
+    if ($result != 0) {
+      $result = syscall($n{mount}, $what, $at, 0, 20480, 0);
+      close_all($path) if $result == 0 && $kind eq 'ro';
+    }
+  }
+  my $error = $! + 0;
+  for ($from, $to, $tree) { syscall($n{close}, $_) if $_ > 0 }
+  $! = $error;
+  return $result;
 }
 sub close_mount {
   my ($path) = @_;
@@ -156,14 +224,15 @@ sub close_mount {
 }
 sub close_all {
   my ($path) = @_;
-  my $closed = pack 'Q4', 1, 0, 0, 0;
-  return if syscall($n{mount_setattr}, -100, $path, 0x8000, $closed, 32) == 0;
+  my $is_closed;
   open my $all, '<', '/proc/self/mountinfo' or failed('mountinfo');
   for (<$all>) {
     my $at = (split ' ')[4];
     $at =~ s/\\(\d{3})/chr oct $1/ge;
-    close_mount($at) if $at eq $path || index($at, "$path/") == 0;
+    if ($at eq $path || index($at, "$path/") == 0) { close_mount($at); $is_closed = 1 }
   }
+  $! = 40;
+  $is_closed or failed($path);
 }
 sub make_devices {
   my $new = "$host/devices";
@@ -208,10 +277,15 @@ sub make_mounts {
     if ($kind eq 'link') {
       my $made = syscall($n{open_tree}, -100, $source, 0x80101);
       next if $made >= 0 && syscall($n{move_mount}, $made, $itself, -100, $path, 4) == 0;
-      ($kind, $source) = ('ro', "$host/real$path");
+      # Its folder is read-only by now.
+      my $file = "$host/real$path";
+      syscall($n{mount}, $file, $path, 0, 20480, 0) == 0 or failed($path);
+      close_all($path);
+      next;
     }
     my $may_be_gone = $kind =~ s/-try\z//;
     if (attach($kind, $source, $path) != 0) {
+      $! != 40 || $may_be_gone or failed($path);
       $kind eq 'tmpfs' || $may_be_gone || -e $source or failed($source);
       place($path, $kind eq 'tmpfs' || -d $source, $may_be_gone);
       if (attach($kind, $source, $path) != 0) {
@@ -221,7 +295,6 @@ sub make_mounts {
         next;
       }
     }
-    close_all($path) if $kind eq 'ro';
   }
   syscall($n{mount}, $tmpfs, $host, $tmpfs, 7, $mode) == 0 or failed($host);
 }
@@ -823,13 +896,6 @@ sub change_mode {
   return $error;
 }
 
-# Opens a path only to refer to it, and not if there is a link in it.
-sub open_exactly {
-  my ($path) = @_;
-  my $how = pack 'Q3', 0x280000, 0, 4;
-  return syscall($n{openat2}, -100, $path, $how, 24);
-}
-
 # Mounts something for the command, whose mounts are not the ones of this process: it goes there and back. With $is_instead
 # it takes the place of what is mounted there, with no moment in between. Needs Linux 6.5. $source is a path or the number
 # of something open.
@@ -1022,7 +1088,31 @@ const say = (text) => {
   const reason = functions({ strerror: { args: [i32], returns: FFIType.cstring } })?.strerror(error) ?? error;
   call("write", 2, Buffer.from("goodvibes: " + text + ": " + reason + "\n", "latin1"), text.length + reason.length + 14);
 };
-const failed = (what) => { say("the sandbox could not be set up: " + what); call("exit", 126); };
+const stopWith = (sentence) => {
+  const text = Buffer.from("goodvibes: " + sentence + "\n", "latin1");
+  call("write", 2, text, text.length);
+  call("exit", 126);
+};
+const leadsElsewhere = (path) => stopWith("\"" + path + "\" leads somewhere else by now: there is a link in its way that was not there before");
+const failed = (what, isStart = false) => {
+  const path = what.replace(/^\/run\/goodvibes-host\/real/, "");
+  if (error === 40) leadsElsewhere(path);
+  if (error === 2 && isStart) stopWith("The folder \"" + path + "\" isn't there, so nothing can be started in it.");
+  say("the sandbox could not be set up: " + what);
+  call("exit", 126);
+};
+/** Opens a path only to refer to it, and not if there is a link in it. */
+const openExactly = (path) => call("openat2", -100, path, new BigUint64Array([0x280000n, 0n, 4n]), 24);
+/** The same on every kernel. */
+const openInPlace = (path) => {
+  let open = openExactly(path);
+  if (open >= 0 || (error !== 38 && error !== 1)) return open;
+  open = call("openat", -100, path, 0x280000 | n.nofollow, 0);
+  if (open < 0 || readlink("/proc/self/fd/" + open) === path) return open;
+  call("close", open);
+  error = 40;
+  return -1;
+};
 const kept = [];
 const pointersTo = (texts) => new BigUint64Array([...texts.map((text) => {
   const part = Buffer.from(text + "\0", "latin1");
@@ -1192,8 +1282,6 @@ const handOver = (id, open, flags) => {
 };
 
 const renameWith = (from, to, flags) => (does("renameat2", -100, from, -100, to, flags) ? 0 : error);
-// Opens a path only to refer to it, and not if there is a link in it.
-const openExactly = (path) => call("openat2", -100, path, new BigUint64Array([0x280000n, 0n, 4n]), 24);
 `;
 
 /**
@@ -1211,32 +1299,62 @@ const fields = (from, to) => {
   const part = text.slice(from, to);
   return part === "" ? [] : part.slice(0, -1).split("\0");
 };
-const makeMark = (path, isFolder) => {
-  if (isFolder) return does("mkdir", path, 0o400);
-  const open = call("openat", -100, path, 0o300, 0o100);
+const makeMark = (path, isFolder, folder = -100, modes = [0o400, 0o100]) => {
+  if (isFolder) return does("mkdirat", folder, path, modes[0]);
+  const open = call("openat", folder, path, 0o300, modes[1]);
   return open >= 0 && does("close", open);
 };
 const makeFile = (path) => { const open = call("open", path, 0o101, 0o666); if (open >= 0) call("close", open); };
-const place = (path, isFolder, isMark) => {
-  let at = "";
-  for (const part of path.slice(1).split("/").slice(0, -1)) {
-    at += "/" + part;
-    if (!stat(at)?.isFolder) call("mkdir", at, 0o755);
-  }
-  if (isMark) makeMark(path, isFolder);
-  else if (isFolder) call("mkdir", path, 0o755);
-  else makeFile(path);
+/** The folder something lies in, and its name there. */
+const cut = (path) => { const at = path.lastIndexOf("/"); return [path.slice(0, at) || "/", path.slice(at + 1)]; };
+// Opens a folder, and makes it first if it is missing.
+const folderAt = (path) => {
+  const open = openInPlace(path);
+  if (open >= 0 || error !== 2) return open;
+  const [above, name] = cut(path);
+  const folder = folderAt(above);
+  if (folder < 0) return folder;
+  call("mkdirat", folder, name, 0o755);
+  call("close", folder);
+  return openInPlace(path);
 };
-const attach = (kind, source, path) => (kind === "tmpfs"
-  ? does("mount", "tmpfs", path, "tmpfs", 6, "mode=0755")
-  : does("mount", source, path, 0, 20480, 0));
+const place = (path, isFolder, isMark) => {
+  const [above, name] = cut(path);
+  const folder = folderAt(above);
+  if (folder < 0) return;
+  makeMark(name, isFolder, folder, isMark ? undefined : [0o755, 0o644]);
+  call("close", folder);
+};
+const attach = (kind, source, path) => {
+  const from = kind === "tmpfs" ? 0 : openInPlace(source);
+  const to = from < 0 ? -1 : openInPlace(path);
+  let [tree, isDone] = [-1, false];
+  if (to < 0) {}
+  else if (kind === "tmpfs") isDone = does("mount", "tmpfs", "/proc/self/fd/" + to, "tmpfs", 6, "mode=0755");
+  else {
+    // Read-only before it is there. Needs Linux 5.12.
+    if (kind === "ro") {
+      tree = call("open_tree", from, "", 0x89001);
+      isDone = tree >= 0 && does("mount_setattr", tree, "", 0x9000, CLOSED(), 32) && does("move_mount", tree, "", to, "", 0x44);
+    }
+    if (!isDone) {
+      isDone = does("mount", "/proc/self/fd/" + from, "/proc/self/fd/" + to, 0, 20480, 0);
+      if (isDone && kind === "ro") closeAll(path);
+    }
+  }
+  for (const open of [from, to, tree]) if (open > 0) call("close", open);
+  return isDone;
+};
 const closeMount = (path) => { if (!does("mount", "none", path, 0, 4135, 0) && !does("mount", "none", path, 0, 4143, 0)) failed(path); };
 const closeAll = (path) => {
-  if (does("mount_setattr", -100, path, 0x8000, CLOSED(), 32)) return;
+  let isClosed = false;
   for (const line of readText("/proc/thread-self/mountinfo").split("\n").filter(Boolean)) {
     const at = line.split(" ")[4].replace(/\\(\d{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8)));
-    if (at === path || at.startsWith(path + "/")) closeMount(at);
+    if (at !== path && !at.startsWith(path + "/")) continue;
+    closeMount(at);
+    isClosed = true;
   }
+  if (!isClosed) leadsElsewhere(path);
 };
 const makeDevices = () => {
   const made = host + "/devices";
@@ -1278,22 +1396,24 @@ const makeMounts = (mounts) => {
     if (kind === "link") {
       const made = call("open_tree", -100, source, 0x80101);
       if (made >= 0 && does("move_mount", made, "", -100, path, 4)) continue;
-      [kind, source] = ["ro", host + "/real" + path];
+      // Its folder is read-only by now.
+      if (!does("mount", host + "/real" + path, path, 0, 20480, 0)) failed(path);
+      closeAll(path);
+      continue;
     }
     const mayBeGone = kind.endsWith("-try");
     if (mayBeGone) kind = kind.slice(0, -4);
     if (!attach(kind, source, path)) {
+      if (error === 40 && !mayBeGone) failed(path);
       const there = kind === "tmpfs" ? null : stat(source);
-      if (!there && kind !== "tmpfs" && !mayBeGone) failed(source);
+      if (!there && kind !== "tmpfs" && !mayBeGone) failed(source, path === cwd);
       place(path, !there || there.isFolder, mayBeGone);
       if (!attach(kind, source, path)) {
         if (!mayBeGone) failed(path);
         // Gone again. If it comes back, it is shown then.
         takeMark(path);
-        continue;
       }
     }
-    if (kind === "ro") closeAll(path);
   }
   if (!does("mount", "tmpfs", host, "tmpfs", 7, "mode=0755")) failed(host);
 };
@@ -1301,7 +1421,8 @@ const takeMark = (path) => does("rmdir", path) || does("unlink", path);
 
 if (n.say) {
   makeMounts(fields(watching));
-  if (!does("chdir", cwd)) failed(cwd);
+  const start = openInPlace(cwd);
+  if (start < 0 || !does("chdir", "/proc/self/fd/" + start)) failed(cwd, true);
   call("write", n.say, new Int32Array([watching ? setFilter(filter) : -1]), 4);
   if (readNumber(n.told) === null) call("exit", 126);
   for (let right = 0; right < 64; right += 1) if (!does("prctl", 24, right, 0, 0, 0)) break;

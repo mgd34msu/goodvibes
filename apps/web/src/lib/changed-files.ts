@@ -12,7 +12,14 @@ export interface GitFileState {
 export interface GitChanges {
   readonly diff: string;
   /** Given when the diff is cut: every file it would have, with its number of lines. */
-  readonly counts?: ReadonlyArray<{ readonly path: string; readonly added: number; readonly removed: number }> | undefined;
+  readonly counts?: ReadonlyArray<{
+    readonly path: string;
+    readonly oldPath?: string | undefined;
+    readonly added: number;
+    readonly removed: number;
+  }> | undefined;
+  /** Changed files that Git can't read. */
+  readonly unreadable?: readonly string[] | undefined;
 }
 
 export interface ChangedFile extends ParsedDiffFile {
@@ -34,6 +41,19 @@ const isInFolder = (s: GitFileState): boolean => isConflicted(s) || (Boolean(s.w
 
 function withoutLines(path: string, additions: number, deletions: number, text?: string): ParsedDiffFile {
   return { path, additions, deletions, lines: text ? [{ kind: 'meta', text }] : [], hunks: [] };
+}
+
+/** The folders of these files and those around them, each with a slash at its end. */
+function foldersOf(paths: Iterable<string>): Set<string> {
+  const folders = new Set<string>();
+  for (const path of paths) {
+    for (let end = path.lastIndexOf('/'); end > 0; end = path.lastIndexOf('/', end - 1)) {
+      const folder = path.slice(0, end + 1);
+      if (folders.has(folder)) break;
+      folders.add(folder);
+    }
+  }
+  return folders;
 }
 
 /** `file` with all of its lines, from a diff of it alone. */
@@ -60,7 +80,10 @@ export function listChangedFiles(
 ): ChangedFile[] {
   const files = new Map(parseUnifiedDiff(changes.diff).map((file) => [file.path, file]));
   const countOf = new Map((changes.counts ?? []).map((count) => [count.path, count]));
-  for (const { path, added, removed } of countOf.values()) if (!files.has(path)) files.set(path, withoutLines(path, added, removed));
+  for (const { path, oldPath, added, removed } of countOf.values()) {
+    if (!files.has(path)) files.set(path, { ...withoutLines(path, added, removed), ...(oldPath ? { oldPath } : {}) });
+  }
+  const unreadable = new Set(changes.unreadable);
 
   const states = new Map<string, GitFileState>();
   for (const s of status) {
@@ -68,17 +91,19 @@ export function listChangedFiles(
     if (s.oldPath && s.indexStatus === 'R') states.set(s.oldPath, { path: s.oldPath, indexStatus: 'D', worktreeStatus: ' ' });
   }
   const moved = new Set([...files.values()].map((file) => file.oldPath));
-  const inDiff = [...files.keys()];
+  const folders = foldersOf(files.keys());
   for (const s of status) {
     const isShown = mode === 'staged' ? isInIndex(s) : mode === 'unstaged' ? isInFolder(s) : true;
     if (!isShown || files.has(s.path) || moved.has(s.path)) continue;
     // Git names a folder in which everything is new, the diff names what is in it.
-    if (s.path.endsWith('/') && inDiff.some((path) => path.startsWith(s.path))) continue;
+    if (folders.has(s.path)) continue;
     files.set(s.path, withoutLines(s.path, 0, 0, s.path.endsWith('/')
       ? 'This folder is a Git repository of its own.'
-      : mode === 'head' && isInIndex(s)
-        ? 'It is as in the last commit again, but a change to it is staged.'
-        : 'No lines changed.'));
+      : unreadable.has(s.path)
+        ? 'Git cannot read this file.'
+        : mode === 'head' && isInIndex(s)
+          ? 'It is as in the last commit again, but a change to it is staged.'
+          : 'No lines changed.'));
   }
 
   return [...files.values()].map((file) => {

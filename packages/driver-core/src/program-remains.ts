@@ -22,7 +22,8 @@ const ID = 'GOODVIBES_PROGRAM_ID';
 /** On the watching shell and what it runs, so that they are not taken for the program's own. */
 const WATCHES = 'GOODVIBES_WATCHED_PROGRAM';
 const GRACE_SECONDS = PROGRAM_STOP_GRACE_MS / 1_000;
-const LOOK_AGAIN_MS = 50;
+/** On macOS every look starts a program. */
+const LOOK_AGAIN_MS = process.platform === 'linux' ? 10 : 50;
 /** How long the system may take to clear away a process that was killed. */
 const KILLED_MS = 1_000;
 /** systemd kills what is left in a scope after the grace itself; the rest is for it to answer. */
@@ -83,11 +84,17 @@ function scopeStarter(env: Readonly<Record<string, string>>): string | undefined
   return available ? systemdRunPath ?? undefined : undefined;
 }
 
+/** The id for a start, and the environment that carries it. */
+export function markedLaunch(env: Readonly<Record<string, string>>): ProgramLaunch {
+  const id = randomUUID();
+  return { id, env: { ...env, [ID]: id } };
+}
+
 /** How to start a program. A sandbox ends what is in it by itself. */
 export function programLaunch(driverId: DriverId, env: Readonly<Record<string, string>>, isContained: boolean): ProgramLaunch {
+  if (process.platform === 'win32') return { id: randomUUID(), env };
+  if (isContained) return markedLaunch(env);
   const id = randomUUID();
-  if (process.platform === 'win32') return { id, env };
-  if (isContained) return { id, env: { ...env, [ID]: id } };
   const starter = scopeStarter(env);
   const unit = starter && `goodvibes-${driverId}-${id.slice(0, 8)}.scope`;
   const scope = !starter ? [] : [
@@ -151,6 +158,58 @@ export async function endRemains(
   const last = [...stubborn, ...await find()];
   await signalProcesses(last, 'SIGKILL');
   await stillThereAfter(last, KILLED_MS);
+}
+
+/** A program that was started with `markedLaunch` and leads a process group of its own. */
+export interface RunningProgram extends ProgramIdentity {
+  readonly pid: number;
+  readonly exited: Promise<unknown>;
+  /** Signals it with everything in its group. */
+  readonly signal: (signal: 'SIGTERM' | 'SIGKILL') => void;
+}
+
+/** Not so for one that runs as another user, as with `sudo`: it ends when its input does, or not at all. */
+function mayEnd(pid: number): boolean {
+  try {
+    return process.kill(pid, 0);
+  } catch (err) {
+    return !(err instanceof Error && 'code' in err && err.code === 'EPERM');
+  }
+}
+
+/**
+ * Ends a program with everything it started, also what has left its group, and returns when nothing of it is left. That
+ * takes a moment longer than the program itself: a sandbox ends at once, and then the system ends what was in it.
+ */
+export async function endWholeProgram(program: RunningProgram, graceMs: number): Promise<void> {
+  let hasExited = false;
+  void program.exited.then(() => { hasExited = true; });
+  const find = async (): Promise<SeenProcess[]> => {
+    const seen = await readProcesses().catch(() => []);
+    // No other process gets the number of one that has ended while something is left in its group.
+    const group = !hasExited || !seen.some(({ pid }) => pid === program.pid) ? program.pid : undefined;
+    const own = new Set(seen.filter((one) => belongsTo(one, program) || one.pid === group || one.groupId === group).map(({ pid }) => pid));
+    // One that gives itself another name can write over its variables. Its parent is still known.
+    for (let known = 0; known !== own.size;) {
+      known = own.size;
+      for (const { pid, parentPid } of seen) if (own.has(parentPid)) own.add(pid);
+    }
+    return seen.filter(({ pid }) => own.has(pid));
+  };
+  let left = await find();
+  program.signal('SIGTERM');
+  await signalProcesses(left, 'SIGTERM');
+  for (let giveUpAt = Date.now() + graceMs; ; giveUpAt = Date.now() + KILLED_MS) {
+    while ((left.length > 0 || !hasExited) && Date.now() < giveUpAt) {
+      await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
+      left = await stillRunning(left);
+    }
+    // Something may have been started since the last look.
+    left = [...left, ...await find()];
+    if (left.length === 0 && (hasExited || !mayEnd(program.pid))) return;
+    program.signal('SIGKILL');
+    await signalProcesses(left, 'SIGKILL');
+  }
 }
 
 /** Waits for processes to end, at most this long. Returns those that did not. */

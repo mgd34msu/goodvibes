@@ -46,6 +46,7 @@ import type {
 } from '@goodvibes/mod-remote-access';
 import type { SkillRegistry, SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
+import type { Recordings } from '@goodvibes/mod-voice';
 import type { WatcherRegistry } from '@goodvibes/mod-watchers';
 import type { WorkflowEngine } from '@goodvibes/mod-workflows';
 import type {
@@ -430,6 +431,8 @@ export interface DaemonLiveServices {
   powerManager: PowerManager | null;
   activeBrowserHandle: BrowserController | null;
   activePaymentsHandle: PaymentsRuntimeHandle | null;
+  /** The dictations that are kept, while the voice module is on. */
+  recordings: Recordings | null;
   readonly optInRuntimes: DaemonOptInRuntimes;
   /** Called with the name of each secret that is stored or deleted. */
   readonly secretListeners: Set<(key: string) => void>;

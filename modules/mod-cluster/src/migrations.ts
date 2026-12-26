@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_CLUSTER_MESH_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_cluster_identity (
@@ -79,7 +79,7 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_cluster_mesh_v1_baseline',
     checksumSource: `${MOD_CLUSTER_MESH_V1_DDL}\n-- additive-v1:origin`,
     up(db: Database): void {
-      db.exec(MOD_CLUSTER_MESH_V1_DDL);
+      runStatements(db, MOD_CLUSTER_MESH_V1_DDL);
       const secretRevCols = db.query<{ name: string }, []>('PRAGMA table_info(mod_cluster_secret_revisions)').all();
       if (!secretRevCols.some((c) => c.name === 'origin')) {
         db.exec("ALTER TABLE mod_cluster_secret_revisions ADD COLUMN origin TEXT NOT NULL DEFAULT ''");
@@ -91,7 +91,7 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_cluster_mesh_v2_job_leases',
     checksumSource: MOD_CLUSTER_MESH_V2_JOB_LEASES_DDL,
     up(db: Database): void {
-      db.exec(MOD_CLUSTER_MESH_V2_JOB_LEASES_DDL);
+      runStatements(db, MOD_CLUSTER_MESH_V2_JOB_LEASES_DDL);
     },
   },
   {
@@ -105,7 +105,7 @@ export const MOD_CLUSTER_MESH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       for (const [col, def] of JOB_LEASE_V3_COLS) {
         if (!known.has(col)) db.exec(`ALTER TABLE mod_cluster_job_leases ADD COLUMN ${col} ${def}`);
       }
-      db.exec(JOB_LEASE_V3_INDEXES);
+      runStatements(db, JOB_LEASE_V3_INDEXES);
     },
   },
   {

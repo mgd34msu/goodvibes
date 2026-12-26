@@ -11,7 +11,9 @@ use crate::discovery::{is_loopback_host, parse_authority, strip_ascii_prefix_ign
 use crate::{sanitize_notification_text, NEXT_WINDOW_SEQ};
 
 pub const DEFAULT_HOST_ID: &str = "local";
-pub const DEFAULT_HOST_LABEL: &str = "Local Daemon";
+pub const DEFAULT_HOST_LABEL: &str = "This computer";
+/// What it was called until 4.4.0, and still is in the list a user has saved.
+const FORMER_DEFAULT_HOST_LABEL: &str = "Local Daemon";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -88,7 +90,7 @@ fn validate_desktop_host_url(raw: &str) -> Result<String, String> {
         || trimmed.contains('?')
         || trimmed.contains('#')
     {
-        return Err("Desktop host URL must be a valid base URL without whitespace, control chars, query, or fragment".to_string());
+        return Err("The address must not be empty or contain spaces, \"?\" or \"#\".".to_string());
     }
     let (is_tls, rest) = if let Some(r) = strip_ascii_prefix_ignore_case(trimmed, "https://") {
         (true, r)
@@ -99,13 +101,13 @@ fn validate_desktop_host_url(raw: &str) -> Result<String, String> {
     } else if let Some(r) = strip_ascii_prefix_ignore_case(trimmed, "ws://") {
         (false, r)
     } else {
-        return Err("Desktop host URL must start with https://, wss://, or loopback http:// / ws://".to_string());
+        return Err("The address must begin with https://, and one of this computer with http://.".to_string());
     };
     let authority = rest.split('/').next().unwrap_or("");
     let (host, _port) = parse_authority(authority)?;
     if !is_tls && !is_loopback_host(&host) {
         return Err(format!(
-            "Refusing plaintext non-loopback desktop host URL ({host}); use https:// or wss://"
+            "\"{host}\" is another computer, so its address must begin with https://."
         ));
     }
     Ok(trimmed.trim_end_matches('/').to_string())
@@ -125,7 +127,9 @@ fn validate_desktop_host_profile(profile: DesktopHostProfile) -> Result<DesktopH
     };
     let route_tier = normalize_desktop_route_tier(&profile.route_tier)?;
     let cleaned_label = sanitize_notification_text(&profile.label, 80);
-    let label = if cleaned_label.is_empty() {
+    let label = if id == DEFAULT_HOST_ID && cleaned_label == FORMER_DEFAULT_HOST_LABEL {
+        DEFAULT_HOST_LABEL.to_string()
+    } else if cleaned_label.is_empty() {
         id.clone()
     } else {
         cleaned_label

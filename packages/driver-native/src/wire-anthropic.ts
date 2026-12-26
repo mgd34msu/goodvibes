@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { hasRoom, KeptInMemory, Pace, sizeText, TooLargeError } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
@@ -18,6 +18,7 @@ import {
   type AnthropicToolWire,
   type CacheStrategyConfig,
 } from './prompt-cache.ts';
+import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
   asRecord,
@@ -55,6 +56,9 @@ function setKeyHeader(headers: Record<string, string>, key: string, isBearer: bo
   setHeaderCaseInsensitive(headers, isBearer ? 'authorization' : 'x-api-key', isBearer ? `Bearer ${key}` : key);
 }
 
+const BEDROCK = { name: 'Amazon Bedrock', kind: 'anthropic' } as const;
+const brokenPiece = (): ProviderHttpError => unreadableAnswer(BEDROCK.name, 'a piece of it is broken');
+
 function decodeBedrockEventStreamHeaders(headerBytes: Uint8Array, decoder: TextDecoder): Map<string, string> {
   const headers = new Map<string, string>();
   const view = new DataView(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength);
@@ -62,9 +66,7 @@ function decodeBedrockEventStreamHeaders(headerBytes: Uint8Array, decoder: TextD
   while (offset < headerBytes.length) {
     const nameLen = headerBytes[offset]!;
     offset += 1;
-    if (offset + nameLen + 1 > headerBytes.length) {
-      throw new Error('Bedrock EventStream malformed header (truncated name/type)');
-    }
+    if (offset + nameLen + 1 > headerBytes.length) throw brokenPiece();
     const name = decoder.decode(headerBytes.subarray(offset, offset + nameLen));
     offset += nameLen;
     const valueType = headerBytes[offset]!;
@@ -90,32 +92,24 @@ function decodeBedrockEventStreamHeaders(headerBytes: Uint8Array, decoder: TextD
         offset += 16;
         break;
       case 6: {
-        if (offset + 2 > headerBytes.length) {
-          throw new Error('Bedrock EventStream malformed binary header length');
-        }
+        if (offset + 2 > headerBytes.length) throw brokenPiece();
         const len = view.getUint16(offset, false);
         offset += 2 + len;
         break;
       }
       case 7: {
-        if (offset + 2 > headerBytes.length) {
-          throw new Error('Bedrock EventStream malformed string header length');
-        }
+        if (offset + 2 > headerBytes.length) throw brokenPiece();
         const len = view.getUint16(offset, false);
         offset += 2;
-        if (offset + len > headerBytes.length) {
-          throw new Error('Bedrock EventStream malformed string header value');
-        }
+        if (offset + len > headerBytes.length) throw brokenPiece();
         headers.set(name, decoder.decode(headerBytes.subarray(offset, offset + len)));
         offset += len;
         break;
       }
       default:
-        throw new Error(`Bedrock EventStream unsupported header type (${valueType})`);
+        throw brokenPiece();
     }
-    if (offset > headerBytes.length) {
-      throw new Error('Bedrock EventStream malformed header (exceeds headers section)');
-    }
+    if (offset > headerBytes.length) throw brokenPiece();
   }
   return headers;
 }
@@ -191,15 +185,11 @@ export async function readBedrockEventStream(
         const view = new DataView(buf.buffer, buf.byteOffset + bufStart, bufEnd - bufStart);
         const totalLength = view.getUint32(0, false);
         const headersLength = view.getUint32(4, false);
-        if (totalLength < 16) {
-          throw new Error(`Bedrock EventStream frame length out of bounds (${totalLength})`);
-        }
+        if (totalLength < 16) throw brokenPiece();
         if (!hasRoom(totalLength)) {
           throw new TooLargeError(`${ONE_EVENT} is too large for the free memory of this computer (${sizeText(totalLength)}).`);
         }
-        if (headersLength > totalLength - 16) {
-          throw new Error(`Bedrock EventStream headers length out of bounds (${headersLength} > ${totalLength - 16})`);
-        }
+        if (headersLength > totalLength - 16) throw brokenPiece();
         if (bufEnd - bufStart < totalLength) break;
         const frameStart = bufStart;
         const headers = headersLength > 0
@@ -230,8 +220,7 @@ export async function readBedrockEventStream(
             || (typeof parsed?.Message === 'string' && parsed.Message)
             || payloadStr
             || exceptionType
-            || errorCode
-            || 'Bedrock EventStream error';
+            || errorCode;
           const errType = mapBedrockExceptionToAnthropicErrorType(exceptionType, errorCode);
           onData(JSON.stringify({ type: 'error', error: { type: errType, message: errMsg } }));
         } else if (parsed) {
@@ -254,9 +243,7 @@ export async function readBedrockEventStream(
         }
       }
       if (done) {
-        if (bufEnd - bufStart > 0) {
-          throw new Error(`Bedrock EventStream ended with truncated trailing frame (${bufEnd - bufStart} bytes)`);
-        }
+        if (bufEnd - bufStart > 0) throw brokenOffAnswer(BEDROCK);
         break;
       }
     }
@@ -587,7 +574,7 @@ export async function callAnthropic(
   if (isVertexAnthropic) {
     if (!endpoint.vertexProjectId) {
       throw new Error(
-        'Anthropic on Google Vertex requires a GCP project ID. Set ANTHROPIC_VERTEX_PROJECT_ID, GOOGLE_CLOUD_PROJECT, or GOOGLE_CLOUD_PROJECT_ID (or configure ADC quota_project_id).',
+        'Google Vertex needs the ID of your Google Cloud project, and the sign-in names none. Run "gcloud auth application-default set-quota-project" with that ID on this computer, or start GoodVibes with the ID in GOOGLE_CLOUD_PROJECT.',
       );
     }
     anthropicUrl = buildVertexAnthropicUrl({
@@ -680,7 +667,7 @@ export async function callAnthropic(
     }
   };
   const canRetryAttempt = (): boolean => !deliveredAnyDelta && (retryOpts.canRetry ? retryOpts.canRetry() : true);
-  const anthropicLabel = isBedrockAnthropic ? 'Amazon Bedrock' : isVertexAnthropic ? 'Vertex Anthropic' : 'Anthropic';
+  const who = providerName(endpoint);
 
   return withRetry(
     async (): Promise<ParsedLlmResponse> => {
@@ -689,7 +676,7 @@ export async function callAnthropic(
         anthropicUrl,
         buildAnthropicInit,
         {
-          label: anthropicLabel,
+          label: who,
           secretValues: allSecrets,
           ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
         },
@@ -843,17 +830,7 @@ export async function callAnthropic(
         if (ev.type === 'error') {
           const errRec = asRecord(ev.error);
           const errType = nonEmptyString(errRec?.['type']) ?? 'api_error';
-          const status = classifyAnthropicErrorStatus(errType);
-          const safeBody = redactKnownValues(JSON.stringify(ev.error ?? ev) ?? 'error', allSecrets);
-          const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(ev.error);
-          const safeMsg = rawMsg !== undefined
-            ? redactKnownValues(rawMsg, allSecrets)
-            : (errRec?.['message'] !== undefined ? safeBody : 'unknown error');
-          throw new ProviderHttpError(`Anthropic stream error (${errType}): ${safeMsg}`, {
-            statusCode: status,
-            errorCode: errType,
-            body: safeBody,
-          });
+          throw saidError(endpoint, ev.error ?? {}, { statusCode: classifyAnthropicErrorStatus(errType), errorCode: errType, secrets: allSecrets });
         }
         const explicitIdx = finiteNumber(ev.index);
         const idx = explicitIdx ?? 0;
@@ -978,23 +955,17 @@ export async function callAnthropic(
       if (classified.kind === 'sse' && classified.stream) {
         await readSseLines(classified.stream, handleAnthropicEvent, { isFinished: () => sawMessageStop, isWhole });
         const hasAnswer = text !== '' || callsTools();
-        if (!sawMessageStop && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) {
-          throw new ProviderHttpError(`${anthropicLabel} stream ended prematurely before completion`, { statusCode: 502 });
-        }
+        if (!sawMessageStop && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) throw brokenOffAnswer(endpoint);
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
       } else if (classified.kind === 'bedrock-eventstream' && classified.stream) {
         await readBedrockEventStream(classified.stream, handleAnthropicEvent, { isWhole });
-        if (!sawMessageStop && finishReason === undefined) {
-          throw new ProviderHttpError(`${anthropicLabel} stream ended prematurely before completion`, { statusCode: 502 });
-        }
+        if (!sawMessageStop && finishReason === undefined) throw brokenOffAnswer(endpoint);
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
       } else {
-        const rawJson = await readWireJsonResponse(classified.jsonResponse, anthropicLabel);
-        if (!asRecord(rawJson)) {
-          throw new ProviderHttpError(`${anthropicLabel} returned a non-object JSON response`, { statusCode: 502 });
-        }
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, endpoint);
+        if (!asRecord(rawJson)) throw unreadableAnswer(who, 'there is no reply in it');
         const json = rawJson as {
           type?: string;
           error?: { type?: string; message?: string };
@@ -1005,22 +976,12 @@ export async function callAnthropic(
         if (json.type === 'error' || json.error) {
           const errRec = asRecord(json.error);
           const errType = nonEmptyString(errRec?.['type']);
-          const status = classifyAnthropicErrorStatus(errType);
-          const safeBody = redactKnownValues(JSON.stringify(json.error ?? json) ?? 'error', allSecrets);
-          const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(json.error);
-          const safeMsg = rawMsg !== undefined
-            ? redactKnownValues(rawMsg, allSecrets)
-            : (errRec?.['message'] !== undefined ? safeBody : 'unknown error');
-          throw new ProviderHttpError(`Anthropic error: ${safeMsg}`, {
-            statusCode: status,
-            errorCode: errType,
-            body: safeBody,
-          });
+          throw saidError(endpoint, json.error ?? {}, { statusCode: classifyAnthropicErrorStatus(errType), errorCode: errType, secrets: allSecrets });
         }
         finishReason = typeof json.stop_reason === 'string' ? json.stop_reason : undefined;
         if (!Array.isArray(json.content)) {
-          const said = errorInAnswer(asRecord(rawJson) ?? {}, allSecrets);
-          throw new ProviderHttpError(said ? `${anthropicLabel} error: ${said}` : `${anthropicLabel} returned missing or malformed content array`, { statusCode: 502 });
+          const said = errorInAnswer(rawJson);
+          throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(who, 'there is no reply in it');
         }
         for (const rawBlock of Array.isArray(json.content) ? json.content : []) {
           const blockRec = asRecord(rawBlock);

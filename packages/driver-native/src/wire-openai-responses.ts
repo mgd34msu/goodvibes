@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
-import { ProviderHttpError, withRetry } from './retry.ts';
+import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
+import { withRetry } from './retry.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -141,7 +142,7 @@ export async function callOpenAiResponses(
         responsesUrl,
         { method: 'POST', redirect: 'error', headers, signal, body: responsesBodyStr },
         {
-          label: 'OpenAI Responses',
+          label: providerName(endpoint),
           secretValues: allSecrets,
           ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
         },
@@ -296,18 +297,7 @@ export async function callOpenAiResponses(
               code: errRec?.['code'] ?? code,
               type: errType,
             });
-            const safeBody = redactKnownValues(JSON.stringify(rawErr ?? ev) ?? 'error', allSecrets);
-            const rawMsg = nonEmptyString(errRec?.['message'])
-              ?? nonEmptyString(rawErr)
-              ?? nonEmptyString(ev.message);
-            const safeMsg = rawMsg !== undefined
-              ? redactKnownValues(rawMsg, allSecrets)
-              : (errRec?.['message'] !== undefined || ev.message !== undefined ? safeBody : `OpenAI Responses ${ev.type}`);
-            throw new ProviderHttpError(`OpenAI Responses stream error: ${safeMsg}`, {
-              statusCode: status,
-              errorCode: code,
-              body: safeBody,
-            });
+            throw saidError(endpoint, rawErr ?? { code: ev.code, message: ev.message }, { statusCode: status, errorCode: code, secrets: allSecrets });
           }
           const deltaStr = nonEmptyString(ev.delta);
           const itemIdStr = nonEmptyString(ev.item_id);
@@ -406,16 +396,7 @@ export async function callOpenAiResponses(
                   code: errRec?.['code'] ?? code,
                   type: errType,
                 });
-                const safeBody = redactKnownValues(JSON.stringify(rawErr ?? respRec) ?? 'error', allSecrets);
-                const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(rawErr) ?? nonEmptyString(ev.message);
-                const safeMsg = rawMsg !== undefined
-                  ? redactKnownValues(rawMsg, allSecrets)
-                  : (errRec?.['message'] !== undefined || ev.message !== undefined ? safeBody : 'failed');
-                throw new ProviderHttpError(`OpenAI Responses stream error: ${safeMsg}`, {
-                  statusCode: status,
-                  errorCode: code,
-                  body: safeBody,
-                });
+                throw saidError(endpoint, rawErr ?? { code: ev.code, message: ev.message }, { statusCode: status, errorCode: code, secrets: allSecrets });
               }
               if (text.length === 0) {
                 const directOut = nonEmptyString(respRec['output_text']);
@@ -490,9 +471,7 @@ export async function callOpenAiResponses(
             }
           }
         }, { isWhole: () => sawTerminalResponse && fnAccum.size === 0 });
-        if (!sawTerminalResponse) {
-          throw new ProviderHttpError('OpenAI Responses stream ended without a terminal response', { statusCode: 502 });
-        }
+        if (!sawTerminalResponse) throw brokenOffAnswer(endpoint);
         for (const acc of fnAccum.values()) {
           let args: Record<string, unknown> = {};
           let malformedArgs = Boolean(acc.malformedArgs);
@@ -508,10 +487,8 @@ export async function callOpenAiResponses(
           if (acc.name) toolCalls.push({ id: acc.id, name: acc.name, args, ...(malformedArgs ? { malformedArgs: true } : {}) });
         }
       } else {
-        const rawJson = await readWireJsonResponse(classified.jsonResponse, 'OpenAI Responses');
-        if (!asRecord(rawJson)) {
-          throw new ProviderHttpError('OpenAI Responses returned a non-object JSON response', { statusCode: 502 });
-        }
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, endpoint);
+        if (!asRecord(rawJson)) throw unreadableAnswer(providerName(endpoint), 'there is no reply in it');
         const json = rawJson as {
           status?: string;
           error?: { code?: string; message?: string };
@@ -528,17 +505,7 @@ export async function callOpenAiResponses(
           const errRec = asRecord(json.error);
           const errType = nonEmptyString(errRec?.['type']);
           const code = nonEmptyString(errRec?.['code']) ?? errType;
-          const status = classifyOpenAiErrorStatus(errRec ?? undefined);
-          const safeBody = redactKnownValues(JSON.stringify(json.error ?? json) ?? 'error', allSecrets);
-          const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(json.error);
-          const safeMsg = rawMsg !== undefined
-            ? redactKnownValues(rawMsg, allSecrets)
-            : (errRec?.['message'] !== undefined ? safeBody : 'failed');
-          throw new ProviderHttpError(`OpenAI Responses error: ${safeMsg}`, {
-            statusCode: status,
-            errorCode: code,
-            body: safeBody,
-          });
+          throw saidError(endpoint, json.error ?? {}, { statusCode: classifyOpenAiErrorStatus(errRec ?? undefined), errorCode: code, secrets: allSecrets });
         }
         if (json.status === 'incomplete') {
           const incRec = asRecord(json.incomplete_details);
@@ -553,11 +520,8 @@ export async function callOpenAiResponses(
           text = json.output_text;
           emitDelta(text);
         }
-        if (json.output !== undefined && json.output !== null && !Array.isArray(json.output)) {
-          throw new ProviderHttpError('OpenAI Responses returned malformed output array', { statusCode: 502 });
-        }
-        if (!Array.isArray(json.output) && typeof json.output_text !== 'string') {
-          throw new ProviderHttpError('OpenAI Responses returned missing output and output_text', { statusCode: 502 });
+        if (!Array.isArray(json.output) && (typeof json.output_text !== 'string' || (json.output !== undefined && json.output !== null))) {
+          throw unreadableAnswer(providerName(endpoint), 'there is no reply in it');
         }
         const hasOutputText = typeof json.output_text === 'string' && json.output_text.length > 0;
         for (const rawItem of Array.isArray(json.output) ? json.output : []) {
@@ -591,7 +555,7 @@ export async function callOpenAiResponses(
           } else if (!hasOutputText && itemType === 'message') {
             const rawItemContent = itemRec['content'];
             if (rawItemContent !== undefined && rawItemContent !== null && !Array.isArray(rawItemContent)) {
-              throw new ProviderHttpError('OpenAI Responses returned malformed message content array', { statusCode: 502 });
+              throw unreadableAnswer(providerName(endpoint), 'the text in it is not a list of parts');
             }
             for (const rawPart of Array.isArray(rawItemContent) ? rawItemContent : []) {
               const partRec = asRecord(rawPart);

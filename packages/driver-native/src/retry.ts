@@ -6,8 +6,7 @@ import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Structured provider failure classification, Retry-After + jitter retry policy,
- * consecutive-error circuit breaker, provider health tracker, and completion-repair
- * AsyncLocalStorage context lifted from `main`.
+ * provider health tracker, and completion-repair AsyncLocalStorage context lifted from `main`.
  */
 
 export type ProviderFailureCategory =
@@ -372,71 +371,6 @@ export async function withRetry<T>(
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
-}
-
-// ---------------------------------------------------------------------------
-// Consecutive Error Circuit Breaker
-// ---------------------------------------------------------------------------
-
-export const CONSECUTIVE_ERROR_WARN = 5;
-export const CONSECUTIVE_ERROR_BREAK = 10;
-export const CIRCUIT_BREAKER_TRIPPED = 'circuit_breaker';
-
-export type CircuitBreakerState = 'ok' | 'warn' | 'break';
-
-export const CONSECUTIVE_ERROR_COOLDOWN_MS = 60_000;
-
-export class ConsecutiveErrorBreaker {
-  private count = 0;
-  private trippedAt: number | null = null;
-
-  constructor(
-    private readonly warnThreshold = CONSECUTIVE_ERROR_WARN,
-    private readonly breakThreshold = CONSECUTIVE_ERROR_BREAK,
-    private readonly cooldownMs = CONSECUTIVE_ERROR_COOLDOWN_MS,
-    private readonly now: () => number = Date.now,
-  ) {}
-
-  get consecutiveErrors(): number {
-    return this.count;
-  }
-
-  isTripped(): boolean {
-    if (this.count < this.breakThreshold) return false;
-    if (this.trippedAt !== null && this.cooldownMs > 0 && this.now() - this.trippedAt >= this.cooldownMs) {
-      // Half-open recovery probe: allow one attempt after cooldown; a success clears completely,
-      // another failure immediately re-trips and resets the cooldown timer.
-      this.count = Math.max(0, this.breakThreshold - 1);
-      this.trippedAt = null;
-      return false;
-    }
-    return true;
-  }
-
-  remainingCooldownMs(): number {
-    if (this.count < this.breakThreshold || this.trippedAt === null) return 0;
-    return Math.max(0, this.cooldownMs - (this.now() - this.trippedAt));
-  }
-
-  recordAllFailed(): CircuitBreakerState {
-    this.count = Math.min(this.breakThreshold, this.count + 1);
-    if (this.count >= this.breakThreshold) {
-      this.trippedAt = this.now();
-      return 'break';
-    }
-    if (this.count >= this.warnThreshold) return 'warn';
-    return 'ok';
-  }
-
-  recordSuccess(): void {
-    this.count = 0;
-    this.trippedAt = null;
-  }
-
-  reset(): void {
-    this.count = 0;
-    this.trippedAt = null;
-  }
 }
 
 // ---------------------------------------------------------------------------

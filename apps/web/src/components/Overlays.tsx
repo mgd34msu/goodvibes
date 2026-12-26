@@ -15,8 +15,6 @@ import {
   getDaemonBootDiagnostics,
   restartLocalDaemon,
   startLocalDaemon,
-  subscribeDesktopDaemonEvents,
-  waitForDesktopDaemon,
   type DaemonBootDiagnostics,
 } from '../lib/desktop-actions.ts';
 import {
@@ -26,8 +24,10 @@ import {
   isLoopbackBrowserOrigin,
   isTauriDesktop,
   parseSafeDaemonUrl,
+  subscribeDesktopDaemonEvents,
   triggerGuardedLocalReauthReload,
   validateDaemonWsUrl,
+  waitForDesktopDaemon,
 } from '../lib/desktop-bridge.ts';
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';

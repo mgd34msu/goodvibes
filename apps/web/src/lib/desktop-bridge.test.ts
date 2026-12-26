@@ -10,10 +10,7 @@ import {
   restartLocalDaemon,
   revealInFileManager,
   saveDesktopHost,
-  subscribeDesktopDaemonEvents,
   transcribeDesktopSpeech,
-  waitForDesktopDaemon,
-  type DaemonReadyEvent,
 } from './desktop-actions.ts';
 import {
   consumePairingFragment,
@@ -23,9 +20,12 @@ import {
   matchesCurrentSwScope,
   parseSafeDaemonUrl,
   resolveDaemonConnection,
+  subscribeDesktopDaemonEvents,
   subscribeDesktopMenuEvents,
   validateDaemonWsUrl,
+  waitForDesktopDaemon,
   type DaemonBootErrorEvent,
+  type DaemonReadyEvent,
 } from './desktop-bridge.ts';
 import {
   assessPairingOrigin,

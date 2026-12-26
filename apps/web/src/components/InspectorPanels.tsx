@@ -1614,7 +1614,7 @@ export function InspectorPanels(props: {
                   className={`gv-pill ${t.ptyId === activePtyId ? 'active' : ''}`}
                   onClick={() => setActivePtyId(t.ptyId)}
                 >
-                  {t.label} {t.isNativePty ? '(PTY)' : ''}
+                  {t.label}
                 </button>
               ))}
             </div>
@@ -2064,8 +2064,8 @@ export function InspectorPanels(props: {
 
       <ConfirmDialog
         open={confirmKillPty !== null}
-        title="Kill Terminal Session?"
-        message={`Terminate terminal "${confirmKillPty?.label ?? ''}"? Any running process inside this PTY session will be terminated.`}
+        title="Kill Terminal?"
+        message={`Everything that runs in "${confirmKillPty?.label ?? ''}" ends with it.`}
         confirmLabel="Kill Terminal"
         danger
         onCancel={() => setConfirmKillPty(null)}

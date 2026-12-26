@@ -31,7 +31,6 @@ import {
 import {
   filterBookmarks,
   filterModuleModalEntries,
-  filterSessionModalEntries,
   filterSettingsEntries,
   measureShortcutsModalScroll,
   measureSurfaceModalScroll,
@@ -45,6 +44,7 @@ import {
 } from './modals.ts';
 import type { FullTable } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
+import { searchMessages, shownSessions } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
@@ -75,6 +75,7 @@ import {
   showKeptNote,
   shownBackgroundWork,
   shownFilesOnTheWay,
+  shownWaiting,
   stopActiveSession,
   syncMessages,
   treeBlockAt,
@@ -401,8 +402,7 @@ export function handleTerminalEvent(
             }
           } else if (hit.id.startsWith('session:') && tui.activeWorkspaceModal?.kind === 'sessions') {
             const idx = Number.parseInt(hit.id.slice('session:'.length), 10);
-            const filtered = filterSessionModalEntries(tui.activeWorkspaceModal.sessions, tui.activeWorkspaceModal.query);
-            const target = Number.isFinite(idx) ? filtered[idx] : undefined;
+            const target = Number.isFinite(idx) ? shownSessions(tui.activeWorkspaceModal)[idx] : undefined;
             if (target) {
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
                 if (tui.deps.sshActive && target.driverId !== 'native') {
@@ -934,6 +934,7 @@ export function handleTerminalEvent(
       } else if (wm.kind === 'settings' || wm.kind === 'sessions' || wm.kind === 'modules') {
         wm.query += singleLinePaste;
         wm.selectedIndex = 0;
+        if (wm.kind === 'sessions') searchMessages(tui, actions, wm);
         actions.renderNow();
       } else if (wm.kind === 'setup') {
         const topic = ONBOARDING_TOPICS[wm.topicIndex] ?? 'model';
@@ -1188,6 +1189,11 @@ export function handleTerminalEvent(
     const files = shownFilesOnTheWay(tui);
     if (files) {
       files.stop();
+      return;
+    }
+    const waiting = shownWaiting(tui)?.stops;
+    if (waiting) {
+      for (const callId of waiting.callIds) tui.client.stopCall(callId);
       return;
     }
     const suggestion = offeredNextMessage(tui);
@@ -1628,6 +1634,10 @@ export function handleDaemonEvent(
       actions.renderNow();
     }
     return;
+  }
+
+  if (env.event.type === 'session.updated' && env.event.branchSwitched && env.event.session.id === tui.activeSessionId) {
+    actions.resyncActiveSession('Switched to another branch of this session');
   }
 
   if (env.event.type === 'session.deleted') {

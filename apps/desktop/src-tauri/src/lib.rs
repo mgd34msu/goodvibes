@@ -17,11 +17,12 @@ pub use daemon::{
     collect_daemon_boot_diagnostics_in, daemon_binary_candidates, daemon_boot_log_path,
     prepare_daemon_boot_log, read_daemon_boot_log_tail, terminate_live_local_daemon_in,
     DaemonBootDiagnostics, DaemonBootErrorPayload, DaemonReadyPayload, DaemonRestartResult,
+    DaemonWaitingPayload,
 };
 pub use discovery::{
-    is_daemon_pid_alive, is_daemon_reachable, is_loopback_host, is_valid_loopback_url,
+    home_holder, is_daemon_pid_alive, is_daemon_reachable, is_loopback_host, is_valid_loopback_url,
     probe_daemon_health, read_daemon_discovery_from, resolve_daemon_discovery,
-    resolve_daemon_discovery_with_env, resolve_v4_home, DaemonDiscovery,
+    resolve_daemon_discovery_with_env, resolve_v4_home, DaemonDiscovery, HomeHolder,
 };
 pub use files::{
     resolve_contained_workspace_path, resolve_open_file_target, resolve_reveal_target,
@@ -71,7 +72,7 @@ use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use daemon::{
     ensure_local_daemon_and_notify, get_last_boot_error, restart_local_daemon_and_notify,
-    start_local_daemon_blocking, DaemonBootTracker,
+    DaemonBootTracker,
 };
 use dictation::{
     end_last_recording, end_recording, transcribe_desktop_speech_blocking,
@@ -466,10 +467,12 @@ async fn open_new_window(app: tauri::AppHandle, route: Option<String>) -> Result
 }
 
 #[tauri::command]
-async fn start_local_daemon() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(start_local_daemon_blocking)
-        .await
-        .map_err(|e| format!("Failed to join daemon start task: {e}"))?
+async fn start_local_daemon(app: tauri::AppHandle) -> Result<DaemonRestartResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_local_daemon_and_notify(&app, &resolve_v4_home())
+    })
+    .await
+    .map_err(|e| format!("Failed to join daemon start task: {e}"))
 }
 
 #[tauri::command]
@@ -485,7 +488,7 @@ async fn get_daemon_boot_diagnostics(app: tauri::AppHandle) -> Result<DaemonBoot
 #[tauri::command]
 async fn restart_local_daemon(app: tauri::AppHandle) -> Result<DaemonRestartResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        restart_local_daemon_and_notify(&app, &resolve_v4_home(), 25)
+        restart_local_daemon_and_notify(&app, &resolve_v4_home())
     })
     .await
     .map_err(|e| format!("Failed to join daemon restart task: {e}"))
@@ -706,7 +709,7 @@ pub fn run() {
             if !no_autostart {
                 let app_handle = app.handle().clone();
                 std::thread::spawn(move || {
-                    let _ = ensure_local_daemon_and_notify(&app_handle, &resolve_v4_home(), 40);
+                    let _ = ensure_local_daemon_and_notify(&app_handle, &resolve_v4_home());
                 });
             }
 

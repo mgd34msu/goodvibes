@@ -246,6 +246,13 @@ export class DriverConversations {
       .map((row) => ({ sessionId: row.session_id, lastMessageId: row.last_message_id }));
   }
 
+  /** What the program left in the background is not taken up again by itself: with the next message it hears that it is gone. */
+  stopWork(sessionId: string, lastMessageId: string): void {
+    this.sink.db
+      .query("UPDATE daemon_driver_conversations SET conversation_json = json_set(conversation_json, '$.isWorkStopped', json('true')) WHERE session_id = ? AND last_message_id = ?")
+      .run(sessionId, lastMessageId);
+  }
+
   /** `lastTurn`: the message the newest turn began with, which `lastMessageId` ends. */
   set(
     sessionId: string,

@@ -3,6 +3,7 @@ import { CheckCircle2, Download, RefreshCw, ScrollText, ShieldAlert, ShieldCheck
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { emptied } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PluginLogView } from './PluginLogView.tsx';
@@ -316,10 +317,22 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
   const [catalogBrowseFingerprints, setCatalogBrowseFingerprints] = useState<readonly string[]>([]);
   const [catalogMeta, setCatalogMeta] = useState<string | null>(null);
   const [browsingCatalog, setBrowsingCatalog] = useState(false);
+  const catalogAsked = useRef(0);
+  /** With another address or another check, what the one before gave is no longer shown. */
+  const forgetCatalog = (): void => {
+    catalogAsked.current += 1;
+    setCatalogBundles([]);
+    setCatalogRawIndex(undefined);
+    setCatalogBrowseFingerprints([]);
+    setCatalogMeta(null);
+    setBrowsingCatalog(false);
+  };
 
   // Verify plugin form & results
   const [verifyPubkeyPem, setVerifyPubkeyPem] = useState('');
   const [verifyResults, setVerifyResults] = useState<Readonly<Record<string, PluginVerifyResult>>>({});
+  const typedPem = useRef(verifyPubkeyPem);
+  typedPem.current = verifyPubkeyPem;
 
   // The rows whose log is open
   const [openLogs, setOpenLogs] = useState<ReadonlySet<string>>(new Set());
@@ -348,10 +361,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     setStatusData(null);
     setBundles([]);
     setTrustRecords([]);
-    setCatalogBundles([]);
-    setCatalogRawIndex(undefined);
-    setCatalogBrowseFingerprints([]);
-    setCatalogMeta(null);
+    forgetCatalog();
     setVerifyResults({});
     setVerifyPubkeyPem('');
     setConfirmAction(null);
@@ -509,9 +519,12 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       });
       await invokeAdminRpc('plugins.bundles.install', payload);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      setInstallSource('');
-      setInstallSha256('');
-      setInstallRef('');
+      // One of the catalog leaves the form as it is.
+      if (params.location === installSource) {
+        setInstallSource(emptied(installSource));
+        setInstallSha256(emptied(installSha256));
+        setInstallRef(emptied(installRef));
+      }
       onNotify('Installed bundle at quarantined untrusted tier — grant trust explicitly before activating.', 'success');
     });
   };
@@ -629,7 +642,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         ...(validKind ? { kind: validKind } : {}),
         ...(trimmedPem ? { publicKeyPem: trimmedPem } : {}),
       });
-      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      if (!isCurrentHost(reqClient, reqHostGen) || typedPem.current.trim() !== trimmedPem) return;
       const parsed = normalizePluginVerifyResult(id, res);
       setVerifyResults((prev) => ({
         ...prev,
@@ -655,6 +668,8 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
     const reqHostGen = hostGenRef.current;
     const target = catalogUrl.trim();
     if (!reqClient || !connected || !target || browsingCatalog) return;
+    const turn = ++catalogAsked.current;
+    const isWanted = (): boolean => isCurrentHost(reqClient, reqHostGen) && catalogAsked.current === turn;
     setBrowsingCatalog(true);
     setError(null);
     try {
@@ -679,7 +694,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
         requireSigned: catalogRequireSigned,
         ...(fingerprints.length > 0 ? { trustedPublisherFingerprints: fingerprints } : {}),
       });
-      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      if (!isWanted()) return;
       const list = Array.isArray(res?.index?.bundles)
         ? res.index.bundles
         : Array.isArray(res?.bundles)
@@ -697,11 +712,9 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
       );
       onNotify(`Loaded ${list.length} catalog bundle(s)`, 'info');
     } catch (err) {
-      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+      if (isWanted()) notifyRpcErr(err);
     } finally {
-      if (isCurrentHost(reqClient, reqHostGen)) {
-        setBrowsingCatalog(false);
-      }
+      if (isWanted()) setBrowsingCatalog(false);
     }
   };
 
@@ -983,7 +996,11 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
           rows={2}
           style={{ width: '100%', fontFamily: 'monospace', fontSize: 11 }}
           value={verifyPubkeyPem}
-          onChange={(e) => setVerifyPubkeyPem(e.target.value)}
+          onChange={(e) => {
+            // What was found holds for the key it was checked with.
+            setVerifyPubkeyPem(e.target.value);
+            setVerifyResults({});
+          }}
         />
         {trustRecords.length === 0 ? (
           <div className="gv-muted" style={{ fontSize: 12 }}>No explicit trust grants recorded.</div>
@@ -1055,7 +1072,7 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             placeholder="https://catalog.example.com/index.v2.json"
             style={{ flex: 2, minWidth: 200 }}
             value={catalogUrl}
-            onChange={(e) => setCatalogUrl(e.target.value)}
+            onChange={(e) => { setCatalogUrl(e.target.value); forgetCatalog(); }}
           />
           <input
             className="gv-input"
@@ -1063,13 +1080,13 @@ export function PluginsManagerTab(props: PluginsManagerTabProps) {
             placeholder="Trusted publisher fingerprints (comma-separated, optional)"
             style={{ flex: 1, minWidth: 160 }}
             value={catalogFingerprints}
-            onChange={(e) => setCatalogFingerprints(e.target.value)}
+            onChange={(e) => { setCatalogFingerprints(e.target.value); forgetCatalog(); }}
           />
           <label className="gv-check-label" style={{ fontSize: 12 }}>
             <input
               type="checkbox"
               checked={catalogRequireSigned}
-              onChange={(e) => setCatalogRequireSigned(e.target.checked)}
+              onChange={(e) => { setCatalogRequireSigned(e.target.checked); forgetCatalog(); }}
             />
             Require signed v2
           </label>

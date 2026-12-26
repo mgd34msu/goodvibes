@@ -43,25 +43,25 @@ function mailsWithFile(db: Database, files: ReadonlyArray<{ readonly mail: strin
 }
 
 /**
- * The rowids of one page of the mails, the newest first, and how many there are in all. With a query: of those that hold
- * every word of it. A word counts anywhere in the addresses, the subject and the names of the files, and at the start of a
- * word in the text.
+ * The rowids of one page of the mails, the newest first, when the last of them came in, and how many there are in all.
+ * With a query: of those that hold every word of it. A word counts anywhere in the addresses, the subject and the names
+ * of the files, and at the start of a word in the text.
  */
 export function pageOfMails(db: Database, page: {
   readonly folder?: EmailFolder | undefined;
   readonly query?: string | undefined;
   readonly limit: number;
   readonly offset: number;
-}): { readonly rowIds: readonly number[]; readonly total: number } {
+}): { readonly rowIds: readonly number[]; readonly lastAt?: number | undefined; readonly total: number } {
   const where = page.folder === undefined ? '' : 'WHERE folder = ?';
   const folder = page.folder === undefined ? [] : [page.folder];
   const words = searchedWords(page.query ?? '');
   if (words.length === 0) {
     const total = db.query<{ c: number }, string[]>(`SELECT COUNT(*) AS c FROM mod_emails ${where}`).get(...folder)?.c ?? 0;
-    const rowIds = db.query<{ r: number }, (string | number)[]>(
-      `SELECT rowid AS r FROM mod_emails ${where} ORDER BY received_at DESC, rowid DESC LIMIT ? OFFSET ?`,
-    ).all(...folder, page.limit, page.offset).map((row) => row.r);
-    return { rowIds, total };
+    const rows = db.query<{ r: number; at: number }, (string | number)[]>(
+      `SELECT rowid AS r, received_at AS at FROM mod_emails ${where} ORDER BY received_at DESC, rowid DESC LIMIT ? OFFSET ?`,
+    ).all(...folder, page.limit, page.offset);
+    return { rowIds: rows.map((row) => row.r), lastAt: rows.at(-1)?.at, total };
   }
   const files = db.query<{ mail: string; name: string }, []>('SELECT email_id AS mail, filename AS name FROM mod_email_attachments').all()
     .map(({ mail, name }) => ({ mail, name: foldSearchText(name) }));
@@ -69,11 +69,12 @@ export function pageOfMails(db: Database, page: {
     const folded = foldSearchText(word);
     return { folded, rows: new Set([...rowsWithWord(db, MAIL_TEXTS, word), ...mailsWithFile(db, files, folded)]) };
   });
-  const found = db.query<{ r: number; heading: string }, string[]>(
-    `SELECT rowid AS r, from_addr || char(10) || to_addr || char(10) || subject AS heading FROM mod_emails ${where} ORDER BY received_at DESC, rowid DESC`,
+  const found = db.query<{ r: number; at: number; heading: string }, string[]>(
+    `SELECT rowid AS r, received_at AS at, from_addr || char(10) || to_addr || char(10) || subject AS heading FROM mod_emails ${where} ORDER BY received_at DESC, rowid DESC`,
   ).all(...folder).filter((row) => {
     const heading = foldSearchText(row.heading);
     return wanted.every(({ folded, rows }) => rows.has(row.r) || heading.includes(folded));
   });
-  return { rowIds: found.slice(page.offset, page.offset + page.limit).map((row) => row.r), total: found.length };
+  const shown = found.slice(page.offset, page.offset + page.limit);
+  return { rowIds: shown.map((row) => row.r), lastAt: shown.at(-1)?.at, total: found.length };
 }

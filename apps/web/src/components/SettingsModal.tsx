@@ -24,6 +24,7 @@ import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { emptied } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import {
@@ -131,6 +132,8 @@ export function SettingsModal(props: {
   // Inline provider API key form
   const [editingKeyEnv, setEditingKeyEnv] = useState<string | null>(null);
   const [editingKeyValue, setEditingKeyValue] = useState('');
+  const typedKey = useRef({ name: editingKeyEnv, value: editingKeyValue });
+  typedKey.current = { name: editingKeyEnv, value: editingKeyValue };
 
   // Permissions rule + never-run forms
   const [ruleTool, setRuleTool] = useState('exec');
@@ -142,11 +145,18 @@ export function SettingsModal(props: {
   const [neverRunLabel, setNeverRunLabel] = useState('');
 
   // Voice & Remote Pairing state
-  const [maxToolRoundsInput, setMaxToolRoundsInput] = useState('200');
+  const [storedToolRounds, setStoredToolRounds] = useState('200');
+  /** What stands in a field and isn't saved yet: what is stored doesn't go over it. */
+  const [typedToolRounds, setTypedToolRounds] = useState<string>();
+  const maxToolRoundsInput = typedToolRounds ?? storedToolRounds;
   const [savingMaxToolRounds, setSavingMaxToolRounds] = useState(false);
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [voicePrefProvider, setVoicePrefProvider] = useState('');
-  const [voicePrefName, setVoicePrefName] = useState('');
+  const [storedVoiceName, setStoredVoiceName] = useState('');
+  const [typedVoiceName, setTypedVoiceName] = useState<string>();
+  const voicePrefName = typedVoiceName ?? storedVoiceName;
+  /** Counts the choices of a voice and a language: what was read before one of them doesn't go over it. */
+  const voiceChoices = useRef(0);
   const [voiceLanguage, setVoiceLanguage] = useState('');
   const [savingVoice, setSavingVoice] = useState(false);
   const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(isWakeEnabledInStorage);
@@ -156,6 +166,7 @@ export function SettingsModal(props: {
   const [pairCode, setPairCode] = useState('');
   const [pairQrSvg, setPairQrSvg] = useState('');
   const [pairUrl, setPairUrl] = useState('');
+  const pairingAsked = useRef(0);
   const usageReqGenRef = useRef(0);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -254,11 +265,13 @@ export function SettingsModal(props: {
       setConfirmYoloMode(false);
       setEditingKeyEnv(null);
       setEditingKeyValue('');
-      setMaxToolRoundsInput('200');
+      setStoredToolRounds('200');
+      setTypedToolRounds(undefined);
       setSavingMaxToolRounds(false);
       setVoiceProviders([]);
       setVoicePrefProvider('');
-      setVoicePrefName('');
+      setStoredVoiceName('');
+      setTypedVoiceName(undefined);
       setSavingVoice(false);
       setPairingBaseOrigin(getDefaultPairingOrigin(client));
       setPairCode('');
@@ -386,14 +399,15 @@ export function SettingsModal(props: {
       .catch(() => {
         if (!cancelled) setVoiceProviders([]);
       });
+    const choices = voiceChoices.current;
     void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).then((r) => {
-      if (!cancelled) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
+      if (!cancelled && voiceChoices.current === choices) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => {
-      if (!cancelled) setVoicePrefName(typeof r.value === 'string' ? r.value : '');
+      if (!cancelled) setStoredVoiceName(typeof r.value === 'string' ? r.value : '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).then((r) => {
-      if (!cancelled) setVoiceLanguage(speechLanguage(r.value) ?? '');
+      if (!cancelled && voiceChoices.current === choices) setVoiceLanguage(speechLanguage(r.value) ?? '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).then((r) => {
       if (cancelled) return;
@@ -401,7 +415,7 @@ export function SettingsModal(props: {
       const parsed = typeof raw === 'number'
         ? raw
         : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
-      setMaxToolRoundsInput(Number.isInteger(parsed) && parsed >= 0 && parsed <= 1000 ? String(parsed) : '200');
+      setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 && parsed <= 1000 ? String(parsed) : '200');
     }).catch(() => {});
     void refreshUsage();
     return () => {
@@ -667,12 +681,12 @@ export function SettingsModal(props: {
                       style={{ width: 120 }}
                       value={maxToolRoundsInput}
                       disabled={!client || state.connection !== 'connected' || savingMaxToolRounds}
-                      onChange={(e) => setMaxToolRoundsInput(e.target.value)}
+                      onChange={(e) => setTypedToolRounds(e.target.value)}
                     />
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
-                      disabled={!client || state.connection !== 'connected' || savingMaxToolRounds}
+                      disabled={!client || state.connection !== 'connected' || savingMaxToolRounds || typedToolRounds === undefined}
                       onClick={async () => {
                         const reqClient = client;
                         if (!reqClient || state.connection !== 'connected' || savingMaxToolRounds) return;
@@ -687,7 +701,8 @@ export function SettingsModal(props: {
                         try {
                           await callWithStepUp('settings.set', { key: 'agent.maxToolRounds', value: parsed });
                           if (isCurrentHost(reqClient, reqHostGen)) {
-                            setMaxToolRoundsInput(String(parsed));
+                            setStoredToolRounds(String(parsed));
+                            setTypedToolRounds((now) => (now === typedToolRounds ? undefined : now));
                             onNotify(
                               parsed === 0
                                 ? 'Saved Max Tool Rounds: unlimited (0)'
@@ -834,8 +849,11 @@ export function SettingsModal(props: {
                               try {
                                 await callWithStepUp('secrets.set', { key: p.apiKeyEnv!, value: editingKeyValue.trim() });
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                setEditingKeyEnv(null);
-                                setEditingKeyValue('');
+                                // Another key may be typed by now.
+                                if (typedKey.current.name === p.apiKeyEnv && typedKey.current.value === editingKeyValue) {
+                                  setEditingKeyEnv(null);
+                                  setEditingKeyValue('');
+                                }
                                 const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 setProviders(refreshed.providers ?? []);
@@ -954,8 +972,8 @@ export function SettingsModal(props: {
                           });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setRules(res.rules ?? []);
-                          setRuleCmdPrefix('');
-                          setRulePathPrefix('');
+                          setRuleCmdPrefix(emptied(ruleCmdPrefix));
+                          setRulePathPrefix(emptied(rulePathPrefix));
                           onNotify('Added durable permission rule', 'success');
                         } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
@@ -1026,8 +1044,8 @@ export function SettingsModal(props: {
                           });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setNeverRunPatterns(res.patterns ?? []);
-                          setNeverRunInput('');
-                          setNeverRunLabel('');
+                          setNeverRunInput(emptied(neverRunInput));
+                          setNeverRunLabel(emptied(neverRunLabel));
                           onNotify('Added never-run safety pattern', 'success');
                         } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
@@ -1142,6 +1160,7 @@ export function SettingsModal(props: {
                         const next = e.target.value;
                         const reqClient = client;
                         const reqHostGen = hostGenRef.current;
+                        voiceChoices.current += 1;
                         setVoiceLanguage(next);
                         try {
                           await callWithStepUp('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: next });
@@ -1187,6 +1206,7 @@ export function SettingsModal(props: {
                         const v = e.target.value;
                         const reqClient = client;
                         const reqHostGen = hostGenRef.current;
+                        voiceChoices.current += 1;
                         setVoicePrefProvider(v);
                         if (!reqClient) return;
                         try {
@@ -1207,12 +1227,12 @@ export function SettingsModal(props: {
                       style={{ flex: 1 }}
                       placeholder="Voice name (optional)"
                       value={voicePrefName}
-                      onChange={(e) => setVoicePrefName(e.target.value)}
+                      onChange={(e) => setTypedVoiceName(e.target.value)}
                     />
                     <button
                       type="button"
                       className="gv-btn"
-                      disabled={!client || state.connection !== 'connected' || savingVoice}
+                      disabled={!client || state.connection !== 'connected' || savingVoice || typedVoiceName === undefined}
                       onClick={async () => {
                         const reqClient = client;
                         if (!reqClient || state.connection !== 'connected' || savingVoice) return;
@@ -1225,6 +1245,8 @@ export function SettingsModal(props: {
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           await callWithStepUp('settings.set', { key: 'voice.ttsVoice', value: nextVoice });
                           if (isCurrentHost(reqClient, reqHostGen)) {
+                            setStoredVoiceName(nextVoice);
+                            setTypedVoiceName((now) => (now === typedVoiceName ? undefined : now));
                             onNotify('Saved voice preferences', 'success');
                           }
                         } catch (err) {
@@ -1326,7 +1348,14 @@ export function SettingsModal(props: {
                       aria-label="Settings pairing base origin URL"
                       placeholder="https://my-box.tailnet.ts.net"
                       value={pairingBaseOrigin}
-                      onChange={(e) => setPairingBaseOrigin(e.target.value)}
+                      onChange={(e) => {
+                        // A code is for the address it was made with.
+                        pairingAsked.current += 1;
+                        setPairingBaseOrigin(e.target.value);
+                        setPairCode('');
+                        setPairQrSvg('');
+                        setPairUrl('');
+                      }}
                     />
                   </label>
                   {pairingAssessment.warning && (
@@ -1350,12 +1379,13 @@ export function SettingsModal(props: {
                           return;
                         }
                         const effectiveOrigin = savePairingOrigin(assessment.origin, reqClient) ?? assessment.origin;
+                        const turn = ++pairingAsked.current;
                         try {
                           const qr = await callWithStepUp<{ code: string; url: string; svg: string }>('remote.pairingQr', {
                             baseUrl: effectiveOrigin,
                             ttlMs: 300_000,
                           });
-                          if (!isCurrentHost(reqClient, reqHostGen)) return;
+                          if (!isCurrentHost(reqClient, reqHostGen) || pairingAsked.current !== turn) return;
                           setPairCode(qr.code);
                           setPairUrl(qr.url);
                           setPairQrSvg(qr.svg);

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spokenText } from '@goodvibes/contracts';
-import { NoVoiceError } from './providers/voices.ts';
+import { NoSpeechServiceError, NoVoiceError } from './providers/voices.ts';
 
 /**
  * Streaming spoken-turn pipeline lifted from v3 `platform/voice/spoken-turn/`:
@@ -168,6 +168,8 @@ export interface StreamingVoiceSession {
   readonly chunks: readonly SpokenAudioChunk[];
   /** Pieces of the text the speech service failed at. They are missing in `chunks`. */
   readonly failedChunks: number;
+  /** Why the first of them failed. Not given when there is no speech service at all. */
+  readonly failure?: string | undefined;
   /** Pieces in a language no speech service that is set up has a voice for. They are missing in `chunks` as well. */
   readonly withoutVoice: readonly UnspokenPiece[];
 }
@@ -222,6 +224,7 @@ interface InternalSpokenSession {
   finishing: boolean;
   nextIndex: number;
   failedChunks: number;
+  failure?: string | undefined;
   readonly withoutVoice: UnspokenPiece[];
   totalChars: number;
   bufferedAudioBytes: number;
@@ -405,14 +408,23 @@ export class StreamingVoiceSessionManager {
 
   private queuePiece(s: InternalSpokenSession, text: string): void {
     const index = s.nextIndex++;
-    s.message = `${s.message} ${text}`.trimStart().slice(-MAX_MESSAGE_CHARS);
+    // The reply is made again without the gap. Until then a service that is down would hold up every piece in turn.
+    if (s.failedChunks > 0) {
+      s.failedChunks += 1;
+      return;
+    }
+    s.message =`${s.message} ${text}`.trimStart().slice(-MAX_MESSAGE_CHARS);
     const task = this.synthesizeChunk(text, s.voice, s.provider, s.abortController.signal, { message: s.message, language: s.language })
       .then((res) => {
         this.bufferChunkOrFail(s, index, text, res);
       })
       .catch((err: unknown) => {
-        if (err instanceof NoVoiceError) s.withoutVoice.push({ index, text, language: err.language });
-        else s.failedChunks += 1;
+        if (err instanceof NoVoiceError) {
+          s.withoutVoice.push({ index, text, language: err.language });
+          return;
+        }
+        s.failedChunks += 1;
+        if (!(err instanceof NoSpeechServiceError)) s.failure ??= err instanceof Error ? err.message : String(err);
       })
       .finally(() => {
         const pos = s.pending.indexOf(task);
@@ -528,6 +540,7 @@ export class StreamingVoiceSessionManager {
         interrupted: s.interrupted,
         chunks: [...s.chunks],
         failedChunks: s.failedChunks,
+        failure: s.failure,
         withoutVoice: s.withoutVoice.sort((a, b) => a.index - b.index),
       };
     } finally {

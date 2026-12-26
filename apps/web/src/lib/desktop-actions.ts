@@ -39,17 +39,15 @@ export interface DaemonBootDiagnostics {
   readonly lastError: string | null;
   readonly tailLines: readonly string[];
   readonly daemonAlive: boolean;
+  /** What is waited for while the service does not answer yet. */
+  readonly waiting: string | null;
 }
 
-export interface RestartLocalDaemonResult {
+export interface LocalDaemonResult extends DaemonBootDiagnostics {
   readonly ok: boolean;
   readonly message: string;
   readonly url: string | null;
   readonly wsUrl: string | null;
-  readonly logPath: string;
-  readonly lastError: string | null;
-  readonly tailLines: readonly string[];
-  readonly daemonAlive: boolean;
 }
 
 export async function openExternalUrl(url: string): Promise<boolean> {
@@ -68,14 +66,6 @@ export async function openExternalUrl(url: string): Promise<boolean> {
   return true;
 }
 
-export async function startLocalDaemon(): Promise<string> {
-  if (!isTauriDesktop()) {
-    throw new Error('Start the daemon from your terminal with: goodvibes daemon');
-  }
-  const msg = await invokeTauri<string>('start_local_daemon');
-  return msg ?? 'Daemon start requested';
-}
-
 function normalizeDaemonBootDiagnostics(raw: unknown): DaemonBootDiagnostics | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -85,6 +75,7 @@ function normalizeDaemonBootDiagnostics(raw: unknown): DaemonBootDiagnostics | n
     lastError: lastErr,
     tailLines: Array.isArray(obj['tailLines']) ? obj['tailLines'].filter((l): l is string => typeof l === 'string') : [],
     daemonAlive: obj['daemonAlive'] === true,
+    waiting: typeof obj['waiting'] === 'string' ? obj['waiting'] : null,
   };
 }
 
@@ -97,10 +88,11 @@ export async function getDaemonBootDiagnostics(): Promise<DaemonBootDiagnostics 
   }
 }
 
-export async function restartLocalDaemon(): Promise<RestartLocalDaemonResult | null> {
+/** Starts the service on this computer, or ends it first, and comes back when it answers or has ended without that. */
+export async function runLocalDaemon(command: 'start_local_daemon' | 'restart_local_daemon'): Promise<LocalDaemonResult | null> {
   if (!isTauriDesktop()) return null;
   try {
-    const raw = await invokeTauri<unknown>('restart_local_daemon');
+    const raw = await invokeTauri<unknown>(command);
     const diag = normalizeDaemonBootDiagnostics(raw);
     if (!diag || !raw || typeof raw !== 'object') return null;
     const obj = raw as Record<string, unknown>;

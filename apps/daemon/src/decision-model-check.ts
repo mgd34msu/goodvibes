@@ -3,11 +3,11 @@ import {
   DECISION_FORMAT_NAMES,
   DECISION_FORMATS,
   isAtServerOf,
+  readableErrorBody,
   type ConnectionTest,
   type DecisionFormat,
   type DecisionTargetInput,
 } from '@goodvibes/contracts';
-import { readableErrorBody } from '@goodvibes/driver-native';
 import {
   APIConnectionError,
   APIError,

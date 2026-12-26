@@ -28,6 +28,8 @@ import type { PickerItem } from './tui/palette.ts';
 type Client = Pick<GoodVibesClient, 'call'>;
 type AnsweredSession = Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'>;
 
+/** So long who wants to choose sees nothing, before it is said why. */
+const OPTIONS_WAIT_MS = 15_000;
 const MODEL_ITEM = 'model:';
 const OPTION_ITEM = 'option:';
 const NOTE_ITEM = '__options-note';
@@ -100,7 +102,8 @@ export function programModelItems(
       id: REFRESH_ITEM,
       label: isAsking ? `Asking ${name} for its models…` : problem ? 'Ask again' : 'Refresh this list',
       category: name,
-      ...(problem ? { detail: `${sanitizeDisplayText(problem)}${list?.models.length ? ' This is the last list it gave.' : ''}` } : {}),
+      ...(problem ? { detail: `${sanitizeDisplayText(problem)}${list?.models.length ? ' This is the last list it gave.' : ''}` }
+        : isAsking ? { detail: 'choose this to start it again' } : {}),
     },
   ];
 }
@@ -158,8 +161,18 @@ async function loadSessionOptions(
 ): Promise<ModelOptionsView | undefined> {
   const program = programOf(session);
   if (!program) return undefined;
-  const list = await lastProgramModels((method, params, options) => client.call(method, params, options), program);
-  return modelOptionsView({ list, conversation: session, programName: programTitle(program), autonomyLevel });
+  const programName = programTitle(program);
+  const asked = lastProgramModels((method, params, options) => client.call(method, params, options), program);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    // The service goes on asking, so the list is there once the program has started.
+    timer = setTimeout(() => reject(new Error(`${programName} is still starting. Try again in a moment.`)), OPTIONS_WAIT_MS);
+  });
+  try {
+    return modelOptionsView({ list: await Promise.race([asked, late]), conversation: session, programName, autonomyLevel });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** The screen of a model's options: each with its choices, and the switches after them. */

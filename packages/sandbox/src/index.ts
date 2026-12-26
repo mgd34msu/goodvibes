@@ -18,6 +18,7 @@ export {
   readBoundedTextStrict,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
+  TooLargeError,
   wasConnectionLost,
   wasNeverSent,
   type DnsLookupFn,
@@ -34,9 +35,9 @@ export {
   removeTreeSync,
   syncDirectoryBestEffort,
   verifyHomeCustody,
-  writeAllSync,
   writeFileAtomic,
 } from './fs-safety.ts';
+export { openFolder, openInPlace, openOrMakeFolder, TO_READ, writeAllSync, writeInPlace, type HeldFolder } from './held-folder.ts';
 export { endWithout } from './busy-threads.ts';
 export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
 export {
@@ -124,7 +125,7 @@ export {
   type LinuxCgroupWrapResult,
   type WrapWithLinuxCgroupOptions,
 } from './linux-cgroup.ts';
-export { discardFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder } from './session-folder.ts';
+export { discardFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder, temporaryFolderOf, temporaryPath } from './session-folder.ts';
 export {
   resolveShellCommandArgv,
   type ResolveShellCommandOptions,

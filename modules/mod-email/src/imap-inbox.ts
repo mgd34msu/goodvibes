@@ -440,7 +440,10 @@ export async function fetchRecentViaImap(config: Parameters<typeof fetchNewViaIm
 
 const isAscii = (text: string): boolean => /^[\x20-\x7e]*$/.test(text);
 
-/** The mails between two numbers that hold all words in their addresses, subject or text. */
+/**
+ * The mails between two numbers that hold all words in their addresses, subject or text. A server that only knows ASCII
+ * is asked for the longest part of each word that it understands, and can name mails that do not hold the word.
+ */
 async function searchInbox(io: Reader, range: string, words: readonly string[], pass: string): Promise<number[]> {
   const plain = words.filter(isAscii).map((word) => {
     const quoted = quoteImapString(word, 'word');
@@ -448,15 +451,19 @@ async function searchInbox(io: Reader, range: string, words: readonly string[], 
   });
   // Letters beyond ASCII may only be sent by themselves, each time after the server said that it waits for them.
   const others = words.filter((word) => !isAscii(word));
+  const searchInAscii = (): Promise<number[]> => searchInbox(io, range, words.flatMap((word) => (
+    word.split(/[^\x20-\x7e]+/).sort((a, b) => b.length - a.length)[0] || []
+  )), pass);
   let line = `A2S UID SEARCH ${others.length > 0 ? 'CHARSET UTF-8 ' : ''}UID ${range}${plain.map((one) => ` ${one}`).join('')}`;
   for (const word of others) {
     io.sendLine(`${line} TEXT {${Buffer.byteLength(word)}}`);
-    const { ready, lines } = await io.readImapUntilContinuationOrTag('A2S');
-    if (!ready) throw new Error(`IMAP SEARCH failed: ${redactKnownValues(lines.at(-1) ?? '', [pass]).replace(/^\S+\s+/, '')}`);
+    const { ready } = await io.readImapUntilContinuationOrTag('A2S');
+    if (!ready) return searchInAscii();
     line = word;
   }
   io.sendLine(line);
   const { chunks, isOk, status } = await answerTo(io, 'A2S', pass);
+  if (!isOk && others.length > 0) return searchInAscii();
   if (!isOk) throw new Error(`IMAP SEARCH failed: ${status}`);
   return chunks.flatMap(({ line: found }) => /^\*\s+SEARCH\b([\d\s]*)/i.exec(found)?.[1]?.match(/\d+/g) ?? []).map(Number);
 }

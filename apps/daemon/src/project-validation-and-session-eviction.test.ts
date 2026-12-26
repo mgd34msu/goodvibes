@@ -567,16 +567,16 @@ describe('regressions', () => {
       });
       await mcpListEnteredPromise;
 
-      // Remove arrives while add is awaiting tools/list; withKeyedLock serializes remove strictly AFTER add
-      const removePromise = callRpc<{ removed: boolean }>(daemon.url, daemon.token, 'mcp.servers.remove', {
+      // Remove arrives while the server is still being started: it ends the start and doesn't wait for the server's answer
+      const removeRes = await callRpc<{ removed: boolean }>(daemon.url, daemon.token, 'mcp.servers.remove', {
         id: 'race-mcp',
       });
-      releaseMcpList();
-
-      const [addRes, removeRes] = await Promise.all([addPromise, removePromise]);
-      expect(addRes.ok).toBe(true);
       expect(removeRes.ok).toBe(true);
       expect(removeRes.result?.removed).toBe(true);
+      releaseMcpList();
+      const addRes = await addPromise;
+      expect(addRes.ok).toBe(false);
+      expect(addRes.message ?? '').toMatch(/was removed before it had started/i);
 
       const listed = await callRpc<{ servers: Array<{ id: string }> }>(daemon.url, daemon.token, 'mcp.servers.list', {});
       expect(listed.ok).toBe(true);

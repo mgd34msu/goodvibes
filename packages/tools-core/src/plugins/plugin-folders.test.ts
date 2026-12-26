@@ -48,7 +48,7 @@ test('what a plugin writes to its home folder is there the next time, goes only 
     expect([path, (await run('one', `cat ${home}/${path}; echo evil > ${home}/${path}`)).stdout]).toEqual([path, '']);
   }
   expect(readdirSync(home).sort()).toEqual(['.goodvibes', 'notes.txt', 'project']);
-  expect(readdirSync(dataDir).sort()).toEqual(['plugin-homes', 'session-tmp']);
+  expect(readdirSync(dataDir).sort()).toEqual(['plugin-homes', 'temp']);
   expect(readFileSync(join(home, 'notes.txt'), 'utf8')).toBe('mine');
 
   await removePluginFolders(dataDir, 'plugin', 'one');

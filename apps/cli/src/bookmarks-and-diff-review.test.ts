@@ -944,7 +944,7 @@ describe('All 12 Findings', () => {
     for (let i = 0; i < 6; i += 1) await flushMicrotasks();
     const inPlaceAdds = rpcLog.filter((c) => c.method === 'mcp.servers.add');
     const inPlaceRemoves = rpcLog.filter((c) => c.method === 'mcp.servers.remove');
-    expect(inPlaceAdds.map((c) => c.params)).toEqual([{ id: 'srv-one', url: 'https://mcp.example.com/v1b', replace: true }]);
+    expect(inPlaceAdds.map((c) => c.params)).toEqual([{ id: 'srv-one', url: 'https://mcp.example.com/v1b', replace: true, waitForStart: false }]);
     expect(inPlaceRemoves.length).toBe(0);
 
     // Now edit again and rename 'srv-one' -> 'srv-one2': the service does all of it, so that nothing is removed when it fails
@@ -954,7 +954,7 @@ describe('All 12 Findings', () => {
     ctrl!.feedInput('\r');
     for (let i = 0; i < 6; i += 1) await flushMicrotasks();
     const mutationCalls = rpcLog.filter((c) => c.method === 'mcp.servers.add' || c.method === 'mcp.servers.remove');
-    expect(mutationCalls).toEqual([{ method: 'mcp.servers.add', params: { id: 'srv-one2', renames: 'srv-one' } }]);
+    expect(mutationCalls).toEqual([{ method: 'mcp.servers.add', params: { id: 'srv-one2', renames: 'srv-one', waitForStart: false } }]);
 
     ctrl!.exit();
     await loopPromise;

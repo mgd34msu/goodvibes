@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetSt
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { RECORDINGS_CHANGED, joinSpoken, type KeptRecording } from '@goodvibes/contracts/recordings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/speech-language';
+import { splitForSpeech } from '@goodvibes/contracts/speech-parts';
 import { keptDesktopDictations } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -9,7 +10,6 @@ import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
 import type { DictationTask } from '../lib/voice/dictation.ts';
 import { askForVoices, PIECE_CHARS, speakWithBrowserVoices } from '../lib/voice/browser-voice.ts';
 import { endAbandonedRecordings, holdRecording } from '../lib/voice/recording-pages.ts';
-import { splitForSpeech } from '../lib/voice/speech-parts.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   getStoredWakePhrase,
@@ -353,7 +353,10 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       const result = await next;
       if (!isCurrent() || result.interrupted) return [];
       const pieces = [...result.chunks, ...(result.withoutVoice ?? [])].sort((a, b) => a.index - b.index);
-      if (pieces.length === 0) return parts.slice(i);
+      if (pieces.length === 0) {
+        if (result.failure) say(result.failure, 'error');
+        return parts.slice(i);
+      }
       const following = parts[i + 1];
       if (following) next = activeStream.speakText(following, { ...options, follows: activeStream.getSpokenGeneration() });
       for (const [at, piece] of pieces.entries()) {

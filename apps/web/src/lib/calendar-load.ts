@@ -1,9 +1,6 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { deviceTimeZone, type EventDates } from './calendar-dates.ts';
 
-/** A large calendar is loaded in many requests. */
-export const CALENDAR_SYNC_TIMEOUT_MS = 180_000;
-
 const EVENTS_PER_CALL = 2_000;
 const MOST_EVENTS_PER_CALL = 5_000;
 /** One call can carry 2 MB, and a character can take three bytes. */
@@ -46,7 +43,7 @@ export async function importIcs(client: GoodVibesClient, ics: string, calendarId
       // The file may give times without a zone: they are on the clock of the person reading this page.
       timeZone: deviceTimeZone(),
       ...(part ? { part } : {}),
-    }, { timeoutMs: CALENDAR_SYNC_TIMEOUT_MS });
+    });
     return res.imported ?? 0;
   };
   if (ics.length <= CHARS_PER_CALL) return send(ics);

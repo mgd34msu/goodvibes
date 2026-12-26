@@ -2,11 +2,11 @@ import { describe, expect, test } from 'bun:test';
 import {
   GoodVibesClient,
   MultiRouteSelector,
-  wrapWebSocketAsRelaySocket,
   type ClientRoute,
   type RelayTunnelConnection,
   type ResumeRaceTimer,
 } from './index.ts';
+import { wrapWebSocketAsRelaySocket } from './relay-tunnel.ts';
 
 class FakeResumeTimer implements ResumeRaceTimer {
   private readonly callbacks = new Set<() => void>();
@@ -407,7 +407,7 @@ describe('GoodVibesClient resume/reconnect invariants and relay WebSocket adapte
         routes: [route],
         token: 'browser-bearer-token',
         reconnect: false,
-        rpcTimeoutMs: 0,
+        preAuthTimeoutMs: 0,
         fetchImpl: hangingFetch as unknown as typeof fetch,
         webSocketImpl: ControllableWebSocket as unknown as typeof WebSocket,
       });
@@ -515,7 +515,6 @@ describe('GoodVibesClient resume/reconnect invariants and relay WebSocket adapte
       routes: [relayRoute],
       reconnect: true,
       maxReconnectDelayMs: 60_000,
-      rpcTimeoutMs: 0,
       relay: {
         dialer: {
           dial: async () => {
@@ -583,7 +582,6 @@ describe('GoodVibesClient resume/reconnect invariants and relay WebSocket adapte
       transport: 'sse',
       reconnect: true,
       maxReconnectDelayMs: 60_000,
-      rpcTimeoutMs: 0,
       fetchImpl,
     });
 
@@ -625,7 +623,6 @@ describe('GoodVibesClient resume/reconnect invariants and relay WebSocket adapte
       reconnect: true,
       maxReconnectDelayMs: 60_000,
       heartbeatIntervalMs: 0,
-      rpcTimeoutMs: 0,
       webSocketImpl: ControllableWebSocket as unknown as typeof WebSocket,
     });
     await client.connect();
@@ -676,7 +673,6 @@ describe('GoodVibesClient resume/reconnect invariants and relay WebSocket adapte
       reconnect: true,
       maxReconnectDelayMs: 60_000,
       heartbeatIntervalMs: 0,
-      rpcTimeoutMs: 0,
       webSocketImpl: ControllableWebSocket as unknown as typeof WebSocket,
     });
     await client.connect();

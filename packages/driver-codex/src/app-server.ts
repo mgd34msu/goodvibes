@@ -24,6 +24,7 @@ export interface CodexListener {
 }
 
 export interface CodexRequestOptions {
+  /** Without it Codex has as long as it runs: it can take its time to start and to connect its servers. */
   readonly timeoutMs?: number | undefined;
   /** Called at once when Codex was handed the request. */
   readonly onSent?: (() => void) | undefined;
@@ -36,19 +37,15 @@ export class CodexRefusalError extends Error {
   override readonly name = 'CodexRefusalError';
 }
 
-/** Codex took a request and did not answer it in time. */
-export class CodexNoAnswerError extends Error {
-  override readonly name = 'CodexNoAnswerError';
-}
-
 interface WaitingRequest {
   readonly resolve: (answer: unknown) => void;
   readonly reject: (error: Error) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
+  readonly timer: ReturnType<typeof setTimeout> | undefined;
   readonly onAnswer: CodexRequestOptions['onAnswer'];
 }
 
-const REQUEST_TIMEOUT_MS = 30_000;
+/** For what is asked beside the replies of a Codex that has started. */
+export const SIDE_REQUEST_TIMEOUT_MS = 30_000;
 const MAX_LINE_CHARS = 16 * 1024 * 1024;
 const MAX_ERROR_CHARS = 512;
 
@@ -80,7 +77,7 @@ export class CodexAppServer {
   }
 
   /** Opens the connection; answers what Codex says about itself. */
-  async initialize(timeoutMs: number): Promise<Fields | undefined> {
+  async initialize(timeoutMs?: number): Promise<Fields | undefined> {
     const about = await this.request('initialize', {
       clientInfo: { name: 'GoodVibes', version: GOODVIBES_VERSION },
       capabilities: { experimentalApi: true },
@@ -91,14 +88,14 @@ export class CodexAppServer {
 
   request(method: string, params: unknown, options: CodexRequestOptions = {}): Promise<unknown> {
     if (this.hasEnded) return Promise.reject(this.endedError());
-    const { timeoutMs = REQUEST_TIMEOUT_MS, onSent, onAnswer } = options;
+    const { timeoutMs, onSent, onAnswer } = options;
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
     const id = this.nextId++;
-    const timer = setTimeout(() => {
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
       this.waiting.delete(id);
-      reject(new CodexNoAnswerError(`Codex did not answer within ${Math.round(timeoutMs / 1000)} seconds (${method}).`));
+      reject(new Error(`Codex did not answer within ${Math.round(timeoutMs / 1000)} seconds (${method}).`));
     }, timeoutMs);
-    unrefTimer(timer);
+    if (timer) unrefTimer(timer);
     this.waiting.set(id, { resolve, reject, timer, onAnswer });
     try {
       this.send({ id, method, params });

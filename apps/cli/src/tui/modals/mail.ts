@@ -1,4 +1,5 @@
 /** The mail in the terminal: the mails of a folder, and one of them with its files and its text. */
+import { olderMailLines, type MailOnServer, type OlderMailLine } from '@goodvibes/client-runtime';
 import { fileSizeText, MAIL_IS_INCOMPLETE, mailTextWithFiles } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import { rowsInView, type RowsView } from '../paged-rows.ts';
@@ -62,9 +63,23 @@ export interface OpenedMail {
   scroll: number;
 }
 
+/** The older mails of one list, which come from the mail server. */
+export interface OlderMails {
+  readonly folder: MailFolder;
+  readonly query: string;
+  /** They were asked for before. */
+  wasAsked: boolean;
+  /** They are on their way, or will be asked for when nobody types on. */
+  isAsking: boolean;
+  pause?: ReturnType<typeof setTimeout> | undefined;
+  /** Why they could not be asked for. */
+  error?: string | undefined;
+}
+
 export interface MailScreen {
   folder: MailFolder;
-  mails: RowsView<Mail>;
+  mails: RowsView<Mail, readonly MailOnServer[]>;
+  older?: OlderMails | undefined;
   query: string;
   opened: OpenedMail | undefined;
   notice: { readonly text: string; readonly isError?: boolean | undefined } | undefined;
@@ -163,6 +178,14 @@ function buildOpenedMail(screen: MailScreen, opened: OpenedMail, options: DrawOp
   return finishModal(frame);
 }
 
+/** Where the list lacks mails that are still on their mail server. */
+export function olderLines({ folder, mails, older }: MailScreen): readonly OlderMailLine[] {
+  const { rows, total, about, shownQuery } = mails;
+  if (!rows || !about) return [];
+  const failed = older?.folder === folder && older.query === shownQuery ? older.error : undefined;
+  return olderMailLines({ mails: rows, total, missing: about, isSearch: shownQuery !== '', failed });
+}
+
 export function buildMailModal(screen: MailScreen, options: DrawOptions): SurfaceLayer {
   if (screen.opened) return buildOpenedMail(screen, screen.opened, options);
   const tokens = resolveKitTokens(options.tokens, options.isLight);
@@ -175,12 +198,13 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
     tokens,
     isLight: options.isLight,
   });
-  const { rows: mails, total, shownQuery, problem, selectedIndex } = screen.mails;
+  const { rows: mails, total, about, shownQuery, problem, selectedIndex } = screen.mails;
+  const more = about?.length ? '+' : '';
   const isOwn = folder.id === 'sent' || folder.id === 'drafts';
   let y = frame.top;
   drawTabs(frame.canvas, frame.l, y, MAIL_FOLDERS.map(({ id, name }) => ({ id: `mail:${id}`, label: name, active: id === folder.id })), frame.r);
   y += 1;
-  searchRow(frame, y, screen.query, 'Search these mails', mails && (shownQuery ? `${total} found` : `${total} ${total === 1 ? 'mail' : 'mails'}`));
+  searchRow(frame, y, screen.query, 'Search these mails', mails && (shownQuery ? `${total}${more} found` : `${total}${more} ${total === 1 && !more ? 'mail' : 'mails'}`));
   y += 2;
   const width = frame.r - frame.l + 1;
   for (const line of noticeRows(screen, width)) {
@@ -194,21 +218,31 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
     }
   }
   const view = rowsInView(screen.mails, Math.max(1, frame.bottom - y + 1));
-  const rows: KitRow[] = view.rows.map((mail, at) => {
+  const lines = olderLines(screen);
+  const linesBefore = (index: number): readonly KitRow[] => lines.filter((line) => line.index === index).flatMap(({ text, isProblem }) => (
+    wrapAnsiLine(oneLine(text), width).slice(0, 5).map((label): KitRow => (
+      isProblem ? { label, labelFg: tokens.error, hitId: 'mail-older' } : { label, muted: true }
+    ))
+  ));
+  const rows = view.rows.flatMap((mail, at): readonly KitRow[] => {
     const index = view.from + at;
     const files = mail.attachments?.length ?? 0;
-    return {
+    return [...linesBefore(index), {
       label: oneLine(mail.subject) || '(no subject)',
       desc: oneLine(isOwn ? mail.toAddr ?? '' : mail.fromAddr),
       right: [...(files > 0 ? [`${files} ${files === 1 ? 'file' : 'files'}`] : []), dayOrTime(mail.receivedAt)].join(' · '),
       selected: index === selectedIndex,
       hitId: `mail:${index}`,
-    };
+    }];
   });
+  const end = view.from + view.rows.length;
+  if (end === (mails?.length ?? 0)) rows.push(...linesBefore(end));
   if (rows.length === 0 && problem === undefined) {
     rows.push({ label: !mails ? 'Loading…' : shownQuery ? `No mail found for "${shownQuery}".` : folder.whenEmpty, muted: true });
   }
-  drawList(frame.canvas, { rows, top: y, bottom: frame.bottom, x0: frame.l, x1: frame.r });
-  frame.hintRight = scrollCountText(view.from, total - view.from - view.rows.length);
+  const { above, rendered } = drawList(frame.canvas, { rows, top: y, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+  const mailsIn = (part: readonly KitRow[]): number => part.filter(({ hitId }) => hitId?.startsWith('mail:')).length;
+  const hidden = view.from + mailsIn(rows.slice(0, above));
+  frame.hintRight = scrollCountText(hidden, total - hidden - mailsIn(rows.slice(above, above + rendered)));
   return finishModal(frame);
 }

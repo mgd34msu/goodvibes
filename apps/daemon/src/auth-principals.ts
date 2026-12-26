@@ -13,6 +13,7 @@ import {
   type GoodVibesModule,
   type PermissionMode,
   type RiskClass,
+  type RpcCall,
   type RpcMethodRegistration,
   unrefTimer,
 } from '@goodvibes/contracts';
@@ -679,6 +680,9 @@ const SESSION_SCOPED_FILTERED_READ_METHODS = new Set<string>([
   'models.catalog',
   'daemon.health',
   'stepup.challenge.mint',
+  // Everyone asks only after calls of their own
+  'calls.follow',
+  'calls.stop',
 ]);
 
 const SESSION_SCOPED_FLEET_CONTROL_METHODS = new Set<string>([
@@ -2485,7 +2489,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
           }
           ctx.registerRpc({
             ...reg,
-            handler: async (input: TInput): Promise<TOutput> => {
+            handler: async (input: TInput, call?: RpcCall): Promise<TOutput> => {
               if (input && typeof input === 'object' && !Array.isArray(input)) {
                 const rec = { ...(input as Record<string, unknown>) };
                 let changed = false;
@@ -2572,9 +2576,9 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                     }
                   }
                 }
-                return reg.handler((changed ? rec : input) as TInput);
+                return reg.handler((changed ? rec : input) as TInput, call);
               }
-              return reg.handler(input);
+              return reg.handler(input, call);
             },
           });
         },

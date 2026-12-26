@@ -83,7 +83,7 @@ async function findChangesNotShown(top: string, entries: readonly string[], c: V
   const { gitDir } = discoverRepoLayout(top);
   if (marked.length === 0 || gitDir === undefined) return [];
   // Without the marks, and in a copy of the index: the user's own keeps them.
-  const dir = await createTempCheckpointIndexDir(top, c);
+  const dir = createTempCheckpointIndexDir(top);
   try {
     const copy: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(dir, 'index') }, extraRwBinds: [dir] };
     copyFileSync(join(gitDir, 'index'), join(dir, 'index'));

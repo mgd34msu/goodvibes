@@ -18,7 +18,7 @@ import {
   type ProgramSignIn,
   unrefTimer,
 } from '@goodvibes/contracts';
-import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
+import { assertProviderDriverCompatible, orAborted, type AgentDriver } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
   createOpenAiCodexPkceFlow,
@@ -58,7 +58,7 @@ import {
   sanitizeDriverStatusesForPrincipal,
   validateWorkspacePath,
 } from './auth-principals.ts';
-import type { ActiveSubscriptionFlow, DaemonContext, McpServerConnectionState } from './daemon-context.ts';
+import type { ActiveSubscriptionFlow, DaemonContext, McpConnectConfig, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
 import { shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
@@ -67,6 +67,7 @@ import {
   parseSaved,
   resolveMcpRecordSecretRefs,
   runWithMcpServerLock,
+  sameStringRecord,
   storedMcpSignIn,
   valueContainsMcpSecretRef,
 } from './mcp-manager.ts';
@@ -500,6 +501,8 @@ export function registerProviderRpcs(
         readonly variables?: readonly McpServerVariable[] | undefined;
         /** It connects anew when its running calls have ended, for a change or because the user wants that. */
         readonly afterCalls?: 'change' | 'reconnect' | undefined;
+        /** It is being started, or tried with changed settings while it is connected. */
+        readonly isStarting?: true | undefined;
         readonly toolCount: number;
         readonly tools: readonly string[];
         /** The pages its tools have; absent when it has none. */
@@ -544,6 +547,7 @@ export function registerProviderRpcs(
           ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
           ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
           ...(connState?.afterCalls ? { afterCalls: connState.afterCalls } : {}),
+          ...(connState?.isStarting ? { isStarting: true } : {}),
           ...(url ? signInOf(id, connState) : {}),
           ...(key ? { key } : {}),
           ...(Object.keys(env).length > 0 ? { variables: shownVariables(env, shownNames(row?.shown_variables_json, env)) } : {}),
@@ -586,10 +590,14 @@ export function registerProviderRpcs(
     return { removed: true };
   });
 
+  const waitForStartSchema = z.boolean().optional()
+    .describe('false: answer as soon as a server that does not run yet is saved, with isStarting. mcp.servers.list tells what comes of it');
+  const reasonIn = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
   ctx.registerRpc({
     method: 'mcp.servers.add',
     riskClass: 'admin',
-    description: 'Connect an out-of-process stdio or HTTP MCP server, persist config, and register its tools',
+    description: 'Save an out-of-process stdio or HTTP MCP server, start it, and register its tools',
     inputSchema: z.object({
       id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
       transport: z.enum(['stdio', 'http', 'sse']).optional(),
@@ -614,8 +622,10 @@ export function registerProviderRpcs(
       replace: z.boolean().optional().describe('Change the saved server; what is not named stays as it is'),
       renames: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional()
         .describe('The saved server that gets this name, with its sign-in and everything else that is not named'),
+      waitForStart: waitForStartSchema,
     }),
-    handler: async (p) => {
+    handler: async ({ waitForStart, ...p }, call) => {
+      const stop = call?.signal;
       const oldId = p.renames === p.id ? undefined : p.renames;
       const saved = await daemon.connectAndPersistMcpServer({
         ...p,
@@ -623,32 +633,51 @@ export function registerProviderRpcs(
         ...(p.project ? { project: projectFolderFor(sink, validateWorkspacePath(p.project)) } : {}),
         keepsTheRest: true,
         savesBeforeSignIn: true,
+        stop,
       });
       if (oldId) await removeMcpServer(oldId, true);
-      return saved;
+      if (!saved.isStarting || waitForStart === false) return saved;
+      return { ...await daemon.whenMcpServerIsUp(p.id, stop), ...(saved.notKept ? { notKept: saved.notKept } : {}) };
     },
   });
 
-  /** The name for a server of this project's .mcp.json; nothing when it is there and connected. */
-  const nameForProjectServer = (id: string, project: string): string | undefined => {
+  type ProjectServer = Pick<McpConnectConfig, 'command' | 'url' | 'headers' | 'env'>;
+
+  /**
+   * The name for a server of this project's .mcp.json, and whether it takes the place of what was saved from there and
+   * never ran; nothing when it is there already.
+   */
+  const placeForProjectServer = (id: string, project: string, root: string, spec: ProjectServer): { readonly name: string; readonly replace: boolean } | undefined => {
     const folder = basename(project).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 24) || 'project';
     for (let count = 0; ; count += 1) {
       const ending = count === 0 ? '' : `-${folder}${count === 1 ? '' : `-${count}`}`;
       const name = `${id.slice(0, 64 - ending.length)}${ending}`;
-      const saved = sink.db.query<{ project: string }, [string]>('SELECT project FROM mcp_servers WHERE id = ?').get(name);
+      const saved = sink.db
+        .query<{ command_json: string | null; url: string | null; cwd: string; expected_digest: string | null; project: string }, [string]>(
+          'SELECT command_json, url, cwd, expected_digest, project FROM mcp_servers WHERE id = ?',
+        )
+        .get(name);
       const connected = mcpClients.get(name);
-      if (!saved && !connected) return name;
+      if (!saved && !connected) return { name, replace: false };
       const owner = connected ? connected.project : saved?.project;
-      if (!owner || owner === project) return connected ? undefined : name;
+      if (owner && owner !== project) continue;
+      if (connected) return undefined;
+      const isAsSaved = saved?.command_json === (spec.command ? JSON.stringify(spec.command) : null)
+        && saved.url === (spec.url ?? null)
+        && (!spec.env || sameStringRecord(parseSaved(secrets.get(`mcp.${name}.env`)), spec.env))
+        && (!spec.headers || sameStringRecord(parseSaved(secrets.get(`mcp.${name}.headers`)), spec.headers));
+      if (isAsSaved && daemon.mcpServerStates.get(name)?.isStarting) return undefined;
+      return { name, replace: saved?.project === project && saved.cwd === root && saved.expected_digest === null };
     }
   };
 
   ctx.registerRpc({
     method: 'mcp.servers.importProjectConfig',
     riskClass: 'admin',
-    description: 'Load and connect MCP servers declared in a workspace .mcp.json file',
-    inputSchema: z.object({ workspaceRoot: z.string().min(1) }),
-    handler: async (p) => {
+    description: 'Save and start the MCP servers declared in a workspace .mcp.json file',
+    inputSchema: z.object({ workspaceRoot: z.string().min(1), waitForStart: waitForStartSchema }),
+    handler: async (p, call) => {
+      const stop = call?.signal;
       const safeRoot = validateWorkspacePath(p.workspaceRoot);
       const cfgPath = assertWithinWorkspace(safeRoot, '.mcp.json');
       try {
@@ -715,31 +744,36 @@ export function registerProviderRpcs(
           );
           continue;
         }
-        const name = nameForProjectServer(id, project);
-        if (name === undefined) continue;
+        const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
+        const { url, headers, env } = spec;
         try {
-          const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
-          const needs = await daemon.connectAndPersistMcpServer({
+          const place = placeForProjectServer(id, project, safeRoot, { command, url, headers, env });
+          if (!place) continue;
+          const { name, replace } = place;
+          await daemon.connectAndPersistMcpServer({
             id: name,
-            transport: spec.url ? 'http' : 'stdio',
+            transport: url ? 'http' : 'stdio',
             command,
-            url: spec.url,
-            headers: spec.headers,
-            env: spec.env,
+            url,
+            headers,
+            env,
             cwd: safeRoot,
             project,
             useBubblewrap: true,
-            savesBeforeSignIn: true,
+            replace,
           });
           imported.push(name);
-          const line = mcpServerSignInLine(needs);
-          if (line) warnings.push(`${name}: ${line}`);
           if (name !== id) warnings.push(`${id}: saved as ${name}, because another project has a server called ${id}`);
         } catch (err) {
-          warnings.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+          warnings.push(`${id}: ${reasonIn(err)}`);
         }
       }
-      return { imported, warnings };
+      if (p.waitForStart === false) return { imported, warnings };
+      const notes = await Promise.all(imported.map(async (name) => {
+        const line = await daemon.whenMcpServerIsUp(name, stop).then(mcpServerSignInLine, reasonIn);
+        return line === undefined ? [] : [`${name}: ${line}`];
+      }));
+      return { imported, warnings: [...warnings, ...notes.flat()] };
     },
   });
 
@@ -747,8 +781,8 @@ export function registerProviderRpcs(
     method: 'mcp.servers.reconnect',
     riskClass: 'admin',
     description: 'Reconnect a persisted or offline out-of-process MCP server on demand',
-    inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/) }),
-    handler: async (p) => daemon.reconnectMcpServer(p.id),
+    inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/), waitForStart: waitForStartSchema }),
+    handler: async (p, call) => daemon.reconnectMcpServer(p.id, 'reconnect', { waitsForStart: p.waitForStart, stop: call?.signal }),
   });
 
   ctx.registerRpc({
@@ -777,7 +811,8 @@ export function registerProviderRpcs(
       })).optional(),
       reconnect: z.boolean().optional(),
     }),
-    handler: async (p) => runWithMcpServerLock(mcpServerLocks, p.id, async () => {
+    handler: async (p, call) => runWithMcpServerLock(mcpServerLocks, p.id, async (isWanted) => {
+      const stop = call?.signal;
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
@@ -921,12 +956,13 @@ export function registerProviderRpcs(
                 boundary: effectiveBoundary,
                 isolateNetwork: effectiveIsolateNetwork,
               });
+          const end = AbortSignal.any([daemonShutdownAbort.signal, isWanted, ...(stop ? [stop] : [])]);
           try {
-            await probeClient.start();
+            await orAborted(probeClient.start(), end);
             if (!p.endpoint) {
               resolvedEndpoint = canonicalizeMcpPinEndpoint(probeClient.getPinEndpoint());
             }
-            toolsToPin = [...(await probeClient.listRawTools())];
+            toolsToPin = [...(await orAborted(probeClient.listRawTools(), end))];
           } finally {
             await probeClient.stop().catch(() => {});
           }
@@ -975,6 +1011,8 @@ export function registerProviderRpcs(
               persist: Boolean(persisted),
               isPersistedServer: Boolean(persisted),
               replace: true,
+              waitsUnderLock: true,
+              stop,
             }
           : null;
 

@@ -144,7 +144,7 @@ fn start(cmd: &mut Command) -> Result<Child, String> {
 /// Asks a recorder to end the way Ctrl+C does, so that it finishes its file.
 fn interrupt(child: &mut Child) {
     #[cfg(unix)]
-    crate::daemon::send_posix_signal(child.id(), 2);
+    crate::daemon::send_signal(child.id(), libc::SIGINT);
     #[cfg(not(unix))]
     let _ = child.kill();
 }

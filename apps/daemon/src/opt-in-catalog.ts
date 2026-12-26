@@ -612,6 +612,11 @@ export function createDefaultOptInCatalog(deps: {
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
+  readonly onCalendarChanged?: (() => void) | undefined;
+  readonly onOccasionsChanged?: (() => void) | undefined;
+  /** Resolves when the start is over. */
+  readonly whenStarted?: (() => Promise<void>) | undefined;
+  readonly onSecretChanged?: ((listener: (key: string) => void) => () => void) | undefined;
   readonly occasionsTickerIntervalMs?: number | undefined;
   readonly onOccasionDue?: ((due: ReadonlyArray<import('@goodvibes/mod-occasions').OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: import('@goodvibes/mod-occasions').OccasionCadenceStage }>) => Promise<void> | void) | undefined;
 }): OptInModuleEntry[] {
@@ -766,9 +771,9 @@ export function createDefaultOptInCatalog(deps: {
         registerRpc: (reg) => {
           ctx.registerRpc({
             ...reg,
-            handler: async (input) => {
+            handler: async (input, call) => {
               await warmExternalSecrets();
-              return reg.handler(input);
+              return reg.handler(input, call);
             },
           });
         },
@@ -1295,6 +1300,9 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         getTimeZone: deps.getTimeZone,
+        onChanged: deps.onCalendarChanged,
+        whenStarted: deps.whenStarted,
+        onSecretChanged: deps.onSecretChanged,
       }));
     }),
     entry('mod-voice', async () => {
@@ -1380,6 +1388,7 @@ export function createDefaultOptInCatalog(deps: {
         isKnownSession: resolveEffectiveIsKnownSession(),
         resolveCallerSessionId: deps.resolveCallerSessionId,
         judgmentPort: deps.judgmentPort,
+        onChanged: deps.onOccasionsChanged,
         ...(deps.onOccasionDue ? {
           tickerIntervalMs: deps.occasionsTickerIntervalMs ?? 3_600_000,
           onDue: deps.onOccasionDue,
@@ -1605,8 +1614,8 @@ export function createDefaultOptInCatalog(deps: {
               if (reg.method === 'peers.revokeLink') {
                 ctx.registerRpc({
                   ...reg,
-                  handler: async (input) => {
-                    const res = (await reg.handler(input)) as { readonly revoked: boolean };
+                  handler: async (input, call) => {
+                    const res = (await reg.handler(input, call)) as { readonly revoked: boolean };
                     const p = input as { readonly linkId?: string | undefined };
                     if (res.revoked && p.linkId && deps.secretPort) {
                       for (const key of peerOutboundTokenCandidateKeys({ id: p.linkId })) {
@@ -1711,8 +1720,8 @@ export function createDefaultOptInCatalog(deps: {
             registerRpc: (reg) => {
               ctx.registerRpc({
                 ...reg,
-                handler: async (input) => {
-                  const res = await reg.handler(input);
+                handler: async (input, call) => {
+                  const res = await reg.handler(input, call);
                   if (
                     reg.method.startsWith('cluster.config.')
                     || reg.method.startsWith('cluster.authority.')
@@ -1783,8 +1792,8 @@ export function createDefaultOptInCatalog(deps: {
               if (reg.method === 'remote.redeemPairingCode' || reg.method === 'pairing.handoff.complete') {
                 ctx.registerRpc({
                   ...reg,
-                  handler: async (input) => {
-                    const res = await reg.handler(input);
+                  handler: async (input, call) => {
+                    const res = await reg.handler(input, call);
                     try { deps.onDevicePaired?.(); } catch { /* ignore */ }
                     return res;
                   },
@@ -1794,8 +1803,8 @@ export function createDefaultOptInCatalog(deps: {
               if (reg.method === 'pairing.companion.revoke' || reg.method === 'pairing.companion.rotate') {
                 ctx.registerRpc({
                   ...reg,
-                  handler: async (input) => {
-                    const res = await reg.handler(input);
+                  handler: async (input, call) => {
+                    const res = await reg.handler(input, call);
                     const rec = input && typeof input === 'object' ? (input as { readonly id?: unknown }) : undefined;
                     if (typeof rec?.id === 'string' && rec.id.trim()) {
                       try { deps.onDeviceRevoked?.(`companion:${rec.id.trim()}`, 'device'); } catch { /* ignore */ }

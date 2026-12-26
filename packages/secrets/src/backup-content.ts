@@ -74,7 +74,7 @@ const LEFT_OUT_AT_THE_TOP: ReadonlyMap<string, string> = new Map([
   ['backups', 'a backup does not hold other ones'],
   ['plugin-logs', HOLDS_LOGS],
   ['logs', HOLDS_LOGS],
-  ['session-tmp', 'it only holds what conversations have in /tmp'],
+  ['temp', 'it only holds what conversations have in /tmp'],
 ]);
 
 /** Belongs to the installation that runs, not to what the user has. The keys and passwords are in the backup another way. */

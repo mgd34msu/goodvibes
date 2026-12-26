@@ -1,5 +1,4 @@
 /** An ACP agent that runs for one errand, a sign-in or a sign-out, and not for a conversation. */
-import { unrefTimer } from '@goodvibes/contracts';
 import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, sanitizeDriverErrorText } from '@goodvibes/driver-core';
 import { stopChildGracefully } from '@goodvibes/sandbox';
 import type { AcpSubprocessLike } from './index.ts';
@@ -14,8 +13,6 @@ import {
 import { answerFromVersion2, requestToVersion2, speaksVersion2 } from './protocol-v2.ts';
 
 type Json = Readonly<Record<string, unknown>>;
-
-const OPENING_TIMEOUT_MS = 30_000;
 
 interface Waiting {
   readonly resolve: (answer: unknown) => void;
@@ -42,27 +39,22 @@ export class AcpShortRun {
 
   /** What the agent says about itself, in the words of version 1. */
   async open(): Promise<Json> {
-    const answer = asRecord(await this.request('initialize', acpSignInInitializeParams(), OPENING_TIMEOUT_MS)) ?? {};
+    const answer = asRecord(await this.request('initialize', acpSignInInitializeParams())) ?? {};
     this.hasVersion2 = speaksVersion2(answer);
     return this.hasVersion2 ? answerFromVersion2(answer) : answer;
   }
 
-  /** Without a time the caller ends the wait, by ending the program. */
-  async request(method: string, params: Json, timeoutMs?: number): Promise<unknown> {
+  /** Waits as long as the program runs; the caller ends the wait by ending it. */
+  async request(method: string, params: Json): Promise<unknown> {
     if (this.hasEnded) throw this.endedError();
     const asked = this.hasVersion2 ? requestToVersion2(method, params, (program) => program) : { method, params };
     const id = this.nextId++;
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
     this.waiting.set(id, { resolve, reject });
-    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
-      reject(new Error(`${this.name} did not answer within ${Math.round(timeoutMs / 1000)} seconds.`));
-    }, timeoutMs);
-    if (timer) unrefTimer(timer);
     try {
       this.send({ id, ...asked });
       return await promise;
     } finally {
-      clearTimeout(timer);
       this.waiting.delete(id);
     }
   }

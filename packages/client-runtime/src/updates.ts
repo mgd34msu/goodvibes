@@ -3,7 +3,6 @@ import type { UpdateOverview } from '@goodvibes/contracts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { GoodVibesRpcError } from './rpc-error.ts';
 
-const LOOK_TIMEOUT_MS = 90_000;
 const LOOK_EVERY_MS = 1_000;
 
 /** One line on the version, for a settings page or the terminal. It says also why the newest one is not installed. */
@@ -14,7 +13,7 @@ export function versionLine({ installed, newest, isNewer, problem }: UpdateOverv
 
 /** What the service knows about its version, and how an update goes on. */
 export async function readUpdate(call: ProgramRpcCall): Promise<UpdateOverview> {
-  const overview = await call('daemon.update.status', {}, { timeoutMs: LOOK_TIMEOUT_MS }) as Partial<UpdateOverview>;
+  const overview = await call('daemon.update.status', {}) as Partial<UpdateOverview>;
   const { installed, isNewer = false } = overview;
   if (installed === undefined) throw new GoodVibesRpcError('GoodVibes on this host is too old to be updated from here');
   return { ...overview, installed, isNewer };
@@ -24,7 +23,7 @@ export async function readUpdate(call: ProgramRpcCall): Promise<UpdateOverview> 
 export async function lookForUpdate(call: ProgramRpcCall, isFresh: boolean): Promise<UpdateOverview> {
   // An older host would install the update instead.
   await readUpdate(call);
-  return await call('daemon.update.check', { fresh: isFresh }, { timeoutMs: LOOK_TIMEOUT_MS }) as UpdateOverview;
+  return await call('daemon.update.check', { fresh: isFresh }) as UpdateOverview;
 }
 
 /** Starts the update. One that runs already is joined. */

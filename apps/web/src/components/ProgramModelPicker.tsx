@@ -112,8 +112,9 @@ export function ProgramModelPicker(props: {
             <strong>{programName}: models of your account{list?.models.length ? ` (${list.models.length})` : ''}</strong>
           </div>
           <div className="gv-row">
-            <button type="button" className="gv-btn" disabled={!client || isAsking} onClick={() => load(true)}>
-              <RefreshCw size={12} /> {isAsking ? 'Refreshing...' : 'Refresh'}
+            {isAsking && <span className="gv-muted" role="status">Refreshing...</span>}
+            <button type="button" className="gv-btn" disabled={!client} onClick={() => load(true)}>
+              <RefreshCw size={12} /> Refresh
             </button>
             <button type="button" className="gv-icon-btn" aria-label="Close model picker" onClick={onClose}><X size={16} /></button>
           </div>
@@ -137,7 +138,7 @@ export function ProgramModelPicker(props: {
                 {list?.problem?.canSignIn && (
                   <button type="button" className="gv-btn gv-btn-accent" onClick={() => { onClose(); onSignIn(); }}>Sign in</button>
                 )}
-                <button type="button" className="gv-btn" disabled={isAsking} onClick={() => load(true)}>Retry</button>
+                <button type="button" className="gv-btn" onClick={() => load(true)}>Retry</button>
               </span>
             </div>
           )}

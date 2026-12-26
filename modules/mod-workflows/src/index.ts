@@ -16,7 +16,7 @@ import {
   type StartedFrom,
   type WorkflowRunView,
 } from '@goodvibes/contracts';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_WORKFLOWS_MIGRATIONS } from './migrations.ts';
 import { MOD_WORKFLOWS_OWNED_TABLES, publishWorkflowRunEvent } from './events.ts';
 import {
@@ -326,6 +326,8 @@ const MAX_RETRY_ATTEMPTS = 5;
 const MAX_RETRY_BACKOFF_MS = 30_000;
 const MAX_WORKFLOW_PROMPT_CHARS = 262_144;
 const MAX_REPORTED_ERROR_CHARS = 2_000;
+const AT_WORK_IN_BACKUP =
+  'It was at work when the backup was made and may have ended since, so it does not go on by itself. Run the workflow again if it still has to be done.';
 
 export const WorkflowStepSchema = z.object({
   id: z.string().trim().min(1),
@@ -2448,11 +2450,17 @@ export class WorkflowEngine {
   ): Promise<WorkflowRunRecord[]> {
     if (this.disposed) return [];
     this.loadFromDb();
-    const interruptedIds = this.db
+    const interrupted = (): string[] => (this.db
       ? this.db.query<{ run_id: string }, []>(
           "SELECT run_id FROM mod_workflow_runs WHERE status = 'interrupted' ORDER BY started_at ASC, rowid ASC",
         ).all().map((r) => r.run_id)
-      : this.runs.filter((r) => r.status === 'interrupted').map((r) => r.runId);
+      : this.runs.filter((r) => r.status === 'interrupted').map((r) => r.runId));
+    if (this.db) {
+      onceAfterImport(this.db, 'workflows', () => {
+        for (const runId of interrupted()) this.markInterruptedRunFailed(runId, AT_WORK_IN_BACKUP);
+      });
+    }
+    const interruptedIds = interrupted();
 
     const resumeOne = async (runId: string): Promise<WorkflowRunRecord | null> => {
       if (ready) {

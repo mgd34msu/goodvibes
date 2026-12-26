@@ -72,6 +72,10 @@
       "types": "./src/speech-language.ts",
       "default": "./src/speech-language.ts"
     },
+    "./speech-parts": {
+      "types": "./src/speech-parts.ts",
+      "default": "./src/speech-parts.ts"
+    },
     "./spoken-text": {
       "types": "./src/spoken-text.ts",
       "default": "./src/spoken-text.ts"

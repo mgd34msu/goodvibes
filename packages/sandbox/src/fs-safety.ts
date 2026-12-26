@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -14,26 +13,12 @@ import {
   readlinkSync,
   readSync,
   realpathSync,
-  renameSync,
   rmSync,
-  unlinkSync,
-  writeSync,
   type Stats,
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-
-/** Write all bytes of `buf` to file descriptor `fd`, looping to prevent POSIX short-write truncation. */
-export function writeAllSync(fd: number, buf: Uint8Array): void {
-  let offset = 0;
-  while (offset < buf.byteLength) {
-    const written = writeSync(fd, buf, offset, buf.byteLength - offset);
-    if (written <= 0) {
-      throw new Error(`Short write to fd ${fd}: wrote ${offset}/${buf.byteLength} bytes`);
-    }
-    offset += written;
-  }
-}
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { FolderByPath, writeWholeIn } from './held-folder.ts';
 
 /** Best-effort directory fsync so atomic renames survive power loss. */
 export function syncDirectoryBestEffort(dirPath: string): void {
@@ -274,35 +259,11 @@ export function writeFileAtomic(
   } else {
     mkdirSync(dir, { recursive: true });
   }
-  const bytes = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
-  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
-  try {
-    const fd = openSync(tmpPath, 'wx', mode);
-    try {
-      writeAllSync(fd, bytes);
-      try {
-        fchmodSync(fd, mode);
-      } catch {
-        // Ignore on filesystems without POSIX fchmod
-      }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmpPath, filePath);
-    syncDirectoryBestEffort(dir);
-  } catch (err) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Ignore cleanup errors
-    }
-    throw err;
-  }
+  writeWholeIn(new FolderByPath(dir), basename(filePath), typeof content === 'string' ? Buffer.from(content, 'utf8') : content, mode);
 }
 
 /** How often a deletion begins anew while another program is at work in the folder. */
-const DELETION_ROUNDS = 1000;
+export const DELETION_ROUNDS = 1000;
 
 /** The first thing in what is left of a folder that has nothing in it. */
 function firstLeftIn(path: string): string {
@@ -326,6 +287,8 @@ const notDeleted = (path: string | Buffer, cause: unknown): Error => new Error(`
  *
  * Bun's `rmSync` with `force` ends as if all had gone well when an entry of a folder disappears before its turn, with the
  * rest still there. And what it has no name for is `EFAULT` there, whatever the system has said.
+ *
+ * A path that is not in UTF-8 comes as its bytes.
  */
 export function removeTreeSync(path: string | Buffer): void {
   let failed: unknown;

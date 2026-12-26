@@ -517,6 +517,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
             dataDir: dir,
             writeDiscoveryFile: true,
           });
+          return {};
         },
       });
       expect(spawnedCmds).toEqual([['/opt/gv/goodvibes-daemon']]);

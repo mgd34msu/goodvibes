@@ -35,6 +35,26 @@ export interface AccountDraft {
 
 export const EMPTY_DRAFT: AccountDraft = { fields: {}, variables: {}, added: [] };
 
+/** What is left to save once `saved` is: what was typed while it was on its way. */
+export function draftAfter(now: AccountDraft, saved: AccountDraft): AccountDraft {
+  const changed = <T,>(all: Readonly<Record<string, T>>, before: Readonly<Record<string, T>>): Readonly<Record<string, T>> =>
+    Object.fromEntries(Object.entries(all).filter(([id, value]) => value !== before[id]));
+  const variables = { ...changed(now.variables, saved.variables) };
+  const added = now.added.filter((row) => {
+    const before = saved.added.find(({ key }) => key === row.key);
+    if (!before) return true;
+    // A row that was saved is one of the known variables now.
+    if (row !== before && row.name.trim() === before.name.trim()) variables[row.name.trim()] = { value: row.value, isSecret: row.isSecret };
+    return row.name.trim() !== before.name.trim();
+  });
+  return {
+    ...(now.name !== saved.name ? { name: now.name } : {}),
+    fields: changed(now.fields, saved.fields),
+    variables,
+    added,
+  };
+}
+
 export function draftedFields(account: ProgramAccountSettings, { fields }: AccountDraft): readonly AccountField[] {
   return shownFields(account.driverId, { ...account.fields, ...withoutNull(fields) });
 }

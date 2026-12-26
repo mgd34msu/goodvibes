@@ -3,11 +3,10 @@
  * recorded, in parts that each speech service takes, so nothing of it is lost with this page. Loaded with the first
  * recording.
  */
-import { GoodVibesRpcError, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { LostAnswerError, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { LONGEST_PART_MS, PART_MAY_END_MS, joinSpoken, type RecordingPiece } from '@goodvibes/contracts/recordings';
 import { isRpcNotFound } from '../rpc-helpers.ts';
 import { blobAsBase64 } from '../safe-browser.ts';
-import { isStepUpCancelledError } from '../step-up-rpc.ts';
 import { selectSupportedAudioMimeType } from './wake-settings.ts';
 
 /** So often the browser hands over what it has recorded. */
@@ -25,22 +24,18 @@ const REMEMBERED_MS = 10_000;
 /** Speech has pauses in this time. What sounds the same all through it is a fan or an engine. */
 const STEADY_MS = 3_000;
 
-/** Makes a call as often as it needs to be answered, however long the connection is gone. */
+/** Makes a call until it is answered, however long the connection is gone. Who calls shows that it goes on. */
 export async function callUntilAnswered<T>(client: GoodVibesClient, method: string, params: object): Promise<T> {
   for (;;) {
     try {
-      return await client.call<T>(method, params, { timeoutMs: 0, isRepeatable: true });
+      return await client.call<T>(method, params, { isRepeatable: true, isShown: true });
     } catch (err) {
-      if (err instanceof GoodVibesRpcError || isStepUpCancelledError(err)) throw err;
+      if (!(err instanceof LostAnswerError)) throw err;
       await new Promise<void>((resolve) => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
         const look = (): void => {
-          if (client.getState().connection !== 'connected' || timer !== undefined) return;
-          // One that breaks again and again is not asked without a pause
-          timer = setTimeout(() => {
-            drop();
-            resolve();
-          }, 1_000);
+          if (client.getState().connection !== 'connected') return;
+          drop();
+          resolve();
         };
         const drop = client.subscribeState(look);
         look();

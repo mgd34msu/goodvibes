@@ -1,4 +1,4 @@
-/** What a service says in an answer that refuses a request. */
+/** What a service says in an answer that refuses a request, and the sentence made of it. */
 import { firstChars } from './text-piece.ts';
 
 export const MAX_ERROR_TEXT_CHARS = 400;
@@ -14,6 +14,18 @@ export function errorTextIn(value: unknown, depth = 0): string | undefined {
     if (text) return text;
   }
   return undefined;
+}
+
+/** Some services answer 401 when the money is used up. */
+const NOT_THE_KEY = /quota|credit|limit|billing|balance|payment/i;
+
+/** Why `who` refused a request that was made with a key. `said` is the reason it gives itself. */
+export function refusal(who: string, status: number, said?: string): Error {
+  const because = said ? `: ${said}` : '';
+  if (status === 429) return new Error(`${who} takes no more requests at the moment${because || '. Try again later.'}`);
+  if (status >= 500) return new Error(`${who} has a fault of its own at the moment${because || ` (HTTP ${status}). Try again later.`}`);
+  if ((status === 401 || status === 403) && !NOT_THE_KEY.test(because)) return new Error(`${who} refused the key${because || '. Check the key of this service.'}`);
+  return new Error(`${who} refused the request${because || ` (HTTP ${status})`}`);
 }
 
 /** What an error answer says, wherever a proxy puts it: in one of several fields, in an HTML page or as plain text. */

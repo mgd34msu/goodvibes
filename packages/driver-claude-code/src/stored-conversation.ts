@@ -8,6 +8,8 @@ import {
   readTaskList,
   storedAttachment,
   StoredMessages,
+  type AddedMessages,
+  type KnownPosition,
   type StoredConversation,
   type StoredConversationPage,
 } from '@goodvibes/driver-core';
@@ -159,15 +161,21 @@ function lastBeforeShortening(
   return undefined;
 }
 
-export async function readClaudeConversation(sessionId: string, cwd: string): Promise<StoredConversation> {
+async function transcriptOf(sessionId: string, cwd: string): Promise<string> {
   const path = await findClaudeTranscript(claudeProjectsDir(process.env, cwd), sessionId);
   if (!path) throw new Error('Claude Code no longer has this conversation.');
+  return path;
+}
+
+export async function readClaudeConversation(sessionId: string, cwd: string): Promise<StoredConversation> {
+  const path = await transcriptOf(sessionId, cwd);
   const transcript = readTranscript(await readFile(path));
   const folder = folderOf(path, transcript.folders) ?? cwd;
   const info = await getSessionInfo(sessionId, { dir: folder });
   const messages = await wholeConversation(sessionId, transcript);
+  const newest = messages.at(-1);
   return putTogether(messages, transcript.results, folder)
-    .finish({ title: titleOf(info?.customTitle, info?.summary), cwd: folder });
+    .finish({ title: titleOf(info?.customTitle, info?.summary), cwd: folder, end: newest && positionOf(newest) });
 }
 
 /** Messages Claude Code or another program sent in the name of the user. */
@@ -176,8 +184,8 @@ const INTERRUPTED = /^\[Request interrupted by user(?: for tool use)?\]$/;
 const TOOL_REFUSAL = "The user doesn't want to proceed with this tool use.";
 const NO_ANSWER = 'No response requested.';
 
-export function putTogether(messages: readonly Fields[], results: ReadonlyMap<string, unknown>, cwd: string): StoredMessages {
-  const said = new StoredMessages();
+export function putTogether(messages: readonly Fields[], results: ReadonlyMap<string, unknown>, cwd: string, maxChars?: number): StoredMessages {
+  const said = new StoredMessages(maxChars);
   const tasks: ClaudeTasks = new Map();
   const taskCalls = new Map<string, { readonly name: string; readonly input: unknown }>();
   let plan = 0;
@@ -193,10 +201,8 @@ export function putTogether(messages: readonly Fields[], results: ReadonlyMap<st
   for (const entry of messages) {
     const message = asPlainRecord(entry['message']);
     const at = typeof entry['timestamp'] === 'string' ? Date.parse(entry['timestamp']) : undefined;
-    if (!message || entry['is_meta'] === true || entry['isCompactSummary'] === true) continue;
-    const blocks = typeof message['content'] === 'string'
-      ? [{ type: 'text', text: message['content'] }]
-      : plainRecords(message['content']);
+    if (!message || isAside(entry)) continue;
+    const blocks = blocksOf(entry);
 
     if (entry['type'] === 'assistant') {
       const model = text(message['model']);
@@ -220,6 +226,8 @@ export function putTogether(messages: readonly Fields[], results: ReadonlyMap<st
           said.call({ callId, toolName: name, label: claudeToolLabel(name, input, cwd) ?? `Claude running ${name}` }, at);
         }
       }
+      // Claude cannot go back to one that is only thinking.
+      if (blocks.some(({ type }) => type === 'text' || type === 'tool_use')) said.endsAt(String(entry['uuid']));
       continue;
     }
 
@@ -245,18 +253,84 @@ export function putTogether(messages: readonly Fields[], results: ReadonlyMap<st
         output: claudeToolOutput(structured, words || undefined, cwd),
       }, at);
     }
+    if (answers.length > 0) said.endsAt(String(entry['uuid']));
 
-    if (OWN_WRITERS.has(asPlainRecord(entry['origin'])?.['kind'])) continue;
-    const texts = blocks.flatMap((block) => (block['type'] === 'text' ? [String(block['text'] ?? '')] : []));
-    if (texts.some((words) => INTERRUPTED.test(words.trim()))) said.stopped();
-    const typed = texts.filter((words) => !INTERRUPTED.test(words.trim())).map(asTyped).filter(Boolean).join('\n\n');
-    const attached = blocks.flatMap((block, i) => attachmentIn(block, `${String(entry['uuid'])}-${i}`) ?? []);
+    const { typed, attached, isStop } = fromUser(entry);
+    if (isStop) said.stopped();
     if (typed || attached.length > 0) {
       plan += 1;
-      said.user(typed, at, attached);
+      said.user(typed, at, attached, String(entry['uuid']));
     }
   }
   return said;
+}
+
+const blocksOf = (entry: Fields): readonly Fields[] => {
+  const content = asPlainRecord(entry['message'])?.['content'];
+  return typeof content === 'string' ? [{ type: 'text', text: content }] : plainRecords(content);
+};
+
+const isAside = (entry: Fields): boolean => entry['is_meta'] === true || entry['isCompactSummary'] === true;
+
+/** What the user wrote and attached in an entry of type `user`, which can also come from Claude Code. */
+function fromUser(entry: Fields): { readonly typed: string; readonly attached: readonly AttachmentRecord[]; readonly isStop: boolean } {
+  if (OWN_WRITERS.has(asPlainRecord(entry['origin'])?.['kind'])) return { typed: '', attached: [], isStop: false };
+  const blocks = blocksOf(entry);
+  const texts = blocks.flatMap((block) => (block['type'] === 'text' ? [String(block['text'] ?? '')] : []));
+  const isMark = (words: string): boolean => INTERRUPTED.test(words.trim());
+  return {
+    typed: texts.filter((words) => !isMark(words)).map(asTyped).filter(Boolean).join('\n\n'),
+    attached: blocks.flatMap((block, i) => attachmentIn(block, `${String(entry['uuid'])}-${i}`) ?? []),
+    isStop: texts.some(isMark),
+  };
+}
+
+// --- What the user added in a terminal -------------------------------------------------------------------
+
+/** What to read of a conversation of GoodVibes. */
+export interface ClaudeAdditionsQuestion {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly known: KnownPosition;
+  /** Messages of the user that GoodVibes sent. */
+  readonly ours: readonly string[];
+}
+
+const timeOf = (entry: Fields): number => (typeof entry['timestamp'] === 'string' ? Date.parse(entry['timestamp']) : 0) || 0;
+const positionOf = (entry: Fields): KnownPosition => ({ lastId: String(entry['uuid']), at: timeOf(entry) });
+
+/** Claude Code does not mark the end of a reply: it has something left to do after a request, a call and what that gave back. */
+function isAtWork(entry: Fields): boolean {
+  if (isAside(entry)) return false;
+  const last = blocksOf(entry).at(-1)?.['type'];
+  if (entry['type'] === 'assistant') return last === 'tool_use' || last === 'thinking' || last === 'redacted_thinking';
+  const { typed, attached, isStop } = fromUser(entry);
+  return !isStop && (typed !== '' || attached.length > 0 || last === 'tool_result');
+}
+
+export async function readClaudeAdditions({ sessionId, cwd, known, ours }: ClaudeAdditionsQuestion): Promise<AddedMessages> {
+  const transcript = readTranscript(await readFile(await transcriptOf(sessionId, cwd)));
+  const all = (await wholeConversation(sessionId, transcript)).filter((entry) => !isAside(entry));
+  const from = known.lastId === undefined ? -1 : all.findLastIndex(({ uuid }) => uuid === known.lastId);
+  // In the terminal the user can have gone back to before that message.
+  const newer = from >= 0 ? all.slice(from + 1) : all.filter((entry) => timeOf(entry) > known.at);
+  const isOurs = new Set(ours);
+  let isAdded = false;
+  const requests: Fields[] = [];
+  const added = newer.filter((entry) => {
+    const { typed, attached } = entry['type'] === 'user' ? fromUser(entry) : { typed: '', attached: [] };
+    if (typed || attached.length > 0) {
+      isAdded = !isOurs.has(String(entry['uuid']));
+      if (isAdded) requests.push(entry);
+    }
+    return isAdded;
+  });
+  // What was left out for its size here would never be seen.
+  const { messages } = putTogether(added, transcript.results, cwd, Number.POSITIVE_INFINITY).finish({ cwd });
+  const last = newer.at(-1);
+  const open = last && last === added.at(-1) && isAtWork(last) ? requests.at(-1) : undefined;
+  const newest = open ? all[all.indexOf(open) - 1] : last;
+  return { messages, unfinished: open ? [String(open['uuid'])] : [], position: newest ? positionOf(newest) : known };
 }
 
 /** What Claude Code puts before or behind the words of the user, or writes itself as if the user had written them. */

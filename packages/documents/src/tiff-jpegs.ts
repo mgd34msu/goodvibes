@@ -1,8 +1,11 @@
 /** Reads the JPEGs in a TIFF. Each holds a part of a page, and some of what it needs can stand elsewhere in the file. */
-import { checkSize, ofUnknownKind, UnreadablePicture } from './pixels.ts';
+import { TwelveBitJpeg } from './jpeg-12-bits.ts';
+import { codesOf, JpegBits } from './jpeg-bits.ts';
+import { checkSize, ofUnknownKind, pixelsIn, UnreadablePicture } from './pixels.ts';
+import { ICC_LAB, ITU_LAB, LAB, RGB } from './tiff-colours.ts';
 
-/** The decoder of the library, for the kinds with rounded numbers. */
-export type JpegDecoder = new () => {
+/** The decoder of the library, for the kinds with rounded numbers of 8 bits. With 0 as `w` it leaves three colours as they are. */
+export type JpegDecoder = new (options?: { readonly w?: 0 }) => {
   parse(bytes: Uint8Array): void;
   getData(wanted: { readonly width: number; readonly height: number; readonly forceRGB: boolean; readonly isSourcePDF: boolean }): Uint8ClampedArray;
 };
@@ -26,6 +29,15 @@ const FRAME = 0xc0;
 /** Begins the pixels. */
 export const SCAN = 0xda;
 const COMMENT = 0xfe;
+const ADOBE = 0xee;
+
+/** Each begins the frame of another kind. The first three have rounded numbers, the fourth exact ones. */
+const PROGRESSIVE = 0xc2;
+const EXACT = 0xc3;
+const ARITHMETIC: ReadonlySet<number> = new Set([0xc9, 0xca]);
+const EXACT_ARITHMETIC = 0xcb;
+/** Of a picture that is stored in several sizes, each as the difference to the smaller one. */
+const HIERARCHICAL: ReadonlySet<number> = new Set([0xc5, 0xc6, 0xc7, 0xcd, 0xce, 0xcf, 0xde]);
 
 const damaged = (): UnreadablePicture => new UnreadablePicture('It is damaged.');
 
@@ -97,8 +109,12 @@ function codesIn({ marker, bytes }: Segment): readonly { readonly id: number; re
 }
 
 /** The part of a page in `bytes`, with the tables that stand in the file for all of them. */
-export const partWithTables = (bytes: Uint8Array, tables: Uint8Array | undefined): Uint8Array =>
-  joined([...(tables ? [withoutStart(tables)] : []), withoutStart(bytes)]);
+export function partWithTables(bytes: Uint8Array, tables: Uint8Array | undefined): Uint8Array {
+  const { segments, end } = jpegIn(bytes);
+  // The one who reads these fills up what is missing without a word.
+  if (bytes[end + 1] !== END && segments.some(({ marker }) => ARITHMETIC.has(marker))) throw damaged();
+  return joined([...(tables ? [withoutStart(tables)] : []), withoutStart(bytes)]);
+}
 
 /** What the entries of an older TIFF say about its JPEG, with places in the file where the tables stand. */
 export interface OlderJpeg {
@@ -146,9 +162,72 @@ export function olderPart(file: Uint8Array, older: OlderJpeg, bytes: Uint8Array,
   return joined([...tables, ...known.filter(isTable).map((segment) => segment.bytes), frame, scan, pixels]);
 }
 
-/** Reads one of those that `partWithTables` and `olderPart` make. Three colours with brightness apart become red, green and blue. */
-export function readJpeg(Decoder: JpegDecoder, bytes: Uint8Array): JpegSamples {
+/** What a JPEG says of its colours itself: 0 for as they are, 1 for brightness and two differences to it, 2 for these and black. */
+function adobeColours(segments: readonly Segment[]): number | undefined {
+  const { bytes } = segments.findLast((segment) => segment.marker === ADOBE && Buffer.from(segment.bytes).toString('latin1', 4, 9) === 'Adobe') ?? {};
+  return bytes?.[15];
+}
+
+/** Whether three colours are brightness and two differences to it. `colours` is what the page says they are. */
+function hasBrightness(segments: readonly Segment[], frame: Uint8Array, colours: number): boolean {
+  if ([LAB, ICC_LAB, ITU_LAB].includes(colours)) return false;
+  const said = adobeColours(segments);
+  if (said !== undefined) return said !== 0;
+  const names = [frame[10], frame[13], frame[16]].join(' ');
+  // Red, green and blue go by their letters. Programs that write whatever they are given count from 0.
+  return names !== '82 71 66' && !(names === '0 1 2' && colours === RGB);
+}
+
+/** The tables that stand before the pixels of a scan. */
+function tablesBefore(segments: readonly Segment[], scan: number): Parameters<TwelveBitJpeg['addScan']>[3] {
+  const quantization = new Map<number, Uint16Array>();
+  const codes = new Map<number, Uint16Array>();
+  let restartInterval = 0;
+  for (const segment of segments.slice(0, scan)) {
+    const { marker, bytes } = segment;
+    if (marker === RESTART_INTERVAL) restartInterval = (bytes[4] ?? 0) << 8 | (bytes[5] ?? 0);
+    for (const { id, lengths, values } of codesIn(segment)) codes.set(id, codesOf(lengths, values));
+    if (marker !== QUANTIZATION) continue;
+    for (let at = 4; at < bytes.length;) {
+      const size = bytes[at]! >> 4 === 0 ? 1 : 2;
+      const from = at + 1;
+      quantization.set(bytes[at]! & 15, Uint16Array.from({ length: 64 }, (_, i) =>
+        (size === 1 ? bytes[from + i] ?? 0 : (bytes[from + i * 2] ?? 0) << 8 | (bytes[from + i * 2 + 1] ?? 0))));
+      at = from + 64 * size;
+    }
+  }
+  return { quantization, codes, restartInterval };
+}
+
+function twelveBitNumbers(segments: readonly Segment[], bytes: Uint8Array, { frame, width, height, perPixel }: ExactFrame, isBrightnessApart: boolean): Uint16Array {
+  const jpeg = new TwelveBitJpeg(width, height, Array.from({ length: perPixel }, (_, i) => {
+    const [id = 0, shares = 0, table = 0] = frame.subarray(10 + i * 3);
+    return { id, across: shares >> 4, down: shares & 15, table };
+  }));
+  segments.forEach(({ marker, bytes: head, end }, i) => {
+    if (marker === SCAN) jpeg.addScan(head, bytes, end, tablesBefore(segments, i));
+  });
+  const numbers = jpeg.numbers();
+  if (!isBrightnessApart) return numbers;
+  const inRange = (number: number): number => Math.min(4095, Math.max(0, Math.round(number)));
+  for (let i = 0; i < numbers.length; i += 3) {
+    const light = numbers[i]!;
+    const blue = numbers[i + 1]! - 2048;
+    const red = numbers[i + 2]! - 2048;
+    numbers[i] = inRange(light + 1.402 * red);
+    numbers[i + 1] = inRange(light - 0.344136 * blue - 0.714136 * red);
+    numbers[i + 2] = inRange(light + 1.772 * blue);
+  }
+  return numbers;
+}
+
+/**
+ * Reads one of those that `partWithTables` and `olderPart` make. Three colours with brightness apart become red, green and
+ * blue. `colours` is what the page says they are.
+ */
+export async function readJpeg(Decoder: JpegDecoder, bytes: Uint8Array, colours: number): Promise<JpegSamples> {
   const { segments } = jpegIn(bytes);
+  if (segments.some((segment) => HIERARCHICAL.has(segment.marker))) throw ofUnknownKind('a hierarchical JPEG');
   const { marker, bytes: frame } = segments.find((segment) => isFrame(segment.marker)) ?? {};
   if (marker === undefined || !frame || frame.length < 13 || !segments.some((segment) => segment.marker === SCAN)) throw damaged();
   const view = new DataView(frame.buffer, frame.byteOffset, frame.length);
@@ -157,14 +236,28 @@ export function readJpeg(Decoder: JpegDecoder, bytes: Uint8Array): JpegSamples {
   const width = view.getUint16(7);
   const perPixel = view.getUint8(9);
   checkSize(width, height);
-  if (marker === 0xc3) {
-    return { width, height, perPixel, bits, numbers: exactNumbers(segments, bytes, { frame, width, height, perPixel, bits }), isRgb: false };
+  const exact: ExactFrame = { frame, width, height, perPixel, bits };
+  if (marker === EXACT) return { width, height, perPixel, bits, numbers: exactNumbers(segments, bytes, exact), isRgb: false };
+  if (marker === EXACT_ARITHMETIC) throw ofUnknownKind('a JPEG with exact numbers in arithmetic coding');
+  if (perPixel > 4) throw ofUnknownKind(`a JPEG with ${perPixel} colours`);
+  const isBrightnessApart = perPixel === 3 && hasBrightness(segments, frame, colours);
+  const isRgb = isBrightnessApart || (perPixel === 3 && ![LAB, ICC_LAB, ITU_LAB].includes(colours));
+  if (ARITHMETIC.has(marker)) {
+    if (bits !== 8 || perPixel === 4) throw ofUnknownKind(`a JPEG in arithmetic coding with ${bits === 8 ? 'four colours' : `${bits} bits`}`);
+    // The reader goes by this when it stands there.
+    const said = adobeColours(segments) === undefined ? [bytesOf(ADOBE, [...Buffer.from('Adobe'), 0, 100, 0, 0, 0, 0, isBrightnessApart ? 1 : 0])] : [];
+    const { rgba } = await pixelsIn(joined([...said, withoutStart(bytes)]));
+    return { width, height, perPixel: 4, bits, numbers: rgba, isRgb };
   }
-  if (marker > 0xc2 || bits !== 8 || perPixel > 4) throw ofUnknownKind();
-  const decoder = new Decoder();
+  if (bits === 12) {
+    if (perPixel === 4 && adobeColours(segments) === 2) throw ofUnknownKind('a JPEG with 12 bits and black apart');
+    return { width, height, perPixel, bits, numbers: twelveBitNumbers(segments, bytes, exact, isBrightnessApart), isRgb };
+  }
+  if (marker > PROGRESSIVE || bits !== 8) throw ofUnknownKind(`a JPEG with ${bits} bits`);
+  const decoder = new Decoder(perPixel === 3 && !isBrightnessApart ? { w: 0 } : {});
   decoder.parse(bytes);
   const numbers = decoder.getData({ width, height, forceRGB: false, isSourcePDF: true });
-  return { width, height, perPixel, bits, numbers, isRgb: perPixel === 3 };
+  return { width, height, perPixel, bits, numbers, isRgb };
 }
 
 interface ExactFrame {
@@ -175,26 +268,11 @@ interface ExactFrame {
   readonly bits: number;
 }
 
-/** Codes of up to 16 bits: for each value of the next 16 bits how long the code is, and what it stands for. */
-function codesOf(lengths: Uint8Array, values: Uint8Array): Uint16Array {
-  const codes = new Uint16Array(0x1_0000);
-  let from = 0;
-  let next = 0;
-  lengths.forEach((count, i) => {
-    for (let n = 0; n < count; n += 1) {
-      const to = from + (0x8000 >> i);
-      codes.fill((i + 1) << 8 | (values[next] ?? 0), from, to);
-      from = to;
-      next += 1;
-    }
-  });
-  return codes;
-}
-
 /** The kind that loses nothing: each number is the difference to what its neighbours let expect. */
 function exactNumbers(segments: readonly Segment[], bytes: Uint8Array, { frame, width, height, perPixel, bits }: ExactFrame): Uint8Array | Uint16Array {
   const colours = Array.from({ length: perPixel }, (_, i) => ({ id: frame[10 + i * 3], shares: frame[11 + i * 3] }));
-  if (colours.some(({ shares }) => shares !== 0x11) || bits < 2 || bits > 16) throw ofUnknownKind();
+  if (bits < 2 || bits > 16) throw damaged();
+  if (colours.some(({ shares }) => shares !== 0x11)) throw ofUnknownKind('a JPEG with exact numbers and fewer of them for some colours');
   const numbers = bits === 8 ? new Uint8Array(width * height * perPixel) : new Uint16Array(width * height * perPixel);
   const tables = new Map<number, Uint16Array>();
   let restartInterval = 0;
@@ -234,29 +312,7 @@ function readScan(
   bytes: Uint8Array,
   start: number,
 ): void {
-  let at = start;
-  let held = 0;
-  let heldBits = 0;
-  /** Bits that were made up after the end, of which none may be used. */
-  let madeUp = 0;
-  const next = (count: number): number => {
-    while (heldBits < count) {
-      const byte = bytes[at] ?? 0xff;
-      if (byte === 0xff && bytes[at + 1] !== 0) {
-        held <<= 8;
-        madeUp += 8;
-      } else {
-        held = held << 8 | byte;
-        at += byte === 0xff ? 2 : 1;
-      }
-      heldBits += 8;
-    }
-    return (held >>> (heldBits - count)) & ((1 << count) - 1);
-  };
-  const skip = (count: number): void => {
-    heldBits -= count;
-    if (heldBits < madeUp) throw damaged();
-  };
+  const input = new JpegBits(bytes, start);
   const line = width * perPixel;
   const middle = 1 << (bits - shift - 1);
   let untilRestart = restartInterval;
@@ -264,12 +320,7 @@ function readScan(
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       if (restartInterval > 0 && untilRestart === 0) {
-        while (bytes[at] === 0xff && bytes[at + 1] === 0xff) at += 1;
-        if (bytes[at] !== 0xff || ((bytes[at + 1] ?? 0) & 0xf8) !== 0xd0) throw damaged();
-        at += 2;
-        held = 0;
-        heldBits = 0;
-        madeUp = 0;
+        input.restart();
         untilRestart = restartInterval;
         firstLine = y;
       }
@@ -277,18 +328,9 @@ function readScan(
       for (const { place, codes } of read) {
         if (!codes || place === -1) throw damaged();
         const to = y * line + x * perPixel + place;
-        const code = codes[next(16)]!;
-        const size = code & 0xff;
-        if (code === 0 || size > 16) throw damaged();
-        skip(code >> 8);
-        let difference = 0;
-        if (size === 16) {
-          difference = 0x8000;
-        } else if (size > 0) {
-          difference = next(size);
-          skip(size);
-          if (difference < 1 << (size - 1)) difference -= (1 << size) - 1;
-        }
+        const size = input.decode(codes);
+        if (size > 16) throw damaged();
+        const difference = size === 16 ? 0x8000 : input.signed(size);
         let expected = middle;
         if (y === firstLine) {
           if (x > 0) expected = numbers[to - perPixel]!;

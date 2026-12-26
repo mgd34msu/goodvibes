@@ -1299,10 +1299,12 @@ export function installSshToolOverrides(
   ): void => {
     const existing = registry.get(name);
     if (!existing) return;
+    const there: CoreToolDefinition = { ...existing, ...differs };
     const wrapped: CoreToolDefinition = {
-      ...existing,
-      ...differs,
-      description: `${differs.description ?? existing.description} [SSH remote: ${sshClient.target.destination}]`,
+      ...there,
+      description: `${there.description} [SSH remote: ${sshClient.target.destination}]`,
+      // Which folder a command gets on the other computer for its temporary files isn't known here.
+      describeActivity: (input, ctx) => ({ ...there.describeActivity(input, ctx), temporaryFolders: undefined }),
       execute: async (rawInput, ctx) => {
         const input = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Input;
         try {

@@ -13,6 +13,7 @@ import {
   type ProjectRecord,
   type RiskClass,
 } from '@goodvibes/contracts';
+import { isLongerThan, jsonOf, type LongJson } from '@goodvibes/contracts/long-json';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { EventFeed } from '@goodvibes/kernel';
 import {
@@ -56,6 +57,7 @@ import {
 import { CleanedReplies } from '../cleaned-replies.ts';
 import type { DaemonContext } from '../daemon-context.ts';
 import { MCP_RESTART_WAIT_MS } from '../mcp-manager.ts';
+import { HeldNotes, type Note } from './held-notes.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import { rpcParts, type RpcBody } from './rpc-parts.ts';
 import {
@@ -69,10 +71,17 @@ import {
 import { AnswerPortions } from './unsent.ts';
 import { createBunWebsocketHandler } from './ws-handler.ts';
 
-/** What may wait for one reader of the event stream that is not in the event log. */
+/** So much of the event stream is made before its reader takes it. */
 const SSE_QUEUE_BYTES = 65_536;
 /** Apps up to 4.4.0 end the stream at a line over 4 MB, `data: ` counted, and get to the same line again. */
 const OLDER_CLIENT_LINE_CHARS = 4 * 1024 * 1024 - 16;
+
+function* partsOf(head: string, json: string | LongJson): Generator<string> {
+  yield head;
+  if (typeof json === 'string') yield json;
+  else yield* json;
+  yield '\n\n';
+}
 
 export interface RpcSseWsHandlers {
   readonly universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler>;
@@ -463,6 +472,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         mode,
         goodvibesHomes: [dataDir],
         sandboxed: await hasOsContainment(),
+        temporaryFolders: req.temporaryFolders,
         rawInput: argsRec,
         ...(mcpTaintSpec && Object.keys(mcpTaintSpec.outgoingFields).length > 0 ? { outgoingFields: mcpTaintSpec.outgoingFields } : {}),
         ...(mcpTaintSpec && mcpTaintSpec.exactMatchFields.length > 0 ? { exactMatchFields: mcpTaintSpec.exactMatchFields } : {}),
@@ -589,6 +599,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const compactWire = compactWireParam === '1' || compactWireParam === 'true';
       const encodeSsePayload = (payload: unknown): string =>
         JSON.stringify(compactWire ? compactWireIds(payload) : payload);
+      const eventJson = (envelope: EventEnvelope): string | LongJson => jsonOf(compactWire ? compactWireIds(envelope) : envelope);
       const filesLater = url.searchParams.get('files') === 'later';
       // An app of GoodVibes up to 4.4.0
       const isOlderClient = compactWire && !url.searchParams.has('files');
@@ -661,8 +672,18 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         start(controller) {
           let closed = false;
           let hasWritten = false;
-          const portions = new AnswerPortions(httpCtx, () => readOn());
-          const hasRoom = (): boolean => (controller.desiredSize ?? 1) > 0 && portions.hasRoom();
+          const portions = new AnswerPortions(httpCtx, () => readOn(), undefined, () => clientHandle.close());
+          /** Very long events are made while they are read. `of` is kept as long, for others who read the same (`LongEvents`). */
+          const longEvents: { readonly parts: Iterator<string>; readonly of: EventEnvelope }[] = [];
+          const isLineFree = (): boolean => (controller.desiredSize ?? 1) > 0 && portions.hasRoom();
+          const hasRoom = (): boolean => longEvents.length === 0 && isLineFree();
+          const goOnWithLongEvents = (): void => {
+            for (let [first] = longEvents; first && isLineFree() && !closed; [first] = longEvents) {
+              const next = first.parts.next();
+              if (next.done) longEvents.shift();
+              else enqueueText(next.value);
+            }
+          };
           const enqueueText = (text: string): void => {
             if (closed) return;
             const bytes = encoder.encode(text);
@@ -737,26 +758,25 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
               : [sanitizedEnv];
             for (const envelope of envelopes) {
               const { seq } = envelope;
-              const data = encodeSsePayload(filesLater ? eventWithFilesUpTo(envelope, STREAM_FILES_CHARS) : envelope);
-              if (isOlderClient && seq > 0 && data.length > OLDER_CLIENT_LINE_CHARS) {
+              const data = eventJson(filesLater ? eventWithFilesUpTo(envelope, STREAM_FILES_CHARS) : envelope);
+              const head = `event: event\n${seq > 0 ? `id: ${seq}\n` : ''}data: `;
+              if (isOlderClient && seq > 0 && isLongerThan(data, OLDER_CLIENT_LINE_CHARS)) {
                 // It starts over behind the event, and loads the conversation it shows anew
                 enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: seq, currentSeq: sink.getCurrentSeq(), requiresResync: true })}\n\n`);
+              } else if (typeof data === 'string' && longEvents.length === 0) {
+                enqueueText(`${head}${data}\n\n`);
               } else {
-                enqueueText(`event: event\n${seq > 0 ? `id: ${seq}\n` : ''}data: ${data}\n\n`);
+                longEvents.push({ of: env, parts: partsOf(head, data) });
               }
             }
+            goOnWithLongEvents();
           };
-          /** What is in no log and could not be sent yet, by what it says: again is no more than once. */
-          const heldBack = new Map<string, string>();
-          let heldBackChars = 0;
-          const sendHeldBack = (): void => {
-            for (const [what, text] of heldBack) {
-              if (closed || !hasRoom()) return;
-              heldBack.delete(what);
-              heldBackChars -= text.length;
-              enqueueText(text);
-            }
-          };
+          const notes = new HeldNotes({
+            hasRoom,
+            textOf: (note) => `event: event\ndata: ${encodeSsePayload(note)}\n\n`,
+            send: enqueueText,
+            connectAnew: () => clientHandle.close(),
+          });
 
           const clientHandle: ActiveSseClient = {
             ...(principal.kind === 'device'
@@ -767,25 +787,17 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             ...(ssePresentedRelayCode ? { relayCode: ssePresentedRelayCode } : {}),
             principal: currentPrincipal,
             revalidatePrincipal: revalidateSsePrincipal,
-            sendCustomEvent: (envelope: Readonly<Record<string, unknown>>): boolean => {
+            sendCustomEvent: (note: Note): boolean => {
               if (!revalidateSsePrincipal()) return false;
-              const text = `event: event\ndata: ${encodeSsePayload(envelope)}\n\n`;
-              if (heldBack.size === 0 && hasRoom()) {
-                enqueueText(text);
-                return !closed;
-              }
-              const what = JSON.stringify(envelope['event'], (key, value: unknown) => (key === 'timestamp' ? undefined : value));
-              heldBackChars += text.length - (heldBack.get(what)?.length ?? 0);
-              heldBack.delete(what);
-              heldBack.set(what, text);
-              // Whoever connects anew loads what these are about by itself.
-              if (heldBackChars > SSE_QUEUE_BYTES) clientHandle.close();
+              notes.send(note);
               return !closed;
             },
             close: () => {
               if (closed) return;
               cleanup();
               try { controller.close(); } catch { /* already closed */ }
+              // What has been given to it by then doesn't stay for one that reads nothing
+              httpCtx.endWhenIdle?.();
             },
           };
 
@@ -822,7 +834,8 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             unsubLive();
             feed.end();
             portions.end();
-            heldBack.clear();
+            longEvents.length = 0;
+            notes.clear();
             if (keepAlive) {
               clearInterval(keepAlive);
               keepAlive = null;
@@ -860,7 +873,8 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
           const readFeed = (): Promise<void> => feed.readOn().catch(() => clientHandle.close());
           readOn = () => {
             if (closed) return;
-            sendHeldBack();
+            goOnWithLongEvents();
+            notes.goOn();
             void readFeed();
           };
 

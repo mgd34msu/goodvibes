@@ -432,9 +432,7 @@ export class CalendarAccountRegistry {
       if ((existing.tokenEndpoint ?? null) !== validatedTokenEndpoint) changed.push('tokenEndpoint');
       if ((existing.tenantId?.trim() || null) !== normalizedTenantId) changed.push('tenantId');
       if (changed.length > 0) {
-        throw new Error(
-          `Refused updating calendar account "${id}": changing credential-bearing destination (${changed.join(', ')}) requires explicitly re-supplying credentials.`,
-        );
+        throw new Error(`To change ${changed.join(', ')} of "${existing.label}", enter its sign-in again.`);
       }
     }
 
@@ -726,7 +724,7 @@ export class CalendarAccountRegistry {
 
   private assertAccountProvider(accountId: string, expectedProvider: CalendarAccountProvider): CalendarAccountRecord {
     const acc = this.getAccount(accountId);
-    if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
+    if (!acc) throw new Error('This calendar is not connected.');
     if (acc.provider !== expectedProvider) {
       throw new Error(
         `Calendar account "${accountId}" has provider "${acc.provider}", expected "${expectedProvider}"`,
@@ -864,7 +862,7 @@ export class CalendarAccountRegistry {
   }> {
     const gen = this.accountGen.get(accountId) ?? 0;
     const acc = this.getAccount(accountId);
-    if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
+    if (!acc) throw new Error('This calendar is not connected.');
     const { provider } = acc;
     if (provider !== 'google-oauth' && provider !== 'msgraph-oauth') {
       throw new Error(`Calendar account "${accountId}" is not an OAuth account (provider="${provider}")`);
@@ -1387,7 +1385,7 @@ export class CalendarAccountRegistry {
   }> {
     this.assertNotDisposed();
     const sub = this.listSubscriptions().find((s) => s.id === subscriptionId);
-    if (!sub) throw new Error(`Unknown calendar subscription: ${subscriptionId}`);
+    if (!sub) throw new Error('This calendar is not followed.');
     const primaryKey = `calendar.subscription.${subscriptionId}`;
     const legacyKey = `calendar.account.sub_${subscriptionId}`;
     const readSubRaw = async (k: string): Promise<string | undefined> => {

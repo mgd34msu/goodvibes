@@ -1,6 +1,7 @@
 /** What the agent's tool for reading gives of a file, the same for one on this computer and one on another. */
 import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
 import { isArchive, officeKindOf } from '@goodvibes/documents';
+import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import { countPdfPages, cutPdf } from '@goodvibes/documents/pdf';
 import { mediaTypeOf, picturesWithin } from '@goodvibes/documents/pictures';
 import { officeTextIn } from '@goodvibes/documents/text-file';
@@ -74,8 +75,9 @@ async function lessOf(path: string, { sizeBytes, whole }: FileToShow, pages: Pag
   if (!isPdf) {
     const pictures = await picturesWithin(bytes, SMALLER_PICTURE, signal);
     return {
-      output: `Attached the picture "${path}" (${size}), made smaller for you.`,
-      images: pictures.map((picture): ReadImage => ({ mimeType: picture.mimeType, dataBase64: Buffer.from(picture.bytes).toString('base64'), path })),
+      output: [`Attached the picture "${path}" (${size}), made smaller for you.`, ...notesOnLostPages(path, pictures)].join(' '),
+      images: pictures.flatMap((picture): ReadImage[] =>
+        (isLost(picture) ? [] : [{ mimeType: picture.mimeType, dataBase64: Buffer.from(picture.bytes).toString('base64'), path }])),
       summary: `${path} (${size})`,
     };
   }

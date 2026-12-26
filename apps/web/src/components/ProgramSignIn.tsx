@@ -314,6 +314,7 @@ export function SignInSteps(props: {
   } else if (step?.kind === 'form') {
     content = (
       <>
+        {step.toCopy && <div className="gv-row"><CopyButton text={step.toCopy.text} label={`Copy ${step.toCopy.what}`} /></div>}
         <FieldsForm key={signIn.id} fields={step.fields} isBusy={isAnswering} onSend={(values) => answer({ kind: 'form', values })} />
         <div className="gv-row">{cancel}</div>
       </>

@@ -64,12 +64,11 @@ import {
   type ResumeProbeResult,
 } from './routes.ts';
 import {
-  GoodVibesRpcError,
   parseStructuredRpcError,
   serializeStepUpAssertion,
   type GoodVibesRpcCallOptions,
 } from './rpc-error.ts';
-import { postRpc, type SendRequest } from './rpc-post.ts';
+import { postRpc, resultIn, type SendRequest } from './rpc-post.ts';
 import {
   applyEnvelope,
   applyOlderMessages,
@@ -151,6 +150,10 @@ export class GoodVibesClient {
   private readonly callLine: CallLine = {
     connection: () => this.currentConnection(),
     isInOrder: () => this.transport.ws !== null,
+    larger: () => {
+      const { ws, larger, relayTunnel } = this.transport;
+      return ws ? larger?.() : relayTunnel?.largerMessages;
+    },
     traffic: () => {
       const { ws, relayTunnel, lastHeardAt } = this.transport;
       return ws ? `${lastHeardAt} ${ws.bufferedAmount}` : `${relayTunnel?.lastReceivedAt} ${relayTunnel?.bufferedAmount}`;
@@ -246,6 +249,7 @@ export class GoodVibesClient {
       heartbeatTimer: null,
       relayCheckTimer: null,
       lastHeardAt: 0,
+      larger: null,
       snapshotResyncInFlight: false,
       openResolve: null,
       openReject: null,
@@ -1136,25 +1140,7 @@ export class GoodVibesClient {
       if (useRelayTransport) t.relayCalls.add(posted);
       const res = await posted.finally(() => { t.relayCalls.delete(posted); });
       this.options.onBeforeNews?.();
-      const rawText = res.text;
-      let body: Record<string, unknown> | null = null;
-      if (rawText.trim()) {
-        try {
-          const parsed = JSON.parse(rawText) as unknown;
-          body = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? (parsed as Record<string, unknown>)
-            : null;
-        } catch {
-          body = null;
-        }
-      }
-      if (!res.ok || body?.['ok'] === false) {
-        throw parseStructuredRpcError(body, res.status, rawText);
-      }
-      if (!body) {
-        throw new GoodVibesRpcError(`Invalid non-JSON RPC response (${res.status})`, { status: res.status });
-      }
-      return body['result'];
+      return resultIn(res);
     }
     const requestId = `req_${this.reqCounter++}`;
     return new Promise((resolve, reject) => {

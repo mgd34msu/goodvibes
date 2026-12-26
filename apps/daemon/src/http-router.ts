@@ -647,6 +647,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             data: opts.data,
             ...(opts.headers ? { headers: opts.headers } : {}),
           }),
+          endWhenIdle: () => srv.timeout(req, IDLE_SECONDS),
         };
         const response = await handleHttpRequest(req, httpCtx);
         if (!response) return response;

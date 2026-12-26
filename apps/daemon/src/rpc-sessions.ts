@@ -127,6 +127,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     programActivities,
     programServers,
     programAccounts,
+    programAdditions,
     nextMessages,
     modelChoices,
     getTurnInjectionHistory,
@@ -844,6 +845,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
       );
       if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
+      if (p.before === undefined) programAdditions.lookLater(p.sessionId);
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
       return doInSteps(sanitizeSessionDetailForPrincipal(
@@ -1214,7 +1216,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error(preSteerHook.reason ?? 'Steer blocked by pre-turn hook');
         }
         const hookedContent = preSteerHook.prompt;
-        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments ?? [], getActiveTurnSignal(p.sessionId)).finally(assertNotStopped);
+        const ofReply = getActiveTurnSignal(p.sessionId);
+        // Without the reply it was meant for, it becomes a message of its own, which is made ready anew.
+        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments ?? [], ofReply).catch((err: unknown) => {
+          if (!ofReply?.aborted) throw err;
+          return undefined;
+        });
+        assertNotStopped();
         const liveSessAfterHook = sink.getSession(p.sessionId);
         if (!liveSessAfterHook) {
           throw new Error(`Session not found: ${p.sessionId}`);
@@ -1227,7 +1235,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
         const liveDsAfterHook = activeDriverSessions.get(p.sessionId);
         let inPlaceSteerDelivered = false;
-        if (liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
+        if (steered && liveSessAfterHook.status === 'running' && liveDsAfterHook?.session.steer) {
           try {
             await liveDsAfterHook.session.steer(
               steered.text,

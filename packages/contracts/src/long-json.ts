@@ -5,7 +5,7 @@ const PIECE_CHARS = 64 * 1024;
 /** Deeper than any call nests its texts. */
 const MAX_DEPTH = 12;
 
-function hasLongText(value: unknown, depth = 0): boolean {
+export function hasLongText(value: unknown, depth = 0): boolean {
   if (typeof value === 'string') return value.length > LONG_TEXT_CHARS;
   if (!value || typeof value !== 'object' || depth > MAX_DEPTH) return false;
   for (const part of Array.isArray(value) ? value : Object.values(value)) if (hasLongText(part, depth + 1)) return true;
@@ -63,13 +63,18 @@ export const jsonOf = (value: unknown, space?: number): string | LongJson =>
 export const isLongerThan = (json: string | LongJson, chars: number): boolean =>
   (typeof json === 'string' ? json.length > chars : json.isLongerThan(chars));
 
-/** Pieces of a text cut anew: each has `chars` characters, and the last one what is left. */
-export function* inEqualParts(pieces: Iterable<string>, chars: number): Generator<{ readonly data: string; readonly final: boolean }> {
+/** Pieces of a text cut anew: each has as many characters as `chars` says for it, and the last one what is left. */
+export function* cutAnew(pieces: Iterable<string>, chars: () => number): Generator<{ readonly data: string; readonly final: boolean }> {
   let held = '';
+  let next = chars();
   for (const piece of pieces) {
     held += piece;
     let at = 0;
-    for (; held.length - at > chars; at += chars) yield { data: held.slice(at, at + chars), final: false };
+    while (held.length - at > next) {
+      yield { data: held.slice(at, at + next), final: false };
+      at += next;
+      next = chars();
+    }
     held = held.slice(at);
   }
   yield { data: held, final: true };

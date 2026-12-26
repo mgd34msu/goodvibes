@@ -44,6 +44,7 @@ import {
   type SearchSessionsAndMessagesResult,
 } from './sqlite-read-worker.ts';
 import { readEventsSince, type ReadEventsSinceResult } from './events-since.ts';
+import { LongEvents } from './long-events.ts';
 import {
   StreamingDeltaCoalescer,
   type PendingStreamingDelta,
@@ -83,6 +84,7 @@ import {
   type FailedModule,
   type FleetNodeRecord,
   type FoundChats,
+  type MessagePart,
   type MessageRecord,
   type OneUseSecretPromptRecord,
   type PermissionMode,
@@ -99,6 +101,8 @@ import {
   type TurnSignalRecord,
   type TurnSuspensionRecord,
   type TurnUsage,
+  addTextPart,
+  addThinkingPart,
   firstChars,
 } from '@goodvibes/contracts';
 
@@ -261,6 +265,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly keepers: ((event: SessionEvent) => void)[] = [];
   private readonly fanoutQueue: EventEnvelope[] = [];
+  private readonly longEvents = new LongEvents();
   private fanningOut = false;
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
@@ -2383,9 +2388,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>('SELECT * FROM messages WHERE id = ?').get(messageId);
     if (!row) return undefined;
     const reply = treeDurable.rowToMessageWithTree(row);
-    const waiting = (kind: StreamingDeltaKind): string => this.deltaCoalescer.waiting(reply.sessionId, reply.turnId ?? '', reply.id, kind);
-    const thinking = (reply.thinking ?? '') + waiting('turn.thinking_delta');
-    return { ...reply, content: reply.content + waiting('turn.delta'), ...(thinking ? { thinking } : {}) };
+    let { content, thinking = '' } = reply;
+    let parts: readonly MessagePart[] | undefined = reply.parts;
+    for (const { kind, delta, at } of this.deltaCoalescer.waiting(messageId)) {
+      if (kind === 'turn.delta') {
+        parts &&= addTextPart(parts, content.length, delta, at);
+        content += delta;
+      } else {
+        parts &&= addThinkingPart(parts, thinking.length, delta, at);
+        thinking += delta;
+      }
+    }
+    return { ...reply, content, ...(thinking ? { thinking } : {}), ...(parts ? { parts: [...parts] } : {}) };
   }
 
   /** The newest file with this ID, or else this name, in a session or in one that has it as its agent. */
@@ -2422,6 +2436,46 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         ? [{ event: { type: 'session.updated' as const, session: { ...session, activeLeafId: message.id } }, sessionId: session.id }]
         : []),
     ];
+  }
+
+  /**
+   * Puts messages that were written elsewhere behind one of the conversation shown, before what was written here since. One
+   * that is there already is only brought up to date. The outputs are compressed with zstd. False when the conversation shown
+   * does not have the message `afterId`.
+   */
+  addMessagesBehind(
+    sessionId: string,
+    afterId: string,
+    added: readonly MessageRecord[],
+    toolOutputs: ReadonlyArray<{ readonly turnId: string; readonly callId: string; readonly body: Uint8Array }>,
+  ): boolean {
+    const session = this.getSession(sessionId);
+    const shown = this.listMessages(sessionId);
+    const at = shown.findIndex(({ id }) => id === afterId);
+    if (!session || at < 0) return false;
+    const there = new Map(shown.map((message) => [message.id, message]));
+    const next = shown.slice(at + 1).find(({ id }) => !added.some((message) => message.id === id));
+    let last = shown[at]!;
+    const entries = added.map((message): CommitEntry => {
+      const { parentId, branchId, createdAt } = there.get(message.id) ?? {
+        parentId: last.id,
+        branchId: last.branchId,
+        createdAt: Math.max(last.createdAt, Math.min(message.createdAt, next ? next.createdAt - 1 : Infinity)),
+      };
+      last = {
+        ...message, ...(parentId ? { parentId } : {}), ...(branchId ? { branchId } : {}), createdAt, updatedAt: Math.max(createdAt, message.updatedAt),
+      };
+      return { event: { type: 'message.upserted', message: last }, sessionId };
+    });
+    if (last.id !== afterId && session.activeLeafId === afterId) {
+      entries.push({ event: { type: 'session.updated', session: { ...session, activeLeafId: last.id } }, sessionId });
+    }
+    this.commit(entries, [], () => {
+      const insert = this.db.query('INSERT OR REPLACE INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)');
+      for (const { turnId, callId, body } of toolOutputs) insert.run(sessionId, turnId, callId, body);
+      if (next) this.db.query('UPDATE messages SET parent_id = ? WHERE id = ? AND parent_id = ?').run(last.id, next.id, afterId);
+    });
+    return true;
   }
 
   /** List all active streaming messages in a session across all branches. */
@@ -2753,7 +2807,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return this.readEventsSince(sinceSeq, sessionId, mostMissed);
     }
     try {
-      return await this.readWorker.readEventsSince(sinceSeq, sessionId, mostMissed);
+      const page = await this.readWorker.readEventsSince(sinceSeq, sessionId, mostMissed);
+      return { ...page, events: page.events.map((envelope) => this.longEvents.shared(envelope)) };
     } catch (err) {
       if (this.closed) throw err;
       return this.readEventsSince(sinceSeq, sessionId, mostMissed);

@@ -1480,7 +1480,7 @@ export class CalendarStore {
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
     // An answer is for the whole event, so for a date of a series it goes to the series.
     const existing = this.locate(eventId)?.stored;
-    if (!existing) throw new Error(`Calendar event not found: ${eventId}`);
+    if (!existing) throw new Error('This event is not in the calendar.');
     const target = safeEmail.toLowerCase();
     const list = [...(existing.attendees ?? [])];
     const idx = list.findIndex((a) => a.email.toLowerCase() === target);
@@ -1625,7 +1625,7 @@ export class CalendarStore {
     this.assertNotDisposed();
     const safeEmail = assertSafeAttendeeEmail(attendeeEmail);
     const existing = this.locate(eventId)?.stored;
-    if (!existing) throw new Error(`Calendar event not found: ${eventId}`);
+    if (!existing) throw new Error('This event is not in the calendar.');
     let updatedEtag = existing.etag;
     let caldavEtagUpdated = false;
     let caldavAccountId: string | undefined;
@@ -2027,7 +2027,7 @@ export class CalendarStore {
 
     if (input.accountId) {
       acc = this.accounts.getAccount(input.accountId);
-      if (!acc) throw new Error(`Unknown calendar account: ${input.accountId}`);
+      if (!acc) throw new Error('This calendar is not connected.');
       if (acc.provider !== 'caldav') {
         throw new Error(`Calendar account "${input.accountId}" is not a CalDAV account (provider="${acc.provider}")`);
       }
@@ -2314,7 +2314,7 @@ export class CalendarStore {
   async syncMicrosoftGraphCalendar(accountId: string, calendarId: string = FIRST_CALENDAR['msgraph-oauth'], limit?: number): Promise<{ readonly synced: number }> {
     this.assertNotDisposed();
     const acc = this.accounts.getAccount(accountId);
-    if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
+    if (!acc) throw new Error('This calendar is not connected.');
     if (acc.provider !== 'msgraph-oauth') {
       throw new Error(`Calendar account "${accountId}" is not a Microsoft Graph account (provider="${acc.provider}")`);
     }
@@ -2405,7 +2405,7 @@ export class CalendarStore {
     const safeCalendarId = assertSafeCalendarPathSegment(calendarId.trim() || FIRST_CALENDAR['google-oauth'], 'Google Calendar calendarId');
     if (accountId) {
       const acc = this.accounts.getAccount(accountId);
-      if (!acc) throw new Error(`Unknown calendar account: ${accountId}`);
+      if (!acc) throw new Error('This calendar is not connected.');
       if (acc.provider !== 'google-oauth') {
         throw new Error(`Calendar account "${accountId}" is not a Google OAuth account (provider="${acc.provider}")`);
       }

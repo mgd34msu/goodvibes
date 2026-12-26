@@ -97,7 +97,7 @@ export interface EmailTransportOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
-  /** Reads the text in an Office file; `undefined` for another file. Throws when it can't be read. */
+  /** Reads the text in an Office file; `undefined` when it is another kind of file. Fails with the reason when it can't be read. */
   readonly officeText?: ((filename: string, bytes: Uint8Array, signal?: AbortSignal) => Promise<string | undefined>) | undefined;
   /** Tells a viewer about a PDF, which it gets with `fetchFile` the first time. */
   readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion) => Promise<object>) | undefined;

@@ -299,6 +299,7 @@ export function createDaemonExecutionRuntime(daemon: DaemonContext): DaemonExecu
         summary: req.summary,
         ...(req.command !== undefined ? { command: req.command } : {}),
         ...(req.targetPaths !== undefined ? { targetPaths: req.targetPaths } : {}),
+        temporaryFolders: req.temporaryFolders,
         ...(rawInputObj !== undefined ? { rawInput: rawInputObj } : {}),
         ...(ptcUnverifiable !== undefined ? { rawCommandUnverifiable: ptcUnverifiable } : {}),
         ...(ptcParty ? { turnInputParty: ptcParty } : {}),

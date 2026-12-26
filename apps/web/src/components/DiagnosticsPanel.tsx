@@ -33,7 +33,6 @@ interface TransportMetrics {
     readonly broadcastDeliveries: number;
   };
   readonly sseClients: number;
-  readonly wsEventsDropped: number;
   readonly outboxWorker: {
     readonly runningEffects: number;
     readonly waitingApprovalEffects: number;
@@ -185,7 +184,6 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
                 {Math.round((transport.ws.memoizedSerializationHits / writes) * 100)} %
               </Fact>
             )}
-            <Fact label="Changes left out because an app was too slow">{transport.wsEventsDropped}</Fact>
             <Fact label="Tools running">{transport.outboxWorker.runningEffects} of at most {transport.outboxWorker.maxConcurrentEffects} at a time</Fact>
             <Fact label="Tools waiting for you">{transport.outboxWorker.waitingApprovalEffects}</Fact>
           </>

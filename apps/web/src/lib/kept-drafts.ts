@@ -9,14 +9,19 @@ export const TEXT_PREFIX = 'gv_draft:';
 export const SENT_PREFIX = 'gv_sent:';
 export const EDITED_PREFIX = 'gv_edited:';
 export const SERVICE_PREFIX = 'gv_draft_for:';
-const PREFIXES = [TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, SERVICE_PREFIX];
+/** Which files the browser was given to keep and has not kept yet. */
+export const FILES_PREFIX = 'gv_draft_files:';
+const PREFIXES = [TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, SERVICE_PREFIX, FILES_PREFIX];
 
 /** Runs one request on the kept files. Undefined where the browser keeps none. */
 export function withFiles<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
   return withBrowserStore('goodvibes-drafts', 'files', mode, run);
 }
 
-/** Resolves once every file is kept that a window of this app has in a message. The browser writes them one after the other, and a large one takes a while. */
+/**
+ * Resolves once every file is kept that a window of this app has in a message, or can't be. The browser writes them one after
+ * the other, and a large one takes a while.
+ */
 export const untilFilesAreKept = (): Promise<unknown> => withFiles('readwrite', (store) => store.count());
 
 /** What the names that begin with `prefix` go on with. */

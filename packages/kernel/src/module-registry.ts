@@ -1046,14 +1046,20 @@ export const WS_FRAME_TOO_LARGE = 'too-large';
 export interface WsConnectionAdapter {
   /**
    * Send a frame to the client. Returning `false` signals a revoked/closed client and detaches it immediately, and
-   * `WS_FRAME_TOO_LARGE` that something else has to go out in its place.
+   * `WS_FRAME_TOO_LARGE` that something else has to go out in its place. `of` is the event that the frame was made of, for
+   * others who want it too.
    */
-  send(frame: WsServerFrame): unknown;
+  send(frame: WsServerFrame, of?: EventEnvelope): unknown;
   /** Optional pre-serialized frame delivery path used for WeakMap-memoized fanout and outbox backpressure. Returning `false` signals a revoked/closed client and detaches it immediately. */
   sendRaw?: ((serializedFrame: string) => unknown) | undefined;
   /** Whether the client has read nearly all it was sent. Until then it gets no events: later it gets them from the log. */
   readonly hasRoom?: (() => boolean) | undefined;
-  close?: (() => void) | undefined;
+  /** Waits while so many answers wait for the client that nothing more is read for it. */
+  readonly untilAnswersRead?: (() => Promise<void> | undefined) | undefined;
+  /** The client can tell how much it has read (`readReports`). */
+  readonly goByReads?: (() => void) | undefined;
+  /** Ends the connection: the client may not have it any more, or with `'failed'` the service couldn't go on with it. */
+  close?: ((why?: 'failed') => void) | undefined;
   /** The client said that it loads large files by itself (`session.file`). All others get them with their message. */
   readonly loadsFilesLater?: boolean | undefined;
   readonly deviceId?: string | undefined;
@@ -1078,6 +1084,8 @@ interface ClientSubState {
   domainFilter?: ReadonlySet<EventDomain> | undefined;
   /** What it gets once it has subscribed. */
   feed?: EventFeed | undefined;
+  /** It knows an event that is older than an answer it has, so answers don't have to wait for the events before them. */
+  sortsAnswers?: boolean | undefined;
   /** The session it loaded or sent a message in last, which is the one it shows. */
   openSessionId?: string | undefined;
   /** How long the answers are that wait until it has read the events before them. */
@@ -1179,9 +1187,9 @@ export class KernelWsHub {
     return serialized;
   }
 
-  private dropClient(client: ClientSubState): void {
+  private dropClient(client: ClientSubState, why?: 'failed'): void {
     this.forget(client);
-    try { client.adapter.close?.(); } catch { /* already closed */ }
+    try { client.adapter.close?.(why); } catch { /* already closed */ }
   }
 
   private forget(client: ClientSubState): void {
@@ -1204,15 +1212,12 @@ export class KernelWsHub {
           error: { code: 'RESPONSE_TOO_LARGE', message: 'The answer is too large to be sent', status: 413 },
         });
       }
-      if (result === false || result === WS_FRAME_TOO_LARGE) {
-        this.dropClient(client);
-        return false;
-      }
-      return true;
+      if (result !== false && result !== WS_FRAME_TOO_LARGE) return true;
+      this.dropClient(client, result === false ? undefined : 'failed');
     } catch {
-      this.dropClient(client);
-      return false;
+      this.dropClient(client, 'failed');
     }
+    return false;
   }
 
   private deliverEvent(client: ClientSubState, envelope: EventEnvelope): boolean {
@@ -1230,7 +1235,7 @@ export class KernelWsHub {
       this.broadcastDeliveries += 1;
       return true;
     } catch {
-      this.dropClient(client);
+      this.dropClient(client, 'failed');
       return false;
     }
   }
@@ -1238,7 +1243,7 @@ export class KernelWsHub {
   private sendEvent({ adapter }: ClientSubState, envelope: EventEnvelope): unknown {
     const sent = adapter.loadsFilesLater ? eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) : envelope;
     const serialized = adapter.sendRaw ? this.getSerializedEventFrame(envelope, sent) : null;
-    if (!adapter.sendRaw || serialized === null) return adapter.send({ kind: 'event', envelope: sent });
+    if (!adapter.sendRaw || serialized === null) return adapter.send({ kind: 'event', envelope: sent }, envelope);
     return serialized.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS ? WS_FRAME_TOO_LARGE : adapter.sendRaw(serialized);
   }
 
@@ -1251,7 +1256,7 @@ export class KernelWsHub {
       kind: 'subscribe',
       ...(client.sessionFilter ? { sessionId: client.sessionFilter } : {}),
       ...(client.domainFilter ? { domains: [...client.domainFilter] } : {}),
-    }, {}).catch(() => this.dropClient(client));
+    }, {}).catch(() => this.dropClient(client, 'failed'));
   }
 
   /** What is stored has changed without an event: every client loads what it shows anew. */
@@ -1338,7 +1343,7 @@ export class KernelWsHub {
 
     return {
       onMessage,
-      onRoom: () => { state.feed?.readOn().catch(() => this.dropClient(state)); },
+      onRoom: () => { state.feed?.readOn().catch(() => this.dropClient(state, 'failed')); },
       onClose: () => this.forget(state),
     };
   }
@@ -1389,6 +1394,10 @@ export class KernelWsHub {
             message: 'Session-scoped connection cannot subscribe to another session',
           });
           return;
+        }
+        if (frame.readReports) {
+          client.sortsAnswers = true;
+          client.adapter.goByReads?.();
         }
         client.feed?.end();
         client.liveDeltas.clear();
@@ -1464,7 +1473,11 @@ export class KernelWsHub {
           const base = client.adapter.deviceId ? `device:${client.adapter.deviceId}` : 'owner';
           return client.adapter.sessionId ? `${base}:session:${client.adapter.sessionId}` : base;
         };
-        if (client.charsHeld > MOST_CHARS_HELD && this.registry.onlyReads(frame.method)) await client.feed?.givenAll();
+        if (this.registry.onlyReads(frame.method)) {
+          if (client.charsHeld > MOST_CHARS_HELD) await client.feed?.givenAll();
+          await client.adapter.untilAnswersRead?.();
+          if (!this.clients.has(client)) break;
+        }
         const invokeRpc = () => this.registry.invoke(
           frame.method,
           rpcParams,
@@ -1486,8 +1499,8 @@ export class KernelWsHub {
             status: 500,
           };
         }
-        // An answer that is newer than events still to come would be undone by them
-        const givenAll = client.feed?.givenAll();
+        // In an app up to 4.4.0, an answer that is newer than events still to come would be undone by them
+        const givenAll = client.sortsAnswers ? undefined : client.feed?.givenAll();
         if (givenAll) {
           const chars = res.ok ? lengthOf(jsonOf(res.result ?? null)) : 0;
           client.charsHeld += chars;

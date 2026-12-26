@@ -314,6 +314,10 @@ export class NtfySubscriber {
     return this.options.accessToken === token;
   }
 
+  get isOpen(): boolean {
+    return this.activeReader !== null;
+  }
+
   private async openStream(gen: number): Promise<Response | null> {
     const accessToken = this.options.accessToken?.trim();
     if (accessToken && isUnresolvedSecretValue(accessToken)) {

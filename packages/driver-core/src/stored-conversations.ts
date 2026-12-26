@@ -3,7 +3,6 @@ import {
   boundToolOutput,
   describeToolOutput,
   firstChars,
-  MAX_ATTACHMENT_BYTES,
   titleFrom,
   type AttachmentRecord,
   type MessageDeliveryState,
@@ -12,6 +11,7 @@ import {
   type ToolActivitySummary,
   type ToolOutput,
 } from '@goodvibes/contracts';
+import type { AddedMessages, AddedMessagesQuestion, KnownPosition } from './added-messages.ts';
 
 export interface StoredConversationPage {
   readonly conversations: readonly ProgramConversation[];
@@ -21,6 +21,11 @@ export interface StoredConversationPage {
 
 export interface StoredMessage {
   readonly role: 'user' | 'assistant';
+  /**
+   * What the program calls a message of the user, or the turn that begins with it: where it can go back to. With a program
+   * that goes back to the end of a reply, the reply has one too.
+   */
+  readonly nativeId?: string | undefined;
   readonly content: string;
   readonly thinking?: string | undefined;
   readonly parts: readonly MessagePart[];
@@ -49,6 +54,8 @@ export interface StoredConversation {
   readonly leftOut: number;
   /** The program does not tell what was said in it. */
   readonly isWithoutHistory?: boolean | undefined;
+  /** Where it ends, for a program that can say later what came after that. */
+  readonly end?: KnownPosition | undefined;
 }
 
 /** A program's own conversations, for as long as it is open to be asked about them. */
@@ -58,6 +65,8 @@ export interface StoredConversations {
   /** Newest first. Without `cwd` those of all folders. `limit` is how many are wanted at once. */
   list(options: { readonly cwd?: string | undefined; readonly cursor?: string | undefined; readonly limit: number }): Promise<StoredConversationPage>;
   read(conversation: Pick<ProgramConversation, 'id' | 'cwd' | 'additionalFolders'>): Promise<StoredConversation>;
+  /** What the user has added to a conversation of GoodVibes in the program itself. */
+  readAdded?(question: AddedMessagesQuestion): Promise<AddedMessages>;
   delete?(conversation: { readonly id: string }): Promise<void>;
   /** The program has ended or does not answer any more: for the next request it has to be opened again. */
   isOver?(): boolean;
@@ -80,6 +89,7 @@ const MAX_LABEL_CHARS = 200;
 
 interface MessageUnderWay {
   readonly role: StoredMessage['role'];
+  nativeId: string | undefined;
   content: string;
   thinking: string;
   readonly parts: MessagePart[];
@@ -110,10 +120,10 @@ export class StoredMessages {
 
   constructor(private readonly maxChars = MAX_KEPT_CHARS) {}
 
-  user(sent: string, at: number | undefined, attachments: readonly AttachmentRecord[] = []): void {
+  user(sent: string, at: number | undefined, attachments: readonly AttachmentRecord[] = [], nativeId?: string): void {
     const content = asWritten(sent);
     if (!content.trim() && attachments.length === 0) return;
-    const message = this.begin('user', at, attachments);
+    const message = this.begin('user', at, attachments, nativeId);
     message.content = content;
     this.firstRequest ||= titleFrom(content);
     this.grow(message, content.length + attachments.reduce((sum, a) => sum + (a.dataBase64?.length ?? 0), 0));
@@ -213,6 +223,12 @@ export class StoredMessages {
     if (last?.role === 'assistant') last.model = model;
   }
 
+  /** What the program calls the last piece of the reply so far. */
+  endsAt(nativeId: string): void {
+    const last = this.messages.at(-1);
+    if (last?.role === 'assistant') last.nativeId = nativeId;
+  }
+
   /** The user stopped the reply. */
   stopped(): void {
     const last = this.messages.at(-1);
@@ -232,7 +248,7 @@ export class StoredMessages {
     this.leftOut += count;
   }
 
-  finish(about: Partial<Pick<StoredConversation, 'title' | 'cwd' | 'model'>>): StoredConversation {
+  finish(about: Partial<Pick<StoredConversation, 'title' | 'cwd' | 'model' | 'end'>>): StoredConversation {
     let before = this.messages.find((m) => m.startedAt !== undefined)?.startedAt ?? Date.now();
     const messages = this.messages.map((m): StoredMessage => {
       const startedAt = m.startedAt ?? before;
@@ -240,6 +256,7 @@ export class StoredMessages {
       before = startedAt;
       return {
         role: m.role,
+        ...(m.nativeId === undefined ? {} : { nativeId: m.nativeId }),
         content: m.content,
         ...(m.thinking ? { thinking: m.thinking } : {}),
         parts: m.parts,
@@ -261,6 +278,7 @@ export class StoredMessages {
       ...(model ? { model } : {}),
       messages,
       leftOut: this.leftOut,
+      ...(about.end ? { end: about.end } : {}),
     };
   }
 
@@ -279,10 +297,16 @@ export class StoredMessages {
     return last;
   }
 
-  private begin(role: StoredMessage['role'], at: number | undefined, attachments: readonly AttachmentRecord[] = []): MessageUnderWay {
+  private begin(
+    role: StoredMessage['role'],
+    at: number | undefined,
+    attachments: readonly AttachmentRecord[] = [],
+    nativeId?: string,
+  ): MessageUnderWay {
     const startedAt = this.passed(at);
     const message: MessageUnderWay = {
       role,
+      nativeId,
       content: '',
       thinking: '',
       parts: [],
@@ -326,7 +350,7 @@ function asWritten(message: string): string {
 export function storedAttachment(id: string, name: string, mimeType: string, dataBase64: string): AttachmentRecord | undefined {
   const padding = dataBase64.endsWith('==') ? 2 : dataBase64.endsWith('=') ? 1 : 0;
   const sizeBytes = Math.floor((dataBase64.length * 3) / 4) - padding;
-  if (!mimeType || sizeBytes <= 0 || sizeBytes > MAX_ATTACHMENT_BYTES) return undefined;
+  if (!mimeType || sizeBytes <= 0) return undefined;
   return { id: id.slice(0, 256), name: name.slice(0, 512), mimeType: mimeType.slice(0, 256), sizeBytes, dataBase64 };
 }
 

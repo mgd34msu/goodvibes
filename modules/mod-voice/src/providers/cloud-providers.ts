@@ -1,4 +1,4 @@
-import { cantBeRead } from '@goodvibes/contracts';
+import { cantBeRead, refusal } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
@@ -7,7 +7,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { wavHeader } from '@goodvibes/contracts/wav';
-import { readSound, readSoundInJson, readTranscript, refusal, type SpokenSound } from './answers.ts';
+import { readSound, readSoundInJson, readTranscript, type SpokenSound } from './answers.ts';
 import { oggOpus, readWebmOpus } from './opus.ts';
 
 export type CloudVoiceFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;

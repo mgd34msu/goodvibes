@@ -7,6 +7,7 @@ interface ListedMachine {
   readonly id: string;
   readonly label: string;
   readonly online: boolean;
+  readonly powerState?: string;
   readonly draining: boolean;
   /** Only said of the machines of the group. */
   readonly isConnected?: boolean;
@@ -29,10 +30,11 @@ export interface OtherMachines {
 
 const NONE: readonly OtherMachine[] = [];
 
-function stateOf({ online, draining, isConnected }: ListedMachine): string | undefined {
+/** In the order in which the service looks when it gives a reason (`whyNotFree`). */
+function stateOf({ online, powerState, draining, isConnected }: ListedMachine): string | undefined {
   if (isConnected === false) return 'not connected';
-  if (!online) return 'off or asleep';
-  return draining ? 'takes no new work' : undefined;
+  if (!online || powerState === 'sleeping') return 'off or asleep';
+  return draining || powerState === 'battery-blocked' ? 'takes no new work' : undefined;
 }
 
 /** Reads them when the screen comes up, and again whenever `changes` is another one. `isWanted` is false while nothing shows them. */

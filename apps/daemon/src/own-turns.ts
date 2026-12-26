@@ -4,7 +4,6 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
-  MAX_ATTACHMENT_BASE64_CHARS,
   MISSING_OWN_TURN_NOTE,
   ownTurnText,
   unrefTimer,
@@ -15,7 +14,7 @@ import {
 import type { DriverOwnTurn, DriverOwnTurnContent, DriverTypedMessage } from '@goodvibes/driver-core';
 import type { EventSink, OwnTurnOwner, OwnTurnRequest, SessionEngine, TurnExecutionContext } from '@goodvibes/kernel';
 import type { ActiveDriverSessionEntry } from './daemon-context.ts';
-import { keepSeenFile } from './seen-files.ts';
+import { keepLargeFiles } from './seen-files.ts';
 import { programAsking } from './turn-driver.ts';
 
 /** Before the second and last try to make the turn. */
@@ -30,7 +29,16 @@ interface AskedTurn {
 }
 
 /** The same for the same message of the program, so that it never stands in the conversation twice. */
-const typedMessageId = (sessionId: string, { id }: DriverTypedMessage): string => Bun.randomUUIDv5(`${sessionId} ${id}`, 'url');
+export const typedMessageId = (sessionId: string, nativeId: string): string => Bun.randomUUIDv5(`${sessionId} ${nativeId}`, 'url');
+
+/** What the user wrote in the program's own app, as a message of the session. */
+export function typedContent(dataDir: string, sessionId: string, text: string, files: readonly AttachmentRecord[]): {
+  readonly content: string;
+  readonly attachments?: AttachmentRecord[];
+} {
+  if (files.length === 0) return { content: text };
+  return { content: text || `Attached ${files.map(({ name }) => name).join(', ')}`, attachments: keepLargeFiles(dataDir, sessionId, files) };
+}
 
 /** A message as an outside program reads it that was not there: the user did not say what stands for an own turn. */
 export const asHistory = (message: MessageRecord): MessageRecord => (message.ownTurn ? { ...message, role: 'system' } : message);
@@ -76,7 +84,7 @@ export class OwnTurns implements OwnTurnOwner {
 
   begin(sessionId: string, driverId: DriverId, turn: DriverOwnTurn): void {
     const typed = turn.now()?.typed;
-    const typedId = typed && typedMessageId(sessionId, typed);
+    const typedId = typed && typedMessageId(sessionId, typed.id);
     const isTyped = typedId !== undefined && !this.sink.getMessage(typedId);
     const messageId = isTyped ? typedId : randomUUID();
     this.asked.set(messageId, { sessionId, driverId, turn, isTyped });
@@ -85,7 +93,7 @@ export class OwnTurns implements OwnTurnOwner {
 
   /** What the user wrote in the program's own app during a reply. Gives the id it has in the conversation. */
   addTyped(sessionId: string, turnId: string, driverId: DriverId, typed: DriverTypedMessage): string | undefined {
-    const id = typedMessageId(sessionId, typed);
+    const id = typedMessageId(sessionId, typed.id);
     if (this.sink.isClosed() || !this.sink.getSession(sessionId) || this.sink.getMessage(id)) return undefined;
     const now = Date.now();
     this.sink.commit(this.sink.asNewestMessage({
@@ -94,18 +102,10 @@ export class OwnTurns implements OwnTurnOwner {
     return id;
   }
 
-  private contentOf(sessionId: string, { text, files }: DriverTypedMessage): { readonly content: string; readonly attachments?: AttachmentRecord[] } {
-    if (files.length === 0) return { content: text };
-    const attachments = files.map(({ name, mimeType, dataBase64 }): AttachmentRecord => ({
-      id: randomUUID(),
-      name,
-      mimeType,
-      sizeBytes: Buffer.byteLength(dataBase64, 'base64'),
-      ...(dataBase64.length > MAX_ATTACHMENT_BASE64_CHARS
-        ? { storedAs: keepSeenFile(this.dataDir, sessionId, { mimeType, dataBase64 }) }
-        : { dataBase64 }),
-    }));
-    return { content: text || `Attached ${files.map(({ name }) => name).join(', ')}`, attachments };
+  private contentOf(sessionId: string, { text, files }: DriverTypedMessage): ReturnType<typeof typedContent> {
+    return typedContent(this.dataDir, sessionId, text, files.map((file) => (
+      { ...file, id: randomUUID(), sizeBytes: Buffer.byteLength(file.dataBase64, 'base64') }
+    )));
   }
 
   private asRequest(messageId: string, { sessionId, driverId, isTyped }: AskedTurn, { reason, text, typed }: DriverOwnTurnContent): OwnTurnRequest {

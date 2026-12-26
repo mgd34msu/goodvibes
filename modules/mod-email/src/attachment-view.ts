@@ -32,7 +32,7 @@ export async function attachmentView(
     text = await officeText?.(filename, bytes, signal) ?? fileText(bytes, contentType);
   } catch (err) {
     signal?.throwIfAborted();
-    return without(`This file can't be shown. ${err instanceof Error ? err.message : String(err)}`);
+    return without(`Its text can't be read: ${(err instanceof Error ? err.message : String(err)).replace(/\.?$/, '.')}`);
   }
   if (text === undefined) return without('This file holds no text that can be shown.');
   return { output: `${head}\n\n${textPiece(text, offset, TEXT_PIECE_CHARS, (next) => `Go on with offset ${next}, or save the file with email_save_attachment.`)}` };

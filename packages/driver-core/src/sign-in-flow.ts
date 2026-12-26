@@ -11,7 +11,8 @@ const MAX_ERROR_CHARS = 512;
 export interface SignInStage {
   /** Aborted when the user cancels, when the time is over and when GoodVibes stops. */
   readonly signal: AbortSignal;
-  show(step: SignInStep, message: string): void;
+  /** `waitsMs`: for a step that takes the user longer than most. Each step has its own time. */
+  show(step: SignInStep, message: string, waitsMs?: number): void;
   /** Nothing is left for the user to do. */
   checking(message: string): void;
   /**
@@ -44,6 +45,7 @@ interface Flow {
   snapshot: DriverAuthFlowSnapshot;
   readonly stop: AbortController;
   readonly done: Promise<void>;
+  limit?: ReturnType<typeof setTimeout> | undefined;
   takeAnswer: ((answer: SignInAnswer) => Promise<void>) | undefined;
   /** Never told in an error: links, codes, and what the user typed. */
   readonly secrets: Set<string>;
@@ -72,18 +74,16 @@ export class SignInFlows {
     const flowId = `sign_in_${randomUUID()}`;
     const stop = new AbortController();
     const { promise: done, resolve: settled } = Promise.withResolvers<void>();
+    const startedAt = Date.now();
     const flow: Flow = {
-      snapshot: { flowId, method, status: 'starting', message, startedAt: Date.now() },
+      snapshot: { flowId, method, status: 'starting', message, startedAt, endsAt: startedAt + SIGN_IN_LIMIT_MS },
       stop,
       done,
       takeAnswer: undefined,
       secrets: new Set(),
     };
     this.flows.set(flowId, flow);
-    const limit = setTimeout(() => {
-      stop.abort(new Error(`The sign-in took too long: it was not finished within ${SIGN_IN_LIMIT_MS / 60_000} minutes. Start it again.`));
-    }, SIGN_IN_LIMIT_MS);
-    unrefTimer(limit);
+    this.limit(flow, SIGN_IN_LIMIT_MS);
     void run(this.stageOf(flow)).then(
       () => stop.signal.throwIfAborted(),
     ).then(
@@ -93,29 +93,39 @@ export class SignInFlows {
         this.settle(flow, reason === CANCELLED ? { status: 'cancelled' } : { status: 'failed', error: toldWithout(reason, flow.secrets) });
       },
     ).finally(() => {
-      clearTimeout(limit);
+      clearTimeout(flow.limit);
       unrefTimer(setTimeout(() => this.flows.delete(flowId), OUTCOME_KEPT_MS));
       settled();
     });
     return flow.snapshot;
   }
 
+  /** From now on the sign-in ends after this time, unless another step begins. */
+  private limit(flow: Flow, ms: number): void {
+    clearTimeout(flow.limit);
+    flow.limit = setTimeout(() => {
+      flow.stop.abort(new Error(`The sign-in took too long: it was not finished within ${ms / 60_000} minutes. Start it again.`));
+    }, ms);
+    unrefTimer(flow.limit);
+  }
+
   private stageOf(flow: Flow): SignInStage {
     const { signal } = flow.stop;
-    const move = (next: Pick<DriverAuthFlowSnapshot, 'status' | 'message' | 'step'>): void => {
+    const move = (next: Pick<DriverAuthFlowSnapshot, 'status' | 'message' | 'step'>, ms = SIGN_IN_LIMIT_MS): void => {
       signal.throwIfAborted();
       const { flowId, method, startedAt } = flow.snapshot;
       flow.takeAnswer = undefined;
-      flow.snapshot = { flowId, method, startedAt, ...next };
+      this.limit(flow, ms);
+      flow.snapshot = { flowId, method, startedAt, endsAt: Date.now() + ms, ...next };
     };
     return {
       signal,
-      show: (step, message) => {
+      show: (step, message, waitsMs) => {
         if (step.kind === 'page' || step.kind === 'code') {
           if (!isSignInLink(step.url)) throw new Error('The program named a sign-in page that is not a web address, so GoodVibes does not show it.');
           if (step.kind === 'code') flow.secrets.add(step.code);
         }
-        move({ status: 'waiting', step, message });
+        move({ status: 'waiting', step, message }, waitsMs);
       },
       checking: (message) => move({ status: 'checking', message }),
       answer: (accept) => new Promise((resolve, reject) => {

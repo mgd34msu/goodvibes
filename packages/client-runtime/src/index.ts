@@ -93,4 +93,6 @@ export type {
   GoodVibesResumeOptions,
 } from './ws-framing.ts';
 
+export { charsRead } from './socket-reads.ts';
+
 export { GoodVibesClient } from './client.ts';

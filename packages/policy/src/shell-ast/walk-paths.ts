@@ -24,6 +24,7 @@ import {
   SORT_SHORT_VALUE_CHARS,
 } from './option-flag-specs.ts';
 import type { ShellNode, ShellRedirect } from './parser.ts';
+import { withTemporaryFolders } from './temporary-folder.ts';
 import {
   extractCompoundArraySubscripts,
   extractEmbeddedSubstitutions,
@@ -2022,6 +2023,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     forceShell = false,
     forcedLanguage?: string,
   ): void => {
+    const { knownFolders } = ctx;
     if (word.built || word.hasUnquotedGlob || word.hasUnquotedBrace) {
       noteUnread(`Dynamic shell script path "${word.value}" is built at runtime`);
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
@@ -2082,8 +2084,10 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       }
     } else {
       const visitKey = `${resolved}\0${state.cwd}\0${state.cwdOpaque ? '1' : '0'}\0${pipedStdin ? '1' : '0'}\0${state.mutations}\0${state.envRevision}\0${forceShell ? '1' : '0'}\0${forcedLanguage ?? ''}`;
-      if (visitedScripts.has(visitKey)) return;
-      visitedScripts.add(visitKey);
+      const isVisited = visitedScripts.has(visitKey);
+      // Where it finds another folder for temporary files than the time before, it is looked at again.
+      if (isVisited && Boolean(visitedScripts.get(visitKey)?.()) === Boolean(knownFolders?.())) return;
+      visitedScripts.set(visitKey, knownFolders);
     }
     ctx.totalScriptReads += 1;
     const readRes = readLocalScriptBounded(resolved, maxScriptBytes);
@@ -2112,7 +2116,9 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       try {
         const prevExited = state.exitedEarly;
         const scriptChild = propagateCwd ? state : cloneChildProcessState(state);
-        walkText(readRes.content, scriptChild, depth + 1, pipedStdin);
+        const script = knownFolders && withTemporaryFolders(readRes.content, knownFolders);
+        ctx.knownFolders = script?.known;
+        walkText(script?.text ?? readRes.content, scriptChild, depth + 1, pipedStdin);
         if (!propagateCwd) {
           mergeFilesystemWrites(state, scriptChild);
         } else {
@@ -2120,6 +2126,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         }
       } finally {
         activeScripts.delete(resolved);
+        ctx.knownFolders = knownFolders;
       }
     } else {
       visitor?.onCode?.({ language: lang, code: readRes.content, path: resolved });

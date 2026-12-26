@@ -9,8 +9,10 @@ import {
   doneOrAborted,
   findOption,
   formatHandoffPrefix,
+  idsOfTurns,
   isCompactCommand,
   isFullAccessLevel,
+  KnownTurns,
   PROGRAM_STOP_GRACE_MS,
   readOnlyFoldersNote,
   sanitizeMcpServers,
@@ -18,6 +20,9 @@ import {
   thinkingLevels,
   usableChoice,
   watchReply,
+  withAdded,
+  type AddedMessages,
+  type AddedTurn,
   type DriverBackgroundWork,
   type DriverChoice,
   type DriverCommand,
@@ -28,10 +33,12 @@ import {
   type DriverTurnPoint,
   type DriverTurnResult,
   type DriverTurnUsage,
+  type KnownPosition,
   type OptionValue,
   type SignInRun,
 } from '@goodvibes/driver-core';
 import { stopChildGracefully } from '@goodvibes/sandbox';
+import { readAddedTurns } from './added-turns.ts';
 import {
   CodexAppServer,
   CodexRefusalError,
@@ -64,6 +71,8 @@ import { CodexAccountLimits } from './usage-limits.ts';
 const STOP_LIMIT_MS = 10_000;
 /** How long after a refusal it is asked again to stop: a reply can be too young for it. */
 const STOP_RETRY_MS = 200;
+/** How often it is looked up whether a reply that is being stopped is over. */
+const STOP_LOOK_MS = 1_000;
 /** A forced stop kills the program right after asking it to end. */
 const FORCED_STOP_GRACE_MS = 10;
 const LAST_STOP_TIMEOUT_MS = 2_000;
@@ -109,7 +118,8 @@ export class CodexConversation implements DriverSession {
   /** An earlier conversation could not be reopened, and the user was not told yet. */
   private hasStartedAnew = false;
   /** Which Codex turn answered which of our messages, oldest first; a rewind names a message. */
-  private readonly turnPoints: Array<DriverTurnPoint & { readonly completedBefore: number }> = [];
+  private turnPoints: Array<DriverTurnPoint & { readonly completedBefore: number }> = [];
+  private readonly knownTurns = new KnownTurns();
   private completedTurns = 0;
   private turn: CodexTurn | undefined;
   /** Servers that need a sign-in, which the user was not told yet. */
@@ -195,7 +205,10 @@ export class CodexConversation implements DriverSession {
     // A reopened thread has the history already.
     this.handoffPrefix = isReopened ? '' : formatHandoffPrefix(sessionOpts);
     this.hasStartedAnew = !isReopened && resumeSessionId !== undefined;
-    if (isReopened) this.turnPoints.push(...(sessionOpts.resumeTurns ?? []).map((point) => ({ ...point, completedBefore: 0 })));
+    if (isReopened) {
+      this.turnPoints.push(...(sessionOpts.resumeTurns ?? []).map((point) => ({ ...point, completedBefore: 0 })));
+      this.knownTurns.reopened(sessionOpts.resumeKnown);
+    }
   }
 
   /**
@@ -261,7 +274,26 @@ export class CodexConversation implements DriverSession {
   }
 
   resumeState(): DriverResumeState {
-    return { sessionId: this.threadId, turns: this.turnPoints };
+    return { sessionId: this.threadId, turns: this.turnPoints, known: this.knownTurns.position };
+  }
+
+  async readAdded(): Promise<AddedMessages | undefined> {
+    if (!this.isAlive() || this.turn) return undefined;
+    const ofTurns = idsOfTurns(this.turnPoints);
+    return this.knownTurns.read((known, isOurs) => readAddedTurns({
+      ask: (method, params) => this.server.request(method, params),
+      threadId: this.threadId,
+      cwd: this.input.sessionOpts.cwd,
+      known,
+      readAt: Date.now(),
+      isKnown: (id) => isOurs(id) || ofTurns.has(id),
+    }));
+  }
+
+  noteAdded(turns: readonly AddedTurn[], position: KnownPosition): void {
+    const { completedTurns: completedBefore } = this;
+    this.turnPoints = withAdded(this.turnPoints, turns, (turn) => ({ ...turn, completedBefore }));
+    this.knownTurns.has(position);
   }
 
   /** Commands and helpers of Codex, which end with the program. */
@@ -333,11 +365,19 @@ export class CodexConversation implements DriverSession {
 
   /** Codex is done with a turn, and word of that never came. How it ended, and what else is missing, is read. */
   private async endUnsaid(turn: CodexTurn): Promise<void> {
+    const stored = await this.storedTurn(turn);
+    if (this.turn === turn && !turn.stopping && !turn.isBetween) this.endAsStored(turn, stored);
+  }
+
+  /** The turn as Codex has stored it, when that is the newest one. */
+  private async storedTurn({ id }: CodexTurn): Promise<Fields | undefined> {
     const page = await this.askAside('thread/turns/list', { threadId: this.threadId, limit: 1, itemsView: 'full' }).catch(() => undefined);
-    if (this.turn !== turn || turn.stopping || turn.isBetween) return;
-    const newest = list(record(page)?.['data']).map(record).find((stored) => stored?.['id'] === turn.id);
-    turn.catchUp(list(newest?.['items']).map(record).filter((item) => item !== undefined));
-    this.onTurnEnd(turn, { turn: newest ?? { status: turn.hasFailed ? 'failed' : 'completed' } });
+    return list(record(page)?.['data']).map(record).find((stored) => stored?.['id'] === id);
+  }
+
+  private endAsStored(turn: CodexTurn, stored: Fields | undefined): void {
+    turn.catchUp(list(stored?.['items']).map(record).filter((item) => item !== undefined));
+    this.onTurnEnd(turn, { turn: stored ?? { status: turn.hasFailed ? 'failed' : 'completed' } });
   }
 
   private async send(turn: CodexTurn, prompt: string, callbacks: DriverTurnCallbacks): Promise<void> {
@@ -351,7 +391,11 @@ export class CodexConversation implements DriverSession {
       },
       onAnswer: (answer) => {
         const id = words(record(record(answer)?.['turn'])?.['id']) ?? words(record(answer)?.['turnId']);
-        if (id && userMessageId) this.turnPoints.push({ messageId: userMessageId, nativeId: id, completedBefore });
+        if (id && userMessageId) {
+          this.turnPoints.push({ messageId: userMessageId, nativeId: id, completedBefore });
+          // Should GoodVibes end now, this turn is still known as its own.
+          turn.tell(() => { this.input.sessionOpts.onConversationNamed?.(); });
+        }
         // The turn that shortens the conversation gets its id only when it starts.
         if (id || !isCompaction) turn.name(id);
       },
@@ -445,6 +489,7 @@ export class CodexConversation implements DriverSession {
     this.turn = undefined;
     clearTimeout(this.nextTurnTimer);
     if (end === 'done') this.completedTurns += 1;
+    this.knownTurns.isAtEnd();
     turn.settle(end);
     if (this.hasBackgroundWork()) this.onWorkChanged();
   }
@@ -498,12 +543,24 @@ export class CodexConversation implements DriverSession {
     const timer = setTimeout(() => { limit.abort(); }, STOP_LIMIT_MS);
     unrefTimer(timer);
     const settled = turn.result.then(() => {}, () => {});
+    const settledWithin = (ms: number): Promise<void> => doneOrAborted(Promise.race([settled, pause(ms)]), limit.signal);
+    // It can have been over before, and word of that never came.
+    const look = async (): Promise<void> => {
+      const stored = await this.storedTurn(turn);
+      if (this.turn === turn && stored && stored['status'] !== 'inProgress') this.endAsStored(turn, stored);
+    };
     await doneOrAborted(turn.named, limit.signal);
-    while (this.turn === turn && !limit.signal.aborted) {
-      let isTaken = false;
-      const asked = this.interruptTurn(turn, STOP_LIMIT_MS).then(() => { isTaken = true; }, () => {});
-      await doneOrAborted(asked, limit.signal);
-      await doneOrAborted(isTaken ? settled : pause(STOP_RETRY_MS), limit.signal);
+    const isGoing = (): boolean => this.turn === turn && !limit.signal.aborted;
+    let isTaken = false;
+    while (isGoing() && !isTaken) {
+      await doneOrAborted(this.interruptTurn(turn, STOP_LIMIT_MS).then(() => { isTaken = true; }, () => {}), limit.signal);
+      if (isTaken || !isGoing()) break;
+      void look();
+      await settledWithin(STOP_RETRY_MS);
+    }
+    while (isGoing()) {
+      await settledWithin(STOP_LOOK_MS);
+      if (isGoing()) void look();
     }
     clearTimeout(timer);
     if (this.turn === turn) await this.endProgram();
@@ -619,6 +676,7 @@ export class CodexConversation implements DriverSession {
       return false;
     }
     this.turnPoints.length = index;
+    this.knownTurns.wentBackTo(this.turnPoints.at(-1)?.nativeId);
     this.completedTurns = first.completedBefore;
     this.turnUsage.reset();
     return true;
@@ -702,6 +760,7 @@ export class CodexConversation implements DriverSession {
     this.goal.note(method, params);
     const turnId = turnOf(params);
     if (method === 'turn/started' && turnId) {
+      this.knownTurns.began(turnId);
       // One turn follows another: the end of the one before may not have come.
       if (turn?.isBetween || (turn?.id !== undefined && turn.id !== turnId)) {
         clearTimeout(this.nextTurnTimer);

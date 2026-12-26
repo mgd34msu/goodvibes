@@ -332,9 +332,9 @@ export class StreamingDeltaCoalescer {
     return { keys, entries };
   }
 
-  /** What of a reply, or of its thinking, is not stored yet. */
-  waiting(sessionId: string, turnId: string, assistantMessageId: string, kind: StreamingDeltaKind): string {
-    return this.pendingDurable.get(makeSinkStreamKey(sessionId, turnId, assistantMessageId, kind))?.delta ?? '';
+  /** What of a reply and its thinking is not stored yet, in the order in which it will be. */
+  waiting(assistantMessageId: string): readonly PendingStreamingDelta[] {
+    return [...this.pendingDurable.values()].filter((item) => item.assistantMessageId === assistantMessageId);
   }
 
   /** What a very long reply has more than is stored of it, when that is only text. */

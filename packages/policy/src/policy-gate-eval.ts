@@ -14,6 +14,7 @@ import {
 } from './product-reach.ts';
 import { shellQuoteArgv } from './product-reach-paths.ts';
 import { walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
+import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { stripLldbShellOptions, WRAPPER_SPECS } from './shell-ast/wrapper-specs.ts';
 import {
   neverRunAtAll,
@@ -27,7 +28,7 @@ import {
   type RememberedRule,
 } from './policy-types.ts';
 import { findDeletions, type Deletions } from './deletion-paths.ts';
-import { plainCommand, plainRequest } from './plain-command.ts';
+import { plainCommand, plainRequest, withFoldersWrittenOut } from './plain-command.ts';
 import {
   detectUnrecoverableDeletion,
   detectUnrecoverableFileOps,
@@ -100,17 +101,24 @@ export function checkNeverRunWithPatterns(
   workspaceRoot?: string,
   rawInput?: Readonly<Record<string, unknown>>,
   plain = plainCommand(command, resolveCandidateWorkingDirs(workspaceRoot, rawInput).dirs.at(-1)),
+  knownFolders?: KnownFolders,
 ): string | undefined {
-  const read = readForNeverRun(plain, workspaceRoot, rawInput);
+  const read = readForNeverRun(plain, workspaceRoot, rawInput, knownFolders);
   const builtIn = checkBuiltInNeverRun(plain, read);
   const own = [...customNeverRun, ...[...policyPackNeverRun.values()].flat()];
   if (builtIn !== undefined || own.length === 0) return builtIn;
-  return checkOwnNeverRun(own, plain === command ? read : readForNeverRun(command, workspaceRoot, rawInput), workspaceRoot);
+  const isAsWritten = plain === command && !knownFolders;
+  return checkOwnNeverRun(own, isAsWritten ? read : readForNeverRun(command, workspaceRoot, rawInput), workspaceRoot);
 }
 
 type NeverRunReading = ReturnType<typeof readForNeverRun>;
 
-function readForNeverRun(command: string, workspaceRoot?: string, rawInput?: Readonly<Record<string, unknown>>) {
+function readForNeverRun(
+  command: string,
+  workspaceRoot?: string,
+  rawInput?: Readonly<Record<string, unknown>>,
+  knownFolders?: KnownFolders,
+) {
   const { dirs: candidateCwds, hasExplicitWorkingDir } = resolveCandidateWorkingDirs(workspaceRoot, rawInput);
   const readScripts = Boolean(workspaceRoot) || hasExplicitWorkingDir;
   const codeSnippets: string[] = [];
@@ -124,6 +132,7 @@ function readForNeverRun(command: string, workspaceRoot?: string, rawInput?: Rea
       {
         cwd,
         readScripts,
+        knownFolders,
       },
       {
         onCode: (info) => {
@@ -491,7 +500,11 @@ const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {
 
 const youSaid = (rule: RememberedRule): string => `You ${rule.action === 'deny' ? 'ruled this out' : 'allowed this'}${WHERE_YOU_SAID_SO[rule.scope]}.`;
 
-const lostForGood = (what: string): string => `What this deletes or overwrites can't be brought back: ${what}.`;
+/** `what` is worded for the decision model. The person sees the command itself, and here which program in it does that. */
+function lostForGood(what: string): string {
+  const program = /\b(?:via|to) "([^"]+)"$/.exec(what)?.[1];
+  return `What ${program ? `"${program}"` : 'this'} deletes or overwrites can't be brought back.`;
+}
 
 /** The tools of an `--ssh` session, and the one for registered SSH hosts. */
 export const runsOnAnotherMachine = (toolName: string): boolean => toolName.startsWith('ssh.') || toolName === 'ssh_exec';
@@ -610,12 +623,14 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   const { dirs: candidateCwds } = resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput);
   const cmdCandidates: string[] = [];
   // GoodVibes' own rules read the command in plain form; rules from the user and from policy packs, the model and the card have it as written.
-  const inPlainForm = plainRequest(req);
-  const plainOnly = allRawCommands.length === 1
+  const { req: writtenOut, knownFolders } = withFoldersWrittenOut(req);
+  const inPlainForm = plainRequest(writtenOut);
+  const rawCommands = new Set(allRawCommands);
+  const plainOnly = rawCommands.size === 1 || writtenOut !== req
     ? inPlainForm.command ?? extractCommandCandidatesFromRawInput(inPlainForm.rawInput)[0]
     : undefined;
-  for (const rawCmd of allRawCommands) {
-    const neverRunReason = checkNeverRunWithPatterns(ctx.customNeverRun, ctx.policyPackNeverRun, rawCmd, req.workspaceRoot, req.rawInput, plainOnly);
+  for (const rawCmd of rawCommands) {
+    const neverRunReason = checkNeverRunWithPatterns(ctx.customNeverRun, ctx.policyPackNeverRun, rawCmd, req.workspaceRoot, req.rawInput, plainOnly, knownFolders);
     if (neverRunReason) {
       return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
     }
@@ -725,7 +740,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     return undefined;
   };
 
-  const plainReq = req.mode === 'plan' ? req : inPlainForm;
+  const plainReq = req.mode === 'plan' ? writtenOut : inPlainForm;
   const readAsWritten = plainReq === req;
   const plainCommands = readAsWritten
     ? allRawCommands
@@ -747,6 +762,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
     targetPaths: req.targetPaths,
     rawInput: plainReq.rawInput,
     goodvibesHomes: req.goodvibesHomes,
+    knownFolders,
     ...(req.sandboxed !== undefined ? { sandboxed: req.sandboxed } : {}),
   });
   if (productReach.reachesProduct) {
@@ -783,7 +799,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
 
   const expandedTargetPaths = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths, req.rawInput);
   const expandedCmdPaths = plainCommands.length > 0
-    ? expandCommandPathsForSensitiveCheck(plainCommands, req.workspaceRoot, req.rawInput)
+    ? expandCommandPathsForSensitiveCheck(plainCommands, req.workspaceRoot, req.rawInput, knownFolders)
     : [];
   const touchesSensitivePath =
     expandedTargetPaths.some((p) => pathMatchesSensitivePattern(p))
@@ -837,6 +853,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
       plainCommands,
       candidateCwds,
       allCommandsReadOnly,
+      knownFolders,
     );
     if (runByItselfTarget) {
       if (req.mode === 'plan') {
@@ -861,7 +878,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   if (req.mode !== 'yolo' && !noticed && plainCommands.length > 0) {
     for (const rawCmd of plainCommands) {
       for (const cwd of candidateCwds) {
-        const walked = walkShellCommand(rawCmd, { cwd, readScripts: true });
+        const walked = walkShellCommand(rawCmd, { cwd, readScripts: true, knownFolders });
         const opaqueReason = findOpaqueCwdRelativeReason(walked.programs);
         if (opaqueReason) {
           if (req.mode === 'plan') {
@@ -929,7 +946,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   if (plainCommands.length > 0 && !noticed) {
     for (const rawCmd of plainCommands) {
       for (const cwd of candidateCwds) {
-        const walked = walkShellCommand(rawCmd, { cwd, readScripts: true });
+        const walked = walkShellCommand(rawCmd, { cwd, readScripts: true, knownFolders });
         const unrecoverable = detectUnrecoverableDeletion(walked.programs, walked.assignments);
         if (unrecoverable) {
           const answer = held({

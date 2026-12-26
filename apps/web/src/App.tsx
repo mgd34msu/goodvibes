@@ -1084,7 +1084,8 @@ export function App() {
       if (hostEpochRef.current !== reqEpoch || clientRef.current !== client) return undefined;
       recentlyCreatedSessionRef.current = { id: created.id, hostEpoch: reqEpoch };
       setFreshSessionId(created.id);
-      setActiveSessionId(created.id);
+      // Another chat may have been opened meanwhile, and that one stays open.
+      setActiveSessionId((now) => (now === activeSessionId ? created.id : now));
       return created.id;
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');

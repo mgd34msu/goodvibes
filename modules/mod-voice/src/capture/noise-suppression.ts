@@ -220,23 +220,3 @@ export async function createSpeexNoiseSuppression(options: {
     },
   };
 }
-
-/** What stands before mono 16-bit signed PCM in a RIFF WAVE file. */
-export function wavHeader(dataBytes: number, sampleRate: number): Buffer {
-  const validRate = validateCaptureSampleRate(sampleRate);
-  const buf = Buffer.alloc(44);
-  buf.write('RIFF', 0);
-  buf.writeUInt32LE(36 + dataBytes, 4);
-  buf.write('WAVE', 8);
-  buf.write('fmt ', 12);
-  buf.writeUInt32LE(16, 16); // PCM chunk size
-  buf.writeUInt16LE(1, 20); // Linear PCM
-  buf.writeUInt16LE(1, 22); // Mono
-  buf.writeUInt32LE(validRate, 24);
-  buf.writeUInt32LE(validRate * 2, 28); // Byte rate
-  buf.writeUInt16LE(2, 32); // Block align
-  buf.writeUInt16LE(16, 34); // Bits per sample
-  buf.write('data', 36);
-  buf.writeUInt32LE(dataBytes, 40);
-  return buf;
-}

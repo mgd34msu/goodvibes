@@ -10,7 +10,6 @@ import {
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
 import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
-import { resolveDesktopHostSwitchAction } from '../app/useClientPool.ts';
 import { useDeepLinks, type PendingApprovalActionState } from '../app/useDeepLinks.ts';
 import { decodeBase64Bytes, parseSafeZipArchive } from '../lib/document-parsers.ts';
 import { encodeKeyboardEventToVt, feedGhosttyWasmExports } from '../lib/ghostty-terminal-backend.ts';
@@ -783,39 +782,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     await act(async () => { root.unmount(); });
   });
 
-  test('resolveDesktopHostSwitchAction maps local/tailscale/relay cleanly and useDeepLinks handles host/<id>/<subroute>', async () => {
-    expect(resolveDesktopHostSwitchAction({
-      id: 'local',
-      label: 'Local Daemon',
-      url: 'http://127.0.0.1:4878',
-      routeTier: 'local',
-    })).toEqual({ action: 'local', url: 'http://127.0.0.1:4878' });
-
-    const tsAction = resolveDesktopHostSwitchAction({
-      id: 'prod-ts',
-      label: 'Prod Tailscale',
-      url: 'https://prod.ts.net:4878',
-      route_tier: 'tailscale',
-    });
-    expect(tsAction?.action).toBe('cluster');
-    if (tsAction?.action === 'cluster') {
-      expect(tsAction.route.kind).toBe('tailnet');
-      expect(tsAction.route.nodeId).toBe('prod-ts');
-    }
-
-    const relayAction = resolveDesktopHostSwitchAction({
-      id: 'relayed-mac',
-      label: 'Relayed Mac',
-      url: 'wss://relay.example/ws',
-      relay_url: 'gvrelay1.eyJ2IjoxfQ',
-      route_tier: 'relay',
-    });
-    expect(relayAction?.action).toBe('cluster');
-    if (relayAction?.action === 'cluster') {
-      expect(relayAction.route.kind).toBe('relay');
-      expect(relayAction.route.relayPayload).toBe('gvrelay1.eyJ2IjoxfQ');
-    }
-
+  test('a link to something on a host shows it only once the window is on that host', async () => {
     const { win, rootEl } = installMiniDom();
     const switchedHosts: string[] = [];
     const destinations: string[] = [];
@@ -846,7 +813,10 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
         setPlacesInitialTab: () => {},
         setWorkInitialTab: () => {},
         setFocusApprovalId: () => {},
-        onSwitchHost: (hostId) => { switchedHosts.push(hostId); },
+        onSwitchHost: async (hostId) => {
+          switchedHosts.push(hostId);
+          return hostId !== 'away';
+        },
         openInspector: () => {},
         openSettingsTab: () => {},
         callWithStepUp: async <TResult = unknown>(): Promise<TResult> => ({}) as TResult,
@@ -863,9 +833,10 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     await act(async () => {
       win.dispatchEvent(new MiniEvent('goodvibes:deep-link', { detail: '#/host/prod/work' }));
       win.dispatchEvent(new MiniEvent('goodvibes:deep-link', { detail: '#/host/local/session/sess_9' }));
+      win.dispatchEvent(new MiniEvent('goodvibes:deep-link', { detail: '#/host/away/session/sess_of_another_computer' }));
       await flushMicrotasks();
     });
-    expect(switchedHosts).toEqual(['prod', 'local']);
+    expect(switchedHosts).toEqual(['prod', 'local', 'away']);
     expect(destinations).toEqual(['work', 'chat']);
     expect(sessions).toEqual(['sess_9']);
 

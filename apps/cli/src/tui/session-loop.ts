@@ -2956,9 +2956,18 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   /** Said once the chat is there, also when it was asked for once more meanwhile. */
   let resyncNotice: string | undefined;
-  const resyncActiveSession = (notice?: string): void => {
+  let resyncLines: string | undefined;
+  const sayAfterResync = (): void => {
+    const [notice, lines] = [resyncNotice, resyncLines];
+    resyncNotice = resyncLines = undefined;
+    if (lines) appendTextToTranscript(tui, lines);
+    if (notice) setTransientStatus(notice);
+    else renderNow();
+  };
+  const resyncActiveSession = (notice?: string, lines?: string): void => {
     if (tui.closed) return;
     resyncNotice = notice ?? resyncNotice;
+    resyncLines = lines ?? resyncLines;
     const hostGen = tui.hostGen;
     const switchGen = tui.sessionSwitchGen;
     const targetSid = tui.activeSessionId;
@@ -2980,15 +2989,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.pendingApprovalScopeConfirm = null;
         hydrateSessionTranscript(tui);
         syncSpinner();
-        const said = resyncNotice;
-        resyncNotice = undefined;
-        if (said) setTransientStatus(said);
-        else renderNow();
+        sayAfterResync();
       })
       .catch(() => {
         if (!tui.closed && tui.hostGen === hostGen && tui.activeSessionId === targetSid) {
           syncSpinner();
-          renderNow();
+          sayAfterResync();
         }
       });
   };
@@ -3381,15 +3387,16 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.composer.clear();
         sendInitialPrompt(prompt);
       },
-      enter: (host, chat) => {
+      enter: (go) => frameScheduler.batch(() => {
         // The message goes along, and isn't kept as a draft of the chat that is left.
         if (isPromptWaiting) tui.composer.clear();
+        const { host, id, modeOverride, autonomyLevel, said } = go();
         screenHooks.resetHostState();
-        enterSwitchedHost(tui, actions, { ...host, switchedSessionId: chat.id });
-        if (chat.modeOverride) screenHooks.setModeOverride(chat.modeOverride);
-        if (chat.autonomyLevel) screenHooks.setAutonomyLevel(chat.autonomyLevel, chat.modeOverride);
+        enterSwitchedHost(tui, actions, { ...host, switchedSessionId: id }, said);
+        if (modeOverride) screenHooks.setModeOverride(modeOverride);
+        if (autonomyLevel) screenHooks.setAutonomyLevel(autonomyLevel, modeOverride);
         void screenHooks.refreshTools();
-      },
+      }),
       howToChoose: 'Choose it under Hosts in the menu (Ctrl+K).',
     });
   }).finally(async () => {

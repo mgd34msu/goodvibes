@@ -1,9 +1,10 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { HOST_OF_WINDOW, isDesktopShell } from '../lib/desktop-bridge.ts';
 import { forgetAllDrafts } from '../lib/drafts.ts';
 import { forgetBegunCommits } from '../lib/folder-commits.ts';
 import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
 import { forgetAllRelayPairings } from '../lib/relay-pairings.ts';
-import { safeRemoveSessionStorage } from '../lib/safe-browser.ts';
+import { safeRemoveSessionStorage, safeSetSessionStorage } from '../lib/safe-browser.ts';
 import { clearCachedStepUpWsTickets } from '../lib/step-up-rpc.ts';
 import { forgetAllUnsentMails } from '../lib/unsent-mail.ts';
 
@@ -31,6 +32,8 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   safeRemoveSessionStorage('gv_ws_token');
   safeRemoveSessionStorage('gv_env_id');
   safeRemoveSessionStorage('gv_env_label');
+  // The keys of the hosts go with the pairings, so the window doesn't go to one by itself
+  if (isDesktopShell()) safeSetSessionStorage(HOST_OF_WINDOW, '');
   clearCachedStepUpWsTickets();
   safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
   clearPluginUiState();

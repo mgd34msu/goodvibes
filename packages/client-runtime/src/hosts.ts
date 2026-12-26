@@ -62,7 +62,8 @@ export function readPairingCode(typed: string): { readonly code: string; readonl
 class CodeRefusedError extends Error {
   constructor(status: number, said?: string) {
     super(
-      status === 401
+      // 400 is for a text that is too short or too long for a code
+      status === 401 || status === 400
         ? 'This code is wrong, too old or was used already. "goodvibes pair" on the other computer shows a new one.'
         : status === 404
           ? 'GoodVibes on the other computer takes no pairing codes yet. "goodvibes pair" there switches that on and shows one.'
@@ -111,7 +112,7 @@ async function redeemOverRelay(relay: string, code: string, device: Device, sign
 /** Pairs this computer with a host. A code is good for one time: what else can fail has to be tried before. */
 async function redeemHostCode(host: SavedHost, way: { readonly code: string; readonly relay?: string | undefined }, deviceName: string, signal?: AbortSignal): Promise<HostKey> {
   const { code, relay } = way;
-  const device = { deviceName, principalId: `${deviceName.split(' ', 1)[0]!.toLowerCase()}-${Date.now().toString(36)}` };
+  const device = { deviceName: deviceName.slice(0, 120), principalId: `${deviceName.split(' ', 1)[0]!.toLowerCase()}-${Date.now().toString(36)}` };
   if (relay !== undefined) {
     try {
       return await redeemOverRelay(relay, code, device, signal);
@@ -268,6 +269,18 @@ export const typedHostOf = (host: SavedHost): TypedHost => ({
   pairingCode: '',
 });
 
+/** What a way to a host is called on the screen. */
+export function formatRouteTierBadge(tier: RouteKind): string {
+  switch (tier) {
+    case 'loopback':
+      return 'local';
+    case 'tailnet':
+      return 'tailscale';
+    default:
+      return tier;
+  }
+}
+
 /** The host that doesn't let this computer in, to be saved with a new pairing code. */
 export const hostToPair = (saved: readonly SavedHost[], { host }: HostNotPairedError): TypedHost =>
   typedHostOf(saved.find(({ id }) => id === host.id) ?? { ...host, routeTier: inferRouteKindFromUrl(host.url) });
@@ -373,6 +386,12 @@ export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Hos
 const LONGEST_PAUSE_MS = 30_000;
 const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
 
+/** Why a host can't be used right now, in one sentence. */
+export function whyNotOpen(name: string, err: unknown): string {
+  const { message } = asError(err);
+  return err instanceof HostNotPairedError ? message : `${name} can't be reached: ${message.trim().replace(/\.$/, '')}.`;
+}
+
 /** Calls a host from now on, and goes on calling while it can't be reached. */
 export class HostCall<Opened> {
   /** Ends with the first answer, or when it is known that there is none. */
@@ -443,9 +462,6 @@ export class HostCall<Opened> {
 
   /** Why the window isn't on this host. */
   whyNotThere(): string {
-    if (!this.problem) return `${this.name} hasn't answered yet.`;
-    return this.problem instanceof HostNotPairedError
-      ? this.problem.message
-      : `${this.name} can't be reached: ${this.problem.message.trim().replace(/\.$/, '')}.`;
+    return this.problem ? whyNotOpen(this.name, this.problem) : `${this.name} hasn't answered yet.`;
   }
 }

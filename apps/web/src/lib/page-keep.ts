@@ -99,10 +99,15 @@ function atSpot<E extends Element>(spot: Spot, all: readonly E[], name: (element
 const fieldsIn = (root: Node): readonly Field[] =>
   (root instanceof Element || root instanceof Document ? [...root.querySelectorAll<Field>('input, textarea, select')] : []);
 const rowOf = (element: Element): string | undefined => (element instanceof HTMLElement ? element.dataset['row'] : undefined);
+/** What stands in a box. A tab has no place of its own, what is on it has, and the new page lacks those that aren't open. */
+const partsOf = (box: Element): readonly Element[] => [...box.children].flatMap((part) => {
+  if (!(part instanceof HTMLElement && part.matches('.gv-tab-content'))) return [part];
+  return part.style.display === 'none' ? [] : partsOf(part);
+});
 /** The rows of a long list stand in parts, which can be other ones on the new page. */
 const rowsOf = (box: Element): readonly Element[] => {
   const rows = box.matches('.gv-long-list') ? box.querySelectorAll('[data-row]') : [];
-  return [...(rows.length > 0 ? rows : box.children)];
+  return rows.length > 0 ? [...rows] : partsOf(box);
 };
 /** The chat keeps its place by itself. */
 const allBoxes = (): readonly Element[] => [...document.querySelectorAll('div, main, section:not(.gv-chat-scroll), aside, nav, ul')];

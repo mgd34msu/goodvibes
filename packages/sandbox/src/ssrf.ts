@@ -977,7 +977,7 @@ export async function pinnedHttpsFetch(
 ): Promise<Response> {
   const fetchFn: PinnedHttpsFetchImpl = options?.fetchImpl ?? fetch;
   const usePinnedRealSocket = options?.fetchImpl === undefined;
-  const signal = options?.signal ?? AbortSignal.timeout(30_000);
+  const signal = options?.signal;
   const dest: ResolvedDestination = options?.dnsLookupFn || usePinnedRealSocket
     ? await resolveSafePublicDestination(rawUrl, options?.dnsLookupFn, { requireHttps: true, signal })
     : { url: assertSafePublicHttpsUrl(rawUrl), addresses: [] };
@@ -1000,7 +1000,7 @@ export async function pinnedHttpsFetch(
         redirect: 'manual',
         ...(options?.headers !== undefined ? { headers: options.headers } : {}),
         ...(fetchBody !== undefined ? { body: fetchBody } : {}),
-        signal,
+        ...(signal ? { signal } : {}),
       });
 
   if (EGRESS_REDIRECT_STATUSES.has(resp.status)) {

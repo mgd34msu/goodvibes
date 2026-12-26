@@ -26,7 +26,9 @@ import { renderMarkdownAnsi } from './tui/renderer.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import { MAX_HIGHLIGHT_INPUT_CHARS, SyntaxHighlighter } from './tui/syntax-highlighter.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
+import { stripAnsi } from './tui/width.ts';
 import { paintWorkTree } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -919,7 +921,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
     ] as const) {
       const painted = paintWorkTree({ events, width: inputW });
       expect(painted.lines.length).toBeGreaterThan(0);
-      for (const line of painted.lines) {
+      for (const line of painted.lines.filter(isLine)) {
         expect(line.length).toBe(expectedW);
       }
     }
@@ -940,10 +942,9 @@ describe('CLI & TUI surface hardening and isolation', () => {
     const stateRendered = renderMermaidBlock(stateLines, 80);
     expect(stateRendered).not.toBeNull();
 
-    // MED-14: renderMarkdownAnsi caps huge code fences and SyntaxHighlighter refuses > MAX_HIGHLIGHT_INPUT_CHARS
-    const hugeFence = `\`\`\`ts\n${'const x = 1;\n'.repeat(3_500)}\`\`\``;
-    const renderedMd = renderMarkdownAnsi(hugeFence, resolveTuiTheme('plain'), 80);
-    expect(renderedMd.split('\n').length).toBeLessThan(2_100);
+    // Printed code keeps its last line however long it is; SyntaxHighlighter refuses > MAX_HIGHLIGHT_INPUT_CHARS
+    const hugeFence = `\`\`\`ts\n${'const x = 1;\n'.repeat(3_500)}const last = 2;\n\`\`\``;
+    expect(stripAnsi(renderMarkdownAnsi(hugeFence, resolveTuiTheme('plain'), 80))).toContain('│ const last = 2;');
 
     const highlighter = new SyntaxHighlighter();
     expect(highlighter.highlight('a'.repeat(MAX_HIGHLIGHT_INPUT_CHARS + 1), 'ts', false)).toBeNull();

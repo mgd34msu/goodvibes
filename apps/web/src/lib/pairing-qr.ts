@@ -1,4 +1,5 @@
 import { parseSafeDaemonUrl } from './desktop-bridge.ts';
+import { partIfThere } from './lazy-part.ts';
 
 export interface ParsedPairingPayload {
   readonly code: string;
@@ -193,18 +194,18 @@ function getNativeQrDetector(): NativeBarcodeDetector | null {
   return cachedDetector;
 }
 
-/**
- * Pure-JS fallback QR decoder dynamically importing `jsqr` so it stays in its own lazy chunk.
- */
+const loadDecoder = partIfThere(() => import('jsqr'));
+
+/** For browsers that can't read QR codes themselves. Null as well until the decoder is loaded. */
 export async function decodeQrFromImageData(
   data: Uint8ClampedArray,
   width: number,
   height: number,
 ): Promise<string | null> {
   if (width <= 0 || height <= 0) return null;
-  const mod = await import('jsqr');
-  const decode = mod.default;
-  const result = decode(data, width, height, { inversionAttempts: 'dontInvert' });
+  const decoder = await loadDecoder();
+  if (!decoder) return null;
+  const result = decoder.default(data, width, height, { inversionAttempts: 'dontInvert' });
   return result?.data?.trim() ? result.data.trim() : null;
 }
 

@@ -58,7 +58,7 @@ export function ToastStack(props: {
       {store && <WaitingCalls store={store} />}
       {isPartMissing && (
         <div className="gv-toast error" role="alert">
-          <span>What you opened could not be loaded. It comes when the page is loaded again.</span>
+          <span>A part of this page could not be loaded. It comes when the page is loaded again.</span>
           <button type="button" className="gv-btn" onClick={() => applyPwaUpdate()}>Load the page again</button>
         </div>
       )}

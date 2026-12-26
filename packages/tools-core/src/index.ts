@@ -14,7 +14,6 @@ import {
   assertWithinWorkspace,
   buildSanitizedEnv,
   carryOverNewFiles,
-  compileSafeRegex,
   ContainmentUnavailableError,
   detectBubblewrapPath,
   endCommand,
@@ -36,7 +35,6 @@ import {
   sessionFolder,
   startIn,
   temporaryPath,
-  thoseInPlace,
   TO_READ,
   wrapContainedCommand,
   writeWholeIn,
@@ -44,7 +42,6 @@ import {
   type GitPush,
   type HeldFolder,
   type ResolvedDestination,
-  type SafeRegex,
 } from '@goodvibes/sandbox';
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence } from './edit-match.ts';
@@ -52,10 +49,6 @@ import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
 import { inspectWorkspacePath, placeBehindLinks } from './behind-links.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
 import { createReplTool, ReplHistoryStore } from './repl/index.ts';
-import {
-  isSensitiveWorkspaceFilePath,
-  SENSITIVE_RIPGREP_EXCLUDE_GLOBS,
-} from './sensitive-files.ts';
 import {
   escapesWorkspaceRelative,
   inspectMultiWorkspacePathNoSymlinks,
@@ -68,10 +61,12 @@ import {
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
 import { diffOutput, diffText, firstChars, unrefTimer } from '@goodvibes/contracts';
-import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
-import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
+import { isNoAccessError } from './file-search.ts';
+import { decodeFileText, encodeFileText, encodingName, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
+import { IGNORE_DIRS } from './file-walk.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { writeNewFile } from './new-file.ts';
+import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { inspectSessionFile } from './session-files.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
@@ -97,6 +92,8 @@ export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-fil
 export * from './pdf-pages.ts';
 export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
 export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
+export { globAsData, grepAsData, SEARCH_RULES } from './search-as-data.ts';
+export { globFiles, grepFiles, type FoundFiles, type FoundMatches, type GlobInput, type GrepInput } from './search-tools.ts';
 export { NO_TEMPORARY_FILE } from './session-files.ts';
 export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
@@ -191,7 +188,6 @@ export const remoteExecInput = z.object({
   timeoutMs: z.number().int().positive().optional().describe('Ends the command after this many milliseconds. Without it the command runs until it is done.'),
 });
 const MAX_BACKGROUND_OUTPUT_BYTES = 64 * 1024;
-const MAX_GREP_LINE_CHARS = 500;
 const WEB_SEARCH_TIMEOUT_MS = 20_000;
 
 export interface ReadImage {
@@ -386,7 +382,6 @@ const MAX_LABEL_COMMAND_CHARS = 160;
 const shortCommand = (command: string): string =>
   (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${firstChars(command, MAX_LABEL_COMMAND_CHARS - 1)}…`);
 
-const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
 const MAX_UNDO_PER_SESSION = 50;
 const MAX_UNDO_BYTES_PER_SESSION = 8 * 1024 * 1024;
 const MAX_UNDO_BYTES_GLOBAL = 32 * 1024 * 1024;
@@ -1660,304 +1655,6 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
-  const globTool: CoreToolDefinition<{ pattern: string; dir?: string | undefined; maxResults?: number | undefined }> = {
-    name: 'glob',
-    riskClass: 'read',
-    description: 'Find workspace files matching a glob pattern.',
-    inputSchema: z.object({
-      pattern: z.string().min(1).describe('Glob pattern such as "**/*.ts"'),
-      dir: z.string().optional().describe('Optional subdirectory inside workspace'),
-      maxResults: z.number().int().positive().max(500).optional(),
-    }),
-    describeActivity(input) {
-      return {
-        label: `Finding ${input.pattern}`,
-        detail: input.pattern,
-        ...(input.dir ? { targetPaths: [input.dir] } : {}),
-      };
-    },
-    async execute(input, ctx) {
-      if (input.pattern.startsWith('/') || input.pattern.split(/[\\/]/).includes('..')) {
-        return { ok: false, output: '', error: `Refused unsafe glob pattern "${input.pattern}"` };
-      }
-      const wsRoots = resolveWorkspaceRoots(ctx);
-      const scanTargets: Array<{ readonly dir: string; readonly prefixFull: boolean }> = input.dir
-        ? [{ dir: assertWithinAnyWorkspace(wsRoots.allRoots, input.dir).resolvedPath, prefixFull: false }]
-        : wsRoots.allRoots.map((r, i) => ({
-            dir: assertSafeWorkspaceDir(r, 'workspace root'),
-            prefixFull: i > 0,
-          }));
-      const glob = new Bun.Glob(input.pattern);
-      const limit = input.maxResults ?? 200;
-      const matches: Array<{ readonly at: string; readonly shown: string }> = [];
-      const unreadable: string[] = [];
-      let truncated = false;
-      for (const target of scanTargets) {
-        if (truncated) break;
-        const found = new Set<string>();
-        const take = async (files: AsyncIterable<string>): Promise<void> => {
-          for await (const rel of files) {
-            if (found.has(rel) || rel.split('/').some((seg) => IGNORE_DIRS.has(seg))) continue;
-            let full: string;
-            try {
-              full = assertWithinAnyWorkspace(wsRoots.allRoots, join(target.dir, rel)).resolvedPath;
-            } catch {
-              continue;
-            }
-            if (removeIfUnfinished(full)) continue;
-            if (matches.length >= limit) {
-              truncated = true;
-              break;
-            }
-            found.add(rel);
-            matches.push({ at: full, shown: target.prefixFull ? full : rel });
-          }
-        };
-        try {
-          await take(glob.scan({ cwd: target.dir, dot: false }));
-        } catch (err) {
-          // It also gives up when a folder goes while it looks.
-          const isGone = ['ENOENT', 'ENOTDIR', 'ELOOP'].includes((err as NodeJS.ErrnoException).code ?? '') && existsSync(target.dir);
-          if (!isGone && !isNoAccessError(err)) throw err;
-          const left: string[] = [];
-          await take(scanReadableFiles(target.dir, input.pattern, IGNORE_DIRS, left));
-          unreadable.push(...left.map((rel) => (target.prefixFull ? join(target.dir, rel) : rel)));
-        }
-      }
-      const inPlace = thoseInPlace(matches.map((match) => match.at));
-      const files = matches.filter((match) => inPlace.has(match.at)).map((match) => match.shown).sort();
-      const body = `${files.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
-      const output = truncated ? `${body}\n[Results truncated at ${limit} files. Narrow the glob pattern or \`dir\` to see more.]` : body;
-      return { ok: true, output, summary: `${files.length} files${truncated ? '+' : ''}` };
-    },
-  };
-
-  const grepTool: CoreToolDefinition<{ query: string; dir?: string | undefined; regex?: boolean | undefined; glob?: string | undefined; maxMatches?: number | undefined }> = {
-    name: 'grep',
-    riskClass: 'read',
-    description: 'Search text or regex across workspace files with optional glob filter.',
-    inputSchema: z.object({
-      query: z.string().min(1).describe('Text or regular expression to search for'),
-      dir: z.string().optional().describe('Subdirectory inside workspace'),
-      regex: z.boolean().optional().describe('Treat query as a regular expression (default false = fixed string)'),
-      glob: z.string().optional().describe('Optional file glob filter, e.g. "*.ts"'),
-      maxMatches: z.number().int().positive().max(200).optional(),
-    }),
-    describeActivity(input) {
-      return {
-        label: `Searching "${input.query}"`,
-        detail: input.query,
-        ...(input.dir ? { targetPaths: [input.dir] } : {}),
-      };
-    },
-    async execute(input, ctx) {
-      if (input.glob !== undefined) {
-        const g = input.glob;
-        const gNorm = g.replace(/\\/g, '/');
-        const gCore = gNorm.startsWith('!') ? gNorm.slice(1) : gNorm;
-        const segments = gCore.split('/');
-        if (
-          g.startsWith('/')
-          || g.startsWith('\\')
-          || g.startsWith('-')
-          || gCore.startsWith('/')
-          || g.includes('\0')
-          || segments.some((s) => s === '..')
-        ) {
-          return {
-            ok: false,
-            output: '',
-            error: `Invalid glob pattern "${input.glob}": leading "/", leading "-", and ".." path segments are not allowed.`,
-          };
-        }
-      }
-      const wsRoots = resolveWorkspaceRoots(ctx);
-      const searchTargets: Array<{
-        readonly canonicalRoot: string;
-        readonly dir: string;
-        readonly prefixFull: boolean;
-      }> = input.dir
-        ? (() => {
-            const matchedDir = assertWithinAnyWorkspace(wsRoots.allRoots, input.dir);
-            return [{ canonicalRoot: matchedDir.root, dir: matchedDir.resolvedPath, prefixFull: false }];
-          })()
-        : wsRoots.allRoots.map((r, i) => {
-            const safe = assertWithinWorkspace(r, '.');
-            return { canonicalRoot: safe, dir: safe, prefixFull: i > 0 };
-          });
-      if (searchTargets.length === 1) {
-        const only = searchTargets[0]!;
-        const rootRelFromWs = relative(only.canonicalRoot, only.dir).replace(/\\/g, '/');
-        if (
-          rootRelFromWs
-          && (isSensitiveWorkspaceFilePath(rootRelFromWs) || isSensitiveWorkspaceFilePath(`${rootRelFromWs}/_`))
-        ) {
-          return { ok: true, output: '(no matches)', summary: '0 matches' };
-        }
-      }
-      const maxMatches = input.maxMatches ?? 100;
-      const formatLine = (l: string): string =>
-        l.length > MAX_GREP_LINE_CHARS ? `${firstChars(l, MAX_GREP_LINE_CHARS)}… [line truncated]` : l;
-      const rgPath = env['PATH'] !== undefined ? Bun.which('rg', { PATH: env['PATH'] }) : Bun.which('rg');
-      if (rgPath) {
-        const linesOfFiles = new Map<string, readonly string[]>();
-        /** ripgrep gives the bytes of a file that isn't UTF-8 as they are, so such a line is read again in its encoding. */
-        const inItsEncoding = (line: string, fullFile: string, relPath: string, lineNum: number): string => {
-          if (!line.includes('\uFFFD')) return line;
-          let lines = linesOfFiles.get(fullFile);
-          if (lines === undefined) {
-            const file = readRegularFileNoFollowBounded({ fullPath: fullFile, realPath: fullFile }, MAX_TEXT_READ_BYTES, relPath, 'search');
-            lines = file.ok ? readableFileText(file.bytes).split('\n') : [];
-            linesOfFiles.set(fullFile, lines);
-          }
-          return lines[lineNum - 1]?.replace(/\r$/, '') ?? line;
-        };
-        const formattedHits: string[] = [];
-        const unreadable: string[] = [];
-        let truncated = false;
-        for (const target of searchTargets) {
-          if (truncated) break;
-          if (!canOpenFolder(target.dir)) {
-            unreadable.push(target.prefixFull ? target.dir : input.dir ?? '.');
-            continue;
-          }
-          const rgArgs = [rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-0', '-m', String(maxMatches + 1)];
-          if (!input.regex) rgArgs.push('-F');
-          if (input.glob) {
-            rgArgs.push('--glob', input.glob);
-          }
-          // Negative sensitive-file globs MUST follow user `--glob` so user patterns cannot override them.
-          for (const excl of SENSITIVE_RIPGREP_EXCLUDE_GLOBS) {
-            rgArgs.push('--glob', excl);
-          }
-          rgArgs.push('--', input.query, '.');
-          const grepBinds = resolveContainedWorkspaceBinds(ctx, target.dir, wsRoots);
-          const res = await runContained(rgArgs, {
-            cwd: target.dir,
-            workspaceRoot: ctx.workspaceRoot,
-            ...(wsRoots.additionalRoots.length > 0 ? { additionalWorkspaceRoots: wsRoots.additionalRoots } : {}),
-            ...(grepBinds.extraRwBinds.length > 0 ? { extraRwBinds: grepBinds.extraRwBinds } : {}),
-            ...(grepBinds.extraRoBinds.length > 0 ? { extraRoBinds: grepBinds.extraRoBinds } : {}),
-            ...(grepBinds.readOnlyCwd ? { readOnlyCwd: true } : {}),
-            signal: ctx.signal,
-            timeoutMs: 15_000,
-          });
-          if (res.timedOut) {
-            return { ok: false, output: '', error: 'grep search timed out after 15s; narrow `dir` or `glob`.' };
-          }
-          if (res.exitCode >= 2) {
-            // It also ends like this when all went well but for a few files and folders it may not open.
-            const left = unreadableInRipgrepMessages(res.stderr).filter((rel) => !isSensitiveWorkspaceFilePath(rel));
-            if (left.length === 0) {
-              return { ok: false, output: '', error: res.stderr.trim() || `rg failed with exit code ${res.exitCode}` };
-            }
-            unreadable.push(...left.map((rel) => (target.prefixFull ? join(target.dir, rel) : rel)));
-          }
-          const rawLines = res.stdout.length > 0 ? res.stdout.split('\n') : [];
-          if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
-          for (const rawLine of rawLines) {
-            const nullIdx = rawLine.indexOf('\0');
-            if (nullIdx <= 0) continue;
-            const rawFile = rawLine.slice(0, nullIdx);
-            const rest = rawLine.slice(nullIdx + 1).replace(/\r$/, '');
-            const colonIdx = rest.indexOf(':');
-            if (colonIdx <= 0) continue;
-            const lineNumStr = rest.slice(0, colonIdx);
-            if (!/^\d+$/.test(lineNumStr)) continue;
-            const relFile = rawFile.replace(/^\.\//, '');
-            const lineNum = Number.parseInt(lineNumStr, 10);
-            let fullFile: string;
-            try {
-              fullFile = assertWithinWorkspace(target.dir, relFile);
-              assertWithinWorkspace(target.canonicalRoot, fullFile);
-            } catch {
-              continue;
-            }
-            const wsRel = relative(target.canonicalRoot, fullFile).replace(/\\/g, '/');
-            if (isSensitiveWorkspaceFilePath(wsRel)) continue;
-            if (formattedHits.length >= maxMatches) {
-              truncated = true;
-              break;
-            }
-            const line = inItsEncoding(rest.slice(colonIdx + 1), fullFile, relFile, lineNum);
-            formattedHits.push(`${target.prefixFull ? fullFile : relFile}:${lineNum}:${formatLine(line)}`);
-          }
-        }
-        const body = `${formattedHits.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
-        return {
-          ok: true,
-          output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
-          summary: `${formattedHits.length} matches${truncated ? ` (capped at ${maxMatches})` : ''}`,
-        };
-      }
-      let matcher: SafeRegex | null = null;
-      if (input.regex) {
-        try {
-          matcher = compileSafeRegex(input.query, { label: 'grep regex', maxInputChars: 64 * 1024 });
-        } catch (err) {
-          return { ok: false, output: '', error: `Invalid or unsafe regular expression "${input.query}": ${err instanceof Error ? err.message : String(err)}` };
-        }
-      }
-      const fileGlob = input.glob ? new Bun.Glob(input.glob) : null;
-      const hits: string[] = [];
-      const unreadable: string[] = [];
-      let truncated = false;
-      const walk = (baseDir: string, canonRoot: string, dir: string, prefixFull: boolean): void => {
-        if (truncated) return;
-        let entries: string[];
-        try {
-          entries = readdirSync(dir);
-        } catch (err) {
-          if (isNoAccessError(err)) unreadable.push(prefixFull ? dir : relative(baseDir, dir) || '.');
-          return;
-        }
-        for (const entry of entries) {
-          if (IGNORE_DIRS.has(entry) || entry.startsWith('.')) continue;
-          const full = join(dir, entry);
-          let st: ReturnType<typeof lstatSync>;
-          try { st = lstatSync(full); } catch { continue; }
-          if (st.isSymbolicLink()) continue;
-          const wsRel = relative(canonRoot, full).replace(/\\/g, '/');
-          if (st.isDirectory()) {
-            if (isSensitiveWorkspaceFilePath(`${wsRel}/_`)) continue;
-            walk(baseDir, canonRoot, full, prefixFull);
-          } else if (st.isFile() && st.size <= 512 * 1024) {
-            const rel = relative(baseDir, full).replace(/\\/g, '/');
-            if (isSensitiveWorkspaceFilePath(wsRel)) continue;
-            if (fileGlob && !fileGlob.match(rel) && !fileGlob.match(entry)) continue;
-            const fileRead = readRegularFileNoFollowBounded({ fullPath: full, realPath: full }, 512 * 1024, rel, 'search');
-            if (!fileRead.ok) {
-              if (fileRead.reason === 'io') unreadable.push(prefixFull ? full : rel);
-              continue;
-            }
-            const lines = readableFileText(fileRead.bytes).split('\n');
-            const displayFile = prefixFull ? full : rel;
-            for (let i = 0; i < lines.length; i += 1) {
-              const line = lines[i]!;
-              if (matcher ? matcher.test(line) : line.includes(input.query)) {
-                if (hits.length >= maxMatches) {
-                  truncated = true;
-                  return;
-                }
-                hits.push(`${displayFile}:${i + 1}:${formatLine(line)}`);
-              }
-            }
-          }
-        }
-      };
-      for (const target of searchTargets) {
-        if (truncated) break;
-        walk(target.dir, target.canonicalRoot, target.dir, target.prefixFull);
-      }
-      const body = `${hits.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
-      return {
-        ok: true,
-        output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
-        summary: `${hits.length} matches${truncated ? ` (capped at ${maxMatches})` : ''}`,
-      };
-    },
-  };
-
   const fetchTool: CoreToolDefinition<{ url: string; timeoutMs?: number | undefined }> = {
     name: 'fetch',
     riskClass: 'network',
@@ -2738,8 +2435,8 @@ export function createBuiltinCoreTools(options?: {
     multiEditTool as CoreToolDefinition,
     undoEditTool as CoreToolDefinition,
     execTool as CoreToolDefinition,
-    globTool as CoreToolDefinition,
-    grepTool as CoreToolDefinition,
+    createGlobTool() as CoreToolDefinition,
+    createGrepTool(env) as CoreToolDefinition,
     fetchTool as CoreToolDefinition,
     webSearchTool as CoreToolDefinition,
     repoMapTool as CoreToolDefinition,

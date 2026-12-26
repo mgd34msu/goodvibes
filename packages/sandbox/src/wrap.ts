@@ -163,6 +163,8 @@ export function wrapContainedCommand(
     readonly ownFolderOnly?: boolean | undefined;
     /** For a command that starts no other program by its name, such as Git runs of GoodVibes itself. */
     readonly noOtherPrograms?: boolean | undefined;
+    /** A folder of GoodVibes' own that is `HOME` and `XDG_CONFIG_HOME` in `env`: a program finds its settings there. */
+    readonly settingsFolder?: string | undefined;
     /**
      * `argv` begins with `bun` and is a program of GoodVibes: the Bun that GoodVibes is itself runs it. Where that is a
      * compiled program, its file is shown, also from a folder that is closed. Other commands get the Bun of the computer.
@@ -1217,17 +1219,23 @@ export function wrapContainedCommand(
       const settingsAreCovered = options.withoutSystemGitSettings === true
         || (realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots)));
       const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], !settingsAreCovered);
-      const gitIdentityMounts: readonly Mount[] = gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: '/run/goodvibes-git' }] : [];
-      const gitIdentityArgs = settingsAreCovered
-        ? ['--setenv', 'GIT_CONFIG_GLOBAL', gitIdentity ? '/run/goodvibes-git/0' : '/dev/null']
-        : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : [];
+      const settingsMounts: readonly Mount[] = [
+        ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: '/run/goodvibes-git' } as const] : []),
+        ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
+      ];
+      const settingsArgs = [
+        ...(settingsAreCovered
+          ? ['--setenv', 'GIT_CONFIG_GLOBAL', gitIdentity ? '/run/goodvibes-git/0' : '/dev/null']
+          : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : []),
+        ...(options.settingsFolder ? ['HOME', 'XDG_CONFIG_HOME'].flatMap((name) => ['--setenv', name, '/run/goodvibes-settings']) : []),
+      ];
 
       const settingsFiles = helper && isOfSession ? boundGitFolders.map(settingsFileOf) : [];
       const gitSettings = standIns?.showGitSettings(settingsFiles) ?? [];
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
       const databases = options.isolateNetwork ? [] : databaseMounts(sessionFolder ? join(sessionFolder, 'tmp') : undefined);
-      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...pointers, ...gitIdentityMounts, ...databases];
+      let mounts: readonly Mount[] = [...boundFolders, ...overlayMounts, ...covers, ...pointers, ...settingsMounts, ...databases];
       const tmpArgs = sessionFolder || helper ? [] : ['--tmpfs', '/tmp'];
       let sessionArgs: readonly string[] = [];
       if (sessionFolder || helper) {
@@ -1238,7 +1246,7 @@ export function wrapContainedCommand(
           ...overlayMounts,
           ...covers,
           ...pointers,
-          ...gitIdentityMounts,
+          ...settingsMounts,
           ...(sessionFolder ? sessionMounts(sessionFolder) : []),
           ...databases,
           ...(ownHome ? [{ kind: 'bind' as const, source: ownHome, path: ownHome, folder: true }] : []),
@@ -1299,7 +1307,7 @@ export function wrapContainedCommand(
             : {}),
           cmd: helper && standIns
             ? [
-                bwrap, ...sessionArgs, ...gitIdentityArgs, ...networkAndGroup,
+                bwrap, ...sessionArgs, ...settingsArgs, ...networkAndGroup,
                 ...helperArgs(helper, { file: standIns.keep(list.text), list, watched, cwd: realCwd }, [...before, ...effectiveArgv]),
               ]
             : [
@@ -1318,7 +1326,7 @@ export function wrapContainedCommand(
                 ...sessionArgs,
                 ...mounts.flatMap(mountArgs),
                 ...closedFolders.flatMap((path) => ['--remount-ro', path]),
-                ...gitIdentityArgs,
+                ...settingsArgs,
                 ...networkAndGroup,
                 '--chdir', realCwd,
                 '--cap-drop', 'ALL',
@@ -1403,7 +1411,7 @@ export function wrapContainedCommand(
               extraRoFiles: seatbeltRoFiles,
               programFolders,
               ownProgram,
-              gitIdentity,
+              settingsFolders: [gitIdentity, options.settingsFolder],
               gitCommand,
               ownFolders,
               ownHome,
@@ -1458,6 +1466,7 @@ export function wrapContainedCommand(
             homeDir: rawHome,
             ownProgram,
             gitIdentity,
+            settingsFolder: options.settingsFolder,
             noOtherPrograms: options.noOtherPrograms,
           }),
           ...release,

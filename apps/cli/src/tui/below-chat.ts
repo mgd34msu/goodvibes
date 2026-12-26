@@ -1,0 +1,20 @@
+/** What is said in the line below the chat for a while. */
+import { unrefTimer } from '@goodvibes/contracts';
+import type { TuiSessionState } from './tui-state.ts';
+
+/** For what was begun on a screen that is closed by now: whoever does something else meanwhile has to notice it. */
+export const SAID_ELSEWHERE_MS = 12_000;
+
+export function sayBelowChat(tui: TuiSessionState, renderNow: () => void, text: string, ms = 4_000): void {
+  if (tui.closed) return;
+  tui.statusMessage = text;
+  if (tui.statusClearTimer) clearTimeout(tui.statusClearTimer);
+  tui.statusClearTimer = setTimeout(() => {
+    tui.statusClearTimer = null;
+    if (tui.closed) return;
+    tui.statusMessage = undefined;
+    renderNow();
+  }, ms);
+  unrefTimer(tui.statusClearTimer);
+  renderNow();
+}

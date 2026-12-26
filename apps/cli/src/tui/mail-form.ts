@@ -118,7 +118,7 @@ class MailFormScreen extends PagesScreen<Page> {
       this.screen.selectedIndex = this.mailView().rows.findIndex(({ id }) => id === 'message');
       if (!this.mail.body) this.writeMessage();
     }
-    this.attempt(async () => {
+    this.attemptHere(async () => {
       const { selectedIndex } = this.screen;
       const selected = this.mailView().rows[selectedIndex]?.id;
       this.senders = mailSenders(await this.client.call<MailAccounts>('email.accounts.list', {}));

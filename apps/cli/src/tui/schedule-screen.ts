@@ -101,7 +101,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
     const { sessions } = this.client.getState();
     this.draft = { ...this.draft, projectId: sessions.find(({ id }) => id === this.tui.activeSessionId)?.projectId };
     this.show();
-    this.attempt(async () => {
+    this.attemptHere(async () => {
       const { defaultTimeZone } = await this.client.call<ScheduleList>('schedules.list', {});
       this.defaultTimeZone = defaultTimeZone;
       if (!this.draft.timeZone && defaultTimeZone) this.change({ timeZone: defaultTimeZone });

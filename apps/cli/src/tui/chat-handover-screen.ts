@@ -25,6 +25,7 @@ import {
   type WantedMove,
 } from '@goodvibes/client-runtime/chat-handover';
 import { firstChars, typedSecret, unrefTimer, type SessionRecord } from '@goodvibes/contracts';
+import { SAID_ELSEWHERE_MS } from './below-chat.ts';
 import { FilePicker } from './file-picker.ts';
 import { sessionEntries } from './found-chats.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
@@ -42,8 +43,6 @@ type View = PagesView<unknown>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal' | 'setTransientStatus' | 'openWorkspaceModal'>;
 
 const READ_EVERY_MS = 2_000;
-/** Where a file lies is to be read when nobody looks at these pages any more. */
-const SAID_ELSEWHERE_MS = 12_000;
 
 /** A move that was begun here and has not ended. */
 interface Moving {

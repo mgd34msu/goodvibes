@@ -16,7 +16,18 @@ export function failure(err: unknown, what?: string): string {
   return failedNotice(what === undefined ? reason : `${what}: ${reason}`);
 }
 
-export const isFailure = (notice: string | undefined): boolean => notice?.startsWith(FAILED) ?? false;
+/** What a screen asks for when it opens, or the notice that says why it isn't there. */
+export const answered = <T>(
+  what: string, asked: Promise<T>,
+): Promise<{ readonly answer?: T | undefined; readonly problem?: string | undefined }> => asked.then(
+  (answer) => ({ answer }),
+  (err: unknown) => ({ problem: failure(err, `${what} could not be loaded`) }),
+);
+
+/** Stands in a list that could not be loaded; the notice line says why. */
+export const NOT_LOADED = 'Not loaded.';
+
+export const isFailure =(notice: string | undefined): boolean => notice?.startsWith(FAILED) ?? false;
 
 /** How every screen shows its notice line. */
 export function noticeLine(notice: string, tokens: TuiThemeTokens): { readonly text: string; readonly style: { readonly fg: string; readonly bold: true } } {

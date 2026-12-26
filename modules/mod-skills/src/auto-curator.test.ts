@@ -148,14 +148,14 @@ describe('mod-skills quarantined background auto-curator', () => {
     }
   });
 
-  test('proposals from a session that read outside text are marked, cannot auto-activate, block non-owner callers, and are promoted like any other', async () => {
+  test('proposals from a session that read outside text are marked, cannot auto-activate, refuse a device without full rights, and are promoted like any other', async () => {
     const db = new Database(':memory:');
-    let callerIsNonOwner = false;
+    let lacksFullRights = false;
     try {
       const mod = createSkillsModule(db, {
         isSessionExposed: (sid) => sid === 'sess_exposed_9',
         isSessionTainted: (sid) => sid === 'sess_exposed_9',
-        isNonOwnerCaller: () => callerIsNonOwner,
+        lacksFullRights: () => lacksFullRights,
       });
       const harness = makeCuratorHarness();
       await mod.setup(harness.ctx);
@@ -183,14 +183,14 @@ describe('mod-skills quarantined background auto-curator', () => {
         reason: 'EXPOSED_OR_TAINTED_REQUIRES_OWNER_REVIEW',
       });
 
-      // Non-owner caller refused for list, promote, and reject
-      callerIsNonOwner = true;
-      await expect(harness.call('skills.proposals.list', {})).rejects.toThrow(/owner/i);
-      await expect(harness.call('skills.promoteProposal', { proposalId: prop.id })).rejects.toThrow(/owner/i);
-      await expect(harness.call('skills.rejectProposal', { proposalId: prop.id })).rejects.toThrow(/owner/i);
+      // Without full rights nothing is listed, taken or turned down
+      lacksFullRights = true;
+      await expect(harness.call('skills.proposals.list', {})).rejects.toThrow(/full rights/);
+      await expect(harness.call('skills.promoteProposal', { proposalId: prop.id })).rejects.toThrow(/full rights/);
+      await expect(harness.call('skills.rejectProposal', { proposalId: prop.id })).rejects.toThrow(/full rights/);
 
-      // Explicit owner promotion succeeds and activates skill
-      callerIsNonOwner = false;
+      // With them, taking one makes it a skill that is in use
+      lacksFullRights = false;
       const promoted = await harness.call('skills.promoteProposal', {
         proposalId: prop.id,
         approveAndEnable: true,

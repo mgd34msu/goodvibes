@@ -12,11 +12,9 @@ import {
   listVertexAnthropicModels,
   NativeAgentDriver,
   pollCopilotDeviceAuth,
-  pollDeviceCodeOAuth,
   ProviderHealthTracker,
   ProviderHttpError,
   startCopilotDeviceAuth,
-  startDeviceCodeOAuth,
   type FetchLike,
   type NativeProviderEndpoint,
 } from './index.ts';
@@ -604,41 +602,9 @@ describe('driver-native', () => {
         fetchImpl: async () => new Response(bad, { status: 200, headers: { 'content-type': 'application/json' } }),
       }));
     }
-
-    // 7. startDeviceCodeOAuth & pollDeviceCodeOAuth validate object shape and field types
-    for (const bad of ['null', '[]']) {
-      await expect502(startDeviceCodeOAuth(
-        { deviceAuthUrl: 'https://auth.example.com/device/code', clientId: 'cid', dnsLookupFn: publicDns },
-        async () => new Response(bad, { status: 200, headers: { 'content-type': 'application/json' } }),
-      ));
-      await expect502(pollDeviceCodeOAuth(
-        { tokenUrl: 'https://auth.example.com/oauth/token', clientId: 'cid', deviceCode: 'dc', dnsLookupFn: publicDns },
-        async () => new Response(bad, { status: 200, headers: { 'content-type': 'application/json' } }),
-      ));
-    }
-    await expect502(pollDeviceCodeOAuth(
-      { tokenUrl: 'https://auth.example.com/oauth/token', clientId: 'cid', deviceCode: 'dc', dnsLookupFn: publicDns },
-      async () => Response.json({ access_token: 999 }),
-    ));
-    await expect(startDeviceCodeOAuth(
-      { deviceAuthUrl: 'https://auth.example.com/device/code', clientId: 'cid', dnsLookupFn: publicDns },
-      async () => Response.json({ device_code: 'dc', user_code: 123, verification_uri: 'https://auth.example.com/verify' }),
-    )).rejects.toThrow(/missing required fields/i);
-    const oauthStart = await startDeviceCodeOAuth(
-      { deviceAuthUrl: 'https://auth.example.com/device/code', clientId: 'cid', dnsLookupFn: publicDns },
-      async () => Response.json({
-        device_code: 'dc',
-        user_code: 'UC',
-        verification_uri: 'https://auth.example.com/verify',
-        interval: 'not-a-number',
-        expires_in: false,
-      }),
-    );
-    expect(oauthStart.intervalSec).toBe(5);
-    expect(oauthStart.expiresInSec).toBe(900);
   });
 
-  test('guards malformed nested JSON fields across all 4 adapters and gates pollDeviceCodeOAuth authorized status on resp.ok', async () => {
+  test('guards malformed nested JSON fields across all 4 adapters', async () => {
     const publicDns = async () => [{ address: '93.184.216.34' }];
     const expect502 = async (p: Promise<unknown>): Promise<void> => {
       let caught: unknown;
@@ -650,23 +616,6 @@ describe('driver-native', () => {
       expect(caught).toBeInstanceOf(ProviderHttpError);
       expect((caught as ProviderHttpError).statusCode).toBe(502);
     };
-
-    // 1. pollDeviceCodeOAuth HTTP 400 with authorization_pending + bogus access_token returns 'pending', NEVER 'authorized'
-    const pendingRes = await pollDeviceCodeOAuth(
-      { tokenUrl: 'https://auth.example.com/oauth/token', clientId: 'cid', deviceCode: 'dc', dnsLookupFn: publicDns },
-      async () => new Response(
-        JSON.stringify({ error: 'authorization_pending', access_token: 'bogus-token-should-be-ignored' }),
-        { status: 400, headers: { 'content-type': 'application/json' } },
-      ),
-    );
-    expect(pendingRes).toEqual({ status: 'pending' });
-    await expect(pollDeviceCodeOAuth(
-      { tokenUrl: 'https://auth.example.com/oauth/token', clientId: 'cid', deviceCode: 'dc', dnsLookupFn: publicDns },
-      async () => new Response(
-        JSON.stringify({ access_token: 'bogus-without-error' }),
-        { status: 400, headers: { 'content-type': 'application/json' } },
-      ),
-    )).rejects.toThrow(/HTTP 400/);
 
     const tools = new ToolRegistry();
     const runNative = async (

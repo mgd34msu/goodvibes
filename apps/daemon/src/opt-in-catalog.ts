@@ -58,7 +58,7 @@ import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
 import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
-import { isAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
+import { isAdminPrincipal, isHostAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import { STATIC_MANIFESTS } from './opt-in-manifests.ts';
@@ -1177,9 +1177,9 @@ export function createDefaultOptInCatalog(deps: {
         isNonOwnerSession: deps.isNonOwnerSession,
         isSessionExposed: holdsOutsideText,
         isSessionTainted: (sid: string) => holdsOutsideText(sid) || Boolean(deps.taintLedger?.hasSources(sid)),
-        isNonOwnerCaller: () => {
+        lacksFullRights: () => {
           const caller = requestPrincipalStorage.getStore();
-          return Boolean(caller && caller.kind !== 'owner');
+          return caller !== undefined && !isHostAdminPrincipal(caller);
         },
         getProjectRoots: getSortedProjectRoots,
         projectOf: deps.projectFolderOf,

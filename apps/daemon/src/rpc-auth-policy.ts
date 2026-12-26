@@ -174,8 +174,6 @@ const SCOPED_WRITE_PEER_SESSION_REQUIRED_NO_STEPUP: RpcAuthPolicy = Object.freez
  */
 export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Object.freeze({
   'approval.resolve': ADMIN_SESSION_REQUIRED_RELAY,
-  'auth.deviceFlow.poll': ADMIN_FORBIDDEN_RELAY,
-  'auth.deviceFlow.start': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.configure': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.revokeUser': ADMIN_FORBIDDEN_RELAY,
   'auth.oidc.status': SCOPED_READ_FORBIDDEN,
@@ -877,9 +875,9 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'kanban.cards.move': SCOPED_WRITE_FORBIDDEN,
   'kanban.cards.release': SCOPED_WRITE_FORBIDDEN,
   'kanban.triage.ingest': ADMIN_FORBIDDEN_RELAY,
-  'skills.promoteProposal': OWNER_ONLY_FORBIDDEN_RELAY,
+  'skills.promoteProposal': ADMIN_FORBIDDEN_RELAY,
   'skills.proposals.list': ADMIN_FORBIDDEN_RELAY,
-  'skills.rejectProposal': OWNER_ONLY_FORBIDDEN_RELAY,
+  'skills.rejectProposal': ADMIN_FORBIDDEN_RELAY,
 });
 
 /**

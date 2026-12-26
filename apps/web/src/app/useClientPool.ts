@@ -54,6 +54,7 @@ import {
 import {
   getPushOwnerScope,
   isPushOwnedByClient,
+  PUSH_NEEDS_PASSKEY,
   resolvePushHostScope,
 } from '../lib/push-scope.ts';
 import {
@@ -75,6 +76,8 @@ import {
   clearCachedStepUpWsTickets,
   createStepUpAwareClientProxy,
   createStepUpAwareFetch,
+  isStepUpRequiredError,
+  unwrapStepUpRawClient,
   type StepUpAssertionPayload,
   type StepUpChallengeContext,
 } from '../lib/step-up-rpc.ts';
@@ -274,6 +277,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     else manualExplicitTokenRef.current.delete(envId);
   };
   const reconciledPushRef = useRef<boolean>(false);
+  const toldOfPushRef = useRef<GoodVibesClient | null>(null);
   const lastLocalReauthAttemptRef = useRef<number>(0);
   const signedOutRef = useRef<boolean>(false);
   const initialBootstrapAbortRef = useRef<AbortController | null>(null);
@@ -651,7 +655,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     let cancelled = false;
     const refreshClusterMembership = (): void => {
       void import('../lib/cluster-routes.ts')
-        .then(({ fetchClusterNodeRoutes }) => fetchClusterNodeRoutes(activeClient))
+        .then(({ fetchClusterNodeRoutes }) => fetchClusterNodeRoutes(unwrapStepUpRawClient(activeClient)))
         .then((res) => {
           if (!cancelled && res.available && res.routes.length > 0) {
             syncClusterRoutesToPool(res.routes);
@@ -889,8 +893,13 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       .then(({ reconcilePushSubscriptionOnOpen }) =>
         reconcilePushSubscriptionOnOpen(activeClient, { envId: activeEnvId }),
       )
-      .catch(() => {});
-  }, [activeClientState, activeEnvId, activeEnvIdRef, clientRef, connection]);
+      .catch((err: unknown) => {
+        // Said once, not again after every lost connection
+        if (!isStepUpRequiredError(err) || toldOfPushRef.current === activeClient) return;
+        toldOfPushRef.current = activeClient;
+        notify(PUSH_NEEDS_PASSKEY, 'error');
+      });
+  }, [activeClientState, activeEnvId, activeEnvIdRef, clientRef, connection, notify]);
 
   const handleReconnect = useCallback((wsUrl: string, token: string) => {
     const validated = validateDaemonWsUrl(wsUrl);

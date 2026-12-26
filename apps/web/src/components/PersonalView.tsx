@@ -1517,7 +1517,6 @@ export function PersonalView(props: {
                     profileId={budgetView.profileId}
                     label={budgetView.label}
                     onClose={() => setBudgetView(null)}
-                    onError={notifyRpcErr}
                   />
                 )}
 

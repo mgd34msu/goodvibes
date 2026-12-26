@@ -35,8 +35,10 @@ export const SIGN_IN_PROVIDERS = [
 ] as const;
 
 /** The provider picked in Settings, or undefined when there is none. */
-export async function readSignInProvider(client: Pick<GoodVibesClient, 'call'>): Promise<string | undefined> {
-  const stored = await client.call<{ value?: unknown }>('settings.get', { key: SIGN_IN_SETTING }).catch(() => null);
+export function signInProviderIn(stored: { readonly value?: unknown } | undefined): string | undefined {
   const name = typeof stored?.value === 'string' ? stored.value.trim() : '';
   return name && name !== NO_SIGN_IN_PROVIDER ? name : undefined;
 }
+
+export const readSignInProvider = async (client: Pick<GoodVibesClient, 'call'>): Promise<string | undefined> =>
+  signInProviderIn(await client.call<{ value?: unknown }>('settings.get', { key: SIGN_IN_SETTING }).catch(() => undefined));

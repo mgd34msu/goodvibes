@@ -1,6 +1,6 @@
-/** The decision model, from a client. */
+/** The decision model, from a client: its calls, and what is typed in a form for it and not saved yet. */
 import type { ConnectionTest } from '@goodvibes/contracts/connections';
-import type { DecisionModelInput, DecisionModelSettings, DecisionTargetInput } from '@goodvibes/contracts/decision-model';
+import type { DecisionModelInput, DecisionModelSettings, DecisionTarget, DecisionTargetInput } from '@goodvibes/contracts/decision-model';
 import type { ProgramRpcCall } from './program-models.ts';
 
 /** A model on this computer may first have to be loaded, and another format is tried when the chosen one is wrong. */
@@ -10,11 +10,54 @@ export async function loadDecisionModel(call: ProgramRpcCall): Promise<DecisionM
   return await call('decision.model.get', {}) as DecisionModelSettings;
 }
 
-export async function saveDecisionModel(call: ProgramRpcCall, input: DecisionModelInput): Promise<DecisionModelSettings> {
-  return await call('decision.model.save', { ...input }) as DecisionModelSettings;
-}
-
 /** Asks a decision model as it is typed. Nothing is stored. */
 export async function testDecisionModel(call: ProgramRpcCall, target: DecisionTargetInput): Promise<ConnectionTest> {
   return await call('decision.model.test', { ...target }, { timeoutMs: TEST_TIMEOUT_MS }) as ConnectionTest;
+}
+
+/** One of the models as a form shows it. */
+export interface DecisionDraft extends DecisionTarget {
+  /** Typed and not saved yet. */
+  readonly key: string;
+  readonly isKeyRemoved: boolean;
+}
+
+export type DecisionChange = Partial<DecisionDraft>;
+
+/** What was typed and not saved yet. What is missing is as the service has it. */
+export interface TypedDecisionModel {
+  readonly main?: DecisionChange | undefined;
+  readonly lowStakes?: DecisionChange | undefined;
+  readonly fallbacks?: readonly DecisionDraft[] | undefined;
+}
+
+export const NEW_FALLBACK: DecisionTarget = { address: '', model: '', format: 'decision' };
+
+export const decisionDraft = (target: DecisionTarget, change?: DecisionChange): DecisionDraft =>
+  ({ ...target, key: '', isKeyRemoved: false, ...change });
+
+export const decisionFallbacks = (settings: DecisionModelSettings, typed: TypedDecisionModel): readonly DecisionDraft[] =>
+  typed.fallbacks ?? settings.fallbacks.map((fallback) => decisionDraft(fallback));
+
+/** With another address, what was said about the key of the one before no longer counts. */
+export const anotherAddress = (address: string): DecisionChange => ({ address, isKeyRemoved: false, keyName: undefined });
+
+export const decisionTargetInput = ({ address, model, format, key, isKeyRemoved }: DecisionDraft): DecisionTargetInput => ({
+  address: address.trim(),
+  model: model.trim(),
+  format,
+  ...(isKeyRemoved ? { key: null } : key.trim() ? { key: key.trim() } : {}),
+});
+
+/** Saves what was typed. A fallback nothing was typed for is left out. */
+export async function saveDecisionModel(
+  call: ProgramRpcCall, settings: DecisionModelSettings, { main, lowStakes, fallbacks }: TypedDecisionModel,
+): Promise<DecisionModelSettings> {
+  const filledIn = fallbacks?.filter(({ address, model, key }) => address.trim() || model.trim() || key.trim());
+  const input: DecisionModelInput = {
+    ...(main ? { main: decisionTargetInput(decisionDraft(settings.main, main)) } : {}),
+    ...(lowStakes && settings.lowStakes ? { lowStakes: decisionTargetInput(decisionDraft(settings.lowStakes, lowStakes)) } : {}),
+    ...(filledIn ? { fallbacks: filledIn.map(decisionTargetInput) } : {}),
+  };
+  return await call('decision.model.save', { ...input }) as DecisionModelSettings;
 }

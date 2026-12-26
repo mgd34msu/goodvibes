@@ -452,7 +452,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
       name: 'autonomy',
       states: [
         { stateLabel: 'medium', build: (cols, rows) => buildAutonomyModal({ currentLevel: 'medium', selectedIndex: 2, cols, rows }) },
-        { stateLabel: 'yolo-confirm', build: (cols, rows) => buildAutonomyModal({ currentLevel: 'medium', selectedIndex: 5, confirmingYolo: true, fallbackActive: true, fallbackReason: 'No decision model', spinnerTick: 3, cols, rows }) },
+        { stateLabel: 'yolo-confirm', build: (cols, rows) => buildAutonomyModal({ currentLevel: 'medium', selectedIndex: 5, confirmingYolo: true, decisionModel: { fallbackActive: true, fallbackReason: 'No decision model' }, spinnerTick: 3, cols, rows }) },
       ],
     },
     {

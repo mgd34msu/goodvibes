@@ -1919,6 +1919,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     }
     if (!options.checkStartOnly) {
       cleanupRefs.homeLock?.noteService('running');
+      void sink.mendTexts().then((hasMended) => {
+        if (hasMended) hub.startAllOver();
+      });
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {

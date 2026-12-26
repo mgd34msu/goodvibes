@@ -1,4 +1,11 @@
 import type { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  HOOK_ANSWER_TOO_LONG,
+  hookContext,
+  HookStoppedError,
+  MAX_HOOK_ANSWER_BYTES,
+  MAX_HOOK_VARIABLE_BYTES,
+} from '@goodvibes/contracts';
 import type { RuleWarning } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
@@ -52,6 +59,13 @@ import {
   runWithPluginWorkspaceRoot,
 } from './workspace-context.ts';
 
+type HookOwner = `${'plugin' | 'hook-pack'}:${string}`;
+
+/** A plugin or a hook pack goes, and what its hooks run with it. */
+export function endHookCommands({ hookCommands }: Pick<PluginHostDispatchContext, 'hookCommands'>, owner: HookOwner): void {
+  for (const [command, its] of hookCommands) if (its === owner) command.abort(new Error('It was turned off or loaded again'));
+}
+
 export interface PluginHostDispatchContext {
   /** The folder `ecosystem` in GoodVibes' data. */
   readonly ecosystemDir: string;
@@ -61,6 +75,8 @@ export interface PluginHostDispatchContext {
   readonly hostEventListeners: Map<string, Set<PluginHostEventListener>>;
   readonly pluginEventWindows: Map<string, { count: number; windowStartMs: number }>;
   readonly activeEventReservationsByPlugin: Map<string, Set<() => void>>;
+  /** The commands of hooks that run, each with the plugin or the hook pack it belongs to. */
+  readonly hookCommands: Map<AbortController, HookOwner>;
   readonly eventDepthStore: AsyncLocalStorage<number>;
   readonly workspaceRoot?: string | undefined;
   readonly getWorkspaceRootFn?: (() => string) | undefined;
@@ -313,6 +329,8 @@ export async function runPluginHooks(
   ctx: PluginHostDispatchContext,
   stage: PluginHookStage,
   payload: Readonly<Record<string, unknown>> = {},
+  /** Ends what runs, and nothing more is started. */
+  signal?: AbortSignal,
 ): Promise<PluginHookRunResult> {
   if (!isPluginHookStage(stage)) {
     throw new Error(`Invalid hook stage "${String(stage)}": must be one of ${PLUGIN_HOOK_STAGES.join(', ')}`);
@@ -353,6 +371,7 @@ export async function runPluginHooks(
   const attachedFolders = (): readonly string[] => (sessionId ? ctx.callbacks.attachedFoldersOf?.(sessionId) ?? [] : []);
   let mergedUpdatedInput: Record<string, unknown> | undefined;
   let invoked = 0;
+  const isOver = (): boolean => ctx.isDisposed() || signal?.aborted === true;
 
   const buildExtras = (): {
     readonly additionalContext?: string | undefined;
@@ -500,9 +519,19 @@ export async function runPluginHooks(
         return undefined;
       }
     }
-    const cmdTimeoutMs = Math.max(500, Math.min(30_000, params.timeoutMs ?? ctx.timeoutMs ?? 5_000));
+    const stopped = new AbortController();
+    const ending = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
+    ctx.hookCommands.set(stopped, `${params.source}:${params.sourceId}`);
+    const ended = ctx.callbacks.onHookRun?.({
+      name: params.sourceId,
+      stage,
+      target,
+      sessionId,
+      stop: () => stopped.abort(new HookStoppedError()),
+    });
     try {
       const requireContainment = ctx.isOsContainmentRequired();
+      const input = new TextEncoder().encode(JSON.stringify(params.currentPayload));
       const cmdRes: PluginHookCommandResult = ctx.callbacks.runHookCommand
         ? await ctx.callbacks.runHookCommand({
             bundleId: params.sourceId,
@@ -511,15 +540,18 @@ export async function runPluginHooks(
             command: params.command,
             cwd,
             payload: params.currentPayload,
-            timeoutMs: cmdTimeoutMs,
+            timeoutMs: params.timeoutMs,
+            signal: ending,
             ...(requireContainment ? { requireOsContainment: true } : {}),
             ...(params.readOnlyCwd ? { readOnlyCwd: true } : {}),
           })
         : await runContained(['sh', '-c', params.command], {
             cwd,
             workspaceRoot: hookWorkspaceRoot,
-            timeoutMs: cmdTimeoutMs,
-            maxOutputBytes: 64 * 1024,
+            input,
+            timeoutMs: params.timeoutMs,
+            signal: ending,
+            maxOutputBytes: MAX_HOOK_ANSWER_BYTES,
             useBubblewrap: true,
             boundary: requireContainment ? 'required' : 'host-allowed',
             isolateNetwork: true,
@@ -531,9 +563,15 @@ export async function runPluginHooks(
               GOODVIBES_HOOK_TARGET: target,
               GOODVIBES_HOOK_BUNDLE: params.sourceId,
               GOODVIBES_HOOK_ID: params.hookId,
-              GOODVIBES_HOOK_PAYLOAD: JSON.stringify(params.currentPayload).slice(0, 16_384),
+              ...(input.length <= MAX_HOOK_VARIABLE_BYTES ? { GOODVIBES_HOOK_PAYLOAD: new TextDecoder().decode(input) } : {}),
             },
           });
+      if (cmdRes.aborted) throw ending.reason;
+      if (cmdRes.truncated && isPreStage) {
+        const reason = `${params.source} "${params.sourceId}" command rule "${params.hookId}": ${HOOK_ANSWER_TOO_LONG}`;
+        results.push({ pluginId: params.sourceId, pattern: params.pattern, source: params.source, error: reason });
+        return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
+      }
       let parsedOut: Record<string, unknown> | undefined;
       const trimmedStdout = cmdRes.stdout.trim();
       if (trimmedStdout.startsWith('{') && trimmedStdout.endsWith('}')) {
@@ -548,9 +586,9 @@ export async function runPluginHooks(
       }
       const updated = parsedOut?.['updatedInput'];
       if (parsedOut && typeof parsedOut['additionalContext'] === 'string' && parsedOut['additionalContext'].trim().length > 0) {
-        additionalContextParts.push(parsedOut['additionalContext'].trim());
+        additionalContextParts.push(hookContext(parsedOut['additionalContext'].trim()));
       } else if (!parsedOut && cmdRes.exitCode === 0 && trimmedStdout.length > 0) {
-        additionalContextParts.push(trimmedStdout);
+        additionalContextParts.push(hookContext(trimmedStdout));
       }
       if (isPreStage && updated && typeof updated === 'object' && !Array.isArray(updated)) {
         const sanitized = sanitizeHookUpdatedInput(updated as Record<string, unknown>);
@@ -584,7 +622,7 @@ export async function runPluginHooks(
           (parsedOut && typeof parsedOut['reason'] === 'string' && parsedOut['reason'].trim()
             ? parsedOut['reason'].trim()
             : undefined)
-          || cmdRes.stderr.trim()
+          || hookContext(cmdRes.stderr.trim())
           || params.message
           || `Blocked by ${params.source} "${params.sourceId}" command rule "${params.hookId}" (exit ${cmdRes.exitCode})`;
         return { stage, allowed: false, reason, invoked, results, ...buildExtras() };
@@ -598,6 +636,7 @@ export async function runPluginHooks(
         source: params.source,
         error: msg,
       });
+      if (isPreStage && err instanceof HookStoppedError) return { stage, allowed: false, reason: msg, invoked, results, ...buildExtras() };
       if (isPreStage && params.action === 'deny') {
         return {
           stage,
@@ -608,6 +647,9 @@ export async function runPluginHooks(
           ...buildExtras(),
         };
       }
+    } finally {
+      ctx.hookCommands.delete(stopped);
+      ended?.(ending.aborted);
     }
     return undefined;
   };
@@ -615,11 +657,11 @@ export async function runPluginHooks(
   // 1. Evaluate active QuickJS plugin hooks (callback, plus trusted command & prompt hooks)
   const orderedPlugins = [...ctx.activePlugins.values()].sort((a, b) => a.id.localeCompare(b.id));
   for (const active of orderedPlugins) {
-    if (ctx.isDisposed()) break;
+    if (isOver()) break;
     if (!isLiveActive(active)) continue;
     let hookIdx = 0;
     for (const hook of [...active.hooks]) {
-      if (ctx.isDisposed()) break;
+      if (isOver()) break;
       if (!isLiveActive(active)) break;
       if (!active.hooks.includes(hook)) continue;
       hookIdx += 1;
@@ -744,9 +786,9 @@ export async function runPluginHooks(
   // 2. Evaluate active declarative `hook-pack` bundles
   const hookPacks = [...ctx.bundleLoader.listHookPackBundles()].sort((a, b) => a.id.localeCompare(b.id));
   for (const pack of hookPacks) {
-    if (ctx.isDisposed()) break;
+    if (isOver()) break;
     for (const entry of pack.hooks) {
-      if (ctx.isDisposed()) break;
+      if (isOver()) break;
       if (!ctx.bundleLoader.listHookPackBundles().includes(pack)) break;
       if (entry.stage !== stage) continue;
       if (entry.pattern !== stage && !matchesPluginHookPattern(entry.pattern, stage, target)) {
@@ -791,6 +833,7 @@ export async function runPluginHooks(
           pattern: entry.pattern,
           source: 'hook-pack',
           command: entry.command,
+          timeoutMs: entry.timeoutMs,
           action: entry.action,
           message: entry.message,
           readOnlyCwd: !pack.grantedCapabilities.runtime.includes('filesystem.write'),
@@ -829,6 +872,7 @@ export async function runPluginHooks(
     }
   }
 
+  if (isPreStage && signal?.aborted) return { stage, allowed: false, reason: 'It was stopped while its hooks ran', invoked, results };
   return { stage, allowed: true, invoked, results, ...(warnings.length > 0 ? { warnings } : {}), ...buildExtras() };
   });
 }

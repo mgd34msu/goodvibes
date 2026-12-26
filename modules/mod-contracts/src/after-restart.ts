@@ -13,6 +13,7 @@ export async function pickUpAttempts(
   sessions: ContractAttemptSessions,
   isActive: () => boolean,
 ): Promise<void> {
+  engine.stopAttemptsOfBackup(sessions.isPaused);
   // Listed right away: what is launched while the daemon starts is none of these.
   const open = engine.listOpenAttempts();
   if (open.length === 0) return;

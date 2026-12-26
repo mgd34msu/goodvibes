@@ -1,5 +1,5 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
-import { holdsOnlyStarted } from '@goodvibes/contracts';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping, stopWaitingLabel } from '@goodvibes/client-runtime';
+import { fileSizeText, holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { completeAtFileCandidates } from '../tui-helpers.ts';
@@ -10,6 +10,7 @@ import type { CompositorModalState, SlashCompletionOverlayState } from './compos
 import { shownContextUse } from './context-use.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
+import { isSearching, sessionsCount, shownSessions } from './found-chats.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
 import {
@@ -64,6 +65,8 @@ import {
   sessionFolderHere,
   shownBackgroundWork,
   shownElsewhere,
+  shownFilesOnTheWay,
+  shownWaiting,
   stopKey,
   type ActiveWorkspaceModal,
   type TuiSessionState,
@@ -265,7 +268,7 @@ function computeWorkspaceModalCacheKey(
     case 'theme':
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
     case 'sessions':
-      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
+      return `${base}|${s.activeSessionId}|${wm.query}|${wm.selectedIndex}|${wm.sessions.length}|${wm.found ? `${wm.found.query}:${wm.found.isReading ? '…' : ''}${wm.found.read}:${wm.found.total}:${wm.found.problem ?? ''}` : ''}|${s.client.getState().pendingSecretPrompts.map((p) => p.id).join(',')}`;
     case 'import':
       return `${base}|${wm.revision}`;
     case 'modules':
@@ -397,11 +400,11 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       servers: wm.servers,
+      problem: wm.problem,
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       confirmRemoveId: wm.confirmRemoveId,
-      statusNotice: wm.statusNotice ?? wm.problem,
-      isNotLoaded: wm.problem !== undefined,
+      statusNotice: wm.statusNotice,
       programSignIn: wm.programSignIn,
       codeDraft: wm.codeDraft,
       form: { ...wm.form, focusedField: wm.formField, ...(wm.editingId ? { editingId: wm.editingId } : {}) },
@@ -619,7 +622,9 @@ function buildWorkspaceModalLayerUncached(
     const layer = buildSessionPickerModal({
       cols,
       rows,
-      sessions: wm.sessions,
+      sessions: shownSessions(wm),
+      count: sessionsCount(wm),
+      isSearching: isSearching(wm),
       secretPrompts: s.client.getState().pendingSecretPrompts,
       activeSessionId: s.activeSessionId,
       query: wm.query,
@@ -733,6 +738,8 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const nextMessage = offeredNextMessage(s);
   const backgroundWork = shownBackgroundWork(s);
   const elsewhere = shownElsewhere(s);
+  const files = shownFilesOnTheWay(s);
+  const waiting = shownWaiting(s);
   const isBeingStopped = isStopping(st, s.activeSessionId);
   const pendingApproval = st.approvals.find(
     (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
@@ -821,7 +828,12 @@ export function renderTuiFrame(s: TuiSessionState): void {
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       conversationTotal: shownConversationTotal(s),
       fallbackActive: s.decisionModel.fallbackActive,
-      ...(isTurnRunning(s)
+      ...(files
+        ? {
+            throbberText: `Sending ${Math.floor((files.sentBytes / files.totalBytes) * 100)}% of ${fileSizeText(files.totalBytes)}`,
+            throbberKey: { key: 'esc', does: 'stop' },
+          }
+        : isTurnRunning(s)
         ? {
             throbberText: describeRunning(s),
             throbberElapsedMs: s.turnStartedAt !== null ? Math.max(0, Date.now() - s.turnStartedAt) : 0,
@@ -855,6 +867,12 @@ export function renderTuiFrame(s: TuiSessionState): void {
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     ...(pluginWidgets ? { pluginWidgets } : {}),
     ...(trouble ? { trouble: `${trouble} Change it in /settings, "Accounts of Other Programs".` } : {}),
+    ...(waiting ? {
+      waiting: {
+        text: waiting.text,
+        ...(waiting.stops ? { key: { key: 'esc', does: stopWaitingLabel(waiting.stops).toLowerCase() } } : {}),
+      },
+    } : {}),
     modal: s.modal,
     search: { ...s.search, closedRows: closedMatches(s) },
     slashCompletions,

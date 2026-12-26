@@ -1,4 +1,5 @@
 import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -17,15 +18,21 @@ import {
   carryOverNewFiles,
   compileSafeRegex,
   ContainmentUnavailableError,
+  detectBubblewrapPath,
   endCommand,
   fetchSafePublicText,
   hasOsContainmentBackend,
+  isPathAtOrInside,
+  LongOutput,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
+  readPieces,
   resolveSafePublicDestination,
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  temporaryPath,
+  wholeCharacters,
   wrapContainedCommand,
   writeFileAtomic,
   type DnsLookupFn,
@@ -40,7 +47,6 @@ import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 import {
   isSensitiveWorkspaceFilePath,
   SENSITIVE_RIPGREP_EXCLUDE_GLOBS,
-  sliceUtf16SafeEnd,
   sliceUtf16SafeStart,
 } from './sensitive-files.ts';
 import {
@@ -56,7 +62,10 @@ import {
 import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
 import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, type FileEncoding } from './file-text.ts';
+import { noteOnPlace, readLargeFile, readTextPart, type LargeFilePlace } from './large-files.ts';
 import { writeNewFile } from './new-file.ts';
+import { inspectSessionFile } from './session-files.ts';
+import { linesOfText, numberedLines, type LineRange, type SomeLines } from './text-lines.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
 
 export {
@@ -77,6 +86,7 @@ export {
 export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
+export { beginningOf, readTextPart, type TextPart } from './large-files.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -159,23 +169,11 @@ export {
 } from './mcp-server.ts';
 
 const MAX_READ_OUTPUT_CHARS = 48 * 1024;
-const MAX_EXEC_OUTPUT_CHARS = 32 * 1024;
+/** What a model gets to see of the output of one command, more of it from the beginning than from the end. */
+const MAX_EXEC_OUTPUT_BYTES = 32 * 1024;
+const MAX_BACKGROUND_OUTPUT_BYTES = 64 * 1024;
 const MAX_GREP_LINE_CHARS = 500;
 const WEB_SEARCH_TIMEOUT_MS = 20_000;
-
-function truncateHeadTail(text: string, maxChars: number): { readonly text: string; readonly truncated: boolean; readonly omittedChars: number } {
-  if (text.length <= maxChars) return { text, truncated: false, omittedChars: 0 };
-  const headLen = Math.floor(maxChars * 0.6);
-  const tailLen = maxChars - headLen;
-  const head = sliceUtf16SafeStart(text, headLen);
-  const tail = sliceUtf16SafeEnd(text, tailLen);
-  const omitted = Math.max(0, text.length - head.length - tail.length);
-  return {
-    text: `${head}\n\n... [${omitted} chars omitted for token budget] ...\n\n${tail}`,
-    truncated: true,
-    omittedChars: omitted,
-  };
-}
 
 export interface ReadImage {
   readonly mimeType: string;
@@ -185,7 +183,15 @@ export interface ReadImage {
   readonly fileId?: string | undefined;
   /** Of a PDF only these pages, from 1 on. */
   readonly pages?: { readonly first: number; readonly last?: number | undefined } | undefined;
+  /** How many pages the whole PDF has, when `dataBase64` holds only `pages` of it. */
+  readonly partOf?: number | undefined;
 }
+
+/**
+ * A file of the conversation: its bytes, with its text when that is not what they are; or, when it can be large, where it
+ * is, and where a command finds it.
+ */
+export type AttachedFile = { readonly bytes: Buffer; readonly text?: string | undefined } | LargeFilePlace;
 
 /** What the path of a file begins with that is attached to the conversation: "attachment:<id>/<name>". */
 export const ATTACHMENT_PATH = 'attachment:';
@@ -222,6 +228,7 @@ export interface ToolExecutionContext {
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   /** When true (e.g. plan mode or non-owner turn), all workspace roots including `cwd` are treated as read-only. */
   readonly isReadOnlySession?: boolean | undefined;
+  readonly workingCopiesDir?: string | undefined;
   readonly signal: AbortSignal;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -357,8 +364,9 @@ interface BackgroundProcessRecord {
   readonly startedAt: number;
   readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
   readonly streamAbort: AbortController;
-  readonly getSnapshotOutput: () => string;
-  output: string;
+  readonly output: LongOutput;
+  /** The begun line of each stream, kept back so that the two don't cut into each other's lines. */
+  readonly begunLines: Buffer[];
   exitCode: number | null;
   stopping: boolean;
   readonly sandboxedWithBwrap: boolean;
@@ -608,8 +616,7 @@ export function createBuiltinCoreTools(options?: {
   readonly runContainedImpl?: typeof runContained | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
-  /** A file of the conversation, by its ID and name, with its text when that is not what its bytes are. */
-  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<{ readonly bytes: Buffer; readonly text?: string | undefined } | undefined>) | undefined;
+  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
 }): CoreToolDefinition[] {
@@ -863,17 +870,62 @@ export function createBuiltinCoreTools(options?: {
     return { ok: true, fullPath: postMkdirCheck.fullPath, bytes: encoded.bytes };
   };
 
+  interface ReadInput {
+    readonly path: string;
+    readonly startLine?: number | undefined;
+    readonly startColumn?: number | undefined;
+    readonly endLine?: number | undefined;
+    readonly pages?: string | undefined;
+  }
+
+  const rangeOf = ({ startLine = 1, startColumn = 1, endLine = startLine + 399 }: ReadInput): LineRange => ({ start: startLine, column: startColumn, end: endLine });
+
+  /** What `read` gives of a text: the lines asked for, as many as there is room for, and where the rest is. */
+  const showLines = (input: ReadInput, { lines, total }: SomeLines, notes: readonly string[] = []): ToolRunOutput => {
+    if (input.pages !== undefined) {
+      return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages. Use startLine and endLine.` };
+    }
+    const range = rangeOf(input);
+    const { start } = range;
+    if (range.end < start) {
+      return {
+        ok: false,
+        output: '',
+        error: `Invalid line range for "${input.path}": endLine (${range.end}) must be >= startLine (${start}).`,
+      };
+    }
+    if (start > total) {
+      return {
+        ok: true,
+        output: `[Requested startLine ${start} is past end of file "${input.path}" (${total} lines). No lines to show.]`,
+        summary: `${input.path} (0/${total} lines)`,
+      };
+    }
+    const { text, shown, nextColumn } = numberedLines(lines, range, MAX_READ_OUTPUT_CHARS);
+    const end = start + shown.length - 1;
+    const notices: string[] = [];
+    if (nextColumn !== undefined) {
+      notices.push(`[Line ${start} is longer: shown are its characters ${range.column}-${nextColumn - 1}. Pass startLine=${start} startColumn=${nextColumn} to read on.]`);
+    }
+    if (start > 1 || range.column > 1 || end !== total) {
+      notices.push(`[Showing lines ${start}-${end} of ${total}.${end === total ? '' : ` Pass startLine=${end + 1} to read more.`}]`);
+    }
+    notices.push(...notes.map((note) => `[${note}]`));
+    return {
+      ok: true,
+      output: notices.length > 0 ? `${text}\n${notices.join(' ')}` : text,
+      summary: `${input.path} (${shown.length}/${total} lines)`,
+      shown: { kind: 'code', text: shown.join('\n'), path: input.path, firstLine: start },
+    };
+  };
+
   /** What `read` gives of a file it has opened. */
-  const readBytes = (
-    input: { readonly path: string; readonly startLine?: number | undefined; readonly endLine?: number | undefined; readonly pages?: string | undefined },
-    bytes: Buffer,
-    extracted?: string,
-  ): ToolRunOutput => {
+  const readBytes = (input: ReadInput, bytes: Buffer, extracted?: string): ToolRunOutput => {
     const mime = mediaTypeOf(bytes)
       // Something can stand before the head of a PDF.
       ?? (/\.pdf$/i.test(input.path) && bytes.subarray(0, 1024).includes('%PDF-') ? 'application/pdf' : undefined);
-    if (input.pages !== undefined && mime !== 'application/pdf') {
-      return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages.${mime ? '' : ' Use startLine and endLine.'}` };
+    if (mime && input.pages !== undefined && mime !== 'application/pdf') {
+      return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages.` };
     }
     if (mime) {
       const pages = input.pages === undefined ? undefined : pageRange(input.pages);
@@ -886,48 +938,45 @@ export function createBuiltinCoreTools(options?: {
         summary: `${input.path} (${mime}, ${pages ? `pages ${input.pages}` : `${bytes.byteLength} bytes`})`,
       };
     }
-    const lines = (extracted ?? readableFileText(bytes)).split('\n');
-    const start = Math.max(1, input.startLine ?? 1);
-    if (input.endLine !== undefined && input.endLine < start) {
-      return {
-        ok: false,
-        output: '',
-        error: `Invalid line range for "${input.path}": endLine (${input.endLine}) must be >= startLine (${start}).`,
-      };
-    }
-    if (start > lines.length) {
-      return {
-        ok: true,
-        output: `[Requested startLine ${start} is past end of file "${input.path}" (${lines.length} lines). No lines to show.]`,
-        summary: `${input.path} (0/${lines.length} lines)`,
-      };
-    }
-    const end = Math.min(lines.length, input.endLine ?? Math.min(lines.length, start + 399));
-    const numberedBody = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
-    const capped = truncateHeadTail(numberedBody, MAX_READ_OUTPUT_CHARS);
-    const notices: string[] = [];
-    if (start > 1 || end < lines.length) {
-      notices.push(`[Showing lines ${start}-${end} of ${lines.length}.${end < lines.length ? ` Pass startLine=${end + 1} to read more.` : ''}]`);
-    }
-    if (capped.truncated) {
-      notices.push(`[Output truncated to ${MAX_READ_OUTPUT_CHARS} chars; pass narrower startLine/endLine to inspect specific sections.]`);
-    }
-    const output = notices.length > 0 ? `${capped.text}\n${notices.join(' ')}` : capped.text;
-    return {
-      ok: true,
-      output,
-      summary: `${input.path} (${end - start + 1}/${lines.length} lines)`,
-      shown: { kind: 'code', text: lines.slice(start - 1, end).join('\n'), path: input.path, firstLine: start },
-    };
+    return showLines(input, linesOfText(extracted ?? readableFileText(bytes), rangeOf(input)));
   };
 
-  const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined; pages?: string | undefined }> = {
+  /** What `read` gives of a file that is too large to be opened as a whole. */
+  const readLarge = async (input: ReadInput, place: LargeFilePlace, signal: AbortSignal | undefined): Promise<ToolRunOutput> => {
+    const { start: first, column, end: last } = rangeOf(input);
+    const part = await readTextPart(place.file, { first, column, last, maxChars: MAX_READ_OUTPUT_CHARS }, signal);
+    if (part) return showLines(input, part, noteOnPlace(place));
+    const pages = input.pages === undefined ? undefined : pageRange(input.pages);
+    if (input.pages !== undefined && !pages) return { ok: false, output: '', error: `"${input.pages}" is not a range of pages. Pass one like "12" or "12-30".` };
+    return readLargeFile({ path: input.path, pages }, place, signal);
+  };
+
+  /** A file or folder a path of the workspace leads to, or one the session's commands made in their temporary folder. */
+  const inspectReadPath = (ctx: ToolExecutionContext, path: string): WorkspacePathInspection & { readonly folder?: string | undefined } => {
+    const folder = sessionState.folderOf(ctx.sessionId);
+    if (folder) {
+      const tmp = join(folder, 'tmp');
+      const isInWorkspace = resolveWorkspaceRoots(ctx).allRoots.some((root) => isPathAtOrInside(path, root));
+      const isTmpItsOwn = !isInWorkspace && path.startsWith('/tmp/') && resolveToolContainment(ctx).useSandbox && detectBubblewrapPath() !== null;
+      const name = [tmp, temporaryPath(folder), '$TMPDIR', '${TMPDIR}', ...(isTmpItsOwn ? ['/tmp'] : [])].find((one) => path.startsWith(`${one}/`));
+      if (name !== undefined) {
+        const below = path.slice(name.length + 1);
+        return { ...inspectSessionFile(tmp, below, path), folder: join(tmp, below) };
+      }
+    }
+    const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, path, { requireExisting: true, actionLabel: 'read' });
+    if (inspected.ok || inspected.reason !== 'directory') return inspected;
+    return { ...inspected, folder: resolveMultiWorkspaceTarget(ctx, path).resolvedPath };
+  };
+
+  const readTool: CoreToolDefinition<ReadInput> = {
     name: 'read',
     riskClass: 'read',
-    description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif/bmp/tiff/heic/avif/ico), or PDF (with optional range of pages) inside the workspace.',
+    description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif/bmp/tiff/heic/avif/ico), or PDF (with optional range of pages) inside the workspace, or list the entries of a folder.',
     inputSchema: z.object({
-      path: z.string().min(1).describe(`Workspace-relative or workspace-contained file path, or "${ATTACHMENT_PATH}<id>/<name>" as a message of this conversation names it`),
-      startLine: z.number().int().positive().optional().describe('1-based starting line number'),
+      path: z.string().min(1).describe(`Workspace-relative or workspace-contained file path, one in the temporary folder of your commands as they name it, or "${ATTACHMENT_PATH}<id>/<name>" as a message of this conversation names it`),
+      startLine: z.number().int().positive().optional().describe('1-based starting line number, or entry of a folder'),
+      startColumn: z.number().int().positive().optional().describe('1-based character of that line to start from, for the rest of a very long line'),
       endLine: z.number().int().positive().optional().describe('1-based inclusive ending line number'),
       pages: z.string().optional().describe('Pages of a PDF, e.g. "12" or "12-30"; all of it without them'),
     }),
@@ -941,46 +990,24 @@ export function createBuiltinCoreTools(options?: {
     async execute(input, ctx) {
       if (input.path.startsWith(ATTACHMENT_PATH)) {
         const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length));
-        return file
-          ? readBytes(input, file.bytes, file.text)
-          : { ok: false, output: '', error: `Nothing with the path "${input.path}" is attached to this conversation.` };
+        if (!file) return { ok: false, output: '', error: `Nothing with the path "${input.path}" is attached to this conversation.` };
+        return 'file' in file ? readLarge(input, file, ctx.signal) : readBytes(input, file.bytes, file.text);
       }
-      const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
-        requireExisting: true,
-        actionLabel: 'read',
-      });
+      const inspected = inspectReadPath(ctx, input.path);
       if (!inspected.ok) {
-        if (inspected.reason === 'directory') {
-          const fullDir = resolveMultiWorkspaceTarget(ctx, input.path).resolvedPath;
-          let entries: string[] = [];
-          try {
-            entries = readdirSync(fullDir).filter((e) => !IGNORE_DIRS.has(e)).sort().slice(0, 50);
-          } catch {
-            entries = [];
-          }
-          return {
-            ok: false,
-            output: '',
-            error: `"${input.path}" is a directory, not a file. Entries (${entries.length}): ${entries.join(', ')}. Use \`glob\` or read a specific file inside it.`,
-          };
+        if (inspected.reason === 'directory' && inspected.folder !== undefined) {
+          const entries = (await readdir(inspected.folder, { withFileTypes: true })).map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).sort();
+          if (entries.length === 0) return { ok: true, output: `[The folder "${input.path}" is empty.]`, summary: `${input.path} (empty)` };
+          const list = showLines(input, linesOfText(entries.join('\n'), rangeOf(input)));
+          return list.ok ? { ...list, output: `[The folder "${input.path}" has ${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}:]\n${list.output}` } : list;
         }
         return { ok: false, output: '', error: inspected.error };
       }
       const full = inspected.fullPath;
       const isNamedMedia = MEDIA_ENDINGS.test(full);
       const textRead = readRegularFileNoFollowBounded(full, isNamedMedia ? MAX_ATTACHMENT_BYTES : MAX_TEXT_READ_BYTES, input.path, 'read');
-      if (!textRead.ok) {
-        return {
-          ok: false,
-          output: '',
-          error: textRead.reason !== 'too-large'
-            ? textRead.error
-            : isNamedMedia
-              ? `Media file exceeds ${MAX_ATTACHMENT_BYTES} byte limit`
-              : `${textRead.error} Use \`grep\` or \`exec\` to inspect slices of very large files.`,
-        };
-      }
-      return readBytes(input, textRead.bytes);
+      if (textRead.ok) return readBytes(input, textRead.bytes);
+      return textRead.reason === 'too-large' ? readLarge(input, { file: full }, ctx.signal) : { ok: false, output: '', error: textRead.error };
     },
   };
 
@@ -1562,6 +1589,7 @@ export function createBuiltinCoreTools(options?: {
       const timeoutMs = input.timeoutMs ?? 60_000;
       const startedAt = Date.now();
       const binds = resolveContainedWorkspaceBinds(ctx, cwd, wsRoots);
+      const folder = sessionState.folderOf(ctx.sessionId);
       let res: Awaited<ReturnType<typeof runContained>>;
       try {
         res = await runContainedFn(resolveShellCommandArgv(input.command), {
@@ -1571,10 +1599,11 @@ export function createBuiltinCoreTools(options?: {
           ...(binds.extraRwBinds.length > 0 ? { extraRwBinds: binds.extraRwBinds } : {}),
           ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
           ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
-          ...(containment.useSandbox ? { sessionFolder: sessionState.folderOf(ctx.sessionId) } : {}),
+          ...(containment.useSandbox ? { sessionFolder: folder } : {}),
           useBubblewrap: containment.useSandbox,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
+          longOutput: { shown: MAX_EXEC_OUTPUT_BYTES, folder: folder ? join(folder, 'tmp') : undefined },
           timeoutMs,
           signal: ctx.signal,
         });
@@ -1591,12 +1620,6 @@ export function createBuiltinCoreTools(options?: {
       }
       const durationMs = Date.now() - startedAt;
       const verbosity: ExecVerbosity = input.verbosity ?? 'standard';
-      // Under count_only/minimal, shape BEFORE head/tail truncation so dropped line counts reflect the full stream.
-      const shapeBeforeCap = verbosity === 'count_only' || verbosity === 'minimal';
-      const cappedOut = shapeBeforeCap ? { text: res.stdout, truncated: false, omittedChars: 0 } : truncateHeadTail(res.stdout, MAX_EXEC_OUTPUT_CHARS);
-      const cappedErr = shapeBeforeCap ? { text: res.stderr, truncated: false, omittedChars: 0 } : truncateHeadTail(res.stderr, MAX_EXEC_OUTPUT_CHARS);
-      const stdoutTruncated = cappedOut.truncated || res.truncated;
-      const stderrTruncated = cappedErr.truncated || res.truncated;
       const sandboxBoundary = res.sandboxBackend ?? (res.sandboxedWithBwrap ? 'bwrap' : 'none');
       const isSandboxed = res.sandboxedWithBwrap || sandboxBoundary !== 'none';
       const containmentWarning =
@@ -1609,10 +1632,10 @@ export function createBuiltinCoreTools(options?: {
           cmd: input.command,
           exit_code: res.exitCode,
           success: res.exitCode === 0 && !res.timedOut && !res.aborted,
-          stdout: cappedOut.text,
-          stderr: cappedErr.text,
-          ...(stdoutTruncated ? { stdout_truncated: true } : {}),
-          ...(stderrTruncated ? { stderr_truncated: true } : {}),
+          stdout: res.stdout,
+          stderr: res.stderr,
+          ...(res.wholeStdout ? { stdout_whole: res.wholeStdout } : {}),
+          ...(res.wholeStderr ? { stderr_whole: res.wholeStderr } : {}),
           duration_ms: durationMs,
           cwd,
           sandboxed: isSandboxed,
@@ -1624,7 +1647,7 @@ export function createBuiltinCoreTools(options?: {
         verbosity,
       );
       const warningBanner = containmentWarning ? `[warning: unconfined host] ${containmentWarning}` : '';
-      const rawRendered =
+      const rendered =
         verbosity === 'verbose'
           ? JSON.stringify(formatted, null, 2)
           : [
@@ -1633,7 +1656,6 @@ export function createBuiltinCoreTools(options?: {
               formatted.stderr ? `[stderr]\n${formatted.stderr}` : '',
               ...(res.newFileNotes ?? []),
             ].filter(Boolean).join('\n');
-      const rendered = shapeBeforeCap ? truncateHeadTail(rawRendered, MAX_EXEC_OUTPUT_CHARS).text : rawRendered;
       if (res.aborted) {
         return {
           ok: false,
@@ -2463,7 +2485,9 @@ export function createBuiltinCoreTools(options?: {
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
         // What the process says it has written has to be there for the next tool.
         carryOverNewFiles();
-        return { ok: true, output: rec.getSnapshotOutput() || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
+        await rec.output.settled();
+        const output = rec.output.text() + rec.begunLines.map((line) => line.toString('utf8')).join('');
+        return { ok: true, output: output || '(no output yet)', summary: rec.exitCode === null ? (rec.stopping ? 'stopping' : 'running') : `exit ${rec.exitCode}` };
       }
       if (input.action === 'stop') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
@@ -2524,14 +2548,10 @@ export function createBuiltinCoreTools(options?: {
         });
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
-        const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir ?? tmpdir();
+        const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
         proc = Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
-          env: buildSanitizedEnv(env, {
-            TMPDIR: effectiveTmpDir,
-            TEMP: effectiveTmpDir,
-            TMP: effectiveTmpDir,
-          }),
+          env: buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
@@ -2550,11 +2570,9 @@ export function createBuiltinCoreTools(options?: {
         throw err;
       }
       const streamAbort = new AbortController();
-      /** The begun line of each stream, kept back so that the two don't cut into each other's lines. */
-      const streamStates: Array<{ pending: string }> = [];
-      const append = (chunkText: string): void => {
-        rec.output = sliceUtf16SafeEnd(rec.output + chunkText, 64 * 1024);
-      };
+      const output = new LongOutput(MAX_BACKGROUND_OUTPUT_BYTES, privateTmpDir === undefined
+        ? undefined
+        : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir });
       const rec: BackgroundProcessRecord = {
         id,
         sessionId: ctx.sessionId,
@@ -2563,50 +2581,28 @@ export function createBuiltinCoreTools(options?: {
         startedAt: Date.now(),
         proc,
         streamAbort,
-        getSnapshotOutput: () => sliceUtf16SafeEnd(rec.output + streamStates.map((st) => st.pending).join(''), 64 * 1024),
-        output: '',
+        output,
+        begunLines: [],
         exitCode: null,
         stopping: false,
         sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
       };
       bgProcesses.set(id, rec);
       activeBgProcessesGlobal.add(rec);
-      const pump = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
-        const reader = stream.getReader();
-        const dec = new TextDecoder();
-        const st = { pending: '' };
-        streamStates.push(st);
-        const flushText = (decoded: string, isFinal: boolean): void => {
-          const text = st.pending + decoded;
-          const lastLine = text.lastIndexOf('\n') + 1;
-          const end = isFinal || text.length - lastLine > 8192 ? text.length : lastLine;
-          st.pending = text.slice(end);
-          if (end > 0) append(text.slice(0, end));
-        };
-        const onAbort = (): void => {
-          void reader.cancel().catch(() => {});
-        };
-        if (streamAbort.signal.aborted) {
-          onAbort();
-          reader.releaseLock();
-          return;
-        }
-        streamAbort.signal.addEventListener('abort', onAbort, { once: true });
-        try {
-          while (!streamAbort.signal.aborted) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (value) {
-              flushText(dec.decode(value, { stream: true }), false);
-            }
-          }
-          flushText(dec.decode(), true);
-        } catch { /* ignore */ } finally {
-          streamAbort.signal.removeEventListener('abort', onAbort);
-          reader.releaseLock();
-        }
+      const pump = async (stream: ReadableStream<Uint8Array>, index: number): Promise<void> => {
+        const begun = (): Buffer => rec.begunLines[index] ?? Buffer.alloc(0);
+        await readPieces(stream, (piece) => {
+          const all = Buffer.concat([begun(), piece]);
+          const lines = all.lastIndexOf('\n') + 1;
+          const end = all.length - lines > 8192 ? wholeCharacters(all) : lines;
+          rec.begunLines[index] = all.subarray(end);
+          return output.add(all.subarray(0, end));
+        }, streamAbort.signal);
+        const last = begun();
+        rec.begunLines[index] = Buffer.alloc(0);
+        await output.add(last);
       };
-      const drainPromise = Promise.allSettled([pump(proc.stdout), pump(proc.stderr)]);
+      const drainPromise = Promise.allSettled([proc.stdout, proc.stderr].map(pump));
       void proc.exited.then(async (code) => {
         // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
         // open cannot hang drainPromise indefinitely and permanently leak the process slot.
@@ -2620,7 +2616,8 @@ export function createBuiltinCoreTools(options?: {
         } finally {
           clearTimeout(drainGraceTimer);
         }
-        if (newFileNotes.length > 0) append(`${newFileNotes.join('\n')}\n`);
+        if (newFileNotes.length > 0) void output.add(Buffer.from(`${newFileNotes.join('\n')}\n`));
+        await output.finish();
         rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);
         if (rec.stopping) {

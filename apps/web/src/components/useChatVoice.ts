@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/speech-language';
-import { transcribeDesktopSpeech } from '../lib/desktop-actions.ts';
+import { splitForSpeech } from '@goodvibes/contracts/speech-parts';
+import { endDesktopSpeech, transcribeDesktopSpeech } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
 import { askForVoices, PIECE_CHARS, speakWithBrowserVoices } from '../lib/voice/browser-voice.ts';
-import { splitForSpeech } from '../lib/voice/speech-parts.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   getStoredWakePhrase,
@@ -22,6 +22,9 @@ interface Reading {
   /** The same notice comes once. */
   readonly say: (notice: string, kind: 'info' | 'error') => void;
 }
+
+/** The desktop app ends a recording by itself after this long. */
+const DESKTOP_RECORDING_SECS = 60;
 
 const noVoiceNotice = (language: string): string => `No voice for ${language} was found, so text in it is not read aloud`;
 
@@ -73,6 +76,8 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   const speechRef = useRef(0);
   const voiceStreamRef = useRef<VoiceStreamClient | null>(null);
   const recordingPendingRef = useRef(false);
+  /** The dictation the desktop app records. */
+  const dictationRef = useRef<object | null>(null);
   const unmountedRef = useRef(false);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
@@ -101,6 +106,10 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   const stopBrowserVoiceResources = (): void => {
     voiceClientGenRef.current += 1;
     recordingPendingRef.current = false;
+    if (dictationRef.current) {
+      dictationRef.current = null;
+      void endDesktopSpeech().catch(() => {});
+    }
     if (recognitionRef.current) {
       recognitionRef.current.onresult = null;
       recognitionRef.current.onerror = null;
@@ -397,9 +406,12 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     if (recording || recordingPendingRef.current) {
       recordingPendingRef.current = false;
       if (voiceCaptureMode === 'desktop') {
-        voiceClientGenRef.current += 1;
+        dictationRef.current = null;
         setRecording(false);
         setVoiceCaptureMode('idle');
+        void endDesktopSpeech().catch((err) => {
+          if (isVoiceCurrent()) notifyRpcErr(err);
+        });
         return;
       }
       if (voiceCaptureMode === 'daemon' && voiceStreamRef.current) {
@@ -504,34 +516,29 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     };
 
     if (isDesktopShell()) {
-      recordingPendingRef.current = true;
+      const dictation = {};
+      dictationRef.current = dictation;
       setVoiceCaptureMode('desktop');
       setRecording(true);
-      void transcribeDesktopSpeech(15, languageRef.current)
-        .then((res) => {
-          if (!isVoiceCurrent()) return;
-          recordingPendingRef.current = false;
+      void transcribeDesktopSpeech(DESKTOP_RECORDING_SECS, languageRef.current).then((res) => {
+        if (!isVoiceCurrent()) return;
+        const endedByItself = dictationRef.current === dictation;
+        if (endedByItself) {
+          dictationRef.current = null;
           setRecording(false);
           setVoiceCaptureMode('idle');
-          if (res?.available) {
-            if (res.text?.trim()) {
-              const phrase = res.text.trim();
-              setComposer((prev) => (prev ? `${prev} ${phrase}` : phrase));
-              onNotify(`Transcribed dictation via ${res.backend}`, 'success');
-            } else {
-              onNotify('No speech detected during desktop dictation', 'info');
-            }
-            return;
-          }
+        }
+        const phrase = res?.text?.trim();
+        if (phrase) {
+          setComposer((prev) => (prev ? `${prev} ${phrase}` : phrase));
+        } else if (res?.available && !res.reason) {
+          onNotify('No speech detected', 'info');
+        } else if (endedByItself && !res?.available) {
           startFallbackVoiceInput();
-        })
-        .catch(() => {
-          if (!isVoiceCurrent()) return;
-          recordingPendingRef.current = false;
-          setRecording(false);
-          setVoiceCaptureMode('idle');
-          startFallbackVoiceInput();
-        });
+        } else {
+          onNotify(res?.reason ?? 'The microphone could not be recorded', 'error');
+        }
+      });
       return;
     }
 
@@ -571,7 +578,10 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       const result = await next;
       if (!isCurrent() || result.interrupted) return [];
       const pieces = [...result.chunks, ...(result.withoutVoice ?? [])].sort((a, b) => a.index - b.index);
-      if (pieces.length === 0) return parts.slice(i);
+      if (pieces.length === 0) {
+        if (result.failure) say(result.failure, 'error');
+        return parts.slice(i);
+      }
       const following = parts[i + 1];
       if (following) next = activeStream.speakText(following, { ...options, follows: activeStream.getSpokenGeneration() });
       for (const [at, piece] of pieces.entries()) {

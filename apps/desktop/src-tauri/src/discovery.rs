@@ -241,6 +241,80 @@ pub fn is_daemon_pid_alive(pid: u32) -> bool {
     }
 }
 
+/// What has the data folder now: a service, also one that is only starting or still ending, or a
+/// command that works on the data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeHolder {
+    /// 0 when it is not known.
+    pub pid: u32,
+    /// "starting", "running" or "ending". A command, or a service older than this, says nothing.
+    pub service: Option<String>,
+}
+
+impl HomeHolder {
+    /// Why nothing happens yet, for the person who waits.
+    pub fn describe(&self) -> String {
+        let which = match self.pid {
+            0 => String::new(),
+            pid => format!(" (process {pid})"),
+        };
+        match self.service.as_deref() {
+            Some("starting") => format!("GoodVibes is starting{which}…"),
+            Some("ending") => {
+                format!("GoodVibes{which} is ending. Waiting until it has stored everything…")
+            }
+            Some(_) => format!(
+                "GoodVibes{which} is running, but has not answered yet. Waiting for it…"
+            ),
+            None => format!(
+                "Another GoodVibes program{which} is at work on the data. Waiting until it is done…"
+            ),
+        }
+    }
+}
+
+/// Whoever has the data folder keeps a lock on `owner.writer.sqlite`, which the system takes back
+/// when that process ends, and says in `owner.json` what it is.
+pub fn home_holder(data_dir: &Path) -> Option<HomeHolder> {
+    let claim = fs::read_to_string(data_dir.join("owner.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let claimed_pid = claim
+        .as_ref()
+        .and_then(|c| c["pid"].as_u64())
+        .and_then(|pid| u32::try_from(pid).ok());
+    #[cfg(unix)]
+    let pid = write_lock_holder(&data_dir.join("owner.writer.sqlite"))?;
+    #[cfg(not(unix))]
+    let pid = claimed_pid.filter(|pid| is_daemon_pid_alive(*pid))?;
+    let service = claim
+        .filter(|_| claimed_pid == Some(pid))
+        .and_then(|c| c["service"].as_str().map(str::to_string));
+    Some(HomeHolder { pid, service })
+}
+
+/// The process that is writing to a SQLite database, 0 when the system does not name it.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // The constants have other types on macOS.
+fn write_lock_holder(path: &Path) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    /// Every writer locks this byte, see https://sqlite.org/fileformat2.html#the_lock_byte_page.
+    const RESERVED_BYTE: libc::off_t = 0x4000_0001;
+    let file = fs::File::open(path).ok()?;
+    // SAFETY: `flock` is plain data, for which all zeros is valid.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    lock.l_start = RESERVED_BYTE;
+    lock.l_len = 1;
+    // SAFETY: the descriptor is open, and `F_GETLK` only writes to the given `flock`.
+    let asked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) };
+    if asked != 0 || lock.l_type == libc::F_UNLCK as libc::c_short {
+        return None;
+    }
+    Some(u32::try_from(lock.l_pid).unwrap_or(0))
+}
+
 /// Read daemon discovery metadata from `<data_dir>/daemon.json`, verifying loopback binding,
 /// live daemon PID ownership/identity, AND strict cross-field `host:port` consistency between
 /// `host`, `port`, `url`, and `ws_url`.

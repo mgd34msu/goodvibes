@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import type { ListPage } from '@goodvibes/contracts';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
 import { allAttempts, attemptsPage, contractsPage } from './pages.ts';
 import {
@@ -827,6 +827,16 @@ export class ContractEngine {
     }).immediate();
   }
 
+  /** What was at work when a backup was made may have been finished since where it comes from: it isn't taken up here. */
+  stopAttemptsOfBackup(isPaused: (sessionId: string) => boolean): void {
+    onceAfterImport(this.db, 'contracts', () => {
+      for (const { id, sessionId } of this.listOpenAttempts()) {
+        if (sessionId !== undefined && isPaused(sessionId)) continue;
+        this.stopAttempt(id, 'It was at work when the backup was made and may have been finished since, so it does not go on by itself. Launch it again if it still has to be done.');
+      }
+    });
+  }
+
   /** Whether the session works on an attempt that has no verdict yet. */
   isAtWork(sessionId: string): boolean {
     return this.listOpenAttempts().some((attempt) => attempt.sessionId === sessionId);
@@ -990,7 +1000,7 @@ export class ContractEngine {
     return verifyWorktreeAttemptArtifactsImpl(this.getVerificationHost(), input);
   }
 
-  verifyAttempt(attemptId: string, opts?: VerifyAttemptOptions): VerifyAttemptResult {
+  verifyAttempt(attemptId: string, opts?: VerifyAttemptOptions): Promise<VerifyAttemptResult> {
     return verifyAttemptImpl(this.getVerificationHost(), attemptId, opts);
   }
 
@@ -1014,8 +1024,7 @@ export class ContractEngine {
   verifyExecutionProof(
     input: Parameters<typeof verifyExecutionProofImpl>[1],
   ): ReturnType<typeof verifyExecutionProofImpl> {
-    this.noteChange(input.contractId);
-    return verifyExecutionProofImpl(this.getVerificationHost(), input);
+    return verifyExecutionProofImpl(this.getVerificationHost(), input).finally(() => this.noteChange(input.contractId));
   }
 
   dispose(): void {

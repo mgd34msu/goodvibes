@@ -545,23 +545,19 @@ describe('Cycle 10 Phase B1 — webhooks, MCP, plugin loader, SSH/peer-links, re
       expect(gatedToolNames).toContain(mcpElicitationGateToolName('demo'));
       expect(gatedToolNames).not.toContain('mcp:demo:elicitation');
 
-      // M14: Start mcp.repin (which blocks during probe tools/list), queue mcp.servers.remove concurrently,
-      // then release probe. Because mcp.repin holds mcpServerLocks['demo'] across reconnect with zero gap,
-      // mcp.repin finishes its reconnect FIRST and then mcp.servers.remove runs AFTER and removes it cleanly
-      // — so the server is NEVER resurrected after remove!
+      // M14: a server that never answers mcp.repin can still be removed, and that repin doesn't bring it back.
       blockNextToolsList = true;
       const repinPromise = callRpc<{ ok: boolean; reconnected: boolean }>(daemon.url, daemon.token, 'mcp.repin', {
         id: 'demo',
         reconnect: true,
       });
       await probeListPromise;
-      const removePromise = callRpc<{ removed: boolean }>(daemon.url, daemon.token, 'mcp.servers.remove', {
+      const removeRes = await callRpc<{ removed: boolean }>(daemon.url, daemon.token, 'mcp.servers.remove', {
         id: 'demo',
       });
+      const repinRes = await repinPromise;
       releaseProbeList();
-
-      const [repinRes, removeRes] = await Promise.all([repinPromise, removePromise]);
-      expect(repinRes.ok).toBe(true);
+      expect(repinRes.ok).toBe(false);
       expect(removeRes.ok).toBe(true);
       expect(removeRes.result?.removed).toBe(true);
 

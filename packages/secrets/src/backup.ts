@@ -33,10 +33,10 @@ import {
 } from './backup-archive.ts';
 import {
   DURABLE_HOME_DIRS, DURABLE_HOME_FILES, isForbiddenHomePath, isKeptDatabase, isStageFolder, LIVE_DATABASES, lookThroughHome,
-  makeLinks, ManifestSchema, unescapeName, wholeFoldersIn, type LeftOut, type Manifest,
+  makeLinks, ManifestSchema, nameInHome, wholeFoldersIn, type HomeContent, type LeftOut, type Manifest,
 } from './backup-content.ts';
 import {
-  CLONE_MODE_HOST_BOUND_TABLES, NOT_TAKEN_OVER_TABLE, sizeOfSnapshot, type PreparedMainDatabase,
+  CLONE_MODE_HOST_BOUND_TABLES, CUT_OFF_BY_BACKUP_SETTING, NOT_TAKEN_OVER_TABLE, sizeOfSnapshot, type PreparedMainDatabase,
 } from './backup-databases.ts';
 import {
   clearBackupLeftovers, dropStageFolder, expectSpace, makeStageFolder, notEnoughSpace, placeForBackup, saidPlainly, writeBackupFile,
@@ -52,6 +52,7 @@ import {
 export {
   clearBackupLeftovers,
   CLONE_MODE_HOST_BOUND_TABLES,
+  CUT_OFF_BY_BACKUP_SETTING,
   DEFAULT_BACKUP_SCRYPT_KEY_LEN,
   DEFAULT_BACKUP_SCRYPT_MAXMEM,
   DEFAULT_BACKUP_SCRYPT_N,
@@ -282,7 +283,10 @@ export class HomeBackup implements HomeBackupContent {
 
   private constructor(
     private readonly options: PrepareHomeBackupOptions,
-    private readonly found: Omit<HomeBackupContent, 'entryCount'> & { readonly entries: readonly ArchiveEntry[]; readonly bytes: number },
+    private readonly found: Omit<HomeBackupContent, 'entryCount'> & Pick<HomeContent, 'escapedPaths'> & {
+      readonly entries: readonly ArchiveEntry[];
+      readonly bytes: number;
+    },
     private readonly partBytes: number | undefined,
   ) {
     this.bytes = found.bytes;
@@ -345,7 +349,8 @@ export class HomeBackup implements HomeBackupContent {
         options.onProgress?.(`Copying ${name}`);
         const target = join(stage, `${i}.db`);
         try {
-          outboxQuarantined += await inThread(['copy', { source, target, isMain: name === 'goodvibes.db', now: createdAt }], signal);
+          const job = { source, target, isMain: name === 'goodvibes.db', isInUse: options.allowWithoutLock === true, now: createdAt };
+          outboxQuarantined += await inThread(['copy', job], signal);
         } catch (err) {
           throw saidPlainly(err, stage);
         }
@@ -375,6 +380,7 @@ export class HomeBackup implements HomeBackupContent {
       leftOut,
       outboxQuarantined,
       createdAt,
+      escapedPaths: manifest.escapedPaths,
       entries: [
         { type: 'data', path: MANIFEST_ENTRY, mode: 0o600, data: Buffer.from(JSON.stringify({ ...manifest, bytes }), 'utf8') },
         { type: 'data', path: VAULT_ENTRY, mode: 0o600, data: vault.data },
@@ -407,7 +413,7 @@ export class HomeBackup implements HomeBackupContent {
       }
     }
     const tar = tarOf(oneByOne(), Math.floor(createdAt / 1000), (path, reason) => {
-      this.notWhole.set(path.replace(/^home\//, ''), reason);
+      this.notWhole.set(nameInHome(path.replace(/^home\//, ''), this.found), reason);
     });
     async function* counted(): AsyncGenerator<Buffer> {
       let done = 0;
@@ -638,7 +644,7 @@ async function unpack(
       if (!entry.path.startsWith('home/')) throw new Error(`Refused unexpected top-level entry in backup archive: "${entry.path}"`);
       const stored = entry.path.slice('home/'.length);
       if (stored.length === 0 || isForbiddenHomePath(stored)) throw new Error(`Refused forbidden home file in backup archive: "${entry.path}"`);
-      const name = process.platform !== 'win32' && manifest.escapedPaths.includes(stored) ? unescapeName(stored) : stored;
+      const name = nameInHome(stored, manifest);
       const path = join(into, ...name.split('/'));
       if (entry.type === 'directory') {
         mkdirSync(path, { recursive: true, mode: 0o700 });

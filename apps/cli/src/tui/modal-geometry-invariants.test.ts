@@ -257,7 +257,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
           stateLabel: 'populated+confirm+notice',
           build: (cols, rows) => buildMcpWorkspaceModal({
             mode: 'browse',
-            servers: Array.from({ length: 12 }, (_, i) => ({ id: `srv-日本語-${i}`, transport: 'stdio', scope: 'project', status: i % 2 === 0 ? 'connected' : 'error', toolCount: i * 3, target: `node srv-${i}.js` })),
+            servers: Array.from({ length: 12 }, (_, i) => ({ id: `srv-日本語-${i}`, transport: 'stdio', scope: 'project', status: i % 2 === 0 ? 'connected' : 'offline', toolCount: i * 3, target: `node srv-${i}.js` })),
             query: '日本語',
             selectedIndex: 0,
             confirmRemoveId: 'srv-日本語-0',
@@ -465,11 +465,12 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
     {
       name: 'sessions',
       states: [
-        { stateLabel: 'empty', build: (cols, rows) => buildSessionPickerModal({ sessions: [], activeSessionId: 's1', query: '', selectedIndex: 0, cols, rows }) },
+        { stateLabel: 'empty', build: (cols, rows) => buildSessionPickerModal({ sessions: [], count: '0 sessions', activeSessionId: 's1', query: '', selectedIndex: 0, cols, rows }) },
         {
           stateLabel: 'populated+query',
           build: (cols, rows) => buildSessionPickerModal({
             sessions: Array.from({ length: 18 }, (_, i) => ({ id: `s${i}`, title: `Session 日本語 🚀 ${i}`, driverId: 'native', model: 'claude-sonnet-4', status: 'idle', branchName: 'main', messageCount: i * 2 })),
+            count: '18 sessions',
             activeSessionId: 's1',
             query: '日本語',
             selectedIndex: 0,

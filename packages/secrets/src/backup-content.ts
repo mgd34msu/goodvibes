@@ -1,6 +1,6 @@
 /*
- * What of a home folder is in a backup: the databases, the files and folders GoodVibes keeps for the user, and the home
- * folders of the commands that plugins and hook packs run. What is left out on purpose is named with its reason.
+ * What of a home folder is in a backup: the databases, the files and folders GoodVibes keeps for the user, and the folders
+ * that agents, plugins and other programs work in. What is left out on purpose is named with its reason.
  */
 import {
   copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, symlinkSync, type Stats,
@@ -19,25 +19,41 @@ export const DURABLE_HOME_FILES: readonly string[] = [
   'context-window-overrides.json', 'plugin-trust.json', 'plugin-skill-bundles.json',
   'headless-intake-journal.json', 'bookmarks.json', 'cli-history.json', 'worktree-folds.json', 'keybindings.json',
   'hosts.json', 'managed-policy.json', 'acp-accounts.json', 'program-models.json', 'usage-view.json', 'plugin-builds.json',
+  'credential-pool.json', 'opencode-mcp-servers.json', 'desktop-hosts.json', 'window-state.json',
 ];
 
 /** The home folders of the commands that plugins and hook packs run. */
 const PLUGIN_HOMES = 'plugin-homes';
+/** The folders that conversations and contracts have of a project for themselves. What is not committed is nowhere else. */
+const WORKTREES = 'worktrees';
+/** The profiles of the agent's browser, with the sign-ins. */
+const BROWSER = 'browser';
+/** The profiles of the accounts of other programs, where they are in the home folder. */
+const PROGRAM_PROFILES: readonly string[] = ['profiles', 'providers'];
 const CODE_INDEXES = 'code-indexes';
 
+/** What programs work in. They make links as they like, and have folders that they fill again. */
+const WORKED_IN: readonly string[] = [PLUGIN_HOMES, WORKTREES, BROWSER, ...PROGRAM_PROFILES, 'ssh-workspace'];
+
+/** What is attached to conversations: a folder for each, and one for the pictures and PDFs that tools gave the model. */
+const ATTACHMENTS = 'attachments';
+const SEEN = 'seen';
+/** The files of mails that were looked at since the service started. */
+const MAIL = 'mail';
+
 export const DURABLE_HOME_DIRS: readonly string[] = [
-  'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', PLUGIN_HOMES,
+  'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', 'opened-files', 'models', ATTACHMENTS,
+  ...WORKED_IN,
 ];
 
 /** What a version that was undone has left beside a database, with what the version now has no place for. */
 export const isKeptDatabase = (name: string): boolean => /^(?:goodvibes|decisions|usage)\.db\.from-[\w.-]+$/.test(name);
 
-/** The folder of the pictures and PDFs that tools gave the model, each once, and beside it one for every conversation. */
-const ATTACHMENTS = 'attachments';
-const SEEN = 'seen';
+/** What a repair has put aside: a damaged database as it was, with what could not be read of it. */
+const isDamagedDatabase = (name: string): boolean => /^(?:goodvibes|decisions|usage)\.db\.corrupt\.[\w.-]+$/.test(name);
 
 const FORBIDDEN_TOP_LEVEL_NAMES: ReadonlySet<string> = new Set([
-  'daemon.json', 'lifecycle.json', 'locks', 'cache', 'worktrees', 'backups', ...HOME_REPLACEMENT_NAMES,
+  'daemon.json', 'lifecycle.json', 'locks', 'cache', 'backups', ...HOME_REPLACEMENT_NAMES,
 ]);
 
 /** What no backup holds, whoever has made it: it belongs to the installation that runs, or to its key. */
@@ -47,20 +63,21 @@ export function isForbiddenHomePath(path: string): boolean {
 }
 
 const MADE_AGAIN = 'GoodVibes makes it again';
+const FETCHED_AGAIN = 'GoodVibes fetches it again';
+const IS_CACHE = 'it is a cache';
+const HOLDS_LOGS = 'it only holds logs';
 const LEFT_OUT_AT_THE_TOP: ReadonlyMap<string, string> = new Map([
-  ['cache', MADE_AGAIN],
+  ['cache', FETCHED_AGAIN],
   [CODE_INDEXES, MADE_AGAIN],
-  ['opened-files', MADE_AGAIN],
   ['backups', 'a backup does not hold other ones'],
-  ['worktrees', 'the working folders belong to their projects'],
-  ['browser', "the profiles of the agent's browser belong to this computer"],
-  ['plugin-logs', 'it only holds the logs of plugins'],
-  ['session-tmp', 'it only holds temporary files'],
+  ['plugin-logs', HOLDS_LOGS],
+  ['logs', HOLDS_LOGS],
+  ['temp', 'it only holds what conversations have in /tmp'],
 ]);
 
 /** Belongs to the installation that runs, not to what the user has. The keys and passwords are in the backup another way. */
 const isOfThisInstallation = (name: string): boolean =>
-  /^(?:owner\.|secrets\.|daemon\.json$|lifecycle\.json$|locks$|tmp$|runtime$)/i.test(name)
+  /^(?:owner\.|secrets\.|daemon\.json$|lifecycle\.json$|locks$|tmp$|runtime$|desktop-instance\.sock$|\.salvage-staging-)/i.test(name)
   || /-(?:wal|shm|journal)$/.test(name)
   || /\.tmp(?:$|[.-])/.test(name)
   || HOME_REPLACEMENT_NAMES.includes(name)
@@ -77,12 +94,35 @@ export const processOfStage = (name: string): number | undefined => {
 
 /** What programs fill again by themselves. */
 const CACHE_NAMES: ReadonlySet<string> = new Set(['.cache', '__pycache__']);
+/** The same in a home folder. */
 const CACHES: ReadonlySet<string> = new Set([
   'Library/Caches', '.npm/_cacache', '.yarn/cache', '.yarn/berry/cache', '.bun/install/cache', '.cargo/registry/cache',
   '.gradle/caches', 'go/pkg/mod/cache',
 ]);
+/** In a profile of Chromium they are called `Cache`, `Code Cache`, `GPUCache`, `CacheStorage` and so on. */
+const BROWSER_CACHE = /^profiles\/[^/]+\/.*cache(?:storage)?$/i;
+/** What a browser has only while it runs. With the lock of another computer it would not start. */
+const OF_RUNNING_BROWSER = /^(?:Singleton(?:Lock|Cookie|Socket)|DevToolsActivePort)$/;
 /** Programs mark a folder as a cache with this file, see https://bford.info/cachedir/. */
 const CACHE_TAG = 'CACHEDIR.TAG';
+/** What a project needs of others. Python marks such a folder with a file. */
+const INSTALLED = 'node_modules';
+const PYTHON_TAG = 'pyvenv.cfg';
+const FILLED_AGAIN = 'package managers fill it again';
+
+/** Why a folder that a program works in stays out, if it does. `inTop` is its path without the folder that links stay in. */
+function whyNotWholeFolder(path: string, inTop: string): string | undefined {
+  const [top = ''] = path.split('/', 1);
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  if (CACHE_NAMES.has(name) || (top === PLUGIN_HOMES && CACHES.has(inTop)) || (top === BROWSER && BROWSER_CACHE.test(inTop))) return IS_CACHE;
+  if (top === WORKTREES && name === INSTALLED) return FILLED_AGAIN;
+  if (path === 'profiles/antigravity/program') return 'GoodVibes can fetch this program again';
+  return undefined;
+}
+
+/** What was cut off while it was written: a file of a mail, or one of a conversation. */
+const isUnfinished = (path: string): boolean => /^opened-files\/[^/]+\/[0-9a-f]{8}-[0-9a-f-]{27}\.part$/.test(path)
+  || /^attachments\/[^/]+\/(?:unfinished-.*|seen-[0-9a-f]+\.new)$/s.test(path);
 
 const LeftOutSchema = z.object({
   path: z.string(),
@@ -113,9 +153,20 @@ export const ManifestSchema = z.object({
 });
 export type Manifest = z.infer<typeof ManifestSchema>;
 
+/** 4.4.0 and older take no backup with a folder `worktrees`, so it has another name in the archive. */
+const WORKTREES_IN_ARCHIVE = 'worktrees-from-backup';
+const renamed = (path: string, from: string, to: string): string =>
+  (path === from || path.startsWith(`${from}/`) ? `${to}${path.slice(from.length)}` : path);
+
 /** Older versions take no backup that has a name with a backslash. */
 const escapeName = (path: string): string => path.replaceAll('%', '%25').replaceAll('\\', '%5C');
-export const unescapeName = (path: string): string => path.replaceAll('%5C', '\\').replaceAll('%25', '%');
+const unescapeName = (path: string): string => path.replaceAll('%5C', '\\').replaceAll('%25', '%');
+
+/** What a file of an archive is called in the home folder. */
+export function nameInHome(stored: string, { escapedPaths }: Pick<HomeContent, 'escapedPaths'>): string {
+  const name = process.platform !== 'win32' && escapedPaths.includes(stored) ? unescapeName(stored) : stored;
+  return renamed(name, WORKTREES_IN_ARCHIVE, WORKTREES);
+}
 
 export interface HomeContent {
   readonly databases: readonly string[];
@@ -145,6 +196,8 @@ class Content implements HomeContent {
   readonly escapedPaths: string[] = [];
   readonly leftOut: LeftOut[] = [];
   bytes = 0;
+  /** Of the files that have more names than one: the same picture can be in more conversations than one. */
+  private readonly firstNames = new Map<string, string>();
 
   constructor(private readonly home: string) {}
 
@@ -153,13 +206,23 @@ class Content implements HomeContent {
   }
 
   private nameInArchive(path: string, bytes: number): string {
-    const name = path.includes('\\') ? escapeName(path) : path;
-    if (name !== path) this.escapedPaths.push(name);
+    const plain = renamed(path, WORKTREES, WORKTREES_IN_ARCHIVE);
+    const name = plain.includes('\\') ? escapeName(plain) : plain;
+    if (name !== plain) this.escapedPaths.push(name);
     this.bytes += roomForEntry(`home/${name}`, bytes);
     return `home/${validateAndNormalizeTarPath(name, false)}`;
   }
 
   file(path: string, there: Stats, folder: string): void {
+    if (there.nlink > 1 && path.startsWith(`${ATTACHMENTS}/`)) {
+      const id = `${there.dev}:${there.ino}`;
+      const as = this.firstNames.get(id);
+      if (as !== undefined) {
+        this.sameFiles.push({ path, as });
+        return;
+      }
+      this.firstNames.set(id, path);
+    }
     this.entries.push({ type: 'file', path: this.nameInArchive(path, there.size), mode: modeOf(there), file: join(this.home, ...path.split('/')), folder });
     this.files.push(path);
   }
@@ -169,7 +232,7 @@ class Content implements HomeContent {
     this.bytes += roomForEntry(path, Buffer.byteLength(target));
   }
 
-  /** A link comes along when it stays in the folder. A plugin's commands may have made any link in their home folder. */
+  /** A link comes along when it stays in the folder. Programs may have made any link where they work. */
   private addLink(path: string, link: string, top: string, mayLeadOut: boolean): void {
     const target = readlinkSync(link);
     const lexical = resolve(dirname(link), target);
@@ -185,11 +248,13 @@ class Content implements HomeContent {
     else this.link(path, isAbsolute(target) && isInside(lexical, top) ? relative(dirname(link), lexical) || '.' : target);
   }
 
-  /** Everything in a folder. `top` is the one that links may not lead out of; `isPluginHome` when programs write to it. */
-  async folder(path: string, top: string, isPluginHome: boolean): Promise<void> {
+  /** Everything in a folder. `top` is the one that links may not lead out of; `isWorkedIn` when programs write to it. */
+  async folder(path: string, top: string, isWorkedIn: boolean): Promise<void> {
     await othersFirst();
     const at = join(this.home, ...path.split('/'));
     const inTop = relative(top, at).split(sep).join('/');
+    const why = isWorkedIn ? whyNotWholeFolder(path, inTop) : undefined;
+    if (why !== undefined) return this.leave(path, why);
     let names: string[];
     try {
       names = readdirSync(at).sort();
@@ -197,7 +262,8 @@ class Content implements HomeContent {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') this.leave(path, whyUnreadable(err));
       return;
     }
-    if (isPluginHome && inTop !== '' && names.includes(CACHE_TAG)) return this.leave(path, 'it is a cache');
+    if (isWorkedIn && inTop !== '' && names.includes(CACHE_TAG)) return this.leave(path, IS_CACHE);
+    if (path.startsWith(`${WORKTREES}/`) && names.includes(PYTHON_TAG)) return this.leave(path, FILLED_AGAIN);
     if (names.length === 0) this.entries.push({ type: 'directory', path: this.nameInArchive(path, 0), mode: 0o700 });
     for (const name of names) {
       const childPath = `${path}/${name}`;
@@ -206,47 +272,32 @@ class Content implements HomeContent {
       if (!there) {
         // Either it has just been deleted, or its name isn't text.
         if (name.includes('\uFFFD')) this.leave(childPath, 'its name is not text');
-      } else if (isPluginHome && (CACHE_NAMES.has(name) || CACHES.has(inTop === '' ? name : `${inTop}/${name}`))) {
-        this.leave(childPath, 'it is a cache');
       } else if (/\.gvbackup$/i.test(name)) {
         this.leave(childPath, 'a backup does not hold other ones');
+      } else if (isUnfinished(childPath)) {
+        this.leave(childPath, 'it was cut off before it was whole');
+      } else if (path.startsWith(`${BROWSER}/`) && OF_RUNNING_BROWSER.test(name)) {
+        // The next browser makes its own.
       } else if (there.isDirectory()) {
-        await this.folder(childPath, top, isPluginHome);
+        await this.folder(childPath, top, isWorkedIn);
       } else if (there.isFile()) {
         this.file(childPath, there, top);
       } else if (there.isSymbolicLink()) {
-        this.addLink(childPath, child, top, isPluginHome);
+        this.addLink(childPath, child, top, isWorkedIn);
       } else {
         this.leave(childPath, 'it is neither a file nor a folder');
       }
     }
   }
 
-  /** The pictures and PDFs that conversations still need, each once. */
-  seenFiles(): void {
-    const all = join(this.home, ATTACHMENTS);
-    const first = new Map<string, string>();
-    let isMore = false;
-    for (const folder of readdirSync(all, { withFileTypes: true }).filter((entry) => entry.isDirectory()).sort((a, b) => Number(b.name === SEEN) - Number(a.name === SEEN))) {
-      for (const name of readdirSync(join(all, folder.name)).sort()) {
-        if (folder.name !== SEEN && (!name.startsWith('seen-') || name.endsWith('.new'))) {
-          isMore = true;
-          continue;
-        }
-        const path = `${ATTACHMENTS}/${folder.name}/${name}`;
-        const there = lstatSync(join(all, folder.name, name), { throwIfNoEntry: false });
-        if (!there?.isFile()) continue;
-        const id = `${there.dev}:${there.ino}`;
-        const as = first.get(id);
-        if (as !== undefined) {
-          this.sameFiles.push({ path, as });
-          continue;
-        }
-        first.set(id, path);
-        this.file(path, there, join(all, folder.name));
-      }
+  /** The folders of the conversations, after the one of the pictures and PDFs that they share. */
+  async attachments(): Promise<void> {
+    const folders = readdirSync(join(this.home, ATTACHMENTS), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map(({ name }) => name);
+    for (const name of folders.sort((a, b) => Number(b === SEEN) - Number(a === SEEN))) {
+      const path = `${ATTACHMENTS}/${name}`;
+      if (name === MAIL) this.leave(path, FETCHED_AGAIN);
+      else await this.folder(path, join(this.home, ATTACHMENTS, name), false);
     }
-    if (isMore) this.leave(`${ATTACHMENTS}, apart from ${SEEN}`, MADE_AGAIN);
   }
 }
 
@@ -255,10 +306,11 @@ export async function lookThroughHome(home: string, withCodeIndexes: boolean): P
   const content = new Content(home);
   for (const name of readdirSync(home).sort()) {
     const there = lstatSync(join(home, name), { throwIfNoEntry: false });
-    if (!there || (isOfThisInstallation(name) && !isKeptDatabase(name))) continue;
-    const isWantedFolder = DURABLE_HOME_DIRS.includes(name) || name === ATTACHMENTS || (withCodeIndexes && name === CODE_INDEXES);
+    const isPutAside = isKeptDatabase(name) || isDamagedDatabase(name);
+    if (!there || (isOfThisInstallation(name) && !isPutAside)) continue;
+    const isWantedFolder = DURABLE_HOME_DIRS.includes(name) || (withCodeIndexes && name === CODE_INDEXES);
     const isDatabase = LIVE_DATABASES.some((database) => database === name);
-    const isWantedFile = isDatabase || DURABLE_HOME_FILES.includes(name) || isKeptDatabase(name);
+    const isWantedFile = isDatabase || DURABLE_HOME_FILES.includes(name) || isPutAside;
     if ((isWantedFolder || isWantedFile) && there.isSymbolicLink()) {
       if (isDatabase) throw new Error(`"${join(home, name)}" is a link. A backup needs the database itself there.`);
       content.leave(name, `it is a link to "${readlinkSync(join(home, name))}", which is somewhere else`);
@@ -270,7 +322,7 @@ export async function lookThroughHome(home: string, withCodeIndexes: boolean): P
         ?? (/\.gvbackup$/i.test(name) ? LEFT_OUT_AT_THE_TOP.get('backups')!
           : /\.db\.rollback-backup/.test(name) ? 'it is a copy from before the last update' : 'GoodVibes does not know it'));
     } else if (name === ATTACHMENTS) {
-      content.seenFiles();
+      await content.attachments();
     } else if (name === CODE_INDEXES) {
       for (const entry of readdirSync(join(home, name), { withFileTypes: true }).filter((there) => there.isFile())) {
         const path = `${name}/${entry.name}`;
@@ -282,17 +334,21 @@ export async function lookThroughHome(home: string, withCodeIndexes: boolean): P
         if (entry.isDirectory()) await content.folder(`${name}/${entry.name}`, realpathSync(join(home, name, entry.name)), true);
       }
     } else {
-      await content.folder(name, join(home, name), false);
+      await content.folder(name, join(home, name), WORKED_IN.includes(name));
     }
   }
   return content;
 }
 
-const WHOLE_FOLDERS: readonly RegExp[] = [/^plugin-homes\/[^/]+$/, /^skills\/[^/]+$/, /^ecosystem\/[^/]+\/[^/]+$/];
+const WHOLE_FOLDERS: readonly RegExp[] = [
+  /^(?:plugin-homes|skills|worktrees)\/[^/]+$/,
+  /^(?:ecosystem|browser|profiles|providers)\/[^/]+\/[^/]+$/,
+];
 
 /**
  * The folders of a prepared import that take the place of the ones there with everything in them: the home folder of a
- * plugin, a plugin, a skill. A mix of two versions of one would neither work nor match what the user has trusted.
+ * plugin, a plugin, a skill, a worktree, a profile of a program. A mix of two versions of one would neither work nor match
+ * what the user has trusted.
  */
 export function wholeFoldersIn(stagedHomeDir: string): readonly string[] {
   const found: string[] = [];
@@ -333,7 +389,7 @@ export function makeLinks(stagedHomeDir: string, { links, sameFiles }: Pick<Mani
     if (!DURABLE_HOME_DIRS.includes(top) || rest.length === 0 || (top === PLUGIN_HOMES && rest.length < 2)) throw new Error(`Refused a link outside of the folders that can have one: "${path}"`);
     const link = placeOf(path);
     mkdirSync(dirname(link), { recursive: true, mode: 0o700 });
-    return { link, target, folder: top === PLUGIN_HOMES ? undefined : join(root, top) };
+    return { link, target, folder: WORKED_IN.includes(top) ? undefined : join(root, top) };
   });
   for (const { link, target, folder } of wanted) {
     if (realpathSync(dirname(link)) !== dirname(link)) throw new Error(`Refused a link behind another one: "${link}"`);

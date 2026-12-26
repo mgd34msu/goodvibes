@@ -21,6 +21,7 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
+import { removeTreeSync } from './fs-safety.ts';
 import { GIT_COMMAND_FOLDER, GitFolderCopy, writeGitCommand, type GitCommand } from './git-command.ts';
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
@@ -113,7 +114,8 @@ function isMountPoint(path: string): boolean {
   const st = lstatOrNull(path);
   if (st === null) return false;
   const mode = st.mode & 0o7777;
-  return st.isDirectory() ? mode === MOUNT_POINT_MODE.folder : st.isFile() && st.size === 0 && mode === MOUNT_POINT_MODE.file;
+  // The helper opens the one of a file for writing now and then, for which it may be written to for a moment.
+  return st.isDirectory() ? mode === MOUNT_POINT_MODE.folder : st.isFile() && st.size === 0 && (mode & ~0o200) === MOUNT_POINT_MODE.file;
 }
 
 /** The permissions of a folder, or null if it doesn't exist. It is an error if nothing can be put into it. */
@@ -194,7 +196,7 @@ function moveToFreeName(from: string, folder: string, name: string, st: Stats): 
     const part = join(folder, freeNameBeside(folder, `.${name}`));
     cpSync(from, part, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
     renameSync(part, target);
-    rmSync(from, { recursive: true });
+    removeTreeSync(from);
   }
 }
 
@@ -255,6 +257,8 @@ const firstPart = (rel: string): string => rel.split('/')[0] ?? rel;
 export interface StandInPlace {
   readonly target: string;
   readonly seenAt: string;
+  /** Whether it is a folder of the project: see `WatchedFolder`. */
+  readonly isInProject: boolean;
 }
 
 /** When a folder last changed, as the helper reads it. */
@@ -279,6 +283,7 @@ export class StandInFolders {
   private readonly lastLook = new Map<string, { readonly mtimeMs: number; readonly at: number }>();
   /** Where the command sees each folder. */
   private readonly seenAt = new Map<string, string>();
+  private readonly inProject = new Set<string>();
   /** The mount points of each folder, and which of them are folders. They stay for the next command: making them takes longest. */
   private readonly points = new Map<string, Map<string, boolean>>();
   /** When each real folder last changed before its entries were read. */
@@ -328,7 +333,7 @@ export class StandInFolders {
     return null;
   }
 
-  private addFolder({ target, seenAt }: StandInPlace): void {
+  private addFolder({ target, seenAt, isInProject }: StandInPlace): void {
     try {
       const path = join(this.dir, String(this.folders.length));
       const mode = modeIfWritable(target);
@@ -337,6 +342,7 @@ export class StandInFolders {
       this.folders.push({ path, target, bound: [], covered: [], links: {}, hidden: [] });
       this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
+      if (isInProject) this.inProject.add(path);
       this.points.set(path, new Map());
     } catch {
       // Not writable.
@@ -474,6 +480,7 @@ export class StandInFolders {
       seenAt: this.seenAt.get(path) ?? target,
       target,
       standIn: { path, changed: this.readAt.get(path) ?? '' },
+      isInProject: this.inProject.has(path),
       never: [...new Set([...covered, ...hidden.map(firstPart), HELPER_NAME])],
     }));
   }
@@ -679,13 +686,13 @@ export class StandInFolders {
         continue;
       }
       this.removePart(folder);
-      rmSync(join(folder.path, HELPER_NAME), { recursive: true, force: true });
+      removeTreeSync(join(folder.path, HELPER_NAME));
       const kept = new Set(folder.covered);
       for (const rel of folder.hidden) {
         const entry = protectedEntry(folder.path, rel);
         if (!entry) continue;
         try {
-          rmSync(entry, { recursive: true });
+          removeTreeSync(entry);
           notes.push(`${join(folder.target, rel)} is protected and was not saved.`);
         } catch {
           kept.add(firstPart(rel));
@@ -767,7 +774,7 @@ export class StandInFolders {
   /** Removes the folders, except for what could not be carried over: the next start tries that again. */
   private remove(): void {
     for (const settings of this.gitSettings) settings.remove();
-    rmSync(join(this.dir, GIT_COMMAND_FOLDER), { recursive: true, force: true });
+    removeTreeSync(join(this.dir, GIT_COMMAND_FOLDER));
     for (const folder of this.folders) {
       this.clearMountPoints(folder);
       try {
@@ -819,7 +826,7 @@ export class StandInFolders {
         if (!/^[^-]+-[^-]/.test(id) || isProcessRunning(id)) continue;
         const dir = join(root, id);
         if (id.endsWith(`-${GATES}`)) {
-          rmSync(dir, { recursive: true, force: true });
+          removeTreeSync(dir);
           continue;
         }
         if (isInUse(dir)) {

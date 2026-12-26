@@ -1,7 +1,8 @@
+import type { GoodVibesRpcCallOptions } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
 
 export interface VoiceRpcCaller {
-  call<T = unknown>(method: string, params?: unknown, options?: { readonly timeoutMs?: number | undefined }): Promise<T>;
+  call<T = unknown>(method: string, params?: unknown, options?: Pick<GoodVibesRpcCallOptions, 'signal' | 'isShown'>): Promise<T>;
 }
 
 export type VoiceCaptureBackend = 'pw-record' | 'parecord' | 'arecord' | 'ffmpeg' | 'sox';
@@ -69,6 +70,8 @@ export interface VoiceSpokenFinishResult {
   readonly chunks: readonly VoiceSpokenChunk[];
   /** Pieces the speech service failed at. Daemons up to 4.3.0 don't say. */
   readonly failedChunks?: number | undefined;
+  /** Why it failed. Not given when there is no speech service at all. */
+  readonly failure?: string | undefined;
   /** Pieces in a language no speech service has a voice for. Daemons up to 4.4.0 don't say. */
   readonly withoutVoice?: readonly VoiceUnspokenPiece[] | undefined;
 }
@@ -103,11 +106,13 @@ export interface VoiceSpeakResult {
   readonly withoutVoice?: readonly VoiceUnspokenPiece[] | undefined;
   readonly interrupted: boolean;
   readonly sessionId?: string | undefined;
+  /** Why the speech service that is set up did not speak. */
+  readonly failure?: string | undefined;
 }
 
 const MAX_SPOKEN_PUSH_CHARS = 4096;
-/** A speech service needs seconds for each sentence, and the sound has to come over the line. */
-const SPEECH_TIMEOUT_MS = 2 * 60_000;
+/** The chat shows that a message is being read aloud, with a button that stops it. */
+const SPOKEN_CALL = { isShown: true };
 
 function isCaptureUnavailableError(err: unknown): boolean {
   if (isRpcNotFound(err)) return true;
@@ -139,6 +144,8 @@ export class VoiceStreamClient {
   private activeSpokenSessionId: string | null = null;
   private spokenChunkCount = 0;
   private spokenGeneration = 0;
+  /** Stops a text that is spoken in one request. */
+  private batch: AbortController | null = null;
   private disposed = false;
 
   constructor(
@@ -411,10 +418,7 @@ export class VoiceStreamClient {
     for (let offset = 0; offset < delta.length; offset += MAX_SPOKEN_PUSH_CHARS) {
       if (this.disposed || this.activeSpokenSessionId !== sessionId) break;
       const slice = delta.slice(offset, offset + MAX_SPOKEN_PUSH_CHARS);
-      const res = await this.client.call<{ queuedChunks?: number }>('voice.spoken.push', {
-        sessionId,
-        delta: slice,
-      }, { timeoutMs: SPEECH_TIMEOUT_MS });
+      const res = await this.client.call<{ queuedChunks?: number }>('voice.spoken.push', { sessionId, delta: slice }, SPOKEN_CALL);
       totalQueued += res.queuedChunks ?? 0;
     }
     this.spokenChunkCount += totalQueued;
@@ -425,7 +429,7 @@ export class VoiceStreamClient {
     const sessionId = this.activeSpokenSessionId;
     if (!sessionId) return null;
     try {
-      const res = await this.client.call<VoiceSpokenFinishResult>('voice.spoken.finish', { sessionId }, { timeoutMs: SPEECH_TIMEOUT_MS });
+      const res = await this.client.call<VoiceSpokenFinishResult>('voice.spoken.finish', { sessionId }, SPOKEN_CALL);
       this.spokenChunkCount = res.chunks.length;
       if (this.activeSpokenSessionId === sessionId) {
         this.activeSpokenSessionId = null;
@@ -447,6 +451,7 @@ export class VoiceStreamClient {
    */
   async bargeInSpoken(): Promise<boolean> {
     this.spokenGeneration += 1;
+    this.batch?.abort();
     this.hooks?.onStopLocalPlayback?.();
     const sessionId = this.activeSpokenSessionId;
     this.activeSpokenSessionId = null;
@@ -487,6 +492,7 @@ export class VoiceStreamClient {
 
     let shouldFallbackToBatch = false;
     let startedSessionId: string | null = null;
+    let failure: string | undefined;
     try {
       const sessionId = await this.startSpoken(options, gen);
       if (this.disposed || this.spokenGeneration !== gen) {
@@ -513,6 +519,9 @@ export class VoiceStreamClient {
           sessionId: finished.id,
         };
       }
+      failure = finished?.failure;
+      // A service that spoke nothing at all has said why.
+      if (failure !== undefined && finished?.chunks.length === 0) return { mode: 'browser', chunks: [], interrupted: false, failure };
       shouldFallbackToBatch = true;
     } catch (err) {
       if (startedSessionId && (this.activeSpokenSessionId === startedSessionId || this.spokenGeneration === gen)) {
@@ -534,13 +543,15 @@ export class VoiceStreamClient {
     }
 
     if (shouldFallbackToBatch && !this.disposed && this.spokenGeneration === gen) {
+      const batch = new AbortController();
+      this.batch = batch;
       try {
         const res = await this.client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
           text: trimmed,
           ...(options?.provider ? { provider: options.provider } : {}),
           ...(options?.voice ? { voice: options.voice } : {}),
           ...(options?.language ? { language: options.language } : {}),
-        }, { timeoutMs: SPEECH_TIMEOUT_MS });
+        }, { ...SPOKEN_CALL, signal: batch.signal });
         if (this.disposed || this.spokenGeneration !== gen) {
           return { mode: 'batch', chunks: [], interrupted: true };
         }
@@ -564,7 +575,7 @@ export class VoiceStreamClient {
       }
     }
 
-    return { mode: 'browser', chunks: [], interrupted: this.disposed || this.spokenGeneration !== gen };
+    return { mode: 'browser', chunks: [], interrupted: this.disposed || this.spokenGeneration !== gen, failure };
   }
 
   dispose(): void {

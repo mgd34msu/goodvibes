@@ -1,5 +1,5 @@
 import type { MessagingChannel } from '@goodvibes/client-runtime';
-import type { ScheduleList } from '@goodvibes/contracts';
+import type { ListedHook, ScheduleList } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
 import { buildTuiShortcutSections, type GeneratedShortcutSection } from '../modal-key-contexts.ts';
@@ -407,6 +407,9 @@ export interface ResourceInspectorItem {
   /** Not an entry, but the way to make one. */
   readonly isNew?: boolean | undefined;
   readonly schedule?: ScheduleList['schedules'][number] | undefined;
+  readonly hook?: ListedHook | undefined;
+  /** Not an entry, but a hook that runs right now. */
+  readonly isRunning?: boolean | undefined;
   readonly detailLines: readonly string[];
 }
 
@@ -512,7 +515,7 @@ function buildOpenItem(item: ResourceInspectorItem, view: ResourceInspectorView,
 export function buildResourceInspectorModal(input: ResourceInspectorView): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const filtered = input.shown ?? filterInspectorItems(input.items, input.query);
-  const entries = filtered.filter((item) => !item.isSearch && !item.isNew).length;
+  const entries = filtered.filter((item) => !item.isSearch && !item.isNew && !item.isRunning).length;
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
   if (focused && input.readFrom !== undefined) return buildOpenItem(focused, input, input.readFrom);
@@ -530,7 +533,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
 
   const hints: KitHint[] = [
     ['↑↓', 'move'],
-    ...(focused?.isSearch ? [['⏎', 'search'] as KitHint] : focused?.isNew ? [['⏎', 'choose'] as KitHint] : [
+    ...(focused?.isSearch ? [['⏎', 'search'] as KitHint] : focused?.isNew || focused?.isRunning ? [['⏎', 'choose'] as KitHint] : [
       ...(input.primaryHint ? [['⏎', input.primaryHint] as KitHint] : []),
       ...(focused ? [[input.primaryHint ? '→' : '⏎', 'open'] as KitHint] : []),
       ...(input.deleteHint ? [['ctrl+d', input.deleteHint] as KitHint] : []),

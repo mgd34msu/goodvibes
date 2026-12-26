@@ -1,5 +1,7 @@
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
+import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import { discoverRepoLayout } from './hardening.ts';
 import { findGitRepoRoot, type VcsContainmentOptions } from './index.ts';
 
 /** A folder a session works in that lies in a repository. */
@@ -26,18 +28,18 @@ function isInside(folder: string, path: string): boolean {
 /**
  * The folders of a session that lie in a repository, in the given order. A folder inside another one of the same
  * repository is left out: the outer one covers it. These are what checkpoints stand for and all a rewind may touch,
- * also where the repository is larger than the folder. `onFailed` hears of those whose repository can't be opened.
+ * also where the repository is larger than the folder. `onFailed` hears of those whose repository can't be read. Every
+ * reply asks this first, so Git isn't started for it: what it has to say of a repository comes with the checkpoint.
  */
-export async function resolveSessionGitFolders(
+export function resolveSessionGitFolders(
   dirs: readonly string[],
-  containment?: VcsContainmentOptions,
   onFailed?: (dir: string, error: unknown) => void,
-): Promise<readonly SessionGitFolder[]> {
+): readonly SessionGitFolder[] {
   const found: SessionGitFolder[] = [];
   for (const dir of dirs) {
     try {
-      const root = await findGitRepoRoot(dir, containment);
-      if (root) found.push({ dir, path: canonical(dir), repoRoot: canonical(root) });
+      const root = dir.trim() ? discoverRepoLayout(dir).worktreeRoot : undefined;
+      if (root !== undefined && existsSync(dir)) found.push({ dir, path: canonical(dir), repoRoot: assertSafeWorkspaceDir(root, 'git repository root') });
     } catch (err) {
       onFailed?.(dir, err);
     }

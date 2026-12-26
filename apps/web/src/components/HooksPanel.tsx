@@ -1,0 +1,218 @@
+/** The hooks the user has set up, with the time each may take, and those that run right now. */
+import { useEffect, useRef, useState } from 'react';
+import { Trash2 } from 'lucide-react';
+import { followRunningHooks, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  EMPTY_HOOK,
+  HOOK_ACTIONS,
+  HOOK_RUNNERS,
+  HOOK_STAGES,
+  HOOK_TIMEOUT_HELP,
+  hookEndText,
+  hookTimeoutOf,
+  newHookOf,
+  runningHookText,
+  takesTime,
+  type HookDraft,
+  type ListedHook,
+  type RunningHook,
+} from '@goodvibes/contracts/hook-runs';
+import { isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { ConfirmDialog } from './Overlays.tsx';
+
+/** The hooks that run right now, those of plugins too, each with a way to stop it. Nothing while there is none. */
+export function RunningHooks({ client, isConnected, onNotify }: {
+  readonly client: GoodVibesClient | null;
+  readonly isConnected: boolean;
+  readonly onNotify: Notify;
+}) {
+  const [hooks, setHooks] = useState<readonly RunningHook[]>([]);
+  const [now, setNow] = useState(Date.now);
+  const { run, tellError } = useClientCalls(client, onNotify, () => setHooks([]));
+
+  useEffect(() => {
+    if (!client || !isConnected) return;
+    return followRunningHooks(client, (method, params) => client.call(method, params), {
+      onHooks: (next) => {
+        setNow(Date.now());
+        setHooks(next);
+      },
+      onProblem: tellError,
+    });
+  }, [client, isConnected]);
+  const isAnyRunning = hooks.length > 0;
+  useEffect(() => {
+    if (!isAnyRunning) return;
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [isAnyRunning]);
+
+  if (!isAnyRunning) return null;
+  return (
+    <div className="gv-card">
+      <strong>Running now ({hooks.length})</strong>
+      {hooks.map((hook) => (
+        <div key={hook.id} className="gv-row-between">
+          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+            <strong>{hook.name}</strong>
+            <div className="gv-muted" style={{ fontSize: 12 }}>{runningHookText(hook, now)}</div>
+          </div>
+          <button type="button" className="gv-btn" aria-label={`Stop hook ${hook.name}`} onClick={() => void run((c) => c.call('hooks.stop', { id: hook.id }))}>
+            Stop
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The time a hook may take, and a field to change it. */
+function HookEnd({ hook: { name, timeout: before }, onSet }: {
+  readonly hook: ListedHook;
+  /** False when the service did not take it. */
+  readonly onSet: (timeout: number | null) => Promise<boolean>;
+}) {
+  const [typed, setTyped] = useState<string>();
+  if (typed === undefined) {
+    return (
+      <div className="gv-muted" style={{ fontSize: 12 }}>
+        It {hookEndText(before)}.{' '}
+        <button type="button" className="gv-btn" aria-label={`Change when ${name} is ended`} onClick={() => setTyped(String(before ?? ''))}>Change</button>
+      </div>
+    );
+  }
+  const timeout = hookTimeoutOf(typed);
+  const save = async (): Promise<void> => {
+    if (timeout !== undefined && await onSet(timeout)) setTyped(undefined);
+  };
+  return (
+    <form className="gv-row-wrap" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+      <input className="gv-input" style={{ width: 90 }} inputMode="decimal" autoFocus aria-label={`Seconds after which ${name} is ended`} value={typed} onChange={(e) => setTyped(e.target.value)} />
+      <button type="submit" className="gv-btn gv-btn-accent" disabled={timeout === undefined}>Save</button>
+      <button type="button" className="gv-btn" onClick={() => setTyped(undefined)}>Cancel</button>
+      <span className="gv-muted" style={{ fontSize: 12 }}>{HOOK_TIMEOUT_HELP}</span>
+    </form>
+  );
+}
+
+function NewHook({ onMake }: {
+  /** False when the service did not take it, and what is filled in stays then. */
+  readonly onMake: (input: Record<string, unknown>) => Promise<boolean>;
+}) {
+  const [draft, setDraft] = useState(EMPTY_HOOK);
+  const change = (part: Partial<HookDraft>): void => setDraft((before) => ({ ...before, ...part }));
+  const { input } = newHookOf(draft);
+  const make = async (): Promise<void> => {
+    if (input && await onMake(input)) change({ name: '', message: '', command: '', url: '', timeout: '' });
+  };
+
+  return (
+    <div className="gv-card">
+      <strong>Register Lifecycle Hook</strong>
+      <input className="gv-input" placeholder="Hook name" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
+      <div className="gv-row">
+        <select aria-label="Hook stage" className="gv-select" value={draft.stage} onChange={(e) => change({ stage: e.target.value })}>
+          {HOOK_STAGES.map((stage) => <option key={stage} value={stage}>{stage}</option>)}
+        </select>
+        <select aria-label="Hook action" className="gv-select" value={draft.action} onChange={(e) => change({ action: e.target.value })}>
+          {HOOK_ACTIONS.map((action) => <option key={action} value={action}>{action}</option>)}
+        </select>
+        <select aria-label="Hook runner type" className="gv-select" value={draft.runner} onChange={(e) => change({ runner: e.target.value as HookDraft['runner'] })}>
+          {Object.entries(HOOK_RUNNERS).map(([runner, label]) => <option key={runner} value={runner}>{label}</option>)}
+        </select>
+      </div>
+      <input className="gv-input" placeholder="Tool pattern (* or exec)" value={draft.toolPattern} onChange={(e) => change({ toolPattern: e.target.value })} />
+      {draft.runner === 'command' && (
+        <input className="gv-input gv-mono" aria-label="Hook runner command" placeholder="Shell command to execute (e.g. ./scripts/check-hook.sh)" value={draft.command} onChange={(e) => change({ command: e.target.value })} />
+      )}
+      {draft.runner === 'http' && (
+        <input className="gv-input gv-mono" aria-label="Hook runner HTTP URL" placeholder="Webhook URL (https://hooks.example.com/policy)" value={draft.url} onChange={(e) => change({ url: e.target.value })} />
+      )}
+      <input className="gv-input" placeholder="Hook message" value={draft.message} onChange={(e) => change({ message: e.target.value })} />
+      {takesTime(draft) && (
+        <>
+          <input className="gv-input" inputMode="decimal" aria-label="Seconds after which the hook is ended" placeholder="Seconds after which it is ended (optional)" value={draft.timeout} onChange={(e) => change({ timeout: e.target.value })} />
+          <div className={hookTimeoutOf(draft.timeout) === undefined ? 'gv-text-danger' : 'gv-muted'} style={{ fontSize: 12 }}>{HOOK_TIMEOUT_HELP}</div>
+        </>
+      )}
+      <button type="button" className="gv-btn gv-btn-accent" disabled={!input} onClick={() => void make()}>
+        Register Hook
+      </button>
+    </div>
+  );
+}
+
+export function HooksPanel({ client, isConnected, onNotify, onModuleOff }: {
+  readonly client: GoodVibesClient | null;
+  readonly isConnected: boolean;
+  readonly onNotify: Notify;
+  /** The part of the service that this page needs is turned off. */
+  readonly onModuleOff: () => void;
+}) {
+  const [hooks, setHooks] = useState<readonly ListedHook[]>([]);
+  const [removing, setRemoving] = useState<ListedHook>();
+  const { run } = useClientCalls(client, onNotify, () => {
+    setHooks([]);
+    setRemoving(undefined);
+  });
+  const reads = useRef(0);
+  const load = async (): Promise<void> => {
+    const read = ++reads.current;
+    await run(
+      (c) => c.call<{ rules: readonly ListedHook[] }>('hooks.list', {}).catch((err: unknown) => {
+        if (isRpcNotFound(err)) return undefined;
+        throw err;
+      }),
+      (answer) => {
+        if (read !== reads.current) return;
+        if (answer) setHooks(answer.rules);
+        else onModuleOff();
+      },
+    );
+  };
+  useEffect(() => {
+    if (isConnected) void load();
+  }, [client, isConnected]);
+
+  return (
+    <div className="gv-dest-grid">
+      <NewHook
+        onMake={(input) => run((c) => c.call('hooks.register', input), async () => {
+          await load();
+          onNotify('Registered lifecycle hook', 'success');
+        })}
+      />
+      <div className="gv-card">
+        <strong>Lifecycle Hooks ({hooks.length})</strong>
+        {hooks.map((h) => (
+          <div key={h.id} className="gv-row-between">
+            <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+              <strong>{h.name}</strong> · <code>{h.stage}</code> · <code>{h.toolPattern}</code> → <span className="gv-pill">{h.action}</span>
+              {h.runner && <span className="gv-pill" style={{ marginLeft: 4 }}>{h.runner}</span>}
+              <div className="gv-muted" style={{ fontSize: 12 }}>{h.message}</div>
+              {takesTime(h) && <HookEnd hook={h} onSet={(timeout) => run((c) => c.call('hooks.update', { id: h.id, timeout }), load)} />}
+            </div>
+            <button type="button" className="gv-icon-btn" aria-label={`Remove hook ${h.name}`} onClick={() => setRemoving(h)}>
+              <Trash2 size={13} />
+            </button>
+          </div>
+        ))}
+      </div>
+      <ConfirmDialog
+        open={removing !== undefined}
+        title={removing?.action === 'deny' ? 'Remove Security Deny Hook?' : 'Remove Lifecycle Hook?'}
+        message={!removing ? '' : removing.action === 'deny'
+          ? `Permanently remove active "${removing.stage}" DENY security hook "${removing.name}" matching "${removing.toolPattern}"? Tools previously blocked by this rule will no longer be denied.`
+          : `Permanently remove "${removing.stage}" lifecycle hook "${removing.name}" (${removing.action} on "${removing.toolPattern}")?`}
+        confirmLabel="Remove Hook"
+        danger
+        onCancel={() => setRemoving(undefined)}
+        onConfirm={() => {
+          setRemoving(undefined);
+          if (removing) void run((c) => c.call('hooks.remove', { id: removing.id }), load);
+        }}
+      />
+    </div>
+  );
+}

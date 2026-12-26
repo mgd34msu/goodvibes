@@ -375,6 +375,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
           connection: 'connected',
           cursor: 1,
           sessions: [sess1],
+          loadedSessions: { 'sess-1': true },
           messagesBySession: {
             'sess-1': [
               { id: 'm1', sessionId: 'sess-1', role: 'user', content: 'hi', createdAt: 1, updatedAt: 1, deliveryState: 'sent' },

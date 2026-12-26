@@ -1,4 +1,5 @@
 export * from './salvage.ts';
+export { chatsInOrder, type ChatSearch, type FoundText, type FoundTexts } from './chat-search.ts';
 export {
   buildFts5MatchQuery,
   EventSink,
@@ -13,6 +14,7 @@ export {
   type ExternalProtocolRunRecord,
   type ExternalProtocolRunStatus,
   type OutboxEffectInput,
+  type OutboxPage,
   type OutboxReplayClass,
   type CutOffTurn,
   type OutboxRow,
@@ -34,7 +36,9 @@ export {
   type SwitchSessionBranchResult,
 } from './session-tree-and-durable.ts';
 export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
+export { ChangeNotice } from './change-notice.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
+export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
 export {
   addModelMessages,
   changeModelMessages,
@@ -90,15 +94,12 @@ export {
   type EventRetentionPolicy,
 } from './event-retention.ts';
 export {
-  DEFAULT_READ_WORKER_TIMEOUT_MS,
   isFts5StructuralCorruptionError,
+  quickCheck,
   SqliteReadWorkerClient,
   SqliteReadWorkerClosedError,
-  SqliteReadWorkerResetError,
-  SqliteReadWorkerTimeoutError,
   type ReadWorkerRequest,
   type ReadWorkerResponse,
-  type SqliteReadWorkerOptions,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
 export {
@@ -106,6 +107,7 @@ export {
   detectFilesystemTypeForPath,
   HomeLockBusyError,
   HomeLockUnavailableError,
+  homeHolder,
   isWalUnsafeFilesystem,
   parseProcMountInfo,
   type AcquireHomeLockOptions,
@@ -113,6 +115,7 @@ export {
   type HeldHomeLock,
   type HomeOwnerClaim,
   type MountInfoEntry,
+  type ServiceState,
 } from './home-lock.ts';
 export {
   SessionEngine,

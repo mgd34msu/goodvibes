@@ -23,6 +23,7 @@ import {
   chooseProgramModel,
   createInitialClientState,
   elsewhereLine,
+  GoodVibesRpcError,
   isStopping,
   newIdempotencyKey,
   secretPromptIn,
@@ -33,6 +34,7 @@ import {
 import {
   acpSelection,
   DRIVER_IDS,
+  fileSizeText,
   PROGRAM_NAMES,
   type ApprovalRecord,
   type ApprovalAnswer,
@@ -47,6 +49,8 @@ import {
 } from '@goodvibes/contracts';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
 import { shownMessage } from '@goodvibes/contracts/own-turn';
+import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
+import { costText, type Cost } from '@goodvibes/contracts/usage';
 import {
   APPROVAL_HOTKEY_GRACE_MS,
   createRafVisibilityScheduler,
@@ -85,8 +89,9 @@ import {
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { endSending, useDraft, type DraftFile } from '../lib/drafts.ts';
+import { dropArrived, endSending, forgetUnanswered, keyOfSending, useDraft, type DraftFile } from '../lib/drafts.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
+import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
 import {
@@ -96,7 +101,7 @@ import {
   useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
+import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import {
   loadPersistedTurnFailures,
@@ -151,6 +156,11 @@ const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
 );
 
+const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
+  estimated: 'The cost is worked out from the tokens at the prices of the providers’ APIs.',
+  incomplete: 'Some of its tokens have no known price, so they are missing in the cost.',
+};
+
 /** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
 const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
   message.attachments?.some((file) => file.dataLeftOut) ? client.wholeMessage(message) : message;
@@ -198,19 +208,6 @@ export async function retryFailedTurn(params: {
       : {}),
   }, { idempotencyKey: newIdempotencyKey() });
   return true;
-}
-
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? result.slice(comma + 1) : '');
-    };
-    reader.readAsDataURL(file);
-  });
 }
 
 function driverBadge({ installed, authenticated, signInUnknown }: DriverStatusRecord): string {
@@ -359,6 +356,10 @@ export function ChatView(props: {
   const draft = useDraft(activeSessionId, hostId);
   const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments } = draft;
   const isSending = draft.sending !== undefined && draft.sending.client === client;
+  const onTheWay = isSending ? draft.onTheWay : undefined;
+  useEffect(() => {
+    if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued });
+  }, [activeSessionId, isLoading, messages, queued]);
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -980,23 +981,8 @@ export function ChatView(props: {
 
   const ingestFiles = async (fileList: FileList | File[]): Promise<void> => {
     const next: DraftFile[] = [];
-    const maxBytes = 8 * 1024 * 1024;
-    const maxTotalBytes = 10 * 1024 * 1024;
-    let totalBytes = attachments.reduce((sum, a) => sum + a.sizeBytes, 0);
-    const skipped = new Map<string, string[]>();
-    const skip = (file: File, reason: string): void => {
-      skipped.set(reason, [...(skipped.get(reason) ?? []), file.name]);
-    };
+    const unread: string[] = [];
     for (const file of Array.from(fileList)) {
-      if (file.size > maxBytes) {
-        skip(file, 'larger than 8 MB');
-        continue;
-      }
-      if (totalBytes + file.size > maxTotalBytes) {
-        skip(file, 'one message takes 10 MB of files');
-        continue;
-      }
-      totalBytes += file.size;
       const lowerName = file.name.toLowerCase();
       const docMime = file.type === 'application/pdf' || lowerName.endsWith('.pdf')
         ? 'application/pdf'
@@ -1007,21 +993,31 @@ export function ChatView(props: {
             : lowerName.endsWith('.pptx')
               ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
               : '';
-      const dataBase64 = await readFileAsBase64(file).catch(() => undefined);
-      if (dataBase64 === undefined) {
-        skip(file, 'could not be read');
-        continue;
-      }
-      next.push({
+      const about = {
         id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         name: file.name,
         mimeType: docMime || file.type || 'text/plain',
         sizeBytes: file.size,
-        dataBase64,
-      });
+      };
+      if (!standsInMessage(file.size, [...attachments, ...next])) {
+        // So that it is here when the message goes out.
+        void import('../lib/large-files.ts').catch(() => {});
+        next.push({ ...about, content: file });
+        continue;
+      }
+      const dataBase64 = await blobAsBase64(file, file.name).catch(() => undefined);
+      if (dataBase64 === undefined) unread.push(file.name);
+      else next.push({ ...about, dataBase64 });
     }
     if (next.length > 0) setAttachments((prev) => [...prev, ...next]);
-    for (const [reason, names] of skipped) onNotify(`Skipped ${names.join(', ')}: ${reason}`, 'error');
+    if (unread.length > 0) onNotify(`Skipped ${unread.join(', ')}: could not be read`, 'error');
+  };
+
+  const removeAttachment = (file: DraftFile): void => {
+    setAttachments((prev) => prev.filter((a) => a.id !== file.id));
+    if (file.content === undefined || !client || !activeSessionId) return;
+    // What was sent of it before a stop goes too.
+    void import('../lib/large-files.ts').then(({ dropLargeFile }) => dropLargeFile(client, activeSessionId, file)).catch(() => {});
   };
 
   const handleSend = async (steer = false): Promise<void> => {
@@ -1063,11 +1059,24 @@ export function ChatView(props: {
       const sid = await onEnsureSession();
       if (!sid || !isCurrent()) return;
       const isSteer = steer && isTurnActive;
-      await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
-        sessionId: sid,
-        content: raw || `Attached ${sending.files.map((file) => file.name).join(', ')}`,
-        ...(sending.files.length > 0 ? { attachments: sending.files } : {}),
-      }, { idempotencyKey: newIdempotencyKey() });
+      const files = sending.files.some((file) => file.content)
+        ? await (await import('../lib/large-files.ts')).sendFilesOf(reqClient, sid, sending)
+        : sending.files;
+      if (!files) return;
+      const content = raw || `Attached ${files.map((file) => file.name).join(', ')}`;
+      const there = sid !== activeSessionId ? { messages: [], queued: [] } : isLoading ? undefined : { messages, queued };
+      try {
+        await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
+          sessionId: sid,
+          content,
+          ...(files.length > 0 ? { attachments: files } : {}),
+        }, { idempotencyKey: there ? keyOfSending(sid, content, sending, there) : newIdempotencyKey() });
+        forgetUnanswered(sid);
+      } catch (err) {
+        const isRefused = isStepUpCancelledError(err) || (err instanceof GoodVibesRpcError && err.code !== undefined);
+        if (isRefused) forgetUnanswered(sid);
+        throw err;
+      }
       done = 'message';
       if (isSteer && isCurrent()) onNotify('Steered active turn', 'info');
     } catch (err) {
@@ -2000,7 +2009,7 @@ export function ChatView(props: {
         </section>
       )}
 
-      <footer className="gv-composer-wrap">
+      <footer ref={keepNoticesAbove} className="gv-composer-wrap">
         <WakeBanner
           state={wakeState}
           detail={wakeDetail}
@@ -2074,12 +2083,22 @@ export function ChatView(props: {
                     type="button"
                     className="gv-icon-btn"
                     aria-label={`Remove ${att.name}`}
-                    onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                    // While the files are on their way, Stop is what ends it.
+                    disabled={onTheWay !== undefined}
+                    onClick={() => removeAttachment(att)}
                   >
                     <X size={11} />
                   </button>
                 </span>
               ))}
+              {onTheWay && (
+                <span className="gv-pill gv-attach-chip">
+                  Sending {Math.floor((onTheWay.sentBytes / onTheWay.totalBytes) * 100)}% of {fileSizeText(onTheWay.totalBytes)}
+                  <button type="button" className="gv-icon-btn" aria-label="Stop sending the files" title="Stop. The message stays here." onClick={onTheWay.stop}>
+                    <Square size={11} />
+                  </button>
+                </span>
+              )}
             </div>
           )}
 
@@ -2273,9 +2292,9 @@ export function ChatView(props: {
                 </button>
               )}
               {lastUsage && (
-                <span className="gv-pill" title="Latest turn token & cost usage">
+                <span className="gv-pill" title={`Latest turn token & cost usage${lastUsage.costIs ? `. ${COST_NOTES[lastUsage.costIs]}` : ''}`}>
                   {lastUsage.inputTokens.toLocaleString()}in/{lastUsage.outputTokens.toLocaleString()}out
-                  {lastUsage.costUsd !== undefined ? ` · $${lastUsage.costUsd.toFixed(4)}` : ''}
+                  {lastUsage.costUsd !== undefined ? ` · ${costText(lastUsage)}` : ''}
                 </span>
               )}
               {client && activeSessionId && !isNewChat && connection === 'connected' && (

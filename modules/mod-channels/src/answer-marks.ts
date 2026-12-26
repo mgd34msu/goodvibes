@@ -18,6 +18,7 @@ const SEEN = { slack: 'eyes', discord: '👀' } as const;
 const SLACK_CLAIM = 'goodvibes_answers';
 /** Discord sends no notification for such a message. */
 const SILENT_FLAG = 1 << 12;
+const NTFY_ANSWERS = 'answers-';
 /** ntfy may take a moment until it lists what it was sent. */
 const NTFY_LOOKS = 10;
 const NTFY_LOOK_MS = 500;
@@ -34,6 +35,26 @@ const SlackHistorySchema = z.object({
 const NtfyMessageSchema = z.object({ id: z.string(), tags: z.array(z.string()).optional() });
 
 const signature = ({ name, nodeId }: AnsweringMachine): string => `${name} answers this. (${nodeId.slice(-8)})`;
+
+/** Whether GoodVibes wrote this only to say who answers. */
+export function isSignature(text: string): boolean {
+  return / answers this\. \([^()\s]{1,8}\)$/.test(text);
+}
+
+/** Whether a Slack message carries the mark of this account. */
+export function isMarkedInSlack(reactions: readonly { readonly name: string; readonly users?: readonly string[] | undefined }[] = [], userId: string): boolean {
+  return reactions.some(({ name, users }) => name === SEEN.slack && users?.includes(userId) === true);
+}
+
+export function isMarkedInDiscord(message: unknown): boolean {
+  const { reactions = [] } = ReactedSchema.safeParse(message).data ?? {};
+  return reactions.some(({ me, emoji }) => me && emoji.name === SEEN.discord);
+}
+
+/** The message that this one on ntfy is the mark of. */
+export function markedOnNtfy(tags: readonly string[]): string | undefined {
+  return tags.find((tag) => tag.startsWith(NTFY_ANSWERS))?.slice(NTFY_ANSWERS.length);
+}
 
 /**
  * Slack takes the same reaction only once. Where the app must not react, each machine writes a short message that names
@@ -77,8 +98,7 @@ export async function markInDiscord(call: ServiceCall, token: string, channelId:
   if (marker.content !== signature(me)) return false;
   const remove = (): Promise<Response> => call('DELETE', `${messages}/${marker.id}`, { headers: { authorization } });
   const found = await call('GET', `${messages}/${messageId}`, { headers: { authorization } });
-  const { reactions = [] } = ReactedSchema.safeParse(await found.json()).data ?? {};
-  if (reactions.some(({ me: isMine, emoji }) => isMine && emoji.name === SEEN.discord)) {
+  if (isMarkedInDiscord(await found.json())) {
     await remove();
     return false;
   }
@@ -101,7 +121,7 @@ export async function markOnNtfy(
 ): Promise<boolean> {
   const authorization: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
   const own = `gv${createHash('sha256').update(`goodvibes-answers-v1\0${topicUrl}`).digest('hex').slice(0, 32)}`;
-  const about = `answers-${message.id}`;
+  const about = `${NTFY_ANSWERS}${message.id}`;
   for (const topic of [new URL(own, topicUrl).toString(), topicUrl.replace(/\/$/, '')]) {
     const said = await call('POST', topic, {
       headers: { ...authorization, 'content-type': 'text/plain; charset=utf-8', 'x-tags': `${NTFY_SELF_TAG},${about}`, 'x-priority': '1' },

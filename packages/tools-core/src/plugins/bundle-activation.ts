@@ -27,14 +27,17 @@ import {
   capturePluginDirectorySnapshot,
   checkMinRuntimeVersion,
   DEFAULT_PLUGIN_RUNTIME_VERSION,
+  hasSnapshotFile,
   MAX_MANIFEST_BYTES,
   PluginTierRefusalError,
   PluginTrustStore,
   readRegularFileNoFollow,
+  readSnapshotFile,
   resolveEffectiveRuntimeTrustTier,
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
+import { hookTimeout } from './validators.ts';
 
 export { PLUGIN_HOOK_STAGES, type PluginHookStage };
 
@@ -521,6 +524,8 @@ export interface ActivatedHookPackEntry {
   readonly prompt?: string | undefined;
   readonly match?: Readonly<Record<string, unknown>> | undefined;
   readonly command?: string | undefined;
+  /** When its command is ended. Without it, the command runs to its end. */
+  readonly timeoutMs?: number | undefined;
   readonly raw: Readonly<Record<string, unknown>>;
 }
 
@@ -677,17 +682,9 @@ function readConfinedTextFile(rootReal: string, relPath: string): string {
 }
 
 function readVerifiedSnapshotText(snapshot: CapturedPluginDirectorySnapshot, relPath: string): string {
-  if (Object.hasOwn(snapshot.fileContents, relPath)) {
-    return snapshot.fileContents[relPath]!.toString('utf8');
-  }
-  if (Object.hasOwn(snapshot.files, relPath)) {
-    throw new Error(`Bundle file "${relPath}" exceeds ${MAX_BUNDLE_DOC_BYTES} byte limit.`);
-  }
-  throw new Error(`Bundle file "${relPath}" is missing from verified snapshot.`);
-}
-
-function hasVerifiedSnapshotFile(snapshot: CapturedPluginDirectorySnapshot, relPath: string): boolean {
-  return Object.hasOwn(snapshot.fileContents, relPath) || Object.hasOwn(snapshot.files, relPath);
+  const bytes = readSnapshotFile(snapshot, relPath, MAX_BUNDLE_DOC_BYTES);
+  if (!bytes) throw new Error(`Bundle file "${relPath}" is missing from verified snapshot.`);
+  return bytes.toString('utf8');
 }
 
 function parseMarkdownFrontmatter(raw: string): {
@@ -777,7 +774,7 @@ export function parseSkillBundleFromDir(
   const readDoc = (relPath: string): string =>
     verifiedSnapshot ? readVerifiedSnapshotText(verifiedSnapshot, relPath) : readConfinedTextFile(rootReal, relPath);
   const hasDoc = (relPath: string): boolean =>
-    verifiedSnapshot ? hasVerifiedSnapshotFile(verifiedSnapshot, relPath) : existsSync(join(rootReal, relPath));
+    verifiedSnapshot ? hasSnapshotFile(verifiedSnapshot, relPath) : existsSync(join(rootReal, relPath));
   const entries: ActivatedSkillEntry[] = [];
 
   const mdPaths: string[] = [];
@@ -886,7 +883,7 @@ export function parseHookPackBundleFromDir(
   const readDoc = (relPath: string): string =>
     verifiedSnapshot ? readVerifiedSnapshotText(verifiedSnapshot, relPath) : readConfinedTextFile(rootReal, relPath);
   const hasDoc = (relPath: string): boolean =>
-    verifiedSnapshot ? hasVerifiedSnapshotFile(verifiedSnapshot, relPath) : existsSync(join(rootReal, relPath));
+    verifiedSnapshot ? hasSnapshotFile(verifiedSnapshot, relPath) : existsSync(join(rootReal, relPath));
   let rawHooks: unknown;
 
   if (hasDoc('hooks.json')) {
@@ -998,6 +995,7 @@ export function parseHookPackBundleFromDir(
       ...(prompt !== undefined ? { prompt } : {}),
       ...(match !== undefined ? { match } : {}),
       ...(command !== undefined ? { command } : {}),
+      ...hookTimeout(rec['timeoutMs']),
       raw: rec,
     });
   }
@@ -1017,7 +1015,7 @@ export function parsePolicyPackBundleFromDir(
   const readDoc = (relPath: string): string =>
     verifiedSnapshot ? readVerifiedSnapshotText(verifiedSnapshot, relPath) : readConfinedTextFile(rootReal, relPath);
   const hasDoc = (relPath: string): boolean =>
-    verifiedSnapshot ? hasVerifiedSnapshotFile(verifiedSnapshot, relPath) : existsSync(join(rootReal, relPath));
+    verifiedSnapshot ? hasSnapshotFile(verifiedSnapshot, relPath) : existsSync(join(rootReal, relPath));
   let policyObj: Record<string, unknown> | undefined;
 
   if (hasDoc('policy.json')) {
@@ -1069,7 +1067,7 @@ function bundleMapKey(kind: NonPluginBundleKind, id: string): string {
 function readBundleManifestFromSnapshot(
   snapshot: CapturedPluginDirectorySnapshot,
 ): { readonly ok: true; readonly manifest: BundleManifestV1; readonly raw: Record<string, unknown> } | { readonly ok: false; readonly reason: string } {
-  if (!hasVerifiedSnapshotFile(snapshot, 'goodvibes-bundle.json')) {
+  if (!hasSnapshotFile(snapshot, 'goodvibes-bundle.json')) {
     return { ok: false, reason: 'Missing goodvibes-bundle.json in installed bundle directory.' };
   }
   const bytes = snapshot.fileContents['goodvibes-bundle.json'];

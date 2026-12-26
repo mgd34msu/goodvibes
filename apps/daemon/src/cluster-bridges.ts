@@ -36,7 +36,7 @@ import type {
 import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
-import { SharedMessages } from './cluster-messages.ts';
+import { SharedMessages, type ChatSharer } from './cluster-messages.ts';
 import { JobsElsewhere, newAgentMessageId, RESULT_TO_COME, tellMayStillFinish, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
@@ -183,6 +183,7 @@ export type ClusterBridgeDaemonPort = Pick<
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
   readonly pausedFleetSessions: ReadonlySet<string>;
   readonly cutOffWork: Pick<CutOffWork, 'hasStarted' | 'goOnWithJob'>;
+  readonly sharedChats?: ChatSharer | undefined;
 };
 
 function toClusterManagedPolicy(daemon: Pick<DaemonContext, 'managedPolicy'>): ClusterManagedPolicy | null {
@@ -701,9 +702,6 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       level?.autonomyLevel
         ?? (level?.permissionMode ? permissionModeToAutonomyLevel(level.permissionMode) : daemon.sink.getAutonomyLevel()),
     );
-    const depth = (req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0) + 1;
-    daemon.markDelegatedChild(child.id, depth);
-
     const jobId = `cjob_${randomUUID().slice(0, 12)}`;
     const ownerNodeId = clusterService.group.nodeId;
     const lease = jobLeaseManager.claimJob({
@@ -728,6 +726,9 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       askedAt: 0,
       ...(run ? { onEnd: run.onEnd } : {}),
     };
+    // Only one that begins takes the place of an agent.
+    const depth = (req.parentSessionId ? (daemon.delegationDepth.get(req.parentSessionId) ?? 0) : 0) + 1;
+    daemon.markDelegatedChild(child.id, depth);
     jobsElsewhere.begin(agent, req.title, req.parentSessionId ? `session:${req.parentSessionId}` : undefined);
 
     const claimFrame: JobClaimFrame = {
@@ -1047,7 +1048,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     worksElsewhere: (sessionId) => jobsElsewhere?.has(sessionId) === true,
     answerFor: (parentSessionId, sessionId, content) => {
       if (tellMayStillFinish(getDaemon(), parentSessionId, sessionId)) return `${content}\n\n${RESULT_TO_COME}`;
-      jobs?.elsewhere.noteAnswered(parentSessionId);
+      jobs?.elsewhere.noteAnswered(parentSessionId, sessionId);
       return content;
     },
     stopElsewhere: (sessionId) => jobsElsewhere?.stop(sessionId) === true,

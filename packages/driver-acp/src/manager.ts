@@ -105,6 +105,8 @@ export interface AcpSubagentTaskRequest {
 export class AcpManager {
   private readonly activeSessions = new Map<string, DriverSession>();
   private readonly startingPromises = new Map<string, Promise<void>>();
+  /** Ends the agents that are starting. */
+  private startsStop = new AbortController();
   private stopGeneration = 0;
 
   constructor(private readonly driverDefaults?: Omit<AcpDriverOptions, 'command' | 'runnerCeiling'>) {}
@@ -121,6 +123,7 @@ export class AcpManager {
       settleStart = r;
     });
     this.startingPromises.set(req.sessionId, startDone);
+    const startSignal = AbortSignal.any([req.signal, this.startsStop.signal]);
     let session: DriverSession | undefined;
     try {
       const gen = this.stopGeneration;
@@ -212,12 +215,16 @@ export class AcpManager {
           : {}),
         model: req.model,
         turnInputParty: effectiveTurnInputParty,
+        startSignal,
       });
       if (req.signal.aborted || this.stopGeneration !== gen) {
         await session.stop().catch(() => {});
         return { content: '', cancelled: true };
       }
       this.activeSessions.set(req.sessionId, session);
+    } catch (err) {
+      if (startSignal.aborted) return { content: '', cancelled: true };
+      throw err;
     } finally {
       if (this.startingPromises.get(req.sessionId) === startDone) {
         this.startingPromises.delete(req.sessionId);
@@ -240,6 +247,8 @@ export class AcpManager {
       const sessions = [...this.activeSessions.values()];
       this.activeSessions.clear();
       const inflightStarts = [...this.startingPromises.values()];
+      this.startsStop.abort();
+      this.startsStop = new AbortController();
       await Promise.all([
         ...sessions.map((s) => s.stop().catch(() => {})),
         ...inflightStarts.map((p) => p.catch(() => {})),
@@ -259,6 +268,7 @@ export interface HostedAcpSessionEntry {
 export class AcpHostService {
   private readonly sessions = new Map<string, HostedAcpSessionEntry>();
   private readonly startingPromises = new Map<string, Promise<void>>();
+  private readonly startStops = new Map<string, AbortController>();
   private readonly stoppingPromises = new Map<string, Promise<void>>();
   private stopGeneration = 0;
   private readonly sessionStopGenerations = new Map<string, number>();
@@ -308,31 +318,30 @@ export class AcpHostService {
       settleStart = r;
     });
     this.startingPromises.set(sessionOpts.sessionId, startDone);
+    const stop = new AbortController();
+    this.startStops.set(sessionOpts.sessionId, stop);
+    const cancelled = (): AcpHostError => new AcpHostError(
+      'session',
+      `Hosted ACP session "${sessionOpts.sessionId}" cancelled ${this.stopGeneration !== startGen ? 'by stopAll() ' : ''}during startup`,
+    );
+    const isStopped = (): boolean =>
+      this.stopGeneration !== startGen || (this.sessionStopGenerations.get(sessionOpts.sessionId) ?? 0) !== startSessGen;
     try {
       await this.stopExistingSessionEntry(sessionOpts.sessionId);
-      if (this.stopGeneration !== startGen) {
-        throw new AcpHostError('session', `Hosted ACP session "${sessionOpts.sessionId}" cancelled by stopAll() during startup`);
-      }
-      if ((this.sessionStopGenerations.get(sessionOpts.sessionId) ?? 0) !== startSessGen) {
-        throw new AcpHostError('session', `Hosted ACP session "${sessionOpts.sessionId}" cancelled during startup`);
-      }
+      if (isStopped()) throw cancelled();
       const inheritedParty = acpConnectionParty(process.env);
-      const effectiveSessionOpts: DriverSessionOptions =
-        sessionOpts.turnInputParty?.party === 'other' || inheritedParty.party !== 'other'
-          ? sessionOpts
-          : { ...sessionOpts, turnInputParty: inheritedParty };
+      const effectiveSessionOpts: DriverSessionOptions = {
+        ...sessionOpts,
+        ...(sessionOpts.turnInputParty?.party === 'other' || inheritedParty.party !== 'other' ? {} : { turnInputParty: inheritedParty }),
+        startSignal: sessionOpts.startSignal ? AbortSignal.any([sessionOpts.startSignal, stop.signal]) : stop.signal,
+      };
       const driver = this.driverFactory(driverOpts);
-      const session = await driver.startSession(effectiveSessionOpts);
-      if (this.stopGeneration !== startGen) {
+      const session = await driver.startSession(effectiveSessionOpts).catch((err: unknown) => {
+        throw stop.signal.aborted ? cancelled() : err;
+      });
+      if (isStopped() || this.sessions.has(sessionOpts.sessionId)) {
         await session.stop().catch(() => {});
-        throw new AcpHostError('session', `Hosted ACP session "${sessionOpts.sessionId}" cancelled by stopAll() during startup`);
-      }
-      if (
-        (this.sessionStopGenerations.get(sessionOpts.sessionId) ?? 0) !== startSessGen
-        || this.sessions.has(sessionOpts.sessionId)
-      ) {
-        await session.stop().catch(() => {});
-        throw new AcpHostError('session', `Hosted ACP session "${sessionOpts.sessionId}" cancelled during startup`);
+        throw cancelled();
       }
       const entry: HostedAcpSessionEntry = {
         id: sessionOpts.sessionId,
@@ -345,6 +354,7 @@ export class AcpHostService {
       if (this.startingPromises.get(sessionOpts.sessionId) === startDone) {
         this.startingPromises.delete(sessionOpts.sessionId);
       }
+      if (this.startStops.get(sessionOpts.sessionId) === stop) this.startStops.delete(sessionOpts.sessionId);
       this.sessionStopGenerations.delete(sessionOpts.sessionId);
       settleStart();
     }
@@ -376,6 +386,7 @@ export class AcpHostService {
     const inflightStart = this.startingPromises.get(sessionId);
     if (inflightStart) {
       this.sessionStopGenerations.set(sessionId, (this.sessionStopGenerations.get(sessionId) ?? 0) + 1);
+      this.startStops.get(sessionId)?.abort();
     }
     await this.stopExistingSessionEntry(sessionId);
     if (inflightStart) {

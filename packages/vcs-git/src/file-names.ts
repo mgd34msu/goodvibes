@@ -1,8 +1,7 @@
-import { copyFileSync, lstatSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
-import { unquoteGitName } from './hunk-patch.ts';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import {
-  CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
   createTempCheckpointIndexDir,
   execHardenedGit,
   type GitExecOptions,
@@ -14,17 +13,122 @@ export function isDamagedName(name: string): boolean {
   return name.includes('\ufffd');
 }
 
-/** The names a Git command lists, byte for byte. Of more than 32 MB of names the rest is missing. */
-export async function listNameBytes(cwd: string, args: readonly string[], c: VcsContainmentOptions): Promise<Buffer[]> {
-  // In quotes Git writes every byte outside of ASCII as a number, so none is lost on the way here.
-  const res = await execHardenedGit(cwd, ['-c', 'core.quotepath=true', '--literal-pathspecs', ...args], {
-    ...c,
-    maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
+const IS_ASCII = /^[\x00-\x7f]*$/;
+
+/** How a name reads that has each of its bytes as one character, as `listGit` gives them. */
+export const nameText = (name: string): string => (IS_ASCII.test(name) ? name : Buffer.from(name, 'latin1').toString('utf8'));
+
+/** The other way round: a text with each of its bytes as one character. */
+export const textName = (text: string): string => (IS_ASCII.test(text) ? text : Buffer.from(text, 'utf8').toString('latin1'));
+
+/** Where a file with such a name is. */
+export const placeOf = (folder: string | Buffer, name: string): string | Buffer =>
+  (typeof folder === 'string' && IS_ASCII.test(name)
+    ? `${folder}/${name}`
+    : Buffer.concat([typeof folder === 'string' ? Buffer.from(folder, 'utf8') : folder, Buffer.from('/'), Buffer.from(name, 'latin1')]));
+
+/** What is at a path itself, a link included. */
+export function look(path: string | Buffer): Stats | undefined {
+  try {
+    return lstatSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The folder that a file is in, empty for the top. */
+export const folderOf = (name: string): string => name.slice(0, Math.max(0, name.lastIndexOf('/')));
+
+// HFS+ ignorable codepoints stripped during path comparison (CVE-2014-9390 / Git `is_hfs_dotgit`)
+const HFS_IGNORABLE_RE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+
+export function isDotGitSegmentAlias(segment: string): boolean {
+  const withoutHfsIgnorables = segment.replace(HFS_IGNORABLE_RE, '');
+  // Strip NTFS alternate data stream suffix (`:stream`) and trailing dots/spaces (`is_ntfs_dotgit`)
+  const ntfsStreamBase = withoutHfsIgnorables.split(':', 1)[0] ?? withoutHfsIgnorables;
+  const normalized = ntfsStreamBase.replace(/[. ]+$/, '').toLowerCase();
+  return normalized === '.git' || /^git~\d+$/.test(normalized);
+}
+
+/** Whether Git may have a file of this name in a project, the name being one as `listGit` gives them. Only one that looks like a Git folder, or leads elsewhere, may not. */
+export function isSafeName(name: string): boolean {
+  // Almost no name has a part that begins with a dot or `git~`, or a letter of another alphabet.
+  if (!/^\/|\/(?:\/|$)|(?:^|\/)(?:\.|git~)|[^\x00-\x7f]/i.test(name)) return name !== '';
+  return nameText(name).split('/').every((part) => part !== '' && part !== '.' && part !== '..' && !isDotGitSegmentAlias(part));
+}
+
+/** One name for a Git command with `--stdin-paths`, which reads a line for each. */
+export const nameLine = (name: string): string =>
+  (/^"|\n|\r$/.test(name) ? `"${name.replace(/["\\\n\r]/g, (c) => `\\${c.charCodeAt(0).toString(8).padStart(3, '0')}`)}"\n` : `${name}\n`);
+
+/** All that a Git command writes, byte for byte. */
+export async function readGit(cwd: string, args: readonly string[], options: GitExecOptions): Promise<Buffer> {
+  const pieces: Buffer[] = [];
+  const res = await execHardenedGit(cwd, args, { ...options, onOutput: (piece) => pieces.push(Buffer.from(piece)) });
+  if (!res.ok) throw new Error(res.stderr.trim() || `git ended with ${res.exitCode}`);
+  return Buffer.concat(pieces);
+}
+
+/**
+ * Runs a Git command that lists something with `-z`, and hands over one entry after another while it runs. There can be
+ * any number of them. Each byte is one character, so that no name is damaged; `nameText` makes it readable. A command
+ * that knows no `-z` has another `end`.
+ */
+export async function listGit(
+  cwd: string,
+  args: readonly string[],
+  options: GitExecOptions,
+  use: (entry: string) => void,
+  end: '\0' | '\n' = '\0',
+): Promise<void> {
+  let rest = '';
+  let failed: { readonly error: unknown } | undefined;
+  const take = (entry: string): void => {
+    if (failed) return;
+    try {
+      use(entry);
+    } catch (error) {
+      failed = { error };
+    }
+  };
+  const res = await execHardenedGit(cwd, args, {
+    ...options,
+    onOutput: (piece) => {
+      const entries = (rest + Buffer.from(piece.buffer, piece.byteOffset, piece.byteLength).toString('latin1')).split(end);
+      rest = entries.pop()!;
+      entries.forEach(take);
+    },
   });
-  if (!res.ok && !res.truncated) throw new Error(`git could not list the files: ${res.stderr.trim()}`);
-  const lines = res.stdout.split('\n');
-  lines.pop(); // Empty, or a name that was cut.
-  return lines.map((line) => unquoteGitName(line) ?? Buffer.from(line, 'utf8'));
+  if (!res.ok) throw new Error(res.stderr.trim() || `git ended with ${res.exitCode}`);
+  if (rest) take(rest);
+  if (failed) throw failed.error;
+}
+
+/** All entries of such a list. */
+export async function listAllGit(cwd: string, args: readonly string[], options: GitExecOptions, end?: '\0' | '\n'): Promise<string[]> {
+  const entries: string[] = [];
+  await listGit(cwd, args, options, (entry) => entries.push(entry), end);
+  return entries;
+}
+
+/** The changed files that `git status` names, `args` being that command. After a rename it is the new name. */
+export async function listChangedFiles(cwd: string, args: readonly string[], options: GitExecOptions = {}): Promise<string[]> {
+  const files: string[] = [];
+  let isOldName = false;
+  await listGit(cwd, [...args, '--porcelain', '-z'], options, (entry) => {
+    if (isOldName) {
+      isOldName = false;
+    } else if (entry.length > 3) {
+      files.push(entry.slice(3));
+      isOldName = /^.?[RC]/.test(entry);
+    }
+  });
+  return files;
+}
+
+/** The names a Git command lists, byte for byte. */
+export async function listNameBytes(cwd: string, [command, ...args]: readonly [string, ...string[]], c: VcsContainmentOptions): Promise<Buffer[]> {
+  return (await listAllGit(cwd, ['--literal-pathspecs', command, '-z', ...args], c)).map((name) => Buffer.from(name, 'latin1'));
 }
 
 /** The first `count` parts of a path. */
@@ -69,13 +173,13 @@ export async function onNames<T>(
 ): Promise<T> {
   const texts = names.map((name) => name.toString('utf8'));
   if (texts.every((text, i) => Buffer.from(text, 'utf8').equals(names[i]!))) return run(['--', ...texts], c);
-  const dir = await createTempCheckpointIndexDir(cwd, c);
+  const dir = createTempCheckpointIndexDir(cwd);
   try {
     const list = join(dir, 'names');
     writeFileSync(list, joinNames(names));
     return await run([`--pathspec-from-file=${list}`, '--pathspec-file-nul'], { ...c, extraRwBinds: [dir] });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }
 

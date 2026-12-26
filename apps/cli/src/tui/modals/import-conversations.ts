@@ -56,7 +56,7 @@ export interface ImportScreen {
 /** A long account name must not take the place of the titles; the selected row says it whole. */
 const FROM_WIDTH = 26;
 
-type DrawnScreen =Omit<ImportScreen, 'kind' | 'list'>;
+type DrawnScreen = Omit<ImportScreen, 'kind' | 'list'>;
 
 export function selectedConversation({ view, selectedKey }: Pick<ImportScreen, 'view' | 'selectedKey'>): number {
   return Math.max(0, view.rows.findIndex(({ key }) => key === selectedKey));

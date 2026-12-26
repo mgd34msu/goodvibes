@@ -4,7 +4,7 @@ import {
   readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { syncDirectoryBestEffort, writeFileAtomic } from './fs-safety.ts';
+import { removeTreeSync, syncDirectoryBestEffort, writeFileAtomic } from './fs-safety.ts';
 import { putAside } from './session-folder.ts';
 
 /*
@@ -42,7 +42,7 @@ export function prepareHomeReplacement(homeDir: string): string {
 
 /** Drops new files that were not committed. */
 export function dropHomeReplacement(homeDir: string): void {
-  rmSync(join(homeDir, PREPARING), { recursive: true, force: true });
+  removeTreeSync(join(homeDir, PREPARING));
 }
 
 function refuseWhatIsInTheWay(target: string, isFolderWanted: boolean): void {
@@ -131,14 +131,14 @@ function replaceFolder(source: string, target: string, homeDir: string): void {
     if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
     const copy = join(dirname(target), '.new');
     const old = join(dirname(target), `.old-${randomUUID()}`);
-    rmSync(copy, { recursive: true, force: true });
+    removeTreeSync(copy);
     cpSync(source, copy, { recursive: true, verbatimSymlinks: true });
     syncTree(copy);
     if (existsSync(target)) renameSync(target, old);
     renameSync(copy, target);
-    rmSync(source, { recursive: true, force: true });
+    removeTreeSync(source);
     try {
-      rmSync(old, { recursive: true, force: true });
+      removeTreeSync(old);
     } catch {
       // A program has taken away the right to delete something in it. It is in nobody's way.
     }

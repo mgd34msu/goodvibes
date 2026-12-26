@@ -1,27 +1,27 @@
-import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync,readlinkSync, realpathSync } from 'node:fs';
+import { createHash, type Hash } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
+  readStreamBounded,
   runContained,
   runGitAlsoOutsideSparse,
   spawnContainedProcess,
-  stopChildGracefully,
 } from '@goodvibes/sandbox';
 import {
-  buildHardenedGitArgs,
   buildHardenedGitEnv,
   countCommitsOnlyHere,
   discoverRepoLayout,
   filesHiddenFromStatus,
   GitHardeningError,
   inspectSubmodules,
+  listMarkedFiles,
+  nameText,
   type PreparedGit,
   withPreparedGit,
 } from '@goodvibes/vcs-git';
 import {
-  MAX_PROOF_FILE_BYTES,
   MAX_PROOF_PATHS,
   type AttestedArtifact,
   type WorkspaceArtifactProof,
@@ -49,7 +49,6 @@ export function isValidGitCommitSha(sha: string | undefined): sha is string {
 }
 
 const MAX_WORKTREE_GITFILE_BYTES = 8 * 1024;
-const MAX_FILE_LISTING_BYTES = 64 * 1024 * 1024;
 
 export function resolveRequireOsContainment(opt: boolean | (() => boolean) | undefined): boolean {
   return typeof opt === 'function' ? Boolean(opt()) : Boolean(opt);
@@ -115,63 +114,6 @@ function resolveWorktreeGitRoBinds(safeWorktreePath: string): string[] {
   return pruned;
 }
 
-async function readBoundedGitStream(
-  stream: ReadableStream<Uint8Array> | undefined,
-  maxBytes: number,
-  killSignal: AbortSignal,
-): Promise<{ readonly text: string; readonly truncated: boolean; readonly streamError?: unknown }> {
-  if (!stream) return { text: '', truncated: false };
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let truncated = false;
-  let streamError: unknown;
-  const onKill = (): void => {
-    void reader.cancel().catch(() => {});
-  };
-  if (killSignal.aborted) {
-    void reader.cancel().catch(() => {});
-  } else {
-    killSignal.addEventListener('abort', onKill, { once: true });
-  }
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      if (total + value.byteLength <= maxBytes) {
-        chunks.push(value);
-        total += value.byteLength;
-      } else {
-        truncated = true;
-        const remaining = maxBytes - total;
-        if (remaining > 0) {
-          chunks.push(value.subarray(0, remaining));
-          total += remaining;
-        }
-      }
-    }
-  } catch (err) {
-    if (!killSignal.aborted) {
-      streamError = err;
-    }
-  } finally {
-    killSignal.removeEventListener('abort', onKill);
-    try { reader.releaseLock(); } catch { /* ignore */ }
-  }
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return {
-    text: new TextDecoder().decode(combined),
-    truncated,
-    ...(streamError !== undefined ? { streamError } : {}),
-  };
-}
-
 function buildHardenedContractGitEnv(): Record<string, string> {
   const baseProcessEnv: Record<string, string | undefined> = { ...process.env };
   delete baseProcessEnv['GIT_INDEX_FILE'];
@@ -180,7 +122,10 @@ function buildHardenedContractGitEnv(): Record<string, string> {
 }
 
 interface HardenedGitOptions {
-  readonly maxOutputBytes?: number | undefined;
+  /** What Git reads. */
+  readonly input?: Uint8Array | undefined;
+  /** Gets all that Git writes, as it comes. Otherwise `stdout` has the start of it. */
+  readonly onOutput?: ((piece: Uint8Array) => void) | undefined;
   readonly requireOsContainment?: boolean | undefined;
   readonly writableGitDirs?: boolean | undefined;
   readonly extraEnv?: Readonly<Record<string, string>> | undefined;
@@ -191,8 +136,9 @@ interface HardenedGitResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: number;
-  readonly truncated: boolean;
 }
+
+const MAX_OUTPUT_BYTES = 256 * 1024;
 
 function runHardenedGit(safeWorktreePath: string, args: readonly string[], opts?: HardenedGitOptions): Promise<HardenedGitResult> {
   const gitEnv = { ...buildHardenedContractGitEnv(), ...opts?.extraEnv };
@@ -207,7 +153,6 @@ async function runPreparedGit(
 ): Promise<HardenedGitResult> {
   const requireContainment = Boolean(opts?.requireOsContainment);
   const gitArgv = ['git', '--no-optional-locks', ...hardenedArgs];
-  const maxOutputBytes = opts?.maxOutputBytes ?? 256 * 1024;
 
   if (requireContainment) {
     const gitDirBinds = resolveWorktreeGitRoBinds(safeWorktreePath);
@@ -216,7 +161,7 @@ async function runPreparedGit(
     const proc = spawnContainedProcess(gitArgv, {
       cwd: safeWorktreePath,
       env: hardenedEnv,
-      stdin: 'ignore',
+      stdin: opts?.input ? 'pipe' : 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
       sandboxPolicy: 'contain',
@@ -228,193 +173,114 @@ async function runPreparedGit(
       ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
     });
     filters.begun(proc.pid);
-    const readerKill = new AbortController();
-    try {
-      const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-        readBoundedGitStream(proc.stdout, maxOutputBytes, readerKill.signal),
-        readBoundedGitStream(proc.stderr, maxOutputBytes, readerKill.signal),
-        proc.exited.catch(() => -1),
-      ]);
-      const hadStreamError = stdoutRes.streamError !== undefined || stderrRes.streamError !== undefined;
-      return {
-        ok: !hadStreamError && exitCode === 0,
-        stdout: stdoutRes.text,
-        stderr: hadStreamError
-          ? String(stdoutRes.streamError ?? stderrRes.streamError)
-          : exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
-        exitCode: hadStreamError ? -1 : exitCode,
-        truncated: stdoutRes.truncated || stderrRes.truncated,
-      };
-    } catch (err) {
-      void stopChildGracefully(proc, { graceMs: 200, forcedExitMs: 1_000 }).finally(() => { readerKill.abort(); });
-      await proc.exited.catch(() => -1);
-      throw err;
+    if (opts?.input) {
+      // When Git ends before it has read all, it says why itself.
+      for (const written of [proc.stdin?.write(opts.input), proc.stdin?.end?.()]) void Promise.resolve(written).catch(() => {});
     }
+    const [stdoutRes, stderrRes, exitCode] = await Promise.all([
+      readStreamBounded(proc.stdout, MAX_OUTPUT_BYTES, undefined, opts?.onOutput),
+      readStreamBounded(proc.stderr, MAX_OUTPUT_BYTES),
+      proc.exited.catch(() => -1),
+    ]);
+    return {
+      ok: exitCode === 0,
+      stdout: stdoutRes.text,
+      stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
+      exitCode,
+    };
   }
 
   const res = await runContained(gitArgv, {
     cwd: safeWorktreePath,
     workspaceRoot: safeWorktreePath,
-    maxOutputBytes,
+    maxOutputBytes: MAX_OUTPUT_BYTES,
     env: hardenedEnv,
     replaceEnv: true,
     boundary: 'host-allowed',
     onStart: filters.begun,
+    input: opts?.input,
+    onOutput: opts?.onOutput,
   });
   return {
     ok: res.exitCode === 0,
     stdout: res.stdout,
     stderr: res.exitCode === 0 ? res.stderr : filters.explain(res.stderr),
     exitCode: res.exitCode,
-    truncated: res.truncated,
   };
 }
 
-async function hashHardenedGitBlob(
+/** What `git ls-tree` says of each of these files, with the name as Git gives it. Those that the commit doesn't have are missing. */
+async function listCommitted(
   safeWorktreePath: string,
-  blobSha: string,
-  expectedSizeBytes: number,
-  opts?: { readonly requireOsContainment?: boolean | undefined },
-): Promise<
-  | { readonly ok: true; readonly sha256: string; readonly sizeBytes: number }
-  | { readonly ok: false; readonly failureCode: string; readonly reason: string }
-> {
-  const requireContainment = Boolean(opts?.requireOsContainment);
-  if (!isValidGitCommitSha(blobSha)) {
-    return { ok: false, failureCode: 'read-error', reason: 'Invalid git blob SHA' };
+  commit: string,
+  paths: readonly string[],
+  requireOsContainment: boolean | undefined,
+): Promise<ReadonlyMap<string, readonly [mode: string, type: string, sha: string, size: string]>> {
+  if (paths.length === 0) return new Map();
+  const pieces: Buffer[] = [];
+  const res = await runHardenedGit(safeWorktreePath, ['ls-tree', '-z', '-l', commit, '--', ...paths], {
+    requireOsContainment,
+    onOutput: (piece) => pieces.push(Buffer.from(piece)),
+  });
+  if (!res.ok) throw new Error(`Failed to inspect the files of the commit: ${res.stderr.trim()}`);
+  const found = new Map<string, readonly [string, string, string, string]>();
+  for (const entry of Buffer.concat(pieces).toString('latin1').split('\0')) {
+    const tab = entry.indexOf('\t');
+    const [mode, type, sha, size] = entry.slice(0, Math.max(0, tab)).split(/ +/);
+    if (mode !== undefined && type !== undefined && sha !== undefined && size !== undefined) found.set(entry.slice(tab + 1), [mode, type, sha, size]);
   }
-  if (!Number.isInteger(expectedSizeBytes) || expectedSizeBytes < 0 || expectedSizeBytes > MAX_PROOF_FILE_BYTES) {
-    return {
-      ok: false,
-      failureCode: 'artifact-too-large',
-      reason: `Committed artifact exceeds ${MAX_PROOF_FILE_BYTES} bytes`,
-    };
-  }
-  let hardenedArgs: readonly string[];
-  try {
-    hardenedArgs = buildHardenedGitArgs(safeWorktreePath, ['cat-file', 'blob', blobSha]);
-  } catch (err) {
-    return {
-      ok: false,
-      failureCode: 'read-error',
-      reason: err instanceof Error ? err.message : String(err),
-    };
-  }
-  const hardenedEnv = buildHardenedContractGitEnv();
-  const extraRoBinds = requireContainment ? resolveWorktreeGitRoBinds(safeWorktreePath) : [];
-  let proc: ReturnType<typeof spawnContainedProcess>;
-  try {
-    proc = spawnContainedProcess(['git', '--no-optional-locks', ...hardenedArgs], {
-      cwd: safeWorktreePath,
-      env: hardenedEnv,
-      stdin: 'ignore',
-      stdout: 'pipe',
-      stderr: 'pipe',
-      sandboxPolicy: requireContainment ? 'contain' : 'host',
-      ...(requireContainment ? { boundary: 'required' as const } : {}),
-      ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
-    });
-  } catch (err) {
-    return {
-      ok: false,
-      failureCode: 'read-error',
-      reason: err instanceof Error ? err.message : String(err),
-    };
-  }
-  let oversized = false;
-  let terminating = false;
-  let settled = false;
-  const terminateChild = (): void => {
-    if (terminating) return;
-    terminating = true;
-    void stopChildGracefully(proc, { graceMs: 200, forcedExitMs: 1_000 }).catch(() => {});
-  };
+  return found;
+}
 
-  const drainStderr = async (): Promise<void> => {
-    const stderr = proc.stderr;
-    if (!stderr || typeof stderr === 'number') return;
-    const reader = stderr.getReader();
-    try {
-      while (true) {
-        const { done } = await reader.read();
-        if (done) break;
-      }
-    } catch {
-      // ignore stderr cancel/close errors
-    } finally {
-      try { reader.releaseLock(); } catch { /* ignore */ }
-    }
-  };
+interface FileHash {
+  readonly sha256: string;
+  readonly sizeBytes: number;
+}
 
-  let stderrDrainP: Promise<void> = Promise.resolve();
-  try {
-    const stdout = proc.stdout;
-    if (!stdout || typeof stdout === 'number') {
-      terminateChild();
-      await proc.exited.catch(() => {});
-      settled = true;
-      return { ok: false, failureCode: 'read-error', reason: 'Failed to open git blob stdout stream' };
-    }
-    stderrDrainP = drainStderr();
-    const hasher = createHash('sha256');
-    let totalRead = 0;
-    let streamError: unknown;
-    const reader = stdout.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          totalRead += value.byteLength;
-          if (totalRead > MAX_PROOF_FILE_BYTES) {
-            oversized = true;
-            terminateChild();
-            await reader.cancel().catch(() => {});
-            break;
-          }
-          hasher.update(value);
+/** The hash and size of each of these files as Git has them. They come one after another, and none is held in memory. */
+async function hashCommittedFiles(safeWorktreePath: string, shas: readonly string[], requireOsContainment: boolean | undefined): Promise<readonly FileHash[]> {
+  if (shas.length === 0) return [];
+  const hashes: FileHash[] = [];
+  let line = '';
+  let file: { readonly hash: Hash; readonly sizeBytes: number; left: number } | undefined;
+  let problem: string | undefined;
+  const take = (piece: Uint8Array): void => {
+    for (let at = 0; at < piece.byteLength && problem === undefined;) {
+      if (file === undefined) {
+        // `<name> blob <size>` stands before the contents, and a line end after them.
+        const end = piece.indexOf(0x0a, at);
+        line += Buffer.from(piece.subarray(at, end < 0 ? undefined : end)).toString('latin1');
+        if (end < 0) return;
+        at = end + 1;
+        const said = line;
+        line = '';
+        if (said === '') continue;
+        const size = /^\w+ blob (\d+)$/.exec(said)?.[1];
+        if (size === undefined) {
+          problem = `Git can't read a file of the commit: ${said}`;
+          return;
         }
+        file = { hash: createHash('sha256'), sizeBytes: Number(size), left: Number(size) };
       }
-    } catch (err) {
-      streamError = err;
-      terminateChild();
-      await reader.cancel().catch(() => {});
-    } finally {
-      try { reader.releaseLock(); } catch { /* ignore */ }
+      const part = piece.subarray(at, at + file.left);
+      file.hash.update(part);
+      file.left -= part.byteLength;
+      at += part.byteLength;
+      if (file.left === 0) {
+        hashes.push({ sha256: file.hash.digest('hex'), sizeBytes: file.sizeBytes });
+        file = undefined;
+      }
     }
-    const [exitCode] = await Promise.all([proc.exited.catch(() => -1), stderrDrainP]);
-    settled = true;
-    if (oversized) {
-      return {
-        ok: false,
-        failureCode: 'artifact-too-large',
-        reason: `Committed artifact exceeded ${MAX_PROOF_FILE_BYTES} bytes while hashing`,
-      };
-    }
-    if (streamError !== undefined) {
-      return {
-        ok: false,
-        failureCode: 'read-error',
-        reason: `Error reading committed git blob stream: ${streamError instanceof Error ? streamError.message : String(streamError)}`,
-      };
-    }
-    if (exitCode !== 0) {
-      return { ok: false, failureCode: 'read-error', reason: `git cat-file blob exited with code ${exitCode}` };
-    }
-    if (totalRead !== expectedSizeBytes) {
-      return {
-        ok: false,
-        failureCode: 'read-error',
-        reason: `Committed blob byte count mismatch (expected ${expectedSizeBytes}, read ${totalRead})`,
-      };
-    }
-    return { ok: true, sha256: hasher.digest('hex'), sizeBytes: totalRead };
-  } finally {
-    if (!settled) {
-      terminateChild();
-      await Promise.all([proc.exited.catch(() => -1), stderrDrainP]);
-    }
+  };
+  const res = await runHardenedGit(safeWorktreePath, ['cat-file', '--batch'], {
+    requireOsContainment,
+    input: Buffer.from(shas.map((sha) => `${sha}\n`).join('')),
+    onOutput: take,
+  });
+  if (problem !== undefined || !res.ok || hashes.length !== shas.length) {
+    throw new Error(problem ?? `Git can't read the files of the commit: ${res.stderr.trim() || `it ended with ${res.exitCode}`}`);
   }
+  return hashes;
 }
 
 function normalizeCommittedGitRelPath(safeWorktreePath: string, rawPath: string): string | null {
@@ -526,124 +392,48 @@ export async function verifyGitHeadArtifacts(
   }
 
   const artifacts: AttestedArtifact[] = [];
-  const verifiedCanonicalPaths = new Set<string>();
-  for (const { rawPath, gitPath } of wanted) {
-    if (!gitPath) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'path-escape',
-        reason: `Artifact path escapes worktree root or targets restricted git metadata: ${rawPath}`,
-      };
+  const fail = (failureCode: string, reason: string): WorkspaceArtifactProof => ({ verified: false, artifacts, failureCode, reason });
+  /** The files up to the first one that isn't as it has to be, with their contents' names in Git. */
+  const files = new Map<string, string>();
+  let failed: WorkspaceArtifactProof | undefined;
+  try {
+    const committed = await listCommitted(safeWorktreePath, headSha, wanted.flatMap(({ gitPath }) => (gitPath ? [gitPath] : [])), requireOsContainment);
+    for (const { rawPath, gitPath } of wanted) {
+      if (!gitPath) {
+        failed = fail('path-escape', `Artifact path escapes worktree root or targets restricted git metadata: ${rawPath}`);
+        break;
+      }
+      const path = pathFromProject(projectFolder, gitPath);
+      const entry = committed.get(Buffer.from(gitPath, 'utf8').toString('latin1'));
+      if (!entry) {
+        failed = fail('missing-committed-artifact', `The file "${path}" is expected, but no such file was committed.`);
+        break;
+      }
+      const [mode, type, sha] = entry;
+      if (type !== 'blob' || (mode !== '100644' && mode !== '100755')) {
+        failed = fail('non-regular-file', `Committed artifact must be a regular git blob (got mode ${mode} type ${type}): ${path}`);
+        break;
+      }
+      files.set(gitPath, sha);
     }
-    if (verifiedCanonicalPaths.has(gitPath)) {
-      continue;
+    const hashes = await hashCommittedFiles(safeWorktreePath, [...files.values()], requireOsContainment);
+    let next = 0;
+    for (const gitPath of files.keys()) {
+      const { sha256, sizeBytes } = hashes[next++]!;
+      const path = pathFromProject(projectFolder, gitPath);
+      const expected = canonicalExpectedDigests.get(gitPath);
+      if (expected !== undefined && expected.digest.toLowerCase() !== sha256) {
+        return fail('digest-mismatch', `Digest mismatch for committed blob ${path}: expected ${expected.digest}, got ${sha256}`);
+      }
+      artifacts.push({ path, sha256, sizeBytes, mtimeMs: 0 });
     }
-    const canonicalRelPath = pathFromProject(projectFolder, gitPath);
-
-    let lsTreeRes;
-    try {
-      lsTreeRes = await runHardenedGit(
-        safeWorktreePath,
-        ['-c', 'core.quotepath=false', 'ls-tree', '-z', '-l', headSha, '--', gitPath],
-        { maxOutputBytes: 64 * 1024, requireOsContainment },
-      );
-    } catch (err) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'read-error',
-        reason: err instanceof Error ? err.message : String(err),
-      };
-    }
-    if (!lsTreeRes.ok || lsTreeRes.truncated) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'read-error',
-        reason: `Failed to inspect committed git tree for ${canonicalRelPath}`,
-      };
-    }
-    const entries = lsTreeRes.stdout.split('\0').filter((e) => e.length > 0);
-    if (entries.length !== 1) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'missing-committed-artifact',
-        reason: `The file "${canonicalRelPath}" is expected, but no such file was committed.`,
-      };
-    }
-    const entry = entries[0]!;
-    const tabIdx = entry.indexOf('\t');
-    if (tabIdx <= 0) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'read-error',
-        reason: `Malformed git ls-tree output for ${canonicalRelPath}`,
-      };
-    }
-    const meta = entry.slice(0, tabIdx).trim().split(/\s+/);
-    const entryPath = entry.slice(tabIdx + 1);
-    if (meta.length !== 4 || entryPath !== gitPath) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'missing-committed-artifact',
-        reason: `Committed git tree entry did not match expected path: ${canonicalRelPath}`,
-      };
-    }
-    const [mode, objType, objSha, sizeStr] = meta;
-    if (objType !== 'blob' || (mode !== '100644' && mode !== '100755')) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'non-regular-file',
-        reason: `Committed artifact must be a regular git blob (got mode ${mode} type ${objType}): ${canonicalRelPath}`,
-      };
-    }
-    const sizeBytes = Number.parseInt(sizeStr ?? '', 10);
-    if (!Number.isInteger(sizeBytes) || sizeBytes < 0 || sizeBytes > MAX_PROOF_FILE_BYTES) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'artifact-too-large',
-        reason: `Committed artifact exceeds ${MAX_PROOF_FILE_BYTES} bytes: ${canonicalRelPath}`,
-      };
-    }
-
-    const blobHash = await hashHardenedGitBlob(safeWorktreePath, objSha!, sizeBytes, {
-      requireOsContainment,
-    });
-    if (!blobHash.ok) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: blobHash.failureCode,
-        reason: `${blobHash.reason}: ${canonicalRelPath}`,
-      };
-    }
-
-    const expectedEntry = canonicalExpectedDigests.get(gitPath);
-    if (expectedEntry !== undefined && expectedEntry.digest.toLowerCase() !== blobHash.sha256.toLowerCase()) {
-      return {
-        verified: false,
-        artifacts,
-        failureCode: 'digest-mismatch',
-        reason: `Digest mismatch for committed blob ${canonicalRelPath}: expected ${expectedEntry.digest}, got ${blobHash.sha256}`,
-      };
-    }
-    verifiedCanonicalPaths.add(gitPath);
-    artifacts.push({
-      path: canonicalRelPath,
-      sha256: blobHash.sha256,
-      sizeBytes: blobHash.sizeBytes,
-      mtimeMs: 0,
-    });
+  } catch (err) {
+    return fail('read-error', err instanceof Error ? err.message : String(err));
   }
+  if (failed) return failed;
 
   for (const [canonicalRelKey, entry] of canonicalExpectedDigests) {
-    if (!verifiedCanonicalPaths.has(canonicalRelKey)) {
+    if (!files.has(canonicalRelKey)) {
       return {
         verified: false,
         artifacts,
@@ -657,35 +447,37 @@ export async function verifyGitHeadArtifacts(
 }
 
 /** Of its submodules, Git compares only the commits: it would run what the settings of a submodule say to look at its files. */
-const STATUS_ARGS = ['-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty', '-z'] as const;
-const LISTING_ARGS = ['-c', 'core.quotepath=false', 'ls-files', '-v', '--stage', '-z'] as const;
+const STATUS_ARGS = ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=dirty', '-z'] as const;
 const HIDDEN_FROM_STATUS = 'Worktree git index contains skip-worktree or assume-unchanged entries; clear index flags and commit cleanly';
 
 /**
- * Why the files of an attempt can't be taken for what its commit says, or undefined. `listing` is that of `top`.
- * An attempt may leave out what the project's own sparse checkout leaves out. With more than that, its checks would
- * pass without files that the project has.
+ * Why the files of an attempt can't be taken for what its commit says, or undefined. `marked` is what `listMarkedFiles`
+ * says of `top`. An attempt may leave out what the project's own sparse checkout leaves out. With more than that, its
+ * checks would pass without files that the project has.
  */
-async function findHiddenFiles(top: string, listing: string, projectPath: string | undefined, requireOsContainment: boolean | undefined): Promise<string | undefined> {
-  const { leftOut, mayHaveChanged } = filesHiddenFromStatus(top, listing);
+async function findHiddenFiles(top: string, marked: readonly string[], projectPath: string | undefined, requireOsContainment: boolean | undefined): Promise<string | undefined> {
+  const { leftOut, mayHaveChanged } = filesHiddenFromStatus(top, marked);
   if (mayHaveChanged.length > 0) return HIDDEN_FROM_STATUS;
   // A submodule that is left out is the same as one that is not checked out.
   const files = [...leftOut].flatMap(([path, content]) => (content.startsWith('160000 ') ? [] : [path]));
   if (files.length === 0) return undefined;
   const project = projectPath === undefined ? undefined : discoverRepoLayout(projectPath).worktreeRoot;
   if (project === undefined) return HIDDEN_FROM_STATUS;
-  const res = await runHardenedGit(project, LISTING_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment });
-  if (!res.ok || res.truncated) return `The files that the project leaves out can't be listed: ${res.truncated ? 'there are too many' : res.stderr.trim()}`;
-  const alsoThere = filesHiddenFromStatus(project, res.stdout).leftOut;
+  let alsoThere: ReadonlyMap<string, string>;
+  try {
+    alsoThere = filesHiddenFromStatus(project, await listMarkedFiles(project, { requireOsContainment })).leftOut;
+  } catch (err) {
+    return `The files that the project leaves out can't be listed: ${err instanceof Error ? err.message : String(err)}`;
+  }
   const missing = files.find((path) => !alsoThere.has(path));
   return missing === undefined
     ? undefined
-    : `The worktree leaves out files that the project has, for example "${missing}". Bring them back with "git sparse-checkout reapply" or "git sparse-checkout disable"`;
+    : `The worktree leaves out files that the project has, for example "${nameText(missing)}". Bring them back with "git sparse-checkout reapply" or "git sparse-checkout disable"`;
 }
 
-/** What is not in a commit in one of the submodules, also in one inside another, or undefined. `listing` is that of `top`. */
-async function findChangeInSubmodules(top: string, listing: string, requireOsContainment: boolean | undefined): Promise<string | undefined> {
-  const submodules = await inspectSubmodules(top, listing, { requireOsContainment });
+/** What is not in a commit in one of the submodules, also in one inside another, or undefined. `marked` is as above. */
+async function findChangeInSubmodules(top: string, marked: readonly string[], requireOsContainment: boolean | undefined): Promise<string | undefined> {
+  const submodules = await inspectSubmodules(top, marked, { requireOsContainment });
   const changed = submodules.find((submodule) => submodule.problem !== undefined || submodule.files > 0 || submodule.hidesChanges);
   if (changed === undefined) return undefined;
   if (changed.problem !== undefined) return changed.problem;
@@ -737,13 +529,13 @@ export async function inspectGitWorktreeState(
   let headRes;
   let statusRes;
   let branchRes;
-  let lsFilesRes;
+  let marked;
   try {
-    [headRes, statusRes, branchRes, lsFilesRes] = await Promise.all([
+    [headRes, statusRes, branchRes, marked] = await Promise.all([
       runHardenedGit(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], { requireOsContainment }),
-      runHardenedGit(safeWorktreePath, STATUS_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment }),
+      runHardenedGit(safeWorktreePath, STATUS_ARGS, { requireOsContainment }),
       runHardenedGit(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { requireOsContainment }),
-      runHardenedGit(safeWorktreePath, LISTING_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment }),
+      listMarkedFiles(safeWorktreePath, { requireOsContainment }),
     ]);
   } catch (err) {
     const detail = err instanceof GitHardeningError
@@ -763,24 +555,12 @@ export async function inspectGitWorktreeState(
       reason: `Failed to resolve committed HEAD SHA in worktree: ${(headRes.stderr || headRes.stdout || 'no HEAD commit').trim()}`,
     };
   }
-  if (!statusRes.ok || statusRes.truncated) {
-    return {
-      isGitRepo: true,
-      clean: false,
-      headSha,
-      reason: `Failed to verify clean worktree status${statusRes.truncated ? ' (status output truncated)' : ''}`,
-    };
+  if (!statusRes.ok) {
+    return { isGitRepo: true, clean: false, headSha, reason: `Failed to verify clean worktree status: ${statusRes.stderr.trim()}` };
   }
-  if (!lsFilesRes.ok || lsFilesRes.truncated) {
-    return {
-      isGitRepo: true,
-      clean: false,
-      headSha,
-      reason: `Failed to inspect git index flags${lsFilesRes.truncated ? ' (index listing truncated)' : ''}`,
-    };
-  }
-  const hidden = await findHiddenFiles(safeWorktreePath, lsFilesRes.stdout, projectPath, requireOsContainment);
+  const hidden = await findHiddenFiles(safeWorktreePath, marked, projectPath, requireOsContainment);
   if (hidden !== undefined) return { isGitRepo: true, clean: false, headSha, reason: hidden };
+  // Of many changes only the first are in there, which is enough to know that there are some.
   const clean = statusRes.stdout.length === 0;
   const branch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined;
   if (!clean) {
@@ -794,7 +574,7 @@ export async function inspectGitWorktreeState(
   }
   let changeInSubmodule: string | undefined;
   try {
-    changeInSubmodule = await findChangeInSubmodules(safeWorktreePath, lsFilesRes.stdout, requireOsContainment);
+    changeInSubmodule = await findChangeInSubmodules(safeWorktreePath, marked, requireOsContainment);
   } catch (err) {
     changeInSubmodule = `The submodules can't be checked: ${err instanceof Error ? err.message : String(err)}`;
   }
@@ -831,14 +611,14 @@ export async function autoCommitContractWorktree(
   let headRes;
   let statusRes;
   let branchRes;
-  let lsFilesRes;
+  let marked;
   let unmergedRes;
   try {
-    [headRes, statusRes, branchRes, lsFilesRes, unmergedRes] = await Promise.all([
+    [headRes, statusRes, branchRes, marked, unmergedRes] = await Promise.all([
       runHardenedGit(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], { requireOsContainment }),
-      runHardenedGit(safeWorktreePath, STATUS_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment }),
+      runHardenedGit(safeWorktreePath, STATUS_ARGS, { requireOsContainment }),
       runHardenedGit(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { requireOsContainment }),
-      runHardenedGit(safeWorktreePath, LISTING_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment }),
+      listMarkedFiles(safeWorktreePath, { requireOsContainment }),
       runHardenedGit(
         safeWorktreePath,
         ['-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U', '-z'],
@@ -858,19 +638,10 @@ export async function autoCommitContractWorktree(
       reason: `Failed to resolve committed HEAD SHA in worktree: ${(headRes.stderr || headRes.stdout || 'no HEAD commit').trim()}`,
     };
   }
-  if (!statusRes.ok || statusRes.truncated) {
-    return {
-      ok: false,
-      reason: `Failed to inspect worktree status before auto-commit${statusRes.truncated ? ' (status output truncated)' : ''}`,
-    };
+  if (!statusRes.ok) {
+    return { ok: false, reason: `Failed to inspect worktree status before auto-commit: ${statusRes.stderr.trim()}` };
   }
-  if (!lsFilesRes.ok || lsFilesRes.truncated) {
-    return {
-      ok: false,
-      reason: `Failed to inspect git index flags before auto-commit${lsFilesRes.truncated ? ' (index listing truncated)' : ''}`,
-    };
-  }
-  const hidden = await findHiddenFiles(safeWorktreePath, lsFilesRes.stdout, projectPath, requireOsContainment);
+  const hidden = await findHiddenFiles(safeWorktreePath, marked, projectPath, requireOsContainment);
   if (hidden !== undefined) return { ok: false, reason: hidden };
   const branch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined;
   if (!branch) {
@@ -936,9 +707,12 @@ export async function autoCommitContractWorktree(
   }
 }
 
+/** So many bytes are hashed in a moment. */
+const QUICKLY_HASHED_BYTES = 10 * 1024 * 1024;
+
 /**
- * The first `limit` files of a change that can be hashed one by one: regular files that are still there and not too
- * large. For the rest of the change (what it deleted, links, large files, files past the limit) the commit stands.
+ * The first `limit` files of a change to list with their hashes: regular files that are still there and not too large.
+ * For the rest of the change (what it deleted, links, large files, files past the limit) the commit stands.
  */
 export function hashableChangedFiles(
   safeWorktreePath: string,
@@ -953,7 +727,7 @@ export function hashableChangedFiles(
     try {
       const st = lstatSync(file);
       // A file reached through a link, or by a spelling only the file system accepts, isn't in the commit by this name.
-      if (st.isFile() && st.size <= MAX_PROOF_FILE_BYTES && realpathSync.native(file) === file) files.push(path);
+      if (st.isFile() && st.size <= QUICKLY_HASHED_BYTES && realpathSync.native(file) === file) files.push(path);
     } catch {
       // Deleted
     }

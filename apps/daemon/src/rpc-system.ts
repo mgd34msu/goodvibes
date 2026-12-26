@@ -50,6 +50,7 @@ import {
   requestPrincipalStorage,
   sanitizeSnapshotForPrincipal,
   SESSION_CEILING_SETTING_PREFIX,
+  toPrincipalIdempotencyScope,
   validateWorkspacePath,
   withKeyedLock,
 } from './auth-principals.ts';
@@ -93,6 +94,12 @@ const ADMIN_ONLY_SETTING_PREFIXES = [
   'events.retention.',
   'sandbox.', 'safety.', 'a2a.', 'kanban.', 'bitbucket.', 'azdo.',
 ] as const;
+
+/** An empty cursor asks for the first page, like none. */
+const OutboxPageInputSchema = z.object({
+  limit: z.number().int().min(1).max(200).optional(),
+  cursor: z.string().regex(/^(?:\d{1,16}\.\d{1,16})?$/).optional(),
+}).optional();
 
 function isAdminOnlySettingKey(key: string): boolean {
   const normalized = key.trim().toLowerCase();
@@ -238,6 +245,29 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       secretValues: secretValuesProvider(),
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     })) as T;
+
+  ctx.registerRpc({
+    method: 'calls.follow',
+    riskClass: 'read',
+    description: 'Tell a client what became of a call of its own: still under way, done with its answer, or unknown',
+    inputSchema: z.object({
+      callId: z.string().min(1).max(256),
+      method: z.string().min(1).max(256),
+      waitMs: z.number().int().min(0).max(30_000).optional(),
+    }),
+    handler: ({ callId, method, waitMs = 0 }) =>
+      registry.followCall(toPrincipalIdempotencyScope(requestPrincipalStorage.getStore()), callId, method, waitMs),
+  });
+
+  ctx.registerRpc({
+    method: 'calls.stop',
+    riskClass: 'read',
+    description: 'Stop a call of the same client that is under way, where its method can be stopped',
+    inputSchema: z.object({ callId: z.string().min(1).max(256) }),
+    handler: ({ callId }) => ({
+      stopped: registry.stopCall(toPrincipalIdempotencyScope(requestPrincipalStorage.getStore()), callId),
+    }),
+  });
 
   ctx.registerRpc({
     method: 'shell.snapshot',
@@ -688,11 +718,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'outbox.listUnknown',
     riskClass: 'admin',
-    description: 'List process-bound outbox rows left in unknown state after an unclean daemon restart',
-    inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
-    handler: async (p) => ({
-      rows: engine.listUnknownOutboxRows(p?.limit ?? 50),
-    }),
+    description: 'List process-bound outbox rows left in unknown state after an unclean daemon restart, page by page',
+    inputSchema: OutboxPageInputSchema,
+    handler: async (p) => sink.pageOfOutbox('unknown', p?.limit, p?.cursor),
   });
 
   ctx.registerRpc({
@@ -1723,9 +1751,9 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'daemon.outbox.deadLetters',
     riskClass: 'admin',
-    description: 'List dead-lettered outbox side effects for operator inspection',
-    inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
-    handler: async (p) => ({ rows: engine.listDeadLetterOutbox(p?.limit ?? 50) }),
+    description: 'List dead-lettered outbox side effects for operator inspection, page by page',
+    inputSchema: OutboxPageInputSchema,
+    handler: async (p) => sink.pageOfOutbox('dead_letter', p?.limit, p?.cursor),
   });
 
   ctx.registerRpc({

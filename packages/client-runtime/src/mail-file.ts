@@ -9,7 +9,7 @@ export async function openMail<M extends { readonly isIncomplete?: boolean | und
 ): Promise<void> {
   const mail = await client.call<M>('email.read', { id });
   show(mail);
-  if (mail.isIncomplete) show(await client.call<M>('email.read', { id, complete: true }, { timeoutMs: 0 }));
+  if (mail.isIncomplete) show(await client.call<M>('email.read', { id, complete: true }));
 }
 
 /** A file attached to a mail. The daemon fetches it from the mail account and hands out a very large one in pieces. */
@@ -20,8 +20,6 @@ export async function readMailFile(client: Pick<GoodVibesClient, 'call'>, attach
     const piece: { readonly contentBase64: string; readonly nextOffset?: number } = await client.call(
       'email.attachments.get',
       { attachmentId, ...(offset === undefined ? {} : { offset }) },
-      // A large file from a slow mail account takes as long as it takes.
-      { timeoutMs: 0 },
     );
     const text = atob(piece.contentBase64);
     const bytes = new Uint8Array(text.length);

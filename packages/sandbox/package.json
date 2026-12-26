@@ -6,6 +6,10 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./program-end": {
+      "types": "./src/program-end.ts",
+      "default": "./src/program-end.ts"
     }
   },
   "dependencies": {

@@ -1,6 +1,7 @@
 /** Reads and draws PDFs with PDFium, and makes new ones of some of their pages. Loaded only by the worker that does it. */
 import type { PDFiumDocument, PDFiumPage } from '@hyzyla/pdfium';
 import pdfiumWasm from '@hyzyla/pdfium/pdfium.wasm' with { type: 'file' };
+import { partOfProgram } from './packed-files.ts';
 import type { PagePictures, PdfPage } from './pdf.ts';
 import { plainPng } from './picture-decoders.ts';
 import type { Picture } from './pictures.ts';
@@ -24,7 +25,7 @@ interface Pdfium {
 
 export async function opened(bytes: Uint8Array): Promise<PDFiumDocument> {
   const { PDFiumLibrary } = await import('@hyzyla/pdfium');
-  const library = await PDFiumLibrary.init({ wasmBinary: await Bun.file(pdfiumWasm).arrayBuffer() });
+  const library = await PDFiumLibrary.init({ wasmBinary: await partOfProgram(pdfiumWasm) });
   try {
     return await library.loadDocument(bytes);
   } catch (err) {

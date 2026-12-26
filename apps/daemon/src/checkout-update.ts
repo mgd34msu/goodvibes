@@ -1,12 +1,11 @@
 import { Database } from 'bun:sqlite';
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
-import { writeFileAtomic } from '@goodvibes/sandbox';
+import { removeTree, removeTreeSync, writeFileAtomic } from '@goodvibes/sandbox';
 import { BootRollbackCoordinator, crashedAgain, CRASH_LOOP_WINDOW_MS, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
 import { whatIsKept } from './kept-database.ts';
 import {
@@ -304,7 +303,7 @@ export class CheckoutUpdate {
       await this.flush();
     }
     await this.git('worktree', 'remove', '--force', '--force', this.prepared).catch(() => {});
-    await rm(this.workFolder, { recursive: true, force: true });
+    await removeTree(this.workFolder);
   }
 
   private write(plan: UpdatePlan): void {
@@ -415,7 +414,7 @@ export class CheckoutUpdate {
     await this.removeNewPackages(packages, wasCutOff);
     await this.do([process.execPath, 'install', '--frozen-lockfile']);
     if (existsSync(this.oldWebApp)) {
-      rmSync(join(this.root, WEB_APP), { recursive: true, force: true });
+      removeTreeSync(join(this.root, WEB_APP));
       renameSync(this.oldWebApp, join(this.root, WEB_APP));
     }
     await this.installCommands();
@@ -426,10 +425,10 @@ export class CheckoutUpdate {
     const folder = join(this.root, PACKAGES);
     if (existsSync(folder)) {
       const had = new Set(old);
-      for (const name of readdirSync(folder)) if (!had.has(name)) await rm(join(folder, name), { recursive: true, force: true });
+      for (const name of readdirSync(folder)) if (!had.has(name)) await removeTree(join(folder, name));
     } else if (wasCutOff) {
       // Where the user has set Bun to another layout, nothing tells the old packages from the new ones.
-      await rm(join(this.root, 'node_modules'), { recursive: true, force: true });
+      await removeTree(join(this.root, 'node_modules'));
     }
   }
 
@@ -448,7 +447,7 @@ export class CheckoutUpdate {
     const removed = await this.changedFiles('--diff-filter=D', from.commit, to.commit);
     const folder = join(this.workFolder, 'files');
     const files = join(folder, 'tree');
-    rmSync(folder, { recursive: true, force: true });
+    removeTreeSync(folder);
     mkdirSync(files, { recursive: true });
     if (written.length > 0) {
       const env = { GIT_INDEX_FILE: join(folder, 'index') };
@@ -468,7 +467,7 @@ export class CheckoutUpdate {
       renameSync(join(files, path), file);
     }
     await this.git('-c', 'core.fsync=all', 'reset', '--quiet', to.commit);
-    rmSync(folder, { recursive: true, force: true });
+    removeTreeSync(folder);
   }
 
   /** Copies a file of the user's before it goes, unless it is the same as the one that takes its place. */
@@ -507,7 +506,7 @@ export class CheckoutUpdate {
     const { exitCode, stderr, stopped } = await this.run(startCommand, {
       env: this.env({ [CHECK_START_ENV]: '1', GOODVIBES_HOME: dataDir }),
       cwd: existsSync(cwd) ? cwd : this.root,
-      timeoutMs: CRASH_LOOP_WINDOW_MS,
+      stuckAfterMs: CRASH_LOOP_WINDOW_MS,
     });
     if (stopped) return 'the new version does not come up';
     return exitCode === 0 ? undefined : `the new version does not start: ${reasonIn(stderr) ?? `it ended with ${exitCode}`}`;

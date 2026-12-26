@@ -1510,8 +1510,10 @@ export async function compactStructured(
     if (m.attachments) {
       for (const rawAtt of m.attachments) {
         if (typeof rawAtt === 'object' && rawAtt !== null) {
-          const att = rawAtt as { dataBase64?: unknown; name?: unknown; path?: unknown };
-          if (typeof att.dataBase64 === 'string' && att.dataBase64.length > 0) {
+          const att = rawAtt as { dataBase64?: unknown; storedAs?: unknown; name?: unknown; path?: unknown };
+          if (typeof att.storedAs === 'string') {
+            c += 8_000;
+          } else if (typeof att.dataBase64 === 'string' && att.dataBase64.length > 0) {
             c += Math.min(8_000, Math.max(1_600, Math.ceil(att.dataBase64.length / 4)));
           } else {
             const nameLen = typeof att.name === 'string' ? att.name.length : 0;

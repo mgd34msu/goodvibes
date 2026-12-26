@@ -1,7 +1,8 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { removeTreeSync } from './fs-safety.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { BUN_START, PERL_ANSWERS } from './mount-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
@@ -251,7 +252,7 @@ sub become {
   $set >= 0 or failed('landlock');
   my %of = (
     # Run, write, read, and shorten a file, and connect to a socket. Make anything in a folder, and so on.
-    ro => [1 << 16 | 0b1101, 1 << 16 | 0b101], rw => [$rights, 1 << 16 | 1 << 14 | 0b111], read => [0b100, 0b100], list => [0b1000, 0],
+    ro => [1 << 16 | 0b1101, 1 << 16 | 0b101], rw => [$rights, 1 << 16 | 1 << 14 | 0b111], read => [0b1100, 0b100], list => [0b1000, 0],
   );
   # What the command can run something from, and the folders that hold a file it can run.
   my (%has, %holds);
@@ -1492,6 +1493,6 @@ function works(helper: LandlockHelper, abiVersion: number): boolean {
   } catch {
     return false;
   } finally {
-    if (folder) rmSync(folder, { recursive: true, force: true });
+    if (folder) removeTreeSync(folder);
   }
 }

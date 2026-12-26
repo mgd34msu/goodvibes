@@ -3,13 +3,14 @@
  * account there, and a conversation would go on with the wrong one.
  */
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { AcpHostError, acpInitializeParams, AcpRequestError, type AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { ProgramSignInNeededError, type DriverAuthFlowSnapshot } from '@goodvibes/driver-core';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import { readLines, stopProgram } from './agy-process.ts';
 import {
   isAntigravityAuthMethod,
@@ -35,7 +36,7 @@ import {
 } from './sign-in-link.ts';
 
 const SIGN_IN_LIMIT_MS = 5 * 60_000;
-const SIGN_OUT_LIMIT_MS = 90_000;
+const SIGN_OUT_LIMIT_MS = 5 * 60_000;
 /** A start usually takes a few seconds. After this long the user is told why it takes longer. */
 const SLOW_START_MS = 90_000;
 const SLOW_PAGE_MS = 30_000;
@@ -355,7 +356,7 @@ export class AntigravityAuthFlowManager {
     } finally {
       signal.removeEventListener('abort', end);
       signIn.takeAnswer = undefined;
-      rmSync(cwd, { recursive: true, force: true });
+      removeTreeSync(cwd);
     }
   }
 
@@ -439,12 +440,12 @@ export class AntigravityAuthFlowManager {
       });
       if (failure === undefined) return;
       throw new AntigravityError(`Antigravity is still signed in. ${signal.aborted && !stopped.aborted
-        ? `It did not answer within ${SIGN_OUT_LIMIT_MS / 1_000} seconds.`
+        ? `It did not answer within ${SIGN_OUT_LIMIT_MS / 60_000} minutes.`
         : failure}`);
     } finally {
       signal.removeEventListener('abort', end);
       if (program) await stopProgram(program);
-      rmSync(cwd, { recursive: true, force: true });
+      removeTreeSync(cwd);
     }
   }
 

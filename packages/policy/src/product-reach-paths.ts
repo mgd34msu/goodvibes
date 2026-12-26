@@ -2,7 +2,7 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { resolvePathThroughSymlinks, temporaryFolderOf } from '@goodvibes/sandbox';
 import { getWrapperValueFlags, type WalkedProgram } from './shell-ast/command-walk.ts';
 import {
   expandShellBraces as expandShellBracesUnified,
@@ -110,6 +110,8 @@ export interface ProductReachResult {
 }
 
 export interface ProductReachInput {
+  /** Whose temporary folder in GoodVibes' data is not GoodVibes' own. */
+  readonly sessionId?: string | undefined;
   readonly toolName: string;
   readonly workspaceRoot: string;
   readonly command?: string | undefined;
@@ -1641,7 +1643,7 @@ export function shellPathCandidateReachesHomes(
   }
 
   for (const candidateInput of candidateInputs) {
-    if (GOODVIBES_HOME_VAR_RE.test(candidateInput) || PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(candidateInput, gvHomes))) {
+    if (GOODVIBES_HOME_VAR_RE.test(candidateInput) || PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(candidateInput, gvHomes))) {
       return true;
     }
     const variants = expandShellBraces(candidateInput);
@@ -1666,7 +1668,7 @@ export function shellPathCandidateReachesHomes(
       if (substituted === null) return true;
       const text = expandLeadingTildeWithoutResolve(substituted, homeDir);
       if (text === null) return true;
-      if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(text, gvHomes))) return true;
+      if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(text, gvHomes))) return true;
 
       const metaRe = isBuilt === false ? SHELL_GLOB_ONLY_RE : SHELL_GLOB_OR_VAR_RE;
       const metaMatch = metaRe.exec(text);
@@ -1870,13 +1872,18 @@ export function normalizeCandidatePath(raw: string, baseDir: string, homeDir: st
 }
 
 /**
- * The folders that hold GoodVibes' own state, plus the worktree GoodVibes made for the agent being judged when
- * that agent works in one. A plain list of folders is a `StateHomes` without a worktree.
+ * The folders that hold GoodVibes' own state, plus those in there that belong to the agent being judged. A plain list of
+ * folders is a `StateHomes` without these.
  */
 export interface StateHomes extends ReadonlyArray<string> {
-  /** The agent's own worktree, as written and after following links. */
+  /** The worktree GoodVibes made for the agent when it works in one, as written and after following links. */
   readonly ownWorktree?: readonly [written: string, followed: string] | undefined;
+  /** The folder for the temporary files of its session, likewise. */
+  readonly ownTemp?: readonly [written: string, followed: string] | undefined;
 }
+
+export const ownFolders = ({ ownWorktree, ownTemp }: StateHomes): readonly (readonly [written: string, followed: string])[] =>
+  [ownWorktree, ownTemp].flatMap((own) => (own ? [own] : []));
 
 const isAtOrBelow = (folder: string, path: string): boolean => {
   const rel = relative(folder, path);
@@ -1893,18 +1900,23 @@ const followedPath = (path: string): string => {
 
 /**
  * `homes` with the agent's own worktree set, when `workspaceRoot` lies in `<root>/worktrees/<name>` for a
- * data folder the caller named (`callerRoots`) or the v4 folder. The v3 folder's worktrees are never it.
+ * data folder the caller named (`callerRoots`) or the v4 folder. The v3 folder's worktrees are never it. The same for the
+ * temporary folder of the session, if it has one.
  */
 export function stateHomesFor(
   workspaceRoot: string,
   homes: readonly string[],
   callerRoots: readonly string[],
   homeDir: string,
+  sessionId = '',
 ): StateHomes {
   const written = resolve(workspaceRoot);
   const followed = followedPath(written);
   const v3Root = resolve(homeDir, '.goodvibes');
-  for (const root of [...callerRoots, join(v3Root, 'v4')]) {
+  const roots = [...callerRoots, join(v3Root, 'v4')];
+  const temp = roots.map((root) => temporaryFolderOf(sessionId, resolve(root))).find((folder) => folder !== undefined);
+  const ownTemp = temp === undefined ? undefined : [temp, followedPath(temp)] as const;
+  for (const root of roots) {
     const absRoot = resolve(root);
     if (absRoot === v3Root) continue;
     const worktrees = join(absRoot, 'worktrees');
@@ -1914,19 +1926,20 @@ export function stateHomesFor(
     const own = join(worktrees, name);
     const ownFollowed = join(followedPath(absRoot), 'worktrees', name);
     if (!isAtOrBelow(ownFollowed, followed)) continue;
-    return Object.assign([...homes], { ownWorktree: [own, ownFollowed] as const });
+    return Object.assign([...homes], { ownWorktree: [own, ownFollowed] as const, ownTemp });
   }
-  return homes;
+  return ownTemp ? Object.assign([...homes], { ownTemp }) : homes;
 }
 
 /**
- * `text` with every spelling of the agent's own worktree written as `/w`, so the folder around it is not read as
+ * `text` with every spelling of the agent's own folders written as `/w`, so the folder around them is not read as
  * a mention. A word that climbs out with `..` is left as it is.
  */
-export function maskOwnWorktree(text: string, homes: StateHomes): string {
-  if (!homes.ownWorktree) return text;
+export function maskOwnFolders(text: string, homes: StateHomes): string {
+  const folders = ownFolders(homes).flat();
+  if (folders.length === 0) return text;
   const home = process.env['HOME']?.trim() || homedir();
-  const spellings = homes.ownWorktree.flatMap((own) => {
+  const spellings = folders.flatMap((own) => {
     if (!own.startsWith(`${home}/`)) return [own];
     const below = own.slice(home.length);
     return [own, `~${below}`, `$HOME${below}`, `\${HOME}${below}`, `"$HOME"${below}`];
@@ -1943,22 +1956,27 @@ export function maskOwnWorktree(text: string, homes: StateHomes): string {
   return out;
 }
 
-/** The one answer to whether a path is product state. A path at or in the agent's own worktree is not. */
+/** Whether it is written as a path in one of the agent's own folders and is there after following links too. */
+export const isInOwnFolder = (path: string, homes: StateHomes, followed = followedPath(path)): boolean =>
+  ownFolders(homes).some((own) => own.some((folder) => isAtOrBelow(folder, path)) && isAtOrBelow(own[1], followed));
+
+/** The one answer to whether a path is product state. A path at or in the agent's own folders is not. */
 export function pathTouchesOrContainsHome(candidatePath: string, goodvibesHomes: StateHomes, checkAncestry: boolean): boolean {
   const abs = resolve(candidatePath);
   let real = abs;
   try { real = resolvePathThroughSymlinks(abs); } catch { /* keep lexical path */ }
   if (/\.gvbackup$/i.test(abs) || /\.gvbackup$/i.test(real)) return true;
-  const own = goodvibesHomes.ownWorktree;
-  if (own && (isAtOrBelow(own[0], abs) || isAtOrBelow(own[1], abs)) && isAtOrBelow(own[1], real)) return false;
+  if (isInOwnFolder(abs, goodvibesHomes, real)) return false;
   // A mount written `<own worktree>:/app`: what stands behind the separator is judged by itself.
-  const mounted = own?.find((folder) => abs.startsWith(`${folder}:`) || abs.startsWith(`${folder},`));
+  const mounted = ownFolders(goodvibesHomes).flat().find((folder) => abs.startsWith(`${folder}:`) || abs.startsWith(`${folder},`));
   if (mounted !== undefined) {
     const rest = abs.slice(mounted.length + 1);
     return isAbsolute(rest) && pathTouchesOrContainsHome(rest, goodvibesHomes, checkAncestry);
   }
+  // A link from elsewhere into one of them, such as the one in `/tmp` that programs get where the path is too long.
+  const isLinkToOwn = isInOwnFolder(real, goodvibesHomes, real);
   for (const gvHome of goodvibesHomes) {
-    for (const target of [abs, real]) {
+    for (const target of isLinkToOwn ? [abs] : [abs, real]) {
       const relFromHome = relative(gvHome, target);
       const insideHome = relFromHome === '' || (relFromHome !== '..' && !relFromHome.startsWith(`..${sep}`) && !isAbsolute(relFromHome));
       if (insideHome) return true;

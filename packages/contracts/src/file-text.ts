@@ -21,5 +21,6 @@ export function fileText(bytes: Uint8Array, type = ''): string | undefined {
 export function fileSizeText(bytes: number): string {
   if (bytes < 1_024) return `${bytes} bytes`;
   if (bytes < 1_024 * 1_024) return `${Math.round(bytes / 1_024)} KB`;
-  return `${(bytes / (1_024 * 1_024)).toFixed(1)} MB`;
+  if (bytes < 1_024 ** 3) return `${(bytes / (1_024 * 1_024)).toFixed(1)} MB`;
+  return `${(bytes / 1_024 ** 3).toFixed(1)} GB`;
 }

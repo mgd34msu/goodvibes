@@ -1095,7 +1095,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     expect(afterDelete.ok).toBe(true);
     expect(afterDelete.output).not.toContain('Verify cleanup on delete');
 
-    // Verify post-tool HTTP hook in workflow tool runner fires AND redacts vault secrets in summary
+    // The HTTP hook after a workflow's tool fires, gets what the tool was called with, and no vault secret in the summary
     expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-hooks', enabled: true })).ok).toBe(true);
     expect((await rpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-workflows', enabled: true })).ok).toBe(true);
 
@@ -1149,7 +1149,9 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
       expect(wfRun.result?.status).toBe('completed');
 
       expect(observedPostToolPayloads.length).toBeGreaterThanOrEqual(1);
-      expect(observedPostToolPayloads.join('\n')).not.toContain(hookSecret);
+      const told = JSON.parse(observedPostToolPayloads[0] ?? '{}') as { readonly summary?: string; readonly input?: unknown };
+      expect(told.summary).not.toContain(hookSecret);
+      expect(told.input).toEqual({ query: hookSecret });
       expect(daemon.sink.getSession(sess2.id)?.id).toBe(sess2.id);
     } finally {
       hookServer.stop(true);

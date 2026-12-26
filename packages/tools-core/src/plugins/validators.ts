@@ -17,6 +17,7 @@ import {
   type PluginStructuredPanelContent,
 } from '@goodvibes/plugin-sdk';
 import type { JsonSchemaObject } from '../json-schema.ts';
+import type { LeftOutAddress } from './style-sheets.ts';
 import type {
   CapturedPluginDirectorySnapshot,
   PluginCapability,
@@ -41,7 +42,6 @@ export {
   type PluginStructuredPanelContent,
 };
 
-export const MAX_LIMITED_PLUGIN_FILE_BYTES = 2 * 1024 * 1024;
 export const LIMITED_PLUGIN_MEMORY_BYTES = 64 * 1024 * 1024;
 export const LIMITED_PLUGIN_STACK_BYTES = 256 * 1024;
 export const LIMITED_PLUGIN_TIMEOUT_MS = 10_000;
@@ -654,6 +654,11 @@ export interface BridgedPluginHook {
   unregister(): void;
 }
 
+/** When a plugin wants the command of its hook to be ended. A timer can't wait longer than 24 days. */
+export function hookTimeout(raw: unknown): { readonly timeoutMs?: number } {
+  return typeof raw === 'number' && raw > 0 ? { timeoutMs: Math.min(2 ** 31 - 1, Math.ceil(raw)) } : {};
+}
+
 export interface PluginPanelRenderedOutput {
   readonly content: string;
   readonly structured?: PluginStructuredPanelContent | undefined;
@@ -1007,8 +1012,8 @@ export interface LoadLimitedPluginOptions {
   /** Outer idle-wait timeout ceiling for interactive `api.ui.select/confirm/input` prompts (default `MAX_UI_PROMPT_WAIT_MS` = 65_000ms). */
   readonly uiPromptWaitTimeoutMs?: number | undefined;
   readonly memoryBytes?: number | undefined;
-  /** Optional pre-bundled CJS source string (used by the Worker entrypoint to avoid re-reading disk). */
-  readonly prebundledCode?: string | undefined;
+  /** Called when the plugin's own code begins to run. Reading, checking and compiling it, which takes longer the longer it is, are done then. */
+  readonly onStart?: (() => void) | undefined;
   /** Optional SharedArrayBuffer interrupt channel checked inside the QuickJS interrupt handler. */
   readonly interruptBuf?: SharedArrayBuffer | undefined;
   /** Execute QuickJS-WASM inside an isolated Bun Worker thread (defaults to `true` in `loadLimitedPluginInWorker`). */
@@ -1030,6 +1035,10 @@ export interface SandboxedPluginInstance {
   readonly channels: readonly BridgedPluginChannel[];
   readonly hooks: readonly BridgedPluginHook[];
   readonly panels: readonly BridgedPluginPanel[];
+  /** The style sheets the plugin imports, as one. */
+  readonly css?: string | undefined;
+  /** What they name outside the plugin. */
+  readonly leftOut: readonly LeftOutAddress[];
   readonly disposed: boolean;
   emitEvent(eventName: string, payload: unknown): Promise<void>;
   deactivate(): Promise<void>;

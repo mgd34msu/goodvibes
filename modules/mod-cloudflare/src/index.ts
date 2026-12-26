@@ -132,8 +132,15 @@ export class CloudflareService {
     const client = await this.getApiClient();
     const { zoneId, recordId, ...given } = input;
     const record = { ...given, name: assertValidDnsRecordName(input.name) };
-    if (recordId !== undefined) return client.updateDnsRecord(zoneId, recordId, record);
     dnsRecordBody(record); // Refuses what can't be sent before anything is asked.
+    if (recordId !== undefined) {
+      // One of a type that can't be written here would become another record.
+      const { type } = await client.getDnsRecord(zoneId, recordId);
+      if (type && !DNS_RECORD_TYPES.some((known) => known === type.toUpperCase())) {
+        throw new CloudflareControlPlaneError(`Records of the type ${type} can't be changed here, only deleted`, 'CLOUDFLARE_DNS_TYPE_NOT_WRITABLE', 400);
+      }
+      return client.updateDnsRecord(zoneId, recordId, record);
+    }
     const key = dnsContentKey(input.type, input.content);
     const same = (await client.listDnsRecords(zoneId, { type: input.type, name: record.name })).find((r) =>
       r.type.toUpperCase() === input.type

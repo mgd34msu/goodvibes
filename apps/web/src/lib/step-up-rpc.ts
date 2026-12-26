@@ -65,6 +65,7 @@ export interface StepUpClientCallOptions {
   readonly idempotencyKey?: string | undefined;
   readonly timeoutMs?: number | undefined;
   readonly stepUpAssertion?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export type StepUpRpcClient = Pick<GoodVibesClient, 'call'> & {
@@ -85,6 +86,7 @@ export interface CallRpcWithStepUpOptions {
   readonly idempotencyKey?: string | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export type StepUpAssertionPayload = string | WebAuthnStepUpAssertionPayload;
@@ -690,7 +692,7 @@ async function postRpcOverHttpOrRelay<TResult = unknown>(
     idempotencyKey: options?.idempotencyKey,
     stepUpAssertion,
     repeatable: options?.idempotencyKey !== undefined,
-    timeoutMs: options?.timeoutMs ?? 0,
+    signal: options?.signal ?? (options?.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined),
   }, tunnel);
 
   const rawText = res.text;
@@ -818,28 +820,28 @@ export async function callRpcWithStepUp<TResult = unknown>(
   options?: CallRpcWithStepUpOptions | undefined,
 ): Promise<TResult> {
   const rawClient = unwrapStepUpRawClient(client);
+  const callOptions = {
+    ...(stepUpAssertion ? { stepUpAssertion } : {}),
+    ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
+    ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
+  };
   if (!stepUpAssertion) {
-    if (options?.timeoutMs !== undefined || options?.idempotencyKey !== undefined) {
-      return rawClient.call<TResult>(rpcMethod, params, {
-        ...(options.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
-        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      });
-    }
-    return rawClient.call<TResult>(rpcMethod, params);
+    return Object.keys(callOptions).length > 0
+      ? rawClient.call<TResult>(rpcMethod, params, callOptions)
+      : rawClient.call<TResult>(rpcMethod, params);
   }
   const transport: ActiveClientTransport = typeof rawClient.getActiveTransport === 'function'
     ? rawClient.getActiveTransport()
     : 'ws';
+  // Before there is a connection only a request of its own gets through. After that the client also fetches lost answers.
+  const needsOwnRequest = (transport === 'relay' || transport === 'sse')
+    && (options?.token !== undefined || options?.fetchImpl !== undefined
+      || rawClient.getState?.().connection !== 'connected');
 
-  if (transport === 'relay' || transport === 'sse') {
-    return postRpcOverHttpOrRelay<TResult>(rawClient, rpcMethod, params, stepUpAssertion, options);
-  }
-
-  return rawClient.call<TResult>(rpcMethod, params, {
-    stepUpAssertion,
-    ...(options?.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : {}),
-    ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-  });
+  return needsOwnRequest
+    ? postRpcOverHttpOrRelay<TResult>(rawClient, rpcMethod, params, stepUpAssertion, options)
+    : rawClient.call<TResult>(rpcMethod, params, callOptions);
 }
 
 const stepUpRawClientMap = new WeakMap<object, StepUpRpcClient>();
@@ -942,22 +944,18 @@ export function createStepUpAwareClientProxy(
       ? idempotencyKeyOrOptions
       : optsObj?.idempotencyKey;
     const effectiveTimeoutMs = optsObj?.timeoutMs ?? timeoutMs;
+    const optionsWithAssertion: CallRpcWithStepUpOptions = {
+      ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+      ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
+      ...(optsObj?.signal ? { signal: optsObj.signal } : {}),
+    };
     const existingAssertion = typeof optsObj?.stepUpAssertion === 'string' && optsObj.stepUpAssertion.trim().length > 0
       ? optsObj.stepUpAssertion.trim()
       : undefined;
 
     if (existingAssertion) {
       const paramRecord = asRecord(params) ?? undefined;
-      return callRpcWithStepUp<TResult>(
-        underlying,
-        method,
-        paramRecord,
-        existingAssertion,
-        {
-          ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-          ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
-        },
-      );
+      return callRpcWithStepUp<TResult>(underlying, method, paramRecord, existingAssertion, optionsWithAssertion);
     }
 
     if (method === 'stepup.challenge.mint') {
@@ -991,16 +989,7 @@ export function createStepUpAwareClientProxy(
         if (!encodedAssertion) {
           throw new StepUpCancelledError();
         }
-        const result = await callRpcWithStepUp<TResult>(
-          underlying,
-          method,
-          paramRecord,
-          encodedAssertion,
-          {
-            ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-            ...(effectiveTimeoutMs !== undefined ? { timeoutMs: effectiveTimeoutMs } : {}),
-          },
-        );
+        const result = await callRpcWithStepUp<TResult>(underlying, method, paramRecord, encodedAssertion, optionsWithAssertion);
         retryCompleted = true;
         retriedResult = result;
         return result;

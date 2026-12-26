@@ -1,9 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, removeTreeSync } from '@goodvibes/sandbox';
 import { isReadable } from './checkpoint-notes.ts';
+import { hashSizeOf } from './exact-files.ts';
+import { listAllGit, listGit, nameText, placeOf, textName } from './file-names.ts';
+import { discoverRepoLayout } from './hardening.ts';
 import {
+  addAllFiles,
   addIgnoredFiles,
   CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
   createTempCheckpointIndexDir,
@@ -17,7 +21,7 @@ import {
   type GitExecOptions,
   type VcsContainmentOptions,
 } from './index.ts';
-import { keepLeftOutFiles } from './sparse-checkout.ts';
+import { addToIndex, keepLeftOutFiles, updateIndex } from './sparse-checkout.ts';
 
 const DEFAULT_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 /** Commits that travel when all of the history is too much and nothing says what the other computer has. */
@@ -214,7 +218,10 @@ function pathBelow(top: string, folder: string): string | undefined {
   return rel && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel) ? rel : undefined;
 }
 
-/** What in the worktree does not travel with it: repositories of their own in it, and GoodVibes' own folders unless the repository tracks them. */
+/**
+ * What in the worktree does not travel with it: repositories of their own in it, and GoodVibes' own folders unless the
+ * repository tracks them. Folders have their names as `listGit` gives them.
+ */
 async function foldersLeftBehind(
   worktree: string,
   leaveOut: readonly string[],
@@ -222,13 +229,11 @@ async function foldersLeftBehind(
 ): Promise<{ readonly folders: readonly string[]; readonly warnings: readonly string[] }> {
   const top = realpathSync(worktree);
   const ownFolders = async (...which: string[]): Promise<Set<string>> => {
-    const listing = await gitOutput(
-      worktree,
-      ['ls-files', '-z', '--full-name', ...which, '--', ':(top,glob)**/.goodvibes/**'],
-      'list the files of the project',
-      c,
-    );
-    return new Set(listing.split('\0').filter(Boolean).map((path) => path.slice(0, `/${path}`.indexOf('/.goodvibes/') + '.goodvibes'.length)));
+    const folders = new Set<string>();
+    await listGit(worktree, ['ls-files', '-z', '--full-name', ...which, '--', ':(top,glob)**/.goodvibes/**'], c, (path) => {
+      folders.add(path.slice(0, `/${path}`.indexOf('/.goodvibes/') + '.goodvibes'.length));
+    });
+    return folders;
   };
   const [nested, tracked, untracked] = await Promise.all([
     listUntrackedRepositories(worktree, c),
@@ -237,10 +242,10 @@ async function foldersLeftBehind(
   ]);
   const own = [...untracked].filter((folder) => !tracked.has(folder));
   return {
-    folders: [...nested, ...own, ...leaveOut.flatMap((folder) => pathBelow(top, folder) ?? [])],
+    folders: [...nested, ...own, ...leaveOut.flatMap((folder) => pathBelow(top, folder) ?? []).map(textName)],
     warnings: [
-      ...nested.map((folder) => `"${folder}" is a repository of its own inside the project and stays behind.`),
-      ...own.map((folder) => `"${folder}" is not part of the repository and stays behind.`),
+      ...nested.map((folder) => `"${nameText(folder)}" is a repository of its own inside the project and stays behind.`),
+      ...own.map((folder) => `"${nameText(folder)}" is not part of the repository and stays behind.`),
     ],
   };
 }
@@ -251,7 +256,7 @@ async function withTemporaryIndex<T>(
   c: VcsContainmentOptions,
   use: (options: GitExecOptions, dir: string) => Promise<T>,
 ): Promise<T> {
-  const dir = await createTempCheckpointIndexDir(worktree, c);
+  const dir = createTempCheckpointIndexDir(worktree);
   try {
     return await use({
       ...c,
@@ -260,7 +265,7 @@ async function withTemporaryIndex<T>(
       exactFiles: true,
     }, dir);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }
 
@@ -300,19 +305,12 @@ async function commitWorktree(
   const files = await withTemporaryIndex(worktree, c, async (options, dir) => {
     if (headSha) await gitOutput(worktree, ['read-tree', headSha], 'read the last commit', options);
     await keepLeftOutFiles(worktree, c, options, true);
-    const excluded = left.folders.map((folder) => `:(top,exclude,literal)${folder}`);
-    const added = await execHardenedGit(
-      worktree,
-      ['add', '-A', '--ignore-errors', ...(excluded.length > 0 ? ['--', ':/', ...excluded] : [])],
-      options,
-    );
-    const unreadable = new Set([...added.stderr.matchAll(
-      /^(?:error: open\("(.+)"\)|error: unable to index file '(.+)'|warning: could not open directory '(.+?)\/?')/gm,
-    )].map((match) => match[1] ?? match[2] ?? match[3]!));
-    if (unreadable.size === 0 && !added.ok) throw new Error(`Git could not store the files: ${added.stderr.trim() || added.stdout.trim()}`);
-    for (const path of ignored) if (!isReadable(join(worktree, path))) unreadable.add(path);
-    if (unreadable.size > 0) warnings.push(`Could not be read, so it stays behind: ${quoted([...unreadable])}.`);
-    await addIgnoredFiles(worktree, ignored.filter((path) => !unreadable.has(path)), dir, options);
+    const top = discoverRepoLayout(worktree).worktreeRoot ?? worktree;
+    const hashSize = hashSizeOf(headSha ?? (await gitOutput(worktree, ['hash-object', '-t', 'tree', '/dev/null'], 'store the files', c)).trim());
+    const unreadable = new Set(await addAllFiles({ top, tmpDir: dir, hashSize, containment: c }, options, left.folders));
+    for (const path of ignored) if (!isReadable(placeOf(worktree, path))) unreadable.add(path);
+    if (unreadable.size > 0) warnings.push(`Could not be read, so it stays behind: ${quoted([...unreadable].map(nameText))}.`);
+    await addIgnoredFiles(worktree, ignored.filter((path) => !unreadable.has(path)), options);
     return storeTree(worktree, (await gitOutput(worktree, ['write-tree'], 'store the files', options)).trim(), headSha, c);
   });
 
@@ -325,15 +323,16 @@ async function commitWorktree(
     } else {
       warnings.push('A merge was not finished: its files travel as they are, but not as a merge that goes on.');
     }
-    const submodules = (await gitOutput(worktree, ['ls-files', '--stage', '-z'], 'list the files of the project', c))
-      .split('\0')
-      .flatMap((entry) => (entry.startsWith('160000 ') ? [entry.slice(entry.indexOf('\t') + 1)] : []));
+    const submodules: string[] = [];
+    await listGit(worktree, ['ls-files', '--stage', '-z'], c, (entry) => {
+      if (entry.startsWith('160000 ')) submodules.push(nameText(entry.slice(entry.indexOf('\t') + 1)));
+    });
     if (submodules.length > 0) warnings.push(`The files of submodules stay behind: ${quoted(submodules)}.`);
   }
   return { committed: { source, headSha, files, staged }, warnings };
 }
 
-/** One changed or new file of a commit, with what it was before. */
+/** One changed or new file of a commit, with what it was before. The path is as `listGit` gives it. */
 interface ChangedFile {
   readonly path: string;
   readonly bytes: number;
@@ -342,17 +341,12 @@ interface ChangedFile {
 
 async function changedFiles(worktree: string, commit: string, parent: string | undefined, c: VcsContainmentOptions): Promise<ChangedFile[]> {
   const sizes = new Map<string, number>();
-  for (const entry of (await gitOutput(worktree, ['ls-tree', '-r', '-l', '-z', commit], 'list the files', c)).split('\0')) {
+  await listGit(worktree, ['ls-tree', '-r', '-l', '-z', commit], c, (entry) => {
     const tab = entry.indexOf('\t');
-    if (tab > 0) sizes.set(entry.slice(tab + 1), Number.parseInt(entry.slice(0, tab).split(/\s+/).at(-1) ?? '', 10) || 0);
-  }
+    sizes.set(entry.slice(tab + 1), Number.parseInt(entry.slice(0, tab).split(/\s+/).at(-1) ?? '', 10) || 0);
+  });
   if (!parent) return [...sizes].map(([path, bytes]) => ({ path, bytes }));
-  const listing = (await gitOutput(
-    worktree,
-    ['diff-tree', '-r', '-z', '--no-renames', '--raw', '--full-index', parent, commit],
-    'list the changes',
-    c,
-  )).split('\0');
+  const listing = await listAllGit(worktree, ['diff-tree', '-r', '-z', '--no-renames', '--raw', '--full-index', parent, commit], c);
   const changed: ChangedFile[] = [];
   for (let i = 0; i + 1 < listing.length; i += 2) {
     const [oldMode, , oldSha, , status] = listing[i]!.replace(/^:/, '').split(' ');
@@ -374,12 +368,8 @@ async function withoutFiles(
   if (drop.length === 0) return stored;
   return withTemporaryIndex(worktree, c, async (options) => {
     await gitOutput(worktree, ['read-tree', stored.sha], 'read the files', options);
-    for (const { path, before } of drop) {
-      const args = before
-        ? ['update-index', '--cacheinfo', `${before.mode},${before.sha},${path}`]
-        : ['update-index', '--force-remove', '--', path];
-      await gitOutput(worktree, args, 'leave a file out', options);
-    }
+    await updateIndex(worktree, ['--force-remove'], drop.flatMap(({ path, before }) => (before ? [] : [path])), options);
+    await addToIndex(worktree, drop.flatMap(({ path, before }) => (before ? [[path, `${before.mode} ${before.sha}`] as const] : [])), options);
     return storeTree(worktree, (await gitOutput(worktree, ['write-tree'], 'store the files', options)).trim(), parent, c);
   });
 }
@@ -519,7 +509,7 @@ export async function packHandoffRepository(
         await setRefs(withCheckpoints);
         fits = await write(cut);
         if (fits) {
-          const named = quoted([...left].slice(0, 20));
+          const named = quoted([...left].slice(0, 20).map(nameText));
           warnings.add(`Too large to travel, so what was changed in it stays behind: ${named}${left.size > 20 ? ` and ${left.size - 20} more` : ''}.`);
         }
       }

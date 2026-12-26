@@ -1,4 +1,3 @@
-import { rmSync } from 'node:fs';
 import { GoodVibesClient, type ClientAccess } from '@goodvibes/client-runtime';
 import type {
   AutonomyLevel,
@@ -7,6 +6,7 @@ import type {
   ShellSnapshot,
 } from '@goodvibes/contracts';
 import type { RunningDaemon } from '@goodvibes/daemon';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
 import {
   bootstrapDaemonConnection,
@@ -14,9 +14,11 @@ import {
   handleRelayCommand,
   isDisallowedSshDriverSetting,
   readLiveDiscovery,
+  runningService,
 } from '../cli-daemon-bootstrap.ts';
 import { createSwitchableGoodVibesClient } from '../cli-hosts.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
+import { noteWaitingCommand } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 
 export interface TransientSessionOverridesRestore {
@@ -74,6 +76,15 @@ export async function handleDaemonRelayAndGuards(input: {
   const { parsed, options, cwd, dataDir, out, errOut } = input;
 
   if (parsed.command === 'daemon' || parsed.command === 'web') {
+    // `goodvibes daemon stop` would start one otherwise.
+    if (parsed.subArgs[0]) {
+      return emitUsageError(
+        `"goodvibes ${parsed.command}" takes no further word (got "${parsed.subArgs[0]}"). For the installed service use "goodvibes service status|start|stop|restart".`,
+        parsed.output,
+        out,
+        errOut,
+      );
+    }
     return handleDaemonOrWebCommand({
       parsed,
       cwd,
@@ -149,8 +160,7 @@ export async function handleDaemonRelayAndGuards(input: {
     return null;
   })();
   if (requiresLiveDaemonReason && !parsed.standalone && !options.standaloneDaemonOptions) {
-    const live = await readLiveDiscovery(dataDir);
-    if (!live) {
+    if (!await runningService(dataDir)) {
       const msg = `${requiresLiveDaemonReason} Start it with \`goodvibes daemon\` first.`;
       if (parsed.output === 'json' || parsed.output === 'stream-json') {
         out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
@@ -169,6 +179,7 @@ export async function connectCliDaemonSession(input: {
   readonly options: CliRunOptions;
   readonly dataDir: string;
   readonly lifecycle: DaemonSessionLifecycleState;
+  readonly errOut: (text: string) => void;
 }): Promise<{
   readonly wsUrl: string;
   readonly token: string | undefined;
@@ -226,6 +237,7 @@ export async function connectCliDaemonSession(input: {
   const switchableClient = createSwitchableGoodVibesClient(rawClient);
   const activeClient = switchableClient.client;
   lifecycle.client = activeClient;
+  if (!isLongLivedClient) noteWaitingCommand(activeClient, input.errOut);
   await activeClient.connect();
   const snapshot = await activeClient.call<ShellSnapshot>('shell.snapshot', {});
 
@@ -332,6 +344,6 @@ export async function cleanupCliDaemonSession(
   try {
     if (embeddedDaemon) await embeddedDaemon.stop();
   } finally {
-    if (ephemeralStandaloneDir) rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
+    if (ephemeralStandaloneDir) removeTreeSync(ephemeralStandaloneDir);
   }
 }

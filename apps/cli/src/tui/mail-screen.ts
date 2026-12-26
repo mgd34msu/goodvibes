@@ -1,11 +1,11 @@
 /** The mail in the terminal: what it asks for, and what its keys and clicks do. */
 import { basename, dirname } from 'node:path';
-import { openMail, readMailFile } from '@goodvibes/client-runtime';
+import { MAIL_SEARCH_PAUSE_MS, openMail, readMailFile, type MailOnServer } from '@goodvibes/client-runtime';
 import { fileText } from '@goodvibes/contracts';
 import { openWithDesktop } from './full-table.ts';
 import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
-import { MAIL_FOLDERS, maxMailScroll, type Mail, type MailFile, type MailFolder, type OpenedMail } from './modals/mail.ts';
-import { PagedRows } from './paged-rows.ts';
+import { MAIL_FOLDERS, maxMailScroll, olderLines, type Mail, type MailFile, type MailFolder, type OlderMails, type OpenedMail } from './modals/mail.ts';
+import { PagedRows, READ_AHEAD } from './paged-rows.ts';
 import { placeToOpen, saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -41,18 +41,55 @@ function say(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal
 }
 
 /** The mails of a folder. They are read while the screen shows them. */
-function mailsOf(tui: TuiSessionState, actions: TuiSessionActions, folder: MailFolder, query: string, screen: () => MailModal): PagedRows<Mail> {
-  const mails: PagedRows<Mail> = new PagedRows<Mail>(async (page) => {
-    const { messages, total } = await callAutoEnableRpc<{ messages: Mail[]; total: number }>(
+function mailsOf(tui: TuiSessionState, actions: TuiSessionActions, folder: MailFolder, query: string, screen: () => MailModal): MailModal['mails'] {
+  const mails: MailModal['mails'] = new PagedRows<Mail, readonly MailOnServer[]>(async (page) => {
+    const { messages, total, missing } = await callAutoEnableRpc<{ messages: Mail[]; total: number; missing: readonly MailOnServer[] }>(
       tui, 'mod-email', 'email.list', { folder, previewChars: MAIL_PREVIEW_CHARS, ...page },
     );
-    return { items: messages, total };
+    return { items: messages, total, about: missing };
   }, () => {
     if (tui.closed || tui.activeWorkspaceModal !== screen() || screen().mails !== mails) return false;
     draw(actions, screen());
+    fetchOlder(tui, actions, screen());
     return true;
   }, query);
   return mails;
+}
+
+/**
+ * Goes on with what the mail server has once the selected mail comes near the place where some are missing. Mails that
+ * did not come are asked for again only with `isRetry`.
+ */
+function fetchOlder(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, isRetry = false): void {
+  const { folder, mails } = screen;
+  const query = mails.shownQuery;
+  const isSameList = screen.older?.folder === folder && screen.older.query === query;
+  const older: OlderMails = isSameList ? screen.older! : { folder, query, wasAsked: false, isAsking: false };
+  if (!isSameList) clearTimeout(screen.older?.pause);
+  screen.older = older;
+  const isNear = olderLines(screen).some(({ index, isProblem }) => (isRetry || !isProblem) && index <= mails.selectedIndex + READ_AHEAD);
+  if (older.isAsking || !isNear) return;
+  const isShown = (): boolean => !tui.closed && tui.activeWorkspaceModal === screen && screen.older === older;
+  const ask = async (): Promise<void> => {
+    if (isShown()) {
+      older.wasAsked = true;
+      try {
+        await tui.client.call('email.older', { folder, query, retry: isRetry }, { isShown: true });
+        older.error = undefined;
+        if (isShown()) await mails.reloadFrom(Math.min(mails.rows?.length ?? 0, ...olderLines(screen).map(({ index }) => index)));
+      } catch (err) {
+        older.error = messageOf(err);
+      }
+    }
+    older.isAsking = false;
+    if (!isShown()) return;
+    draw(actions, screen);
+    fetchOlder(tui, actions, screen);
+  };
+  older.isAsking = true;
+  // What is typed is looked for on the mail server once nobody types on
+  if (query && !older.wasAsked) older.pause = setTimeout(() => void ask(), MAIL_SEARCH_PAUSE_MS);
+  else void ask();
 }
 
 export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions): void {
@@ -67,7 +104,10 @@ export function openMailScreen(tui: TuiSessionState, actions: TuiSessionActions)
 
 /** Reads the open list again after mails changed or the service was away. */
 export function refreshMails(tui: TuiSessionState): void {
-  if (tui.activeWorkspaceModal?.kind === 'mail') void tui.activeWorkspaceModal.mails.reload();
+  const screen = tui.activeWorkspaceModal;
+  if (screen?.kind !== 'mail') return;
+  if (screen.older) screen.older.error = undefined;
+  void screen.mails.reload();
 }
 
 function showFolder(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, folder: MailFolder): void {
@@ -81,13 +121,15 @@ async function getNewMail(tui: TuiSessionState, actions: TuiSessionActions, scre
   screen.isSyncing = true;
   say(tui, actions, screen, 'Getting new mail…');
   try {
-    const { synced, mailboxes, failed } = await tui.client.call<{
-      synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }>;
-    }>('email.sync', { limit: 15 }, { timeoutMs: 120_000 });
+    const { synced, mailboxes, failed, goesOn } = await tui.client.call<{
+      synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }>; goesOn: boolean;
+    }>('email.sync', { limit: 15 });
     await screen.mails.reload();
+    fetchOlder(tui, actions, screen, true);
+    const news = `${synced} new mail${synced === 1 ? '' : 's'}`;
     say(tui, actions, screen, [
       mailboxes === 0 ? 'No email account is connected. Connect one in the web app under Personal, Mail.'
-        : synced === 0 ? 'No new mail' : `${synced} new mail${synced === 1 ? '' : 's'}`,
+        : goesOn ? `${news}, and more are on their way` : synced === 0 ? 'No new mail' : news,
       ...failed.map(({ mailbox, error }) => `Could not fetch mail for ${mailbox}: ${error}`),
     ].join('. '), failed.length > 0);
   } catch (err) {
@@ -217,6 +259,7 @@ export function handleMailKey(tui: TuiSessionState, actions: TuiSessionActions, 
     mails.select(index);
     screen.notice = undefined;
     draw(actions, screen);
+    fetchOlder(tui, actions, screen);
   };
   if (nav === 'move-up') return move(mails.selectedIndex - 1);
   if (nav === 'move-down') return move(mails.selectedIndex + 1);
@@ -253,6 +296,10 @@ export function handleMailHit(tui: TuiSessionState, actions: TuiSessionActions, 
   const folder = MAIL_FOLDERS.find(({ id }) => hitId === `tab:mail:${id}`);
   if (folder) {
     showFolder(tui, actions, screen, folder.id);
+    return true;
+  }
+  if (hitId === 'mail-older') {
+    fetchOlder(tui, actions, screen, true);
     return true;
   }
   const [what, at] = hitId.split(':');

@@ -4657,7 +4657,7 @@ describe('origin and transport security', () => {
         expect(deleteCount).toBe(deletesBeforeReplace + 1);
         expect(daemonA.tools.list().some((t) => t.name === 'mcp:srv1:alpha_tool')).toBe(true);
 
-        // Fresh server add hitting persistence failure must stop the new client and leak zero tools/clients
+        // A new server that can't be saved is not started
         toolLabel = 'beta_tool';
         const deletesBeforeFresh = deleteCount;
         const failedFresh = await callRpc(daemonA.url, daemonA.token, 'mcp.servers.add', {
@@ -4668,7 +4668,7 @@ describe('origin and transport security', () => {
         });
         expect(failedFresh.ok).toBe(false);
         expect(failedFresh.message ?? '').toMatch(/simulated_mcp_persist_failure/i);
-        expect(deleteCount).toBe(deletesBeforeFresh + 1);
+        expect(deleteCount).toBe(deletesBeforeFresh);
         expect(daemonA.tools.list().some((t) => t.name === 'mcp:srv2:beta_tool')).toBe(false);
 
         const listed = await callRpc<{ servers: Array<{ id: string; tools: string[] }> }>(daemonA.url, daemonA.token, 'mcp.servers.list', {});

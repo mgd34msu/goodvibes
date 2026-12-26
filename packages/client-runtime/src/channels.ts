@@ -13,7 +13,7 @@ export interface MessagingChannel {
   readonly listenerActive?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved. */
   readonly missingSecrets?: readonly string[] | undefined;
-  /** Why what was written while nothing listened can't be fetched, as a sentence. */
+  /** Why what was written while nothing listened can't be fetched, or what of it was left out, in whole sentences. */
   readonly missedProblem?: string | undefined;
   /** Only added accounts can write to GoodVibes here. */
   readonly accountRequired?: boolean | undefined;
@@ -88,13 +88,15 @@ export interface UndeliveredMessage {
   readonly createdAt: number;
 }
 
-/** What an unknown sender wrote to a Telegram bot. It waits until the user approves or rejects it. */
+/** What an unknown sender wrote to a Telegram bot, or came here in a backup without an answer. It waits until the user decides on it. */
 export interface HeldMessage {
   readonly id: string;
   readonly channelId: string;
   readonly sender: string;
   readonly text: string;
   readonly createdAt: number;
+  /** Not from an unknown sender: it had no answer yet when the backup this home comes from was made. */
+  readonly isFromBackup?: boolean | undefined;
 }
 
 /** A part of the messages that wait, the newest first, and how many wait in all. */
@@ -123,13 +125,23 @@ export async function undeliveredMessages(call: ProgramRpcCall, part: WaitingPar
   return waitingMessages(items, total, channelId);
 }
 
-/** Of one channel, or of all of them. */
-export async function heldMessages(call: ProgramRpcCall, part: WaitingPart, channelId?: string): Promise<WaitingMessages<HeldMessage>> {
-  const { reviews, total } = await call('channels.delegated.list', { state: 'pending', ...(channelId ? { channelId } : {}), ...part }) as {
+/** Of one channel, or of all of them. `isFromBackup` takes only those of a backup, or only those of unknown senders. */
+export async function heldMessages(
+  call: ProgramRpcCall,
+  part: WaitingPart,
+  { channelId, isFromBackup }: { readonly channelId?: string; readonly isFromBackup?: boolean } = {},
+): Promise<WaitingMessages<HeldMessage>> {
+  const { reviews, total } = await call('channels.delegated.list', {
+    state: 'pending',
+    ...(channelId ? { channelId } : {}),
+    ...(isFromBackup === undefined ? {} : { isFromBackup }),
+    ...part,
+  }) as {
     readonly reviews: ReadonlyArray<Omit<HeldMessage, 'text'> & { readonly content: string }>;
     readonly total?: number;
   };
-  return waitingMessages(reviews.map(({ id, channelId: from, sender, content, createdAt }) => ({ id, channelId: from, sender, text: content, createdAt })), total, channelId);
+  const messages = reviews.map(({ content, ...message }): HeldMessage => ({ ...message, text: content }));
+  return waitingMessages(messages.filter((message) => isFromBackup === undefined || isFromBackup === Boolean(message.isFromBackup)), total, channelId);
 }
 
 /** `false` when the channel has another address by now and `toNewAddress` was not said. Throws the reason when the channel did not take it. */

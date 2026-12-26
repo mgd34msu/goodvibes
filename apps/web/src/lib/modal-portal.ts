@@ -11,6 +11,9 @@ const LAYER_PRIORITY: Record<ModalLayer, number> = {
   stepup: 2,
 };
 
+/** The notices lie above every dialog and stay in reach while one is open: their controls come after its last one. */
+export const NOTICES_ID = 'gv-notices';
+
 const FOCUSABLE_SELECTOR = [
   'a[href]',
   'area[href]',
@@ -202,8 +205,12 @@ function handleGlobalModalKeyDown(e: KeyboardEvent): void {
   const dialog = top.getDialog();
   if (!dialog || !dialog.isConnected) return;
 
-  const focusables = getFocusableElements(dialog);
-  if (focusables.length === 0) {
+  const notices = document.getElementById(NOTICES_ID);
+  const inDialog = getFocusableElements(dialog);
+  const inNotices = notices ? getFocusableElements(notices) : [];
+  const first = inDialog[0] ?? inNotices[0];
+  const last = inNotices.at(-1) ?? inDialog.at(-1);
+  if (!first || !last) {
     e.preventDefault();
     if (!dialog.hasAttribute('tabindex')) {
       dialog.setAttribute('tabindex', '-1');
@@ -212,24 +219,21 @@ function handleGlobalModalKeyDown(e: KeyboardEvent): void {
     return;
   }
 
-  const first = focusables[0]!;
-  const last = focusables[focusables.length - 1]!;
   const active = document.activeElement as HTMLElement | null;
-
-  if (!active || !dialog.contains(active)) {
+  const goTo = (el: HTMLElement): void => {
     e.preventDefault();
-    (e.shiftKey ? last : first).focus();
-    return;
-  }
+    el.focus();
+  };
 
-  if (e.shiftKey) {
-    if (active === first || active === dialog) {
-      e.preventDefault();
-      last.focus();
-    }
+  if (!active || !(dialog.contains(active) || notices?.contains(active))) {
+    goTo(e.shiftKey ? last : first);
+  } else if (e.shiftKey) {
+    if (active === first || active === dialog) goTo(last);
+    else if (active === inNotices[0]) goTo(inDialog.at(-1) ?? last);
   } else if (active === last) {
-    e.preventDefault();
-    first.focus();
+    goTo(first);
+  } else if (active === inDialog.at(-1)) {
+    goTo(inNotices[0] ?? first);
   }
 }
 
@@ -239,7 +243,7 @@ function handleGlobalModalFocusIn(e: FocusEvent): void {
   const dialog = top.getDialog();
   if (!dialog || !dialog.isConnected) return;
   const target = e.target as HTMLElement | null;
-  if (target && !dialog.contains(target)) {
+  if (target && !dialog.contains(target) && !document.getElementById(NOTICES_ID)?.contains(target)) {
     focusModalEntry(top);
   }
 }

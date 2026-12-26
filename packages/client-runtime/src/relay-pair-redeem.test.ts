@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  RELAY_CODE_HEADER,
   decodeTunnelMessage,
+  deriveRendezvousId,
   encodeRelayPairingPayloadCore,
   encodeTunnelMessage,
   generateP256EcdhKeyPair,
@@ -8,8 +10,6 @@ import {
   type RelaySecureChannel,
 } from '@goodvibes/relay-protocol';
 import {
-  CLIENT_RELAY_CODE_HEADER,
-  deriveClientRendezvousId,
   parseRelayPairingPayload,
   redeemPairingCodeOverRelay,
   relayBase64UrlDecode,
@@ -91,7 +91,7 @@ async function createE2eeRelayPairingPeer(
   }) => Promise<{ readonly status: number; readonly body: string }>,
 ) {
   const staticKp = await generateP256EcdhKeyPair();
-  const rendezvousId = await deriveClientRendezvousId(staticKp.rawPublicKey);
+  const rendezvousId = deriveRendezvousId(staticKp.rawPublicKey);
   const relayCode = 'gvrc_cold_pair_code_1234567890';
   const relayUrl = 'wss://relay.example.test/ws';
   const encodedPairing = encodeRelayPairingPayloadCore({
@@ -232,7 +232,7 @@ describe('redeemPairingCodeOverRelay', () => {
     expect(sent.method).toBe('POST');
     expect(sent.path).toBe('/api/pair/redeem');
     expect(sent.headers['content-type']).toBe('application/json');
-    expect(sent.headers[CLIENT_RELAY_CODE_HEADER]).toBe(peer.relayCode);
+    expect(sent.headers[RELAY_CODE_HEADER]).toBe(peer.relayCode);
     expect(sent.headers['origin']).toBe('https://goodvibes.example.test');
     expect(JSON.parse(sent.bodyText)).toEqual({
       code: 'GVP-COLD-PAIR-42',

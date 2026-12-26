@@ -40,6 +40,8 @@ import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
+export * from './error-answers.ts';
+export * from './hook-runs.ts';
 export * from './key-hold.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
@@ -61,6 +63,7 @@ export * from './message-parts.ts';
 export * from './own-turn.ts';
 export * from './search-text.ts';
 export * from './speech-language.ts';
+export * from './speech-parts.ts';
 export * from './spoken-text.ts';
 export * from './stored-keys.ts';
 export * from './text-piece.ts';
@@ -227,7 +230,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('project.deleted'), projectId: z.string() }),
   /** `agent` when a reply of the parent session started it; forks and branches have a parent too. */
   z.object({ type: z.literal('session.created'), session: SessionRecordSchema, agent: z.boolean().optional() }),
-  z.object({ type: z.literal('session.updated'), session: SessionRecordSchema }),
+  /** `branchSwitched` when other messages of its tree are shown from now on. */
+  z.object({ type: z.literal('session.updated'), session: SessionRecordSchema, branchSwitched: z.literal(true).optional() }),
   z.object({ type: z.literal('session.deleted'), sessionId: z.string() }),
   z.object({
     type: z.literal('session.rewound'),
@@ -235,6 +239,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     upToMessageId: z.string().optional(),
     clearAll: z.boolean().optional(),
     removedCount: z.number().int().nonnegative(),
+    /** The marked place in a session with branches from now on. */
+    activeLeafId: z.string().optional(),
   }),
   z.object({ type: z.literal('message.upserted'), message: MessageRecordSchema }),
   z.object({ type: z.literal('session.noted'), note: SessionNoteSchema }),
@@ -327,6 +333,10 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('purchases.updated') }),
   /** Mails came in, were changed or went. A screen that lists them reads its list again. Not stored. */
   z.object({ type: z.literal('mail.updated') }),
+  /** Events, connected calendars or feeds changed. A screen that shows the calendar reads it again. Not stored. */
+  z.object({ type: z.literal('calendar.updated') }),
+  /** Dates to remember, plans or gift ideas changed. A screen that lists them reads its lists again. Not stored. */
+  z.object({ type: z.literal('occasions.updated') }),
   /** A card on the board of a project came, moved or was taken. A screen that shows the board loads it again. Not stored. */
   z.object({ type: z.literal('board.updated'), projectId: z.string() }),
   /** A skill was proposed, taken or turned down. A screen that shows the proposals loads them again. Not stored. */
@@ -470,6 +480,8 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'channels.updated':
     case 'purchases.updated':
     case 'mail.updated':
+    case 'calendar.updated':
+    case 'occasions.updated':
     case 'board.updated':
     case 'skill-proposals.updated':
       return 'project';
@@ -557,6 +569,8 @@ export const WsClientFrameSchema = z.discriminatedUnion('kind', [
     method: z.string().min(1).max(256),
     params: z.unknown().optional(),
     idempotencyKey: z.string().max(256).optional(),
+    /** The client's own name for this call, with which it can ask after it (`calls.follow`). */
+    callId: z.string().max(256).optional(),
     stepUpAssertion: z.string().max(4096).optional(),
   }),
   z.object({
@@ -644,6 +658,12 @@ export interface RpcAuthPolicy {
   readonly stepUp?: RpcStepUpMode | undefined;
 }
 
+/** What a handler can know about the call it works on. */
+export interface RpcCall {
+  /** Aborted when the person stops the call. Only a call whose handler has asked for it can be stopped. */
+  readonly signal: AbortSignal;
+}
+
 export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
   readonly method: string;
   readonly riskClass: RiskClass;
@@ -651,7 +671,7 @@ export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
   readonly authPolicy?: RpcAuthPolicy | undefined;
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
-  readonly handler: (input: TInput) => Promise<TOutput> | TOutput;
+  readonly handler: (input: TInput, call?: RpcCall) => Promise<TOutput> | TOutput;
 }
 
 export interface ModuleManifest {

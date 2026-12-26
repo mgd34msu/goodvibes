@@ -3,6 +3,7 @@ import type { RiskClass } from '@goodvibes/contracts';
 import { assertSafeServiceBaseUrl, isCloudMetadataHost } from '@goodvibes/sandbox';
 import type { QuickJSHandle } from 'quickjs-emscripten-core';
 import type { JsonSchemaObject } from '../json-schema.ts';
+import { createIsolatedQuickJsModule } from '../quickjs-module.ts';
 import { bundleLimitedPluginSource } from './bundler.ts';
 import { createQuickJsVmSession } from './quickjs-bridge.ts';
 import { attachPluginHostApis } from './quickjs-host-api.ts';
@@ -13,6 +14,8 @@ import {
   type PluginTrustTier,
 } from './trust.ts';
 import {
+  LIMITED_PLUGIN_MEMORY_BYTES,
+  LIMITED_PLUGIN_STACK_BYTES,
   MAX_CHANNEL_WEBHOOK_BODY_BYTES,
   MAX_PANEL_DESCRIPTION_CHARS,
   MAX_SANDBOX_DESCRIPTION_CHARS,
@@ -30,6 +33,7 @@ import {
   VALID_GATEWAY_TRANSPORTS,
   VALID_HOOK_ACTIONS,
   extractPluginToolMetadata,
+  hookTimeout,
   isInvalidPluginSelectorIdentifier,
   isPluginEventSubscriptionAllowed,
   normalizePanelRenderOutput,
@@ -55,6 +59,46 @@ import {
 } from './validators.ts';
 
 /**
+ * The plugin's bundled script in a wrapper of its own, without any globals of the host. Libraries that look for a module by
+ * a name they put together ask `require` for it: they are told that it is missing, as Node would.
+ */
+function wrapPluginScript(code: string): string {
+  return `(function() {
+    var module = { exports: {} };
+    var exports = module.exports;
+    var require = function(name) { throw new Error('Cannot find module "' + name + '": a plugin has only what was built into it.'); };
+    ${code}
+    return module.exports;
+  })()`;
+}
+
+/** The plugin's `console` writes to its log. */
+const CONSOLE_LEVELS = [['debug', 'debug'], ['log', 'info'], ['info', 'info'], ['trace', 'info'], ['warn', 'warn'], ['error', 'error']] as const;
+
+function consoleText(value: unknown): string {
+  if (typeof value !== 'object' || value === null) return String(value);
+  const { name, message } = value as { readonly name?: unknown; readonly message?: unknown };
+  return typeof name === 'string' && typeof message === 'string' ? `${name}: ${message}` : JSON.stringify(value);
+}
+
+/** Refuses a bundled script that its sandbox can't read or has no room for. None of it is run. */
+export async function assertPluginSandboxTakes(code: string): Promise<void> {
+  const quickjs = await createIsolatedQuickJsModule();
+  const runtime = quickjs.newRuntime();
+  runtime.setMemoryLimit(LIMITED_PLUGIN_MEMORY_BYTES);
+  runtime.setMaxStackSize(LIMITED_PLUGIN_STACK_BYTES);
+  const ctx = runtime.newContext();
+  const { error } = ctx.evalCode(wrapPluginScript(code), 'plugin.cjs', { compileOnly: true });
+  if (!error) return;
+  const refused: unknown = ctx.dump(error);
+  const reason = String((refused as { readonly message?: unknown } | null)?.message ?? refused);
+  const mb = (bytes: number): string => `${Math.round(bytes / 1024 / 1024)} MB`;
+  throw new Error(reason === 'out of memory'
+    ? `The plugin's script comes to ${mb(Buffer.byteLength(code))}. That is too much for its sandbox, which has ${mb(LIMITED_PLUGIN_MEMORY_BYTES)} of memory for the script and all it works with.`
+    : `The plugin's sandbox can't read the script: ${reason}`);
+}
+
+/**
  * Load and execute a `untrusted` or `limited` plugin inside an isolated QuickJS-WASM VM.
  */
 export async function loadLimitedPluginInSandbox(
@@ -69,16 +113,11 @@ export async function loadLimitedPluginInSandbox(
     );
   }
   const grantedSet = new Set<PluginCapability>(capRes.granted);
-  const code =
-    options.prebundledCode !== undefined
-      ? options.prebundledCode
-      : (
-          await bundleLimitedPluginSource(
-            options.pluginDir,
-            options.entry ?? 'index.js',
-            options.snapshot ? { snapshot: options.snapshot } : undefined,
-          )
-        ).code;
+  const { code, css, leftOut } = await bundleLimitedPluginSource(
+    options.pluginDir,
+    options.entry ?? 'index.js',
+    options.snapshot ? { snapshot: options.snapshot } : undefined,
+  );
 
   const eventListeners = new Map<string, Set<QuickJSHandle>>();
   let apiObj: QuickJSHandle | undefined;
@@ -143,6 +182,18 @@ export async function loadLimitedPluginInSandbox(
     }
     return undefined;
   };
+
+  // What ordinary libraries expect to find besides the language itself
+  const consoleObj = ctx.newObject();
+  for (const [name, level] of CONSOLE_LEVELS) {
+    vm.attachFn(consoleObj, name, (...args) => {
+      options.host?.log?.(level, args.map((arg) => consoleText(vm.dumpVm(arg))).join(' '));
+    });
+  }
+  ctx.setProp(ctx.global, 'console', consoleObj);
+  consoleObj.dispose();
+  vm.attachFn(ctx.global, 'atob', (textH) => vm.toQuickJsValueNoThrow(atob(textH ? String(vm.dumpVm(textH)) : '')));
+  vm.attachFn(ctx.global, 'btoa', (textH) => vm.toQuickJsValueNoThrow(btoa(textH ? String(vm.dumpVm(textH)) : '')));
 
   // Build bridged PluginAPI object inside the VM
   apiObj = ctx.newObject();
@@ -699,7 +750,7 @@ export async function loadLimitedPluginInSandbox(
     let retained: QuickJSHandle | undefined;
     let commandStr: string | undefined;
     let promptStr: string | undefined;
-    let hookTimeoutMs: number | undefined;
+    let timeout: ReturnType<typeof hookTimeout> = {};
 
     if (hookType === 'callback') {
       const cbH = ctx.getProp(defH, 'callback');
@@ -725,10 +776,7 @@ export async function loadLimitedPluginInSandbox(
       }
       const timeoutH = ctx.getProp(defH, 'timeoutMs');
       try {
-        const rawTimeout = vm.dumpVm(timeoutH);
-        if (typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout > 0) {
-          hookTimeoutMs = Math.max(500, Math.min(30_000, Math.floor(rawTimeout)));
-        }
+        timeout = hookTimeout(vm.dumpVm(timeoutH));
       } finally {
         timeoutH.dispose();
       }
@@ -755,7 +803,7 @@ export async function loadLimitedPluginInSandbox(
       ...(commandStr !== undefined ? { command: commandStr } : {}),
       ...(promptStr !== undefined ? { prompt: promptStr } : {}),
       ...(matchPredicate !== undefined ? { match: matchPredicate } : {}),
-      ...(hookTimeoutMs !== undefined ? { timeoutMs: hookTimeoutMs } : {}),
+      ...timeout,
       ...(hookAction !== undefined ? { action: hookAction } : {}),
       ...(hookMessage !== undefined ? { message: hookMessage } : {}),
       invoke: (payload) => {
@@ -1004,15 +1052,7 @@ export async function loadLimitedPluginInSandbox(
 
   attachPluginHostApis(vm, apiObj, options, grantedSet, dispatchLocalEvent, localEventDepthStore);
 
-  // Evaluate bundled CJS plugin inside an isolated wrapper with NO host globals
-  const wrappedCode = `(function() {
-    var module = { exports: {} };
-    var exports = module.exports;
-    ${code}
-    return module.exports;
-  })()`;
-
-  const deactivateHandle = await vm.runActivation(wrappedCode, `${options.pluginId}.cjs`, apiObj);
+  const deactivateHandle = await vm.runActivation(wrapPluginScript(code), `${options.pluginId}.cjs`, apiObj);
 
   return {
     pluginId: options.pluginId,
@@ -1026,6 +1066,8 @@ export async function loadLimitedPluginInSandbox(
     channels,
     hooks,
     panels,
+    css,
+    leftOut,
     get disposed(): boolean {
       return vm.isDisposed();
     },

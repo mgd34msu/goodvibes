@@ -108,7 +108,7 @@ describe('mod-email RPC coverage', () => {
       expect(secretMap.has('email.account.acct_gmail_1')).toBe(true);
 
       const synced = await harness.call('email.accounts.sync', { accountId: 'acct_gmail_1', limit: 10 });
-      expect(synced).toEqual({ synced: 1, provider: 'gmail-oauth' });
+      expect(synced).toEqual({ synced: 1, provider: 'gmail-oauth', goesOn: false });
 
       // Remove clears both SQLite row and encrypted credentials
       expect(await harness.call('email.accounts.remove', { id: 'acct_gmail_1' })).toEqual({ removed: true });

@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { unrefTimer, type AttachmentRecord, type AutonomyLevel } from '@goodvibes/contracts';
 import {
   attachedImages,
+  doneOrAborted,
   isFullAccessLevel,
   isNonOwnerTurn,
   isRateLimitOrQuotaError,
@@ -30,21 +31,31 @@ export interface OpenCodeServer {
   readonly baseClean: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly fetchImpl: OpenCodeControlFetchLike;
+  /** Aborted when the server is gone. Only one that GoodVibes started has it: that is waited for as long as it runs. */
+  readonly ended?: AbortSignal | undefined;
 }
 
+/** For what nobody should wait for, or what is sent again. */
 export const OPENCODE_REQUEST_TIMEOUT_MS = 5_000;
 /** How long OpenCode has to end a stopped reply; after that its server is ended. */
 export const OPENCODE_STOP_LIMIT_MS = 10_000;
 /** How often a server that is ending a reply is asked whether it has. */
 export const OPENCODE_STOP_CHECK_MS = 200;
-const REWIND_TIMEOUT_MS = 30_000;
+/** JavaScript has no longer texts. */
+export const LONGEST_TEXT = 2 ** 29 - 24;
 const MAX_MODELS_JSON_BYTES = 8 * 1024 * 1024;
-const MAX_MESSAGES_JSON_BYTES = 32 * 1024 * 1024;
 const MAX_SMALL_JSON_BYTES = 64 * 1024;
-const MAX_SESSION_JSON_BYTES = 1024 * 1024;
 const MAX_REASON_CHARS = 300;
 /** How often a card comes back when OpenCode did not take the answer given on it. */
 const MAX_CARD_REPEATS = 5;
+/** How long until an answer is sent again when OpenCode could not be reached. */
+const REPLY_AGAIN_MS = 1_000;
+/** How long a server the user runs can be silent before it counts as out of reach. */
+const ANSWER_LIMIT_MS = 60_000;
+const FIRST_OPENING_LIMIT_MS = 5_000;
+/** A server that starts is asked again after this, and has twice as long for each further answer. */
+const READY_CHECK_MS = 100;
+const FIRST_READY_ANSWER_MS = 500;
 const MAX_SEEN_PART_TEXT_ENTRIES = 128;
 const MAX_SEEN_PART_PREFIX_BYTES = 64 * 1024;
 
@@ -64,22 +75,60 @@ function count(v: unknown): number {
 // Requests
 // ---------------------------------------------------------------------------
 
+/**
+ * Waits until `signal`, or until a server GoodVibes started has ended. Without either, for a server the user
+ * runs, it goes on for as long as something comes.
+ */
 export function requestOpenCode(
   server: OpenCodeServer,
   method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE',
   path: string,
   options: { readonly body?: unknown; readonly signal?: AbortSignal | undefined } = {},
 ): Promise<Response> {
-  // The signal is the limit; Bun's own would end a command of the user's that is quiet for five minutes.
-  const request: RequestInit & { readonly timeout: false } = {
-    method,
-    redirect: 'error',
-    timeout: false,
-    headers: server.headers,
-    signal: options.signal ?? AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS),
-    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  const { ended } = server;
+  const send = (signal: AbortSignal): Promise<Response> => {
+    // The signal is the limit; Bun's own would end a command of the user's that is quiet for five minutes.
+    const request: RequestInit & { readonly timeout: false } = {
+      method,
+      redirect: 'error',
+      timeout: false,
+      headers: server.headers,
+      signal,
+      ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    };
+    return server.fetchImpl(`${server.baseClean}${path}`, request);
   };
-  return server.fetchImpl(`${server.baseClean}${path}`, request);
+  const until = options.signal && ended ? AbortSignal.any([options.signal, ended]) : options.signal ?? ended;
+  return until ? send(until) : untilSilent(send);
+}
+
+/** Gives a request up once nothing of its answer has come for a while. */
+async function untilSilent(send: (signal: AbortSignal) => Promise<Response>): Promise<Response> {
+  const silent = new AbortController();
+  const timer = setTimeout(() => {
+    silent.abort(new Error(`OpenCode has not answered for ${ANSWER_LIMIT_MS / 1_000} seconds.`));
+  }, ANSWER_LIMIT_MS);
+  unrefTimer(timer);
+  let response: Response;
+  try {
+    response = await send(silent.signal);
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+  timer.refresh();
+  if (!response.body) {
+    clearTimeout(timer);
+    return response;
+  }
+  const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform: (chunk, out) => {
+      timer.refresh();
+      out.enqueue(chunk);
+    },
+    flush: () => { clearTimeout(timer); },
+  }));
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 /** Encode `x-opencode-directory` safely for Fetch ByteString headers (ASCII stays verbatim; non-ASCII/control bytes percent-encode). */
@@ -115,6 +164,27 @@ export function openCodeTurnFailure(detail: string): Error {
 
 export function pause(ms: number): Promise<void> {
   return new Promise((resolve) => { unrefTimer(setTimeout(resolve, ms)); });
+}
+
+/**
+ * For a request that is made again when it is given up. A connection can hang because the network it was
+ * opened over is gone; a new one then gets through.
+ */
+export function withAnswerLimit(signal: AbortSignal): AbortSignal {
+  return AbortSignal.any([signal, AbortSignal.timeout(ANSWER_LIMIT_MS)]);
+}
+
+/**
+ * For opening a stream of events again: a server that is just starting can take a request and never answer
+ * it. Each further try has longer, so that a slow server gets through as well.
+ */
+export function withOpeningLimit(signal: AbortSignal, failedBefore: number): AbortSignal {
+  return AbortSignal.any([signal, AbortSignal.timeout(Math.min(ANSWER_LIMIT_MS, FIRST_OPENING_LIMIT_MS * 2 ** failedBefore))]);
+}
+
+/** How long to wait before a stream of events is opened again, the first time and each further time. */
+export function reopenDelayMs(attempt: number): number {
+  return Math.min(1_000, 50 * 2 ** (attempt - 1));
 }
 
 export function encodeSafePathSegment(raw: string, label: string): string {
@@ -188,7 +258,7 @@ export function buildOpenCodePermissionRules(
     level,
     editAllowed: !isNonOwner && level === 'medium' && !folders.primaryReadOnly,
     // A path with a wildcard in it would open other folders as well; OpenCode has no way to escape one.
-    extraFolders: folders.rwRoots
+    extraFolders: [...folders.rwRoots, ...(sessionOpts.workingCopiesDir ? [sessionOpts.workingCopiesDir] : [])]
       .filter((folder) => !/[*?]/.test(folder))
       .map((folder) => `${folder.replace(/[\\/]+$/, '')}/*`),
   };
@@ -323,10 +393,6 @@ class OpenCodePortConflictError extends Error {
   }
 }
 
-export function isOpenCodePortConflict(err: unknown): boolean {
-  return err instanceof OpenCodePortConflictError;
-}
-
 /** Verify a genuine OpenCode `/global/health` HTTP 200 JSON response (never accepting 404 or unrelated HTML/text services). */
 export async function isValidOpenCodeHealthResponse(resp: Response): Promise<boolean> {
   if (!resp.ok) {
@@ -359,29 +425,49 @@ async function isOpenCodeV2Info(response: Response): Promise<boolean> {
   }
 }
 
-/**
- * Asks the started server which OpenCode it is; undefined while it is not ready. Our server refuses a
- * request without its password, so each address is asked without one first. What answers all the same is
- * another program, which must not see the password.
- */
-export async function probeOpenCodeGeneration(input: {
-  readonly baseClean: string;
-  readonly fetchImpl: OpenCodeControlFetchLike;
+/** A server GoodVibes has started, and how to ask it. */
+interface StartedOpenCode extends OpenCodeServer {
   readonly authorization: string;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly timeoutMs: number;
-}): Promise<OpenCodeGeneration | undefined> {
+  readonly ended: AbortSignal;
+}
+
+/** Waits until a started server says which OpenCode it is, for as long as it runs. Undefined when it has ended. */
+export async function whenOpenCodeAnswers(server: StartedOpenCode, signal: AbortSignal | undefined): Promise<OpenCodeGeneration | undefined> {
+  const over = signal ? AbortSignal.any([signal, server.ended]) : server.ended;
+  // A server that is just starting can take a request and never answer it.
+  let answerMs = FIRST_READY_ANSWER_MS;
+  while (!over.aborted) {
+    const limit = AbortSignal.timeout(answerMs);
+    try {
+      const generation = await probeOpenCodeGeneration(server, AbortSignal.any([over, limit]));
+      if (generation) return generation;
+    } catch (err) {
+      if (err instanceof OpenCodePortConflictError) throw err;
+    }
+    if (limit.aborted) answerMs = Math.min(ANSWER_LIMIT_MS, answerMs * 2);
+    await doneOrAborted(pause(READY_CHECK_MS), over);
+  }
+  signal?.throwIfAborted();
+  return undefined;
+}
+
+/**
+ * Which OpenCode the server is; undefined while it is not ready. Our server refuses a request without its
+ * password, so each address is asked without one first. What answers all the same is another program,
+ * which must not see the password.
+ */
+async function probeOpenCodeGeneration(server: StartedOpenCode, signal: AbortSignal): Promise<OpenCodeGeneration | undefined> {
   const ask = (path: string, headers: Readonly<Record<string, string>>): Promise<Response> =>
-    requestOpenCode({ ...input, headers }, 'GET', path, { signal: AbortSignal.timeout(input.timeoutMs) });
+    requestOpenCode({ ...server, headers }, 'GET', path, { signal });
   for (const [path, generation, isOurs] of [
     ['/global/health', 'v1', isValidOpenCodeHealthResponse],
     ['/api/info', 'v2', isOpenCodeV2Info],
   ] as const) {
-    const open = await ask(path, input.headers);
-    if (open.ok && await isJson(open)) throw new OpenCodePortConflictError(input.baseClean);
+    const open = await ask(path, server.headers);
+    if (open.ok && await isJson(open)) throw new OpenCodePortConflictError(server.baseClean);
     await discardBody(open);
     if (open.status !== 401) continue;
-    if (await isOurs(await ask(path, { ...input.headers, authorization: input.authorization }))) return generation;
+    if (await isOurs(await ask(path, { ...server.headers, authorization: server.authorization }))) return generation;
   }
   return undefined;
 }
@@ -399,29 +485,36 @@ async function isJson(response: Response): Promise<boolean> {
 // Answers to OpenCode's requests
 // ---------------------------------------------------------------------------
 
-/** Sends an answer; what comes back is why OpenCode did not take it. A request it no longer has is settled. */
+/**
+ * Sends an answer; what comes back is why OpenCode did not take it. A request it no longer has is settled.
+ * While OpenCode cannot be reached the answer is sent again, until `isOver`.
+ */
 export async function sendOpenCodeReply(
   fetchImpl: OpenCodeControlFetchLike,
   url: string,
   method: string,
   headers: Readonly<Record<string, string>>,
-  body?: unknown,
+  body: unknown,
+  isOver: () => boolean,
 ): Promise<string | undefined> {
-  try {
-    const response = await fetchImpl(url, {
-      method,
-      redirect: 'error',
-      headers,
-      signal: AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS),
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-    if (response.ok || response.status === 404 || response.status === 409) {
-      await discardBody(response);
-      return undefined;
+  for (;;) {
+    try {
+      const response = await fetchImpl(url, {
+        method,
+        redirect: 'error',
+        headers,
+        signal: AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      if (response.ok || response.status === 404 || response.status === 409) {
+        await discardBody(response);
+        return undefined;
+      }
+      return await refusalOf(response);
+    } catch (err) {
+      if (isOver()) return (err instanceof Error ? err.message : String(err)).slice(0, MAX_REASON_CHARS);
     }
-    return await refusalOf(response);
-  } catch (err) {
-    return (err instanceof Error ? err.message : String(err)).slice(0, MAX_REASON_CHARS);
+    await pause(REPLY_AGAIN_MS);
   }
 }
 
@@ -467,9 +560,11 @@ export function openCodeFiles(attachments: readonly AttachmentRecord[] | undefin
     filename: image.name,
     url: image.path ? pathToFileURL(image.path).href : `data:${image.mimeType};base64,${image.dataBase64}`,
   }));
-  const documents = (attachments ?? []).flatMap(({ name, mimeType, path }) => {
+  const documents = (attachments ?? []).flatMap(({ name, mimeType, path, storedAs, dataBase64 }) => {
     const mime = mimeType.split(';', 1)[0]!.trim().toLowerCase();
-    return path && (mime === 'text/plain' || mime === 'application/pdf')
+    // OpenCode puts the whole file into its request, so one that is too large for that only has its path in the message.
+    const isTooLarge = storedAs !== undefined && dataBase64 === undefined;
+    return path && !isTooLarge && (mime === 'text/plain' || mime === 'application/pdf')
       ? [{ mime, filename: name, url: pathToFileURL(path).href }]
       : [];
   });
@@ -485,23 +580,17 @@ export function openCodeParts(
 }
 
 /** Adds a message to the running turn of OpenCode 1, which reads it before its next step. */
-export async function steerOpenCodeSessionHttp(input: {
-  readonly baseClean: string;
+export async function steerOpenCodeSessionHttp(server: OpenCodeServer, input: {
   readonly encodedRemoteSessionId: string;
-  readonly sessionId: string;
   readonly prompt: string;
   readonly attachments?: readonly AttachmentRecord[] | undefined;
   /** What the running turn was sent with. Every step takes this from the newest message. */
   readonly turn: Readonly<Record<string, unknown>>;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly fetchImpl: OpenCodeControlFetchLike;
-  readonly childExitSignal: AbortSignal;
 }): Promise<void> {
   const message = input.prompt.trim();
   if (!message) throw new Error('Write something before you send it.');
-  const response = await requestOpenCode(input, 'POST', `/session/${input.encodedRemoteSessionId}/prompt_async`, {
+  const response = await requestOpenCode(server, 'POST', `/session/${input.encodedRemoteSessionId}/prompt_async`, {
     body: { ...input.turn, parts: openCodeParts(message, input.attachments) },
-    signal: AbortSignal.any([AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS), input.childExitSignal]),
   });
   if (response.ok) return discardBody(response);
   if (response.status === 404 || response.status === 405 || response.status === 501) {
@@ -509,45 +598,6 @@ export async function steerOpenCodeSessionHttp(input: {
     throw new SteerNotPossibleError(`This OpenCode server takes no message while it replies (HTTP ${response.status}).`);
   }
   throw new Error(`OpenCode did not take the message (${await refusalOf(response)}).`);
-}
-
-/**
- * Rewinds a conversation of OpenCode 1 through a copy that ends before `messageId`. Undefined unless the
- * copy is whole and has the session's rules; the conversation itself stays as it is. `messageIds` leads
- * from the ids of the kept messages to those of their copies.
- */
-export async function forkOpenCodeSessionHttp(input: {
-  readonly baseClean: string;
-  readonly encodedRemoteSessionId: string;
-  readonly messageId: string;
-  readonly permission: readonly OpenCodePermissionRule[];
-  readonly headers: Readonly<Record<string, string>>;
-  readonly fetchImpl: OpenCodeControlFetchLike;
-}): Promise<{ readonly sessionId: string; readonly messageIds: ReadonlyMap<string, string> } | undefined> {
-  const signal = AbortSignal.timeout(REWIND_TIMEOUT_MS);
-  const own = await messageIdsOf(input, input.encodedRemoteSessionId, signal);
-  const kept = own?.indexOf(input.messageId) ?? -1;
-  if (!own || kept < 0) return undefined;
-
-  const forked = await requestOpenCode(input, 'POST', `/session/${input.encodedRemoteSessionId}/fork`, {
-    body: { messageID: input.messageId },
-    signal,
-  });
-  if (!forked.ok) {
-    await discardBody(forked);
-    return undefined;
-  }
-  const sessionId = text(asRecord(await readBoundedJsonStrict(forked, MAX_SESSION_JSON_BYTES, 'OpenCode copy'))?.['id']);
-  if (!sessionId) return undefined;
-  const encodedCopyId = encodeSafePathSegment(sessionId, 'sessionId');
-
-  const copied = await messageIdsOf(input, encodedCopyId, signal);
-  if (copied?.length !== kept) return undefined;
-  // A copy starts without the rules of the session it was made from.
-  const ruled = await requestOpenCode(input, 'PATCH', `/session/${encodedCopyId}`, { body: { permission: input.permission }, signal });
-  await discardBody(ruled);
-  if (!ruled.ok) return undefined;
-  return { sessionId, messageIds: new Map(copied.map((id, index) => [own[index]!, id])) };
 }
 
 /**
@@ -564,33 +614,18 @@ export async function readOpenCodeCallInput(
   if (typeof messageID !== 'string' || typeof callID !== 'string') return undefined;
   try {
     const path = `/session/${encodeSafePathSegment(sessionId, 'sessionId')}/message/${encodeSafePathSegment(messageID, 'messageID')}`;
-    const response = await requestOpenCode(server, 'GET', path, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS)]),
-    });
+    const response = await requestOpenCode(server, 'GET', path, { signal: withAnswerLimit(signal) });
     if (!response.ok) {
       await discardBody(response);
       return undefined;
     }
-    const parts = asRecord(await readBoundedJsonStrict(response, MAX_MESSAGES_JSON_BYTES, 'OpenCode message'))?.['parts'];
+    const parts = asRecord(await readBoundedJsonStrict(response, LONGEST_TEXT, 'OpenCode message'))?.['parts'];
     const call = Array.isArray(parts) ? parts.map(asRecord).find((part) => part?.['callID'] === callID) : undefined;
     const input = asRecord(asRecord(call?.['state'])?.['input']);
     return input && Object.keys(input).length > 0 ? input : undefined;
   } catch {
     return undefined;
   }
-}
-
-/** Undefined when the server does not list the messages, or lists one without an id. */
-async function messageIdsOf(server: OpenCodeServer, encodedSessionId: string, signal: AbortSignal): Promise<readonly string[] | undefined> {
-  const response = await requestOpenCode(server, 'GET', `/session/${encodedSessionId}/message`, { signal });
-  if (!response.ok) {
-    await discardBody(response);
-    return undefined;
-  }
-  const messages = await readBoundedJsonStrict(response, MAX_MESSAGES_JSON_BYTES, 'OpenCode messages');
-  if (!Array.isArray(messages)) return undefined;
-  const ids = messages.map((message: unknown) => text(asRecord(asRecord(message)?.['info'])?.['id']));
-  return ids.every((id): id is string => id !== undefined) ? ids : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +677,15 @@ export interface OpenCodeSseStreamState {
   sawExplicitDelta: boolean;
   readonly seenPartText: Map<string, string>;
   readonly seenPartLen?: Map<string, number> | undefined;
+  /** Set once the stream was not open for a while. */
+  gap?: OpenCodeGap;
+}
+
+/** The texts and thoughts, by their parts, for which there is no doubt how much of them has been told since a gap. */
+export interface OpenCodeGap {
+  /** Those that began on the stream that is open now. */
+  readonly begun: Set<string>;
+  readonly finished: Set<string>;
 }
 
 /**

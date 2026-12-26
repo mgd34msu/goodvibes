@@ -97,6 +97,7 @@ import {
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
+import { settleAfterImport } from './after-import.ts';
 import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
@@ -133,6 +134,7 @@ import {
   registerCoreAndBuiltinModules,
   runningOptInModules,
 } from './daemon-module-loader.ts';
+import { isDaemonSupervised } from './daemon-cli.ts';
 import {
   cleanupFailedStartup,
   createDaemonStopper,
@@ -162,6 +164,9 @@ import { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
+import { RunningHooks } from './running-hooks.ts';
+import { completeServiceEntry } from './service-entry.ts';
+import { SharedChats } from './shared-chats.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
@@ -248,7 +253,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
 
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
-    cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir);
+    cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
     if (!options.checkStartOnly) clearBackupLeftovers(dataDir);
   }
   bootTimer.endPhase('lockMs');
@@ -279,6 +284,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     activeBrowserHandle: null,
     activePaymentsHandle: null,
     optInRuntimes: createEmptyOptInRuntimes(),
+    secretListeners: new Set(),
     currentJudgmentPort: undefined,
     currentDecisionTarget: undefined,
     hub: null,
@@ -832,6 +838,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       return process.cwd();
     };
 
+    const runningHooks = new RunningHooks({
+      turnOf: (sessionId) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(sessionId)?.activeTurnId ?? undefined),
+      showInReply: (sessionId, turnId, row) => {
+        if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.emitToolCall(sessionId, turnId, row);
+      },
+      tell: (event) => auth.broadcastCustomEvent(event, { adminOnly: true }),
+    });
     const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
     const pluginHost = new DaemonPluginHost({
       dataDir,
@@ -888,6 +901,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       onNewLogLine: (pluginId) => {
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
       },
+      onHookRun: runningHooks.watch,
       onUiNotify: (notification) => {
         auth.broadcastCustomEvent({ type: 'plugin.notify', ...notification }, { adminOnly: true });
       },
@@ -943,7 +957,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         ...(input.driverId !== undefined ? { driverId: input.driverId } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.source !== undefined ? { source: input.source } : {}),
-      });
+      }, daemonShutdownAbort.signal);
       if (!pluginPreSession.allowed) {
         throw new Error(
           `Session creation denied by plugin hook: ${pluginPreSession.reason ?? 'blocked by pre-session hook'}`,
@@ -959,6 +973,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       readonly cwd?: string | undefined;
       readonly prompt: string;
     }): Promise<{ readonly allowed: boolean; readonly prompt: string; readonly reason?: string | undefined }> => {
+      const ofReply = getActiveTurnSignalRef(input.sessionId);
+      const signal = ofReply ? AbortSignal.any([daemonShutdownAbort.signal, ofReply]) : daemonShutdownAbort.signal;
       const res = live.hooksEngine
         ? await live.hooksEngine.dispatchAsync('pre-turn', 'turn', {
             ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
@@ -966,7 +982,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
             summary: input.prompt.slice(0, 200),
             input: { prompt: input.prompt },
             eventPath: 'pre:turn:steer',
-            signal: daemonShutdownAbort.signal,
+            signal,
           })
         : undefined;
       if (res && !res.allowed) {
@@ -980,8 +996,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         target: 'turn',
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         sessionId: input.sessionId,
-        prompt: input.prompt.slice(0, 500),
-      });
+        prompt: input.prompt,
+      }, signal);
       if (!pluginRes.allowed) {
         return {
           allowed: false,
@@ -1158,6 +1174,17 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       stateOf: (sessionId) => daemonCtxRef?.clusterBridges?.jobStateOf(sessionId),
       goOn: () => daemonCtxRef?.clusterBridges?.goOnWithJobs(),
     }, channelReplies);
+    settleAfterImport(sink, engine, idleDriverSessions.conversations, (sessionId) => pausedFleetSessions.has(sessionId));
+    const sharedChats = new SharedChats({
+      sink,
+      engine,
+      exposure,
+      policy,
+      live,
+      replies: channelReplies,
+      goesOnAfterRestart: () => cutOffWork.isSwitchedOn(),
+      machines: () => daemonCtxRef?.clusterBridges?.messages.machines(),
+    });
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
@@ -1185,7 +1212,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         : undefined,
     });
     harnessProviderService.isUpdating = (driverId) => programSetups.busy(driverId) !== undefined;
-    daemonShutdownAbort.signal.addEventListener('abort', () => programSetups.dispose(), { once: true });
+    daemonShutdownAbort.signal.addEventListener('abort', () => {
+      programSetups.dispose();
+      harnessProviderService.dispose();
+    }, { once: true });
     const programServers = new ProgramServers(
       sink,
       drivers,
@@ -1379,6 +1409,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       sink,
       engine,
       channelReplies,
+      sharedChats,
       policy,
       exposure,
       fleet,
@@ -1456,6 +1487,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       usageHistory,
       fleet,
       pluginHost,
+      runningHooks,
       exposure,
       pageContexts: new PageContexts(),
       bootRollback,
@@ -1468,6 +1500,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       idleDriverSessions,
       programActivities,
       cutOffWork,
+      sharedChats,
       ownTurns,
       nextMessages,
       modelChoices,
@@ -1549,6 +1582,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       handleCiFailure: channelBridge.handleCiFailure,
       handleChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: false }),
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
+      whenMcpServerIsUp: async (id, stop) => mcpManager.whenMcpServerIsUp(id, stop),
+      whenMcpServerRunsAgain: async (id, signal) => mcpManager.whenMcpServerRunsAgain(id, signal),
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
@@ -1828,6 +1863,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         JSON.stringify({ pid: process.pid, host, port: actualPort, url: httpUrl, wsUrl, token, startedAt: Date.now() }, null, 2),
         { mode: 0o600, ensurePrivateParent: true },
       );
+    }
+    if (!options.checkStartOnly) {
+      cleanupRefs.homeLock?.noteService('running');
+      void sink.checkIntegrity();
+      if (isDaemonSupervised()) {
+        completeServiceEntry().catch((err: unknown) => {
+          console.warn(`[goodvibes-daemon] The entry of the service could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
     }
 
     // Delay committing healthy boot until the daemon survives its post-boot stability window (default 30s)

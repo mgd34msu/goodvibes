@@ -1,23 +1,29 @@
 import { createHash } from 'node:crypto';
 import { accessSync, constants, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, writeFileSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { z } from 'zod';
+import { beginIndex } from './checkpoint-index.ts';
+import { hashObjects, listTree, type OwnBytes } from './exact-files.ts';
+import { findNameBytes, listAllGit, placeOf, readGit } from './file-names.ts';
+import { readFileSettings, type FileSettings } from './file-settings.ts';
 import { discoverRepoLayout } from './hardening.ts';
-import { CHECKPOINT_LISTING_MAX_OUTPUT_BYTES, execHardenedGit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
+import { execHardenedGit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
 import { isRepositoryDir } from './nested-repositories.ts';
-import { inCalls } from './sparse-checkout.ts';
+import { whenAllEnded } from './when-all-ended.ts';
 
 const NotesSchema = z.object({
   ignored: z.string(),
   ignoreFiles: z.array(z.tuple([z.string(), z.string()])),
   notHeld: z.array(z.string()),
   notThere: z.array(z.string()),
+  own: z.object({ raw: z.string(), lfs: z.array(z.string()) }),
 });
 
 /**
- * What belongs to a checkpoint besides its files: why a file is not in it. All paths begin at the top of the
- * repository. The contents of files are kept byte for byte, each byte as one character.
+ * What belongs to a checkpoint besides its files: why a file is not in it, and how files are that Git stores in another
+ * form. All paths begin at the top of the repository. Paths and the contents of files are kept byte for byte, each byte
+ * as one character.
  */
 export interface CheckpointNotes {
   /** The rules that no commit holds: the lines of the user's own ignore file, then those of `.git/info/exclude`. */
@@ -28,15 +34,18 @@ export interface CheckpointNotes {
   readonly notHeld: readonly string[];
   /** Ignored files that were not there and that were written right after, because another checkpoint was restored. */
   readonly notThere: readonly string[];
+  readonly own: OwnBytes;
 }
 
 /** The rules by which Git passes over files, as far as no commit holds them. */
 export interface IgnoreRules extends Pick<CheckpointNotes, 'ignored' | 'ignoreFiles'> {
   /** The files that apply to the whole repository, whether they are there or not. */
   readonly sources: readonly string[];
+  /** Whether a `.gitattributes` is ignored. */
+  readonly ignoresAttributes: boolean;
 }
 
-const readBytes = (path: string): string | undefined => {
+const readBytes = (path: string | Buffer): string | undefined => {
   try {
     return readFileSync(path).toString('latin1');
   } catch {
@@ -49,31 +58,29 @@ const rulesIn = (lines: string | undefined): string =>
   (lines ?? '').replace(/^\u00ef\u00bb\u00bf/, '').split('\n').filter((line) => /^[^#\r]/.test(line)).map((line) => `${line}\n`).join('');
 
 /** The rules of now, at the top of a repository. */
-export async function readIgnoreRules(top: string, c: VcsContainmentOptions): Promise<IgnoreRules> {
+export async function readIgnoreRules(top: string, c: VcsContainmentOptions, settings: Promise<FileSettings> = readFileSettings(top, c)): Promise<IgnoreRules> {
   const { commonDir, gitDir } = discoverRepoLayout(top);
-  const [setting, listing] = await Promise.all([
-    execHardenedGit(top, ['config', '-z', '--type=path', '--get', 'core.excludesFile'], c),
-    execHardenedGit(
+  const [{ excludesFile }, found] = await whenAllEnded([
+    settings,
+    listAllGit(
       top,
       // With `--directory` Git doesn't look into folders that are ignored as a whole: rules in there change nothing.
-      ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z', '--', ':(top,glob)**/.gitignore'],
-      { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES },
+      ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z', '--', ':(top,glob)**/.gitignore', ':(top,glob)**/.gitattributes'],
+      c,
     ),
   ]);
-  if (!listing.ok || listing.truncated) throw new Error(`Git could not list the files with its ignore rules: ${listing.truncated ? 'there are too many' : listing.stderr.trim()}`);
-  const set = setting.ok ? setting.stdout.replace(/\0$/, '') : undefined;
-  const own = set ?? join(process.env['XDG_CONFIG_HOME'] || join(process.env['HOME'] || homedir(), '.config'), 'git', 'ignore');
   const sources = [
-    ...(own ? [resolve(top, own)] : []),
+    ...(excludesFile === undefined ? [] : [excludesFile]),
     join(commonDir ?? gitDir ?? join(top, '.git'), 'info', 'exclude'),
   ];
   return {
     ignored: sources.map((path) => rulesIn(readBytes(path))).join(''),
-    ignoreFiles: listing.stdout.split('\0').flatMap((path) => {
-      const lines = path === '.gitignore' || path.endsWith('/.gitignore') ? readBytes(join(top, path)) : undefined;
+    ignoreFiles: found.flatMap((path) => {
+      const lines = path === '.gitignore' || path.endsWith('/.gitignore') ? readBytes(placeOf(top, path)) : undefined;
       return lines === undefined ? [] : [[path, lines] as const];
     }),
     sources,
+    ignoresAttributes: found.some((path) => path === '.gitattributes' || path.endsWith('/.gitattributes')),
   };
 }
 
@@ -94,7 +101,7 @@ const canHaveChangedSince = (sources: readonly string[], time: number): boolean 
 });
 
 /** False only for a file that is there and can't be read. */
-export function isReadable(path: string): boolean {
+export function isReadable(path: string | Buffer): boolean {
   try {
     if (lstatSync(path).isFile()) accessSync(path, constants.R_OK);
     return true;
@@ -107,20 +114,27 @@ export function isReadable(path: string): boolean {
  * What `git add -A --ignore-errors` left out, by what it says: files and folders that can't be read, and repositories
  * without a commit. Undefined when it failed for another reason.
  */
-export function findLeftOut(top: string, { ok, stderr }: { readonly ok: boolean; readonly stderr: string }): readonly string[] | undefined {
-  const named = (what: RegExp): readonly string[] => [...stderr.matchAll(what)].map((match) => match[1]!.replace(/\/+$/, ''));
-  const files = named(/^error: unable to index file '(.+)'/gm);
+export async function findLeftOut(
+  top: string,
+  { ok, stderr }: { readonly ok: boolean; readonly stderr: string },
+  c: VcsContainmentOptions,
+): Promise<readonly string[] | undefined> {
+  const named = async (what: RegExp): Promise<readonly string[]> => {
+    const names = [...stderr.matchAll(what)].map((match) => match[1]!.replace(/\/+$/, ''));
+    return (await findNameBytes(top, names, c)).map((name) => name.toString('latin1'));
+  };
+  const files = await named(/^error: unable to index file '(.+)'/gm);
   const canBeRead = (path: string): boolean => {
     try {
-      if (isRepositoryDir(join(top, path))) return false;
-      accessSync(join(top, path), constants.R_OK);
+      if (isRepositoryDir(placeOf(top, path))) return false;
+      accessSync(placeOf(top, path), constants.R_OK);
       return true;
     } catch {
       return false;
     }
   };
   if (!ok && (files.length === 0 || files.some(canBeRead))) return undefined;
-  return [...new Set([...files, ...named(/^warning: could not open directory '(.+?)'/gm)])];
+  return [...new Set([...files, ...await named(/^warning: could not open directory '(.+?)'/gm)])];
 }
 
 const NOTES_COMMIT = {
@@ -136,28 +150,43 @@ const NOTES_COMMIT = {
   },
 } as const;
 
-const lastNotes = new Map<string, { readonly text: string; readonly sha: string }>();
+/** All worktrees of a repository can share them. */
+const lastNotes = new Map<string, StoredNotes>();
 
-/** Stores the notes as a commit, which the commit of the checkpoint names as its last parent. */
-export async function storeNotes(top: string, notes: CheckpointNotes, c: VcsContainmentOptions): Promise<string> {
+/** Notes as text, and the commit that has them. */
+export interface StoredNotes {
+  readonly text: string;
+  readonly sha: string;
+}
+
+/**
+ * Stores the notes as a commit, which the commit of the checkpoint names as its last parent. `before` are those of the
+ * last checkpoint, if that is certain to be there still.
+ */
+export async function storeNotes(top: string, notes: CheckpointNotes, before: StoredNotes | undefined, c: VcsContainmentOptions): Promise<StoredNotes> {
   const run = async (args: readonly string[], options: GitExecOptions = c): Promise<string> => {
     const res = await execHardenedGit(top, args, options);
     if (!res.ok) throw new Error(`Checkpoint ${args[0]} failed: ${res.stderr || res.stdout}`);
     return res.stdout.trim();
   };
-  const { ignored, ignoreFiles, notHeld, notThere } = notes;
-  const text = JSON.stringify({ ignored, ignoreFiles, notHeld, notThere } satisfies CheckpointNotes);
+  const { ignored, ignoreFiles, notHeld, notThere, own } = notes;
+  const text = JSON.stringify({ ignored, ignoreFiles, notHeld, notThere, own } satisfies CheckpointNotes);
+  if (before?.text === text) return before;
   const { commonDir } = discoverRepoLayout(top);
   const last = commonDir === undefined ? undefined : lastNotes.get(commonDir);
-  if (last?.text === text && (await execHardenedGit(top, ['cat-file', '-e', last.sha], c)).ok) return last.sha;
+  if (last?.text === text && (await execHardenedGit(top, ['cat-file', '-e', last.sha], c)).ok) return last;
   const blob = await run(['hash-object', '-w', '--stdin'], { ...c, input: Buffer.from(text, 'utf8') });
-  const tree = await run(['mktree'], { ...c, input: Buffer.from(`100644 blob ${blob}\tnotes\n`) });
-  const sha = await run(['commit-tree', tree, '-m', NOTES_COMMIT.message], { ...c, env: NOTES_COMMIT.env });
-  if (commonDir !== undefined) lastNotes.set(commonDir, { text, sha });
-  return sha;
+  // As a part of this commit, the tree stays as long as the checkpoint does.
+  const parts = [`100644 blob ${blob}\tnotes\n`, ...(own.raw ? [`040000 tree ${own.raw}\traw\n`] : [])];
+  const tree = await run(['mktree'], { ...c, input: Buffer.from(parts.join('')) });
+  const stored = { text, sha: await run(['commit-tree', tree, '-m', NOTES_COMMIT.message], { ...c, env: NOTES_COMMIT.env }) };
+  if (commonDir !== undefined) lastNotes.set(commonDir, stored);
+  return stored;
 }
 
-interface StoredCheckpoint {
+/** What a checkpoint is, apart from the files in it. */
+export interface StoredCheckpoint {
+  readonly commit: string;
   /** In milliseconds, to the second. */
   readonly madeAt: number;
   /** The commit that was checked out. */
@@ -166,19 +195,21 @@ interface StoredCheckpoint {
   readonly notes: CheckpointNotes | undefined;
 }
 
-async function readCheckpoint(top: string, commit: string, c: VcsContainmentOptions): Promise<StoredCheckpoint> {
+export async function readCheckpoint(top: string, commit: string, c: VcsContainmentOptions): Promise<StoredCheckpoint> {
   const read = async (args: readonly string[]): Promise<string> => {
-    const res = await execHardenedGit(top, ['cat-file', ...args], { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES });
-    if (!res.ok || res.truncated) throw new Error(`The checkpoint can't be read: ${res.stderr.trim()}`);
-    return res.stdout;
+    try {
+      return (await readGit(top, ['cat-file', ...args], c)).toString('utf8');
+    } catch (err) {
+      throw new Error(`The checkpoint can't be read: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
   const head = (await read(['commit', commit])).split('\n\n', 1)[0]!;
   const parents = [...head.matchAll(/^parent (\w+)$/gm)].map((match) => match[1]!);
   const madeAt = Number(/^committer .* (\d+) [+-]\d+$/m.exec(head)?.[1] ?? 0) * 1000;
   const last = parents.at(-1);
-  if (last === undefined || !(await read(['commit', last])).endsWith(`\n\n${NOTES_COMMIT.message}\n`)) return { madeAt, parent: parents[0], notes: undefined };
+  if (last === undefined || !(await read(['commit', last])).endsWith(`\n\n${NOTES_COMMIT.message}\n`)) return { commit, madeAt, parent: parents[0], notes: undefined };
   const notes: unknown = JSON.parse(await read(['blob', `${last}:notes`]));
-  return { madeAt, parent: parents.length > 1 ? parents[0] : undefined, notes: NotesSchema.parse(notes) };
+  return { commit, madeAt, parent: parents.length > 1 ? parents[0] : undefined, notes: NotesSchema.parse(notes) };
 }
 
 /** The folders a path lies in, the outermost first. */
@@ -205,34 +236,31 @@ async function findIgnored(
   writeFileSync(join(rules, '.git', 'info', 'exclude'), ignored, 'latin1');
 
   const inUse = new Set(['.gitignore', ...files.flatMap((path) => foldersOf(path).map((folder) => `${folder}/.gitignore`))]);
-  const index: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'rules-index') }, extraRwBinds: [tmpDir], exactFiles: true, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES };
-  const run = async (args: readonly string[], input?: Uint8Array): Promise<string> => {
-    const res = await execHardenedGit(top, args, { ...index, input });
-    if (!res.ok || res.truncated) throw new Error(`Git could not read the ignore rules of the checkpoint: ${res.stderr.trim()}`);
-    return res.stdout;
-  };
-  await run(['read-tree', commit]);
+  const index: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(tmpDir, 'rules-index') }, extraRwBinds: [tmpDir], exactFiles: true };
+  await beginIndex(top, commit, undefined, join(tmpDir, 'rules-index'), index);
   // Git takes no notice of links here.
-  const stored = (await run(['ls-files', '--stage', '-z', '--', ':(top,glob)**/.gitignore'])).split('\0')
+  const stored = (await listAllGit(top, ['ls-files', '--stage', '-z', '--', ':(top,glob)**/.gitignore'], index))
     .flatMap((entry) => (entry.startsWith('100') ? [entry.slice(entry.indexOf('\t') + 1)] : []))
     .filter((path) => inUse.has(path));
   if (stored.length > 0) {
-    await run(['checkout-index', '--ignore-skip-worktree-bits', `--prefix=${rules}/`, '-z', '--stdin'], Buffer.from(stored.join('\0')));
+    await readGit(top, ['checkout-index', '--ignore-skip-worktree-bits', `--prefix=${rules}/`, '-z', '--stdin'], { ...index, input: Buffer.from(stored.join('\0'), 'latin1') });
   }
   for (const [path, lines] of ignoreFiles) {
     if (!inUse.has(path)) continue;
-    mkdirSync(dirname(join(rules, path)), { recursive: true });
-    writeFileSync(join(rules, path), lines, 'latin1');
+    mkdirSync(placeOf(rules, path.slice(0, Math.max(0, path.lastIndexOf('/')))), { recursive: true });
+    writeFileSync(placeOf(rules, path), lines, 'latin1');
   }
 
   const ignoresCase = await execHardenedGit(top, ['config', '--type=bool', '--get', 'core.ignoreCase'], c);
+  const found: Buffer[] = [];
   const res = await execHardenedGit(rules, [
     '-c', `core.ignoreCase=${ignoresCase.stdout.trim() === 'true'}`, '-c', 'core.excludesFile=/dev/null',
     'check-ignore', '--no-index', '-z', '--stdin',
     // This command knows no `--literal-pathspecs`, and a name can begin like a pattern.
-  ], { ...c, input: Buffer.from(files.map((path) => `./${path}`).join('\0')), maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES });
-  if (res.exitCode > 1 || res.truncated) throw new Error(`Git could not apply the ignore rules of the checkpoint: ${res.stderr.trim()}`);
-  return new Set(res.stdout.split('\0').filter(Boolean).map((path) => path.slice(2)));
+  ], { ...c, input: Buffer.from(files.map((path) => `./${path}`).join('\0'), 'latin1'), onOutput: (piece) => found.push(Buffer.from(piece)) });
+  // With 1 it says that no file is ignored.
+  if (res.exitCode > 1) throw new Error(`Git could not apply the ignore rules of the checkpoint: ${res.stderr.trim()}`);
+  return new Set(Buffer.concat(found).toString('latin1').split('\0').filter(Boolean).map((path) => path.slice(2)));
 }
 
 /** Of files that have not changed since `time`: those whose contents are not in the checkpoint under any name. */
@@ -246,13 +274,14 @@ async function findUnchangedSince(
   const found: string[] = [];
   const toRead: string[] = [];
   for (const path of files) {
+    const place = placeOf(top, path);
     try {
-      const st = lstatSync(join(top, path));
+      const st = lstatSync(place);
       if (st.ctimeMs >= time) continue;
       if (st.isFile()) {
         toRead.push(path);
       } else if (st.isSymbolicLink()) {
-        const target = readlinkSync(join(top, path), 'buffer');
+        const target = readlinkSync(place, 'buffer');
         const hash = createHash([...contents][0]?.length === 64 ? 'sha256' : 'sha1');
         if (!contents.has(hash.update(`blob ${target.length}\0`).update(target).digest('hex'))) found.push(path);
       }
@@ -260,11 +289,9 @@ async function findUnchangedSince(
       // Deleted just now.
     }
   }
-  for (const names of inCalls(toRead.map((path) => [path]))) {
-    const res = await execHardenedGit(top, ['hash-object', '--', ...names], { ...options, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES });
-    const shas = res.stdout.split('\n');
+  if (toRead.length > 0) {
     // What can't be read can't be said to be in there.
-    names.forEach((path, i) => { if (!res.ok || !contents.has(shas[i]!)) found.push(path); });
+    (await hashObjects(top, [], toRead, options)).forEach((sha, i) => { if (sha === undefined || !contents.has(sha)) found.push(toRead[i]!); });
   }
   return found;
 }
@@ -277,18 +304,16 @@ async function findUnchangedSince(
 export async function findFilesToKeep(input: {
   /** The top of the repository, where all paths begin. */
   readonly top: string;
-  readonly commit: string;
+  readonly checkpoint: StoredCheckpoint;
   readonly files: readonly string[];
   /** Where the checkpoint has another repository. */
   readonly repositories: readonly string[];
   /** The contents of the checkpoint's files, as Git names them. */
   readonly contents: ReadonlySet<string>;
   readonly tmpDir: string;
-} & VcsContainmentOptions): Promise<ReadonlySet<string>> {
-  const { top, commit, tmpDir } = input;
+}, c: VcsContainmentOptions): Promise<ReadonlySet<string>> {
+  const { top, tmpDir, checkpoint: { commit, madeAt, parent, notes } } = input;
   if (input.files.length === 0) return new Set();
-  const c: VcsContainmentOptions = { requireOsContainment: input.requireOsContainment, useBubblewrap: input.useBubblewrap, signal: input.signal };
-  const { madeAt, parent, notes } = await readCheckpoint(top, commit, c);
 
   const notThere = new Set(notes?.notThere);
   const files = input.files.filter((path) => !notThere.has(path));
@@ -307,17 +332,15 @@ export async function findFilesToKeep(input: {
   if (canBeIgnored.length === 0) return stays;
 
   // What was committed is in a checkpoint also when it was ignored, unless it had been deleted.
-  const committed = parent === undefined
-    ? undefined
-    : await execHardenedGit(top, ['ls-tree', '-r', '-z', '--name-only', '--full-tree', parent], { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES });
-  if (committed && (!committed.ok || committed.truncated)) throw new Error(`Git could not list the commit before the checkpoint: ${committed.stderr.trim()}`);
-  const wasDeleted = new Set(committed?.stdout.split('\0'));
-  for (const path of canBeIgnored) if (!wasDeleted.has(path)) stays.add(path);
+  const committed = parent === undefined ? undefined : await listTree(top, parent, c);
+  for (const path of canBeIgnored) if (!committed?.has(path)) stays.add(path);
   return stays;
 }
 
 /** Names whole folders instead of all the files in them where nothing else is in there that a restore knows of. */
-export function nameTogether(files: readonly string[], others: readonly string[]): readonly string[] {
-  const shared = new Set(others.flatMap(foldersOf));
+export function nameTogether(files: readonly string[], others: Iterable<string>): readonly string[] {
+  if (files.length === 0) return [];
+  const shared = new Set<string>();
+  for (const path of others) for (const folder of foldersOf(path)) shared.add(folder);
   return [...new Set(files.map((path) => foldersOf(path).find((folder) => !shared.has(folder)) ?? path))].sort();
 }

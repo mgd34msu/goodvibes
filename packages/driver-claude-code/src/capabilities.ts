@@ -5,6 +5,7 @@ import { CONTEXT_OPTION, LARGE_CONTEXT, SPEED_OPTION, unrefTimer, type ModelOpti
 import {
   createStderrRingBuffer,
   drainStream,
+  orAborted,
   resolveHarnessBinary,
   resolveSafeProbeCwd,
   sanitizeDriverErrorText,
@@ -52,7 +53,6 @@ export const LARGE_WINDOW = '1m';
 /** From the least to the most thinking. */
 export const EFFORT_LEVELS: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-const ANSWER_TIMEOUT_MS = 25_000;
 const DETAILS_TIMEOUT_MS = 4_000;
 const GATEWAY_MODELS_MS = 3_000;
 const STOP_GRACE_MS = 2_000;
@@ -387,8 +387,12 @@ async function readSettings(claude: ClaudeQuery): Promise<ClaudeSettingsRead> {
   };
 }
 
-/** Starts Claude Code for a few questions and ends it again; it is not sent a message. Rejects without an answer. */
+/**
+ * Starts Claude Code for a few questions and ends it again; it is not sent a message. It has all the time
+ * it needs to start, until `signal` ends it. Rejects without an answer.
+ */
 export async function probeClaudeCapabilities(options: {
+  readonly signal?: AbortSignal | undefined;
   readonly binaryPath?: string | undefined;
   readonly claudeConfigDir?: string | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
@@ -430,13 +434,12 @@ export async function probeClaudeCapabilities(options: {
   let keepsRunningMs = 0;
   try {
     let failure: unknown;
-    const answer = await answerWithin(ANSWER_TIMEOUT_MS, claude.query.initializationResult().catch((err: unknown) => { failure = err; }));
+    const asked = claude.query.initializationResult().catch((err: unknown) => { failure = err; });
+    const answer = await orAborted(asked, options.signal);
     if (!answer) {
       await answeredWithin(500, complaints);
       const reason = stderr.tail() || (failure === undefined ? '' : sanitizeDriverErrorText(failure));
-      throw new Error(`${failure === undefined
-        ? `Claude Code did not answer within ${ANSWER_TIMEOUT_MS / 1_000} seconds.`
-        : 'Claude Code ended without an answer.'}${reason ? ` ${reason}` : ''}`);
+      throw new Error(`Claude Code ended without an answer.${reason ? ` ${reason}` : ''}`);
     }
     keepsRunningMs = gatewayFetchMs(settingsEnv);
     const account = accountInfo(answer.account);

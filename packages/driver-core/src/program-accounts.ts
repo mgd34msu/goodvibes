@@ -108,7 +108,7 @@ export function withAccount(plain: AgentDriver, { accounts, create }: AccountDri
     ...(plain.probeModels ? { probeModels: async (options) => (await asSet(options)).probeModels!(options) } : {}),
     ...(plain.authStatus
       ? {
-          authStatus: async (options?: ProgramAccount): Promise<DriverAuthStatus> => unlessUnavailable(
+          authStatus: async (options): Promise<DriverAuthStatus> => unlessUnavailable(
             asSet(options).then(async (driver) => driver.authStatus!(options)),
             (detail) => ({ driverId: plain.id, loggedIn: false, supported: false, isUnknown: true, canSignOut: false, detail }),
           ),

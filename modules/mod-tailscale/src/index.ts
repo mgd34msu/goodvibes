@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { ensurePrivateSafeTmpCwd, runContained } from '@goodvibes/sandbox';
+import { ensurePrivateSafeTmpCwd, KeptInMemory, runContained } from '@goodvibes/sandbox';
 
 export interface TailscalePeer {
   readonly id: string;
@@ -115,16 +115,29 @@ export class TailscaleService {
       if (Bun.which('tailscale', { PATH: process.env['PATH'] ?? '' }) === null) {
         throw new Error('Tailscale is not installed on this computer');
       }
+      const kept = new KeptInMemory('The answer of Tailscale');
+      const pieces: Uint8Array[] = [];
+      const tooMuch = new AbortController();
       const res = await runContained(['tailscale', ...args], {
         cwd: ensurePrivateSafeTmpCwd('goodvibes-tailscale'),
         timeoutMs: 15_000,
-        maxOutputBytes: 4 * 1024 * 1024,
+        signal: tooMuch.signal,
+        // A large network has megabytes of devices
+        onOutput: (piece) => {
+          if (tooMuch.signal.aborted) return;
+          try {
+            kept.add(piece.byteLength);
+            pieces.push(piece);
+          } catch (err) {
+            tooMuch.abort(err);
+          }
+        },
       });
+      tooMuch.signal.throwIfAborted();
       return {
         exitCode: res.exitCode,
-        stdout: res.stdout,
+        stdout: Buffer.concat(pieces).toString('utf8'),
         stderr: res.stderr,
-        truncated: res.truncated,
         timedOut: res.timedOut,
         aborted: res.aborted,
       };
@@ -283,6 +296,32 @@ export class TailscaleService {
   }
 }
 
+/** Devices the agent gets at a time. */
+const AGENT_DEVICE_ROWS = 100;
+
+/** Those that are online first. */
+function describeStatusForAgent({ backendState, self, peers }: TailscaleStatus, ask: { readonly search?: string | undefined; readonly offset?: number | undefined }): string {
+  const about = ({ dnsName, tailscaleIps, os }: TailscalePeer): string => [dnsName, ...tailscaleIps, os ?? ''].filter(Boolean).join(', ');
+  const line = (peer: TailscalePeer): string => `${peer.hostName}${about(peer) ? ` (${about(peer)})` : ''}: ${peer.online ? 'online' : 'offline'}`;
+  const terms = foldedSearchTerms(ask.search ?? '');
+  const found = peers
+    .filter((peer) => holdsEveryTerm(foldSearchText(`${peer.hostName}\n${about(peer)}`), terms))
+    .sort((a, b) => Number(b.online) - Number(a.online) || a.hostName.localeCompare(b.hostName));
+  const { offset = 0 } = ask;
+  const page = found.slice(offset, offset + AGENT_DEVICE_ROWS);
+  const next = offset + page.length;
+  return [
+    `State: ${backendState}.`,
+    ...(self ? [`This computer: ${line(self)}.`] : []),
+    peers.length === 0 ? 'There are no other devices.' : `Other devices: ${peers.length}, ${peers.filter(({ online }) => online).length} of them online.`,
+    ...(terms.length > 0 ? [`Found by the search: ${found.length}.`] : []),
+    ...(page.length === found.length ? []
+      : page.length === 0 ? [`Offset ${offset} is behind the last of ${found.length}.`]
+      : [`Listed here: ${offset + 1} to ${next} of ${found.length}.${next < found.length ? ` More with offset ${next}, or with a search.` : ''}`]),
+    ...page.map((peer) => `- ${line(peer)}`),
+  ].join('\n');
+}
+
 export function createTailscaleModule(service = new TailscaleService()): GoodVibesModule {
   return defineModule({
     manifest: {
@@ -329,13 +368,16 @@ export function createTailscaleModule(service = new TailscaleService()): GoodVib
       });
       ctx.registerTool?.({
         name: 'tailscale_status',
-        description: 'Inspect Tailscale tailnet status and peers.',
+        description: `See whether Tailscale runs here, and the devices of its network with address, system and whether they are online, ${AGENT_DEVICE_ROWS} at a time.`,
         riskClass: 'read',
-        inputSchema: z.object({}),
+        inputSchema: z.object({
+          search: z.string().max(200).optional().describe('Only devices whose name, address or system holds every word of it'),
+          offset: z.number().int().min(0).optional().describe('Where the list goes on, as the page before says'),
+        }),
         activityLabel: () => 'Checking Tailscale status',
-        execute: async () => {
+        execute: async (input) => {
           const st = await service.status();
-          return { output: JSON.stringify(st).slice(0, 1200), detail: st.backendState };
+          return { output: describeStatusForAgent(st, input as { search?: string; offset?: number }), detail: st.backendState };
         },
       });
     },

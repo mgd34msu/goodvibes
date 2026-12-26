@@ -83,6 +83,7 @@ import {
   type FailedModule,
   type FleetNodeRecord,
   type FoundChats,
+  type MessagePart,
   type MessageRecord,
   type OneUseSecretPromptRecord,
   type PermissionMode,
@@ -99,6 +100,8 @@ import {
   type TurnSignalRecord,
   type TurnSuspensionRecord,
   type TurnUsage,
+  addTextPart,
+  addThinkingPart,
   firstChars,
 } from '@goodvibes/contracts';
 
@@ -2383,9 +2386,18 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>('SELECT * FROM messages WHERE id = ?').get(messageId);
     if (!row) return undefined;
     const reply = treeDurable.rowToMessageWithTree(row);
-    const waiting = (kind: StreamingDeltaKind): string => this.deltaCoalescer.waiting(reply.sessionId, reply.turnId ?? '', reply.id, kind);
-    const thinking = (reply.thinking ?? '') + waiting('turn.thinking_delta');
-    return { ...reply, content: reply.content + waiting('turn.delta'), ...(thinking ? { thinking } : {}) };
+    let { content, thinking = '' } = reply;
+    let parts: readonly MessagePart[] | undefined = reply.parts;
+    for (const { kind, delta, at } of this.deltaCoalescer.waiting(messageId)) {
+      if (kind === 'turn.delta') {
+        parts &&= addTextPart(parts, content.length, delta, at);
+        content += delta;
+      } else {
+        parts &&= addThinkingPart(parts, thinking.length, delta, at);
+        thinking += delta;
+      }
+    }
+    return { ...reply, content, ...(thinking ? { thinking } : {}), ...(parts ? { parts: [...parts] } : {}) };
   }
 
   /** The newest file with this ID, or else this name, in a session or in one that has it as its agent. */

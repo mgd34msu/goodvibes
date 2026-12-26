@@ -1025,6 +1025,14 @@ describe('@goodvibes/redaction tiers', () => {
     const cleaner = new TextCleaner();
     expect(cleaner.next('This is in /home/ali', context)).toBe('This is in ');
     expect(cleaner.next('en, which is not hidden', context)).toBe('/home/alien, which is not hidden');
+
+    // What is shown apart, as above and below a call, is no longer one word.
+    const parts = new TextCleaner();
+    const above = parts.next('Look at /home/alice', context);
+    const place = parts.placeHere();
+    const both = above + parts.next('Then go on', context);
+    expect(both).toBe('Look at /home/[REDACTED]Then go on');
+    expect(both.slice(place.at)).toBe('Then go on');
   });
 
   test('redactLocalText never falsely flags canonical git SHA-1/SHA-256 hex digests as payment cards', () => {

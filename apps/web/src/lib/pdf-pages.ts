@@ -1,6 +1,7 @@
 /** The pages of a PDF, as the service draws and reads them: fetched as they are looked at, and kept while they are near. */
 import type { PdfWords } from '@goodvibes/documents/pdf';
 import type { AskAboutPdf } from './shown-pdf.ts';
+import { isPasskeyMissing } from './step-up-rpc.ts';
 
 export type { PdfWords };
 
@@ -57,6 +58,8 @@ export class PdfPages {
   readonly parts = new Map<number, PagePicture>();
   /** Why a page cannot be drawn. */
   readonly problems = new Map<number, string>();
+  /** The passkey is needed for whatever is asked. */
+  waits = false;
   /** Counts the changes, for those who show them. */
   version = 0;
 
@@ -67,6 +70,8 @@ export class PdfPages {
   private readonly running = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private ask: AskAboutPdf | undefined;
+  /** Whom to ask for what somebody pressed for, until all that is in view is there. */
+  private pressed: AskAboutPdf | undefined;
 
   constructor(readonly read: ReadPdf) {}
 
@@ -84,12 +89,20 @@ export class PdfPages {
     this.problem = undefined;
     this.problems.clear();
     this.unreadable.clear();
+    this.waits = false;
     this.changed();
+    this.next();
+  }
+
+  /** Somebody pressed to see what is in view. */
+  press(ask: AskAboutPdf): void {
+    this.pressed = ask;
     this.next();
   }
 
   /** What is looked at, the most wanted first. */
   want(wanted: readonly PageWant[], inView: readonly [number, number]): void {
+    if (this.wanted.length > 0 && (inView[0] !== this.inView[0] || inView[1] !== this.inView[1])) this.pressed = undefined;
     this.wanted = wanted;
     this.inView = inView;
     for (const page of this.pictures.keys()) {
@@ -116,22 +129,27 @@ export class PdfPages {
 
   private next(): void {
     if (!this.ask || this.problem !== undefined) return;
+    // Where each question needs the passkey, only what somebody pressed for is asked.
+    if (this.waits && !this.pressed) return;
     const count = this.read.sizes?.length;
     if (count === undefined) {
       this.run('sizes', async (ask) => {
         this.read.sizes = (await ask<{ pages: ReadonlyArray<readonly [number, number]> }>({})).pages;
-      }, (problem) => { this.problem = problem; });
+      }, (problem) => { this.problem = problem; }, true);
       return;
     }
     const isInView = ({ page }: PageWant): boolean => page >= this.inView[0] && page <= this.inView[1];
-    this.draw(this.wanted.filter(isInView));
+    const seen = this.wanted.filter(isInView);
+    if (seen.length > 0 && seen.every((want) => this.isThere(want))) this.pressed = undefined;
+    this.draw(seen, true);
+    if (this.waits) return;
     this.fetchWords(this.inView[0], this.inView[1], count, PAGES_IN_VIEW);
     this.draw(this.wanted.filter((want) => !isInView(want)));
     // The words of all pages are fetched, so that the browser finds them.
     if (![...this.running].some((name) => name.startsWith('page'))) this.fetchWords(1, count, count, PAGES_AT_ONCE);
   }
 
-  private draw(wants: readonly PageWant[]): void {
+  private draw(wants: readonly PageWant[], isPressedFor = false): void {
     for (const want of wants) {
       if (this.running.size >= MAX_RUNNING) return;
       if (this.isThere(want)) continue;
@@ -143,7 +161,7 @@ export class PdfPages {
         const url = `data:${mimeType};base64,${dataBase64}`;
         if (part) this.parts.set(page, { url, width, part: part.drawn });
         else this.pictures.set(page, { url, width });
-      }, (problem) => { this.problems.set(page, problem); });
+      }, (problem) => { this.problems.set(page, problem); }, isPressedFor);
     }
   }
 
@@ -168,13 +186,25 @@ export class PdfPages {
     });
   }
 
-  private run(name: string, work: (ask: AskAboutPdf) => Promise<void>, failed: (problem: string) => void): void {
+  private run(
+    name: string,
+    work: (ask: AskAboutPdf) => Promise<void>,
+    failed: (problem: string) => void,
+    isPressedFor = false,
+  ): void {
     const { ask } = this;
     if (!ask || this.running.has(name)) return;
     this.running.add(name);
-    work(ask).catch((err: unknown) => {
+    const pressed = isPressedFor ? this.pressed : undefined;
+    work(pressed ?? ask).catch((err: unknown) => {
       // What failed because the connection ended is asked for again.
-      if (this.ask === ask) failed(problemOf(err));
+      if (this.ask !== ask) return;
+      if (isPasskeyMissing(err)) {
+        this.waits = true;
+        if (pressed === this.pressed) this.pressed = undefined;
+      } else {
+        failed(problemOf(err));
+      }
     }).finally(() => {
       this.running.delete(name);
       this.changed();

@@ -43,6 +43,7 @@ import {
   type PreviewTunnelClientHandle,
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
+import type { WhyRead } from '../lib/readings.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
@@ -365,13 +366,12 @@ export function InspectorPanels(props: {
     setConfirmPluginAction(null);
   }, [selectedPluginPanelKey]);
 
-  const loadPullRequests = (owner: string, repo: string, onError: (err: unknown) => void): Promise<void> => {
-    const reqClient = client;
-    return pullRequests.load(async (cursor) => {
-      const res = await reqClient.call<{ pullRequests?: readonly PullRequestView[]; nextCursor?: string }>('github.pr.list', { owner, repo, cursor });
+  const loadPullRequests = (owner: string, repo: string, onError: (err: unknown) => void, why?: WhyRead): Promise<void> => (
+    pullRequests.load(async (from, cursor) => {
+      const res = await from.call<{ pullRequests?: readonly PullRequestView[]; nextCursor?: string }>('github.pr.list', { owner, repo, cursor });
       return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
-    }, onError);
-  };
+    }, onError, why)
+  );
 
   const refreshGit = async (modeOverride?: 'head' | 'unstaged' | 'staged'): Promise<void> => {
     const reqCwd = activeCwd;
@@ -1434,7 +1434,7 @@ export function InspectorPanels(props: {
                       setPrTitle('');
                       onNotify('Created GitHub pull request', 'success');
                       // The pull request is there: its notice stays, also when the list does not load.
-                      await loadPullRequests(owner, repo, () => undefined);
+                      await loadPullRequests(owner, repo, () => undefined, { isChanged: true });
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
                       notifyRpcErr(err);

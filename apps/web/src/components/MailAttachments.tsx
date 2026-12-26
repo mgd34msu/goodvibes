@@ -10,6 +10,7 @@ import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '..
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { pdfOfMail } from '../lib/shown-pdf.ts';
+import { isPasskeyMissing, isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { PictureFromService, readPage, type ServicePicture } from './AttachedPicture.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 
@@ -163,7 +164,10 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
 /** The pictures of an open mail come one after the other: each is a connection to the mail server of its own. */
 let picturesOnTheWay: Promise<unknown> = Promise.resolve();
 
-/** A picture in a mail, fetched once it is scrolled to. Where that fails, its name and its buttons are still there. */
+/**
+ * A picture in a mail, fetched once it is scrolled to, if that takes no passkey. Where it doesn't come, its name and
+ * its buttons are still there.
+ */
 function PictureInMail({ client, file }: { readonly client: GoodVibesClient; readonly file: MailAttachment }) {
   const [bytes, setBytes] = useState<FileBytes>();
   const [isThere, setIsThere] = useState(false);
@@ -173,14 +177,15 @@ function PictureInMail({ client, file }: { readonly client: GoodVibesClient; rea
   const placeRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     let closed = false;
+    const quiet = unwrapStepUpRawClient(client);
     const fetchIt = async (): Promise<void> => {
       if (closed) return;
       if (staysThere) {
         // One that fails says why where it would stand.
-        await readPage(client, picture, 1).catch(() => {});
-        if (!closed) setIsThere(true);
+        const isShown = await readPage(quiet, picture, 1).then(() => true, (err: unknown) => !isPasskeyMissing(err));
+        if (!closed) setIsThere(isShown);
       } else {
-        const read = await readMailFile(client, file.id);
+        const read = await readMailFile(quiet, file.id);
         if (!closed) setBytes(read);
       }
     };
@@ -241,7 +246,7 @@ export function MailAttachments({ client, attachments, showPictures = false, onN
       const bytes = read ?? await readMailFile(client, file.id);
       await saveFile(file.filename, new Blob([bytes], { type: 'application/octet-stream' }), onNotify);
     } catch (err) {
-      onNotify(errMsg(err), 'error');
+      if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
     } finally {
       setDownloading((ids) => new Set([...ids].filter((id) => id !== file.id)));
     }

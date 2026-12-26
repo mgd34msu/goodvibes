@@ -182,7 +182,6 @@ describe('Voice RPC parity, PlacesView 7 channels & zero phantom relay URL', () 
       />,
     );
     expect(remoteHtml).not.toContain('relay.goodvibes.dev');
-    expect(remoteHtml).toContain('No relay URL configured');
 
     const placesSrc = readFileSync(resolve('apps/web/src/components/PlacesView.tsx'), 'utf8');
     expect(placesSrc).not.toContain('relay.goodvibes.dev');

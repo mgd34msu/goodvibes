@@ -4,7 +4,7 @@ import {
   hasBrowserWindow,
   resolveFetchImpl,
 } from './mobile-adapter.ts';
-import { fromService, NotReachedError } from './not-reached.ts';
+import { fromService, isNotReached, NotReachedError, StillStartingError } from './not-reached.ts';
 import { deriveHttpBaseUrl, getRouteKey, type ClientRoute } from './routes.ts';
 import { shareHeaders } from './share-sign-in.ts';
 import { measureUtf8Bytes } from './wire-compact.ts';
@@ -35,7 +35,17 @@ async function whyNoStream(res: Response): Promise<Error> {
   }
   const said: unknown = await res.json().catch(() => undefined);
   const isStarting = typeof said === 'object' && said !== null && 'code' in said && said.code === 'STARTING';
-  return isStarting && 'message' in said && typeof said.message === 'string' ? new Error(said.message) : new NotReachedError();
+  return isStarting && 'message' in said && typeof said.message === 'string' ? new StillStartingError(said.message) : new NotReachedError();
+}
+
+/**
+ * After a stream that did not open. When only the service was away, the next try begins with a socket again. A browser opens
+ * no more than six streams to one address, for all its tabs: if each stayed with streams, the seventh would wait for good.
+ */
+export function goOnAfterNoStream(ctx: ClientTransportContext, why: unknown): void {
+  const isServiceAway = isNotReached(why) || why instanceof StillStartingError;
+  if (isServiceAway && ctx.options.transport === 'auto' && ctx.hasOpenedWsOnce) ctx.scheduleMultiRouteReconnect();
+  else scheduleSseReconnect(ctx);
 }
 
 export async function dialSseRoute(
@@ -416,7 +426,7 @@ export function scheduleSseReconnect(ctx: ClientTransportContext): void {
         connection: 'disconnected',
         lastError: err instanceof Error ? err.message : String(err),
       });
-      scheduleSseReconnect(ctx);
+      goOnAfterNoStream(ctx, err);
     });
   }, delay);
   unrefTimer(ctx.reconnectTimer);

@@ -1,8 +1,24 @@
 /** Installing and updating outside programs from a client: what is there, and how a running job goes on. */
-import type { DriverId, ProgramSetup } from '@goodvibes/contracts/programs';
+import { fileSizeText } from '@goodvibes/contracts';
+import type { DriverId, ProgramSetup, ProgramSetupJob } from '@goodvibes/contracts/programs';
+import { formatRunning } from './call-times.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 
 const LOOK_EVERY_MS = 1_500;
+
+/** How far a job is that runs: `2m 04s · 48.3 MB received`. An installer that downloads often writes nothing meanwhile. */
+export function setupProgress({ runningMs, receivedBytes }: ProgramSetupJob): string {
+  return [
+    runningMs === undefined ? '' : formatRunning(runningMs),
+    receivedBytes === undefined ? '' : `${fileSizeText(receivedBytes)} received`,
+  ].filter(Boolean).join(' · ');
+}
+
+/** What is being done, or how it ended, in one line. */
+export function setupJobLine(job: ProgramSetupJob): string {
+  const progress = setupProgress(job);
+  return progress ? `${job.message.replace(/\.$/, '')} · ${progress}` : job.message;
+}
 
 export async function loadProgramSetups(call: ProgramRpcCall, driverId?: DriverId): Promise<readonly ProgramSetup[]> {
   const params = driverId ? { driverId } : {};

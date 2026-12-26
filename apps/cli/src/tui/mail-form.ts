@@ -70,7 +70,7 @@ export interface MailFormStart {
   /** What to know about the sender before sending an answer. */
   readonly noticeFor?: ((senders: readonly MailSender[]) => string | undefined) | undefined;
   /** The stored draft that is gone on with, with the files it has. */
-  readonly draft?: Pick<MailDraft, 'attachments'> | undefined;
+  readonly draft?: Pick<MailDraft, 'attachments' | 'receivedAt'> | undefined;
   /** Back to the mails. `isDone` when nothing is left to be written. */
   readonly leave: (isDone: boolean) => void;
   /** Says something where the mails are, or below the conversation when they are closed. */

@@ -1,3 +1,4 @@
+import { loadPart } from './lazy-part.ts';
 import type { PtyWriteTarget } from './pty-hydration.ts';
 
 export type TerminalBackendKind = 'ghostty-wasm' | 'xterm';
@@ -155,7 +156,7 @@ export async function createTerminalBackend(
     }
   }
 
-  const xtermMod = await import('./xterm-terminal-backend.ts');
+  const xtermMod = await loadPart(() => import('./xterm-terminal-backend.ts'));
   return {
     backend: xtermMod.createXtermTerminalBackend(options),
     ...(fallbackReason ? { fallbackReason } : {}),

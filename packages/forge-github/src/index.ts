@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type ListPage, readListPage } from '@goodvibes/contracts';
+import { defineModule, type GoodVibesModule, isBranchName, type ListPage, readListPage } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -211,7 +211,6 @@ function safeGitHubState(state: string): 'open' | 'closed' | 'all' {
 }
 
 const SAFE_GIT_REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const SAFE_GIT_BRANCH_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/;
 
 /**
  * Strictly validate a git remote name: rejects raw URLs, schemes (`ext::`, `https://`),
@@ -232,31 +231,10 @@ function safeGitRemoteName(value: string): string {
   return trimmed;
 }
 
-/**
- * Strictly validate a plain git branch name: rejects `+` force-push prefix, `:` refspec/deletion
- * syntax, `..`, `@{`, leading `-`, `//`, `.lock`, whitespace, and control chars.
- */
+/** A `+` in front would ask for a push by force, which isn't done here. */
 function safeGitBranchName(value: string): string {
-  const trimmed = value.trim();
-  if (
-    !trimmed
-    || /[\x00-\x20\x7f]/.test(value)
-    || !SAFE_GIT_BRANCH_NAME_RE.test(trimmed)
-    || trimmed.includes('..')
-    || trimmed.includes('@{')
-    || trimmed.includes('//')
-    || trimmed.startsWith('/')
-    || trimmed.endsWith('/')
-    || trimmed.endsWith('.')
-  ) {
-    throw new Error(`Invalid git branch name: "${value}"`);
-  }
-  for (const seg of trimmed.split('/')) {
-    if (!seg || seg === '.' || seg === '..' || seg.startsWith('.') || seg.endsWith('.') || /\.lock$/i.test(seg)) {
-      throw new Error(`Invalid git branch name: "${value}"`);
-    }
-  }
-  return trimmed;
+  if (!isBranchName(value) || value.startsWith('+')) throw new Error(`Invalid git branch name: "${value}"`);
+  return value;
 }
 
 interface ParsedForgeRemoteUrl {
@@ -942,11 +920,11 @@ export class GitHubForgeService {
     }
     let targetBranch = safeBranch;
     if (targetBranch === undefined) {
-      const headRefRes = await this.runHardenedGit(safeCwd, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+      const headRefRes = await this.runHardenedGit(safeCwd, ['symbolic-ref', '--quiet', 'HEAD']);
       if (headRefRes.exitCode !== 0 || headRefRes.truncated || !headRefRes.stdout.trim()) {
         throw new Error('Cannot push detached HEAD without an explicit branch name');
       }
-      targetBranch = safeGitBranchName(headRefRes.stdout.trim());
+      targetBranch = safeGitBranchName(headRefRes.stdout.trim().replace(/^refs\/heads\//, ''));
     }
     const refspec = `refs/heads/${targetBranch}:refs/heads/${targetBranch}`;
     const args = ['push', '--no-force', '--no-mirror', '--no-follow-tags', '--no-signed', '--', safeRemote, refspec];

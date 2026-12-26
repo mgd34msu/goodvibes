@@ -32,6 +32,7 @@ import {
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
+import { followBegunCommits } from '../begun-commits.ts';
 import {
   CLI_VERSION,
   createInlineLineCompleter,
@@ -415,6 +416,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     writeInlineErr(`\n${text}`);
     repaintPromptFn?.();
   });
+  let stopFollowingCommits = (): void => {};
+  /** For the commits on this computer whose app was closed before they ended. */
+  const followCommits = (): void => {
+    stopFollowingCommits();
+    if (parsed.sshTarget) return;
+    stopFollowingCommits = followBegunCommits(dataDir, activeClient, (note, isError) => {
+      (isError ? writeInlineErr : writeInline)(`\n${note}\n`);
+      repaintPromptFn?.();
+    });
+  };
+  followCommits();
   const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
     const env = inlineDeltaDedup.process(rawEnv);
     if (!env) return;
@@ -624,6 +636,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       hasLeft = true;
       shellCommand?.stop();
     };
+    let isEnded = (): void => {};
+    const untilClosed = new Promise<void>((resolve) => { isEnded = resolve; });
     const queuedAccessibleLines: string[] = [];
     let processingAccessibleLine = false;
 
@@ -1196,6 +1210,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         activeTools.clear();
         inlineDeltaDedup.reset();
         mdStream.reset();
+        followCommits();
         if (nextSid) {
           buildCmdContext().setSessionId(nextSid);
         } else {
@@ -1210,6 +1225,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       pushUndoPrompt: (p) => { undoStack.push(p); },
       popUndoPrompt: () => undoStack.pop(),
       refreshStatus: printStatus,
+      untilClosed,
       exit: () => {
         rlClosed = true;
         queuedAccessibleLines.length = 0;
@@ -1825,8 +1841,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         rl.close();
       }
     };
-    const onSigterm = (): void => { leave(); rl.close(); };
-    const onSighup = (): void => { leave(); rl.close(); };
+    const onSigterm = (): void => { isEnded(); leave(); rl.close(); };
+    const onSighup = onSigterm;
 
     rl.on('SIGINT', onSigint);
     process.on('SIGINT', onSigint);
@@ -1907,6 +1923,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       loopResolved = true;
       unsubInlineEvents();
       stopNotingWaiting();
+      stopFollowingCommits();
       while (pendingPluginPrompts.length > 0) {
         const unanswered = pendingPluginPrompts.shift()!;
         void activeClient.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});

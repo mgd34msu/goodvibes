@@ -28,6 +28,7 @@ function parseWsChunkFrame(value: unknown): WsChunkFrame | null {
 }
 import type { ClientRelayOptions, RelayTunnelConnection } from './relay-client.ts';
 import type { ClientRoute, MultiRouteSelector, ResumeRaceTimer } from './routes.ts';
+import type { ShareSignInOptions } from './share-sign-in.ts';
 import type { ClientRuntimeState } from './state-reducer.ts';
 import {
   expandWireIdsWithStats,
@@ -45,7 +46,7 @@ export interface ClientAccess {
   readonly token: string;
 }
 
-export interface GoodVibesClientOptions {
+export interface GoodVibesClientOptions extends ShareSignInOptions {
   readonly wsUrl?: string | undefined;
   readonly httpBaseUrl?: string | undefined;
   readonly routes?: readonly ClientRoute[] | undefined;

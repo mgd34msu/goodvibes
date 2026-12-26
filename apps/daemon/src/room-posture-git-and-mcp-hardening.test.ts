@@ -1324,7 +1324,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     });
     expect(redeemRoom.status).toBe(200);
     const roomGuestCookie = redeemRoom.headers.get('set-cookie')?.split(';')[0] ?? '';
-    const roomGuestAuth = { cookie: roomGuestCookie, origin: daemon.url };
+    const roomGuestAuth = { cookie: roomGuestCookie, 'x-gv-share': '1', origin: daemon.url };
 
     // rooms.list for Room A guest MUST ONLY include Room A and NEVER leak sibling Room B!
     const listRes = await callRpc<{ rooms: Array<{ id: string; title: string }> }>(daemon.url, roomGuestAuth, 'rooms.list', {});
@@ -1350,7 +1350,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     });
     expect(redeemSess.status).toBe(200);
     const sessGuestCookie = redeemSess.headers.get('set-cookie')?.split(';')[0] ?? '';
-    const sessGuestAuth = { cookie: sessGuestCookie, origin: daemon.url };
+    const sessGuestAuth = { cookie: sessGuestCookie, 'x-gv-share': '1', origin: daemon.url };
     const sessListRes = await callRpc<{ rooms: Array<{ id: string }> }>(daemon.url, sessGuestAuth, 'rooms.list', {});
     expect(sessListRes.body.ok).toBe(true);
     expect(sessListRes.body.result?.rooms ?? []).toEqual([]);

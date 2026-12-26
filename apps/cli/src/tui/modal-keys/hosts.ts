@@ -234,6 +234,7 @@ export function enterSwitchedHost(tui: TuiSessionState, actions: TuiSessionActio
   const label = sanitizeDisplayText(res.host.label);
   const tier = formatRouteTierBadge(res.host.routeTier);
   actions.resyncActiveSession(`Switched host -> ${label} (${tier})`);
+  actions.followCommits();
   actions.renderNow();
 }
 

@@ -1392,6 +1392,16 @@ export interface BrowserSessionEntry {
   readonly expiresAt: number;
 }
 
+/** The sign-in a share link gives a browser. It stands beside the browser's own, which it leaves alone. */
+export const SHARE_COOKIE = 'gv_share';
+
+/** The cookie a request is signed in with. A page that was opened with a share link says so with each of its requests. */
+export function signInCookieName(headers: Headers): string {
+  const isSharePage = headers.get('x-gv-share') === '1'
+    || (headers.get('sec-websocket-protocol') ?? '').split(',').some((name) => name.trim() === 'gv-share');
+  return isSharePage ? SHARE_COOKIE : 'gv_session';
+}
+
 export interface DaemonAuthDeps {
   readonly host: string;
   readonly requestedPort: number;
@@ -1409,6 +1419,11 @@ export interface DaemonAuthDeps {
   readonly isDaemonStopped: () => boolean;
   readonly getRedactionContext?: (() => ExportRedactionContext) | undefined;
   readonly isShareLinkActive?: ((shareId: string) => boolean) | undefined;
+  /** The browsers that share links let in. They stay in when the service is started again. */
+  readonly shareSignIns?: {
+    readonly restore: (cookie: string) => BrowserSessionEntry | null;
+    readonly forget: (cookie: string) => void;
+  } | undefined;
   readonly isUserPrincipalActive?: ((
     userId: string,
     epoch?: number,
@@ -1441,6 +1456,7 @@ export interface DaemonAuthManager {
   disconnectWsDevice(deviceId?: string, authKind?: DeviceAuthKind): void;
   revokePrincipalSessions(principalKey: string): void;
   revokeCookieConnections(cookieId: string): void;
+  endBrowserSession(cookieId: string): void;
   isCookieSessionAlive(cookieId: string | undefined): boolean;
   revokeBrowserSessions(deviceId?: string, authKind?: DeviceAuthKind): void;
   resolveTokenPrincipal(candidate: string | null): AuthPrincipal | null;
@@ -1604,6 +1620,13 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         try { closeFn(); } catch { /* already closed */ }
       }
     }
+  };
+
+  /** Signs the browser with this cookie out. */
+  const endBrowserSession = (cookieId: string): void => {
+    browserSessions.delete(cookieId);
+    deps.shareSignIns?.forget(cookieId);
+    revokeCookieConnections(cookieId);
   };
 
   const isCookieSessionAlive = (cookieId: string | undefined): boolean => {
@@ -2009,10 +2032,13 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
         return p ? { principal: p, viaCookie: false, rawToken, authSource: 'token' } : null;
       }
     }
-    const cookieId = readCookieValueFromHeaders(headers, 'gv_session');
+    const cookieName = signInCookieName(headers);
+    const cookieId = readCookieValueFromHeaders(headers, cookieName);
     if (cookieId) {
-      const entry = browserSessions.get(cookieId);
+      const known = browserSessions.get(cookieId);
+      const entry = known ?? (cookieName === SHARE_COOKIE ? deps.shareSignIns?.restore(cookieId) : undefined);
       if (entry) {
+        if (!known) browserSessions.set(cookieId, entry);
         if (deps.clockNow() > entry.expiresAt) {
           browserSessions.delete(cookieId);
           revokeCookieConnections(cookieId);
@@ -2336,6 +2362,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     disconnectWsDevice,
     revokePrincipalSessions,
     revokeCookieConnections,
+    endBrowserSession,
     isCookieSessionAlive,
     revokeBrowserSessions,
     resolveTokenPrincipal,

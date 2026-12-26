@@ -30,6 +30,7 @@ import {
 } from '@goodvibes/contracts';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { launchDetachedCommand } from '@goodvibes/sandbox';
+import { followBegunCommits } from '../begun-commits.ts';
 import {
   CORE_SLASH_COMMANDS,
   isVimQuitShortcut,
@@ -253,6 +254,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         }
       })
       .catch(() => {});
+  };
+
+  let stopFollowingCommits = (): void => {};
+  /** For the commits on this computer whose app was closed before they ended. */
+  const followCommits = (): void => {
+    stopFollowingCommits();
+    if (tui.deps.sshActive) return;
+    stopFollowingCommits = followBegunCommits(tui.dataDir, tui.client, (note, isError) => {
+      if (tui.closed) return;
+      showNote(tui, note, isError);
+      refreshGitDirty();
+      renderNow();
+    });
   };
 
   /** Use the saved choice of what replies show, unless the command line made it. */
@@ -2180,7 +2194,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
   };
 
+  let isClosing = (): void => {};
+  const untilClosed = new Promise<void>((resolve) => { isClosing = resolve; });
   const screenHooks = {
+    untilClosed,
     setSessionId: (id: string) => {
       tui.sessionSwitchGen += 1;
       tui.modalGen += 1;
@@ -2339,6 +2356,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       syncSpinner();
       refreshAutonomyFallback();
       refreshGitDirty();
+      followCommits();
       renderNow();
     },
     exitTui: () => {
@@ -2958,6 +2976,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     openInBrowser: openUrlInBrowserBestEffort,
     lendTerminal,
     refreshGitDirty,
+    followCommits,
     refreshAutonomyFallback,
     resyncActiveSession,
     setThemeId: screenHooks.setThemeId,
@@ -3164,7 +3183,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.finishLoop = (): void => {
       if (tui.closed) return;
       tui.closed = true;
-    frameScheduler.dispose();
+      isClosing();
+      frameScheduler.dispose();
       resolveLoop();
     };
 
@@ -3207,6 +3227,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     loadReplyDetails();
     refreshGitDirty();
+    followCommits();
     void refreshPluginCommands();
 
     // Non-blocking bounded OSC 10/11/4 probe on startup so both `auto` theme AND `dimGrid`
@@ -3288,6 +3309,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const unanswered = tui.pendingPluginPrompts.shift()!;
       void tui.client.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});
     }
+    stopFollowingCommits();
     unsubEvents();
     unsubState();
     unsubSyntax();

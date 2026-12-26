@@ -1,5 +1,5 @@
 /** Signing in to the outside programs: one view for every step, in the settings and over a conversation. */
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { KeyRound, X } from 'lucide-react';
 import {
   answerProgramSignIn,
@@ -25,6 +25,7 @@ import {
   type SignInField,
 } from '@goodvibes/contracts/programs';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';

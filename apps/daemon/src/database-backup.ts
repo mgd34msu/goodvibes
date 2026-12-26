@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, lstatSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { copyFile, open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { cloneFile, freeSpaceIn, sizeText, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
+import { cloneFile, freeSpaceIn, isDiskFull, sizeText, syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
 import type { UndoReason } from './boot-rollback.ts';
 import { putDatabaseBack, removeDatabaseBackup, type PutBack } from './kept-database.ts';
 import type { KnownDatabase } from './known-databases.ts';
@@ -139,7 +139,7 @@ export class DatabaseBackup {
       }
     } catch (err) {
       this.removeUnfinished();
-      if (/ENOSPC|EDQUOT|database or disk is full/.test(`${(err as NodeJS.ErrnoException).code} ${String(err)}`)) this.expectRoom();
+      if (isDiskFull(err)) this.expectRoom();
       throw err;
     } finally {
       db.close();

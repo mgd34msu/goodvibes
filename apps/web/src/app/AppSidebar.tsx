@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useRef, useState, type MouseEvent, type RefObject } from 'react';
+import { Suspense, memo, useRef, useState, type MouseEvent, type RefObject } from 'react';
 import {
   Archive,
   BookOpen,
@@ -23,6 +23,7 @@ import type { SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
+import { lazy } from '../lib/lazy-part.ts';
 import type { PluginWidgetEntry } from '../lib/plugin-ui-state.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
 import type { Destination } from './routes-and-cluster.ts';

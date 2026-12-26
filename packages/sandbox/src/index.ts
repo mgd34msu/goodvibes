@@ -205,7 +205,9 @@ export {
 export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
-export { endCommand, endingGroups, hasFinished, letCommandsFinish, markForCommand, signalCommand, startMarked, type CommandMark } from './ending-commands.ts';
+export { endCommand } from './ending-commands.ts';
+export { finishingProcesses, letCommandsFinish, letFinish } from './let-finish.ts';
+export { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
 export { forgetOpenFile, makeOpenFile } from './open-file.ts';
 export {
   canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
@@ -229,7 +231,7 @@ export {
   type SpawnSandboxPolicy,
   type StopChildOptions,
 } from './spawn.ts';
-export { byProgram, endToldPrograms, processesOfGroups, programName, waitingFor, type SayWaiting } from './told-to-end.ts';
+export { byProgram, endToldPrograms, programName, waitingFor, type SayWaiting } from './told-to-end.ts';
 export {
   createContainedKeychainRunner,
   KEYCHAIN_ALLOWED_EXECUTABLES,

@@ -4,9 +4,9 @@
  */
 import { readdirSync, readFileSync } from 'node:fs';
 import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
-import { childrenOnMac } from './mac-processes.ts';
+import { childrenOnMac, sessionOnMac } from './mac-processes.ts';
 import { HELPER } from './mount-helper.ts';
-import { openFileOf } from './open-file.ts';
+import { openFileIn, openFileOf } from './open-file.ts';
 import { ensurePrivateSafeTmpCwd } from './paths.ts';
 import { runContained } from './spawn.ts';
 
@@ -20,7 +20,6 @@ export interface SeenProcess {
   readonly pid: number;
   readonly parentPid: number;
   readonly groupId: number;
-  /** The `ps` of macOS doesn't tell it. */
   readonly sessionId?: number | undefined;
   /** With the number, this names one process: a later one that gets the number has another. */
   readonly startTime: string;
@@ -130,6 +129,7 @@ async function readMac(pids: readonly number[] | undefined, hasVariables = true)
       pid: Number(parts[1]),
       parentPid: Number(parts[2]),
       groupId: Number(parts[3]),
+      sessionId: sessionOnMac(Number(parts[1])),
       startTime,
       startedAt: Date.parse(`${startTime} UTC`),
       variables: parts[6] ?? '',
@@ -167,36 +167,48 @@ export async function readUntold(startedSince: number): Promise<SeenProcess[]> {
     && !/^\/(?:System|Library|usr\/libexec|usr\/sbin)\//.test(variables));
 }
 
-/**
- * Who has an empty file of this user open, by the file itself and not only by its name. Only on macOS, which hides the
- * variables of its own programs but not this.
- */
-async function whoKeepsOpen(path: string): Promise<ReadonlySet<number>> {
-  const found = new Set<number>();
-  const file = await lstat(path).catch(() => undefined);
-  if (!file?.isFile() || file.size > 0 || file.uid !== process.getuid?.()) return found;
+/** By the id of a program, who has its open file open. */
+type Holders = ReadonlyMap<string, ReadonlySet<number>>;
+
+/** On macOS, who has these empty files of this user open, by the file itself and not only by its name. */
+async function holdersOnMac(ids: readonly string[]): Promise<Holders> {
+  const files = (await Promise.all(ids.map(async (id) => {
+    const path = openFileOf(id);
+    const file = await lstat(path).catch(() => undefined);
+    return file?.isFile() && file.size === 0 && file.uid === process.getuid?.() ? [{ id, path, file, pids: new Set<number>() }] : [];
+  }))).flat();
+  if (files.length === 0) return new Map();
   const { stdout } = await runContained(
-    ['/usr/sbin/lsof', '-nPw', '-F', 'pDi', '--', path],
+    ['/usr/sbin/lsof', '-nPw', '-F', 'pDi', '--', ...files.map(({ path }) => path)],
     { cwd: probeFolder(), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
   );
   let pid = 0;
-  let isOnDevice = false;
+  let device = 0;
   for (const line of stdout.split('\n')) {
-    const value = line.slice(1);
-    if (line.startsWith('p')) pid = Number(value);
+    const value = Number(line.slice(1));
+    if (line.startsWith('p')) pid = value;
     // Its number is signed in one place and not in the other
-    if (line.startsWith('D')) isOnDevice = (Number(value) | 0) === (file.dev | 0);
-    if (line.startsWith('i') && isOnDevice && Number(value) === file.ino) found.add(pid);
+    if (line.startsWith('D')) device = value | 0;
+    if (line.startsWith('i') && pid !== process.pid) files.find(({ file }) => (file.dev | 0) === device && file.ino === value)?.pids.add(pid);
   }
-  found.delete(process.pid);
-  return found;
+  return new Map(files.map(({ id, pids }) => [id, pids]));
 }
 
-/** Every process of this user, and which of them have the file of the program with this id open. */
-export async function readWithHolders(id: string): Promise<{ readonly seen: readonly SeenProcess[]; readonly holders: ReadonlySet<number> }> {
-  const file = openFileOf(id);
-  const none = new Set<number>();
-  const [seen, holders] = await Promise.all([readProcesses(), file ? whoKeepsOpen(file).catch(() => none) : none]);
+export interface SeenWithHolders {
+  readonly seen: readonly SeenProcess[];
+  readonly holders: Holders;
+}
+
+/** Every process of this user, and which of them have the files of the programs with these ids open. */
+export async function readWithHolders(ids: readonly string[]): Promise<SeenWithHolders> {
+  if (ids.length === 0) return { seen: await readProcesses(), holders: new Map() };
+  if (process.platform === 'darwin') {
+    const [seen, holders] = await Promise.all([readProcesses(), holdersOnMac(ids).catch((): Holders => new Map())]);
+    return { seen, holders };
+  }
+  const seen = await readProcesses();
+  const holders = new Map(ids.map((id) => [id, new Set<number>()]));
+  for (const { pid } of seen) holders.get(openFileIn(pid, ids) ?? '')?.add(pid);
   return { seen, holders };
 }
 
@@ -226,13 +238,24 @@ export async function stillRunning(processes: readonly SeenProcess[]): Promise<S
   return processes.filter((one) => now.some(({ pid, startTime }) => pid === one.pid && startTime === one.startTime));
 }
 
+/** What a process was started with. macOS puts only spaces between its arguments, and the variables after them. */
+export async function argumentsOf({ pid, variables }: SeenProcess): Promise<readonly string[]> {
+  if (process.platform === 'linux') return ((await readText(`/proc/${pid}/cmdline`)) ?? '').replace(/\0$/, '').split('\0');
+  const words = variables.split(' ');
+  const end = words.findIndex((word) => /^\w+=/.test(word));
+  return end < 0 ? words : words.slice(0, end);
+}
+
 /**
- * Signals each of them that is still the one that was seen. A helper of GoodVibes is left alone: it ends by itself as soon
- * as nothing runs below it, and puts things in order then.
+ * Whether these are the arguments of a helper of GoodVibes, which stands above a command and does things for it. Any program
+ * can have such arguments, so what may end is decided by where a process stands.
  */
+export const saysItHelps = (args: readonly string[]): boolean =>
+  args.slice(1, 6).some((one) => one.includes(`# ${HELPER}`) || one.includes(`/* ${HELPER}`));
+
+/** Signals each of them that is still the one that was seen. */
 export async function signalProcesses(processes: readonly SeenProcess[], signal: NodeJS.Signals): Promise<void> {
   for (const { pid } of await stillRunning(processes)) {
-    if (process.platform === 'linux' && (await readText(`/proc/${pid}/cmdline`))?.slice(0, 500).includes(HELPER)) continue;
     try {
       process.kill(pid, signal);
     } catch {

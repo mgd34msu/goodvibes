@@ -41,10 +41,10 @@ import {
   watchMemory,
   wrapContainedCommand,
   writeWholeIn,
-  type CommandMark,
   type DnsLookupFn,
   type GitPush,
   type HeldFolder,
+  type ProgramMark,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
@@ -413,7 +413,8 @@ interface BackgroundProcessRecord {
   exitCode: number | null;
   stopping: boolean;
   readonly sandboxedWithBwrap: boolean;
-  readonly mark: CommandMark;
+  readonly processesAbove: number;
+  readonly mark: ProgramMark;
 }
 
 function touchLruMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
@@ -506,8 +507,7 @@ const activeBgProcessesGlobal = new Set<BackgroundProcessRecord>();
 function terminateBgProcess(rec: BackgroundProcessRecord): void {
   if (rec.stopping) return;
   rec.stopping = true;
-  const { proc, sandboxedWithBwrap, mark, streamAbort } = rec;
-  endCommand(proc, { sandboxedWithBwrap, mark, onForced: () => streamAbort.abort() });
+  endCommand(rec, () => rec.streamAbort.abort());
 }
 
 /** Terminate all spawned background tool processes cleanly (e.g. on daemon shutdown). */
@@ -2172,7 +2172,7 @@ export function createBuiltinCoreTools(options?: {
       let hearPushes: ReturnType<typeof listenForPushes>;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
       let hasRunOut: ReturnType<typeof watchMemory>;
-      let mark: CommandMark;
+      let mark: ProgramMark;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
@@ -2229,6 +2229,7 @@ export function createBuiltinCoreTools(options?: {
         exitCode: null,
         stopping: false,
         sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
+        processesAbove: wrapped.processesAbove,
         mark,
       };
       bgProcesses.set(id, rec);
@@ -2242,10 +2243,12 @@ export function createBuiltinCoreTools(options?: {
         hasFinished(mark);
         // Bound post-exit stdio drain so detached grandchildren holding inherited stdout/stderr
         // open cannot hang drainPromise indefinitely and permanently leak the process slot.
-        const drainGraceTimer = setTimeout(() => {
+        // Of a command that was told to end, what it has started may still finish something, and ends at once when nobody reads
+        // what it says: `endCommand` says when that is over.
+        const drainGraceTimer = rec.stopping ? undefined : setTimeout(() => {
           streamAbort.abort();
         }, 250);
-        unrefTimer(drainGraceTimer);
+        if (drainGraceTimer) unrefTimer(drainGraceTimer);
         const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...(release?.() ?? [])];
         if (tell) {
           const { sessionId, command: text, cwd: started, startedAt } = rec;

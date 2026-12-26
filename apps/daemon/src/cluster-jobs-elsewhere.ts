@@ -521,13 +521,14 @@ export class JobsElsewhere {
     agent.askedAt = this.daemon.clockNow();
     this.leases.extendLeases(AFTER_AWAY_MS, agent.jobId);
     try {
-      await this.leases.dispatchControl({
+      const { issuedAt } = await this.leases.dispatchControl({
         jobId: agent.jobId,
         senderNodeId: this.me,
         action: verb,
         reason: `fleet.${verb}`,
         ...(this.svc.isPeerReachableOnMesh(agent.nodeId) ? { meshSender: this.svc.group } : {}),
       });
+      agent.askedAt = issuedAt;
     } catch (err) {
       agent.wanted = before;
       throw err;
@@ -624,7 +625,9 @@ export class JobsElsewhere {
     this.showWaiting(agent, beat.waitingForUser === true);
     const wasPaused = agent.isPaused;
     agent.isPaused = beat.paused === true;
-    if (agent.wanted === (agent.isPaused ? 'pause' : 'resume')) agent.wanted = undefined;
+    // It may only have followed one before the last one yet.
+    const hasFollowed = beat.followed === undefined || beat.followed >= agent.askedAt;
+    if (hasFollowed && agent.wanted === (agent.isPaused ? 'pause' : 'resume')) agent.wanted = undefined;
     else if (agent.wanted && this.daemon.clockNow() - agent.askedAt > ASK_AGAIN_MS) void this.ask(agent, agent.wanted).catch(() => {});
     // Paused or resumed over there.
     if (wasPaused !== agent.isPaused && !agent.wanted) {

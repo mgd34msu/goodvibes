@@ -2772,7 +2772,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
-    if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui, actions);
+    if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui);
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;

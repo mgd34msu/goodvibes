@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { Calendar, CreditCard, Gift, Heart, Home, Mail, Trash2, User } from 'lucide-react';
 import {
-  listedPurchases,
+  PurchaseList,
   purchaseActions,
   purchaseAmount,
   purchaseNote,
@@ -9,7 +9,6 @@ import {
   waitsForUser,
   type ClientRuntimeState,
   type GoodVibesClient,
-  type Purchase,
 } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
 import { eventDaysInMonth, eventWhen, localDateTimeInput } from '../lib/calendar-dates.ts';
@@ -130,9 +129,12 @@ export function PersonalView(props: {
   const [cardVaultStatus, setCardVaultStatus] = useState('');
   const [addresses, setAddresses] = useState<Array<{ id: string; label: string; recipient: string; street: string; city: string; region: string; postalCode: string; country: string }>>([]);
   const [standingRules, setStandingRules] = useState<Array<{ id: string; merchantPattern: string; maxAmountUsd: number; profileId: string }>>([]);
-  const [purchases, setPurchases] = useState<readonly Purchase[]>([]);
-  /** Counts the readings of the purchases, so that only the newest one is shown. */
-  const purchaseReadingRef = useRef(0);
+  const [, showPurchases] = useReducer((n: number) => n + 1, 0);
+  const purchaseList = useMemo(
+    () => client && new PurchaseList((params) => client.call('payments.windows.list', params), showPurchases),
+    [client],
+  );
+  const purchasesWaiting = purchaseList?.purchases?.filter(waitsForUser).length ?? 0;
   const [storedPurchaseWait, setStoredPurchaseWait] = useState('');
   /** What is typed over the stored one and not saved yet. */
   const [typedPurchaseWait, setTypedPurchaseWait] = useState<string | null>(null);
@@ -299,7 +301,6 @@ export function PersonalView(props: {
       setCalAccSecret('');
       setAddresses([]);
       setStandingRules([]);
-      setPurchases([]);
       setStoredPurchaseWait('');
       setTypedPurchaseWait(null);
       setBudgetView(null);
@@ -352,20 +353,18 @@ export function PersonalView(props: {
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setCheckins(res.checkins ?? []);
       } else if (targetTab === 'payments') {
-        const reading = ++purchaseReadingRef.current;
-        const [profRes, addrRes, ruleRes, purchaseRes, waitRes] = await Promise.all([
+        const [profRes, addrRes, ruleRes, waitRes] = await Promise.all([
           reqClient.call<{ profiles: typeof cards }>('payments.listProfiles', {}),
           reqClient.call<{ addresses: typeof addresses }>('payments.addresses.list', {}).catch(() => ({ addresses: [] })),
           reqClient.call<{ rules: typeof standingRules }>('payments.standing.list', {}).catch(() => ({ rules: [] })),
-          reqClient.call<{ windows: typeof purchases }>('payments.windows.list', {}).catch(() => ({ windows: [] })),
           reqClient.call<{ value?: unknown }>('settings.get', { key: PURCHASE_WAIT.key }).catch(() => null),
+          purchaseList?.read(),
         ]);
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         const profiles = profRes.profiles ?? [];
         setCards(profiles);
         setAddresses(addrRes.addresses ?? []);
         setStandingRules(ruleRes.rules ?? []);
-        if (reading === purchaseReadingRef.current) setPurchases(purchaseRes.windows ?? []);
         setStoredPurchaseWait(waitRes ? String(isPurchaseWait(waitRes.value) ? waitRes.value : PURCHASE_WAIT.default) : '');
         setRuleProfileId((prev) => (prev && profiles.some((p) => p.id === prev) ? prev : (profiles[0]?.id ?? '')));
       } else if (targetTab === 'profile') {
@@ -432,13 +431,7 @@ export function PersonalView(props: {
 
   // The agent opened a purchase or went on with one, or it was decided somewhere else.
   useEffect(() => {
-    const reqClient = client;
-    if (!reqClient || tab !== 'payments' || state.purchaseChanges === undefined) return;
-    const reqHostGen = hostGenRef.current;
-    const reading = ++purchaseReadingRef.current;
-    void reqClient.call<{ windows?: typeof purchases }>('payments.windows.list', {}).then(({ windows }) => {
-      if (isCurrentHost(reqClient, reqHostGen) && reading === purchaseReadingRef.current) setPurchases(windows ?? []);
-    }).catch(() => {});
+    if (tab === 'payments' && state.purchaseChanges !== undefined) void purchaseList?.read();
   }, [state.purchaseChanges]);
 
   /** Only the notes, after one of them changed; the profile's fields may hold text that isn't saved yet. */
@@ -1571,13 +1564,18 @@ export function PersonalView(props: {
               </div>
               <div className="gv-card">
                 <div className="gv-row-between">
-                  <strong>Purchases{purchases.some(waitsForUser) ? ` (${purchases.filter(waitsForUser).length} waiting for you)` : ''}</strong>
+                  <strong>Purchases{purchasesWaiting > 0 ? ` (${purchasesWaiting} waiting for you)` : ''}</strong>
                   <button type="button" className="gv-btn" onClick={() => void loadTab('payments')}>Refresh</button>
                 </div>
-                {purchases.length === 0 ? (
+                {purchaseList?.problem !== undefined && (
+                  <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>The purchases could not be loaded: {purchaseList.problem}</div>
+                )}
+                {purchaseList?.purchases === undefined ? (
+                  purchaseList?.problem === undefined && <div className="gv-muted" style={{ fontSize: 12 }}>Loading…</div>
+                ) : purchaseList.purchases.length === 0 ? (
                   <div className="gv-muted" style={{ fontSize: 12 }}>The agent has bought nothing yet.</div>
                 ) : (
-                  listedPurchases(purchases).map((purchase) => {
+                  purchaseList.purchases.map((purchase) => {
                     const note = purchaseNote(purchase);
                     const actions = purchaseActions(purchase);
                     return (
@@ -1615,6 +1613,9 @@ export function PersonalView(props: {
                       </div>
                     );
                   })
+                )}
+                {purchaseList?.hasOlder && (
+                  <button type="button" className="gv-btn" onClick={() => void purchaseList.readOlder()}>Show older</button>
                 )}
 
                 <div className="gv-section-label">Cards ({cards.length})</div>

@@ -217,7 +217,7 @@ function computeWorkspaceModalCacheKey(
     case 'mcp':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}`;
     case 'model':
-      return `${base}|${keyOf(wm.models)}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
+      return `${base}|${keyOf(wm.models)}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${keyOf(wm.lists)}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
       return `${base}|${keyOf(wm.providers)}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
     case 'drivers':
@@ -417,7 +417,7 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       refreshing: wm.refreshing,
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
-      fetchedAt: wm.fetchedAt,
+      lists: wm.lists,
       isLight,
       tokens,
     });

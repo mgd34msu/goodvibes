@@ -729,6 +729,7 @@ export class JobsHere {
     // What the end of GoodVibes cuts off is reported when it runs again.
     if (job.isOver || this.daemon.sink.isClosed() || (this.daemon.live.daemonStopped && !ok)) return;
     this.forget(job);
+    if (job.agentSessionId) this.daemon.cutOffWork.settle(job.agentSessionId);
     const { frame } = job;
     const result = ok ? given : { ...this.gotSoFar(job), ...(given ?? {}) };
     const outcome: JobResultFrame = {

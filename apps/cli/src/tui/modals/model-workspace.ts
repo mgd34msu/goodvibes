@@ -1,4 +1,4 @@
-import { rankModels, rankProviders } from '@goodvibes/client-runtime';
+import { detailsNotice, listNotices, rankModels, rankProviders, type ModelLists } from '@goodvibes/client-runtime';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
   beginModal,
@@ -18,6 +18,7 @@ import {
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
+import { sanitizeModalInput } from './layout.ts';
 import { NOT_LOADED, noticeLine } from './notice.ts';
 
 /** The models that GoodVibes can get at more than one provider. */
@@ -497,7 +498,8 @@ export function buildModelWorkspaceModal(input: {
   readonly providerNames?: Readonly<Record<string, string>> | undefined;
   readonly refreshing?: boolean | undefined;
   readonly statusNotice?: string | undefined;
-  readonly fetchedAt?: number | null | undefined;
+  /** Where the models are from, and which lists are missing. */
+  readonly lists?: ModelLists | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -507,6 +509,9 @@ export function buildModelWorkspaceModal(input: {
   const view = resolveModelWorkspaceView(input);
   const clamped = view.flat.length > 0 ? Math.max(0, Math.min(view.flat.length - 1, input.selectedIndex)) : 0;
   const focused = view.flat[clamped];
+  const shownProvider = focused?.kind === 'provider' ? focused.provider.id : focused?.kind === 'model' ? focused.model.provider : input.selectedProvider;
+  const missing = [listNotices(input.lists ?? {})[shownProvider?.toLowerCase() ?? ''], detailsNotice(input.lists ?? {})]
+    .filter((notice): notice is string => notice !== undefined);
 
   const rows: KitRow[] = [];
   let flatIdx = 0;
@@ -673,6 +678,7 @@ export function buildModelWorkspaceModal(input: {
     const lines: InsetLine[] = [
       ...(input.statusNotice ? [noticeLine(input.statusNotice, tokens), { text: '' }] : []),
     ];
+    const missingLines: InsetLine[] = missing.flatMap((text) => [{ text: '' }, { text: sanitizeModalInput(text), style: { fg: tokens.warning } }]);
 
     if (focused?.kind === 'provider') {
       const prov = focused.provider;
@@ -687,6 +693,7 @@ export function buildModelWorkspaceModal(input: {
           style: { fg: prov.available ? tokens.success : tokens.warning },
         },
         ...(prov.isSyntheticPool ? [] : [{ text: `${modelsText(prov.modelCount)}${prov.tiers.length > 0 ? ` (${prov.tiers.join(', ')})` : ''}`, style: { fg: tokens.textMuted } }]),
+        ...missingLines,
       );
       if (prov.sampleModels.length > 0) {
         lines.push({ text: '' }, { text: 'Featured:', style: { fg: tokens.textMuted } });
@@ -726,7 +733,7 @@ export function buildModelWorkspaceModal(input: {
             : fm.source === 'cache'
               ? 'the last list of the provider'
               : 'comes with GoodVibes';
-      const ageSuffix = formatModelAge(fm.listedAt ?? input.fetchedAt ?? undefined);
+      const ageSuffix = formatModelAge(fm.listedAt ?? input.lists?.fetchedAt ?? undefined);
       lines.push(
         { text: fm.displayName && fm.displayName !== fm.id ? fm.displayName : fm.id, style: { fg: tokens.text, bold: true } },
         { text: fm.id, style: { fg: tokens.brand } },
@@ -749,6 +756,7 @@ export function buildModelWorkspaceModal(input: {
             }]
           : []),
         { text: `Source: ${sourceLabel}${ageSuffix ? ` (${ageSuffix})` : ''}`, style: { fg: tokens.textFaint } },
+        ...missingLines,
         ...(!fm.available && !fm.synthetic
           ? [
               { text: '' },
@@ -763,15 +771,16 @@ export function buildModelWorkspaceModal(input: {
         frame.canvas.put(p.l + meterW + 2, nextY + 1, formatContextCompact(fm.contextWindow), { fg: tokens.textMuted });
       }
     } else {
-      lines.push({ text: 'Choose a provider or type a model/provider name to search.', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Choose a provider or type a model/provider name to search.', style: { fg: tokens.textFaint } }, ...missingLines);
       insetLines(frame.canvas, p, p.l, p.top, lines);
     }
   } else {
     let curTop = bodyTop;
     const innerW = Math.max(1, frame.r - frame.l + 1);
-    if (input.statusNotice && curTop <= frame.bottom) {
-      const notice = noticeLine(input.statusNotice, tokens);
-      frame.canvas.put(frame.l, curTop, clipText(notice.text, innerW), notice.style);
+    const notice = input.statusNotice ?? missing[0];
+    if (notice && curTop <= frame.bottom) {
+      const { text, style } = noticeLine(notice, tokens);
+      frame.canvas.put(frame.l, curTop, clipText(text, innerW), style);
       curTop += 1;
     }
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });

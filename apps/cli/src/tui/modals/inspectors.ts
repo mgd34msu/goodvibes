@@ -424,6 +424,8 @@ export interface ResourceInspectorItem {
   readonly project?: string | undefined;
   readonly label: string;
   readonly desc?: string | undefined;
+  /** How its text begins, beside the label in the list. It isn't repeated where the text itself stands. */
+  readonly beginning?: string | undefined;
   readonly right?: string | undefined;
   readonly status?: 'ok' | 'off' | 'warn' | undefined;
   /** The messaging channel it stands for. */
@@ -557,7 +559,7 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
     mark: item.status === 'ok' ? '●' : item.status === 'warn' ? '!' : item.status === 'off' ? '○' : '·',
     markFg: item.status === 'ok' ? tokens.success : item.status === 'warn' ? tokens.warning : tokens.textFaint,
     label: item.label,
-    desc: item.desc,
+    desc: item.desc ?? item.beginning,
     right: item.right,
     muted: item.status === 'off',
     selected: idx === clamped,

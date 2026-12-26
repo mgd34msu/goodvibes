@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   calendarDayIn,
+  chatsOf,
   defineModule,
   isTimeZone,
   MOD_OCCASIONS_DDL,
@@ -222,15 +223,6 @@ const MAX_TIMER_INTERVAL_MS = 2_147_483_647;
 const DEFAULT_TICKER_INTERVAL_MS = 3_600_000;
 const DEFAULT_CLASSIFY_TIMEOUT_MS = 15_000;
 
-function normalizeSessionId(sessionId?: string): string | undefined {
-  if (sessionId === undefined) return undefined;
-  const trimmed = sessionId.trim();
-  if (!trimmed) {
-    throw new Error('sessionId cannot be empty or whitespace-only.');
-  }
-  return trimmed;
-}
-
 const STRICT_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([Zz])|([+-])(\d{2}):?(\d{2}))?)?$/;
 const DEFAULT_ON_DUE_TIMEOUT_MS = 30_000;
 const MAX_ON_DUE_TIMEOUT_MS = 300_000;
@@ -304,6 +296,8 @@ export class OccasionStore {
   private markedDatesJudged = false;
   private readonly disposeController = new AbortController();
   private readonly notice: ChangeNotice;
+  /** Which chats may use the dates. */
+  readonly chats: ReturnType<typeof chatsOf>;
 
   constructor(
     private readonly db: Database,
@@ -322,6 +316,7 @@ export class OccasionStore {
       allowBaselineChecksumAdoption: true,
     });
     this.notice = new ChangeNotice(this.options?.onChanged);
+    this.chats = chatsOf({ ...options, isKnownSession: options?.isKnownSession ?? ((id) => this.isKnownInDb(id)) }, 'your dates');
   }
 
   private assertNotDisposed(): void {
@@ -364,7 +359,7 @@ export class OccasionStore {
     this.db.query('DELETE FROM mod_occasion_rejudgments WHERE occasion_id = ?').run(id);
   }
 
-  hasSessionsTable(): boolean {
+  private hasSessionsTable(): boolean {
     try {
       const row = this.db.query<{ name: string }, []>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
@@ -375,48 +370,15 @@ export class OccasionStore {
     }
   }
 
-  hasSessionVerifier(): boolean {
-    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
-  }
-
-  isVerifiedSession(sessionId: string): boolean {
-    if (this.options?.isKnownSession) {
-      return Boolean(this.options.isKnownSession(sessionId));
-    }
-    if (this.hasSessionsTable()) {
-      try {
-        const row = this.db.query<{ status: string }, [string]>(
-          'SELECT status FROM sessions WHERE id = ?',
-        ).get(sessionId);
-        return row !== null && row.status !== 'closed';
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
-
-  private assertWritable(sessionId?: string): void {
-    const normalized = normalizeSessionId(sessionId);
-    if (sessionId !== undefined && normalized === undefined) {
-      throw new Error('sessionId cannot be empty or whitespace-only.');
-    }
-    const callerSessionId = normalizeSessionId(this.options?.resolveCallerSessionId?.());
-    if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-      throw new Error(`Refused occasion write: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
-    }
-    const effectiveSessionId = normalized ?? callerSessionId;
-    if (effectiveSessionId) {
-      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
-        throw new Error(`Refused occasion write from non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
-      }
-      if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(`Refused occasion write: unknown or closed sessionId "${effectiveSessionId}".`);
-      }
-      return;
-    }
-    if (this.options?.isNonOwnerSession?.('')) {
-      throw new Error('Refused occasion write without sessionId: non-owner / fail-closed session policy active.');
+  private isKnownInDb(sessionId: string): boolean {
+    if (!this.hasSessionsTable()) return true;
+    try {
+      const row = this.db.query<{ status: string }, [string]>(
+        'SELECT status FROM sessions WHERE id = ?',
+      ).get(sessionId);
+      return row !== null && row.status !== 'closed';
+    } catch {
+      return false;
     }
   }
 
@@ -441,7 +403,7 @@ export class OccasionStore {
     readonly sessionId?: string | undefined;
   }, judged?: OccasionSubjectAttribution): OccasionRecord {
     this.assertNotDisposed();
-    this.assertWritable(input.sessionId);
+    this.chats.ofCall(input.sessionId);
     if (!Number.isInteger(input.month) || !Number.isInteger(input.day)) {
       throw new Error(`Invalid month/day: ${input.month}/${input.day}`);
     }
@@ -530,7 +492,7 @@ export class OccasionStore {
     judged?: OccasionSubjectAttribution,
   ): OccasionRecord {
     this.assertNotDisposed();
-    this.assertWritable(patch.sessionId);
+    this.chats.ofCall(patch.sessionId);
     this.judgeMarkedDates();
     const existing = this.get(id);
     if (!existing) throw new Error(`Unknown occasion: ${id}`);
@@ -579,7 +541,7 @@ export class OccasionStore {
   /** Classify with System One batteries when `subjectAttribution` or `actionKind` is omitted, then save. */
   async saveClassified(input: Parameters<OccasionStore['save']>[0]): Promise<OccasionRecord> {
     this.assertNotDisposed();
-    this.assertWritable(input.sessionId);
+    this.chats.ofCall(input.sessionId);
     if ((input.subjectAttribution === undefined || input.actionKind === undefined) && this.options?.judgmentPort?.()) {
       const classified = await this.classifyOccasion(input.title, input.notes ?? '', input.kind);
       this.assertNotDisposed();
@@ -591,7 +553,7 @@ export class OccasionStore {
   /** Edits an occasion. The decision model, where one is set, judges a new title like that of a new occasion. */
   async editClassified(id: string, patch: Parameters<OccasionStore['edit']>[1]): Promise<OccasionRecord> {
     this.assertNotDisposed();
-    this.assertWritable(patch.sessionId);
+    this.chats.ofCall(patch.sessionId);
     this.judgeMarkedDates();
     const existing = this.get(id);
     const title = patch.title?.trim();
@@ -654,7 +616,7 @@ export class OccasionStore {
 
   acknowledge(occasionId: string, year: number, note?: string, sessionId?: string): { readonly ok: boolean } {
     this.assertNotDisposed();
-    this.assertWritable(sessionId);
+    this.chats.ofCall(sessionId);
     if (!this.get(occasionId)) {
       throw new Error(`Unknown occasion: ${occasionId}`);
     }
@@ -843,7 +805,7 @@ export class OccasionStore {
     readonly sessionId?: string | undefined;
   }): OccasionGiftRecord {
     this.assertNotDisposed();
-    this.assertWritable(input.sessionId);
+    this.chats.ofCall(input.sessionId);
     if (!this.get(input.occasionId)) {
       throw new Error(`Unknown occasion: ${input.occasionId}`);
     }
@@ -891,7 +853,7 @@ export class OccasionStore {
     readonly sessionId?: string | undefined;
   }): AmbientPlanRecord {
     this.assertNotDisposed();
-    this.assertWritable(input.sessionId);
+    this.chats.ofCall(input.sessionId);
     const { ms: startMs, iso: canonicalStartIso } = parseStrictIsoTimestamp(input.startIso, 'plan startIso');
     let canonicalEndIso: string | undefined;
     if (input.endIso !== undefined) {
@@ -924,7 +886,7 @@ export class OccasionStore {
 
   deletePlan(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
-    this.assertWritable(sessionId);
+    this.chats.ofCall(sessionId);
     const deleted = this.db.query('DELETE FROM mod_occasion_plans WHERE id = ?').run(id).changes > 0;
     if (deleted) this.notice.changed();
     return deleted;
@@ -1010,7 +972,7 @@ export class OccasionStore {
 
   delete(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
-    this.assertWritable(sessionId);
+    this.chats.ofCall(sessionId);
     const runTx = this.db.transaction((): boolean => {
       const deleted = this.db.query('DELETE FROM mod_occasions WHERE id = ?').run(id).changes > 0;
       if (deleted) {
@@ -1091,29 +1053,7 @@ export function createOccasionsModule(
       ) {
         st.startTicker(options.tickerIntervalMs, options.onDue, options.tickerWithinDays ?? 14);
       }
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = normalizeSessionId(sessionId);
-        if (sessionId !== undefined && normalized === undefined) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = normalizeSessionId(options?.resolveCallerSessionId?.());
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId ?? '(unattributed)'}" cannot access private owner occasions.`,
-          );
-        }
-        const active = assertActive();
-        if (effectiveSessionId && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const { chats } = st;
       ctx.registerRpc({
         method: 'occasions.save',
         riskClass: 'admin',
@@ -1132,7 +1072,7 @@ export function createOccasionsModule(
         }),
         handler: async (p) => {
           const active = assertActive();
-          const sessionId = assertOwnerSession('occasions.save', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           const saved = await active.saveClassified({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
           assertActive();
           return saved;
@@ -1157,7 +1097,7 @@ export function createOccasionsModule(
         }),
         handler: async (p) => {
           const active = assertActive();
-          const sessionId = assertOwnerSession('occasions.edit', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           const { id, ...patch } = p;
           const edited = await active.editClassified(id, { ...patch, ...(sessionId !== undefined ? { sessionId } : {}) });
           assertActive();
@@ -1176,7 +1116,7 @@ export function createOccasionsModule(
         }),
         handler: async (p) => {
           const active = assertActive();
-          assertOwnerSession('occasions.classify', p.sessionId);
+          chats.ofCall(p.sessionId);
           const classified = await active.classifyOccasion(p.title, p.notes ?? '', p.kind);
           assertActive();
           return classified;
@@ -1189,7 +1129,7 @@ export function createOccasionsModule(
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
           const active = assertActive();
-          assertOwnerSession('occasions.list', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return { occasions: active.list() };
         },
       });
@@ -1205,7 +1145,7 @@ export function createOccasionsModule(
         }).optional(),
         handler: async (p) => {
           const active = assertActive();
-          assertOwnerSession('occasions.upcoming', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return {
             upcoming: active.upcoming(p?.withinDays ?? 30, parseFrom(p?.fromIso), p?.timezone),
           };
@@ -1223,7 +1163,7 @@ export function createOccasionsModule(
         }).optional(),
         handler: async (p) => {
           const active = assertActive();
-          assertOwnerSession('occasions.sweepDue', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return {
             due: active.sweepDue(p?.withinDays ?? 14, parseFrom(p?.fromIso), p?.timezone),
           };
@@ -1241,7 +1181,7 @@ export function createOccasionsModule(
         }),
         handler: async (p) => {
           const active = assertActive();
-          const sessionId = assertOwnerSession('occasions.ack', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return active.acknowledge(p.occasionId, p.year, p.note, sessionId);
         },
       });
@@ -1259,7 +1199,7 @@ export function createOccasionsModule(
         }),
         handler: async (p) => {
           const active = assertActive();
-          const sessionId = assertOwnerSession('occasions.gifts.add', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return active.recordGift({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
         },
       });
@@ -1273,7 +1213,7 @@ export function createOccasionsModule(
         }),
         handler: async (p) => {
           const active = assertActive();
-          assertOwnerSession('occasions.gifts.list', p.sessionId);
+          chats.ofCall(p.sessionId);
           return { gifts: active.listGifts(p.occasionId) };
         },
       });
@@ -1291,7 +1231,7 @@ export function createOccasionsModule(
         }),
         handler: async (p) => {
           const active = assertActive();
-          const sessionId = assertOwnerSession('occasions.plans.save', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return active.savePlan({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
         },
       });
@@ -1302,7 +1242,7 @@ export function createOccasionsModule(
         inputSchema: z.object({ sessionId: z.string().trim().min(1).max(256).optional() }).optional(),
         handler: async (p) => {
           const active = assertActive();
-          assertOwnerSession('occasions.plans.list', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return { plans: active.listPlans() };
         },
       });
@@ -1316,7 +1256,7 @@ export function createOccasionsModule(
         }),
         handler: async (p) => {
           const active = assertActive();
-          const sessionId = assertOwnerSession('occasions.plans.delete', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return { deleted: active.deletePlan(p.id, sessionId) };
         },
       });
@@ -1330,7 +1270,7 @@ export function createOccasionsModule(
         }),
         handler: async (p) => {
           const active = assertActive();
-          const sessionId = assertOwnerSession('occasions.delete', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return { deleted: active.delete(p.id, sessionId) };
         },
       });
@@ -1342,27 +1282,8 @@ export function createOccasionsModule(
         activityLabel: () => 'Checking upcoming occasions',
         execute: async (input, toolCtx) => {
           const active = assertActive();
-          const toolSessionId = toolCtx?.sessionId?.trim() || undefined;
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused occasions_upcoming: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId ?? callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-            return {
-              output: 'Refused occasions_upcoming: non-owner / peer-exposed session cannot read private owner data.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId !== undefined && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused occasions_upcoming: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const p = input as { withinDays?: number };
           const due = active.sweepDue(p.withinDays ?? 14);
           return {
@@ -1385,32 +1306,10 @@ export function createOccasionsModule(
         activityLabel: (i) => `Saving occasion ${(i as { title?: string }).title ?? ''}`,
         execute: async (input, toolCtx) => {
           const active = assertActive();
-          const toolSessionId = toolCtx?.sessionId?.trim() || undefined;
-          const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused occasions_save: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const effectiveSessionId = toolSessionId ?? callerSessionId;
-          if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-            return {
-              output: 'Refused occasions_save: non-owner / peer-exposed session cannot modify private owner occasions.',
-              isError: true,
-            };
-          }
-          if (effectiveSessionId !== undefined && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
-            return {
-              output: `Refused occasions_save: unknown or closed sessionId "${effectiveSessionId}".`,
-              isError: true,
-            };
-          }
+          const from = chats.ofTool(toolCtx?.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
           const p = input as { title: string; kind?: OccasionRecord['kind']; month: number; day: number; notes?: string };
-          const saved = await active.saveClassified({
-            ...p,
-            ...(effectiveSessionId !== undefined ? { sessionId: effectiveSessionId } : {}),
-          });
+          const saved = await active.saveClassified({ ...p, sessionId: from.sessionId });
           assertActive();
           return { output: `Saved occasion ${saved.id}: ${saved.title} (${saved.month}/${saved.day})`, detail: saved.id };
         },

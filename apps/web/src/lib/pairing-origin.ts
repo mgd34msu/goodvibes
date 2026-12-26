@@ -1,4 +1,4 @@
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { PAIRING_WORDS, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { getAppBasePath, isLoopbackHostName, parseSafeDaemonUrl } from './desktop-bridge.ts';
 import { resolvePushHostScope } from './push-client.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
@@ -98,7 +98,7 @@ export function assessPairingOrigin(raw: string): PairingOriginAssessment {
       posture: 'invalid',
       reachableFromPhone: false,
       supportsSecureMobileApis: false,
-      warning: 'Enter an address that begins with https:// or http://, without a name and password in it.',
+      warning: PAIRING_WORDS.noAddress,
     };
   }
   const normalized = normalizePairingBaseUrl(parsed);
@@ -109,7 +109,7 @@ export function assessPairingOrigin(raw: string): PairingOriginAssessment {
       posture: 'loopback-unreachable',
       reachableFromPhone: false,
       supportsSecureMobileApis: true,
-      warning: "Another device can't reach this address, since there it means that device itself. Enter the one from Tailscale, Cloudflare Tunnel or your own network.",
+      warning: PAIRING_WORDS.onlyHere,
     };
   }
   if (parsed.protocol === 'https:') {
@@ -125,6 +125,6 @@ export function assessPairingOrigin(raw: string): PairingOriginAssessment {
     posture: 'lan-http',
     reachableFromPhone: true,
     supportsSecureMobileApis: false,
-    warning: 'This works in your own network. Notifications, the camera and the wake word need an address with https://, such as the one from Tailscale or Cloudflare Tunnel.',
+    warning: PAIRING_WORDS.withoutEncryption,
   };
 }

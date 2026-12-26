@@ -1,4 +1,4 @@
-import { whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
+import { listNotices, providersWithoutList, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   hiddenPartLine,
@@ -648,8 +648,13 @@ export function handleProvidersModalKey(
         void tui.client.call('secrets.set', { key: keyName, value: val })
           .then(async () => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const problem = await tui.client.call('models.refresh', { force: true, providerId: targetProv.id })
-              .then(() => undefined, (err: unknown) => failure(err, `Saved the key, but the models of ${targetProv.displayName} could not be read`));
+            const problem = await tui.client.call<RpcModelCatalogResponse>('models.refresh', { force: true, providerId: targetProv.id }).then(
+              (answer) => {
+                const notice = listNotices(answer)[targetProv.id.toLowerCase()];
+                return notice && failedNotice(`Saved the key for ${targetProv.displayName}. ${notice}`);
+              },
+              (err: unknown) => failure(err, `Saved the key, but the models of ${targetProv.displayName} could not be read`),
+            );
             if (tui.closed || tui.hostGen !== hostGen) return;
             const updated = await actions.loadProvidersForModal();
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
@@ -936,7 +941,7 @@ export function handleProvidersModalKey(
       force: true,
       ...(provider ? { providerId: provider.id } : {}),
     })
-      .then(async () => {
+      .then(async (answer) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
         const updated = await actions.loadProvidersForModal();
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
@@ -944,7 +949,13 @@ export function handleProvidersModalKey(
           wm.providers = updated;
           reconcileProviderSelection(wm, currentFocusedId ?? focusedId);
           wm.refreshing = false;
-          wm.statusNotice = doneNotice(provider ? `Loaded the models of ${provider.displayName}` : 'Loaded the models of all providers');
+          const notice = provider && listNotices(answer)[provider.id.toLowerCase()];
+          const without = provider ? [] : providersWithoutList(answer).map((id) => updated.find((p) => p.id === id)?.displayName ?? id);
+          wm.statusNotice = notice
+            ? failedNotice(notice)
+            : doneNotice(provider
+                ? `Loaded the models of ${provider.displayName}`
+                : without.length > 0 ? `Loaded the models. No list came from ${without.join(', ')}` : 'Loaded the models of all providers');
           actions.renderNow();
         }
       })

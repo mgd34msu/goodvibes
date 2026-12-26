@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { homedir, userInfo } from 'node:os';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, MOD_OWNER_PROFILE_DDL, unrefTimer } from '@goodvibes/contracts';
+import { chatsOf, defineModule, type GoodVibesModule, MOD_OWNER_PROFILE_DDL, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactExportText } from '@goodvibes/redaction';
 import { postalAddressBattery, profilePersonLineBattery } from './batteries.ts';
@@ -446,6 +446,8 @@ export interface OwnerProfileStoreOptions {
 export class OwnerProfileStore {
   /** Called when the profile or a note changes. */
   onListChanged: (() => void) | undefined;
+  /** Which chats may change the profile. */
+  private readonly writers: ReturnType<typeof chatsOf>;
 
   constructor(
     private readonly db: Database,
@@ -464,6 +466,12 @@ export class OwnerProfileStore {
       );
     `);
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_owner_notes_section ON mod_owner_profile_notes(section, created_at DESC)');
+    this.writers = chatsOf({
+      ...options,
+      // Without a chat it is the owner who writes.
+      isNonOwnerSession: (id) => id !== '' && options?.isNonOwnerSession?.(id) === true,
+      isKnownSession: (id) => this.isKnown(id),
+    }, 'your profile');
   }
 
   private hasSessionsTable(): boolean {
@@ -477,41 +485,16 @@ export class OwnerProfileStore {
     }
   }
 
-  private isVerifiedSession(sessionId: string): boolean {
-    if (this.options?.isKnownSession) {
-      return Boolean(this.options.isKnownSession(sessionId));
-    }
-    if (this.hasSessionsTable()) {
-      try {
-        const row = this.db.query<{ status: string }, [string]>(
-          'SELECT status FROM sessions WHERE id = ?',
-        ).get(sessionId);
-        return row !== null && row.status !== 'closed';
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
-
-  private assertWritable(sessionId?: string): void {
-    const normalized = normalizeSessionId(sessionId);
-    if (sessionId !== undefined && normalized === undefined) {
-      throw new Error('Refused owner profile write with blank sessionId — omit sessionId or specify a valid non-empty sessionId.');
-    }
-    const callerSessionId = normalizeSessionId(this.options?.resolveCallerSessionId?.());
-    if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-      throw new Error(`Refused owner profile write: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
-    }
-    const effectiveSessionId = normalized ?? callerSessionId;
-    if (effectiveSessionId) {
-      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
-        throw new Error(`Refused owner profile write from non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
-      }
-      const hasSessionVerifier = this.options?.isKnownSession !== undefined || this.hasSessionsTable();
-      if (hasSessionVerifier && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(`Refused owner profile write: unknown or closed sessionId "${effectiveSessionId}".`);
-      }
+  private isKnown(sessionId: string): boolean {
+    if (this.options?.isKnownSession) return this.options.isKnownSession(sessionId);
+    if (!this.hasSessionsTable()) return true;
+    try {
+      const row = this.db.query<{ status: string }, [string]>(
+        'SELECT status FROM sessions WHERE id = ?',
+      ).get(sessionId);
+      return row !== null && row.status !== 'closed';
+    } catch {
+      return false;
     }
   }
 
@@ -527,7 +510,7 @@ export class OwnerProfileStore {
     readonly aliases?: readonly string[] | undefined;
     readonly sessionId?: string | undefined;
   }): OwnerProfile {
-    this.assertWritable(input.sessionId);
+    this.writers.ofCall(input.sessionId);
     const stored = this.get();
     const field = (value: string | undefined, kept: string | undefined): string | undefined =>
       value === undefined ? kept : (value.trim() || undefined);
@@ -591,7 +574,7 @@ export class OwnerProfileStore {
     readonly provenance?: string | undefined;
     readonly sessionId?: string | undefined;
   }): OwnerProfileNote {
-    this.assertWritable(input.sessionId);
+    this.writers.ofCall(input.sessionId);
     const id = `onote_${randomUUID().slice(0, 10)}`;
     const text = input.text.trim();
     if (!text) throw new Error('Owner note text cannot be empty');
@@ -631,7 +614,7 @@ export class OwnerProfileStore {
 
   /** Soft-delete the most recent note (or a specific note by ID) for instant `owner.undo`. */
   undoNote(noteId?: string, sessionId?: string): { readonly undoneId: string | null } {
-    this.assertWritable(sessionId);
+    this.writers.ofCall(sessionId);
     const targetId = noteId
       ?? this.db.query<{ id: string }, []>(
         'SELECT id FROM mod_owner_profile_notes WHERE deleted_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1',
@@ -700,11 +683,9 @@ export class OwnerProfileStore {
     if (!effectiveSessionId) {
       return { blankOrMismatch: false, restricted: false };
     }
-    const hasSessionVerifier = this.options?.isKnownSession !== undefined || this.hasSessionsTable();
     return {
       blankOrMismatch: false,
-      restricted: Boolean(this.options?.isNonOwnerSession?.(effectiveSessionId))
-        || (hasSessionVerifier && !this.isVerifiedSession(effectiveSessionId)),
+      restricted: Boolean(this.options?.isNonOwnerSession?.(effectiveSessionId)) || !this.isKnown(effectiveSessionId),
     };
   }
 
@@ -778,7 +759,7 @@ export class OwnerProfileStore {
     readonly provenance?: string | undefined;
     readonly sessionId?: string | undefined;
   }): Promise<OwnerProfileNote & { readonly classification?: { readonly isProfileFact: boolean; readonly isPostalAddress: boolean; readonly postalAddressUncertain?: boolean | undefined } | undefined }> {
-    this.assertWritable(input.sessionId);
+    this.writers.ofCall(input.sessionId);
     const classification = this.options?.judgmentPort?.()
       ? await this.classifyNoteCandidate(input.text)
       : undefined;

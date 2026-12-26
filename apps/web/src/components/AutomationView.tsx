@@ -26,12 +26,11 @@ import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
-import { useForgeList } from '../lib/use-forge-list.ts';
 import { DeleteWorkflow } from './DeleteWorkflow.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
-import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
 import { JiraIssues } from './JiraIssues.tsx';
+import { LinearIssues } from './LinearIssues.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
@@ -94,16 +93,6 @@ const TRIGGER_EVENTS: Readonly<Record<string, string>> = {
   'approval.requested': 'When GoodVibes needs a decision from you',
   'checkpoint.created': 'When a checkpoint is made',
 };
-
-interface LinearIssueRow {
-  readonly id: string;
-  readonly identifier: string;
-  readonly title: string;
-  readonly state: string;
-  readonly url: string;
-}
-
-const idOf = (row: { readonly id: string }): string => row.id;
 
 interface WorkflowDraftStep {
   readonly id: string;
@@ -248,15 +237,6 @@ export function AutomationView(props: {
   const [ciTargets, setCiTargets] = useState<CiTargetView[]>([]);
   const [ciChecks, setCiChecks] = useState<Record<string, readonly CiCheckView[]>>({});
 
-  // Linear
-  const [linTeamKey, setLinTeamKey] = useState('');
-  const linIssues = useForgeList<LinearIssueRow>(idOf, client);
-  const [linTeams, setLinTeams] = useState<ReadonlyArray<{ readonly id: string; readonly key: string; readonly name: string }>>([]);
-  const [linTeamId, setLinTeamId] = useState('');
-  /** The team of the new issue. The only one there is needs no choice. */
-  const linNewTeam = (linTeams.length === 1 ? linTeams[0] : linTeams.find(({ id }) => id === linTeamId))?.id ?? '';
-  const [linTitle, setLinTitle] = useState('');
-
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<{
     readonly title: string;
@@ -329,7 +309,6 @@ export function AutomationView(props: {
       setWatcherChanges([]);
       setCiTargets([]);
       setCiChecks({});
-      setLinTeams([]);
     }
   }, [client]);
 
@@ -350,13 +329,9 @@ export function AutomationView(props: {
     } else if (tab === 'ci') {
       await read<{ targets?: typeof ciTargets }>('ci', 'ci.watch.list', { includeRetired: true }, (res) => setCiTargets(res.targets ?? []), why);
     } else if (tab !== 'schedules' && tab !== 'hooks') {
-      // Their issues are only asked for once it is known which.
-      await Promise.all([
-        read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
-          if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
-        }),
-        ...(tab === 'linear' ? [read<{ teams?: typeof linTeams }>('linearTeams', 'linear.teams.list', {}, (res) => setLinTeams(res.teams ?? []), why)] : []),
-      ]);
+      await read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
+        if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
+      });
     }
   };
 
@@ -369,12 +344,6 @@ export function AutomationView(props: {
     ? state.fleet.filter(({ id }) => id.startsWith(CI_WATCH_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join()
     : tab === 'workflows' || tab === 'triggers' || tab === 'watchers' ? state.listChanges?.[tab] : undefined;
   useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(why), tab);
-
-  const loadLinearIssues = (why?: WhyRead): Promise<void> => linIssues.load(async (from, cursor) => {
-    const teamKey = linTeamKey.trim();
-    const res = await from.call<{ issues?: readonly LinearIssueRow[]; nextCursor?: string }>('linear.issues.list', { ...(teamKey ? { teamKey } : {}), cursor });
-    return { items: res.issues ?? [], nextCursor: res.nextCursor };
-  }, why);
 
   return (
     <div className="gv-dest-stack">
@@ -402,7 +371,7 @@ export function AutomationView(props: {
       {/* Also while the hooks are off: those of plugins run then too. */}
       {tab === 'hooks' && <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />}
 
-      {client && (offTab === tab || readings[tab]?.isOff || (tab === 'linear' && linIssues.reading?.isOff)) ? (
+      {client && (offTab === tab || readings[tab]?.isOff) ? (
         <SwitchedOff
           key={tab}
           client={client}
@@ -411,7 +380,6 @@ export function AutomationView(props: {
           onOn={() => {
             setOffTab(undefined);
             void loadTab();
-            if (linIssues.reading?.isOff) void loadLinearIssues({ isByPerson: true, isChanged: true });
           }}
           onError={notifyRpcErr}
         >
@@ -871,9 +839,9 @@ export function AutomationView(props: {
                 </div>
                 <input className="gv-input gv-mono" aria-label="Short name of the command" placeholder="Short name, such as lint-check" value={grantId} onChange={(e) => setGrantId(e.target.value)} />
                 <input className="gv-input" aria-label="What the command does" placeholder="What it does" value={grantDesc} onChange={(e) => setGrantDesc(e.target.value)} />
-                <div className="gv-row">
-                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Program" placeholder="Program, such as bun" value={grantCmd} onChange={(e) => setGrantCmd(e.target.value)} />
-                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="What the program is given" placeholder="Such as run lint" value={grantArgs} onChange={(e) => setGrantArgs(e.target.value)} />
+                <div className="gv-row-wrap">
+                  <input className="gv-input gv-mono" style={{ flex: '1 1 150px', minWidth: 0 }} aria-label="Program" placeholder="Program, such as bun" value={grantCmd} onChange={(e) => setGrantCmd(e.target.value)} />
+                  <input className="gv-input gv-mono" style={{ flex: '1 1 230px', minWidth: 0 }} aria-label="What the program is given" placeholder="What it is given, such as run lint" value={grantArgs} onChange={(e) => setGrantArgs(e.target.value)} />
                 </div>
                 <input className="gv-input gv-mono" aria-label="Folder the command runs in" placeholder="Folder, if not the project's" value={grantCwd} onChange={(e) => setGrantCwd(e.target.value)} />
                 <button
@@ -1210,61 +1178,7 @@ export function AutomationView(props: {
             />
           )}
 
-          {tab === 'linear' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Issues on Linear</strong>
-                <div className="gv-row">
-                  <select className="gv-select" style={{ flex: 1, minWidth: 0 }} aria-label="Whose issues" value={linTeamKey} onChange={(e) => setLinTeamKey(e.target.value)}>
-                    <option value="">Of all teams</option>
-                    {linTeams.map((team) => <option key={team.id} value={team.key}>Only of {team.name} ({team.key})</option>)}
-                  </select>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => void loadLinearIssues()}
-                  >
-                    Show
-                  </button>
-                </div>
-                <ReadingLine reading={readings['linearTeams']} what="The teams" onLoad={() => void loadTab({ isByPerson: true })} />
-                {isRead(readings['linearTeams']) && linTeams.length === 0 && <div className="gv-muted">Linear shows no team for this token.</div>}
-                <select className="gv-select" aria-label="Team of the new issue" value={linNewTeam} disabled={linTeams.length === 0} onChange={(e) => setLinTeamId(e.target.value)}>
-                  {linTeams.length !== 1 && <option value="">Choose the team of the new issue</option>}
-                  {linTeams.map((team) => <option key={team.id} value={team.id}>New issue for {team.name} ({team.key})</option>)}
-                </select>
-                <input className="gv-input" placeholder="Title of the new issue" value={linTitle} onChange={(e) => setLinTitle(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={busyAction !== null || !linNewTeam || !linTitle.trim()}
-                  onClick={() => void runGuardedMutation(
-                    (c) => c.call('linear.issues.create', { teamId: linNewTeam, title: linTitle.trim() }),
-                    async (_, emptied) => {
-                      setLinTitle(emptied(linTitle));
-                      await loadLinearIssues({ isChanged: true });
-                      onNotify('Created Linear issue', 'success');
-                    },
-                    'linear.issues.create',
-                  )}
-                >
-                  {busyAction === 'linear.issues.create' ? 'Creating…' : 'Create Issue'}
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>Issues{forgeListCount(linIssues)}</strong>
-                <ForgeListRows list={linIssues} noun="issues">
-                  {(iss) => (
-                    <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(iss.url)}>
-                      <span><strong>{iss.identifier}</strong> {iss.title}</span>
-                      <span className="gv-pill">{iss.state}</span>
-                    </button>
-                  )}
-                </ForgeListRows>
-              </div>
-            </div>
-          )}
-
+          {tab === 'linear' && <LinearIssues client={client} isConnected={state.connection === 'connected'} hostId={hostId} onNotify={onNotify} />}
           {tab === 'jira' && <JiraIssues client={client} isConnected={state.connection === 'connected'} hostId={hostId} onNotify={onNotify} />}
         </>
       )}

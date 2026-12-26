@@ -38,15 +38,13 @@ import { isInputMethodKey } from '../lib/safe-browser.ts';
 import { useServiceStart } from '../lib/service-start.ts';
 import { isSharePage } from '../lib/share-page.ts';
 import { useChatSearch } from '../lib/use-chat-search.ts';
+import { encodeWebAuthnStepUpAssertion, mintStepUpChallenge, whyPasskey } from '../lib/step-up-answer.ts';
 import {
-  encodeWebAuthnStepUpAssertion,
   extractStepUpPrompt,
   isStepUpRequiredError,
-  mintStepUpChallenge,
   parseStepUpChallenge,
   PASSKEY_NOT_USED,
   resolveStepUpRpcBinding,
-  whyPasskey,
   type StepUpChallengeData,
   type StepUpChallengePrompt,
   type StepUpRpcClient,

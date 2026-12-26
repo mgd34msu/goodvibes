@@ -3,6 +3,7 @@ export * from './relay-client.ts';
 export * from './wire-compact.ts';
 export * from './pool.ts';
 export * from './ranking.ts';
+export * from './model-lists.ts';
 export * from './model-options.ts';
 export * from './board.ts';
 export * from './program-state.ts';

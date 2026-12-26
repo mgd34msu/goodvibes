@@ -398,7 +398,8 @@ export function AppSidebar(props: AppSidebarProps) {
               <input
                 className="gv-input"
                 style={{ flex: 1, minWidth: 0, padding: '4px 8px', fontSize: 12 }}
-                placeholder="/path/to/repo"
+                placeholder="Folder of a project"
+                aria-label="Folder of a project"
                 value={newProjectPath}
                 onChange={(e) => onChangeNewProjectPath(e.target.value)}
               />

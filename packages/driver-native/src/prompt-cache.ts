@@ -4,6 +4,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
+  requestUntilSilent,
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -674,6 +675,17 @@ interface GeminiCacheEntry {
 
 export type CacheFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+/** What every request of a chat begins with, and where it goes. */
+interface GeminiBeginning {
+  readonly baseUrl: string;
+  readonly apiKey: string;
+  readonly model: string;
+  readonly systemPrompt?: string | undefined;
+  readonly tools?: unknown;
+  readonly fetchImpl: CacheFetchLike;
+  readonly resolvedAddresses?: readonly string[] | undefined;
+}
+
 export class GeminiExplicitCacheManager {
   private readonly seenOnce = new Set<string>();
   private readonly entries = new Map<string, GeminiCacheEntry>();
@@ -730,37 +742,43 @@ export class GeminiExplicitCacheManager {
     this.uncacheableKey = undefined;
   }
 
-  async resolveOrCreate(input: {
-    readonly baseUrl: string;
-    readonly apiKey: string;
-    readonly model: string;
-    readonly systemPrompt?: string | undefined;
-    readonly tools?: unknown;
+  /** What it is kept under, unless it is too short to be. */
+  private keyOf({ baseUrl, apiKey, model, systemPrompt, tools }: GeminiBeginning): string | undefined {
+    const estimatedChars = (systemPrompt?.length ?? 0) + JSON.stringify(tools ?? []).length;
+    if (estimatedChars / 3 < GEMINI_MIN_CACHE_ESTIMATED_TOKENS) return undefined;
+    return this.computeScopedKey(baseUrl, apiKey, this.computeKey(model, systemPrompt, tools));
+  }
+
+  /** The name to send for the beginning of a chat. The first time there is none: it is made meanwhile, for the requests after this one. */
+  nameFor(input: GeminiBeginning): string | undefined {
+    const key = this.keyOf(input);
+    if (key === undefined) return undefined;
+    const kept = this.keptName(key, Date.now());
+    if (kept === undefined) void this.resolveOrCreate(input);
+    return kept;
+  }
+
+  private keptName(key: string, now: number): string | undefined {
+    const existing = this.entries.get(key);
+    if (!existing || existing.expiresAt <= now + 60_000) return undefined;
+    existing.lastUsedAt = now;
+    return existing.resourceName;
+  }
+
+  async resolveOrCreate(input: GeminiBeginning & {
     readonly signal?: AbortSignal | undefined;
-    readonly fetchImpl: CacheFetchLike;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
-    readonly resolvedAddresses?: readonly string[] | undefined;
     readonly now?: (() => number) | undefined;
   }): Promise<string | undefined> {
     const now = (input.now ?? Date.now)();
-    const estimatedChars = (input.systemPrompt?.length ?? 0) + JSON.stringify(input.tools ?? []).length;
-    if (estimatedChars / 3 < GEMINI_MIN_CACHE_ESTIMATED_TOKENS) {
-      return undefined;
-    }
-    const contentKey = this.computeKey(input.model, input.systemPrompt, input.tools);
+    const key = this.keyOf(input);
+    if (key === undefined || this.uncacheableKey === key) return undefined;
     const scopeHash = this.computeScopeHash(input.baseUrl, input.apiKey);
-    const key = this.computeScopedKey(input.baseUrl, input.apiKey, contentKey);
-    if (this.uncacheableKey === key) return undefined;
 
-    const existing = this.entries.get(key);
-    if (existing) {
-      if (existing.expiresAt > now + 60_000) {
-        existing.lastUsedAt = now;
-        return existing.resourceName;
-      }
-      // Remove expired entry immediately so it does not cause evictIfFull to evict a live entry
-      this.entries.delete(key);
-    }
+    const kept = this.keptName(key, now);
+    if (kept !== undefined) return kept;
+    // Remove expired entry immediately so it does not cause evictIfFull to evict a live entry
+    this.entries.delete(key);
 
     // First encounter records in seenOnce (implicit caching handles single-use requests)
     if (!this.seenOnce.has(key)) {
@@ -829,21 +847,20 @@ export class GeminiExplicitCacheManager {
           'x-goog-api-key': input.apiKey,
         };
         const reqBody = JSON.stringify(body);
-        const reqSignal = AbortSignal.timeout(15_000);
-        const res = input.fetchImpl === fetch && pinnedAddresses && pinnedAddresses.length > 0
-          ? await pinnedHttpRequestAnyAddress(new URL(url), pinnedAddresses, {
+        const res = await requestUntilSilent('Gemini', (reqSignal) => input.fetchImpl === fetch && pinnedAddresses && pinnedAddresses.length > 0
+          ? pinnedHttpRequestAnyAddress(new URL(url), pinnedAddresses, {
               method: 'POST',
               headers: reqHeaders,
               body: reqBody,
               signal: reqSignal,
             })
-          : await input.fetchImpl(url, {
+          : input.fetchImpl(url, {
               method: 'POST',
               redirect: 'manual',
               signal: reqSignal,
               headers: reqHeaders,
               body: reqBody,
-            });
+            }));
         if (res.status >= 300 && res.status < 400) {
           await res.body?.cancel().catch(() => {});
           return undefined;
@@ -931,19 +948,18 @@ export class GeminiExplicitCacheManager {
       const safeBase = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
       const deleteUrl = `${safeBase}/${resourceName}`;
       const reqHeaders = { 'x-goog-api-key': apiKey };
-      const reqSignal = AbortSignal.timeout(10_000);
-      const res = fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(new URL(deleteUrl), dest.addresses, {
+      const res = await requestUntilSilent('Gemini', (reqSignal) => fetchImpl === fetch && dest.addresses.length > 0
+        ? pinnedHttpRequestAnyAddress(new URL(deleteUrl), dest.addresses, {
             method: 'DELETE',
             headers: reqHeaders,
             signal: reqSignal,
           })
-        : await fetchImpl(deleteUrl, {
+        : fetchImpl(deleteUrl, {
             method: 'DELETE',
             redirect: 'manual',
             signal: reqSignal,
             headers: reqHeaders,
-          });
+          }));
       await res.body?.cancel().catch(() => {});
     } catch {
       // best-effort cleanup

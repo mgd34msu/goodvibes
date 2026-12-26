@@ -944,7 +944,7 @@ describe('driver-native', () => {
         }
         if (url.includes('api.anthropic.com')) {
           return Response.json({
-            data: [null, 'bad', { id: 'claude-live-r9' }],
+            data: [null, 7, { id: 'claude-live-r9' }],
           });
         }
         if (url.includes('generativelanguage.googleapis.com')) {

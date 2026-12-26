@@ -1,5 +1,6 @@
 /** A field of a form in the settings with its label, and the one for a key, whose value the service never hands out. */
 import type { ReactNode } from 'react';
+import { SecretInput } from './SecretInput.tsx';
 
 export const AS_TYPED = { autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false } as const;
 export const COLUMN = { display: 'flex', flexDirection: 'column', gap: 4 } as const;
@@ -28,16 +29,15 @@ export function KeyField(props: {
   return (
     <Field label="Key" help={help}>
       <span className="gv-row">
-        <input
+        <SecretInput
           {...AS_TYPED}
           className="gv-input gv-mono"
           style={{ flex: 1, minWidth: 0 }}
-          type="password"
           autoComplete="new-password"
-          placeholder={isRemoved ? 'Removed when you save' : hasKey ? 'Stored. Type a new one to replace it.' : ''}
+          placeholder={isRemoved ? 'Removed when you save' : hasKey ? 'Stored' : ''}
           disabled={isRemoved}
           value={typed}
-          onChange={(event) => onChange(event.target.value, false)}
+          onText={(text) => onChange(text, false)}
         />
         {(isRemovable || isRemoved) && (
           <button type="button" className="gv-btn" onClick={() => onChange('', !isRemoved)}>

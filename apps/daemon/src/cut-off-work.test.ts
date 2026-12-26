@@ -74,6 +74,10 @@ function programHasIt(
 test('A cut-off reply goes on, but not one that waited for an answer, was turned off, or belongs to an agent or a command', () => {
   for (const driverId of ['claude-code', 'native'] as const) {
     boot(`${driverId}.db`, (sink, engine, conversations) => { leaveRunning(sink, engine, conversations, { driverId }); });
+    // It ends again while it starts, before it has gone on with anything.
+    const starting = new EventSink(join(dir, `${driverId}.db`));
+    starting.recoverInterruptedWork();
+    starting.close();
     expect(boot(`${driverId}.db`, () => {})).toEqual(['GoodVibes was restarted while you were replying']);
   }
 

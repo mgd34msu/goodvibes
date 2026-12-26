@@ -173,15 +173,14 @@ export async function callGemini(
     : undefined;
 
   const cachedContentName = (geminiCache && endpoint.apiKey)
-    ? await geminiCache.resolveOrCreate({
+    ? geminiCache.nameFor({
         baseUrl: endpoint.baseUrl,
         apiKey: endpoint.apiKey,
         model: modelId,
         systemPrompt: systemText || undefined,
         tools: geminiToolsPayload,
         fetchImpl,
-        ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
-        signal,
+        resolvedAddresses: endpoint.resolvedAddresses,
       })
     : undefined;
 

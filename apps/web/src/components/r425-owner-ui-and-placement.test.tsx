@@ -838,8 +838,8 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       expect(client.calls.find((c) => c.method === 'fleet.pause')?.params).toEqual({ nodeId: 'node_running' });
       expect(client.calls.find((c) => c.method === 'fleet.resume')?.params).toEqual({ nodeId: 'node_paused' });
 
-      const titleInput = rootEl.querySelector('input[placeholder="Subagent task title..."]')!;
-      const promptArea = rootEl.querySelector('textarea[placeholder="Prompt for child subagent..."]')!;
+      const titleInput = rootEl.querySelector('input[placeholder="Title of its task"]')!;
+      const promptArea = rootEl.querySelector('textarea[placeholder="What it is to do"]')!;
       await act(async () => {
         fireChange(titleInput, 'GPU Run');
         fireChange(promptArea, 'Execute CUDA tests');
@@ -850,7 +850,7 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
         fireCheckbox(findByAriaLabel(rootEl, 'The new agent runs here if no such machine is free'), false);
       });
       await act(async () => {
-        findButtonByText(rootEl, 'Spawn Subagent').click();
+        findButtonByText(rootEl, 'Start Agent').click();
         await flushMicrotasks();
       });
       expect(client.calls.find((c) => c.method === 'delegate.spawn')?.params).toEqual({

@@ -12,8 +12,6 @@ import {
   MultiEnvironmentConnectionPool,
   createInitialClientState,
   isWithCookie,
-  parseRelayPairingPayload,
-  relayBase64UrlDecode,
   type ClientAccess,
   type ClientRelayOptions,
   type ClientRoute,
@@ -92,7 +90,6 @@ import {
   buildClusterMembershipNodes,
   isDefaultLocalDaemonTarget,
   normalizeHttpBaseUrl,
-  resolveClusterPeerEnvironmentId,
 } from './routes-and-cluster.ts';
 import type { AskForPasskey } from './useStepUpQueue.ts';
 
@@ -160,7 +157,6 @@ export interface UseClientPoolResult {
   readonly activePhoneExecutor: PhoneNodeExecutor | undefined;
   readonly pluginStatuses: readonly PluginStatusEntry[];
   readonly pluginWidgets: readonly PluginWidgetEntry[];
-  readonly syncClusterRoutesToPool: (routes: readonly ClusterNodeRouteEntry[]) => void;
   /** `shareLink`: a share link has let the page in. */
   readonly handleReconnect: (wsUrl: string, token: string, shareLink?: boolean) => void;
   readonly handleReconnectRelay: (
@@ -176,7 +172,6 @@ export interface UseClientPoolResult {
   readonly ensurePool: () => MultiEnvironmentConnectionPool;
   /** Goes to a host by its id or name. False when the window stays where it is, which is said on the screen then. */
   readonly handleSwitchHost: (hostId: string) => Promise<boolean>;
-  readonly handleConnectClusterRoute: (route: ClusterNodeRouteEntry) => void;
   readonly handleDisconnectPoolEnvironment: (envId: string) => void;
   readonly handleSignOut: () => void;
 }
@@ -326,7 +321,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   const syncClusterRoutesToPool = useCallback((routes: readonly ClusterNodeRouteEntry[]): void => {
     const pool = poolRef.current;
     if (!pool || pool.isDisposed || routes.length === 0) return;
-    const rawNodes = buildClusterMembershipNodes(routes);
+    // The computer that was asked stands in the list already, and its own address leads nowhere from elsewhere
+    const rawNodes = buildClusterMembershipNodes(routes.filter(({ isAsked }) => !isAsked));
     if (rawNodes.length === 0) return;
     // Preserve already-bound active/existing routes for registered environments in the pool
     // so background cluster membership refreshes never trigger spurious token wipes or
@@ -667,7 +663,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const unsubEvents = activeClient.subscribeEvents((env) => {
       const rawEv = (env as { event?: Record<string, unknown> })?.event;
       const evType = typeof rawEv?.['type'] === 'string' ? rawEv['type'] : '';
-      if (evType.startsWith('cluster.')) {
+      if (evType === 'list.updated' && rawEv?.['list'] === 'machines') {
         void refreshClusterMembership();
       } else if (evType === 'session.deleted' && typeof rawEv?.['sessionId'] === 'string') {
         forgetDeletedDraft(activeClient, rawEv['sessionId'], knowsOtherServices());
@@ -1208,122 +1204,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPluginPromptQueue,
   ]);
 
-  const handleConnectClusterRoute = useCallback((route: ClusterNodeRouteEntry) => {
-    // NEVER forward the currently active daemon's bearer token to a foreign cluster peer or relay.
-    const peerEnvId = resolveClusterPeerEnvironmentId(route.nodeId, route.id);
-    if (!peerEnvId) {
-      notify(
-        `Refusing cluster route "${route.label || route.id || 'unknown'}": missing or reserved nodeId`,
-        'error',
-      );
-      return;
-    }
-    const pool = poolRef.current;
-    const existingRecord = pool && !pool.isDisposed
-      ? pool.listEnvironments().find((e) => e.environmentId === peerEnvId)
-      : undefined;
-    if (route.kind === 'relay') {
-      if (existingRecord?.connected && existingRecord.activeRoute?.kind === 'relay') {
-        handleSwitchPoolEnvironment(peerEnvId);
-        return;
-      }
-      const relayTargetOpts = {
-        environmentId: peerEnvId,
-        routeId: route.id,
-        label: route.label,
-      };
-      if (route.relayPayload) {
-        void parseRelayPairingPayload(route.relayPayload)
-          .then((parsed) => handleReconnectRelay(parsed, '', relayTargetOpts))
-          .catch((err) => notify(`Invalid relay route payload: ${errMsg(err)}`, 'error'));
-        return;
-      }
-      if (route.rendezvousId && route.daemonStaticPub && route.relayCode) {
-        try {
-          handleReconnectRelay({
-            relayUrl: route.url,
-            rendezvousId: route.rendezvousId,
-            daemonStaticPub: relayBase64UrlDecode(route.daemonStaticPub),
-            daemonStaticPubBase64Url: route.daemonStaticPub,
-            relayCode: route.relayCode,
-            label: route.label,
-          }, '', relayTargetOpts);
-        } catch (err) {
-          notify(`Invalid relay static public key for "${route.label}": ${errMsg(err)}`, 'error');
-        }
-        return;
-      }
-      notify(
-        `Relay route "${route.label}" has no E2EE pairing credentials (rendezvousId / daemonStaticPub). Connect using a gvrelay1.* payload in Relay mode.`,
-        'error',
-      );
-      return;
-    }
-    const validated = validateDaemonWsUrl(route.url);
-    if (!validated.ok) {
-      notify(validated.error, 'error');
-      return;
-    }
-    // If this peer is already connected in the pool on a matching route, focus the live
-    // authenticated standby connection instead of wiping its token and reconnecting.
-    if (
-      existingRecord?.connected
-      && (
-        existingRecord.activeRoute?.url.toLowerCase() === validated.wsUrl.toLowerCase()
-        || existingRecord.routes.some((rt) => rt.url.toLowerCase() === validated.wsUrl.toLowerCase())
-      )
-    ) {
-      handleSwitchPoolEnvironment(peerEnvId);
-      return;
-    }
-    setSignedOut(false);
-    setPendingPair(null);
-    setBlockedExternalNotice(undefined);
-    clearPluginUiState(activeEnvIdRef.current);
-    onSwitchEnvironmentResetUi();
-    setPluginPromptQueue([]);
-    setPluginStatuses([]);
-    setPluginWidgets([]);
-    safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
-    // Any secondary host (envId !== 'default'), including loopback peers, must suppress default local auto-reauth/re-discovery.
-    manualRemoteOverrideRef.current = peerEnvId !== 'default' || !validated.isLoopback;
-    const prevStoredWsUrl = safeGetSessionStorage('gv_ws_url');
-    const prevActiveRouteUrl = clientRef.current?.getActiveRoute()?.url;
-    const hostChanged = (prevStoredWsUrl !== null && prevStoredWsUrl.toLowerCase() !== validated.wsUrl.toLowerCase())
-      || (prevActiveRouteUrl !== undefined && prevActiveRouteUrl.toLowerCase() !== validated.wsUrl.toLowerCase());
-    if (hostChanged || prevStoredWsUrl === null) {
-      safeRemoveSessionStorage('gv_ws_token');
-    }
-    safeSetSessionStorage('gv_ws_url', validated.wsUrl);
-    safeSetSessionStorage('gv_env_id', peerEnvId);
-    if (route.label) safeSetSessionStorage('gv_env_label', route.label);
-    else safeRemoveSessionStorage('gv_env_label');
-    rememberConnection(undefined);
-    connectClient('', undefined, {
-      environmentId: peerEnvId,
-      label: route.label,
-      ...(existingRecord?.activeRoute?.kind === 'relay' ? { clearRelay: true } : {}),
-      routes: [{
-        id: route.id,
-        kind: route.kind,
-        url: validated.wsUrl,
-        httpBaseUrl: normalizeHttpBaseUrl(route.url),
-        primary: true,
-      }],
-    });
-    notify(`Now on ${route.label}`, 'info');
-  }, [
-    clientRef,
-    connectClient,
-    handleReconnectRelay,
-    handleSwitchPoolEnvironment,
-    notify,
-    onSwitchEnvironmentResetUi,
-    setBlockedExternalNotice,
-    setPendingPair,
-    setPluginPromptQueue,
-  ]);
-
   const handleSwitchHost = useCallback(async (hostId: string): Promise<boolean> => {
     const goTo = (envId: string): true => {
       if (rawClientRef.current === null || rawClientRef.current !== poolRef.current?.getClient(envId)) handleSwitchPoolEnvironment(envId);
@@ -1478,13 +1358,11 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     activePhoneExecutor,
     pluginStatuses,
     pluginWidgets,
-    syncClusterRoutesToPool,
     handleReconnect,
     handleReconnectRelay,
     handleSwitchPoolEnvironment,
     ensurePool,
     handleSwitchHost,
-    handleConnectClusterRoute,
     handleDisconnectPoolEnvironment,
     handleSignOut,
   };

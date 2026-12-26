@@ -224,7 +224,7 @@ describe('mod-cloudflare access rotation, SSRF, custody, and teardown guards', (
         tunnelServiceUrl: 'http://127.0.0.1:4242',
         components: { zeroTrustTunnel: true, zeroTrustAccess: true, dns: true },
       }),
-    ).rejects.toThrow(/Refusing to mutate/);
+    ).rejects.toMatchObject({ code: 'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH', status: 409 });
     expect(apiCalls.some((c) => c.startsWith('PUT /accounts/acc_c8/access/apps/app_old'))).toBe(false);
     expect(apps.get('app_old')?.domain).toBe('old.example.com');
 
@@ -259,7 +259,7 @@ describe('mod-cloudflare access rotation, SSRF, custody, and teardown guards', (
         tunnelServiceUrl: 'http://127.0.0.1:4242',
         components: { zeroTrustTunnel: true, zeroTrustAccess: true, dns: true },
       }),
-    ).rejects.toThrow(/rollback-access-app-update:ok/);
+    ).rejects.toThrow(/What was made for it was taken back/);
     expect(policiesByApp.get('app_old')?.map((p) => p.name)).toEqual(['GoodVibes Service Token']);
 
     await mgr.dispose();

@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { type CommitOutcome, type CommitResult, type CommitState, unrefTimer } from '@goodvibes/contracts';
 import {
-  assertSafeWorkspaceDir, buildSanitizedEnv, CommitHookRun, findCommitHooks, hookLabel, type CommitHookEnd, type CommitHooks,
+  assertSafeWorkspaceDir, buildSanitizedEnv, CommitHookRun, findCommitHooks, hookLabel, HooksUnderWay, processName, type CommitHookEnd, type CommitHooks,
 } from '@goodvibes/sandbox';
+import {
+  commitDate, findCommitOf, forgetOldCommitNotes, isStillCommitting, readCommitNote, writeCommitNote, type CommitNote,
+} from './commit-notes.ts';
 import { buildHardenedGitEnv, discoverRepoLayout } from './hardening.ts';
-import { commitStaged, isGitContained, type VcsContainmentOptions } from './index.ts';
+import { commitStaged, execHardenedGit, isGitContained, unstageHookChanges, type VcsContainmentOptions } from './index.ts';
 
 /** How long hooks have to put things in order when the service itself ends, as long as the programs it runs. */
 const LAST_GRACE_MS = 5_000;
@@ -26,9 +29,18 @@ interface CommitUnderWay {
   readonly id: string;
   readonly startedAt: number;
   readonly hooks: CommitHooks;
-  readonly hookRun: CommitHookRun | undefined;
+  readonly hookRun: HooksUnderWay | undefined;
   stoppedBy: 'You' | 'GoodVibes' | null;
 }
+
+interface EndedCommit {
+  readonly outcome: CommitOutcome;
+  /** See `CommitNote`. */
+  readonly isCutOff: boolean;
+}
+
+/** How often to look whether Git has ended that a service before this one has started. */
+const LOOK_AGAIN_MS = 250;
 
 const NO_HOOKS: CommitHooks = { folder: '', programs: [], skipped: [] };
 
@@ -39,8 +51,9 @@ const NO_HOOKS: CommitHooks = { folder: '', programs: [], skipped: [] };
  */
 export class UserCommits {
   private readonly underWay = new Map<string, CommitUnderWay>();
-  private readonly outcomes = new Map<string, CommitOutcome>();
+  private readonly ended = new Map<string, EndedCommit>();
   private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly looks = new Map<string, Promise<unknown>>();
   private isEnding = false;
 
   constructor(
@@ -69,14 +82,18 @@ export class UserCommits {
     const cwd = assertSafeWorkspaceDir(rawCwd, 'git working directory');
     const place = this.placeOf(cwd);
     if (!place) return commitStaged(cwd, message, this.containment);
-    const before = this.queues.get(place.worktree) ?? Promise.resolve();
-    const done = before.then(async () => {
-      const known = this.outcomes.get(place.worktree);
-      const outcome = known?.id === id ? known : await this.commitIn(cwd, place, message, id);
-      this.outcomes.set(place.worktree, outcome);
+    void this.look(cwd, place);
+    return this.next(place, async () => {
+      const known = this.ended.get(place.worktree);
+      const { outcome } = known?.outcome.id === id && !known.isCutOff ? known : await this.commitIn(cwd, place, message, id);
       if ('error' in outcome) throw new Error(outcome.error);
       return outcome.result;
     });
+  }
+
+  /** One thing after the other in each worktree. */
+  private next<T>(place: Place, work: () => Promise<T>): Promise<T> {
+    const done = (this.queues.get(place.worktree) ?? Promise.resolve()).then(work);
     const settled = done.catch(() => {}).then(() => {
       if (this.queues.get(place.worktree) === settled) this.queues.delete(place.worktree);
     });
@@ -84,10 +101,62 @@ export class UserCommits {
     return done;
   }
 
-  private async commitIn(cwd: string, place: Place, message: string, id: string): Promise<CommitOutcome> {
-    let under: CommitUnderWay | undefined;
+  private end(place: Place, note: CommitNote | undefined, ended: EndedCommit): EndedCommit {
+    this.ended.set(place.worktree, ended);
+    if (note) writeCommitNote(place.gitDir, { ...note, ...ended });
+    return ended;
+  }
+
+  /**
+   * Finds out, once for each worktree, about the last commit that a service before this one has made or begun there. Git
+   * goes on by itself when the service is killed: then the commit is under way here as well.
+   */
+  private look(cwd: string, place: Place): Promise<unknown> {
+    let look = this.looks.get(place.worktree);
+    if (look) return look;
+    look = Promise.resolve();
+    const note = readCommitNote(place.gitDir);
+    if (note?.outcome) {
+      this.ended.set(place.worktree, { outcome: note.outcome, isCutOff: note.isCutOff ?? false });
+    } else if (note) {
+      const { id, startedAt, hooks, runFolder, git } = note;
+      const hookRun = runFolder === undefined ? undefined : new HooksUnderWay(runFolder, hooks.programs, git === undefined ? undefined : Number.parseInt(git, 10));
+      const under: CommitUnderWay = { id, startedAt, hooks, hookRun, stoppedBy: null };
+      const isUnderWay = isStillCommitting(note);
+      if (isUnderWay) this.underWay.set(place.worktree, under);
+      const end = this.next(place, () => this.seeToItsEnd(cwd, place, note, under));
+      if (!isUnderWay) look = end;
+    }
+    this.looks.set(place.worktree, look);
+    return look;
+  }
+
+  private async seeToItsEnd(cwd: string, place: Place, note: CommitNote, under: CommitUnderWay): Promise<void> {
+    while (isStillCommitting(note)) await new Promise((go) => { setTimeout(go, LOOK_AGAIN_MS); });
+    const { id } = note;
     try {
-      const hooks = await this.findHooks(place);
+      const made = await findCommitOf(cwd, note, this.containment);
+      if (made && note.meant) await unstageHookChanges(cwd, note.meant, made.sha, this.containment);
+      const refusal = made ? undefined : describeRefusal(under);
+      this.end(place, note, made
+        ? { outcome: { id, result: describeCommit(made, under, true) }, isCutOff: false }
+        : { outcome: { id, error: refusal ?? 'GoodVibes ended during this commit. Nothing was committed.' }, isCutOff: refusal === undefined || under.stoppedBy === 'GoodVibes' });
+    } catch (err) {
+      this.end(place, note, { outcome: { id, error: err instanceof Error ? err.message : String(err) }, isCutOff: false });
+    } finally {
+      this.underWay.delete(place.worktree);
+      under.hookRun?.finish();
+    }
+  }
+
+  private async commitIn(cwd: string, place: Place, message: string, id: string): Promise<EndedCommit> {
+    let under: CommitUnderWay | undefined;
+    let note: CommitNote | undefined;
+    try {
+      const [hooks, head] = await Promise.all([
+        this.findHooks(place),
+        execHardenedGit(cwd, ['rev-parse', '--verify', '-q', 'HEAD'], this.containment),
+      ]);
       const { isTrusted } = this.trustOf(cwd);
       if (hooks.fault && isTrusted) {
         throw new Error(`Git can't use the hooks in its settings for this folder. Nothing was committed.\n\n${hooks.fault}`);
@@ -95,25 +164,25 @@ export class UserCommits {
       const hookRun = hooks.programs.length > 0 && isTrusted
         ? await CommitHookRun.prepare({ hooks, ...place, contained: isGitContained(this.containment), useSandbox: !this.options.isSandboxOff?.() })
         : undefined;
-      under = { id, startedAt: Date.now(), hooks, hookRun, stoppedBy: null };
+      const startedAt = Date.now();
+      under = { id, startedAt, hooks, hookRun, stoppedBy: null };
       this.underWay.set(place.worktree, under);
       // From here on, `dispose()` stops it.
       if (this.isEnding) throw new Error('GoodVibes is ending. Nothing was committed.');
-      const made = await commitStaged(cwd, message, { ...this.containment, hookRun });
-      const ended = hookRun?.ended() ?? [];
-      const hookOutput = printed(ended);
-      const failed = ended.filter(({ code }) => code !== 0);
-      const result: CommitResult = {
-        ...made,
-        ...(hookOutput ? { hookOutput } : {}),
-        ...(failed.length > 0
-          ? { afterwards: under.stoppedBy ? `${under.stoppedBy} stopped ${theHooks(failed.slice(-1))}.` : `${theHooks(failed, 'The')} ended with an error.` }
-          : {}),
-        ...(!hookRun && hooks.programs.length > 0 ? { hooksLeftOut: hooks.programs.map(hookLabel) } : {}),
-      };
-      return { id, result };
+      forgetOldCommitNotes();
+      const begun: CommitNote = { id, startedAt, parent: head.ok ? head.stdout.trim() : null, hooks, runFolder: hookRun?.folder };
+      note = begun;
+      writeCommitNote(place.gitDir, begun);
+      const made = await commitStaged(cwd, message, {
+        ...this.containment,
+        hookRun,
+        date: commitDate(startedAt),
+        onStart: (pid, meant) => writeCommitNote(place.gitDir, { ...begun, git: processName(pid) ?? undefined, meant }),
+      });
+      return this.end(place, note, { outcome: { id, result: describeCommit(made, under) }, isCutOff: false });
     } catch (err) {
-      return { id, error: (under && describeRefusal(under)) ?? (err instanceof Error ? err.message : String(err)) };
+      const error = (under && describeRefusal(under)) ?? (err instanceof Error ? err.message : String(err));
+      return this.end(place, note, { outcome: { id, error }, isCutOff: this.isEnding });
     } finally {
       this.underWay.delete(place.worktree);
       under?.hookRun?.finish();
@@ -124,10 +193,11 @@ export class UserCommits {
   async state(rawCwd: string, id?: string): Promise<CommitState> {
     const cwd = assertSafeWorkspaceDir(rawCwd, 'git working directory');
     const place = this.placeOf(cwd);
+    if (place) await this.look(cwd, place);
     const under = place && this.underWay.get(place.worktree);
     const hooks = under?.hooks ?? (place ? await this.findHooks(place) : NO_HOOKS);
     const trust = this.trustOf(cwd);
-    const outcome = place && this.outcomes.get(place.worktree);
+    const outcome = place && this.ended.get(place.worktree)?.outcome;
     const running = under?.hookRun?.running();
     return {
       hooks: hooks.programs.map(hookLabel),
@@ -143,7 +213,9 @@ export class UserCommits {
 
   /** Ends the hook that runs. It may put things in order first, unless `force` is set. Says whether there was one to stop. */
   stop(rawCwd: string, force: boolean): boolean {
-    const place = this.placeOf(assertSafeWorkspaceDir(rawCwd, 'git working directory'));
+    const cwd = assertSafeWorkspaceDir(rawCwd, 'git working directory');
+    const place = this.placeOf(cwd);
+    if (place) void this.look(cwd, place);
     const under = place && this.underWay.get(place.worktree);
     if (!under?.hookRun) return false;
     under.stoppedBy ??= 'You';
@@ -174,6 +246,23 @@ function theHooks(hooks: readonly CommitHookEnd[], the: 'the' | 'The' = 'the'): 
   const labels = hooks.map(({ program }) => hookLabel(program));
   const last = labels.pop();
   return labels.length === 0 ? `${the} hook ${last}` : `${the} hooks ${labels.join(', ')} and ${last}`;
+}
+
+/** With `isLeft`, a service before this one has begun the commit. */
+function describeCommit(made: Pick<CommitResult, 'sha' | 'summary'>, { hooks, hookRun, stoppedBy }: CommitUnderWay, isLeft = false): CommitResult {
+  const ended = hookRun?.ended() ?? [];
+  const hookOutput = printed(ended);
+  const failed = ended.filter(({ code }) => code !== 0);
+  const cutOff = isLeft ? hookRun?.running() : null;
+  const afterwards = failed.length > 0
+    ? stoppedBy ? `${stoppedBy} stopped ${theHooks(failed.slice(-1))}.` : `${theHooks(failed, 'The')} ended with an error.`
+    : cutOff ? `The hook ${hookLabel(cutOff)} was cut off when GoodVibes ended.` : undefined;
+  return {
+    ...made,
+    ...(hookOutput ? { hookOutput } : {}),
+    ...(afterwards ? { afterwards } : {}),
+    ...(!hookRun && hooks.programs.length > 0 ? { hooksLeftOut: hooks.programs.map(hookLabel) } : {}),
+  };
 }
 
 /** Says why there is no commit when hooks are the reason, with what they have printed. */

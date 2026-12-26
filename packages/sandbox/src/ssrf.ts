@@ -1,6 +1,7 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
+import { isNeverSentCode, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { checkConnectionsTo } from './connection-checks.ts';
 import { Pace } from './pace.ts';
@@ -354,11 +355,14 @@ export async function resolveSafeServiceDestination(
     records = await lookupFn(host);
   } catch (err) {
     if (options?.allowUnresolvedDns) return { url: parsed, addresses: [] };
-    throw new Error(`DNS resolution failed for ${label} host "${host}": ${err instanceof Error ? err.message : String(err)}`);
+    const failure = inWords(err, parsed, true);
+    throw failure instanceof NoAnswerError
+      ? failure
+      : new Error(`DNS resolution failed for ${label} host "${host}": ${err instanceof Error ? err.message : String(err)}`, { cause: err });
   }
   if (records.length === 0) {
     if (options?.allowUnresolvedDns) return { url: parsed, addresses: [] };
-    throw new Error(`Blocked ${label} host "${host}": DNS resolution returned no addresses`);
+    throw new NoAnswerError(parsed, 'ENODATA', undefined, true);
   }
   const addresses: string[] = [];
   for (const rec of records) {
@@ -490,10 +494,8 @@ export async function resolveSafePublicDestination(
   if (IP_LITERAL_RE.test(host)) {
     return { url: parsed, addresses: [host] };
   }
-  const records = await lookupFn(host);
-  if (records.length === 0) {
-    throw new Error(`Blocked host "${host}": DNS resolution returned no addresses`);
-  }
+  const records = await lookupFn(host).catch((err: unknown) => { throw inWords(err, parsed, true); });
+  if (records.length === 0) throw new NoAnswerError(parsed, 'ENODATA', undefined, true);
   const addresses: string[] = [];
   for (const rec of records) {
     if (isRestrictedHost(rec.address)) {
@@ -575,7 +577,25 @@ export interface PinnedRequestInit {
   readonly isOpenEnded?: boolean | undefined;
 }
 
-const CUT_OFF = 'Pinned HTTP response stream closed prematurely';
+/** No answer came, or not all of it. The sentence is for the person; whatever decides goes by `code`. */
+export class NoAnswerError extends Error {
+  constructor(
+    address: URL,
+    readonly code: string,
+    cause: unknown,
+    /** It got no further than looking the name up. */
+    readonly isLookup = false,
+  ) {
+    super(whyNoAnswer(code, address, isLookup), cause === undefined ? undefined : { cause });
+  }
+}
+
+/** An error of the connection in words. One without a code of its own, as when the request was stopped, stays as it is. */
+function inWords(err: unknown, address: URL, isLookup = false): unknown {
+  const code = err instanceof Error && 'code' in err ? err.code : undefined;
+  return typeof code === 'string' && !(err instanceof NoAnswerError) ? new NoAnswerError(address, code, err, isLookup) : err;
+}
+
 const LOOK_FOR_CONNECTION_MS = 30_000;
 
 function proxyPort(isHttps: boolean): number | undefined {
@@ -733,7 +753,7 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
               if (init?.signal?.aborted) {
                 controller.error(makeAbortError());
               } else if (!res.complete) {
-                controller.error(new Error(CUT_OFF));
+                controller.error(new NoAnswerError(targetUrl, 'ECONNRESET', undefined));
               } else {
                 controller.close();
               }
@@ -742,7 +762,7 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
               cleanupAbort();
               if (streamClosed) return;
               streamClosed = true;
-              controller.error(err);
+              controller.error(init?.signal?.aborted ? makeAbortError() : inWords(err, targetUrl));
             });
           },
           pull() {
@@ -764,7 +784,7 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
 
     req.on('error', (err) => {
       cleanupAbort();
-      settleReject(err);
+      settleReject(signal?.aborted ? makeAbortError() : inWords(err, targetUrl));
     });
 
     if (init?.signal) {
@@ -782,67 +802,18 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
   });
 }
 
-const UNSENT_CODES: ReadonlySet<string> = new Set([
-  'ECONNREFUSED', 'ConnectionRefused', 'FailedToOpenSocket', 'EHOSTUNREACH', 'ENETUNREACH', 'EHOSTDOWN', 'EADDRNOTAVAIL',
-]);
-/** The other side showed a certificate that doesn't count, which is before the request goes out. */
-const CERTIFICATE_CODE = /^(?:CERT_|CRL_|DEPTH_ZERO_|ERR_TLS_|HOSTNAME_MISMATCH|INVALID_CA|INVALID_PURPOSE|PATH_LENGTH_|SELF_SIGNED_|UNABLE_TO_)/;
-
 /** The request ended with this error before anything of it can have arrived. */
 export function wasNeverSent(err: unknown): boolean {
-  const code = err instanceof Error && 'code' in err ? err.code : undefined;
-  return typeof code === 'string' && (UNSENT_CODES.has(code) || CERTIFICATE_CODE.test(code));
+  return err instanceof Error && 'code' in err && typeof err.code === 'string' && isNeverSentCode(err.code);
 }
 
 /** The connection stood, and then was reset, closed, or given up by the system because nothing answered on the other side. */
 export function wasConnectionLost(err: unknown): boolean {
-  return err instanceof Error && (('code' in err && err.code === 'ECONNRESET') || err.message === CUT_OFF);
+  return err instanceof Error && 'code' in err && err.code === 'ECONNRESET';
 }
 
-const NAME_UNKNOWN: ReadonlySet<string> = new Set(['ENOTFOUND', 'ENODATA', 'EAI_NONAME', 'EAI_NODATA']);
-
-/** What is wrong with a certificate, as the end of a sentence about it. */
-function certificateFault(code: string): string | undefined {
-  if (code === 'CERT_HAS_EXPIRED') return 'has expired';
-  if (code === 'CERT_NOT_YET_VALID') return 'is not valid yet';
-  if (code === 'CERT_REVOKED') return 'was withdrawn';
-  if (code === 'ERR_TLS_CERT_ALTNAME_INVALID' || code === 'HOSTNAME_MISMATCH') return 'is for another address';
-  if (code === 'DEPTH_ZERO_SELF_SIGNED_CERT') return 'is signed only by itself';
-  if (code === 'SELF_SIGNED_CERT_IN_CHAIN' || /^UNABLE_TO_(?:GET_ISSUER|VERIFY)/.test(code)) return 'is signed by nobody this computer trusts';
-  return CERTIFICATE_CODE.test(code) ? `is not valid (${code})` : undefined;
-}
-
-/** Why no answer came from an address, or not all of it, in a sentence. Undefined for anything else that went wrong. */
-function whyNoAnswer(err: unknown, url: URL): string | undefined {
-  const code = err instanceof Error && 'code' in err ? err.code : undefined;
-  if (wasConnectionLost(err)) return `${url.origin} broke the connection off before the whole answer came.`;
-  if (!(err instanceof Error) || typeof code !== 'string') return undefined;
-  if (NAME_UNKNOWN.has(code)) return `The address ${url.hostname} was not found.`;
-  if ('syscall' in err && String(err.syscall).startsWith('getaddrinfo') || err.name === 'DNSException') {
-    return `The name ${url.hostname} could not be looked up (${code}). This computer may be offline.`;
-  }
-  if (code === 'ECONNREFUSED' || code === 'ConnectionRefused') {
-    // A server without HTTPS on this port ends the same way.
-    return url.protocol === 'https:' ? `${url.origin} refused the connection, or does not speak HTTPS.` : `${url.origin} refused the connection.`;
-  }
-  if (code === 'ETIMEDOUT') return `${url.origin} did not answer.`;
-  if (UNSENT_CODES.has(code) || code === 'ENETDOWN') return `${url.origin} can't be reached from this computer.`;
-  const fault = certificateFault(code);
-  if (fault) return `The certificate of ${url.origin} ${fault}, so nothing was sent there.`;
-  if (code === 'Malformed_HTTP_Response' || code.startsWith('HPE_')) return `What answers at ${url.origin} is not a web server.`;
-  return `The request to ${url.origin} failed (${code}).`;
-}
-
-/** Makes a request to `address`. An error about the connection says in a sentence what happened and where. */
-export async function explained<T>(address: string | URL, request: () => Promise<T>): Promise<T> {
-  try {
-    return await request();
-  } catch (err) {
-    const why = URL.canParse(address) ? whyNoAnswer(err, new URL(address)) : undefined;
-    if (!why) throw err;
-    throw Object.assign(new Error(why, { cause: err }), { code: (err as { code?: unknown }).code ?? 'ECONNRESET' });
-  }
-}
+/** This computer has no way to an address, as to those of IPv6 in a network without it. */
+const NO_WAY_THERE: ReadonlySet<string> = new Set(['ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'FailedToOpenSocket']);
 
 /**
  * Tries the addresses of a host in order. What could do something twice only goes on to the next one while
@@ -859,13 +830,12 @@ export async function pinnedHttpRequestAnyAddress(
   const onlyReads = ['GET', 'HEAD'].includes((init?.method ?? 'GET').toUpperCase());
   let lastErr: unknown;
   for (const addr of addresses) {
-    if (init?.signal?.aborted) {
-      throw init.signal.reason instanceof Error ? init.signal.reason : new Error('The operation was aborted.');
-    }
+    if (init?.signal?.aborted) throw abortReason(init.signal);
     try {
       return await pinnedHttpRequest(targetUrl, addr, init);
     } catch (err) {
-      lastErr = err;
+      // What came from an address that could be reached says more.
+      if (lastErr === undefined || !(err instanceof NoAnswerError && NO_WAY_THERE.has(err.code))) lastErr = err;
       if (init?.signal?.aborted || !(onlyReads || wasNeverSent(err))) throw err;
     }
   }
@@ -905,7 +875,7 @@ export async function fetchSafePublicText(
   };
 
   const signal = options?.signal ?? AbortSignal.timeout(15_000);
-  const lookUp = (target: string): Promise<ResolvedDestination> => explained(target, () => withinLimit(resolveDest(target), signal));
+  const lookUp = (target: string): Promise<ResolvedDestination> => withinLimit(resolveDest(target), signal);
   let current = await lookUp(rawUrl);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
@@ -913,19 +883,19 @@ export async function fetchSafePublicText(
 
   for (let hop = 0; hop <= 5; hop += 1) {
     const { url, addresses } = current;
-    const resp = await explained(url, () => usePinnedRealSocket && addresses.length > 0
-      ? pinnedHttpRequestAnyAddress(url, addresses, {
+    const resp = usePinnedRealSocket && addresses.length > 0
+      ? await pinnedHttpRequestAnyAddress(url, addresses, {
           method: 'GET',
           headers: activeHeaders,
           signal,
           isOpenEnded: options?.isOpenEnded,
         })
-      : fetchFn(url.toString(), {
+      : await fetchFn(url.toString(), {
           method: 'GET',
           redirect: 'manual',
           headers: activeHeaders,
           signal,
-        }));
+        });
 
     if (EGRESS_REDIRECT_STATUSES.has(resp.status)) {
       const location = resp.headers.get('location');
@@ -946,7 +916,7 @@ export async function fetchSafePublicText(
       continue;
     }
 
-    const body = await explained(url, () => readBoundedTextStream(resp, maxBytes));
+    const body = await readBoundedTextStream(resp, maxBytes);
     return {
       status: resp.status,
       ok: resp.ok,

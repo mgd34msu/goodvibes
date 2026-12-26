@@ -52,12 +52,8 @@ function createEchoDriver(replyPrefix: string, startedModes: Array<string | unde
 
 describe('daemon-channel-bridge workstream 3: project targeting, session reuse, and reply-back', () => {
   test('routes inbound messages to configured channel projectId, reuses bound session per sender, and sends the reply back as written on turn completion', async () => {
-    const isolatedEnvKeys = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
-    const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
-    for (const k of isolatedEnvKeys) {
-      savedEnv[k] = process.env[k];
-      delete process.env[k];
-    }
+    const savedDecisionUrl = process.env['TYPESAFE_BASE_URL'];
+    delete process.env['TYPESAFE_BASE_URL'];
 
     const dir = mkdtempSync(join(tmpdir(), 'gv-ch-bridge-w3-'));
     const projADir = join(dir, 'proj-a');
@@ -196,20 +192,13 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       ChannelManager.prototype.send = origSend;
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
-      for (const k of isolatedEnvKeys) {
-        if (savedEnv[k] === undefined) delete process.env[k];
-        else process.env[k] = savedEnv[k];
-      }
+      if (savedDecisionUrl !== undefined) process.env['TYPESAFE_BASE_URL'] = savedDecisionUrl;
     }
   });
 
   test('matches chat replies by exact turn/message ID (owner turn never steals reply), routes plugin channel replies, and notifies chat on failure/cancellation', async () => {
-    const isolatedEnvKeys = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
-    const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
-    for (const k of isolatedEnvKeys) {
-      savedEnv[k] = process.env[k];
-      delete process.env[k];
-    }
+    const savedDecisionUrl = process.env['TYPESAFE_BASE_URL'];
+    delete process.env['TYPESAFE_BASE_URL'];
 
     const dir = mkdtempSync(join(tmpdir(), 'gv-ch-bridge-r423-'));
     const projDir = join(dir, 'repo');
@@ -480,10 +469,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       daemon.pluginHost.invokeChannelWebhook = origInvokeWebhook;
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
-      for (const k of isolatedEnvKeys) {
-        if (savedEnv[k] === undefined) delete process.env[k];
-        else process.env[k] = savedEnv[k];
-      }
+      if (savedDecisionUrl !== undefined) process.env['TYPESAFE_BASE_URL'] = savedDecisionUrl;
     }
   });
 

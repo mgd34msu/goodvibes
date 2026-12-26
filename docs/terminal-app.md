@@ -63,6 +63,8 @@ Every management slash command opens a live, borderless two-column modal instead
 | `/help` (`/?`) | **Keyboard Shortcuts** | Two-column reference of all navigation, Work Tree, and slash shortcuts |
 | `/memory`, `/knowledge`, `/skills`, `/hooks`, `/workflows`, `/schedules`, `/channels`, `/templates`, `/browser`, `/ssh`, `/cluster`, `/worktrees`, `/work`, `/checkpoint list` | **Resource Inspectors** | Searchable two-column live inspectors with per-item detail panes and in-place actions (`Enter`, `Ctrl+D`, `Ctrl+R`). `→` opens an item with its whole text, which scrolls. In `/memory` the text you type filters the list, and the row below it searches the memories for any of the words and for similar ones. In `/knowledge` an entry stands with its text, its other names, its links to other entries and when it was changed. In `/work`, `Enter` opens the contract. There you reword, drop and add criteria, which gives it new rounds, choose the candidates and run it, and see how far its attempts are. In `/channels`, `Enter` opens the channel, where you choose its project, add your account and send a message. In `/worktrees`, `Ctrl+D` shows which files, commits and submodule work are only in a worktree, and a second `Ctrl+D` removes it |
 
+The menu also opens **Purchases**, which shows [what the agent buys](autonomy-and-permissions.md#purchases) and lets you confirm, decline or cancel it.
+
 ### Additional Daily-Driver & Power Slash Commands
 
 - **Session & Turn Control**: `/new`, `/clear`, `/switch` (`/resume`), `/rename`, `/delete`, `/fork`, `/tree`, `/undo`, `/redo`, `/retry`, `/rewind`, `/steer`, `/queue`, `/copy`, `/export`, `/search`

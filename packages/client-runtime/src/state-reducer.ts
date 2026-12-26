@@ -89,6 +89,8 @@ export interface ClientRuntimeState {
   readonly contractChanges?: Readonly<Record<string, number>> | undefined;
   /** The same for the messaging channels. */
   readonly channelChanges?: number | undefined;
+  /** The same for the purchases. */
+  readonly purchaseChanges?: number | undefined;
   /** The same for the mails. */
   readonly mailChanges?: number | undefined;
   /** What came of the sign-ins that MCP servers of the programs needed. */
@@ -1033,6 +1035,8 @@ export function applySessionEvent(
       };
     case 'channels.updated':
       return { ...state, channelChanges: (state.channelChanges ?? 0) + 1 };
+    case 'purchases.updated':
+      return { ...state, purchaseChanges: (state.purchaseChanges ?? 0) + 1 };
     case 'mail.updated':
       return { ...state, mailChanges: (state.mailChanges ?? 0) + 1 };
     case 'message.upserted': {

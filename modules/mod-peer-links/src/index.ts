@@ -91,6 +91,8 @@ export class PeerRpcError extends Error {
     readonly status?: number | undefined,
     /** What the other computer said about it. */
     readonly remoteMessage?: string | undefined,
+    /** How the connection failed, when that is why no answer came. */
+    readonly code?: string | undefined,
   ) {
     super(message);
   }
@@ -425,8 +427,8 @@ export class PeerLinkStore {
       return await readBoundedJsonStrict(resp, 1024 * 1024, 'Peer RPC response');
     } catch (err) {
       if (err instanceof PeerRpcError) throw err;
-      const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? `${err.code}: ` : '';
-      throw new PeerRpcError(clean(`${code}${err instanceof Error ? err.message : String(err)}`), method);
+      const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
+      throw new PeerRpcError(clean(err instanceof Error ? err.message : String(err)), method, undefined, undefined, code);
     }
   }
 

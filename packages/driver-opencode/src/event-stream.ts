@@ -39,7 +39,7 @@ export async function openOpenCodeEvents(
     await discardBody(response);
     throw new Error('OpenCode did not open its stream of events.');
   }
-  return { ended: readEvents(body, onEvent).catch(() => {}) };
+  return { ended: readData(body, (text) => readEvent(text, onEvent)).catch(() => {}) };
 }
 
 /** The answer, unless `signal` is aborted first; a stream that opens later is closed again. */
@@ -58,7 +58,8 @@ async function orAborted(answer: Promise<Response>, signal: AbortSignal): Promis
   }
 }
 
-async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (event: OpenCodeEvent) => void): Promise<void> {
+/** Hands on what stands in each `data:` line of a stream of events. */
+export async function readData(body: ReadableStream<Uint8Array>, onData: (text: string) => void): Promise<void> {
   const decoder = new TextDecoder();
   let line = '';
   let isTooLong = false;
@@ -67,7 +68,7 @@ async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (event: Ope
     const parts = decoder.decode(chunk.value, { stream: true }).split('\n');
     for (const [index, part] of parts.entries()) {
       if (index > 0) {
-        if (!isTooLong) readEvent(line, onEvent);
+        if (!isTooLong && line.startsWith('data:')) onData(line.slice('data:'.length));
         line = '';
         isTooLong = false;
       }
@@ -77,11 +78,10 @@ async function readEvents(body: ReadableStream<Uint8Array>, onEvent: (event: Ope
   }
 }
 
-function readEvent(line: string, onEvent: (event: OpenCodeEvent) => void): void {
-  if (!line.startsWith('data:')) return;
+function readEvent(text: string, onEvent: (event: OpenCodeEvent) => void): void {
   let event: unknown;
   try {
-    event = JSON.parse(line.slice('data:'.length));
+    event = JSON.parse(text);
   } catch {
     return;
   }

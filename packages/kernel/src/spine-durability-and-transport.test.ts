@@ -607,7 +607,7 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       // 5. ModuleRegistry idempotency scopes by principal + params and coalesces concurrent in-flight requests
       let handlerCalls = 0;
       let releaseCall!: () => void;
-      await registry.register(defineModule({
+      const idemModule = defineModule({
         manifest: {
           id: 'mod-idem-scope',
           name: 'Idem Scope',
@@ -631,7 +631,8 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
             },
           });
         },
-      }));
+      });
+      await registry.register(idemModule);
       const p1 = registry.invoke('idem.op', { val: 'a' }, 'k1', undefined, 'owner');
       const p2 = registry.invoke('idem.op', { val: 'a' }, 'k1', undefined, 'owner');
       releaseCall();
@@ -646,6 +647,15 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
       const rDiffParams = await registry.invoke('idem.op', { val: 'b' }, 'k1', undefined, 'owner');
       expect(rDiffParams.ok).toBe(true);
       expect(handlerCalls).toBe(3);
+      // An answer too large to be written down comes again as well, and after a restart the call is still not done twice
+      const large = { val: 'x'.repeat(70_000) };
+      const first = await registry.invoke('idem.op', large, 'k2');
+      expect(first.ok).toBe(true);
+      expect(await registry.invoke('idem.op', large, 'k2')).toEqual(first);
+      const restarted = new ModuleRegistry(sink);
+      await restarted.register(idemModule);
+      expect(await restarted.invoke('idem.op', large, 'k2')).toMatchObject({ ok: false, code: 'DONE_ALREADY' });
+      expect(handlerCalls).toBe(4);
 
       // 6. A-R5 #4: Crash recovery (`recoverInterruptedWork`) settles interrupted streaming messages with what they had
       const crashProj = engine.upsertProject({ name: 'Crash Recovery', path: '/tmp/crash-recovery' });

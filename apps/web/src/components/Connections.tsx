@@ -15,6 +15,7 @@ import {
   connectionCheckLine,
   connectionKeyLine,
   connectionNameOf,
+  hasKeyFor,
   MAX_CONNECTION_NAME_CHARS,
   typedModels,
   type Connection,
@@ -23,6 +24,7 @@ import {
   type ConnectionList,
   type ConnectionTest,
 } from '@goodvibes/contracts/connections';
+import { isAtServerOf, keyIsForLine } from '@goodvibes/contracts/server-address';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -86,7 +88,13 @@ function ConnectionForm(props: {
   const [isLeaving, setLeaving] = useState(false);
   const isTyped = JSON.stringify(draft) !== JSON.stringify(draftOf(connection));
   const models = typedModels(draft.models);
-  const hasKey = connection?.key === 'stored' || connection?.key === 'variable';
+  /** Where its server sent on to: the key goes there too. */
+  const [movedTo, setMovedTo] = useState<string>();
+  const hasKey = connection !== undefined && (hasKeyFor(connection, draft.address) || isAtServerOf(draft.address, movedTo));
+  const keyHelp = connection && !hasKey && !draft.key.trim() && draft.address.trim() && hasKeyFor(connection, connection.address)
+    ? keyIsForLine(connection.address)
+    : hasKey ? connection.key === 'variable' ? `Now from ${connection.keyName}. A key you type is used instead.` : undefined
+    : 'Leave it empty if none is needed.';
 
   const change = (next: Partial<Draft>): void => {
     setDraft((now) => ({ ...now, ...next }));
@@ -112,6 +120,7 @@ function ConnectionForm(props: {
   const read = (): Promise<void> => attempt('check', async () => {
     const found = await checkConnection(call, question);
     setCheck(found);
+    if (hasKey && !isAtServerOf(found.address, draft.address)) setMovedTo(found.address);
     setDraft((now) => ({ ...now, address: found.address, format: found.format }));
   });
   const save = (event: FormEvent): void => {
@@ -156,7 +165,7 @@ function ConnectionForm(props: {
             </button>
           </span>
         </Field>
-        <Field label="Key" help={connection?.key === 'variable' ? `Now from ${connection.keyName}. A key you type is used instead.` : hasKey ? undefined : 'Leave it empty if none is needed.'}>
+        <Field label="Key" help={keyHelp}>
           <span className="gv-row">
             <input
               {...AS_TYPED}
@@ -169,7 +178,7 @@ function ConnectionForm(props: {
               value={draft.key}
               onChange={(event) => change({ key: event.target.value })}
             />
-            {hasKey && (
+            {(hasKey || draft.isKeyRemoved) && (
               <button type="button" className="gv-btn" onClick={() => change({ key: '', isKeyRemoved: !draft.isKeyRemoved })}>
                 {draft.isKeyRemoved ? 'Keep it' : 'Remove'}
               </button>

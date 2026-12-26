@@ -118,7 +118,7 @@ export function describeTool(toolName: string, label: string): ToolWords {
   const mcp = /^MCP ([^:]+):(.+)$/.exec(text);
   if (mcp) return { doing: spellOut(mcp[2]!), done: spellOut(mcp[2]!), arg: mcp[1]! };
   // These labels are whole sentences already.
-  if (toolName === 'sandbox_warning' || /^(?:Invalid|Unknown|Blocked|Truncated) /.test(text)) return { doing: text, done: text, arg: '' };
+  if (toolName === 'sandbox_warning' || toolName === 'wait' || /^(?:Invalid|Unknown|Blocked|Truncated) /.test(text)) return { doing: text, done: text, arg: '' };
 
   // Some agents send no more than "Claude running Bash".
   const bare = /^(?:Claude running|OpenCode|Codex) (\S+)$/.exec(text)?.[1];
@@ -163,7 +163,7 @@ const REASONS: ReadonlyArray<readonly [error: RegExp, reason: string]> = [
   [/\bis a directory\b|\bEISDIR\b/i, 'a folder, not a file'],
   [/symbolic link/i, 'a symbolic link'],
   [/outside (?:of )?the (?:workspace|project)|escapes (?:the )?workspace/i, 'outside the project'],
-  [/timed out|timeout|\bETIMEDOUT\b/i, 'timed out'],
+  [/timed out|timeout|\bETIMEDOUT\b|:\/\/\S+ did not answer\.|^no full answer from /i, 'timed out'],
   [/\bECONNREFUSED\b|connection refused|refused the connection/i, 'connection refused'],
   [/\bENOTFOUND\b|could not resolve host|getaddrinfo|^the address \S+ was not found/i, 'host not found'],
   [/^the name \S+ could not be looked up|can't be reached from this computer/i, 'not reachable'],

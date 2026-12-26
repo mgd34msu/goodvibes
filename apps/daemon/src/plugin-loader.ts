@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PluginLog, RiskClass } from '@goodvibes/contracts';
-import { inferProviderFamily } from '@goodvibes/driver-core';
+import { doneOrAborted, inferProviderFamily } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
   isUnresolvedSecretRef,
@@ -38,6 +38,7 @@ import {
   type ActivatedSkillBundle,
   type CoreToolDefinition,
   type JsonSchemaObject,
+  type PluginCapability,
   type PluginCommandInvokeContext,
   type PluginCommandInvokeResult,
   type PluginEventEmitResult,
@@ -306,6 +307,8 @@ export interface DaemonPluginHostOptions {
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly readSetting?: ((key: string) => unknown) | undefined;
+  /** A plugin that was shown as being loaded has come up or has been turned away. */
+  readonly onPluginSettled?: ((pluginId: string) => void) | undefined;
   /** A plugin wrote to its log for the first time since the log was read. */
   readonly onNewLogLine?: ((pluginId: string) => void) | undefined;
   readonly onUiNotify?: ((notification: PluginRuntimeUiNotification) => void) | undefined;
@@ -454,6 +457,9 @@ export class DaemonPluginHost {
   private readonly activatedPolicyPackBundles = new Map<string, ActivatedPolicyPackBundle>();
   private readonly logs: PluginLogs;
   private pendingOp: Promise<void> = Promise.resolve();
+  private loading: Promise<unknown> | undefined;
+  /** Of the next plugin that has come up, failed or was unloaded. */
+  private oneSettled = Promise.withResolvers<void>();
   private disposed = false;
 
   private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
@@ -932,7 +938,14 @@ export class DaemonPluginHost {
           }
         },
         uiPrompt: (request) => this.handleUiPrompt(request),
-        onPluginUnloaded: (pluginId, reason) => this.cancelPendingPromptsForPlugin(pluginId, reason),
+        onPluginUnloaded: (pluginId, reason) => {
+          this.cancelPendingPromptsForPlugin(pluginId, reason);
+          this.noteSettled();
+        },
+        onPluginSettled: (pluginId) => {
+          options.onPluginSettled?.(pluginId);
+          this.noteSettled();
+        },
         onActivateSkillBundle: (bundle) => this.handleActivateSkillBundle(bundle),
         onDeactivateSkillBundle: (bundleId) => this.handleDeactivateSkillBundle(bundleId),
         onActivateHookPackBundle: (bundle) => {
@@ -1530,11 +1543,24 @@ export class DaemonPluginHost {
     if (set.size === 0) this.hooksByPlugin.delete(pluginId);
   }
 
+  /** Activates the installed skill, hook and policy packs; the plugins, whose own code runs, are `loadAll`'s. */
+  async loadPacks(): Promise<void> {
+    return this.enqueueOp(async () => {
+      if (this.disposed) return;
+      try {
+        await this.host.loadPacks();
+        this.reconcileStaleSkillBundles();
+      } catch (err) {
+        this.recordLog('plugin-host', 'error', `Failed to load the packs: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+  }
+
   /**
    * Load all eligible installed plugin and non-plugin bundles on startup without throwing on per-plugin errors/quarantine.
    */
   async loadAll(): Promise<readonly PluginRuntimeStatus[]> {
-    return this.enqueueOp(async () => {
+    const run = this.enqueueOp(async () => {
       if (this.disposed) return [];
       try {
         const statuses = await this.host.loadAll();
@@ -1550,6 +1576,30 @@ export class DaemonPluginHost {
         return this.getStatus();
       }
     });
+    this.loading = run;
+    void run.then(() => {
+      if (this.loading === run) this.loading = undefined;
+    });
+    return run;
+  }
+
+  private noteSettled(): void {
+    const { resolve } = this.oneSettled;
+    this.oneSettled = Promise.withResolvers();
+    resolve();
+  }
+
+  /** Whether `loadAll` is still at a plugin that can have one of these capabilities, or at any. */
+  isLoading(capabilities?: readonly PluginCapability[]): boolean {
+    return this.loading !== undefined && (!capabilities || this.host.isLoadingAnyWith(capabilities));
+  }
+
+  /** Settles once the plugins that can have one of these capabilities, or all, have come up or failed, or at the limit. */
+  async whenLoaded(capabilities?: readonly PluginCapability[], limit?: AbortSignal): Promise<void> {
+    while (this.isLoading(capabilities) && !limit?.aborted) {
+      const next = Promise.race([this.loading, this.oneSettled.promise]);
+      await (limit ? doneOrAborted(next, limit) : next);
+    }
   }
 
   /**
@@ -1576,10 +1626,11 @@ export class DaemonPluginHost {
    * Immediately unload a single plugin or non-plugin bundle, freeing its QuickJS WASM VM immediately.
    */
   async unloadPlugin(pluginId: string): Promise<boolean> {
+    const ended = this.host.endLoad(pluginId);
     return this.enqueueOp(async () => {
       if (this.disposed) return false;
       this.cancelPendingPromptsForPlugin(pluginId);
-      return this.host.unloadPlugin(pluginId);
+      return await this.host.unloadPlugin(pluginId) || ended.length > 0;
     });
   }
 
@@ -1588,16 +1639,17 @@ export class DaemonPluginHost {
    * serialized behind `pendingOp` so concurrent `reload()`/`loadAll()` cannot race teardown.
    */
   async unload(pluginId?: string): Promise<{ readonly unloaded: readonly string[]; readonly statuses: readonly PluginRuntimeStatus[] }> {
+    const ended = this.host.endLoad(pluginId);
     return this.enqueueOp(async () => {
       if (this.disposed) {
         return { unloaded: [], statuses: [] };
       }
       this.cancelPendingPromptsForPlugin(pluginId);
       if (pluginId) {
-        const removed = await this.host.unloadPlugin(pluginId);
+        const removed = await this.host.unloadPlugin(pluginId) || ended.length > 0;
         return { unloaded: removed ? [pluginId] : [], statuses: this.getStatus() };
       }
-      const rawUnloaded = await this.host.unloadAll();
+      const rawUnloaded = [...ended, ...await this.host.unloadAll()];
       const unloaded = rawUnloaded.map((id) => (id.includes(':') ? id : `plugin:${id}`));
       return { unloaded, statuses: this.getStatus() };
     });
@@ -1611,6 +1663,7 @@ export class DaemonPluginHost {
     args = '',
     ctx?: PluginCommandInvokeContext,
   ): Promise<PluginCommandInvokeResult> {
+    if (!this.getCommand(name)) await this.whenLoaded(['register.command']);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
@@ -1850,6 +1903,7 @@ export class DaemonPluginHost {
     readonly targetModel: string;
     readonly raw: unknown;
   } | null> {
+    await this.whenLoaded(['register.provider']);
     if (this.disposed) return null;
     const trimmed = modelId.trim();
     if (!trimmed) return null;
@@ -2029,6 +2083,7 @@ export class DaemonPluginHost {
     readonly access: PluginRuntimeGatewayMethodRegistration['access'];
     readonly result: unknown;
   }> {
+    await this.whenLoaded(['register.gateway']);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
@@ -2185,6 +2240,7 @@ export class DaemonPluginHost {
       readonly workspaceRoot?: string | undefined;
     },
   ): Promise<PluginPanelRenderResult> {
+    if (!this.findRegisteredPanel(panelId)) await this.whenLoaded(['register.panel']);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
@@ -2225,6 +2281,7 @@ export class DaemonPluginHost {
       readonly workspaceRoot?: string | undefined;
     },
   ): Promise<PluginPanelActionResult> {
+    if (!this.findRegisteredPanel(panelId)) await this.whenLoaded(['register.panel']);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
@@ -2281,6 +2338,7 @@ export class DaemonPluginHost {
     readonly webhookPath: string;
     readonly result: unknown;
   }> {
+    await this.whenLoaded(['register.channel']);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
@@ -2336,6 +2394,7 @@ export class DaemonPluginHost {
     readonly surface: string;
     readonly result: unknown;
   }> {
+    await this.whenLoaded(['register.channel']);
     if (this.disposed) {
       throw new Error('DaemonPluginHost has been disposed.');
     }
@@ -2410,8 +2469,10 @@ export class DaemonPluginHost {
     return false;
   }
 
-  /** Bridge a daemon `EventSink` event into subscribed & capability-authorized QuickJS plugins. */
+  /** Bridge a daemon `EventSink` event into subscribed & capability-authorized QuickJS plugins, once they are loaded. */
   async emitDaemonEvent(eventName: string, payload: unknown): Promise<PluginEventEmitResult> {
+    // A trusted one listens without having asked for it.
+    await this.whenLoaded();
     if (this.disposed) {
       return { eventName, sourcePluginId: 'daemon', delivered: 0, dropped: true, reason: 'host_disposed', errors: [] };
     }
@@ -2514,6 +2575,8 @@ export class DaemonPluginHost {
     stage: PluginHookStage,
     payload: Readonly<Record<string, unknown>> = {},
   ): Promise<PluginHookRunResult> {
+    // A plugin that is still being loaded may have a say in this.
+    await this.whenLoaded(['register.hook']);
     if (this.disposed) {
       return { stage, allowed: true, invoked: 0, results: [] };
     }

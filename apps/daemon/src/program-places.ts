@@ -1,0 +1,356 @@
+/**
+ * The places of the programs and folders of a release, and how what is in them is exchanged: for a new version, and back
+ * for the version before. After a power cut at any moment the next start finds a whole program in every place and what is
+ * still to be done.
+ */
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { syncDirectoryBestEffort, writeFileAtomic } from '@goodvibes/sandbox';
+import { RELEASE_PROGRAMS } from './archive-extract.ts';
+
+/** What a release brings beside its programs. It belongs to them: the service hands out the web app it finds there. */
+export const RELEASE_FOLDERS = ['web-dist', 'sdk'] as const;
+
+const MAX_SIDECAR_VERSION_BYTES = 1_024;
+
+export function normalizeVersion(raw: string): string {
+  return raw.trim().replace(/^v/i, '');
+}
+
+export function isRealFolder(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+const keptOf = (place: string): string => `${place}.previous`;
+
+/** Gives a program a second name. It has its own at every moment. */
+export function giveSecondName(path: string, second: string): void {
+  try {
+    linkSync(path, second);
+  } catch {
+    // A disk without links
+    const part = `${second}.part`;
+    copyFileSync(path, part, constants.COPYFILE_FICLONE);
+    chmodSync(part, statSync(path).mode);
+    const file = openSync(part, 'r+');
+    try { fsyncSync(file); } finally { closeSync(file); }
+    renameSync(part, second);
+  }
+}
+
+export function readPreviousVersionSidecar(targetPath: string): string | undefined {
+  const sidecarPath = `${targetPath}.previous.version`;
+  try {
+    const st = lstatSync(sidecarPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SIDECAR_VERSION_BYTES) {
+      return undefined;
+    }
+    const text = readFileSync(sidecarPath, 'utf8').trim();
+    return text || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function writePreviousVersionSidecar(targetPath: string, version: string): void {
+  const sidecarPath = `${targetPath}.previous.version`;
+  try {
+    writeFileAtomic(sidecarPath, `${normalizeVersion(version)}\n`, { mode: 0o600, ensurePrivateParent: false });
+  } catch {
+    // Best-effort sidecar; lifecycle.json also records previousVersion
+  }
+}
+
+export function removePreviousVersionSidecarBestEffort(targetPath: string): void {
+  const sidecarPath = `${targetPath}.previous.version`;
+  try {
+    const st = lstatSync(sidecarPath);
+    if (!st.isSymbolicLink() && st.isFile()) {
+      unlinkSync(sidecarPath);
+    }
+  } catch {
+    // Best-effort cleanup; ignore missing or unwritable sidecar
+  }
+}
+
+// --- Back to the version before ---------------------------------------------------------------------------------------
+
+export const asideOf = (path: string): string => `${path}.going-back`;
+
+/**
+ * Exchanges a program or a folder with the one that was kept of the version before. It can be repeated after a power cut
+ * at any step, and a program is never missing from its place. The end looks like the beginning, so `done` writes down
+ * that the one before is in place.
+ */
+export function exchangeWithPrevious(path: string, done: () => void): void {
+  if (existsSync(keptOf(path))) {
+    if (existsSync(path) && !existsSync(asideOf(path))) {
+      if (isRealFolder(path)) renameSync(path, asideOf(path));
+      else giveSecondName(path, asideOf(path));
+    }
+    renameSync(keptOf(path), path);
+    syncDirectoryBestEffort(dirname(path));
+  }
+  done();
+  keepAside(path);
+}
+
+export function keepAside(path: string): void {
+  if (existsSync(asideOf(path))) renameSync(asideOf(path), keptOf(path));
+}
+
+/** Undoes an exchange, however far it got. */
+export function takeExchangeBack(path: string, isDone: boolean): void {
+  if (isDone && existsSync(keptOf(path))) renameSync(keptOf(path), asideOf(path));
+  if (!existsSync(keptOf(path))) renameSync(path, keptOf(path));
+  if (existsSync(asideOf(path))) renameSync(asideOf(path), path);
+  rmSync(asideOf(path), { force: true }); // Still there when it was a link to the same file
+}
+
+// --- A new version ----------------------------------------------------------------------------------------------------
+
+/**
+ * Stands beside the programs from before the first of them changes until all of them have. The next start of either
+ * version goes on with what it says. `scripts/install.sh` writes it too.
+ */
+const NOTE_FILE = '.goodvibes-update.json';
+const WORK_FOLDER = /^\.goodvibes-update-stage\.(\d+)\.[\da-f]{12}$/;
+/** In the work folder: what comes, and what was kept of the version before the one that goes. */
+const STAGE = 'stage';
+const BEFORE = 'before';
+const VERSION_ENDING = '.version';
+
+export interface Installation {
+  readonly from: string;
+  readonly to: string;
+  readonly at: number;
+  /** The name of the work folder. It is beside the programs, so that they only have to be renamed. */
+  readonly work: string;
+}
+
+export interface FinishedInstallation extends Installation {
+  /** Why it could not be finished. */
+  readonly failure?: string | undefined;
+  /** What was in place before is in place again. */
+  readonly isTakenBack?: boolean | undefined;
+}
+
+export function newWorkFolder(): string {
+  return `.goodvibes-update-stage.${process.pid}.${randomBytes(6).toString('hex')}`;
+}
+
+export const stageOf = (folder: string, work: string): string => join(folder, work, STAGE);
+
+function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** What an update that was cut off has left beside the programs. One that another service makes right now stays, and one that is still to be finished. */
+export function removeLeftovers(folder: string): void {
+  const unfinished = noteIn(folder)?.work;
+  for (const file of readdirSync(folder)) {
+    const pid = Number((WORK_FOLDER.exec(file) ?? /^.+\.staged\.(\d+)\.[\da-f]{12}$/.exec(file))?.[1]);
+    if (!pid || file === unfinished || (pid !== process.pid && isRunning(pid))) continue;
+    putKeptBack(folder, file);
+    rmSync(join(folder, file), { recursive: true, force: true });
+  }
+}
+
+function noteIn(folder: string): Installation | undefined {
+  try {
+    const { from, to, at, work } = JSON.parse(readFileSync(join(folder, NOTE_FILE), 'utf8')) as Partial<Installation>;
+    return typeof from === 'string' && typeof to === 'string' && typeof at === 'number' && typeof work === 'string' && WORK_FOLDER.test(work)
+      ? { from, to, at, work }
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The program that runs as the service comes first: when the power is cut then, it is the new version that goes on, also when the old one does not know how. */
+const namesOf = (service: string): string[] => [...new Set([service, ...RELEASE_PROGRAMS, ...RELEASE_FOLDERS])];
+const isFolderName = (name: string): boolean => (RELEASE_FOLDERS as readonly string[]).includes(name);
+
+/** Whatever is no plain program or folder was put there by somebody else. */
+function expectPlain(path: string, isFolder: boolean): void {
+  const found = lstatSync(path, { throwIfNoEntry: false });
+  if (!found || (isFolder ? found.isDirectory() : found.isFile())) return;
+  throw new Error(`Refused update swap: "${path}" is a symlink or unexpected file type`);
+}
+
+/** Whether the version that was there is installed once more. What is kept of the one before it stays then. */
+export function isSameAgain({ from, to }: Pick<Installation, 'from' | 'to'>): boolean {
+  return normalizeVersion(from) === normalizeVersion(to);
+}
+
+/** Puts everything that is still in the stage in its place. What was there is kept, to go back to. It can be repeated after a power cut at any step. */
+function goOn(folder: string, service: string, note: Installation, beforeEach?: (place: string) => void): void {
+  const { from, work } = note;
+  const stage = stageOf(folder, work);
+  const isKept = !isSameAgain(note);
+  for (const name of namesOf(service)) {
+    const staged = join(stage, name);
+    if (!existsSync(staged)) continue;
+    const place = join(folder, name);
+    const isToKeep = isKept && !existsSync(keptOf(place));
+    if (isRealFolder(place)) renameSync(place, isToKeep ? keptOf(place) : join(folder, work, name));
+    else if (isToKeep && existsSync(place)) giveSecondName(place, keptOf(place));
+    syncDirectoryBestEffort(folder);
+    beforeEach?.(place);
+    renameSync(staged, place);
+    syncDirectoryBestEffort(folder);
+  }
+  if (!isKept) return;
+  for (const name of namesOf(service)) {
+    if (!isFolderName(name) && existsSync(keptOf(join(folder, name)))) writePreviousVersionSidecar(join(folder, name), from);
+  }
+}
+
+/** Puts back what was in place before. Says whether that has worked everywhere; what is left of it is for the next start. */
+function takeBack(folder: string, { work }: Installation, names: readonly string[]): boolean {
+  const stage = stageOf(folder, work);
+  let isWhole = true;
+  for (const name of names) {
+    const place = join(folder, name);
+    const staged = join(stage, name);
+    try {
+      const isIn = !existsSync(staged);
+      if (!existsSync(keptOf(place))) {
+        if (isIn && existsSync(place)) renameSync(place, staged); // There was none before
+        continue;
+      }
+      if (isRealFolder(place)) renameSync(place, isIn ? staged : join(folder, work, name));
+      else if (isIn && existsSync(place)) giveSecondName(place, staged);
+      renameSync(keptOf(place), place);
+      rmSync(keptOf(place), { force: true }); // Still there when it was only a second name
+    } catch {
+      isWhole = false;
+    }
+  }
+  syncDirectoryBestEffort(folder);
+  if (!isWhole) return false;
+  try {
+    rmSync(join(folder, NOTE_FILE), { force: true });
+    putKeptBack(folder, work);
+    rmSync(join(folder, work), { recursive: true, force: true });
+  } catch {
+    // Everything is in its place
+  }
+  return true;
+}
+
+/** Puts back what was kept of the version before the one that is in place, where there is nothing kept of a later one. */
+function putKeptBack(folder: string, work: string): void {
+  const before = join(folder, work, BEFORE);
+  if (!existsSync(before)) return;
+  for (const kept of readdirSync(before).filter((file) => !file.endsWith(VERSION_ENDING))) {
+    if (existsSync(join(folder, kept))) continue;
+    // Its version first: it belongs to the program, and that says whether it is still to be done.
+    const version = `${kept}${VERSION_ENDING}`;
+    if (existsSync(join(before, version))) renameSync(join(before, version), join(folder, version));
+    renameSync(join(before, kept), join(folder, kept));
+  }
+}
+
+/**
+ * Puts the programs and folders in the stage of the work folder in the places of those beside it. When one of them cannot
+ * be put there, all places hold what they held before.
+ */
+export function putInPlace(folder: string, service: string, installation: Installation, beforeEach?: (place: string) => void): void {
+  const stage = stageOf(folder, installation.work);
+  const names = namesOf(service).filter((name) => existsSync(join(stage, name)));
+  for (const name of names) {
+    expectPlain(join(folder, name), isFolderName(name));
+    expectPlain(keptOf(join(folder, name)), isFolderName(name));
+  }
+  // From an installation that was cut off and not finished since, `.previous` is what it goes back to.
+  const found = noteIn(folder);
+  const unfinished = found && !isSameAgain(found) ? found : undefined;
+  const before = join(folder, installation.work, BEFORE);
+  if (unfinished) {
+    const theirs = join(folder, unfinished.work, BEFORE);
+    if (existsSync(theirs)) renameSync(theirs, before);
+  } else {
+    mkdirSync(before);
+    try {
+      // With their versions: one that says the wrong version would keep the version before from coming back.
+      for (const kept of namesOf(service).flatMap((name) => [keptOf(name), `${keptOf(name)}${VERSION_ENDING}`])) {
+        if (existsSync(join(folder, kept))) renameSync(join(folder, kept), join(before, kept));
+      }
+    } catch (err) {
+      putKeptBack(folder, installation.work);
+      throw err;
+    }
+  }
+  syncDirectoryBestEffort(folder);
+  try {
+    const note: Installation = { ...installation, from: unfinished?.from ?? installation.from };
+    writeFileAtomic(join(folder, NOTE_FILE), JSON.stringify(note), { mode: 0o600, ensurePrivateParent: false });
+    goOn(folder, service, note, beforeEach);
+  } catch (err) {
+    takeBack(folder, installation, names);
+    throw err;
+  }
+}
+
+/** Whether there is an installation that the next start goes on with. */
+export function isUnfinished(folder: string, work: string): boolean {
+  return noteIn(folder)?.work === work;
+}
+
+/**
+ * Goes on with an installation that a power cut has stopped, for a start of either of its versions. `endInstallation`
+ * is to follow once what it says is written down. One that was stopped before anything was exchanged is cleared away.
+ */
+export function finishInstallation(folder: string, service: string, isThisVersion: (version: string) => boolean): FinishedInstallation | undefined {
+  const note = noteIn(folder);
+  if (!note) {
+    try { removeLeftovers(folder); } catch { /* The next update does it */ }
+    return undefined;
+  }
+  const isNew = isThisVersion(note.to);
+  const isStaged = existsSync(stageOf(folder, note.work));
+  // Another version was put here since, or nothing of it is left and nothing of it has come.
+  if (!isNew && (!isStaged || !isThisVersion(note.from))) {
+    try { endInstallation(folder, note); } catch { /* The next start looks again */ }
+    return undefined;
+  }
+  if (!isStaged) return note;
+  try {
+    goOn(folder, service, note);
+    return note;
+  } catch (err) {
+    const failure = err instanceof Error ? err.message : String(err);
+    if (isSameAgain(note)) return { ...note, failure };
+    const names = namesOf(service).filter((name) => existsSync(join(stageOf(folder, note.work), name)) || existsSync(keptOf(join(folder, name))));
+    return { ...note, failure, isTakenBack: takeBack(folder, note, names) };
+  }
+}
+
+export function endInstallation(folder: string, { work }: Installation): void {
+  rmSync(join(folder, work), { recursive: true, force: true });
+  rmSync(join(folder, NOTE_FILE), { force: true });
+}

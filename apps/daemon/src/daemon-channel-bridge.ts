@@ -1132,7 +1132,7 @@ export function createDaemonChannelBridge(deps: {
           sessionCwdCache.set(ev.session.id, sessCwd);
         }
       }
-      if (pluginHost.hasEventSubscribers(ev.type)) {
+      if (pluginHost.isLoading() || pluginHost.hasEventSubscribers(ev.type)) {
         void pluginHost.emitDaemonEvent(ev.type, env).catch(() => {});
       }
       if (ev.type === 'session.deleted') {

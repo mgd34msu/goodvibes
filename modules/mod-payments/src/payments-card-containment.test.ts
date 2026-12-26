@@ -392,9 +392,9 @@ describe('mod-payments', () => {
     mgr.cancelWindow(wAmb1.id);
     mgr.cancelWindow(wAmb2.id);
 
-    // A crash while the card is filled in leaves the approval; one after the order was sent does not
+    // A crash while the card is filled in leaves the approval; one after the order was sent leaves an open order
     mgr.transitionWindow(w1.id, 'filling', 'Filling card form');
-    expect(mgr.runRecoverySweep().abortedInFlightIds).toEqual([]);
+    expect(mgr.runRecoverySweep().cutOffOrders).toEqual([]);
     expect(mgr.getWindow(w1.id)?.state).toBe('approved');
     mgr.transitionWindow(w1.id, 'submitted', 'Sending the order');
     const w2 = mgr.openWindow({
@@ -406,10 +406,12 @@ describe('mod-payments', () => {
       totalMinor: 500,
     });
     const sweep = mgr.runRecoverySweep(w2.expiresAt + 1000);
-    expect(sweep.abortedInFlightIds).toContain(w1.id);
+    expect(sweep.cutOffOrders.map(({ id }) => id)).toEqual([w1.id]);
     expect(sweep.expiredCount).toBe(1);
-    expect(mgr.getWindow(w1.id)?.state).toBe('aborted_on_boot');
+    expect(mgr.getWindow(w1.id)?.state).toBe('submitted');
     expect(mgr.getWindow(w2.id)?.state).toBe('expired');
+    // It is told about once
+    expect(mgr.runRecoverySweep().cutOffOrders).toEqual([]);
     expect(mgr.listJournal(w1.id).length).toBeGreaterThanOrEqual(4);
     db.close();
   });
@@ -646,7 +648,7 @@ describe('mod-payments', () => {
       summary: 'Second Keyboard',
       totalMinor: 6000,
       currency: 'USD',
-    })).rejects.toThrow(/reserved/i);
+    })).rejects.toThrow(/for open purchases, another/);
 
     // Owner approves -> fillCard & submit work
     await call('payments.windows.approve', { windowId: w1.id });
@@ -668,12 +670,12 @@ describe('mod-payments', () => {
     });
     expect(errRes.status).toBe('unclear');
 
-    // P1-1: Submitted window CANNOT be cancelled or denied; boot recovery aborts in-flight checkout cleanly
+    // An order that was sent can't be cancelled or declined, and stays open after a restart
     throwOnSubmit = false;
-    await expect(call('payments.windows.cancel', { windowId: w1.id })).rejects.toThrow(/cannot transition from state "submitted"/i);
-    await expect(call('payments.windows.deny', { windowId: w1.id })).rejects.toThrow(/cannot transition from state "submitted"/i);
-    const recovered = await call<{ abortedInFlightIds: string[] }>('payments.windows.recover', {});
-    expect(recovered.abortedInFlightIds).toContain(w1.id);
+    await expect(call('payments.windows.cancel', { windowId: w1.id })).rejects.toThrow(/was sent to the shop already/);
+    await expect(call('payments.windows.deny', { windowId: w1.id })).rejects.toThrow(/was sent to the shop already/);
+    // The shop had answered, though not clearly, so nothing was cut off
+    expect(await call<{ cutOffOrders: unknown[] }>('payments.windows.recover', {})).toMatchObject({ cutOffOrders: [] });
 
     // The unclear order still counts after that, so the next one is over the limit until the user removes it
     const again = {
@@ -685,7 +687,7 @@ describe('mod-payments', () => {
       totalMinor: 6000,
       currency: 'USD',
     };
-    await expect(call('payments.windows.open', again)).rejects.toThrow(/exceeds profile cap/i);
+    await expect(call('payments.windows.open', again)).rejects.toThrow(/would go over the limit/i);
     const unclear = await call<{ dailySpentUsd: number; recent: Array<{ id: string; windowId?: string; unconfirmed?: boolean }> }>('payments.budgetStatus', { profileId: prof.id });
     expect(unclear.dailySpentUsd).toBe(60);
     expect(unclear.recent[0]).toMatchObject({ windowId: w1.id, unconfirmed: true });
@@ -757,7 +759,7 @@ describe('mod-payments', () => {
       merchant: 'Acme',
       amountUsd: 80,
       sessionId: 'sess-1',
-    })).rejects.toThrow(/reserved/i);
+    })).rejects.toThrow(/for open purchases, another/);
 
     // Direct purchase within remaining headroom ($30 reserved + $60 direct <= $100 cap) succeeds
     const recorded = await call<{ id: string }>('payments.recordPurchase', {
@@ -1693,11 +1695,11 @@ describe('mod-payments', () => {
       expect(actRefCalls).toBe(1);
 
       // P1-1b: Terminal confirmed window CANNOT be cancelled, denied, or transitioned!
-      await expect(call('payments.windows.cancel', { windowId: wCas.id })).rejects.toThrow(/cannot transition from state "confirmed"/i);
-      await expect(call('payments.windows.deny', { windowId: wCas.id })).rejects.toThrow(/cannot transition from state "confirmed"/i);
+      await expect(call('payments.windows.cancel', { windowId: wCas.id })).rejects.toThrow(/is bought already/);
+      await expect(call('payments.windows.deny', { windowId: wCas.id })).rejects.toThrow(/is bought already/);
       const mgr = new PurchaseWindowManager(db);
-      expect(() => mgr.transitionWindow(wCas.id, 'cancelled')).toThrow(/cannot transition from state "confirmed"/i);
-      expect(() => mgr.transitionWindow(wCas.id, 'approved')).toThrow(/cannot transition from state "confirmed"/i);
+      expect(() => mgr.transitionWindow(wCas.id, 'cancelled')).toThrow(/is bought already/);
+      expect(() => mgr.transitionWindow(wCas.id, 'approved')).toThrow(/is bought already/);
 
       // P1-3b: Defense-in-depth — even if a legacy/tampered SQLite window contains a 16-digit sequence or CVV marker,
       // confirming it MUST still record into mod_payment_ledger (sanitized) rather than losing a real-money charge!
@@ -1845,7 +1847,7 @@ describe('mod-payments', () => {
           transport: 'local-cli',
           windowId: wAbortRace.id,
         }),
-      ).rejects.toThrow(/cannot transition from state "filling"/i);
+      ).rejects.toThrow(/card filled in right now/);
       expect(mgr.getWindow(wAbortRace.id)?.state).toBe('filling');
       onSecurityReplyAsk = undefined;
 

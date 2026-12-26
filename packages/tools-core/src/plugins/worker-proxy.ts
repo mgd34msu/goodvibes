@@ -123,6 +123,7 @@ export async function loadLimitedPluginInWorker(
           )
         ).code;
 
+  options.signal?.throwIfAborted();
   const timeoutMs = Math.max(1, options.timeoutMs ?? LIMITED_PLUGIN_TIMEOUT_MS);
   const maxUiPromptWaitMs = Math.max(1, Math.floor(options.uiPromptWaitTimeoutMs ?? MAX_UI_PROMPT_WAIT_MS));
   const maxHostIoWaitMs = Math.max(timeoutMs, MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS + 5_000);
@@ -1053,7 +1054,14 @@ export async function loadLimitedPluginInWorker(
     },
   });
 
-  const grantedCapabilities = await initPromise;
+  const giveUp = (): void => {
+    clearInitTimers();
+    const msg = `Plugin "${options.pluginId}" is not loaded any further`;
+    terminateWorker(msg);
+    initReject(new Error(msg));
+  };
+  options.signal?.addEventListener('abort', giveUp, { once: true });
+  const grantedCapabilities = await initPromise.finally(() => options.signal?.removeEventListener('abort', giveUp));
 
   return {
     pluginId: options.pluginId,

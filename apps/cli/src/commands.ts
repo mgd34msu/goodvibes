@@ -170,6 +170,7 @@ export type WorkspaceModalKind =
   | 'panels'
   | 'hosts'
   | 'mail'
+  | 'purchases'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;

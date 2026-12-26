@@ -158,6 +158,7 @@ describe('Daemon platform wiring, plugin runtime host, webhooks, and authenticat
       managedPolicy: null,
     });
     try {
+      await daemon.pluginHost.whenLoaded();
       const statusRes = await callRpc<{
         allowThirdPartyPlugins: boolean;
         plugins: Array<{ id: string; state: string; tools: string[]; commands: string[] }>;

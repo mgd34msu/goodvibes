@@ -69,23 +69,13 @@ function createImmediateStubDriver(): AgentDriver {
 }
 
 describe('regressions', () => {
-  // Isolate tests from any ambient host shell decision-model env vars so offline network-blocked tests
-  // run deterministically in classic mode unless a test explicitly configures a decision target.
-  const savedDecisionEnv: Record<string, string | undefined> = {};
-  const ISOLATED_DECISION_ENV_KEYS = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
-
+  // No decision model but the one a test sets itself.
+  const savedDecisionUrl = process.env['TYPESAFE_BASE_URL'];
   beforeAll(() => {
-    for (const k of ISOLATED_DECISION_ENV_KEYS) {
-      savedDecisionEnv[k] = process.env[k];
-      delete process.env[k];
-    }
+    delete process.env['TYPESAFE_BASE_URL'];
   });
-
   afterAll(() => {
-    for (const k of ISOLATED_DECISION_ENV_KEYS) {
-      if (savedDecisionEnv[k] !== undefined) process.env[k] = savedDecisionEnv[k];
-      else delete process.env[k];
-    }
+    if (savedDecisionUrl !== undefined) process.env['TYPESAFE_BASE_URL'] = savedDecisionUrl;
   });
 
   test('workspace containment blocks non-admin escapes in pty.create, opt-in modules (dynamic + startup auto-load), workspaceRoot, and relative filePath/paths[]', async () => {

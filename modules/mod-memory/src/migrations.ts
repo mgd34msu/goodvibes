@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { MOD_MEMORIES_DDL } from '@goodvibes/contracts';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_MEMORY_V1_DDL = `
   ${MOD_MEMORIES_DDL}
@@ -116,7 +116,7 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_memory_v1_baseline',
     checksumSource: `${MOD_MEMORY_V1_DDL}\n-- additive-v1:mod_memories,mod_memory_consolidation_proposals\n${MOD_MEMORY_V1_INDEXES}`,
     up(db: Database): void {
-      db.exec(MOD_MEMORY_V1_DDL);
+      runStatements(db, MOD_MEMORY_V1_DDL);
       const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_memories)').all().map((c) => c.name));
       for (const [col, def] of MEMORY_ADDITIVE_COLS) {
         if (!cols.has(col)) db.exec(`ALTER TABLE mod_memories ADD COLUMN ${col} ${def}`);
@@ -127,7 +127,7 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       for (const [col, def] of PROPOSAL_ADDITIVE_COLS) {
         if (!propCols.has(col)) db.exec(`ALTER TABLE mod_memory_consolidation_proposals ADD COLUMN ${col} ${def}`);
       }
-      db.exec(MOD_MEMORY_V1_INDEXES);
+      runStatements(db, MOD_MEMORY_V1_INDEXES);
     },
   },
   {
@@ -142,7 +142,7 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       if (!cols.has('lamport_rev')) {
         db.exec('ALTER TABLE mod_memories ADD COLUMN lamport_rev INTEGER NOT NULL DEFAULT 0');
       }
-      db.exec(MOD_MEMORY_V2_REPLICATION_DDL);
+      runStatements(db, MOD_MEMORY_V2_REPLICATION_DDL);
     },
   },
   {
@@ -152,7 +152,7 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     up(db: Database): void {
       // Narrow the FTS5 update trigger to indexed text columns so metadata/lamport_rev
       // updates never touch an out-of-sync external-content FTS5 index on upgraded DBs.
-      db.exec(`
+      runStatements(db, `
         DROP TRIGGER IF EXISTS mod_memories_au;
         CREATE TRIGGER IF NOT EXISTS mod_memories_au AFTER UPDATE OF title, content, tags_json ON mod_memories BEGIN
           INSERT INTO mod_memories_fts(mod_memories_fts, rowid, title, content, tags_json) VALUES ('delete', old.rowid, old.title, old.content, old.tags_json);
@@ -196,7 +196,16 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_memory_v4_own_device_writers',
     checksumSource: MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL,
     up(db: Database): void {
-      db.exec(MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL);
+      runStatements(db, MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL);
+    },
+  },
+  {
+    // 4.4.0 took the fourth update for done when a statement of it had failed.
+    version: 5,
+    name: 'mod_memory_v5_own_device_writers_again',
+    checksumSource: MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL);
     },
   },
 ];

@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { isUtf8 } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileText, unrefTimer, type PdfQuestion } from '@goodvibes/contracts';
-import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { ExposureTracker } from '@goodvibes/policy';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 
@@ -37,7 +37,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
   name: 'mod_email_v1_baseline',
   checksumSource: `${MOD_EMAIL_V1_DDL}\n-- additive-v1:${EMAIL_ADDITIVE_COLS.map(([c]) => c).join(',')}`,
   up(db: Database): void {
-    db.exec(MOD_EMAIL_V1_DDL);
+    runStatements(db, MOD_EMAIL_V1_DDL);
     const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_emails)').all().map((c) => c.name));
     for (const [col, type] of EMAIL_ADDITIVE_COLS) {
       if (!cols.has(col)) db.exec(`ALTER TABLE mod_emails ADD COLUMN ${col} ${type}`);
@@ -93,7 +93,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
   name: 'mod_email_v7_ask_until_answered',
   checksumSource: '-- additive-v7:mod_emails.refusals,mod_emails.ask_at',
   up(db: Database): void {
-    db.exec(`
+    runStatements(db, `
       DROP INDEX IF EXISTS idx_emails_reread;
       DROP INDEX IF EXISTS idx_emails_attachment_tries;
       ALTER TABLE mod_emails RENAME COLUMN attachment_tries TO refusals;
@@ -108,7 +108,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
   name: 'mod_email_v8_former_accounts',
   checksumSource: '-- additive-v8:mod_email_former_accounts,idx_emails_account',
   up(db: Database): void {
-    db.exec(EMAIL_ACCOUNTS_DDL);
+    runStatements(db, EMAIL_ACCOUNTS_DDL);
     db.exec(MAIL_WALKS_DDL);
     db.exec('CREATE INDEX IF NOT EXISTS idx_emails_account ON mod_emails(account_id, received_at)');
     findFormerAccounts(db);

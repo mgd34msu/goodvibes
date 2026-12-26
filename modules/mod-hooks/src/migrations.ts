@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_HOOKS_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_hooks (
@@ -36,7 +36,7 @@ export const MOD_HOOKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_hooks_v1_baseline',
     checksumSource: `${MOD_HOOKS_V1_DDL}\n-- additive-v1:runner,command,url,async_background,allow_internal`,
     up(db: Database): void {
-      db.exec(MOD_HOOKS_V1_DDL);
+      runStatements(db, MOD_HOOKS_V1_DDL);
       const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_hooks)').all().map((c) => c.name));
       if (!cols.has('runner')) db.exec('ALTER TABLE mod_hooks ADD COLUMN runner TEXT');
       if (!cols.has('command')) db.exec('ALTER TABLE mod_hooks ADD COLUMN command TEXT');

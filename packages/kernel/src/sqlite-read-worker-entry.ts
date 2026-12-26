@@ -506,7 +506,8 @@ if (isWorkerRuntime) {
       activePath = null;
     }
     const db = new Database(dbPath, { readonly: true });
-    db.exec('PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;');
+    db.exec('PRAGMA query_only = ON;');
+    db.exec('PRAGMA busy_timeout = 5000;');
     activeDb = db;
     activePath = dbPath;
     return db;

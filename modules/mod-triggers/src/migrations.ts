@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_TRIGGERS_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_triggers (
@@ -86,7 +86,7 @@ export const MOD_TRIGGERS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_triggers_v1_baseline',
     checksumSource: `${MOD_TRIGGERS_V1_DDL}\n-- additive-v1:${TRIGGER_ADDITIVE_COLS.map(([c]) => c).join(',')}`,
     up(db: Database): void {
-      db.exec(MOD_TRIGGERS_V1_DDL);
+      runStatements(db, MOD_TRIGGERS_V1_DDL);
       const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_triggers)').all().map((c) => c.name));
       for (const [col, def] of TRIGGER_ADDITIVE_COLS) {
         if (!cols.has(col)) db.exec(`ALTER TABLE mod_triggers ADD COLUMN ${col} ${def}`);

@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, openSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { onSchemaMigrated, runSchemaMigrations, type SchemaMigrated } from '@goodvibes/kernel';
+import { onSchemaMigrated, runSchemaMigrations, runStatements, type SchemaMigrated } from '@goodvibes/kernel';
 import { syncDirectoryBestEffort } from '@goodvibes/sandbox';
 import { NOT_TAKEN_OVER_TABLE } from '@goodvibes/secrets';
 import type { KnownDatabase } from './known-databases.ts';
@@ -226,8 +226,8 @@ function keepCounting(db: Database, tables: ReadonlyMap<string, Table>): void {
 function takeOverChanges(olderPath: string, basePath: string, newerPath: string): boolean {
   const db = new Database(olderPath);
   try {
-    db.exec(`PRAGMA foreign_keys = OFF; ATTACH ${text(basePath)} AS base; ATTACH ${text(newerPath)} AS newer; BEGIN IMMEDIATE;`);
-    db.exec(`DROP TABLE IF EXISTS newer.${LEFT};
+    runStatements(db, `PRAGMA foreign_keys = OFF; ATTACH ${text(basePath)} AS base; ATTACH ${text(newerPath)} AS newer; BEGIN IMMEDIATE;
+      DROP TABLE IF EXISTS newer.${LEFT};
       CREATE TABLE newer.${LEFT} (table_name TEXT NOT NULL, key TEXT NOT NULL, kind TEXT NOT NULL, columns TEXT NOT NULL, PRIMARY KEY (table_name, key));`);
     const [main, base, newer] = [tablesOf(db, 'main'), tablesOf(db, 'base'), tablesOf(db, 'newer')];
     for (const [table, from] of newer) takeOverTable(db, table, from, main.get(table), base.get(table));
@@ -543,7 +543,7 @@ export class KeptDatabases {
       });
       if (tables.length > 0) {
         // Only what is safe on the disk may be taken off the list.
-        db.exec(`PRAGMA synchronous = FULL; DROP TABLE IF EXISTS temp.taken;
+        runStatements(db, `PRAGMA synchronous = FULL; DROP TABLE IF EXISTS temp.taken;
           CREATE TEMP TABLE taken (table_name TEXT NOT NULL, key TEXT NOT NULL, columns TEXT NOT NULL, PRIMARY KEY (table_name, key));
           BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;`);
         try {
@@ -555,7 +555,7 @@ export class KeptDatabases {
           throw err;
         }
         const entry = `FROM temp.taken AS x WHERE x.table_name = l.table_name AND x.key = l.key`;
-        db.exec(`BEGIN IMMEDIATE;
+        runStatements(db, `BEGIN IMMEDIATE;
           UPDATE kept.${LEFT} AS l SET kind = 'changed', columns = (SELECT x.columns ${entry}) WHERE EXISTS (SELECT 1 ${entry});
           DELETE FROM kept.${LEFT} AS l WHERE EXISTS (SELECT 1 ${entry} AND x.columns = '[]');
           COMMIT;`);
@@ -563,7 +563,7 @@ export class KeptDatabases {
       return rowsOf(db, `SELECT 1 FROM kept.${LEFT} LIMIT 1`).length === 0;
     } finally {
       if (db.inTransaction) db.exec('ROLLBACK;');
-      db.exec(`DROP TABLE IF EXISTS temp.taken; DETACH kept; PRAGMA synchronous = ${synchronous};`);
+      runStatements(db, `PRAGMA synchronous = ${synchronous}; DROP TABLE IF EXISTS temp.taken; DETACH kept;`);
     }
   }
 

@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite';
-import type { SchemaMigrationSpec } from '@goodvibes/kernel';
+import { runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_CI_WATCH_V1_DDL = `
   CREATE TABLE IF NOT EXISTS mod_ci_watch_targets (
@@ -79,7 +79,7 @@ export const MOD_CI_WATCH_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'mod_ci_watch_v1_baseline',
     checksumSource: `${MOD_CI_WATCH_V1_DDL}\n-- additive-v1:${CI_WATCH_ADDITIVE_COLS.map(([c]) => c).join(',')}`,
     up(db: Database): void {
-      db.exec(MOD_CI_WATCH_V1_DDL);
+      runStatements(db, MOD_CI_WATCH_V1_DDL);
       const cols = new Set(
         db.query<{ name: string }, []>('PRAGMA table_info(mod_ci_watch_targets)').all().map((c) => c.name),
       );

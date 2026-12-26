@@ -695,7 +695,7 @@ export class StepUpService {
         required: true,
         refusalCode: 'no-credentials-registered',
         ...describeStepUpRefusal('no-credentials-registered'),
-        reason: 'From elsewhere this needs a passkey, and there is none yet. Add one in the web app on the computer GoodVibes runs on, in Places, Remote Access.',
+        reason: 'On a computer other than the one GoodVibes runs on, this needs a passkey, and there is none yet. Add one in the web app on the computer it runs on, in Places, Remote Access.',
       };
     }
 
@@ -706,7 +706,7 @@ export class StepUpService {
         refusalCode: 'missing-assertion',
         ...describeStepUpRefusal('missing-assertion'),
         // For the terminal app and the command line, which can't use one. The web app asks for it.
-        reason: 'From elsewhere this needs your passkey, which only the web app can use.',
+        reason: 'On a computer other than the one GoodVibes runs on, this needs your passkey, and only the web app can use it.',
       };
     }
 

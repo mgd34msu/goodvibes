@@ -22,6 +22,7 @@ import { removeTreeSync } from './fs-safety.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
+import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
@@ -532,6 +533,7 @@ export function spawnContainedProcess(
   const safeCwd = assertSafeWorkspaceDir(options.cwd, 'harness working directory');
   const policy: SpawnSandboxPolicy = options.sandboxPolicy ?? 'contain';
   const useSandbox = policy === 'contain';
+  assertLeadsWhereAdded(options.cwd, safeCwd, useSandbox);
   if (!useSandbox && (options.boundary === 'required' || options.isolateNetwork === true)) {
     throw new ContainmentUnavailableError(
       'Cannot satisfy boundary="required" or isolateNetwork=true when sandboxPolicy="host".',

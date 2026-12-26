@@ -212,6 +212,8 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         ...(p.readOnly !== undefined ? { readOnly: p.readOnly } : {}),
         attachedAt: daemon.clockNow(),
       });
+      if (requiresProjectContainment) daemon.projectPlaces.note(safePath);
+      else daemon.projectPlaces.take(safePath);
       const updatedSession = sink.getSession(p.sessionId);
       if (updatedSession) {
         sink.commit([{ sessionId: p.sessionId, event: { type: 'session.updated', session: updatedSession } }]);

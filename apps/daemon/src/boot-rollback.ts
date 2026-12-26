@@ -147,8 +147,8 @@ export interface LifecycleMarker {
   readonly failedStartTimestamps: readonly number[];
   readonly autoRollbackAt?: number | undefined;
   readonly rejectedVersion?: string | undefined;
-  /** The opt-in modules that ran in the version before, until this one has shown that it runs. */
-  readonly modulesBefore?: readonly string[] | undefined;
+  /** The opt-in modules that ran in the last version that has shown that it runs, or that an update has replaced. */
+  readonly ranModules?: readonly string[] | undefined;
   readonly undoNext?: UndoNote | undefined;
   readonly receipts: readonly BootReceipt[];
 }
@@ -239,6 +239,8 @@ export interface BootRollbackCoordinatorOptions {
   readonly windowMs?: number | undefined;
   /** Post-boot uptime (ms) required before `scheduleHealthyBootCommit()` clears failed-start history (default 30s). */
   readonly stabilityWindowMs?: number | undefined;
+  /** The opt-in modules that run now. */
+  readonly runningModules?: (() => readonly string[]) | undefined;
   readonly now?: (() => number) | undefined;
 }
 
@@ -375,6 +377,7 @@ export class BootRollbackCoordinator {
   private readonly threshold: number;
   private readonly windowMs: number;
   private readonly stabilityWindowMs: number;
+  private readonly runningModules: (() => readonly string[]) | undefined;
   private readonly now: () => number;
   private pendingHealthyTimer: ReturnType<typeof setTimeout> | null = null;
   private bootHealthyCommitted = false;
@@ -390,6 +393,7 @@ export class BootRollbackCoordinator {
     this.threshold = Math.max(1, options.threshold ?? CRASH_LOOP_FAILED_START_THRESHOLD);
     this.windowMs = Math.max(1_000, options.windowMs ?? CRASH_LOOP_WINDOW_MS);
     this.stabilityWindowMs = Math.max(0, Math.floor(options.stabilityWindowMs ?? DEFAULT_BOOT_STABILITY_WINDOW_MS));
+    this.runningModules = options.runningModules;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -494,7 +498,7 @@ export class BootRollbackCoordinator {
           : [],
         ...(typeof raw.autoRollbackAt === 'number' ? { autoRollbackAt: raw.autoRollbackAt } : {}),
         ...(typeof raw.rejectedVersion === 'string' ? { rejectedVersion: raw.rejectedVersion } : {}),
-        ...(Array.isArray(raw.modulesBefore) ? { modulesBefore: raw.modulesBefore } : {}),
+        ...(Array.isArray(raw.ranModules) ? { ranModules: raw.ranModules } : {}),
         ...(typeof raw.undoNext?.version === 'string' ? { undoNext: raw.undoNext } : {}),
         receipts: Array.isArray(raw.receipts)
           ? raw.receipts.filter(
@@ -518,7 +522,7 @@ export class BootRollbackCoordinator {
 
   /**
    * Record the version preserved in `.previous` right after an update swaps binaries, resetting crash-loop counters.
-   * `modules` are the opt-in modules that ran in it.
+   * `modules` are the opt-in modules that ran in it. Without them, those of its last run that is known count.
    */
   recordPreviousVersion(previousVersion: string, installedVersion?: string, modules?: readonly string[]): void {
     this.cancelPendingHealthyBootCommit();
@@ -529,11 +533,11 @@ export class BootRollbackCoordinator {
       this.supersededByUpgradeInstall = true;
     }
     const prev = this.readMarker();
-    const { autoRollbackAt: _clearedRollback, modulesBefore: _ofAnEarlierUpdate, undoNext: _ofIt, ...rest } = prev;
+    const { autoRollbackAt: _clearedRollback, undoNext: _ofAnEarlierUpdate, ...rest } = prev;
     this.writeMarker({
       ...rest,
       ...(installedVersion !== undefined ? { version: installedVersion } : {}),
-      ...(modules !== undefined ? { modulesBefore: modules } : {}),
+      ...(modules !== undefined ? { ranModules: modules } : {}),
       previousVersion: normalizeVersion(previousVersion),
       failedStartTimestamps: [],
     });
@@ -603,7 +607,7 @@ export class BootRollbackCoordinator {
       failedStartTimestamps: updatedFailures,
       ...(effectiveAutoRollbackAt !== undefined ? { autoRollbackAt: effectiveAutoRollbackAt } : {}),
       ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
-      ...(sameVersion && prev.modulesBefore !== undefined ? { modulesBefore: prev.modulesBefore } : {}),
+      ...(prev.ranModules !== undefined ? { ranModules: prev.ranModules } : {}),
       receipts: prev.receipts,
     });
   }
@@ -617,10 +621,20 @@ export class BootRollbackCoordinator {
     return this.evaluateBootRollback(true);
   }
 
-  /** The modules that ran before the update to this version, while that one has yet to show that it runs. */
+  /** The modules that ran in the version before, while this one has yet to show that it runs. */
   modulesBefore(): readonly string[] {
-    const { version, modulesBefore = [] } = this.readMarker();
-    return normalizeVersion(version) === normalizeVersion(this.currentVersion) ? modulesBefore : [];
+    const { lastStartedVersion, ranModules = [] } = this.readMarker();
+    return lastStartedVersion !== undefined && this.isThisVersion(lastStartedVersion) ? [] : ranModules;
+  }
+
+  /** For when the user has switched one on or off. Before this version has shown that it runs, those before it count. */
+  noteRunningModules(): void {
+    if (!this.bootHealthyCommitted || !this.runningModules) return;
+    try {
+      this.writeMarker({ ...this.readMarker(), ranModules: this.runningModules() });
+    } catch {
+      // The end of the service, or its next start, writes them down.
+    }
   }
 
   /**
@@ -639,7 +653,7 @@ export class BootRollbackCoordinator {
 
   /** For when it could not be done: this version stays, and nothing counts against it any more. */
   dropNotedUndo(): void {
-    const { undoNext: _notDone, modulesBefore: _noMore, ...rest } = this.readMarker();
+    const { undoNext: _notDone, ranModules: _noMore, ...rest } = this.readMarker();
     this.writeMarker(rest);
   }
 
@@ -789,6 +803,7 @@ export class BootRollbackCoordinator {
       failedStartTimestamps: [],
       autoRollbackAt: at,
       ...(rejectedVersion !== undefined ? { rejectedVersion } : {}),
+      ...(prev.ranModules !== undefined ? { ranModules: prev.ranModules } : {}),
       undoNext,
       receipts: [...prev.receipts.slice(-19), receipt],
     });
@@ -902,7 +917,7 @@ export class BootRollbackCoordinator {
         failedStartTimestamps: updatedFailures,
         ...(effectiveAutoRollbackAt !== undefined ? { autoRollbackAt: effectiveAutoRollbackAt } : {}),
         ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
-        ...(sameVersion && prev.modulesBefore !== undefined ? { modulesBefore: prev.modulesBefore } : {}),
+        ...(prev.ranModules !== undefined ? { ranModules: prev.ranModules } : {}),
         receipts: prev.receipts,
       });
     }
@@ -992,9 +1007,11 @@ export class BootRollbackCoordinator {
     this.cancelPendingHealthyBootCommit();
     this.bootHealthyCommitted = true;
     const prev = this.readMarker();
+    const ranModules = this.runningModules ? this.runningModules() : prev.ranModules;
     this.writeMarker({
       version: this.currentVersion,
       lastStartedVersion: this.currentVersion,
+      ...(ranModules !== undefined ? { ranModules } : {}),
       ...(prev.previousVersion !== undefined ? { previousVersion: prev.previousVersion } : {}),
       failedStartTimestamps: [],
       ...(prev.rejectedVersion !== undefined && normalizeVersion(prev.rejectedVersion) !== normalizeVersion(this.currentVersion)

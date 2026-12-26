@@ -22,6 +22,7 @@ import {
   permissionModeToAutonomyLevel,
   REASONING_EFFORTS,
   shownMessage,
+  withoutMiddle,
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
@@ -32,6 +33,7 @@ import {
   type SessionRecord,
   type ShellSnapshot,
 } from '@goodvibes/contracts';
+import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
 import { followBegunCommits } from '../begun-commits.ts';
 import {
   CLI_VERSION,
@@ -48,6 +50,7 @@ import {
   type WorkspaceModalOptions,
 } from '../commands.ts';
 import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
+import { moduleMark, moduleText, noteFailedModules, type ListedModule } from '../module-list.ts';
 import {
   formatPluginNotifyLine,
   formatPluginPromptLines,
@@ -105,7 +108,7 @@ import {
   isLightTuiTheme,
   type TuiThemePalette,
 } from '../tui/themes.ts';
-import { expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
+import { expandAtFileMentions, MAX_HISTORY_ENTRIES, TypedHistory } from '../tui-helpers.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
@@ -427,6 +430,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     });
   };
   followCommits();
+  const stopNotingFailedModules = noteFailedModules(activeClient, (text) => {
+    writeInline(`\n${text}`);
+    repaintPromptFn?.();
+  });
   const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
     const env = inlineDeltaDedup.process(rawEnv);
     if (!env) return;
@@ -661,7 +668,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       input: options.stdin ?? process.stdin,
       ...(inlineAccessible ? { terminal: false } : { output: process.stdout, prompt: 'gv> ', completer }),
       history: [...persistedHistory],
-      historySize: 500,
+      historySize: MAX_HISTORY_ENTRIES,
     });
     // Closing it on a terminal that is gone fails while it resets the keyboard, and it closes only when that is heard.
     rl.on('error', () => {});
@@ -889,6 +896,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
 
     const liveHistory: string[] = [...persistedHistory];
+    const typedHistory = new TypedHistory(liveHistory, dataDir, slashMap);
 
     const activeSession = (): SessionRecord => activeClient.getState().sessions.find((s) => s.id === state.activeSessionId) ?? session;
 
@@ -1052,8 +1060,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline('Opt-in modules are disabled while --ssh remote-only isolation is active.\n');
           return;
         }
-        const res = await activeClient.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {}).catch(() => ({ modules: [] }));
-        writeInline(`Modules:\n${res.modules.map((m) => `  [${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id)} — ${sanitizeDisplayText(m.name)}`).join('\n')}\n`);
+        const res = await activeClient.call<{ modules: ListedModule[] }>('modules.list', {});
+        writeInline(`Modules:\n${res.modules.map((m) => `  ${moduleMark(m)} ${sanitizeDisplayText(m.id)} — ${moduleText(m)}`).join('\n')}\n`);
       } else if (kind === 'help') {
         const helpCmd = slashMap.get('help');
         if (helpCmd) await helpCmd.run(['all'], buildCmdContext());
@@ -1520,12 +1528,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             writeInline('Refused toggling opt-in modules while --ssh remote-only isolation is active.\n');
             return null;
           }
-          const modRes = await activeClient.call<{ modules: Array<{ id: string; name: string; enabled: boolean; builtIn: boolean }> }>('modules.list', {});
+          const modRes = await activeClient.call<{ modules: ListedModule[] }>('modules.list', {});
           const mPicked = await invokePicker({
             title: 'Toggle Opt-In Module',
             items: modRes.modules.filter((m) => !m.builtIn).map((m) => ({
               id: m.id,
-              label: `${m.enabled ? '[on ]' : '[off]'} ${m.name}`,
+              label: `${moduleMark(m)} ${moduleText(m)}`,
               category: 'Module',
               detail: m.id,
             })),
@@ -1536,8 +1544,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           if (mPicked) {
             const targetMod = modRes.modules.find((m) => m.id === mPicked.id);
             if (targetMod) {
-              await activeClient.call('modules.setEnabled', { moduleId: targetMod.id, enabled: !targetMod.enabled });
-              writeInline(`${targetMod.enabled ? 'Disabled' : 'Enabled'} module "${targetMod.id}".\n`);
+              const isOn = isSwitchedOn(targetMod);
+              await activeClient.call('modules.setEnabled', { moduleId: targetMod.id, enabled: !isOn });
+              writeInline(`${isOn ? 'Disabled' : 'Enabled'} module "${targetMod.id}".\n`);
             }
           }
           return null;
@@ -1579,7 +1588,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline('\n');
         const picked = await invokePicker({
           title: 'Reverse History Search (Ctrl+R)',
-          items: liveHistory.slice(0, 100).map((h, i) => ({ id: String(i), label: h, category: 'History' })),
+          items: liveHistory.map((h, i) => ({ id: String(i), label: h, category: 'History' })),
           placeholder: 'Search previous prompts & commands...',
           theme: getEffectiveTheme(),
           out: writeInline,
@@ -1588,7 +1597,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (!picked) return null;
         const cleanLine = stripAllAnsi(liveHistory[Number(picked.id)] ?? '');
         if (inlineAccessible) {
-          writeInline(`Selected history: ${cleanLine}\nRun this line? (y/N): `);
+          writeInline(`Selected history: ${withoutMiddle(cleanLine, 2_000, 'not shown')}\nRun this line? (y/N): `);
           const confirm = await readAccessibleLine();
           if (confirm && /^(y|yes)$/i.test(confirm.trim())) {
             return { kind: 'execLine', line: cleanLine };
@@ -1800,8 +1809,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return;
       }
       if (history[0]) {
-        liveHistory.unshift(redactCommandLineForHistory(pastes?.unfold(history[0]) ?? history[0], slashMap));
-        if (liveHistory.length > 500) liveHistory.length = 500;
+        typedHistory.add(pastes?.unfold(history[0]) ?? history[0]);
         history[0] = redactCommandLineForHistory(history[0], slashMap);
       }
     });
@@ -1924,6 +1932,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       unsubInlineEvents();
       stopNotingWaiting();
       stopFollowingCommits();
+      stopNotingFailedModules();
       while (pendingPluginPrompts.length > 0) {
         const unanswered = pendingPluginPrompts.shift()!;
         void activeClient.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});
@@ -1933,7 +1942,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       process.off('SIGINT', onSigint);
       process.off('SIGTERM', onSigterm);
       process.off('SIGHUP', onSighup);
-      try { saveCliHistory(dataDir, liveHistory, slashMap); } catch { /* ignore history write errors */ }
+      typedHistory.save();
       void stopSending(activeClient).finally(resolveLoop);
     };
     const drainAccessibleLines = (): void => {
@@ -1993,6 +2002,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           return;
         }
         if (isTakenBesideCommand(line)) return;
+        // Readline tells nothing of its history where the terminal edits the lines itself.
+        if (isLineShown && !secretAsked()) typedHistory.add(line);
         queuedAccessibleLines.push(line);
         drainAccessibleLines();
         return;

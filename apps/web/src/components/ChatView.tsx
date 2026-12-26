@@ -2273,8 +2273,8 @@ export function ChatView(props: {
               <button
                 type="button"
                 className={`gv-icon-btn ${recording ? 'active' : ''}`}
-                title="Voice input"
-                aria-label="Voice input"
+                title={recording ? 'Stop recording' : 'Speak your message'}
+                aria-label={recording ? 'Stop recording' : 'Speak your message'}
                 onClick={toggleVoiceInput}
               >
                 {recording ? <MicOff size={15} /> : <Mic size={15} />}
@@ -2283,8 +2283,8 @@ export function ChatView(props: {
                 <button
                   type="button"
                   className="gv-icon-btn active"
-                  title="Barge-in / Stop spoken output"
-                  aria-label="Interrupt spoken output"
+                  title="Stop reading aloud"
+                  aria-label="Stop reading aloud"
                   onClick={() => void bargeInSpeech()}
                 >
                   <VolumeX size={15} />

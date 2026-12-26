@@ -8,6 +8,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { endWholeProgram, markedLaunch } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
 import {
+  assertLeadsWhereAdded,
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
   IncomingMessage,
@@ -1065,6 +1066,7 @@ export class McpStdioPluginClient extends McpClientBase {
     if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
     assertNotGoodVibesProductHome(resolve(this.config.cwd), `MCP server "${this.config.id}" working directory`);
     const cwd = resolvePathThroughSymlinks(resolve(this.config.cwd));
+    assertLeadsWhereAdded(this.config.cwd, cwd);
     const { sessionFolder } = this.config;
     const makeTmpDir = (): string => mkdtempSync(join(tmpdir(), 'gv-mcp-'));
     let mcpTmpDir = sessionFolder ? undefined : makeTmpDir();

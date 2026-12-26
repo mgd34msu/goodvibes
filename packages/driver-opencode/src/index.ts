@@ -69,8 +69,8 @@ import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-opt
 import { openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
 import { OpenCodeOwnReplies } from './own-replies.ts';
-import { rewoundCopy } from './rewound-copy.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
+import { takeBack } from './take-back.ts';
 import { watchReply } from './reply-watch.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import {
@@ -2083,16 +2083,16 @@ export class OpenCodeAgentDriver implements AgentDriver {
         // The first turn can hold the history before it as text, which must stay.
         if (!first || index === 0) return false;
         try {
-          const copy = await rewoundCopy(server, { encodedRemoteSessionId, messageId: first.nativeId, permission: rules() });
-          if (!copy) return false;
-          remoteSessionId = copy.sessionId;
-          encodedRemoteSessionId = encodeSafePathSegment(copy.sessionId, 'sessionId');
+          const earlier = await takeBack(server, { remoteSessionId, messageId: first.nativeId, permission: rules() });
+          if (!earlier) return false;
+          remoteSessionId = earlier.sessionId;
+          encodedRemoteSessionId = encodeSafePathSegment(earlier.sessionId, 'sessionId');
           rewindPoints.length = index;
-          // The copy's messages have ids of their own.
+          // In a copy the messages have ids of their own.
           for (const point of rewindPoints) {
-            point.nativeId = copy.messageIds.get(point.nativeId) ?? point.nativeId;
+            point.nativeId = earlier.messageIds.get(point.nativeId) ?? point.nativeId;
           }
-          for (const id of copy.messageIds.values()) userMessageIds.add(id);
+          for (const id of earlier.messageIds.values()) userMessageIds.add(id);
           completedTurns = first.completedBefore;
           return true;
         } catch {

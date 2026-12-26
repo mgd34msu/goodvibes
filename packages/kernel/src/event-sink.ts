@@ -69,6 +69,7 @@ import {
   type DriverId,
   type DriverStatusRecord,
   type EventEnvelope,
+  type FailedModule,
   type FleetNodeRecord,
   type FoundChats,
   type MessageRecord,
@@ -249,6 +250,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
+  private failedModules: FailedModule[] = [];
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;
@@ -999,6 +1001,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.driverStatuses;
   }
 
+  setFailedModules(modules: FailedModule[]): void {
+    this.failedModules = modules;
+  }
+
   getCurrentSeq(): number {
     return readCurrentSeqFromDb(this.db);
   }
@@ -1685,6 +1691,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'settings.updated':
       case 'settings.program_servers':
       case 'settings.program_accounts':
+      case 'settings.failed_modules':
         break;
     }
   }
@@ -2626,6 +2633,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       sessions: this.listSessions(),
       approvals: this.listApprovals(true),
       secretPrompts: [...this.openSecretPrompts.values()],
+      failedModules: this.failedModules,
       fleet: this.listFleetNodes(),
       previews: this.previewTargets,
     };
@@ -2786,6 +2794,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         drivers: this.driverStatuses,
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],
+        failedModules: this.failedModules,
       };
     } catch (err) {
       if (this.closed) throw err;

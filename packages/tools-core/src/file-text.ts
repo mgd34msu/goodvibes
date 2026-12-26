@@ -111,8 +111,17 @@ export function shownFileText(text: string): string {
   return text.replace(ODD_BYTE, '\ufffd');
 }
 
+const readable = ({ text, encoding }: FileText): string => (encoding === 'utf8-mixed' ? shownFileText(text) : text);
+
 /** Text of a file for reading only. */
-export function readableFileText(content: Uint8Array): string {
-  const { text, encoding } = decodeFileText(content);
-  return encoding === 'utf8-mixed' ? shownFileText(text) : text;
+export const readableFileText = (content: Uint8Array): string => readable(decodeFileText(content));
+
+/** No text has these, apart from the zero byte: some hold that one between their entries. */
+const CONTROLS = /[\x01-\x08\x0e-\x1a\x1c-\x1f]/;
+
+/** The same, or `undefined` for a program, an archive and the like, which would only be noise. */
+export function textToShow(content: Uint8Array): string | undefined {
+  const found = decodeFileText(content);
+  const isOneOfText = found.encoding === 'utf8' || found.encoding === 'utf16le' || found.encoding === 'utf16be';
+  return isOneOfText || !found.text.includes('\0') || !CONTROLS.test(found.text) ? readable(found) : undefined;
 }

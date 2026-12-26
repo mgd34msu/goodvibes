@@ -214,7 +214,7 @@ describe('ssh overrides and acp', () => {
       const readParsed = readTool.inputSchema.parse({ path: 'notes.txt', startLine: 2, endLine: 3 });
       const readRes = await readTool.execute(readParsed, ctx);
       expect(readRes.ok).toBe(true);
-      expect(readRes.output).toBe('2: line2\n3: line3\n[Showing lines 2-3 of 4. Pass startLine=4 to read more.]');
+      expect(readRes.output).toBe('2: line2\n3: line3\n[Showing lines 2-3 of 5. Pass startLine=4 to read more.]');
 
       // 2. `edit` using real tools-core schema: target / replacement + find_base64 / replace_base64
       const editTool = registry.get('edit')!;
@@ -301,7 +301,7 @@ describe('ssh overrides and acp', () => {
       // 6. FIFO refusal without hanging for read, edit, and grep
       const fifoReadRes = await readTool.execute(readTool.inputSchema.parse({ path: 'hang.fifo' }), ctx);
       expect(fifoReadRes.ok).toBe(false);
-      expect(fifoReadRes.error).toMatch(/non-regular/i);
+      expect(fifoReadRes.error).toMatch(/not a regular file/i);
 
       const fifoEditRes = await editTool.execute(editTool.inputSchema.parse({ path: 'hang.fifo', target: 'a', replacement: 'b' }), ctx);
       expect(fifoEditRes.ok).toBe(false);

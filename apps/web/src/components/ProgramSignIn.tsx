@@ -31,6 +31,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError, isStepUpRequiredError, quietly } from '../lib/step-up-rpc.ts';
 import { ConfirmDialog } from './Overlays.tsx';
+import { SecretInput } from './SecretInput.tsx';
 
 const XtermTerminal = lazy(() => import('./XtermTerminal.tsx').then((m) => ({ default: m.XtermTerminal })));
 
@@ -222,18 +223,15 @@ function FieldsForm(props: {
       {props.fields.map((field) => (
         <label key={field.name} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
           <span>{field.label}{field.isOptional ? ' (optional)' : ''}</span>
-          <input
+          <SecretInput
             className="gv-input gv-mono"
-            type={field.isSecret ? 'password' : 'text'}
+            isShown={!field.isSecret}
             autoComplete="off"
             autoCapitalize="off"
             spellCheck={false}
             placeholder={field.isStored ? 'Stored. Leave it empty to keep it.' : ''}
             value={values[field.name] ?? ''}
-            onChange={(event) => {
-              const { value } = event.target;
-              setValues((typed) => ({ ...typed, [field.name]: value }));
-            }}
+            onText={(value) => setValues((typed) => ({ ...typed, [field.name]: value }))}
           />
         </label>
       ))}

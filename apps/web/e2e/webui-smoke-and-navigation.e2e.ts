@@ -106,7 +106,7 @@ test.describe('WebUI smoke, navigation, autonomy slider, and responsive layout',
       }
 
       await openDestination(page, 'Personal');
-      await expect(page.getByRole('heading', { name: 'Personal Operations' })).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Personal' })).toBeVisible();
       if (isPhone) {
         await assertNoHorizontalOverflow(page, 'Personal (phone)');
       }

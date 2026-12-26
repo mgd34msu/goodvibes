@@ -146,8 +146,6 @@ import {
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 
 export const MAX_TRANSCRIPT_LINES = 10_000;
-export const ESCAPE_DISAMBIGUATION_MS = 25;
-export const ESCAPE_SEQUENCE_CONTINUATION_MS = 1_000;
 
 export type { WorkspaceModalKind } from '../commands.ts';
 
@@ -1209,7 +1207,7 @@ const messageOf = (line: string): string => (/^\s*\/steer\s/i.test(line) ? line.
 export function keepDraft(s: TuiSessionState, sessionId: string, draft: ComposerDraft, scroll = s.foldStore.loadView(sessionId).scroll): void {
   s.drafts.set(sessionId, draft);
   const text = draftText(draft);
-  const hasSecret = redactCommandLineForHistory(text, s.slashMap) !== text;
+  const hasSecret = redactCommandLineForHistory(text, s.slashMap) !== text.trim();
   try {
     s.foldStore.saveView(sessionId, {
       scroll,

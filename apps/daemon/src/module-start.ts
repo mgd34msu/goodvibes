@@ -1,3 +1,4 @@
+import { failedModuleText } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import type { UndoReason } from './boot-rollback.ts';
 
@@ -13,7 +14,7 @@ export class ModuleStartError extends Error {
   constructor(private readonly moduleName: string, reason: string) {
     // Its sentence goes on after it.
     const why = reason.replace(/\.$/, '');
-    super(`The module "${moduleName}" does not start: ${why}`);
+    super(failedModuleText({ name: moduleName, reason: why }));
     this.name = 'ModuleStartError';
     this.why = why;
   }

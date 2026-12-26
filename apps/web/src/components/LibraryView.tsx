@@ -3,11 +3,11 @@ import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Pl
 import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
-import { isRead, useListReading, useReadings, type WhyRead } from '../lib/readings.ts';
-import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { countOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
-import { usePagedList, useStableCallback, type PagedList } from '../lib/use-paged-list.ts';
+import { useStableCallback, type PagedList } from '../lib/use-paged-list.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 import { KnowledgeMap } from './KnowledgeMap.tsx';
@@ -26,6 +26,7 @@ import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SkillHistory } from './SkillHistory.tsx';
+import { SwitchedOff } from './SwitchedOff.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -63,6 +64,14 @@ const TAB_MODULE: Record<LibraryTab, string> = {
   bookmarks: 'mod-bookmarks',
 };
 
+const WHEN_OFF: Record<LibraryTab, string> = {
+  memory: 'The memory is switched off.',
+  knowledge: 'Knowledge is switched off.',
+  skills: 'Skills are switched off.',
+  templates: 'Templates are switched off.',
+  bookmarks: 'Bookmarks are switched off.',
+};
+
 /** Says that a list has nothing to show, or that a search found nothing. */
 function EmptyList({ list, isRead, of }: { readonly list: PagedList<{ readonly id: string }>; readonly isRead: boolean; readonly of: string }) {
   if (list.items.length > 0 || (!list.shownQuery && !isRead)) return null;
@@ -78,8 +87,6 @@ export function LibraryView(props: {
 }) {
   const { client, state, activeCwd, onNotify, onInsertPrompt } = props;
   const [tab, setTab] = useState<LibraryTab>('memory');
-  const [disabledMod, setDisabledMod] = useState<string | null>(null);
-  const [readyTab, setReadyTab] = useState<LibraryTab | null>(null);
 
   const [memQuery, setMemQuery] = useState('');
   const [memTitle, setMemTitle] = useState('');
@@ -139,7 +146,6 @@ export function LibraryView(props: {
     layer: 'default',
     onEscape: closeRenderModal,
   });
-  const loadGenRef = useRef(0);
   const skillReadGenRef = useRef(0);
   const renderModalGenRef = useRef(0);
   const renderingTplRef = useRef(false);
@@ -155,20 +161,21 @@ export function LibraryView(props: {
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
-  const memoryList = usePagedList<MemoryItem>(client, async (c, { query, ...page }) => {
-    const res = query
-      ? await c.call<{ memories: MemoryItem[]; total?: number }>('memory.search', { query, ...page })
-      : await c.call<{ memories: MemoryItem[]; total?: number }>('memory.list', page);
+  const isConnected = state.connection === 'connected';
+  const memories = useListReading<MemoryItem>(client, isConnected && tab === 'memory', undefined, async (call, { query, ...page }) => {
+    const res = await (query ? call('memory.search', { query, ...page }) : call('memory.list', page)) as { readonly memories: readonly MemoryItem[]; readonly total?: number };
     // A daemon up to 4.4.0 gives no total: of the list always the first 500, of a search the 100 best
     return { items: res.memories, total: res.total ?? res.memories.length };
-  }, notifyRpcErr);
-  const nodeList = usePagedList<KnowledgeNode>(client, async (c, page) => {
-    const res = await c.call<{ nodes: KnowledgeNode[]; total: number }>('knowledge.list', { ...page, bodyChars: NODE_PREVIEW_CHARS });
+  });
+  const memoryList = memories.list;
+  const entries = useListReading<KnowledgeNode>(client, isConnected && tab === 'knowledge', undefined, async (call, page) => {
+    const res = await call('knowledge.list', { ...page, bodyChars: NODE_PREVIEW_CHARS }) as { readonly nodes: readonly KnowledgeNode[]; readonly total: number };
     return { items: res.nodes, total: res.total };
-  }, notifyRpcErr);
+  });
+  const nodeList = entries.list;
   const bookmarks = useListReading<BookmarkItem>(
     client,
-    state.connection === 'connected' && tab === 'bookmarks',
+    isConnected && tab === 'bookmarks',
     undefined,
     async (call, { query, ...page }) => {
       const res = await (query ? call('bookmarks.search', { query, ...page }) : call('bookmarks.list', page)) as {
@@ -179,16 +186,14 @@ export function LibraryView(props: {
     },
   );
   const bookmarkList = bookmarks.list;
-  const { readings, load } = useReadings(client);
-  const isTabOff = (tab === 'skills' ? readings['skills'] : tab === 'bookmarks' ? bookmarks.reading : undefined)?.isOff;
-  const moduleOff = isTabOff ? TAB_MODULE[tab] : disabledMod;
+  const { readings, load, read } = useReadings(client);
+  const isTabOff = { memory: memories.reading, knowledge: entries.reading, bookmarks: bookmarks.reading, skills: readings['skills'], templates: readings['templates'] }[tab]?.isOff;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       hostGenRef.current += 1;
-      loadGenRef.current += 1;
       skillReadGenRef.current += 1;
       renderModalGenRef.current += 1;
       renderingTplRef.current = false;
@@ -215,14 +220,11 @@ export function LibraryView(props: {
     if (prevClientRef.current !== client) {
       prevClientRef.current = client;
       hostGenRef.current += 1;
-      loadGenRef.current += 1;
       skillReadGenRef.current += 1;
       renderModalGenRef.current += 1;
       renderingTplRef.current = false;
       setRenderingTpl(false);
       setConfirmAction(null);
-      setDisabledMod(null);
-      setReadyTab(null);
       setNodeTitles([]);
       setOpenedEntries([]);
       setSkills([]);
@@ -251,87 +253,56 @@ export function LibraryView(props: {
     }, why);
   };
 
-  const loadActive = async (expectedTab: LibraryTab = tab): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient || activeClientRef.current !== reqClient) return;
-    if (activeTabRef.current !== expectedTab) return;
-    if (expectedTab === 'skills') {
-      await loadSkills();
-      return;
-    }
-    if (expectedTab === 'bookmarks') {
-      bookmarks.load({ isChanged: true });
-      return;
-    }
-    const reqHostGen = hostGenRef.current;
-    const targetTab = expectedTab;
-    const reqGen = ++loadGenRef.current;
-    setDisabledMod(null);
-    setReadyTab(null);
-    try {
-      if (targetTab === 'memory') {
-        const wanted = memQuery.trim();
-        await (wanted === memoryList.shownQuery ? memoryList.reload() : memoryList.search(wanted));
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setReadyTab('memory');
-      } else if (targetTab === 'knowledge') {
-        await nodeList.reload();
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setReadyTab('knowledge');
-        // Any two notes can be linked, whatever the list shows at the moment
-        const titles = await readWholeList(async (offset) => {
-          const page = await reqClient.call<{ nodes: KnowledgeNode[]; total: number }>('knowledge.list', { limit: 1_000, offset, bodyChars: 0 });
-          return { items: page.nodes, total: page.total };
-        });
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setNodeTitles(titles);
-        setLinkFromId((prev) => (titles.some((n) => n.id === prev) ? prev : ''));
-        setLinkToId((prev) => (titles.some((n) => n.id === prev) ? prev : ''));
-      } else if (targetTab === 'templates') {
-        const res = await reqClient.call<{ templates: TemplateItem[] }>('templates.list', {});
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setTemplates(res.templates ?? []);
-        setReadyTab('templates');
-      }
-    } catch (err) {
-      if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-      if (isRpcNotFound(err)) setDisabledMod(TAB_MODULE[targetTab]);
-      else notifyRpcErr(err);
+  const readTemplates = (why: WhyRead): Promise<void> => (
+    read<{ templates?: TemplateItem[] }>('templates', 'templates.list', {}, (res) => setTemplates(res.templates ?? []), why)
+  );
+  /** Any two entries can be linked, whatever the list shows at the moment. */
+  const readTitles = (why: WhyRead): Promise<void> => load('titles', async (from, isNewest) => {
+    const titles = await readWholeList(async (offset) => {
+      const page = await from.call<{ nodes: KnowledgeNode[]; total: number }>('knowledge.list', { limit: 1_000, offset, bodyChars: 0 });
+      return { items: page.nodes, total: page.total };
+    });
+    if (!isNewest()) return false;
+    setNodeTitles(titles);
+    setLinkFromId((prev) => (titles.some((n) => n.id === prev) ? prev : ''));
+    setLinkToId((prev) => (titles.some((n) => n.id === prev) ? prev : ''));
+    return true;
+  }, why);
+
+  /** One after the other, so that the passkey is asked for once. */
+  const loadEntries = async (why: WhyRead): Promise<void> => {
+    if (await entries.load(why)) await readTitles(why);
+  };
+
+  /** Reads again what the open tab shows, after a press of the person. */
+  const loadActive = async (): Promise<void> => {
+    const why: WhyRead = { isByPerson: true, isChanged: true };
+    if (tab === 'skills') await loadSkills();
+    else if (tab === 'templates') await readTemplates(why);
+    else if (tab === 'bookmarks') await bookmarks.load({ isChanged: true });
+    else if (tab === 'knowledge') await loadEntries(why);
+    else {
+      const wanted = memQuery.trim();
+      await memories.load(why, wanted === memoryList.shownQuery ? undefined : () => memoryList.search(wanted));
     }
   };
 
   useEffect(() => {
     setConfirmAction(null);
     skillReadGenRef.current += 1;
-    setDisabledMod(null);
     if (tab !== 'skills') setHistorySkillId(null);
-    if (state.connection === 'connected') {
-      if (tab === 'skills') void loadSkills({});
-      else if (tab !== 'bookmarks') void loadActive();
-    }
-    return () => {
-      loadGenRef.current += 1;
-    };
   }, [tab, state.connection, activeCwd, client]);
+  // The other tabs show one list, which reads itself
+  useReadingByItself(client, isConnected, undefined, (why) => {
+    if (tab === 'skills') void loadSkills(why);
+    else if (tab === 'templates') void readTemplates(why);
+    else if (tab === 'knowledge') void readTitles(why);
+  }, `${tab} ${activeCwd}`);
 
   // Escape dismissal for render modal is routed centrally via `useModalFocusTrap({ onEscape: closeRenderModal })`
 
-  const enableModule = async (modId: string): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient) return;
-    const reqHostGen = hostGenRef.current;
-    try {
-      await reqClient.call('modules.setEnabled', { moduleId: modId, enabled: true });
-      if (!isCurrentHost(reqClient, reqHostGen)) return;
-      onNotify(`Enabled ${modId}`, 'success');
-      await loadActive();
-    } catch (err) {
-      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-    }
-  };
-
   const confirmDeleteMemory = useStableCallback((m: MemoryItem) => setConfirmAction({
-    title: 'Delete Durable Memory?',
+    title: 'Delete Memory?',
     message: `Permanently delete memory "${m.title}" (${m.scope})?`,
     confirmLabel: 'Delete Memory',
     danger: true,
@@ -369,7 +340,7 @@ export function LibraryView(props: {
       <div className="gv-dest-header">
         <div>
           <h2><BookOpen size={18} /> Library</h2>
-          <div className="gv-muted">Persistent memory, knowledge graph, skills, prompt templates, and bookmarks.</div>
+          <div className="gv-muted">What GoodVibes remembers and knows, skills, prompts you use again, and bookmarks.</div>
         </div>
         <div className="gv-row-wrap">
           {([
@@ -386,22 +357,25 @@ export function LibraryView(props: {
         </div>
       </div>
 
-      {moduleOff ? (
-        <div className="gv-card">
-          <strong>Module <code>{moduleOff}</code> is not enabled yet.</strong>
-          <p className="gv-muted">Enable this opt-in module live to activate it across WebUI, Desktop, CLI, and agent tools.</p>
-          <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableModule(moduleOff)}>
-            Enable {moduleOff}
-          </button>
-        </div>
+      {client && isTabOff ? (
+        <SwitchedOff
+          key={tab}
+          client={client}
+          call={(method, params) => client.call(method, params)}
+          moduleId={TAB_MODULE[tab]}
+          onOn={() => void loadActive()}
+          onError={notifyRpcErr}
+        >
+          {WHEN_OFF[tab]}
+        </SwitchedOff>
       ) : (
         <>
           {tab === 'memory' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Save Durable Memory</strong>
+                <strong>Save a Memory</strong>
                 <input className="gv-input" placeholder="Title" value={memTitle} onChange={(e) => setMemTitle(e.target.value)} />
-                <textarea className="gv-input" rows={3} placeholder="Preference, convention, or decision..." value={memContent} onChange={(e) => setMemContent(e.target.value)} />
+                <textarea className="gv-input" rows={3} placeholder="What GoodVibes should remember in every chat" value={memContent} onChange={(e) => setMemContent(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -425,15 +399,17 @@ export function LibraryView(props: {
                   <input className="gv-input" style={{ flex: 1 }} placeholder="Search memories..." value={memQuery} onChange={(e) => setMemQuery(e.target.value)} />
                   <button type="button" className="gv-btn" onClick={() => void loadActive()}>Search</button>
                 </div>
+                <ReadingLine reading={memories.reading} what="The memories" onLoad={memories.load} />
                 <div className="gv-long-list">
-                  <EmptyList list={memoryList} isRead={readyTab === 'memory'} of="memories" />
+                  <EmptyList list={memoryList} isRead={isRead(memories.reading)} of="memories" />
                   <MemoryRows memories={memoryList.items} onDelete={confirmDeleteMemory} />
                   <ListEnd shown={memoryList.items.length} hasMore={memoryList.hasMore} onMore={memoryList.loadMore} />
                 </div>
               </div>
-              {readyTab === 'memory' && (
+              {memories.reading?.isShown && (
                 <ConsolidationReceipts
                   client={client}
+                  isConnected={isConnected}
                   onChanged={() => void loadActive()}
                   onNotify={onNotify}
                 />
@@ -467,6 +443,9 @@ export function LibraryView(props: {
                   Save Entry
                 </button>
 
+                {isRead(entries.reading) && readings['titles']?.problem !== undefined && (
+                  <ReadingLine reading={readings['titles']} what="The entries you can link" />
+                )}
                 {nodeTitles.length >= 2 && (
                   <>
                     <div className="gv-section-label">Link Two Entries</div>
@@ -504,12 +483,12 @@ export function LibraryView(props: {
                         <ArrowLeft size={13} /> Back
                       </button>
                     </div>
-                    <KnowledgeEntry client={client} isConnected={state.connection === 'connected'} id={openedEntry} changes={knowledgeNonce} onOpen={(id) => setOpenedEntries((ids) => [...ids, id])} />
+                    <KnowledgeEntry key={openedEntry} client={client} isConnected={isConnected} id={openedEntry} changes={knowledgeNonce} onOpen={(id) => setOpenedEntries((ids) => [...ids, id])} />
                   </>
                 )}
                 <div className="gv-dest-stack" style={openedEntry === undefined ? undefined : HIDDEN}>
                   <div className="gv-row-between">
-                    <strong>Knowledge ({nodeList.total}{nodeList.shownQuery && ' found'})</strong>
+                    <strong>Knowledge{countOf(nodeList.total, nodeList.shownQuery && ' found')}</strong>
                     <button
                       type="button"
                       className="gv-btn"
@@ -536,19 +515,20 @@ export function LibraryView(props: {
                     value={nodeList.query}
                     onChange={(e) => nodeList.setQuery(e.target.value)}
                   />
+                  <ReadingLine reading={entries.reading} what="The entries" onLoad={() => void loadEntries({ isByPerson: true })} />
                   <div ref={entriesRef} className="gv-long-list">
-                    <EmptyList list={nodeList} isRead={readyTab === 'knowledge'} of="entries" />
+                    <EmptyList list={nodeList} isRead={isRead(entries.reading)} of="entries" />
                     <KnowledgeNodeRows nodes={nodeList.items} onOpen={openEntry} onDelete={confirmDeleteNode} />
                     <ListEnd shown={nodeList.items.length} hasMore={nodeList.hasMore} onMore={nodeList.loadMore} />
                   </div>
                 </div>
               </div>
-              {readyTab === 'knowledge' && (
+              {entries.reading?.isShown && (
                 <>
                   <KnowledgeMap
                     client={client}
+                    isConnected={isConnected}
                     refreshNonce={knowledgeNonce}
-                    onNotify={onNotify}
                   />
                   <KnowledgePacketPanel
                     client={client}
@@ -563,10 +543,10 @@ export function LibraryView(props: {
           {tab === 'skills' && (
             <div className="gv-dest-stack">
               <div className="gv-card">
-                <strong>Discovered Workspace Skills{readings['skills']?.isShown ? ` (${skills.length})` : ''}</strong>
+                <strong>Skills{readings['skills']?.isShown ? ` (${skills.length})` : ''}</strong>
                 <ReadingLine reading={readings['skills']} what="The skills" onLoad={() => void loadSkills({ isByPerson: true })} />
                 {skills.length === 0 ? (
-                  isRead(readings['skills']) && <div className="gv-muted">No SKILL.md files found under the active workspace.</div>
+                  isRead(readings['skills']) && <div className="gv-muted">There are none yet. A skill is a folder with a file named SKILL.md.</div>
                 ) : (
                   skills.map((s) => {
                     const reviewState = s.reviewState ?? 'approved';
@@ -645,7 +625,7 @@ export function LibraryView(props: {
                               onClick={() => void runGuardedMutation(
                                 (c) => c.call('skills.governance', { id: s.id, project, enabled: !isEnabled }),
                                 async () => {
-                                  await loadActive('skills');
+                                  await loadSkills();
                                   onNotify(`${isEnabled ? 'Disabled' : 'Enabled'} skill ${s.name}`, 'success');
                                 },
                               )}
@@ -660,7 +640,7 @@ export function LibraryView(props: {
                                 onClick={() => void runGuardedMutation(
                                   (c) => c.call('skills.governance', { id: s.id, project, reviewState: 'approved' }),
                                   async () => {
-                                    await loadActive('skills');
+                                    await loadSkills();
                                     onNotify(`Approved skill ${s.name}`, 'success');
                                   },
                                 )}
@@ -676,7 +656,7 @@ export function LibraryView(props: {
                                 onClick={() => void runGuardedMutation(
                                   (c) => c.call('skills.governance', { id: s.id, project, reviewState: 'rejected' }),
                                   async () => {
-                                    await loadActive('skills');
+                                    await loadSkills();
                                     onNotify(`Rejected skill ${s.name}`, 'success');
                                   },
                                 )}
@@ -691,7 +671,7 @@ export function LibraryView(props: {
                                 aria-label={`Delete skill ${s.name}`}
                                 onClick={() => setConfirmAction({
                                   title: 'Delete Skill?',
-                                  message: `Permanently delete DB-backed skill "${s.name}" (${s.id})?`,
+                                  message: `Permanently delete skill "${s.name}"?`,
                                   confirmLabel: 'Delete Skill',
                                   danger: true,
                                   run: () => runGuardedMutation(
@@ -699,7 +679,7 @@ export function LibraryView(props: {
                                     async () => {
                                       setSkillPreview((prev) => (prev?.id === key ? null : prev));
                                       if (historySkillId === key) setHistorySkillId(null);
-                                      await loadActive('skills');
+                                      await loadSkills();
                                       onNotify(`Deleted skill ${s.name}`, 'info');
                                     },
                                   ),
@@ -717,7 +697,7 @@ export function LibraryView(props: {
                             project={project}
                             name={s.name}
                             isDbBacked={isDbBacked}
-                            onRolledBack={() => loadActive('skills')}
+                            onRolledBack={() => loadSkills()}
                             onNotify={onNotify}
                           />
                         )}
@@ -729,7 +709,7 @@ export function LibraryView(props: {
               {skillPreview && (
                 <div className="gv-card">
                   <div className="gv-row-between">
-                    <strong>Skill Preview: {skillPreview.name}</strong>
+                    <strong>{skillPreview.name}</strong>
                     <button type="button" className="gv-icon-btn" aria-label="Close skill preview" onClick={() => setSkillPreview(null)}><X size={14} /></button>
                   </div>
                   <pre className="gv-code" style={{ maxHeight: 340, overflowY: 'auto' }}>{skillPreview.content}</pre>
@@ -744,9 +724,9 @@ export function LibraryView(props: {
           {tab === 'templates' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Create Prompt Template</strong>
+                <strong>Save a Prompt to Use Again</strong>
                 <input className="gv-input" placeholder="Template name" value={tplName} onChange={(e) => setTplName(e.target.value)} />
-                <textarea className="gv-input" rows={4} placeholder="Use {{variable}} placeholders..." value={tplBody} onChange={(e) => setTplBody(e.target.value)} />
+                <textarea className="gv-input" rows={4} placeholder="The prompt. You are asked for whatever stands in double braces, such as {{name}}." value={tplBody} onChange={(e) => setTplBody(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -765,7 +745,9 @@ export function LibraryView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Saved Templates ({templates.length})</strong>
+                <strong>Saved Templates{countOf(templates.length)}</strong>
+                <ReadingLine reading={readings['templates']} what="The templates" onLoad={() => void readTemplates({ isByPerson: true })} />
+                {isRead(readings['templates']) && templates.length === 0 && <div className="gv-muted">No templates saved yet.</div>}
                 {templates.map((t) => (
                   <div key={t.id} className="gv-card">
                     <div className="gv-row-between">
@@ -791,7 +773,7 @@ export function LibraryView(props: {
                             }
                           }}
                         >
-                          {t.variables?.length ? 'Render & Use' : 'Use in Chat'}
+                          {t.variables?.length ? 'Fill In and Send' : 'Send in Chat'}
                         </button>
                         <button
                           type="button"
@@ -799,8 +781,8 @@ export function LibraryView(props: {
                           title="Delete template"
                           aria-label={`Delete template ${t.name}`}
                           onClick={() => setConfirmAction({
-                            title: 'Delete Prompt Template?',
-                            message: `Permanently delete prompt template "${t.name}"?`,
+                            title: 'Delete Template?',
+                            message: `Permanently delete template "${t.name}"?`,
                             confirmLabel: 'Delete Template',
                             danger: true,
                             run: () => runGuardedMutation(
@@ -879,15 +861,15 @@ export function LibraryView(props: {
             }
           }}
         >
-          <div ref={renderModalDialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label={`Render Template: ${renderModalTpl.name}`} style={{ maxWidth: 480, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+          <div ref={renderModalDialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label={`Fill In: ${renderModalTpl.name}`} style={{ maxWidth: 480, padding: 18 }} onClick={(e) => e.stopPropagation()}>
             <div className="gv-row-between" style={{ marginBottom: 10 }}>
-              <strong>Render Template: {renderModalTpl.name}</strong>
-              <button type="button" className="gv-icon-btn" aria-label="Close render template dialog" onClick={closeRenderModal}><X size={15} /></button>
+              <strong>Fill In: {renderModalTpl.name}</strong>
+              <button type="button" className="gv-icon-btn" aria-label="Close" onClick={closeRenderModal}><X size={15} /></button>
             </div>
             <div className="gv-dest-stack">
               {renderModalTpl.variables.map((v) => (
                 <label key={v} style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
-                  <span><code>{`{{${v}}}`}</code></span>
+                  <span>{v}</span>
                   <input
                     className="gv-input"
                     value={renderVars[v] ?? ''}
@@ -929,7 +911,7 @@ export function LibraryView(props: {
                     }
                   }}
                 >
-                  {renderingTpl ? 'Sending…' : 'Send Rendered Prompt'}
+                  {renderingTpl ? 'Sending…' : 'Send in Chat'}
                 </button>
               </div>
             </div>

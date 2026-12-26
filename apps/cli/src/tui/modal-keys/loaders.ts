@@ -432,8 +432,8 @@ async function readResourceInspector(
     case 'hooks': {
       const { rules } = await callAutoEnableRpc<{ rules: ListedHook[] }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [] }));
       return {
-        title: 'Lifecycle Hooks',
-        emptyMessage: 'No lifecycle hooks registered.',
+        title: 'Hooks',
+        emptyMessage: 'There are no hooks yet.',
         primaryHint: 'when it ends and more',
         deleteHint: 'remove',
         items: rules.map((h) => ({
@@ -463,16 +463,16 @@ async function readResourceInspector(
       const res = await callAutoEnableRpc<{ workflows?: Array<{ id: string; name: string; projectId?: string }> }>(tui, 'mod-workflows', 'workflows.list', {}).catch(otherwise({ workflows: [] }));
       const list = Array.isArray(res?.workflows) ? res.workflows : [];
       return {
-        title: 'DAG Workflows',
-        emptyMessage: 'No workflows defined yet.',
-        primaryHint: 'run workflow',
+        title: 'Workflows',
+        emptyMessage: 'There are no workflows yet.',
+        primaryHint: 'run',
         items: list.map((w) => ({
           id: w.id,
           label: w.name,
           desc: w.id,
           right: projectName(tui, w.projectId) ?? 'this project',
           status: 'ok' as const,
-          detailLines: [`Workflow ID: ${w.id}`, `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`, '', 'Press Enter to execute this workflow now.'],
+          detailLines: [`Short name: ${w.id}`, `Runs in: ${projectName(tui, w.projectId) ?? 'the project you start it from'}`, '', 'Press Enter to run it now.'],
         })),
       };
     }
@@ -522,8 +522,8 @@ async function readResourceInspector(
       const res = await callAutoEnableRpc<{ templates?: Array<{ id: string; name: string; variables?: readonly string[] }> }>(tui, 'mod-templates', 'templates.list', {}).catch(otherwise({ templates: [] }));
       const list = Array.isArray(res?.templates) ? res.templates : [];
       return {
-        title: 'Prompt Templates',
-        emptyMessage: 'No prompt templates saved.',
+        title: 'Templates',
+        emptyMessage: 'There are no templates yet.',
         deleteHint: 'delete',
         items: list.map((t) => {
           const vars = Array.isArray(t.variables) ? t.variables : [];

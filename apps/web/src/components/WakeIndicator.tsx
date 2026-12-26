@@ -13,7 +13,7 @@ export function WakeChip(props: {
       type="button"
       className={`gv-pill gv-wake-chip ${active ? 'active' : ''}`}
       style={{ cursor: 'pointer' }}
-      title={`Wake word ("${phrase}"): ${state}`}
+      title={active ? 'Stop listening for the wake word' : `Listen for "${phrase}", after which you speak your message`}
       onClick={onToggle}
     >
       {active ? <Mic size={11} /> : <MicOff size={11} />}
@@ -21,13 +21,23 @@ export function WakeChip(props: {
         {state === 'capturing'
           ? 'Listening…'
           : state === 'transcribing'
-            ? 'Transcribing…'
+            ? 'Writing it down…'
             : state === 'armed'
-              ? `Wake: ${phrase}`
-              : 'Wake: Off'}
+              ? `Say "${phrase}"`
+              : 'Wake word off'}
       </span>
     </button>
   );
+}
+
+function bannerText(state: WakeRuntimeState, phrase: string, detail: string | undefined): string {
+  switch (state) {
+    case 'capturing': return 'Speak your message now';
+    case 'transcribing': return 'Writing down what you said…';
+    case 'armed': return `Say "${phrase}" and then your message`;
+    case 'blocked-other-tab': return 'GoodVibes already listens for the wake word in another tab';
+    default: return detail || 'The wake word doesn\'t work at the moment';
+  }
 }
 
 export function WakeBanner(props: {
@@ -43,17 +53,7 @@ export function WakeBanner(props: {
     <div className="gv-wake-banner" role="status" aria-live="polite">
       <span className="gv-row">
         <span className={`gv-wake-dot ${state === 'armed' || state === 'capturing' ? 'pulsing' : ''}`} />
-        <strong>
-          {state === 'capturing'
-            ? 'Wake word triggered — speak your prompt'
-            : state === 'transcribing'
-              ? 'Transcribing voice command…'
-              : state === 'armed'
-                ? `Hands-free wake active — say "${phrase}"`
-                : state === 'blocked-other-tab'
-                  ? 'Wake word owned by another GoodVibes tab'
-                  : (detail || `Wake word: ${state}`)}
-        </strong>
+        <strong>{bannerText(state, phrase, detail)}</strong>
       </span>
       <button type="button" className="gv-btn" onClick={onDisable}>
         Turn Off

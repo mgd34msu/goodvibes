@@ -1,16 +1,16 @@
 import {
-  chmodSync, closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, renameSync, unlinkSync, writeSync,
+  chmodSync, closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readlinkSync, renameSync, unlinkSync, writeSync,
   type Dirent,
 } from 'node:fs';
 import { copyFile, open, readdir } from 'node:fs/promises';
 import { constants as system } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
-import { randomBytes } from 'node:crypto';
 import { dlopen, FFIType, read } from 'bun:ffi';
 import { LIBRARIES } from './connection-checks.ts';
 import { DELETION_ROUNDS, removeTree } from './fs-safety.ts';
 import { Pace } from './pace.ts';
 import { resolveRealOrParent } from './paths.ts';
+import { folderListeners, unfinishedName } from './unfinished-files.ts';
 
 /**
  * Work in folders that commands and other programs may write to as well. A path that was looked at a moment ago can lead
@@ -19,6 +19,8 @@ import { resolveRealOrParent } from './paths.ts';
  * the opened folder, which stays the same one whatever is renamed or linked meanwhile. No name is followed as a link.
  */
 export interface HeldFolder {
+  /** Where it was when it was opened. */
+  readonly path: string;
   /** Opens a file in it. A new one is for its owner only until `fchmod` says something else. */
   open(name: string, flags: number): number;
   /** Opens a folder in it. `make`: if it isn't there; `replace`: also instead of a file or a link. */
@@ -54,6 +56,7 @@ const codeOf = (err: unknown): string => (err instanceof Error && 'code' in err 
 const withCode = (code: string, message: string): Error => Object.assign(new Error(message), { code });
 
 abstract class Held implements HeldFolder {
+  abstract readonly path: string;
   abstract open(name: string, flags: number): number;
   abstract has(name: string): boolean;
   abstract entries(): Promise<readonly Dirent[]>;
@@ -143,7 +146,7 @@ const PLACE = 0o10000000 | FOLDER;
 export class FolderByPath extends Held {
   private readonly at: string;
 
-  constructor(private readonly path: string, private readonly fd?: number) {
+  constructor(readonly path: string, private readonly fd?: number) {
     super();
     this.at = fd === undefined ? path : `/proc/self/fd/${fd}`;
   }
@@ -278,7 +281,7 @@ export class FolderByNumber extends Held {
     return new FolderByNumber(openSync(sep, FOLDER), sep).down(path);
   }
 
-  private constructor(private readonly fd: number, private readonly path: string) {
+  private constructor(private readonly fd: number, readonly path: string) {
     super();
   }
 
@@ -507,8 +510,8 @@ export function writeAllSync(fd: number, buf: Uint8Array): void {
 
 /** Writes a file so that it is there whole or not at all, also after the power has gone. */
 export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode: number): void {
-  // Not with all of a long name, which may already be as long as a name can be.
-  const unfinished = `${name.slice(0, 60)}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
+  for (const hear of folderListeners) hear(folder.path);
+  const unfinished = unfinishedName(name);
   const fd = folder.open(unfinished, NEW_FILE);
   try {
     try {
@@ -538,26 +541,3 @@ export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array
   }
 }
 
-const UNFINISHED = /\.tmp\.(\d+)\.[0-9a-f]{12}$/;
-
-function isGone(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'ESRCH';
-  }
-}
-
-/** Deletes what is left in a folder of files that somebody was writing when they were ended by force. This process may not be writing there. */
-export function removeUnfinishedFiles(folder: string): void {
-  for (const name of readdirSync(folder)) {
-    const pid = Number(UNFINISHED.exec(name)?.[1]);
-    if (!pid || (pid !== process.pid && !isGone(pid))) continue;
-    try {
-      unlinkSync(join(folder, name));
-    } catch {
-      // The next start tries again.
-    }
-  }
-}

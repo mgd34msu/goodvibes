@@ -1,7 +1,6 @@
 /** Which calls from another place have to be confirmed with a passkey, where the settings ask for one. */
 import { toPrincipalKey, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
-import { RPC_AUTH_POLICY_MAP } from './rpc-auth-policy.ts';
 
 export interface CallFromElsewhere {
   readonly method: string;
@@ -17,14 +16,26 @@ export function passkeyHolder(principal: AuthPrincipal | undefined): string {
   return principal.kind === 'device' ? principal.deviceId : toPrincipalKey(principal);
 }
 
-/**
- * Everything but reading asks. In the daemon's own table `never` stands for what is only a part of something that asks
- * itself. What a module or a plugin says of its own calls takes no passkey away.
- */
+/** What is only a part of something that asks itself. */
+const PARTS: ReadonlySet<string> = new Set([
+  // How far a sign-in is that was begun with a passkey
+  'drivers.auth.flow',
+  // What became of a draft that was sent or deleted with a passkey
+  'email.drafts.gone',
+  // A file in many calls. It does nothing until a message is sent with it.
+  'session.addFile',
+  // A chat on its way to another machine, in many calls
+  'session.handoff.chunk',
+  // A dictation in many calls. Its text is only given out by `voice.transcribe`.
+  'voice.recordings.add',
+  'voice.recordings.discard',
+  'voice.recordings.stop',
+]);
+
+/** Everything but reading and the parts above asks. Only this decides it: no module or plugin can say it of its calls. */
 export function needsPasskey({ method, riskClass, params, holder }: CallFromElsewhere, live: Pick<DaemonLiveServices, 'recordings'>): boolean {
   if (riskClass === 'read') return false;
-  const policy = Object.prototype.hasOwnProperty.call(RPC_AUTH_POLICY_MAP, method) ? RPC_AUTH_POLICY_MAP[method] : undefined;
-  if (policy?.stepUp !== 'never') return true;
+  if (!PARTS.has(method)) return true;
   if (!method.startsWith('voice.recordings.')) return false;
   // The dictation of another device is no part of what this one has asked for
   const id = params && typeof params === 'object' && 'recordingId' in params ? params.recordingId : undefined;

@@ -37,17 +37,17 @@ export function CardBudget({ client, profileId, label, onClose }: {
   return (
     <div className="gv-card">
       <div className="gv-row-between">
-        <strong>Budget Status: {label}</strong>
+        <strong>Budget of {label}</strong>
         <button type="button" className="gv-btn" onClick={onClose}>Close</button>
       </div>
       <ReadingLine reading={reading} what="The purchases with this card" onLoad={load} />
       {spent && (
         <div className="gv-muted" style={{ fontSize: 12 }}>
-          Daily spent: ${spent.dailySpentUsd.toFixed(2)} · Monthly spent: ${spent.monthlySpentUsd.toFixed(2)}
+          Spent today: ${spent.dailySpentUsd.toFixed(2)} · this month: ${spent.monthlySpentUsd.toFixed(2)}
           {purchases.total > 0 && ` · ${purchases.total === 1 ? '1 purchase' : `${purchases.total} purchases`}`}
         </div>
       )}
-      {spent && purchases.total === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>No recorded purchases yet.</div>}
+      {spent && purchases.total === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>Nothing was bought with it yet.</div>}
       <div className="gv-long-list" style={{ maxHeight: 300 }}>
         {purchases.items.map((r) => (
           <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>

@@ -196,10 +196,10 @@ export function readSentPrompt(content: string): { readonly text: string; readon
   return { text: typed.slice(0, filesAt), attachedFiles };
 }
 
-/** Load persisted CLI input history (capped at 500 entries). */
+/** Load persisted CLI input history (capped at 500 entries), the newest first. */
 export function loadCliHistory(dataDir: string): string[] {
   const histPath = join(dataDir, 'cli-history.json');
-  const raw = readRegularPrivateFile(histPath, 2 * 1024 * 1024);
+  const raw = readRegularPrivateFile(histPath);
   if (raw === null) return [];
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -212,18 +212,56 @@ export function loadCliHistory(dataDir: string): string[] {
   }
 }
 
-/** Persist CLI input history atomically with 0600 permissions (max 500 entries), commands without their secrets. */
+/**
+ * Persist what was typed in this run (the newest first, commands without their secrets) before what is in the CLI input history
+ * already, also from other windows: atomically, with 0600 permissions, max 500 entries.
+ */
 export function saveCliHistory(
   dataDir: string,
-  entries: readonly string[],
+  typed: readonly string[],
   slashMap: ReadonlyMap<string, SlashCommandDef>,
 ): void {
   const histPath = join(dataDir, 'cli-history.json');
-  const sanitized = entries
+  const entries = typed
     .map((line) => redactCommandLineForHistory(line, slashMap))
     .filter((line) => line.trim().length > 0)
+    .concat(loadCliHistory(dataDir))
     .slice(0, MAX_HISTORY_ENTRIES);
-  writePrivateJsonAtomic(histPath, `${JSON.stringify(sanitized, null, 2)}\n`, 'cli history');
+  writePrivateJsonAtomic(histPath, `${JSON.stringify(entries, null, 2)}\n`, 'cli history');
+}
+
+/**
+ * What is typed in one chat window. It is written down right after it was sent: windows that are closed at the same moment would
+ * leave out each other's lines, and one that is ended by force would write nothing.
+ */
+export class TypedHistory {
+  private readonly unsaved: string[] = [];
+
+  constructor(
+    /** All prompts, the newest first. */
+    private readonly lines: string[],
+    private readonly dataDir: string,
+    private readonly slashMap: ReadonlyMap<string, SlashCommandDef>,
+  ) {}
+
+  add(typed: string): void {
+    const line = redactCommandLineForHistory(typed, this.slashMap);
+    if (!line.trim()) return;
+    this.unsaved.unshift(line);
+    this.lines.unshift(line);
+    if (this.lines.length > MAX_HISTORY_ENTRIES) this.lines.length = MAX_HISTORY_ENTRIES;
+    setImmediate(() => this.save());
+  }
+
+  save(): void {
+    if (this.unsaved.length === 0) return;
+    try {
+      saveCliHistory(this.dataDir, this.unsaved, this.slashMap);
+      this.unsaved.length = 0;
+    } catch {
+      // Tried again with the next one, and when the window closes.
+    }
+  }
 }
 
 /**
@@ -235,9 +273,8 @@ export async function copyToClipboard(
   cwd: string,
   options?: { readonly writeTerminal?: ((seq: string) => void) | undefined },
 ): Promise<{ readonly ok: boolean; readonly outcome: CopyOutcome; readonly backend: string }> {
-  const payload = text.slice(0, 256 * 1024);
   const writeTerminal = options?.writeTerminal ?? (process.stdout.isTTY ? (seq: string) => { process.stdout.write(seq); } : undefined);
-  const outcome = await copyToClipboardUnified(payload, { cwd, writeTerminal });
+  const outcome = await copyToClipboardUnified(text, { cwd, writeTerminal });
   return {
     ok: outcome !== 'failed',
     outcome,

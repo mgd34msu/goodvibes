@@ -156,7 +156,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
 
     // Error state must NOT be overwritten by 'off'
     expect(states.map((s) => s.state)).toEqual(['armed', 'error']);
-    expect(states[1]?.detail).toContain('Microphone permission denied');
+    expect(states[1]?.detail).toContain('microphone');
     expect(lockReleased).toBe(true);
   });
 
@@ -226,7 +226,7 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
     rec.onend?.();
 
     expect(states.map((s) => s.state)).toEqual(['armed', 'error']);
-    expect(states[1]?.detail).toContain('repeated restarts');
+    expect(states[1]?.detail).toContain('keeps stopping');
   });
 
   test('handles navigator.locks.request() rejection cleanly and transitions to error state', async () => {

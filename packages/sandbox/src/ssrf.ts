@@ -443,7 +443,7 @@ export async function readBoundedTextStream(resp: Response, maxBytes: number): P
 export class TooLargeError extends Error {}
 
 /** The pieces of a body. When much of it is there already, the thread is free in between. */
-async function* boundedPieces(resp: Response, maxBytes: number, label: string): AsyncGenerator<Uint8Array> {
+export async function* boundedPieces(resp: Response, maxBytes: number, label: string): AsyncGenerator<Uint8Array> {
   if (!resp.body) return;
   const reader = resp.body.getReader();
   const pace = new Pace();

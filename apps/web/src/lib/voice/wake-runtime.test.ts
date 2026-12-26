@@ -2,12 +2,10 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import {
   DEFAULT_WAKE_PHRASES,
   WakeWordController,
-  detectWakeBackend,
   matchWakePhrase,
   normalizeWakeText,
   selectSupportedAudioMimeType,
   setWakeSettingsInStorage,
-  type LocalWakeDetectorAdapter,
   type SpeechRecognitionLike,
   type WakeRuntimeState,
   type WebLocksLike,
@@ -86,15 +84,6 @@ describe('wake-word phrase matcher & audio MIME negotiation', () => {
     expect(matchWakePhrase('hey goodvibesful', ['hey goodvibes']).matched).toBe(false);
     // Bare 'goodvibes' is no longer in DEFAULT_WAKE_PHRASES to prevent conversational false triggers
     expect(matchWakePhrase('I like goodvibes a lot', DEFAULT_WAKE_PHRASES).matched).toBe(false);
-  });
-
-  test('detectWakeBackend prefers local-wasm over browser SpeechRecognition', () => {
-    const adapter: LocalWakeDetectorAdapter = {
-      async start() {},
-      stop() {},
-    };
-    expect(detectWakeBackend(adapter)).toBe('local-wasm');
-    expect(detectWakeBackend(null)).toBe('none');
   });
 });
 
@@ -237,41 +226,6 @@ describe('WakeWordController lifecycle, Web Locks, fatal error preservation, and
 
     expect(states.map((s) => s.state)).toEqual(['armed', 'error']);
     expect(states[1]?.detail).toContain('repeated restarts');
-  });
-
-  test('supports local on-device detector adapter without cloud SpeechRecognition', async () => {
-    const states: WakeRuntimeState[] = [];
-    const transcripts: string[] = [];
-    const holder: { trigger: ((rem?: string) => void) | null } = { trigger: null };
-    let stopped = false;
-
-    const localDetector: LocalWakeDetectorAdapter = {
-      async start(onDetected) {
-        holder.trigger = onDetected;
-      },
-      stop() {
-        stopped = true;
-      },
-    };
-
-    const ctrl = new WakeWordController({
-      phrases: DEFAULT_WAKE_PHRASES,
-      isSecureContext: true,
-      locks: null,
-      speechRecognitionCtor: null,
-      localDetector,
-      onStateChange: (state) => states.push(state),
-      onTranscript: (t) => transcripts.push(t),
-    });
-
-    await ctrl.start();
-    expect(states).toEqual(['armed']);
-    holder.trigger?.('deploy staging');
-    expect(transcripts).toEqual(['deploy staging']);
-
-    ctrl.stop();
-    expect(stopped).toBe(true);
-    expect(states[states.length - 1]).toBe('off');
   });
 
   test('handles navigator.locks.request() rejection cleanly and transitions to error state', async () => {

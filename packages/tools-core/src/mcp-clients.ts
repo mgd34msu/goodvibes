@@ -9,15 +9,20 @@ import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, se
 import {
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
+  IncomingMessage,
   pinnedHttpRequestAnyAddress,
   removeTreeSync,
   resolveSafeServiceDestination,
   signalCommand,
+  SseFrameParser,
   temporaryPath,
   wasConnectionLost,
   wrapContainedCommand,
   type DnsLookupFn,
+  type ParsedSseEvent,
   type ResolvedDestination,
+  type RoomFor,
+  type TooLargeMessage,
 } from '@goodvibes/sandbox';
 import type { CoreToolDefinition, ToolExecutionContext } from './index.ts';
 import {
@@ -75,7 +80,6 @@ import {
   type McpToolExposure,
   type McpToolInfo,
 } from './mcp/app-resources.ts';
-import { IncomingMessage, SseFrameParser, type ParsedSseEvent, type RoomFor, type TooLargeMessage } from './mcp/messages.ts';
 import { readMcpToolResult } from './mcp/tool-result.ts';
 import { describeMcpProgress, paceProgress, type CallProgress } from './mcp/progress.ts';
 import { assertNoUnconsumedSecretRefs } from './secret-ref-store.ts';

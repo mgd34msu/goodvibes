@@ -67,7 +67,7 @@ const MAX_NAME_CHARS = 64;
 const STANDS_FOR_VALUE_RE = /^(?:string|strings|str|text|value|word|name|path|file|filename|stdin|type|option|options|flag|flags|argument|parameter|switch|instead|[A-Z][A-Z_]*(?:PASSWORD|TOKEN|KEY|SECRET)|PASS|PASSWORD|TOKEN|SECRET|KEY|VALUE|STRING)$/;
 
 const BLANK_RE = /(?:[ \t]|\\\r?\n|\\\\\\n)*/y;
-const PLAIN_RE = /[^\s"'\\]+/y;
+const PLAIN_END_RE = /[\s"'\\]/g;
 const COMMAND_END_RE = /[|;]|&(?=[&\s]|$)/y;
 const LIST_STEP_RE = /[ \t\r\n]*,[ \t\r\n]*/y;
 
@@ -84,16 +84,81 @@ interface Word {
   readonly isApart: boolean;
 }
 
+/**
+ * What was read of the commands in a text. Each program on a long line is read to the end of its command, so that the
+ * same words come up for all of them: they are read once, and the time grows with the text and not with its square.
+ */
+class ReadBefore {
+  private readonly found = new Map<string, { readonly from: number; readonly to: number }>();
+  private readonly places = new Map<string, Set<number>>();
+  private readonly wordEnds = new Map<string, Map<number, number>>();
+  private tail = { end: -1, start: -1, over: -1 };
+  /** The last part that was hidden. */
+  hidden = { start: -1, end: -1 };
+
+  constructor(readonly scan: TextScan) {}
+
+  /** The first place from `from` on where `what` stands and `isRight`, or the end of the text. */
+  next(what: string, from: number, kind: string, isRight: (at: number) => boolean): number {
+    const { text } = this.scan;
+    const key = `${kind}${what}`;
+    const last = this.found.get(key);
+    if (last && from >= last.from && from <= last.to) return last.to;
+    let to = text.indexOf(what, from);
+    while (to !== -1 && !isRight(to)) to = text.indexOf(what, to + 1);
+    if (to === -1) to = text.length;
+    this.found.set(key, { from, to });
+    return to;
+  }
+
+  /** Whether words of this kind are read from this place on for the first time. */
+  isNew(kind: string, at: number): boolean {
+    const places = this.places.get(kind) ?? new Set<number>();
+    if (places.has(at)) return false;
+    if (places.size === 0) this.places.set(kind, places);
+    places.add(at);
+    return true;
+  }
+
+  /** Where the words end that were read through these places. */
+  endsOf(kind: string): Map<number, number> {
+    const ends = this.wordEnds.get(kind) ?? new Map<number, number>();
+    if (ends.size === 0) this.wordEnds.set(kind, ends);
+    return ends;
+  }
+
+  /** The signs that end a command or a sentence, at the end of the word up to `end`: where they start, and where the last one stands that ends the command. */
+  tailOf(end: number): { readonly start: number; readonly over: number } {
+    if (this.tail.end === end) return this.tail;
+    const { text } = this.scan;
+    let start = end;
+    let over = -1;
+    while (start > 0 && /[;|&)`,]/.test(text[start - 1]!)) {
+      start -= 1;
+      if (over === -1 && /[;|&]/.test(text[start]!)) over = start;
+    }
+    this.tail = { end, start, over };
+    return this.tail;
+  }
+}
+
 /** Reads the words of a command one after the other. */
 class CommandWords {
   /** The quotes the command itself stands in; one of them ends it. */
   private readonly around: readonly string[];
+  private readonly text: string;
   private at: number;
   private isOver = false;
 
-  constructor(private readonly text: string, scan: TextScan, start: number, from: number) {
+  constructor(private readonly before: ReadBefore, start: number, from: number) {
+    this.text = before.scan.text;
     this.at = from;
-    this.around = ['"', "'", '\\"'].filter((quote) => scan.isInQuotes(quote, start));
+    this.around = ['"', "'", '\\"'].filter((quote) => before.scan.isInQuotes(quote, start));
+  }
+
+  /** Whether an earlier command of this kind was read from here on. */
+  isKnown(kind: string): boolean {
+    return !this.isOver && !this.before.isNew(`${kind} ${this.around.join(' ')}`, this.at);
   }
 
   private endsAround(at: number): string | undefined {
@@ -137,12 +202,20 @@ class CommandWords {
   private readWord(isApart: boolean): Word {
     const { text } = this;
     const from = this.at;
+    const isOption = text[from] === '-';
+    const passed: number[] = [];
+    const ends = this.before.endsOf(`${isOption} ${this.around.join(' ')}`);
     let i = from;
     let wholeQuote: Word | undefined;
     for (;;) {
-      PLAIN_RE.lastIndex = i;
-      if (PLAIN_RE.test(text)) i = PLAIN_RE.lastIndex;
+      i = this.before.scan.next(PLAIN_END_RE, i);
       if (i >= text.length) break;
+      const known = ends.get(i);
+      if (known !== undefined && i !== from) {
+        i = known;
+        break;
+      }
+      passed.push(i);
       const ch = text[i]!;
       if (ch === ' ' || ch === '\t' || this.endsLine(i) || this.endsAround(i) !== undefined) break;
       if (ch === '\\') {
@@ -157,7 +230,7 @@ class CommandWords {
         i += 2;
         continue;
       }
-      if (ch === '"' || (ch === "'" && !(text[from] !== '-' && isLetter(text[i - 1]) && isLetter(text[i + 1])))) {
+      if (ch === '"' || (ch === "'" && (isOption || !isLetter(text[i - 1]) || !isLetter(text[i + 1])))) {
         const close = this.closing(ch, i + 1);
         if (i === from) wholeQuote = { start: i + 1, end: close, isApart };
         i = Math.min(text.length, close + 1);
@@ -166,31 +239,39 @@ class CommandWords {
       i += 1;
     }
     this.at = Math.min(i, text.length);
+    for (const place of passed) ends.set(place, this.at);
     if (wholeQuote !== undefined && this.at <= wholeQuote.end + 2) return wholeQuote;
-    let end = this.at;
-    while (end > from + 1 && /[;|&)`,]/.test(text[end - 1]!)) {
-      if (/[;|&]/.test(text[end - 1]!)) this.isOver = true;
-      end -= 1;
-    }
+    const tail = this.before.tailOf(this.at);
+    const end = Math.max(tail.start, Math.min(from + 1, this.at));
+    if (tail.over >= end) this.isOver = true;
     return { start: from, end, isApart };
   }
 
   /** Where the quote closes, or the end of the text. */
   private closing(quote: string, from: number): number {
     const { text } = this;
-    for (let at = text.indexOf(quote, from); at !== -1; at = text.indexOf(quote, at + 1)) {
+    // The shell knows no sign that keeps a single quote from closing
+    const isPlain = quote === "'" && this.around.length === 0;
+    return this.before.next(quote, from, isPlain ? 'plain' : 'closing', (at) => {
       let backslashes = 0;
-      while (text[at - 1 - backslashes] === '\\') backslashes += 1;
-      if (backslashes % 2 === 0 || (quote === "'" && this.around.length === 0)) return at;
-    }
-    return text.length;
+      while (!isPlain && text[at - 1 - backslashes] === '\\') backslashes += 1;
+      return backslashes % 2 === 0;
+    });
   }
 }
 
-function hide(text: string, start: number, end: number, outSpans: RedactionSpan[]): void {
-  const content = text.slice(start, end);
-  if (/^["']?\[REDACTED/.test(content) || /^[-"'\\]*$/.test(content) || isEmptyContent(content.replace(/^\\?["']|\\?["']$/g, ''))) return;
+function hide(before: ReadBefore, start: number, end: number, outSpans: RedactionSpan[]): void {
+  if (start >= before.hidden.start && end <= before.hidden.end) return;
+  const content = before.scan.text.slice(start, end);
+  if (/^["']?\[REDACTED/.test(content) || /^[-"'\\]*$/.test(content) || isEmptyContent(withoutQuotes(content))) return;
   outSpans.push({ start, end, replacement: '[REDACTED]', priority: 60 });
+  before.hidden = { start, end };
+}
+
+function withoutQuotes(content: string): string {
+  const start = /^\\?["']/.exec(content)?.[0].length ?? 0;
+  const end = /["']$/.test(content.slice(-1)) ? content.length - (content.at(-2) === '\\' ? 2 : 1) : content.length;
+  return content.slice(start, Math.max(start, end));
 }
 
 /** The value of `option`: behind it in the same word, or `next` for the word after it. */
@@ -202,13 +283,16 @@ function valueOf(word: string, option: string): number | 'next' | undefined {
 }
 
 /** Hides the passwords in the command of the program whose name stands from `start` to `end`. */
-function readCommand(scan: TextScan, all: readonly PasswordOptions[], start: number, end: number, outSpans: RedactionSpan[]): void {
-  const { text } = scan;
-  const words = new CommandWords(text, scan, start, text.startsWith('.exe', end) ? end + 4 : end);
+function readCommand(before: ReadBefore, all: readonly PasswordOptions[], start: number, end: number, outSpans: RedactionSpan[]): void {
+  const { text } = before.scan;
+  const words = new CommandWords(before, start, text.startsWith('.exe', end) ? end + 4 : end);
+  const kind = all.map((options) => PASSWORD_OPTIONS.indexOf(options)).join(' ');
   let active: readonly PasswordOptions[] = all.filter((options) => options.after === undefined);
-  for (let word = words.next(); word !== undefined; word = words.next()) {
+  while (!words.isKnown(`${kind} ${active.length}`)) {
+    const word = words.next();
+    if (word === undefined) return;
     const written = text.slice(word.start, Math.min(word.end, word.start + 80));
-    // Another program is looked at on its own, so that no text is read twice
+    // Another program is looked at on its own
     if (OPTIONS_BY_PROGRAM.has(written)) return;
     if (all.some((options) => options.after === written)) active = all;
     if (!written.startsWith('-') && !active.some(({ given }) => given?.includes(written))) continue;
@@ -222,10 +306,10 @@ function readCommand(scan: TextScan, all: readonly PasswordOptions[], start: num
         if (value === 'next') following ??= words.next();
         const held = value === 'next' ? following : { start: word.start + value, end: word.end };
         if (held === undefined) continue;
-        if (!login.includes(option)) hide(text, held.start, held.end, outSpans);
+        if (!login.includes(option)) hide(before, held.start, held.end, outSpans);
         else {
-          const at = text.slice(held.start, held.end).indexOf(between);
-          if (at !== -1) hide(text, held.start + at + between.length, held.end, outSpans);
+          const at = before.next(between, held.start, 'between', () => true);
+          if (at + between.length <= held.end) hide(before, at + between.length, held.end, outSpans);
         }
       }
     }
@@ -233,24 +317,31 @@ function readCommand(scan: TextScan, all: readonly PasswordOptions[], start: num
   }
 }
 
-function collectProgramSpans(scan: TextScan, outSpans: RedactionSpan[]): void {
-  const { text } = scan;
+function collectProgramSpans(before: ReadBefore, outSpans: RedactionSpan[]): void {
+  const { text } = before.scan;
   let from = 0;
   OPTION_RE.lastIndex = 0;
+  let word: RegExpExecArray | null | undefined;
   for (let option = OPTION_RE.exec(text); option !== null; option = OPTION_RE.exec(text)) {
-    PROGRAM_RE.lastIndex = Math.max(from, option.index - MAX_OPTION_CHARS);
-    for (let word = PROGRAM_RE.exec(text); word !== null && word.index < option.index; word = PROGRAM_RE.exec(text)) {
+    from = Math.max(from, option.index - MAX_OPTION_CHARS);
+    if (word === undefined || (word !== null && word.index < from)) {
+      PROGRAM_RE.lastIndex = from;
+      word = PROGRAM_RE.exec(text);
+    }
+    if (word === null) return;
+    for (; word !== null && word.index < option.index; word = PROGRAM_RE.exec(text)) {
       const end = word.index + word[0].length;
       // `"cd /srv\nmysql -psecret"` in JSON
       const start = text[word.index - 1] === '\\' && /^[nrt]/.test(word[0]) ? word.index + 1 : word.index;
       const options = OPTIONS_BY_PROGRAM.get(text.slice(start, end));
-      if (options !== undefined && !/[.@-]/.test(text[start - 1] ?? '')) readCommand(scan, options, start, end, outSpans);
+      if (options !== undefined && !/[.@-]/.test(text[start - 1] ?? '')) readCommand(before, options, start, end, outSpans);
     }
     from = option.index;
   }
 }
 
-function collectNamedOptionSpans(scan: TextScan, outSpans: RedactionSpan[]): void {
+function collectNamedOptionSpans(before: ReadBefore, outSpans: RedactionSpan[]): void {
+  const { scan } = before;
   const { text } = scan;
   NAMED_OPTION_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -263,8 +354,7 @@ function collectNamedOptionSpans(scan: TextScan, outSpans: RedactionSpan[]): voi
     const name = text.slice(start + dashes, nameEnd);
     const strength = nameStrength(name);
     if (strength === undefined) continue;
-    const words = new CommandWords(text, scan, start, nameEnd);
-    const word = words.next();
+    const word = new CommandWords(before, start, nameEnd).next();
     if (word === undefined || word.end <= word.start) continue;
     const content = text.slice(word.start, word.end);
     // `unknown options "--password", "--host"`
@@ -279,11 +369,12 @@ function collectNamedOptionSpans(scan: TextScan, outSpans: RedactionSpan[]): voi
     }
     const site = { text, scan, name, nameStart: start + dashes, delimiter: '=', tight: true } as const;
     if (!isQuoted && isReference(site, word.start, word.end)) continue;
-    if (isSecretContent(strength, name, content)) hide(text, word.start, word.end, outSpans);
+    if (isSecretContent(strength, name, content)) hide(before, word.start, word.end, outSpans);
   }
 }
 
 export function collectCommandSpans(scan: TextScan, outSpans: RedactionSpan[]): void {
-  collectProgramSpans(scan, outSpans);
-  collectNamedOptionSpans(scan, outSpans);
+  const before = new ReadBefore(scan);
+  collectProgramSpans(before, outSpans);
+  collectNamedOptionSpans(before, outSpans);
 }

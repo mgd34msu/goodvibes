@@ -2,8 +2,8 @@ import type { Database } from 'bun:sqlite';
 import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
-import { removeTreeSync, writeFileAtomic } from '@goodvibes/sandbox';
-import { DatabaseBackup, isRegularNonSymlinkFile, type DatabaseBackupMeta } from './database-backup.ts';
+import { canCloneIn, removeTreeSync, writeFileAtomic } from '@goodvibes/sandbox';
+import { copyNeeds, DatabaseBackup, isRegularNonSymlinkFile, type DatabaseBackupMeta } from './database-backup.ts';
 import { keptDatabaseSince, whatIsKept, type PutBack } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
 import {
@@ -94,6 +94,8 @@ export interface FailedVersion {
   readonly reason: string;
   /** The version that has stayed or come back. */
   readonly stayed?: string | undefined;
+  /** Only for want of space, so it may be installed again. */
+  readonly needsRoom?: boolean | undefined;
 }
 
 /** Why a version that is in place has to go. */
@@ -102,6 +104,8 @@ export interface UndoReason {
   readonly message: string;
   /** What is wrong with the version. */
   readonly reason: string;
+  /** Nothing is. There was only too little space for its first start. */
+  readonly needsRoom?: boolean | undefined;
 }
 
 export function updateDone(from: string, to: string, at: number): BootReceipt {
@@ -410,32 +414,36 @@ export class BootRollbackCoordinator {
     try {
       if (!this.mainBackup) return 0;
       const { path } = this.mainBackup.database;
-      const { dev, size } = statSync(path);
-      return dev === statSync(folder).dev ? size + (statSync(`${path}-wal`, { throwIfNoEntry: false })?.size ?? 0) : 0;
+      if (statSync(path).dev !== statSync(folder).dev) return 0;
+      // The database itself can be one of the files that take space all the same. The last start has noticed it then.
+      const hasMissedIt = this.getReceipts().findLast(({ failed }) => failed)?.failed?.needsRoom === true;
+      return !hasMissedIt && canCloneIn(dirname(path)) ? 0 : copyNeeds(path);
     } catch {
       return 0;
     }
   }
 
   /**
-   * Create a consistent pre-migration SQLite snapshot (`VACUUM INTO`) BEFORE opening `EventSink`
+   * Create a consistent pre-migration copy of the SQLite database BEFORE opening `EventSink`
    * and running schema migrations when upgrading versions or when pending schema migrations exist.
    * Never overwrites an existing pre-upgrade backup already taken for the same target `currentVersion`
    * so crash-loop attempts #2/#3 preserve the original pre-migration database intact.
    * The databases beside it are only copied when this version changes how they are laid out. Says whether the main one was copied.
    */
-  ensurePreMigrationDbBackup(opts?: {
+  async ensurePreMigrationDbBackup(opts?: {
     readonly coreLatestVersion?: number | undefined;
     readonly daemonLatestVersion?: number | undefined;
     /** Also when nothing seems to change: this start may be undone. */
     readonly always?: boolean | undefined;
-  }): boolean {
+    /** Carries out what takes a while because all of the main database has to be written. */
+    readonly whileWriting?: ((write: () => Promise<void>) => Promise<void>) | undefined;
+  }): Promise<boolean> {
     const marker = this.readMarker();
     const fromCandidate = marker.lastStartedVersion ?? marker.previousVersion;
     const versionUpgraded =
       fromCandidate !== undefined
       && normalizeVersion(fromCandidate) !== normalizeVersion(this.currentVersion);
-    const copy = (backup: DatabaseBackup, isNeeded: (db: Database) => boolean): boolean => {
+    const copy = async (backup: DatabaseBackup, isNeeded: (db: Database) => boolean, whileWriting?: Parameters<DatabaseBackup['make']>[2]): Promise<boolean> => {
       if (!opts?.always && backup.meta()?.toVersion === normalizeVersion(this.currentVersion)) return false;
       const meta = (): DatabaseBackupMeta => ({
         fromVersion: normalizeVersion(fromCandidate ?? marker.version),
@@ -446,12 +454,12 @@ export class BootRollbackCoordinator {
         if (!isNeeded(db)) return false;
         assertParentDirCustody(backup.database.path);
         return true;
-      });
+      }, whileWriting);
     };
 
     for (const backup of this.otherBackups) {
       try {
-        copy(backup, (db) => backup.database.structureOf(db) === 'older');
+        await copy(backup, (db) => backup.database.structureOf(db) === 'older');
       } catch (err) {
         // The version before makes an empty one then, and takes over what it has a place for.
         console.warn(`[goodvibes-daemon] ${backup.database.path} could not be copied before the update: ${err instanceof Error ? err.message : String(err)}`);
@@ -464,7 +472,7 @@ export class BootRollbackCoordinator {
       const latest = [['core', opts?.coreLatestVersion], ['daemon', opts?.daemonLatestVersion]] as const;
       return latest.some(([namespace, version]) => version !== undefined && (!hasMigrationsTable
         || (db.query<{ v: number | null }, [string]>('SELECT MAX(version) AS v FROM schema_migrations WHERE namespace = ?').get(namespace)?.v ?? 0) < version));
-    });
+    }, opts?.whileWriting);
   }
 
   readMarker(): LifecycleMarker {
@@ -619,8 +627,8 @@ export class BootRollbackCoordinator {
    * Has the next start go back from this version, before it opens the database. A start that has had it open cannot:
    * SQLite keeps a connection until every statement made on it is collected.
    */
-  noteUndo({ message, reason }: UndoReason): void {
-    this.writeMarker({ ...this.readMarker(), undoNext: { version: this.currentVersion, message, reason } });
+  noteUndo({ message, reason, needsRoom }: UndoReason): void {
+    this.writeMarker({ ...this.readMarker(), undoNext: { version: this.currentVersion, message, reason, needsRoom } });
   }
 
   /** Why the last start of this version wanted it gone. */
@@ -743,7 +751,7 @@ export class BootRollbackCoordinator {
   }
 
   /** Puts the databases back, and writes down what is left to do and what the user is told then. */
-  private beginUndo(prev: LifecycleMarker, { restorable, previousVersion }: KeptPrograms, { message, reason }: UndoReason): BegunUndo {
+  private beginUndo(prev: LifecycleMarker, { restorable, previousVersion }: KeptPrograms, { message, reason, needsRoom }: UndoReason): BegunUndo {
     const backups = this.backupsOf(previousVersion, this.currentVersion);
     for (const path of restorable.map((target) => target.path)) assertCanBeExchanged(path, `${path}.previous`);
     for (const { backup } of backups) assertCanBeExchanged(backup.database.path, backup.path);
@@ -757,8 +765,9 @@ export class BootRollbackCoordinator {
       at,
       kind: 'rollback',
       message: databases.length > 0 ? `${told} ${whatIsKept(databases, to)}` : told,
-      failed: { version: this.currentVersion, reason, stayed: previousVersion },
+      failed: { version: this.currentVersion, reason, stayed: previousVersion, needsRoom },
     };
+    const rejectedVersion = needsRoom ? prev.rejectedVersion : this.currentVersion;
     const places = placesToExchange(restorable);
     for (const path of places) removeTreeSync(asideOf(path));
     const undoNext: BegunUndo = {
@@ -779,7 +788,7 @@ export class BootRollbackCoordinator {
       ...(restorable.some(({ path }) => existsSync(path)) ? { previousVersion: normalizeVersion(this.currentVersion) } : {}),
       failedStartTimestamps: [],
       autoRollbackAt: at,
-      rejectedVersion: this.currentVersion,
+      ...(rejectedVersion !== undefined ? { rejectedVersion } : {}),
       undoNext,
       receipts: [...prev.receipts.slice(-19), receipt],
     });
@@ -1023,10 +1032,10 @@ export class BootRollbackCoordinator {
     return length >= this.threshold ? length : undefined;
   }
 
-  /** A Git checkout went back from this version. It is not installed again. */
-  rejectCheckout(label: string): void {
+  /** A Git checkout went back to the version before. `rejected` is not installed again. */
+  noteCheckoutBack(rejected: string | undefined): void {
     const { undoNext: _done, ...rest } = this.readMarker();
-    this.writeMarker({ ...rest, failedStartTimestamps: [], rejectedVersion: label });
+    this.writeMarker({ ...rest, failedStartTimestamps: [], ...(rejected !== undefined ? { rejectedVersion: rejected } : {}) });
   }
 
   /**

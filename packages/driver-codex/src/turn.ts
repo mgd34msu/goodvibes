@@ -15,8 +15,6 @@ import { record, words, type Fields } from './fields.ts';
 import { codexItemLabel, codexItemOutcome, codexItemOutput, isCodexWorkItem } from './tool-display.ts';
 import { isCodexLimitError, type CodexAccountLimits } from './usage-limits.ts';
 
-const MAX_REPLY_CHARS = 4 * 1024 * 1024;
-
 const needsSignIn = (error: Fields | undefined): boolean => error?.['codexErrorInfo'] === 'unauthorized';
 
 /** With its reply, stopped by the user, or with an error. */
@@ -105,7 +103,7 @@ export class CodexTurn {
         if (typeof said !== 'string' || !said) return;
         const delta = this.isSeparatorDue ? `\n\n${said}` : said;
         this.isSeparatorDue = false;
-        this.content += delta.slice(0, MAX_REPLY_CHARS - this.content.length);
+        this.content += delta;
         this.tell((callbacks) => { callbacks.onDelta(delta); });
         return;
       }

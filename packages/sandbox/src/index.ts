@@ -39,7 +39,9 @@ export {
   writeFileAtomic,
 } from './fs-safety.ts';
 export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
+export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';
+export { canCloneIn, cloneFile } from './clone-file.ts';
 export { freeSpaceIn, liesInMemory, sizeText } from './free-space.ts';
 export {
   commitHomeReplacement,
@@ -126,7 +128,7 @@ export {
   type LinuxCgroupWrapResult,
   type WrapWithLinuxCgroupOptions,
 } from './linux-cgroup.ts';
-export { discardFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder, temporaryFolderOf, temporaryPath } from './session-folder.ts';
+export { discardFolder, madeSessionFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder, temporaryFolderOf, temporaryPath } from './session-folder.ts';
 export {
   resolveShellCommandArgv,
   type ResolveShellCommandOptions,
@@ -164,7 +166,17 @@ export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, q
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { Pace, rest, STEP_MS } from './pace.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
-export { LongOutput, newLinesIn, wholeCharacters, type OutputPlace, type WholeOutput } from './long-output.ts';
+export {
+  hasRoom,
+  IncomingMessage,
+  KeptInMemory,
+  readFittingText,
+  SseFrameParser,
+  type ParsedSseEvent,
+  type RoomFor,
+  type TooLargeMessage,
+} from './messages.ts';
+export { JoinedOutput, LongOutput, newLinesIn, wholeCharacters, type OutputPlace, type WholeOutput } from './long-output.ts';
 export {
   endCommand,
   launchDetachedCommand,

@@ -7,6 +7,7 @@ import {
   type DesktopHostProfile,
   type DesktopHostsStore,
 } from './desktop-bridge.ts';
+import { blobAsBase64 } from './safe-browser.ts';
 
 export interface DesktopInfo {
   readonly version: string;
@@ -236,6 +237,22 @@ export async function transcribeDesktopSpeech(
 /** Ends the recording. What was said is the result of the `transcribeDesktopSpeech` call that began it. */
 export async function endDesktopSpeech(): Promise<void> {
   await invokeTauri<void>('end_desktop_speech');
+}
+
+/** So much of a file goes to the desktop app at once. */
+const FILE_PIECE_BYTES = 1_500_000;
+
+/** Puts a file into the Downloads folder and returns where it is. */
+export async function saveWithDesktopApp(name: string, content: Blob): Promise<string> {
+  let file: number | undefined;
+  for (let start = 0; ; start += FILE_PIECE_BYTES) {
+    const isLast = start + FILE_PIECE_BYTES >= content.size;
+    const piece = await blobAsBase64(content.slice(start, start + FILE_PIECE_BYTES), name);
+    const saved = await invokeTauri<{ file: number; path: string | null }>('save_file_piece', { file, name, piece, isLast });
+    if (saved?.path) return saved.path;
+    if (!saved || isLast) throw new Error(`"${name}" could not be saved`);
+    file = saved.file;
+  }
 }
 
 export async function revealInFileManager(path: string, workspaceRoot: string): Promise<boolean> {

@@ -168,22 +168,27 @@ function mapRpcMcpServerEntry(
   };
 }
 
-export async function callAutoEnableRpc<T>(
+export function callAutoEnableRpc<T>(
   tui: TuiSessionState,
   moduleId: string,
   method: string,
   params: Record<string, unknown>,
 ): Promise<T> {
+  return withModule(tui, moduleId, () => tui.client.call<T>(method, params));
+}
+
+/** Asks a module, and turns it on first when it is off. */
+export async function withModule<T>(tui: TuiSessionState, moduleId: string, ask: () => Promise<T>): Promise<T> {
   if (tui.deps.sshActive) {
     throw new Error(`Module "${moduleId}" is disabled while --ssh remote-only isolation is active.`);
   }
   try {
-    return await tui.client.call<T>(method, params);
+    return await ask();
   } catch (err) {
     const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
     if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
       await tui.client.call('modules.setEnabled', { moduleId, enabled: true });
-      return tui.client.call<T>(method, params);
+      return ask();
     }
     throw err;
   }

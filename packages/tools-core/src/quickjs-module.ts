@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { inBackground } from '@goodvibes/sandbox/in-thread';
 import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync';
 import quickjsWasmPath from '@jitl/quickjs-wasmfile-release-sync/wasm' with { type: 'file' };
 import {
@@ -11,13 +12,13 @@ let compiledWasmPromise: Promise<WebAssembly.Module> | undefined;
 
 async function getCompiledQuickJsWasmModule(): Promise<WebAssembly.Module> {
   if (!compiledWasmPromise) {
-    compiledWasmPromise = (async () => {
+    compiledWasmPromise = inBackground(async () => {
       const bytes =
         typeof Bun !== 'undefined'
           ? await Bun.file(quickjsWasmPath).arrayBuffer()
           : readFileSync(quickjsWasmPath);
       return WebAssembly.compile(bytes);
-    })().catch((err) => {
+    }).catch((err) => {
       compiledWasmPromise = undefined;
       throw err;
     });

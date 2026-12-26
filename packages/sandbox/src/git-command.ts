@@ -1,7 +1,9 @@
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { BY_NAME, REPORTS, type GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
+import { moveEntry } from './move-entry.ts';
+import { openForOwner, OWNER } from './rights.ts';
 import { coreSetting } from './worktree-git.ts';
 
 /**
@@ -78,6 +80,8 @@ export class GitFolderCopy {
   readonly hooks: string;
   /** Whether there are hooks in another folder, which the settings name. */
   hasHooksElsewhere = false;
+  /** Whether everything that Git has made in it is in the real folder. */
+  isSaved = false;
   private hasMadeWorktrees = false;
 
   /** `never`: names in the real folder that a command must not make or change. */
@@ -122,9 +126,36 @@ export class GitFolderCopy {
     return true;
   }
 
-  /** Once the command has ended. What it has set is saved by `settings`. */
+  /**
+   * Once the command has ended: moves what Git has made beside the links to the real folder. Each thing goes as it is, with
+   * one step, so that something the command has left running can't make it go anywhere else. What it has set is saved by
+   * `settings`.
+   */
   finish(): readonly string[] {
-    const notes = carryOver(this.folder, this.real, this.never);
+    const notes: string[] = [];
+    openForOwner(this.folder, OWNER);
+    const names = readdirSync(this.folder);
+    // The history is complete now, so the list of where it was cut off is gone.
+    const shallow = join(this.real, 'shallow');
+    if (names.includes('packed-refs') && !names.includes('shallow') && lstatOrNull(shallow)?.isFile()) rmSync(shallow, { force: true });
+    this.isSaved = true;
+    for (const name of names) {
+      const path = join(this.folder, name);
+      const st = lstatOrNull(path);
+      if (name === 'config' || name.endsWith('.lock') || !(st?.isFile() || st?.isDirectory())) continue;
+      const place = join(this.real, name);
+      if (this.never.includes(name)) {
+        notes.push(`${place} is protected and was not saved.`);
+        continue;
+      }
+      if (lstatOrNull(place)) continue;
+      try {
+        moveEntry(path, this.real, name, st);
+      } catch (err) {
+        this.isSaved = false;
+        notes.push(`${place} could not be written (${err instanceof Error ? err.message : String(err)}). It is kept in ${path}, and moved at the next start of GoodVibes.`);
+      }
+    }
     if (this.hasMadeWorktrees) {
       try {
         rmdirSync(join(this.real, 'worktrees'));
@@ -135,51 +166,17 @@ export class GitFolderCopy {
     return notes;
   }
 
-  /** Before `GitSettingsCopy.finishAbandoned`, which removes the folders. */
-  static carryOverAbandoned(dir: string): readonly string[] {
-    return readdirSync(dir).flatMap((name) => {
-      const [, folder] = /^(git-\d+)\.never$/.exec(name) ?? [];
-      if (!folder) return [];
+  /** The ones of these copies that a command of a GoodVibes that is no longer running had. */
+  static leftIn(copies: readonly GitSettingsCopy[]): readonly GitFolderCopy[] {
+    return copies.flatMap((copy) => {
       try {
-        const settings = readFileSync(join(dir, `${folder}.of`), 'utf8');
-        return carryOver(join(dir, folder), resolve(settings, '..'), readFileSync(join(dir, name), 'utf8').split('\n'));
+        return [new GitFolderCopy(copy, dirname(copy.file), readFileSync(`${copy.folder}.never`, 'utf8').split('\n'))];
       } catch {
+        // It was shown the settings alone.
         return [];
       }
     });
   }
-}
-
-/**
- * Moves what Git has made beside the links to the real folder. Each thing goes as it is, with one step: something the
- * command has left running can't make it go anywhere else, because it can't take that folder away.
- */
-function carryOver(folder: string, real: string, never: readonly string[]): readonly string[] {
-  const notes: string[] = [];
-  let names: string[] = [];
-  try {
-    names = readdirSync(folder);
-  } catch {
-    return [];
-  }
-  // The history is complete now, so the list of where it was cut off is gone.
-  if (names.includes('packed-refs') && !names.includes('shallow') && lstatOrNull(join(real, 'shallow'))?.isFile()) rmSync(join(real, 'shallow'), { force: true });
-  for (const name of names) {
-    const path = join(folder, name);
-    if (name === 'config' || name.endsWith('.lock') || lstatOrNull(path)?.isSymbolicLink() !== false) continue;
-    const place = join(real, name);
-    if (never.includes(name)) {
-      notes.push(`${place} is protected and was not saved.`);
-      continue;
-    }
-    if (lstatOrNull(place)) continue;
-    try {
-      renameSync(path, place);
-    } catch (err) {
-      notes.push(`${place} could not be written (${err instanceof Error ? err.message : String(err)}).`);
-    }
-  }
-  return notes;
 }
 
 /**

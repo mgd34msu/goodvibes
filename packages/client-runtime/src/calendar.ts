@@ -1,0 +1,365 @@
+/** The calendar as the apps show it: when events are, loading them, and what a person writes about one. */
+import { NO_TOKENS, signInWith, tokensProblem, type AccountTokens } from './account-tokens.ts';
+import type { GoodVibesClient } from './client.ts';
+
+/** The dates of an event as the calendar gives them. An all-day event runs from 00:00:00Z of its first date to 23:59:59Z of its last. */
+export interface EventDates {
+  readonly startIso: string;
+  readonly endIso: string;
+  readonly allDay?: boolean | undefined;
+}
+
+export interface CalendarEvent extends EventDates {
+  readonly id: string;
+  readonly title: string;
+  readonly cancelled?: boolean | undefined;
+  readonly rrule?: string | undefined;
+  readonly rdates?: readonly string[] | undefined;
+  readonly recurrenceId?: string | undefined;
+  readonly seriesUid?: string | undefined;
+  readonly location?: string | undefined;
+  readonly notes?: string | undefined;
+  readonly accountId?: string | undefined;
+  /** The other calendar the event is kept in: only there can it be changed. */
+  readonly keptIn?: string | undefined;
+  readonly attendees?: ReadonlyArray<{
+    readonly email: string;
+    readonly name?: string | undefined;
+    readonly status: 'ACCEPTED' | 'DECLINED' | 'TENTATIVE' | 'NEEDS-ACTION';
+  }> | undefined;
+}
+
+/** What a person writes about an event. The times are on this device's clock, as "2027-03-08T09:00"; an all-day event has only their dates. */
+export interface EventDraft {
+  readonly title: string;
+  readonly allDay: boolean;
+  readonly start: string;
+  readonly end: string;
+  readonly location: string;
+  readonly notes: string;
+}
+
+const EVENTS_PER_CALL = 2_000;
+const MOST_EVENTS_PER_CALL = 5_000;
+/** One call can carry 2 MB, and a character can take three bytes. */
+const CHARS_PER_CALL = 500_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+
+/** The time zone this device is in. */
+export function deviceTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone;
+}
+
+/** A moment as the date and time on this device's clock, without a zone, which is what a `datetime-local` field wants. */
+export function localDateTimeInput(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number, digits = 2): string => String(n).padStart(digits, '0');
+  return `${pad(d.getFullYear(), 4)}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** From when to when an event is, for the reader: on this device's clock, or the dates of an all-day event, which no clock moves. */
+export function eventWhen({ startIso, endIso, allDay }: EventDates): string {
+  const range = (format: Intl.DateTimeFormatOptions): string =>
+    new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', ...format }).formatRange(Date.parse(startIso), Math.max(Date.parse(startIso), Date.parse(endIso)));
+  return allDay ? `${range({ timeZone: 'UTC' })}, all day` : range({ timeStyle: 'short' });
+}
+
+/** The days of a month (0 to 11) an event is marked on: the day it starts, and every day it lasts when it is all day. */
+export function eventDaysInMonth(ev: EventDates, year: number, month: number): number[] {
+  if (!ev.allDay) {
+    const start = new Date(ev.startIso);
+    return start.getFullYear() === year && start.getMonth() === month ? [start.getDate()] : [];
+  }
+  const lastMs = Math.min(Date.parse(ev.endIso), Date.UTC(year, month + 1, 0));
+  const days: number[] = [];
+  for (let ms = Math.max(Date.parse(ev.startIso), Date.UTC(year, month, 1)); ms <= lastMs; ms += DAY_MS) {
+    days.push(new Date(ms).getUTCDate());
+  }
+  return days;
+}
+
+/** Whether an event is one date of several. */
+export function eventRepeats({ rrule, rdates, recurrenceId, seriesUid }: CalendarEvent): boolean {
+  return Boolean(rrule || rdates?.length || recurrenceId || seriesUid);
+}
+
+/** What an invitation is answered with, and what each answer is called. */
+export const EVENT_ANSWERS = [['ACCEPTED', 'Accept'], ['TENTATIVE', 'Maybe'], ['DECLINED', 'Decline']] as const;
+export type EventAnswer = (typeof EVENT_ANSWERS)[number][0];
+
+const ANSWER_TEXTS: Readonly<Record<EventAnswer | 'NEEDS-ACTION', string>> = {
+  ACCEPTED: 'accepted', TENTATIVE: 'maybe', DECLINED: 'declined', 'NEEDS-ACTION': 'no answer yet',
+};
+
+/** Who is invited to an event and what each has answered, one line for each. */
+export function invitedLines({ attendees = [] }: CalendarEvent): string[] {
+  return attendees.map(({ name, email, status }) => `${name && name !== email ? `${name} (${email})` : email}: ${ANSWER_TEXTS[status]}`);
+}
+
+/** The address an invitation is answered with: one of the person's own, before all others one that is invited. */
+export function answeringAddress(ev: CalendarEvent, accounts: ReadonlyArray<Pick<CalendarAccount, 'id' | 'emailOrUser'>>, ownerEmail = ''): string {
+  const own = [
+    ...accounts.filter(({ id }) => id === ev.accountId),
+    ...accounts.filter(({ id }) => id !== ev.accountId),
+    { emailOrUser: ownerEmail },
+  ].map(({ emailOrUser }) => emailOrUser.trim()).filter(Boolean);
+  const invited = ev.attendees?.map(({ email }) => email.trim()) ?? [];
+  return own.find((address) => invited.some((email) => email.toLowerCase() === address.toLowerCase())) ?? own[0] ?? invited[0] ?? '';
+}
+
+/** What someone has answered to an invitation. */
+export function answerOf({ attendees }: CalendarEvent, address: string): EventAnswer | 'NEEDS-ACTION' | undefined {
+  return attendees?.find(({ email }) => email.toLowerCase() === address.toLowerCase())?.status;
+}
+
+export async function answerInvitation(client: GoodVibesClient, { id }: CalendarEvent, address: string, status: EventAnswer): Promise<void> {
+  await client.call('calendar.rsvp', { eventId: id, attendeeEmail: address, status });
+}
+
+/** Deletes an event; of one that repeats this date or the whole series. False when it was gone already. */
+export async function deleteEvent(client: GoodVibesClient, { id }: CalendarEvent, scope?: 'date' | 'series'): Promise<boolean> {
+  const { deleted } = await client.call<{ deleted?: boolean }>('calendar.delete', { id, ...(scope ? { scope } : {}) });
+  return deleted !== false;
+}
+
+export const CALENDAR_PROVIDERS = { 'google-oauth': 'Google Calendar', 'msgraph-oauth': 'Outlook / Microsoft 365', caldav: 'CalDAV' } as const;
+
+/** How it stands with the events of another calendar. */
+export interface CalendarSyncState {
+  /** When it was last seen to be in step. */
+  readonly lastSyncedAt?: number | undefined;
+  /** Why its events don't come at the moment. */
+  readonly problem?: string | undefined;
+}
+
+/** Another calendar that is connected, whose events are taken over. */
+export interface CalendarAccount extends CalendarSyncState {
+  readonly id: string;
+  readonly label: string;
+  readonly provider: keyof typeof CALENDAR_PROVIDERS;
+  readonly emailOrUser: string;
+  readonly caldavUrl?: string | undefined;
+}
+
+/** A calendar published under an address that is followed. */
+export interface CalendarFeed extends CalendarSyncState {
+  readonly id: string;
+  readonly label: string;
+  readonly maskedUrl: string;
+}
+
+/** A calendar the service is signed in to by its settings, without a connected account. */
+export interface CalendarWithoutAccount extends CalendarSyncState {
+  readonly provider: 'google-oauth' | 'caldav';
+}
+
+export interface Calendars {
+  readonly accounts: readonly CalendarAccount[];
+  readonly withoutAccount: readonly CalendarWithoutAccount[];
+  readonly feeds: readonly CalendarFeed[];
+}
+
+export async function loadCalendars(client: Pick<GoodVibesClient, 'call'>): Promise<Calendars> {
+  const [{ accounts = [], withoutAccount = [] }, { subscriptions = [] }] = await Promise.all([
+    client.call<Partial<Pick<Calendars, 'accounts' | 'withoutAccount'>>>('calendar.accounts.list', {}),
+    client.call<{ subscriptions?: CalendarFeed[] }>('calendar.subscriptions.list', {}),
+  ]);
+  return { accounts, withoutAccount, feeds: subscriptions };
+}
+
+/** How it stands with the events of another calendar, in words. */
+export function calendarSyncText({ lastSyncedAt, problem }: CalendarSyncState): string {
+  if (lastSyncedAt === undefined) return problem ?? 'Its events have not arrived yet';
+  if (problem === undefined) return 'Kept up to date';
+  return `${problem} · Last up to date ${new Date(lastSyncedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}`;
+}
+
+/** What a person fills in to connect another calendar. */
+export interface CalendarAccountDraft {
+  readonly label: string;
+  readonly provider: CalendarAccount['provider'];
+  readonly user: string;
+  readonly url: string;
+  readonly password: string;
+  readonly tokens: AccountTokens;
+}
+
+export const EMPTY_CALENDAR_ACCOUNT: CalendarAccountDraft = { label: '', provider: 'google-oauth', user: '', url: '', password: '', tokens: NO_TOKENS };
+
+/** Signing in again to a calendar that is connected: only the secrets are missing. */
+export const calendarAccountAgain = ({ label, provider, emailOrUser, caldavUrl = '' }: CalendarAccount): CalendarAccountDraft => ({
+  ...EMPTY_CALENDAR_ACCOUNT, label, provider, user: emailOrUser, url: caldavUrl,
+});
+
+/** What keeps a calendar from being connected. */
+export function calendarAccountProblem({ label, provider, user, url, tokens }: CalendarAccountDraft): string | undefined {
+  if (!label.trim()) return 'Enter a name for it';
+  if (!user.trim()) return 'Enter your email address or user name there';
+  if (provider !== 'caldav') return tokensProblem(tokens);
+  return url.trim() ? undefined : 'Enter the address of the CalDAV server';
+}
+
+export async function connectCalendar(client: GoodVibesClient, { label, provider, user, url, password, tokens }: CalendarAccountDraft): Promise<void> {
+  await client.call('calendar.accounts.register', {
+    label: label.trim(),
+    provider,
+    emailOrUser: user.trim(),
+    ...(provider === 'caldav'
+      ? { caldavUrl: url.trim(), ...(password.trim() ? { credentials: { username: user.trim(), password: password.trim() } } : {}) }
+      : signInWith(provider, tokens)),
+  });
+}
+
+const SYNC_METHODS = { 'google-oauth': 'calendar.syncGoogle', 'msgraph-oauth': 'calendar.syncMicrosoftGraph', caldav: 'calendar.syncCalDav' } as const;
+
+/** Gets the events of another calendar now. The number of them. */
+export async function syncCalendar(client: GoodVibesClient, calendar: CalendarAccount | CalendarWithoutAccount): Promise<number> {
+  const { synced = 0 } = await client.call<{ synced?: number }>(SYNC_METHODS[calendar.provider], 'id' in calendar ? { accountId: calendar.id } : {});
+  return synced;
+}
+
+/** Gets the events of a feed. The number of them, or undefined when nothing in it has changed. */
+export async function syncFeed(client: GoodVibesClient, { id }: CalendarFeed): Promise<number | undefined> {
+  const { imported = 0, notModified } = await client.call<{ imported?: number; notModified?: boolean }>('calendar.subscriptions.sync', { subscriptionId: id });
+  return notModified ? undefined : imported;
+}
+
+/** What a sync brought, for the reader. */
+export const syncedText = (label: string, events: number | undefined): string =>
+  (events === undefined ? `Nothing new in ${label}` : `${events} event${events === 1 ? '' : 's'} from ${label}`);
+
+/** Every event in a stretch of time, in the order of their starts. The calendar gives so many of them at a time. */
+export async function loadCalendarEvents(client: Pick<GoodVibesClient, 'call'>, fromIso: string, toIso: string): Promise<CalendarEvent[]> {
+  const events = new Map<string, CalendarEvent>();
+  let from = fromIso;
+  let limit = EVENTS_PER_CALL;
+  for (;;) {
+    const res = await client.call<{ events?: CalendarEvent[] }>('calendar.range', { fromIso: from, toIso, timeZone: deviceTimeZone(), limit });
+    const got = res.events ?? [];
+    const known = events.size;
+    for (const ev of got) events.set(ev.id, ev);
+    const last = got.at(-1);
+    if (!last || got.length < limit) break;
+    if (events.size === known) {
+      // More events at one time than a call gives. The calendar gives no more than this at once.
+      if (limit === MOST_EVENTS_PER_CALL) break;
+      limit = MOST_EVENTS_PER_CALL;
+      continue;
+    }
+    // Go on where the last one starts. An all-day event has a date there, which begins up to a day earlier on this clock.
+    from = new Date(Date.parse(last.startIso) - (last.allDay ? DAY_MS : 0)).toISOString();
+  }
+  return [...events.values()];
+}
+
+/** Import the text of a calendar file, in several calls when it is too large for one. */
+export async function importIcs(client: GoodVibesClient, ics: string, calendarId: string | undefined): Promise<number> {
+  const send = async (text: string, part?: object): Promise<number> => {
+    const res = await client.call<{ imported?: number }>('calendar.importIcs', {
+      ics: text,
+      ...(calendarId ? { calendarId } : {}),
+      // The file may give times without a zone: they are on the clock of the person reading this page.
+      timeZone: deviceTimeZone(),
+      ...(part ? { part } : {}),
+    });
+    return res.imported ?? 0;
+  };
+  if (ics.length <= CHARS_PER_CALL) return send(ics);
+  const file = {
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
+    count: Math.ceil(ics.length / CHARS_PER_CALL),
+    totalBytes: new TextEncoder().encode(ics).length,
+  };
+  let imported = 0;
+  for (let index = 0; index < file.count; index += 1) {
+    imported = await send(ics.slice(index * CHARS_PER_CALL, (index + 1) * CHARS_PER_CALL), { ...file, index });
+  }
+  return imported;
+}
+
+/** All events of the calendar as the text of a calendar file. */
+export async function exportIcs(client: GoodVibesClient): Promise<string> {
+  const { ics } = await client.call<{ ics: string }>(
+    'calendar.exportIcs',
+    { fromIso: '0001-01-01T00:00:00Z', toIso: '9999-12-31T23:59:59Z' },
+  );
+  return ics;
+}
+
+/** What stands in the form for an event: what is known of one that is changed, or an hour from the next full one on. */
+export function eventDraft(ev?: CalendarEvent): EventDraft {
+  if (!ev) {
+    const startMs = (Math.floor(Date.now() / HOUR_MS) + 1) * HOUR_MS;
+    return { title: '', allDay: false, start: localDateTimeInput(startMs), end: localDateTimeInput(startMs + HOUR_MS), location: '', notes: '' };
+  }
+  return {
+    title: ev.title,
+    allDay: ev.allDay ?? false,
+    // The times an all-day event gets when it is made one with a time
+    start: ev.allDay ? `${ev.startIso.slice(0, 10)}T09:00` : localDateTimeInput(Date.parse(ev.startIso)),
+    end: ev.allDay ? `${ev.endIso.slice(0, 10)}T10:00` : localDateTimeInput(Date.parse(ev.endIso)),
+    location: ev.location ?? '',
+    notes: ev.notes ?? '',
+  };
+}
+
+/** Another start, with which the end moves along. */
+export function withStart(draft: EventDraft, start: string): EventDraft {
+  const lengthMs = Date.parse(draft.end) - Date.parse(draft.start);
+  const startMs = Date.parse(start);
+  if (!Number.isFinite(startMs)) return { ...draft, start };
+  return { ...draft, start, end: localDateTimeInput(startMs + (lengthMs >= 0 ? lengthMs : HOUR_MS)) };
+}
+
+/** The dates of a draft as the calendar wants them, or what is missing. */
+export function draftDates({ allDay, start, end }: EventDraft): Required<EventDates> | { readonly problem: string } {
+  const [startMs, endMs] = [Date.parse(start), Date.parse(end)];
+  if (!Number.isFinite(startMs)) return { problem: 'Enter when the event starts' };
+  if (!Number.isFinite(endMs)) return { problem: 'Enter when the event ends' };
+  const [firstDate, lastDate] = [start.slice(0, 10), end.slice(0, 10)];
+  if (allDay ? lastDate < firstDate : endMs < startMs) return { problem: 'The event ends before it starts' };
+  return allDay
+    ? { startIso: `${firstDate}T00:00:00.000Z`, endIso: `${lastDate}T23:59:59.000Z`, allDay }
+    : { startIso: new Date(startMs).toISOString(), endIso: new Date(endMs).toISOString(), allDay };
+}
+
+/** What keeps a draft from being saved. */
+export function draftProblem(draft: EventDraft): string | undefined {
+  if (!draft.title.trim()) return 'Enter a title';
+  const dates = draftDates(draft);
+  return 'problem' in dates ? dates.problem : undefined;
+}
+
+export async function addEvent(client: GoodVibesClient, draft: EventDraft): Promise<void> {
+  const dates = draftDates(draft);
+  if ('problem' in dates) throw new Error(dates.problem);
+  const { startIso, endIso, allDay } = dates;
+  const location = draft.location.trim();
+  const notes = draft.notes.trim();
+  await client.call('calendar.upsert', {
+    title: draft.title.trim(),
+    startIso,
+    endIso,
+    ...(allDay ? { allDay } : {}),
+    ...(location ? { location } : {}),
+    ...(notes ? { notes } : {}),
+  });
+}
+
+/** Saves what differs from the event. Nothing else is sent, so nothing else changes: with a series, not what its other dates have for themselves. */
+export async function changeEvent(client: GoodVibesClient, ev: CalendarEvent, draft: EventDraft, scope: 'date' | 'series' | undefined): Promise<void> {
+  const was = eventDraft(ev);
+  const dates = draftDates(draft);
+  if ('problem' in dates) throw new Error(dates.problem);
+  const hasOtherDates = draft.allDay !== was.allDay || (draft.allDay
+    ? draft.start.slice(0, 10) !== was.start.slice(0, 10) || draft.end.slice(0, 10) !== was.end.slice(0, 10)
+    : draft.start !== was.start || draft.end !== was.end);
+  const changes = {
+    ...(draft.title.trim() !== was.title ? { title: draft.title.trim() } : {}),
+    ...(draft.location.trim() !== was.location ? { location: draft.location.trim() } : {}),
+    ...(draft.notes !== was.notes ? { notes: draft.notes } : {}),
+    ...(hasOtherDates ? dates : {}),
+  };
+  if (Object.keys(changes).length > 0) await client.call('calendar.change', { id: ev.id, ...(scope ? { scope } : {}), ...changes });
+}

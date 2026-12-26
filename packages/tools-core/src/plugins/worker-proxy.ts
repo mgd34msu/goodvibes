@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
+import { endThread, startThread } from '@goodvibes/sandbox';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 import { PluginTierRefusalError, resolveCapabilityManifest } from './trust.ts';
 import {
@@ -120,7 +121,7 @@ export async function loadLimitedPluginInWorker(
   const syncHeader = new Int32Array(syncBuf, 0, PLUGIN_WORKER_SYNC_HEADER_BYTES / 4);
   const syncPayloadBytes = new Uint8Array(syncBuf, PLUGIN_WORKER_SYNC_HEADER_BYTES, PLUGIN_WORKER_SYNC_PAYLOAD_BYTES);
 
-  const worker = new Worker(workerSpecifier, { type: 'module' });
+  const worker = startThread(workerSpecifier);
 
   let disposed = false;
   let quarantinedNotified = false;
@@ -189,7 +190,7 @@ export async function loadLimitedPluginInWorker(
     activeCallWorkspaceRoots.clear();
     if (!alreadyDisposed) {
       try {
-        worker.terminate();
+        endThread(worker);
       } catch {
         /* ignore */
       }
@@ -919,6 +920,7 @@ export async function loadLimitedPluginInWorker(
   };
 
   worker.onmessage = (ev: MessageEvent<WorkerToMainMessage>) => {
+    if (disposed) return;
     const msg = fromScriptValue(ev.data) as WorkerToMainMessage;
     switch (msg.type) {
       case 'started':

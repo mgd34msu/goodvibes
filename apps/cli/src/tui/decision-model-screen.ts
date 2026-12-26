@@ -11,6 +11,7 @@ import {
   NEW_FALLBACK,
   saveDecisionModel,
   testDecisionModel,
+  whyNotDone,
   whyNotLoaded,
   type DecisionChange,
   type TypedDecisionModel,
@@ -114,7 +115,7 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
       });
     } catch (err) {
       if (at !== this.lastRead) return;
-      this.problem = `Its settings could not be loaded: ${whyNotLoaded(err)}`;
+      this.problem = whyNotDone('Its settings could not be loaded', whyNotLoaded(err));
       if (!this.isOver()) this.renderNow();
     }
   }

@@ -5,12 +5,24 @@
 import { followUpdate, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { UpdateOverview } from '@goodvibes/contracts';
 import { useEffect } from 'react';
-import { safeGetSessionStorage, safeRemoveSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
+import { appOnDisk, restartDesktopApp } from './desktop-app.ts';
+import { checkForPwaUpdate } from './pwa.ts';
+import { errMsg } from './rpc-helpers.ts';
+import {
+  safeGetLocalStorage,
+  safeGetSessionStorage,
+  safeRemoveLocalStorage,
+  safeRemoveSessionStorage,
+  safeSetLocalStorage,
+  safeSetSessionStorage,
+} from './safe-browser.ts';
 import { quietly, unwrapStepUpRawClient } from './step-up-rpc.ts';
 
 export type Notify = (msg: string, tone?: 'info' | 'success' | 'error') => void;
 
 const BEGUN_KEY = 'gv_update_begun';
+/** What the desktop app tells when it has started again after an update. */
+const ENDED_KEY = 'gv_update_ended';
 /** The address of the host whose update was begun here and whose end was not told yet. */
 let begunAt: string | null = safeGetSessionStorage(BEGUN_KEY);
 /** Clients of hosts the page shows no more. */
@@ -42,11 +54,37 @@ async function followToEnd(
   if (!ended || begunAt !== addressOf(host)) return;
   begunAt = null;
   safeRemoveSessionStorage(BEGUN_KEY);
-  if (ended.job) notify?.(ended.job.message, ended.job.status === 'failed' ? 'error' : 'success');
+  await tellEnd(ended, notify);
+}
+
+/** Tells how an update has ended that the user has begun here. When the desktop app was updated by it, the new one starts and tells it. */
+export async function tellEnd({ job, desktopApp }: UpdateOverview, notify: Notify | undefined): Promise<void> {
+  if (!job) return;
+  if (job.status === 'done' && desktopApp !== undefined) {
+    const app = await appOnDisk().catch(() => null);
+    if (app?.isAnother && app.place === desktopApp) {
+      // The button that starts it again, for when that can't be done now.
+      void checkForPwaUpdate().catch(() => {});
+      try {
+        safeSetLocalStorage(ENDED_KEY, job.message);
+        return await restartDesktopApp((why) => notify?.(why, 'info'));
+      } catch (err) {
+        safeRemoveLocalStorage(ENDED_KEY);
+        notify?.(errMsg(err), 'error');
+      }
+    }
+  }
+  notify?.(job.message, job.status === 'failed' ? 'error' : 'success');
 }
 
 /** Goes on following an update that was begun before the page was loaded again. */
 export function useBegunUpdate(host: GoodVibesClient | null, notify: Notify): void {
+  useEffect(() => {
+    const ended = safeGetLocalStorage(ENDED_KEY);
+    if (ended === null) return;
+    safeRemoveLocalStorage(ENDED_KEY);
+    notify(ended, 'success');
+  }, []);
   useEffect(() => {
     if (!host) return undefined;
     const raw = unwrapStepUpRawClient(host);

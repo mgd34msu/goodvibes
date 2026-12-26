@@ -1,5 +1,18 @@
-import { whyNotLoaded } from '@goodvibes/client-runtime';
-import { deletedKeyNote, isMcpServerConnected, mcpServerSignInLine, offersSignIn, splitCommandLine, type DeletedKey, type DriverId, type McpServerSignIn } from '@goodvibes/contracts';
+import { listNotices, providersWithoutList, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
+import {
+  deletedKeyNote,
+  hiddenPartLine,
+  isMcpServerConnected,
+  isMcpServerLeaving,
+  mcpNotKeptLine,
+  mcpServerSignInLine,
+  offersSignIn,
+  splitCommandLine,
+  type DeletedKey,
+  type DriverId,
+  type McpNotKept,
+  type McpServerSignIn,
+} from '@goodvibes/contracts';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -44,7 +57,6 @@ import {
   mcpFormGenMap,
   mcpConfirmRemoveExpiresMap,
   DESTRUCTIVE_CONFIRM_MS,
-  MCP_REDACTED_MARKER_RE,
   redactMcpTargetForDisplay,
   isModalInFlight,
   setModalInFlight,
@@ -52,6 +64,7 @@ import {
   clearModalConfirm,
   bumpMcpFormGen,
   reconcileProviderSelection,
+  tellFailure,
   tellOutcome,
 } from './loaders.ts';
 
@@ -64,9 +77,7 @@ function editMcpServer(actions: TuiSessionActions, wm: McpScreen, server: McpWor
   wm.editingId = server.id;
   wm.form = mcpFormOf(server);
   wm.formField = server.needsKey ? mcpFormFields(wm.form).indexOf('key') : 0;
-  wm.statusNotice = MCP_REDACTED_MARKER_RE.test(server.target)
-    ? 'A secret in it is not shown here. Type it in full if you change it'
-    : undefined;
+  wm.statusNotice = hiddenPartLine(server.target, server.transport === 'stdio');
   actions.renderNow();
 }
 
@@ -98,7 +109,7 @@ function reconnectMcp(tui: TuiSessionState, actions: TuiSessionActions, wm: McpS
       const read = await readMcpServers(tui);
       if (tui.closed || tui.hostGen !== hostGen) return;
       if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) showMcpServers(wm, read);
-      tellOutcome(tui, actions, wm, failedNotice, `"${id}" could not be connected again: ${err instanceof Error ? err.message : String(err)}`);
+      tellFailure(tui, actions, wm, `"${id}" could not be connected again`, err);
     })
     .finally(() => {
       setModalInFlight(wm, opKey, false);
@@ -135,9 +146,18 @@ export function handleMcpModalKey(
       tui.onePress.spend();
       setModalInFlight(wm, opKey, true);
       actions.renderNow();
-      void tui.client.call('mcp.servers.remove', { id })
-        .then(() => {
+      void tui.client.call<{ afterCalls?: boolean }>('mcp.servers.remove', { id })
+        .then(async (res) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
+          if (res?.afterCalls) {
+            // Its row says that it goes when its running calls have ended.
+            const read = await readMcpServers(tui);
+            if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+            showMcpServers(wm, read);
+            wm.statusNotice = undefined;
+            actions.renderNow();
+            return;
+          }
           if (tui.activeWorkspaceModal === wm) {
             wm.servers = wm.servers.filter((s) => s.id !== id);
             const nextFiltered = filterMcpServers(wm.servers, wm.query);
@@ -150,7 +170,7 @@ export function handleMcpModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          tellOutcome(tui, actions, wm, failedNotice, `"${id}" could not be removed: ${err instanceof Error ? err.message : String(err)}`);
+          tellFailure(tui, actions, wm, `"${id}" could not be removed`, err);
         })
         .finally(() => {
           setModalInFlight(wm, opKey, false);
@@ -224,8 +244,9 @@ export function handleMcpModalKey(
           else actions.renderNow();
           return;
         }
-        if (targetChanged && MCP_REDACTED_MARKER_RE.test(target)) {
-          tellOutcome(tui, actions, wm, failedNotice, 'A secret in it is not shown here. Type the whole command or address before you save it');
+        const hidden = targetChanged ? hiddenPartLine(target, isProgram) : undefined;
+        if (hidden) {
+          tellOutcome(tui, actions, wm, failedNotice, hidden);
           return;
         }
         const hostGen = tui.hostGen;
@@ -242,13 +263,13 @@ export function handleMcpModalKey(
           ...access,
         };
         // The old connection is kept until the new one works; one that doesn't run is saved and started.
-        void tui.client.call<{ notKept?: readonly string[]; isStarting?: boolean } & McpServerSignIn>('mcp.servers.add', {
+        void tui.client.call<{ notKept?: readonly McpNotKept[]; isStarting?: boolean } & McpServerSignIn>('mcp.servers.add', {
           ...rpcPayload,
           ...(!editingId ? {} : editingId === id ? { replace: true } : { renames: editingId }),
           waitForStart: false,
         })
           .then(async (saved) => {
-            const notKept = saved?.notKept ?? [];
+            const notKept = mcpNotKeptLine(saved?.notKept);
             if (tui.closed || tui.hostGen !== hostGen) return;
             const read = await readMcpServers(tui);
             if (tui.closed || tui.hostGen !== hostGen) return;
@@ -256,8 +277,8 @@ export function handleMcpModalKey(
             const isStarting = saved?.isStarting;
             const done = editingId || need || isStarting ? 'Saved' : 'Connected and saved';
             const msg = `${done} "${id}" for ${mcpProjectText({ scope, otherProject })}${
-              notKept.length > 0 ? `. Its ${notKept.join(' and ')} belonged to the old address and were removed` : ''
-            }${need ? `. ${need}` : ''}`;
+              notKept || need ? `. ${[notKept, need].filter(Boolean).join(' ')}` : ''
+            }`;
             if (tui.activeWorkspaceModal === wm) {
               showMcpServers(wm, read);
               if (!read.servers) {
@@ -289,7 +310,7 @@ export function handleMcpModalKey(
           })
           .catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            tellOutcome(tui, actions, wm, failedNotice, `"${id}" could not be saved: ${err instanceof Error ? err.message : String(err)}`);
+            tellFailure(tui, actions, wm, `"${id}" could not be saved`, err);
           })
           .finally(() => {
             setModalInFlight(wm, 'mcp:save', false);
@@ -311,6 +332,9 @@ export function handleMcpModalKey(
     return;
   }
   const filtered = filterMcpServers(wm.servers, wm.query);
+  const focused = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
+  const isForServer = ev.name === 'return' || ev.name === 'delete' || (ev.ctrl && (ev.name === 'd' || ev.name === 'e'));
+  if (focused && isMcpServerLeaving(focused) && isForServer) return;
   if (ev.ctrl && ev.name === 'u') {
     clearModalConfirm(wm);
     wm.query = '';
@@ -437,7 +461,7 @@ export function handleMcpModalKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        tellOutcome(tui, actions, wm, failedNotice, `The MCP servers of .mcp.json could not be taken over: ${err instanceof Error ? err.message : String(err)}`);
+        tellFailure(tui, actions, wm, 'The MCP servers of .mcp.json could not be taken over', err);
       })
       .finally(() => {
         setModalInFlight(wm, 'mcp:import', false);
@@ -492,7 +516,7 @@ export function handleModelModalKey(
       'providers',
       targetProv && targetProv !== 'multi' ? { initialQuery: targetProv } : undefined,
     ).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
     });
     return;
   }
@@ -560,7 +584,7 @@ export function handleModelModalKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(`The model could not be chosen: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(whyNotDone('The model could not be chosen', err));
       });
   } else if (ev.ctrl && ev.name === 'g') {
     const order: readonly ModelGroupBy[] = ['provider', 'family', 'pricingTier', 'qualityTier'];
@@ -624,8 +648,13 @@ export function handleProvidersModalKey(
         void tui.client.call('secrets.set', { key: keyName, value: val })
           .then(async () => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            const problem = await tui.client.call('models.refresh', { force: true, providerId: targetProv.id })
-              .then(() => undefined, (err: unknown) => failure(err, `Saved the key, but the models of ${targetProv.displayName} could not be read`));
+            const problem = await tui.client.call<RpcModelCatalogResponse>('models.refresh', { force: true, providerId: targetProv.id }).then(
+              (answer) => {
+                const notice = listNotices(answer)[targetProv.id.toLowerCase()];
+                return notice && failedNotice(`Saved the key for ${targetProv.displayName}. ${notice}`);
+              },
+              (err: unknown) => failure(err, `Saved the key, but the models of ${targetProv.displayName} could not be read`),
+            );
             if (tui.closed || tui.hostGen !== hostGen) return;
             const updated = await actions.loadProvidersForModal();
             if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
@@ -895,7 +924,7 @@ export function handleProvidersModalKey(
   if (ev.ctrl && ev.name === 'o') {
     clearModalConfirm(wm);
     void actions.openWorkspaceModal('model', provider ? { initialQuery: provider.id } : undefined).catch((err) => {
-      if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
     });
     return;
   }
@@ -912,7 +941,7 @@ export function handleProvidersModalKey(
       force: true,
       ...(provider ? { providerId: provider.id } : {}),
     })
-      .then(async () => {
+      .then(async (answer) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
         const updated = await actions.loadProvidersForModal();
         if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && wm.loadTicket === ticket) {
@@ -920,7 +949,13 @@ export function handleProvidersModalKey(
           wm.providers = updated;
           reconcileProviderSelection(wm, currentFocusedId ?? focusedId);
           wm.refreshing = false;
-          wm.statusNotice = doneNotice(provider ? `Loaded the models of ${provider.displayName}` : 'Loaded the models of all providers');
+          const notice = provider && listNotices(answer)[provider.id.toLowerCase()];
+          const without = provider ? [] : providersWithoutList(answer).map((id) => updated.find((p) => p.id === id)?.displayName ?? id);
+          wm.statusNotice = notice
+            ? failedNotice(notice)
+            : doneNotice(provider
+                ? `Loaded the models of ${provider.displayName}`
+                : without.length > 0 ? `Loaded the models. No list came from ${without.join(', ')}` : 'Loaded the models of all providers');
           actions.renderNow();
         }
       })
@@ -963,7 +998,7 @@ export function handleProvidersModalKey(
       actions.startSubscriptionAuthFlow(wm, focused.subscriptionProvider);
     } else if (focused.localOnly) {
       void actions.openWorkspaceModal('model', { initialQuery: focused.id }).catch((err) => {
-        if (!tui.closed) actions.setTransientStatus(`It could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+        if (!tui.closed) actions.setTransientStatus(whyNotDone('It could not be opened', err));
       });
     } else {
       // Invalidate any in-flight OAuth start/poll and any concurrent openWorkspaceModal RPC before
@@ -1028,7 +1063,7 @@ export function handleDriversModalKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(`This chat could not be switched to ${picked.displayName}: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(whyNotDone(`This chat could not be switched to ${picked.displayName}`, err));
       });
   } else if (!ev.ctrl && !ev.alt) {
     const driver = wm.drivers[wm.selectedIndex];

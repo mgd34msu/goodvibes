@@ -13,7 +13,7 @@ import {
   type SessionWorkspaceRoot,
   firstChars,
 } from '@goodvibes/contracts';
-import { discoverAcpPresets } from '@goodvibes/driver-core';
+import { discoverAcpPresets, resolveHarnessBinary } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { redactExportText } from '@goodvibes/redaction';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
@@ -465,6 +465,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
   // E3: Dynamic ACP Registry (`acp.agents.*`)
   // =========================================================================
 
+  /** Says whether the program of an agent is on this computer. */
+  const withInstalled = <A extends { readonly binary: string }>(agent: A): A & { readonly installed: boolean } => ({
+    ...agent,
+    installed: resolveHarnessBinary(agent.binary) !== null,
+  });
+
   ctx.registerRpc({
     method: 'acp.agents.list',
     riskClass: 'read',
@@ -473,7 +479,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
     handler: async () => {
       const execution = requireExecution();
       execution.syncAcpRegistryFromSink();
-      const agents = execution.acpRegistry.listAgents();
+      const agents = execution.acpRegistry.listAgents().map(withInstalled);
       const persisted = sink.listAcpAgents(false);
       const presets = discoverAcpPresets();
       return { agents, persisted, presets };
@@ -583,7 +589,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         enabled: true,
         updatedAt: daemon.clockNow(),
       });
-      return { ok: true, agent: saved, descriptor };
+      return { ok: true, agent: saved, descriptor: withInstalled(descriptor) };
     },
   });
 
@@ -654,7 +660,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       await daemon.whenMcpServerRunsAgain(p.serverName, signal);
       signal.throwIfAborted();
       if (!daemon.mcpClients.has(p.serverName)) {
-        throw new Error(`MCP server "${p.serverName}" is not connected`);
+        throw new Error(`The MCP server "${p.serverName}" is not running.`);
       }
       const sessionId = p.sessionId ?? 'mcp-apps';
       const wsRoot = daemon.resolveSessionCwd(sessionId) ?? folderWithoutChat();
@@ -767,7 +773,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       signal.throwIfAborted();
       const entry = daemon.mcpClients.get(p.serverName);
       if (!entry) {
-        throw new Error(`MCP server "${p.serverName}" is not connected`);
+        throw new Error(`The MCP server "${p.serverName}" is not running.`);
       }
       const colonPrefix = `mcp:${p.serverName}:`;
       const underscorePrefix = `mcp_${p.serverName}_`;

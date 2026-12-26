@@ -1,6 +1,5 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { firstChars } from '@goodvibes/contracts';
 import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
 
 /**
@@ -71,12 +70,10 @@ export interface IngestReplicatedMemoryOptions {
    * spoof `'owner'` authorship or forge lexicographically high `originNodeId` values.
    */
   readonly authenticatedSenderId?: string | undefined;
-  readonly vec0Available?: boolean | undefined;
 }
 
 export interface IngestReplicatedTombstoneOptions {
   readonly authenticatedSenderId?: string | undefined;
-  readonly vec0Available?: boolean | undefined;
 }
 
 export interface MemoryReplicationIngestResult {
@@ -214,48 +211,22 @@ function resolveReplicatedProvenance(
   authenticatedSenderId?: string,
 ): { readonly writtenBy: string; readonly provenance: readonly string[] } {
   const effectiveOriginNodeId = authenticatedSenderId ?? entry.originNodeId;
-  const cleanedProvenance = [...new Set(
-    entry.provenance
-      .map((p) => p.trim().slice(0, 256))
-      .filter((p) => p.length > 0),
-  )];
-  const replicatedMarker = `replicated:${effectiveOriginNodeId}`;
-  if (!cleanedProvenance.includes(replicatedMarker)) {
-    cleanedProvenance.push(replicatedMarker);
-  }
-  const boundedProvenance = cleanedProvenance.slice(0, 32);
+  const provenance = [...new Set([...entry.provenance.map((p) => p.trim()).filter(Boolean), `replicated:${effectiveOriginNodeId}`])];
 
   const rawWrittenBy = entry.writtenBy?.trim() ?? '';
   const hasUntrustedProvenance = entry.provenance.some((p) => UNTRUSTED_PROVENANCE_PREFIX_RE.test(p.trim()));
 
-  if (!rawWrittenBy) {
-    return {
-      writtenBy: `peer:${effectiveOriginNodeId}`,
-      provenance: boundedProvenance,
-    };
-  }
+  if (!rawWrittenBy) return { writtenBy: `peer:${effectiveOriginNodeId}`, provenance };
 
   if (rawWrittenBy.toLowerCase() === 'owner') {
     const originTrusted = authenticatedSenderId !== undefined
       ? authenticatedSenderId === entry.originNodeId && Boolean(trustedOwnerNodeIds?.has(authenticatedSenderId))
       : Boolean(trustedOwnerNodeIds?.has(entry.originNodeId));
-    if (!originTrusted || hasUntrustedProvenance) {
-      return {
-        writtenBy: `peer:${effectiveOriginNodeId}`,
-        provenance: boundedProvenance,
-      };
-    }
-    return {
-      writtenBy: 'owner',
-      provenance: boundedProvenance,
-    };
+    return { writtenBy: originTrusted && !hasUntrustedProvenance ? 'owner' : `peer:${effectiveOriginNodeId}`, provenance };
   }
 
   // Preserve non-owner `written_by` (e.g. 'agent', 'peer', 'tool', 'channel', etc.) verbatim!
-  return {
-    writtenBy: rawWrittenBy.slice(0, 128),
-    provenance: boundedProvenance,
-  };
+  return { writtenBy: rawWrittenBy, provenance };
 }
 
 interface RawReplicableMemoryRow {
@@ -488,7 +459,7 @@ export function ingestReplicatedMemory(
     }
   }
 
-  const id = typeof entry.id === 'string' ? entry.id.trim().slice(0, 128) : '';
+  const id = typeof entry.id === 'string' ? entry.id.trim() : '';
   if (!id) {
     throw new Error('Replicated memory id cannot be empty');
   }
@@ -506,17 +477,13 @@ export function ingestReplicatedMemory(
     throw new Error(`Invalid lamportRev ${String(entry.lamportRev)} for replicated memory "${id}"`);
   }
 
-  const safeTitle = firstChars(entry.title.trim(), 512);
-  const safeContent = firstChars(entry.content.trim(), 32_768);
-  if (!safeTitle || !safeContent) {
+  const title = entry.title.trim();
+  const content = entry.content.trim();
+  if (!title || !content) {
     throw new Error(`Replicated memory "${id}" title and content cannot be empty`);
   }
 
-  const tags = [...new Set(
-    entry.tags
-      .map((t) => firstChars(t.trim(), 64).toLowerCase())
-      .filter(Boolean),
-  )].slice(0, 32);
+  const tags = [...new Set(entry.tags.map((t) => t.trim().toLowerCase()).filter(Boolean))];
   const cls = VALID_MEMORY_CLASSES.has(entry.cls) ? entry.cls : 'fact';
   const reviewState = VALID_REVIEW_STATES.has(entry.reviewState) ? entry.reviewState : 'fresh';
   const confidence = Number.isFinite(entry.confidence)
@@ -527,7 +494,7 @@ export function ingestReplicatedMemory(
     options?.trustedOwnerNodeIds,
     options?.authenticatedSenderId,
   );
-  const revision = computeContentRevision(safeTitle, safeContent, tags);
+  const revision = computeContentRevision(title, content, tags);
   const updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : Date.now();
 
   const tx = db.transaction((): MemoryReplicationIngestResult => {
@@ -595,14 +562,14 @@ export function ingestReplicatedMemory(
     `).run(
       id,
       entry.scope,
-      entry.scopeId?.trim().slice(0, 256) ?? null,
-      safeTitle,
-      safeContent,
+      entry.scopeId?.trim() ?? null,
+      title,
+      content,
       JSON.stringify(tags),
       cls,
       confidence,
       reviewState,
-      entry.staleReason === undefined ? null : firstChars(entry.staleReason.trim(), 512),
+      entry.staleReason?.trim() ?? null,
       JSON.stringify(provenance),
       writtenBy,
       entry.validFrom !== undefined && Number.isFinite(entry.validFrom) ? Math.floor(entry.validFrom) : null,
@@ -618,16 +585,7 @@ export function ingestReplicatedMemory(
     advanceMemoryLamportRev(db, entry.lamportRev);
     return { applied: true, needsReembed: true, memoryId: id };
   });
-
-  const result = tx();
-  if (result.applied && options?.vec0Available) {
-    try {
-      db.query('DELETE FROM mod_memory_vec0 WHERE record_id = ?').run(id);
-    } catch {
-      // ignore vec0 cleanup failure
-    }
-  }
-  return result;
+  return tx();
 }
 
 /**
@@ -638,7 +596,7 @@ export function ingestReplicatedTombstone(
   tombstone: ReplicatedMemoryTombstone,
   options?: IngestReplicatedTombstoneOptions,
 ): MemoryReplicationIngestResult {
-  const memoryId = typeof tombstone.memoryId === 'string' ? tombstone.memoryId.trim().slice(0, 128) : '';
+  const memoryId = typeof tombstone.memoryId === 'string' ? tombstone.memoryId.trim() : '';
   if (!memoryId) {
     throw new Error('Replicated memory tombstone memoryId cannot be empty');
   }
@@ -702,14 +660,5 @@ export function ingestReplicatedTombstone(
     advanceMemoryLamportRev(db, tombstone.lamportRev);
     return { applied: true, needsReembed: false, memoryId };
   });
-
-  const result = tx();
-  if (result.applied && options?.vec0Available) {
-    try {
-      db.query('DELETE FROM mod_memory_vec0 WHERE record_id = ?').run(memoryId);
-    } catch {
-      // ignore vec0 cleanup failure
-    }
-  }
-  return result;
+  return tx();
 }

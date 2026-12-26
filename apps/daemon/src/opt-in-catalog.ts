@@ -634,6 +634,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
+  readonly onMailFilesReady?: ((openings: import('@goodvibes/mod-email').FileOpenings) => void) | undefined;
   readonly onCalendarChanged?: (() => void) | undefined;
   readonly onOccasionsChanged?: (() => void) | undefined;
   /** Resolves when the start is over. */
@@ -942,6 +943,8 @@ export function createDefaultOptInCatalog(deps: {
         getExtraSecrets: deps.getExtraSecrets,
         onReady: deps.onMemoryReady,
         ...(deps.onConsolidationReceipt ? { onConsolidationReceipt: deps.onConsolidationReceipt } : {}),
+        writeLarge: deps.writeLarge,
+        writeInSteps: deps.writeInSteps,
       });
     }),
     entry('mod-knowledge', async () => {
@@ -960,6 +963,8 @@ export function createDefaultOptInCatalog(deps: {
         onUntrustedRead: recordUntrustedModuleRead,
         ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
         onReady: deps.onKnowledgeReady,
+        writeLarge: deps.writeLarge,
+        writeInSteps: deps.writeInSteps,
       });
     }),
     entry('mod-schedules', async () => {
@@ -1302,6 +1307,8 @@ export function createDefaultOptInCatalog(deps: {
         } : {}),
         onAccounts: deps.onEmailAccounts,
         onMailsChanged: deps.onMailsChanged,
+        device: () => passkeyHolder(requestPrincipalStorage.getStore()),
+        onOpenings: deps.onMailFilesReady,
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
       }));
@@ -1605,7 +1612,7 @@ export function createDefaultOptInCatalog(deps: {
                     bearerToken: z.string().min(1).max(4096).optional(),
                     allowInsecureHttp: z.boolean().optional(),
                   }),
-                  handler: async (input) => {
+                  handler: async (input, call) => {
                     const p = input as {
                       readonly linkId: string;
                       readonly method: string;
@@ -1626,7 +1633,7 @@ export function createDefaultOptInCatalog(deps: {
                         );
                       }
                     }
-                    const innerHandler = reg.handler as (args: unknown) => Promise<unknown>;
+                    const innerHandler = reg.handler as (args: unknown, given: typeof call) => Promise<unknown>;
                     try {
                       return await innerHandler({
                         linkId: p.linkId,
@@ -1634,7 +1641,7 @@ export function createDefaultOptInCatalog(deps: {
                         ...(p.params !== undefined ? { params: p.params } : {}),
                         bearerToken: resolvedToken,
                         ...(p.allowInsecureHttp !== undefined ? { allowInsecureHttp: p.allowInsecureHttp } : {}),
-                      });
+                      }, call);
                     } catch (err) {
                       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [resolvedToken]));
                     }

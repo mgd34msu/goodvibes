@@ -670,7 +670,7 @@ describe('PluginRuntimeHost complete ABI, trusted tier, 10 PluginAPI surfaces, V
         expect(disabledStatus).toMatchObject({
           id: 'omni-plugin',
           state: 'disabled',
-          reason: expect.stringMatching(/^It was unloaded/),
+          reason: expect.stringMatching(/^It was stopped/),
           tools: [],
           commands: [],
           hooks: [],

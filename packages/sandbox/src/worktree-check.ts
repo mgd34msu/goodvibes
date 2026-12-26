@@ -1,9 +1,10 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, type Stats, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, readdirSync, readFileSync, realpathSync, type Stats } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
 import { MEMORY_SHARE } from './git-settings.ts';
-import { FolderRights, isRefused, openForOwner, removeAllSync } from './rights.ts';
+import { openFolder, openInPlace, writeAllSync, type HeldFolder } from './held-folder.ts';
+import { FolderRights, isRefused, openForOwner } from './rights.ts';
 
 /**
  * The worktrees of a repository, where nobody can decide for each call of a command what it may do with them: on macOS, on
@@ -112,7 +113,7 @@ function textOf(path: string, longest = MORE_BYTES): Text | undefined {
   if (!there.isFile()) return unread;
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fd = openInPlace(path);
   } catch (err) {
     return err instanceof Error && 'code' in err && err.code === 'ENOENT' ? undefined : unread;
   }
@@ -216,28 +217,47 @@ interface Correction {
   readonly isTold: boolean;
 }
 
-function put(path: string, text: string | null): void {
-  const next = `${path}.goodvibes`;
-  removeAllSync(next);
-  if (text !== null) {
-    try {
-      writeFileSync(next, bytesOf(text), { flag: 'wx' });
-    } catch (err) {
-      // The disk is full, for example. What is wrong goes all the same, and perhaps there is room then.
-      removeAllSync(next);
-      removeAllSync(path);
-      try {
-        writeFileSync(path, bytesOf(text), { flag: 'wx' });
-      } catch {
-        removeAllSync(path);
-        throw err;
-      }
-      return;
-    }
+/** The command can put a link in the place of a folder at any time, so it is changed as it was opened. */
+function changeIn(path: string, change: (folder: HeldFolder) => void): void {
+  const folder = openFolder(path);
+  try {
+    change(folder);
+  } finally {
+    folder.close();
   }
-  if (text === null || lookAtPlace(path)?.isDirectory()) removeAllSync(path);
-  if (text !== null) renameSync(next, path);
 }
+
+function writeNew(folder: HeldFolder, name: string, text: string): void {
+  const fd = folder.open(name, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666);
+  try {
+    writeAllSync(fd, bytesOf(text));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const put = (path: string, text: string | null): void => changeIn(dirname(path), (folder) => {
+  const name = basename(path);
+  const next = `${name}.goodvibes`;
+  folder.removeNow(next);
+  if (text === null) return folder.removeNow(name);
+  try {
+    writeNew(folder, next, text);
+  } catch (err) {
+    // The disk is full, for example. What is wrong goes all the same, and perhaps there is room then.
+    folder.removeNow(next);
+    folder.removeNow(name);
+    try {
+      writeNew(folder, name, text);
+    } catch {
+      folder.removeNow(name);
+      throw err;
+    }
+    return;
+  }
+  if (lookAtPlace(path)?.isDirectory()) folder.removeNow(name);
+  folder.rename(next, name);
+});
 
 /** What stays the same for GoodVibes and its next start: `worktrees.json`. */
 interface Noted {
@@ -418,12 +438,15 @@ export class WorktreeCheck {
       const name = now.get(number);
       if (name === undefined) continue;
       this.attempt(join(parent, name), () => {
-        if (lookAtPlace(folder)?.isSymbolicLink()) unlinkSync(folder);
-        // Something else may have the name now.
-        if (lookAtPlace(folder)) return;
-        renameSync(join(parent, name), folder);
-        back.push(basename(folder));
-        this.notes.add(`${folder} has its name back: only git worktree changes what is in there.`);
+        const own = basename(folder);
+        changeIn(parent, (held) => {
+          if (lookAtPlace(folder)?.isSymbolicLink()) held.remove(own);
+          // Something else may have the name now.
+          if (held.has(own)) return;
+          held.rename(name, own);
+          back.push(own);
+          this.notes.add(`${folder} has its name back: only git worktree changes what is in there.`);
+        });
       });
     }
     return back;
@@ -431,7 +454,7 @@ export class WorktreeCheck {
 
   private lookAt(folder: string, isLast: boolean): void {
     // Git makes no links here, and would delete another worktree for being there twice.
-    if (lookAtPlace(folder)?.isSymbolicLink()) return unlinkSync(folder);
+    if (lookAtPlace(folder)?.isSymbolicLink()) return changeIn(dirname(folder), (parent) => parent.remove(basename(folder)));
     if (!numberOf(folder)) return;
     const known = this.known.get(folder);
     // One that was closed before, and that nobody has touched.
@@ -444,7 +467,8 @@ export class WorktreeCheck {
         if (!isUnread(before) || before.stamp !== stampOf(path)) openForOwner(path, READ_AND_WRITE);
       }
     }
-    if (known?.head && !lookAtPlace(join(folder, 'HEAD'))) writeFileSync(join(folder, 'HEAD'), bytesOf(known.head), { flag: 'wx' });
+    const head = known?.head;
+    if (head && !lookAtPlace(join(folder, 'HEAD'))) changeIn(folder, (held) => writeNew(held, 'HEAD', head));
     if (known && this.closed(known) === 'all') return;
     const before = NAMES.map((name) => stampOf(join(folder, name))).join();
     if (!isLast && this.seen.get(folder) === before) return;

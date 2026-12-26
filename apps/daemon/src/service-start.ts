@@ -2,7 +2,8 @@
  * The first a program does that starts the service. A new version can fail as soon as the rest of it is loaded, so the start
  * is noted before that, and a version that has failed too often goes before that, too.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { acquireHomeSingleWriterLock, type HeldHomeLock } from '@goodvibes/kernel/home-lock';
 import { endProgram, endThread, isDiskFull, startThread, unrefTimer, whyNoRoom } from '@goodvibes/sandbox';
@@ -17,6 +18,7 @@ import {
   writeLifecycle,
   type LifecycleMarker,
 } from './lifecycle-marker.ts';
+import { logProblem } from './log-problem.ts';
 import { isStartCheck, ownCheckout, relaunchWhenUnwatched } from './relaunch.ts';
 import { START_AGAIN } from './supervised.ts';
 import { readPlan } from './whole-checkout.ts';
@@ -42,16 +44,31 @@ export interface ServiceStart {
   drop(): void;
 }
 
-const problem = (what: string, err: unknown): void => console.warn(`[goodvibes-daemon] ${what}: ${err instanceof Error ? err.message : String(err)}`);
+/** Ends the program as the signal does by itself. What says that it has the data folder, and where it can be reached, goes first. */
+function endBy(signal: NodeJS.Signals, dataDir: string): void {
+  for (const name of ['daemon.json', 'owner.json']) {
+    const file = join(dataDir, name);
+    try {
+      if ((JSON.parse(readFileSync(file, 'utf8')) as { readonly pid?: unknown }).pid === process.pid) rmSync(file);
+    } catch {
+      // It has not come that far
+    }
+  }
+  process.kill(process.pid, signal);
+}
 
 /** Goes back from this version when it has failed too often, or when that was cut off. The program ends then. */
 async function goBackWhenDue(dataDir: string, marker: LifecycleMarker, lock: HeldHomeLock): Promise<void> {
   if (!marker.undoNext?.begun && failedStarts(marker, GOODVIBES_VERSION, Date.now()).length < CRASH_LOOP_FAILED_START_THRESHOLD) return;
   let message: string | undefined;
   try {
-    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir);
+    message = await (await import('./going-back.ts')).goBackBeforeStart(dataDir, (why) => {
+      console.warn(`[goodvibes-daemon] ${why}`);
+      lock.noteService('waiting', why);
+    });
+    lock.noteService('starting');
   } catch (err) {
-    problem('Could not look whether the last update has to be undone; continuing startup', err);
+    logProblem('It could not be found out whether the last update has to be undone', err, dataDir);
   }
   if (message === undefined) return;
   console.error(`[goodvibes-daemon] ${message}`);
@@ -97,7 +114,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
       if (isOnTrial(dataDir, before)) thread = watch();
       return true;
     } catch (err) {
-      problem('The start could not be noted', err);
+      logProblem('The start could not be noted', err, dataDir);
       return false;
     }
   };
@@ -112,7 +129,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
     try {
       writeLifecycle(file, withoutStart(readLifecycle(file, GOODVIBES_VERSION)));
     } catch (err) {
-      problem('That this start has not failed could not be noted', err);
+      logProblem('That this start has not failed could not be noted', err, dataDir);
     }
   };
   const end = (): void => {
@@ -122,17 +139,17 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
     isUp();
   };
   const onSignal = (signal: NodeJS.Signals): void => {
-    drop();
+    if (isNoted) drop();
     end();
-    // As long as the service doesn't listen for it itself, it ends the program at once, as it does by itself.
-    if (process.listenerCount(signal) === 0) process.kill(process.pid, signal);
+    // As long as the service doesn't listen for it itself, it ends the program at once.
+    if (process.listenerCount(signal) === 0) endBy(signal, dataDir);
   };
   // `cleanLogOutput` logs such an error and ends the program.
   const onError = (err: unknown): void => {
     if (isDiskFull(err) || whyNoRoom(dataDir) !== undefined) drop();
   };
+  for (const signal of SIGNALS) process.on(signal, onSignal);
   if (isNoted) {
-    for (const signal of SIGNALS) process.on(signal, onSignal);
     process.prependListener('uncaughtException', onError);
     process.prependListener('unhandledRejection', onError);
   }
@@ -151,7 +168,7 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
       ending.abort();
       const endNow = (): void => {
         for (const one of SIGNALS) process.off(one, endWithIt);
-        process.kill(process.pid, signal);
+        endBy(signal, dataDir);
       };
       done.then(endNow, endNow);
     };

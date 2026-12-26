@@ -5,6 +5,7 @@ import {
   approvedText,
   commitDoneLine,
   commitRunLine,
+  COMMIT_NOT_BEGUN,
   foundText,
   isUnknownMethod,
   lookForUpdate,
@@ -15,8 +16,10 @@ import {
   searchChats,
   sendToChannel,
   stateWords,
+  StoppedWaitingError,
   unofferedApprovalText,
   versionLine,
+  whyNotDone,
   type GoodVibesClient,
   type ProgramRpcCall,
   type RestoreAnswer,
@@ -66,12 +69,13 @@ import {
   CliMultiHostController,
   formatCliHostList,
   loadSavedHostProfiles,
+  savedHostsProblem,
   type CliHostsListResult,
   type CliHostSwitchResult,
   type SavedHostProfile,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
-import { mcpImportText, mcpServerListText, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
+import { mcpImportText, mcpRemovalText, mcpServerListText, type ListedMcpServer, type McpImport, type McpRemoval } from './mcp-server-lines.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import {
   reloadedPluginsLine,
@@ -89,9 +93,10 @@ import {
 } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
 import { saveHostHere } from './saved-hosts.ts';
-import { sendMessage, type MessageHooks } from './send-message.ts';
+import { sendMessage, type MessageHooks, type OutgoingMessage } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
+import { asOneMessage, type HeldMessage, type TakenBackMessage, type TakenBackMessages } from './taken-back.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripLongText } from './tui/ansi-sanitize.ts';
 import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
 import { writeUntoldEnd, writeUpdate } from './tui/goodvibes-update.ts';
@@ -121,6 +126,8 @@ import {
 } from './tree-and-checkpoints.ts';
 import type { CommandView } from './typed-command.ts';
 import { usageAsText, usagePeriodOf } from './usage-text.ts';
+
+const DELEGATE_USAGE = '/delegate [--node <machine>] [--capability <cap>...] [--fallback-local | --no-fallback-local] <title> :: <prompt>';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
 
@@ -172,7 +179,6 @@ export type ResourceInspectorModalKind =
   | 'channels'
   | 'templates'
   | 'browser'
-  | 'cluster'
   | 'worktrees'
   | 'work'
   | 'checkpoints';
@@ -190,6 +196,7 @@ export type WorkspaceModalKind =
   | 'permissions'
   | 'effort'
   | 'speech-language'
+  | 'speech'
   | 'setup'
   | 'settings'
   | 'autonomy'
@@ -206,6 +213,12 @@ export type WorkspaceModalKind =
   | 'home'
   | 'purchases'
   | 'ssh'
+  | 'cluster'
+  | 'forges'
+  | 'board'
+  | 'proposals'
+  | 'remote'
+  | 'linked'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -214,6 +227,8 @@ export interface WorkspaceModalOptions {
   readonly initialQuery?: string | undefined;
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
+  /** The provider that is looked for is opened when it is a connection of one's own; the others are only shown. */
+  readonly opensConnection?: boolean | undefined;
   /** A program whose sign-in starts with the screen. */
   readonly signInTo?: ProgramRef | undefined;
 }
@@ -245,8 +260,10 @@ export interface SlashCommandContext {
   /** Where the terminal has no screens. */
   readonly lines?: LineTerminal | undefined;
   readonly clearScreen?: (() => void) | undefined;
-  readonly pushUndoPrompt?: (prompt: string) => void;
-  readonly popUndoPrompt?: () => string | undefined;
+  /** What `/undo` took out of the chats, for `/redo`. */
+  readonly takenBack?: TakenBackMessages | undefined;
+  /** Keeps a message of this chat where messages are written until it has arrived. */
+  readonly holdMessage?: ((message: TakenBackMessage) => HeldMessage) | undefined;
   readonly onPluginsReloaded?: (() => Promise<void> | void) | undefined;
   readonly listHosts?: (() => Promise<CliHostsListResult>) | undefined;
   readonly switchHost?: ((target: string) => Promise<CliHostSwitchResult>) | undefined;
@@ -273,10 +290,10 @@ export interface SlashCommandDef {
 async function sendFrom(
   { client, sessionId, messageHooks }: SlashCommandContext,
   method: 'turn.send' | 'turn.steer',
-  content: string,
+  { content, attachments = [] }: Omit<OutgoingMessage, 'sessionId'>,
   onFailed: () => void = () => {},
 ): Promise<boolean> {
-  const message = { sessionId, content };
+  const message = { sessionId, content, ...(attachments.length > 0 ? { attachments } : {}) };
   if (messageHooks) {
     return sendMessage(client, method, message, {
       ...messageHooks,
@@ -292,6 +309,25 @@ async function sendFrom(
     onFailed();
     throw err;
   }
+}
+
+/**
+ * Sends a message that is in its chat no longer, once `takeOut` has taken it out. When it can't be sent, it is where messages
+ * are written, and without such a place `/redo` sends it.
+ */
+async function sendAgain(ctx: SlashCommandContext, message: TakenBackMessage, takeOut?: () => Promise<void>): Promise<boolean> {
+  const held = ctx.holdMessage?.(message);
+  try {
+    await takeOut?.();
+  } catch (err) {
+    held?.letGo();
+    throw err;
+  }
+  if (held) return sendFrom({ ...ctx, messageHooks: held.hooks }, 'turn.send', message);
+  return sendFrom(ctx, 'turn.send', message, () => {
+    ctx.takenBack?.add(ctx.sessionId, message);
+    ctx.write('Your message is no longer in the chat. /redo sends it again.\n');
+  });
 }
 
 /** The folder of the project, also while the session works in a worktree of it. */
@@ -341,7 +377,7 @@ function backToBefore(messages: readonly { readonly id: string }[], index: numbe
 function lastTurn(
   messages: readonly MessageRecord[],
   options: { readonly withSteered: boolean; readonly isTyped: boolean },
-): { readonly start: number; readonly prompt: string } | undefined {
+): { readonly start: number; readonly typed: readonly MessageRecord[] } | undefined {
   let start = messages.findLastIndex((m) => m.role === 'user' && !(options.isTyped && m.ownTurn));
   if (start < 0) return undefined;
   for (; start > 0; start -= 1) {
@@ -349,7 +385,7 @@ function lastTurn(
     const isSameTurn = before.turnId !== undefined && before.turnId === messages[start]!.turnId;
     if (!isSameTurn && !(options.withSteered && before.isSteered)) break;
   }
-  return { start, prompt: messages.slice(start).filter((m) => m.role === 'user' && !m.ownTurn).map((m) => m.content).join('\n\n') };
+  return { start, typed: messages.slice(start).filter((m) => m.role === 'user' && !m.ownTurn) };
 }
 
 export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
@@ -649,7 +685,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write('Nothing to undo.\n');
           return;
         }
-        const undonePrompt = turn.prompt;
+        // Nobody typed what a program went on with by itself, so there is nothing to send again.
+        const undone = turn.typed.length > 0 ? await asOneMessage(ctx.client, turn.typed) : undefined;
         const res = await ctx.client.call<{
           removedMessages: number;
           workspaceRestored?: boolean;
@@ -660,10 +697,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
         }, { idempotencyKey: newIdempotencyKey() });
-        // Nobody typed what a program went on with by itself, so there is nothing to send again.
-        if (undonePrompt) ctx.pushUndoPrompt?.(undonePrompt);
+        if (undone) ctx.takenBack?.add(ctx.sessionId, undone);
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        const redoHint = undonePrompt ? ' /redo sends it again.' : '';
+        const redoHint = undone ? ' /redo sends it again.' : '';
         if (!ctx.sshActive && !res.workspaceRestored) {
           ctx.write(`Your last message was taken back (${messageCount(res.removedMessages)} in all). The files stayed as they are: there is no checkpoint from before it.${redoHint}\n`);
         } else {
@@ -677,9 +713,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Send the message again that you took back',
       usage: '/redo',
       async run(_args, ctx) {
-        const prompt = ctx.popUndoPrompt?.();
-        if (!prompt) { ctx.write('Nothing to redo.\n'); return; }
-        if (await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt))) ctx.write('Sent again.\n');
+        const message = ctx.takenBack?.take(ctx.sessionId);
+        if (!message) { ctx.write('Nothing to redo.\n'); return; }
+        if (await sendAgain(ctx, message)) ctx.write('Sent again.\n');
       },
     }),
     defineCommand({
@@ -693,17 +729,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const turn = lastTurn(msgs, { withSteered: false, isTyped: true });
         if (!turn) { ctx.write('There is no message of yours to answer again.\n'); return; }
         const replacement = args.join(' ').trim();
-        const prompt = replacement || turn.prompt;
-        const rewound = await ctx.client.call<RestoreAnswer>('session.rewind', {
-          sessionId: ctx.sessionId,
-          ...backToBefore(msgs, turn.start),
-          restoreWorkspace: !ctx.sshActive,
-        }, { idempotencyKey: newIdempotencyKey() });
-        await ctx.client.loadSessionDetail(ctx.sessionId);
-        const leftAlone = formatLeftAlone(rewound);
-        if (leftAlone) ctx.write(leftAlone);
-        // The prompt is no longer in the conversation, so /redo has to know it when it can't be sent.
-        const isSent = await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt));
+        const last = await asOneMessage(ctx.client, turn.typed);
+        const isSent = await sendAgain(ctx, replacement ? { ...last, content: replacement } : last, async () => {
+          const rewound = await ctx.client.call<RestoreAnswer>('session.rewind', {
+            sessionId: ctx.sessionId,
+            ...backToBefore(msgs, turn.start),
+            restoreWorkspace: !ctx.sshActive,
+          }, { idempotencyKey: newIdempotencyKey() });
+          // The message is out of the chat now, so whatever else fails, it is sent.
+          await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
+          const leftAlone = formatLeftAlone(rewound);
+          if (leftAlone) ctx.write(leftAlone);
+        });
         if (isSent) ctx.write(replacement ? 'Sent the changed message.\n' : 'Sent it again.\n');
       },
     }),
@@ -715,7 +752,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const content = args.join(' ').trim();
         if (!content) { ctx.write('Usage: /steer <instruction>\n'); return; }
-        if (await sendFrom(ctx, 'turn.steer', content)) ctx.write('Sent into the running reply.\n');
+        if (await sendFrom(ctx, 'turn.steer', { content })) ctx.write('Sent into the running reply.\n');
       },
     }),
     defineCommand({
@@ -874,7 +911,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'delegate',
       category: 'fleet',
       summary: 'Give a task to another agent that works beside this chat, on this machine or another one',
-      usage: '/delegate [--node <nodeId>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>',
+      usage: DELEGATE_USAGE,
       async run(args, ctx) {
         if (ctx.sshActive) {
           ctx.write(`${DELEGATE_OVER_SSH}\n`);
@@ -943,7 +980,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const title = titleTokens.join(' ').trim();
         const prompt = promptTokens.join(' ').trim();
         if (!title || !prompt) {
-          ctx.write('Usage: /delegate [--node <nodeId>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>\n');
+          ctx.write(`Usage: ${DELEGATE_USAGE}\n`);
           return;
         }
         const hasPlacement =
@@ -957,16 +994,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
               ...(fallbackLocal !== undefined ? { fallbackLocal } : {}),
             }
           : undefined;
-        const res = await ctx.client.call<{ sessionId: string; hostNodeId?: string }>('delegate.spawn', {
+        const res = await ctx.client.call<{ sessionId: string; hostName?: string; whyHere?: string }>('delegate.spawn', {
           projectId: ctx.projectId,
           parentSessionId: ctx.sessionId,
           title,
           prompt,
-          ...(targetNodeId ? { targetNodeId } : {}),
+          // Alone it means that machine and no other one.
+          ...(targetNodeId && !fallbackLocal ? { targetNodeId } : {}),
           ...(placement ? { placement } : {}),
         });
-        const where = res.hostNodeId ? ` on the machine ${sanitizeDisplayText(res.hostNodeId)}` : '';
-        ctx.write(`Another agent works on "${sanitizeDisplayText(title)}"${where}, in the chat ${sanitizeDisplayText(res.sessionId)}.\n`);
+        const where = res.hostName ? ` on the machine ${sanitizeDisplayText(res.hostName)}` : '';
+        const why = res.whyHere ? ` ${sanitizeDisplayText(res.whyHere)}` : '';
+        ctx.write(`Another agent works on "${sanitizeDisplayText(title)}"${where}, in the chat ${sanitizeDisplayText(res.sessionId)}.${why}\n`);
       },
     }),
     defineCommand({
@@ -1265,7 +1304,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         ctx.write(`This chat has read from outside (${exposures.length}):\n`);
         for (const e of exposures) {
-          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toISOString()})\n`);
+          ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })})\n`);
         }
         ctx.write('`/exposure clear` empties the list.\n');
       },
@@ -1566,8 +1605,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write(`${MCP_OVER_SSH}\n`);
             return;
           }
-          await ctx.client.call('mcp.servers.remove', { id: args[1] });
-          ctx.write(`The MCP server "${sanitizeDisplayText(args[1])}" is removed.\n`);
+          ctx.write(mcpRemovalText(args[1], await ctx.client.call<McpRemoval>('mcp.servers.remove', { id: args[1] })));
           return;
         }
         if (args[0] === 'add' && args[1] && args[2]) {
@@ -1778,7 +1816,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{
-          skills: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+          skills: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean; problem?: string }>;
         }>(ctx, 'mod-skills', 'skills.list', { project });
         if (res.skills.length === 0) { ctx.write('There are no skills yet. `/skills discover` looks for them.\n'); return; }
         for (const s of res.skills) {
@@ -1786,6 +1824,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const en = s.enabled === false ? 'off' : 'on';
           const where = s.project ? 'this project' : 'all projects';
           ctx.write(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
+          if (s.problem) ctx.write(`    ${sanitizeDisplayText(s.problem)}\n`);
         }
       },
     }),
@@ -2122,7 +2161,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'cluster',
       category: 'modules',
-      summary: 'The machines that share the work: see them, or which one a task would go to',
+      summary: 'Your machines as a group: let one in, connect it, take it out, or see which one a task would go to',
       usage: '/cluster [list|route <capability...>]',
       complete: (a) => (a.length <= 1 ? ['list', 'route'] : []),
       async run(args, ctx) {
@@ -2223,7 +2262,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const writeLine = (text: string): void => ctx.write(`${sanitizeDisplayText(text)}\n`);
         if (args.length === 0) {
           // An update can wait for a long reply, and the next message must not wait for the update.
-          void writeUpdate(call, writeLine).catch((err) => writeLine(`The update failed: ${err instanceof Error ? err.message : String(err)}`));
+          void writeUpdate(call, writeLine).catch((err) => writeLine(whyNotDone('The update failed', err)));
           return;
         }
         await writeUntoldEnd(call, writeLine);
@@ -2309,7 +2348,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       aliases: ['plugin'],
       category: 'modules',
       summary: 'Plugins: install, start, stop or remove one',
-      usage: '/plugins [status|reload|unload <id>]',
+      usage: '/plugins [status|reload [<id>]|unload <id>]',
       complete: (a) => (a.length <= 1 ? ['status', 'reload', 'unload'] : []),
       run: (args, ctx) => runPluginsSlashCommand(args, ctx),
     }),
@@ -2334,6 +2373,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             await ctx.openWorkspaceModal('hosts');
             return;
           }
+          const problem = ctx.dataDir === undefined ? undefined : savedHostsProblem(ctx.dataDir);
+          if (problem !== undefined) ctx.write(`${sanitizeDisplayText(problem)}\n`);
           if (ctx.listHosts) {
             const listRes = await ctx.listHosts();
             ctx.write(formatCliHostList(listRes));
@@ -2537,7 +2578,11 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
       await Promise.race([made.catch(() => {}), new Promise((go) => { stopped.addEventListener('abort', go, { once: true }); })]);
     });
     if (isOver) break;
-    const answer: { readonly stopped: boolean } = await client.call('git.commit.stop', { cwd, force });
+    const answer = await client.call<{ readonly stopped: boolean }>('git.commit.stop', { cwd, force }).catch((err: unknown) => {
+      // The commit goes on, and how it ends is still said.
+      ctx.write(`${stripAllAnsi(whyNotDone('The hook could not be stopped', err)).trim()}\n`);
+      return { stopped: false };
+    });
     if (answer.stopped && !force) ctx.write('Stopping the hook. Ctrl+C again ends it at once.\n');
     force ||= answer.stopped;
   }
@@ -2589,7 +2634,7 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
       ctx.exit();
       return;
     }
-    ctx.write(`Not committed: ${stripAllAnsi(msg).trim()}\n`);
+    ctx.write(err instanceof StoppedWaitingError ? `${COMMIT_NOT_BEGUN}\n` : `Not committed: ${stripAllAnsi(msg).trim()}\n`);
   }
 }
 

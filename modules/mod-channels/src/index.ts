@@ -18,8 +18,10 @@ import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeass
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
 import { inOrder, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
-import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker } from './sharing.ts';
-import { TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
+import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './sharing.ts';
+import { telegramMessageId, TelegramNumbers, textOnTelegram, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
+import { BESIDE_EARLIER_POLL_MS, HURRIED_POLL_MS, TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
+import { EarlierFetches, type FetchedUpdate, type TimeSpan } from './earlier-fetches.ts';
 import { HeardChannels } from './heard.ts';
 import {
   discordHistory, discordMessageId, discordTime, MissedMessages, ntfyMessageId, seenOnNtfy, slackHistory, slackMessageId,
@@ -33,13 +35,16 @@ import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, ty
 import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature } from './whatsapp-ntfy.ts';
 
-import { extendedRoute, isExtendedChannelKind, noTokenSaved, registerExtendedChannelRpcs, validateExtendedChannelTarget, type ExtendedChannelKind, type ExtendedChannelSecretStorePort } from './extended-adapters.ts';
+import {
+  extendedRoute, isExtendedChannelKind, noTokenSaved, ownToken, registerExtendedChannelRpcs, validateExtendedChannelTarget,
+  type ExtendedChannelKind, type ExtendedChannelSecretStorePort, type SavedSecrets,
+} from './extended-adapters.ts';
 import type { IrcTransportFn } from './irc.ts';
 export * from './discord-gateway.ts';
 export * from './dlq-health.ts';
 export * from './extended-adapters.ts';
 export * from './homeassistant-chat.ts';
-export type { AnsweringMachine, ArrivedMessage, MessageSharing, MessageTaker } from './sharing.ts';
+export type { AnsweringMachine, ArrivedMessage, MessageSharing, MessageTaker, SaidAround } from './sharing.ts';
 export * from './slack-socket.ts';
 export * from './telegram-delegated.ts';
 export * from './whatsapp-ntfy.ts';
@@ -48,8 +53,10 @@ export type ChannelKind = 'telegram' | 'slack' | 'discord' | 'whatsapp' | 'ntfy'
 
 export interface ChannelSecretStorePort {
   get(key: string): string | undefined;
-  set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
+  set(key: string, value: string): void;
   delete(key: string): boolean;
+  /** The server that a token was saved for. Undefined where that isn't noted. */
+  savedFor?(key: string): string | undefined;
 }
 
 export interface ChannelProfile {
@@ -155,7 +162,23 @@ const MAX_RETAINED_CHANNEL_MESSAGES = 5_000;
 const MAX_CHANNEL_SENDER_CHARS = 128;
 const TELEGRAM_TOKEN_RE = /^\d+:[A-Za-z0-9_-]+$/;
 const TELEGRAM_POLL_MAX_BACKOFF_MS = 300_000;
+/** So many updates Telegram gives at once. */
+const TELEGRAM_PAGE = 25;
 const UpdateSchema = z.object({ update_id: z.number() });
+/** An answer to something older hardly comes later than what is looked at. */
+const SAID_BEFORE_MS = 60_000;
+const NumberedUpdateSchema = z.object({
+  message: z.object({
+    message_id: z.number(),
+    /** The second in which it was written. */
+    date: z.number().optional(),
+    chat: z.object({ id: z.union([z.number(), z.string()]) }),
+  }),
+});
+const telegramId = (updateId: number): string => `tg_${updateId}`;
+/** Those that never came here get a number of their own, below the ones Telegram gives. */
+const BEFORE_ALL_UPDATES = 1_000_000_000_000;
+const TelegramSentSchema = z.object({ result: z.object({ message_id: z.number() }) });
 const LISTENER_RETRY_MS = 3_000;
 const LISTENER_RETRY_MAX_MS = 60_000;
 const LISTENER_TOKENS = { telegram: 'TELEGRAM_BOT_TOKEN', slack: 'SLACK_APP_TOKEN', discord: 'DISCORD_BOT_TOKEN' } as const;
@@ -193,6 +216,10 @@ class TelegramPollHttpError extends Error {
     this.retryAfterMs = retryAfterMs;
   }
 }
+
+type FetchedByAnother = TimeSpan & { readonly isUnsure?: boolean; readonly since?: number };
+
+const around = (time: number): NonNullable<ArrivedMessage['cameAt']> => ({ from: time, to: time });
 
 function normalizeAllowedSenderIds(raw?: readonly string[] | null): string[] | undefined {
   if (raw === undefined || raw === null) return undefined;
@@ -446,6 +473,17 @@ export class ChannelManager implements MessageTaker {
   /** The channels that are polled again and again. */
   private readonly telegramPolling = new Set<string>();
   private readonly telegramTurn = new TelegramTurn();
+  private readonly earlierFetches = new EarlierFetches();
+  private readonly telegramNumbers = new Map<string, TelegramNumbers>();
+  /** What has been heard from Telegram; 'unknown' when another machine has asked since, undefined when nobody has since the start. */
+  private telegramHeard: HeardUpTo | 'unknown' | undefined;
+  /** When this installation was updated from 4.4.0 or an earlier version. */
+  private readonly updatedAt: number;
+  /** When Telegram was asked last, if all that came since then has come here. */
+  private telegramAskedAt = 0;
+  /** Another machine takes over in a moment. */
+  private isHandingOver = false;
+  private takingKept: Promise<boolean> | undefined;
   private readonly dlqReplayInFlight = new Set<string>();
   /** Something about the channels has changed that a screen shows. */
   onChanged: (() => void) | undefined;
@@ -495,6 +533,9 @@ export class ChannelManager implements MessageTaker {
     runSchemaMigrations(this.db, 'mod-channels-profiles', MOD_CHANNELS_PROFILES_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
+    this.updatedAt = this.db.query<{ at: number }, []>(
+      "SELECT applied_at AS at FROM schema_migrations WHERE namespace = 'mod-channels-profiles' AND version = 5",
+    ).get()?.at ?? 0;
     this.offsets = new DurableChannelOffsetStore(this.db);
     this.delegatedReviews = new DelegatedTelegramReviewQueue(this.db);
     this.dlq = new ChannelDeadLetterStore(this.db);
@@ -557,6 +598,16 @@ export class ChannelManager implements MessageTaker {
     if (!syncVal) return undefined;
     return this.resolveExternalRefOrThrow(key, syncVal);
   }
+
+  private async savedForAsync(key: string, serverKey: string): Promise<string | undefined> {
+    const isFor = this.options?.secretStore?.savedFor?.(key);
+    return isFor ? this.resolveExternalRefOrThrow(serverKey, isFor) : undefined;
+  }
+
+  readonly savedSecrets: SavedSecrets = {
+    lookupVaultSecretAsync: (key) => this.lookupVaultSecretAsync(key),
+    savedForAsync: (key, serverKey) => this.savedForAsync(key, serverKey),
+  };
 
   private async lookupEnvSecretAsync(key: string): Promise<string | undefined> {
     const envVal = this.lookupEnvSecret(key);
@@ -939,6 +990,7 @@ export class ChannelManager implements MessageTaker {
     const botId = token.slice(0, token.indexOf(':'));
     if (botId !== this.telegramBotId) {
       this.telegramBotId = botId;
+      this.earlierFetches.clear();
       this.options?.sharing?.placesChanged();
     }
     return botId;
@@ -1011,7 +1063,8 @@ export class ChannelManager implements MessageTaker {
         return !token || markInSlack(this.callService, token, profile.target, writtenAt!, me);
       }
       case 'discord': {
-        const token = await this.lookupSecretAsync('DISCORD_BOT_TOKEN');
+        // One that comes from another machine once more has no message of its own there.
+        const token = id.startsWith(discordMessageId('')) ? await this.lookupSecretAsync('DISCORD_BOT_TOKEN') : undefined;
         return !token || markInDiscord(this.callService, token, profile.target, id.slice(discordMessageId('').length), me);
       }
       case 'ntfy': {
@@ -1032,29 +1085,95 @@ export class ChannelManager implements MessageTaker {
     const profile = this.getRawProfile(channelId);
     const place = this.listening().find(({ id }) => id === channelId)?.place;
     if (!profile || place === undefined) return undefined;
+    const account = profile.kind === 'ntfy' ? sender : accountId(profile.kind, sender);
+    const said = await this.lastSaid(profile, (each) => each === account);
+    return said?.map((each) => ({ ...each, id: messageIdOf({ place, id: each.id }) }));
+  }
+
+  private async lastSaid({ kind, target }: ChannelProfile, isUser: (account: string) => boolean, since?: number): Promise<readonly SaidInChat[] | undefined> {
+    if (kind === 'ntfy') return inOrder(await saidOnNtfy(this.callService, await this.resolvePinnedNtfyAccessTokenAsync(target), target, isUser));
+    if (kind !== 'slack' && kind !== 'discord') return undefined;
+    const token = await this.lookupSecretAsync(kind === 'slack' ? 'SLACK_BOT_TOKEN' : 'DISCORD_BOT_TOKEN');
+    return token ? inOrder(await (kind === 'slack' ? saidInSlack : saidInDiscord)(this.callService, token, target.trim(), isUser, since)) : undefined;
+  }
+
+  async saidAround({ place, id: messageId, writtenAt, cameAt }: ArrivedMessage): Promise<readonly SaidAround[]> {
+    const profile = this.channelAt(place);
+    if (!profile) return [];
     const { kind, target } = profile;
-    const account = accountId(kind, sender);
-    let said: readonly SaidInChat[];
-    if (kind === 'ntfy') {
-      said = await saidOnNtfy(this.callService, await this.resolvePinnedNtfyAccessTokenAsync(target), target, sender);
-    } else if (kind === 'slack' || kind === 'discord') {
-      const token = await this.lookupSecretAsync(kind === 'slack' ? 'SLACK_BOT_TOKEN' : 'DISCORD_BOT_TOKEN');
-      if (!token) return undefined;
-      said = await (kind === 'slack' ? saidInSlack : saidInDiscord)(this.callService, token, target.trim(), account);
-    } else {
-      return undefined;
+    const since = (cameAt?.from ?? Date.now()) - SAID_BEFORE_MS;
+    const own = this.ownMessages(place);
+    const isByAnother = async (id: string | undefined): Promise<boolean> => id !== undefined && !await own.isFromHere(id) && !await own.isFromLinked(id);
+    const said: SaidAround[] = [];
+    if (kind === 'telegram') {
+      const token = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
+      if (!token || writtenAt === undefined) return [];
+      const { chatId } = parseTelegramTarget(target);
+      const found = await this.numbersIn(chatId).around(Number(writtenAt), since, chatId, this.askingTelegram(token));
+      const waiting = new Set(this.earlierFetches.open().flatMap(({ id, fetched }) => (fetched ? [] : [telegramId(id)])));
+      for (const { number, isByBot, from, to, fetched, id = String(number) === writtenAt ? messageId : telegramMessageId(number) } of found) {
+        if (!isByBot || await isByAnother(id)) said.push({ id, isReply: isByBot, from, to, fetched, isWaiting: waiting.has(id) });
+      }
+      return said;
     }
-    return inOrder(said).map((each) => ({ ...each, id: messageIdOf({ place, id: each.id }) }));
+    // ntfy gives the second only.
+    const later = kind === 'ntfy' ? 999 : 0;
+    const numberOf = (id: string): string | undefined => (
+      kind === 'slack' ? slackMessageId(target.trim(), { ts: id }) : kind === 'discord' ? discordMessageId(id) : ntfyMessageId(id)
+    );
+    const isUser = (account: string): boolean => !needsKnownAccount(kind, target) || isKnownAccount(profile, account);
+    for (const { id, isReply, at } of await this.lastSaid(profile, isUser, since) ?? []) {
+      if (at + later >= since && (!isReply || await isByAnother(numberOf(id)))) said.push({ id, isReply, from: at, to: at + later });
+    }
+    return said;
+  }
+
+  /** The messages of a Telegram bot are numbered in one row, except in the supergroups, which have a row of their own each. */
+  private numbersIn(chatId: string): TelegramNumbers {
+    const row = chatId.startsWith('-100') ? chatId : '';
+    const numbers = this.telegramNumbers.get(row) ?? new TelegramNumbers();
+    this.telegramNumbers.set(row, numbers);
+    return numbers;
+  }
+
+  private askingTelegram(token: string): AskTelegram {
+    return {
+      call: (method, url, init = {}) => this.requestPublic(method, url, init, true, 'Telegram'),
+      url: `https://api.telegram.org/bot${assertValidTelegramToken(token)}`,
+      signal: this.end.signal,
+    };
   }
 
   isTaken({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): boolean {
+    // A machine that has missed it asks with its number.
+    const [, number] = /^telegram_(\d+)$/.exec(id) ?? [];
+    const knownAs = number === undefined ? undefined : this.numbersIn(place.slice(place.lastIndexOf(':') + 1)).idOf(Number(number));
+    if (knownAs !== undefined && knownAs !== id) return true;
     return this.listening().some((c) => c.place === place && this.dedup.has(`${c.id}:${id}`))
       // GoodVibes may have ended between giving it to the session and noting that.
       || this.options?.isInSession?.(messageIdOf({ place, id })) === true;
   }
 
-  noteTaken({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): void {
-    for (const c of this.listening()) if (c.place === place) this.dedup.claim(`${c.id}:${id}`);
+  noteTaken({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>, isByEarlier = false): void {
+    for (const c of this.listening()) {
+      if (c.place !== place) continue;
+      this.dedup.note(`${c.id}:${id}`);
+      this.dedup.release(`${c.id}:left:${id}`);
+      if (isByEarlier) this.dedup.claim(`${c.id}:earlier:${id}`);
+    }
+  }
+
+  isLeftOut({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): boolean {
+    return this.listening().some((c) => c.place === place && this.dedup.has(`${c.id}:left:${id}`));
+  }
+
+  /** Up to 4.4.0 a message was noted before it was answered. So one from just before the update may have no answer. */
+  isOnlyNoted({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): boolean {
+    return this.listening().some((c) => c.place === place && this.dedup.isFromBefore(`${c.id}:${id}`, this.updatedAt));
+  }
+
+  isByEarlier({ place, id }: Pick<ArrivedMessage, 'place' | 'id'>): boolean {
+    return this.listening().some((c) => c.place === place && this.dedup.has(`${c.id}:earlier:${id}`));
   }
 
   isReplyAwaited(): boolean {
@@ -1143,6 +1262,10 @@ export class ChannelManager implements MessageTaker {
       token: () => this.lookupSecretAsync(isSlack ? 'SLACK_BOT_TOKEN' : 'DISCORD_BOT_TOKEN'),
       own: this.ownMessages(place),
     };
+    const writtenAt = (position: string): number => (isSlack ? Number(position) * 1000 : discordTime(position));
+    const about = (position: string): Pick<ArrivedMessage, 'place' | 'cameAt' | 'writtenAt'> => (
+      { place, cameAt: around(writtenAt(position)), ...(isSlack ? { writtenAt: position } : {}) }
+    );
     const { heard } = this;
     const missed = new MissedMessages({
       history: isSlack
@@ -1157,8 +1280,8 @@ export class ChannelManager implements MessageTaker {
       keepListenedUntil: (listenedUntil) => heard.keep(id, { listenedUntil }),
       repliesMissing: () => heard.of(id).repliesMissing,
       keepRepliesMissing: (repliesMissing) => heard.keep(id, { repliesMissing }),
-      take: (message, position) => this.pass({ ...message, place, sessionId, ...(isSlack ? { writtenAt: position } : {}) }, id),
-      leaveOut: (message, position) => this.leaveOut({ ...message, place }, id, isSlack ? Number(position) * 1000 : discordTime(position)),
+      take: (message, position) => this.pass({ ...message, ...about(position), sessionId }, id),
+      leaveOut: (message, position) => this.leaveOut({ ...message, ...about(position), sessionId }, id, writtenAt(position)),
       onCaughtUp: () => this.tellLeftOut(id),
       onChanged: () => this.onChanged?.(),
     });
@@ -1193,9 +1316,13 @@ export class ChannelManager implements MessageTaker {
     if (accountCodeIn(message.content) !== undefined) return void await this.pass(message, channelId);
     if (this.isTaken(message) || !this.accepts(message)) return;
     const { sharing } = this.options ?? {};
-    const isAnswered = sharing?.isSharedWithEarlier(message.place) === true || await sharing?.isKnown(message) === true;
+    const isAnswered = await sharing?.isKnown(message) === true;
+    if (!isAnswered && sharing && sharing.countEarlier() > 0) return void await this.pass({ ...message, isSeen: true }, channelId);
+    if (this.disposed || this.isTaken(message)) return;
     this.db.transaction(() => {
       this.noteTaken(message);
+      // The other machine may only be about to answer it, and asks whether this one has.
+      for (const { id, place } of this.listening()) if (place === message.place) this.dedup.claim(`${id}:left:${message.id}`);
       if (!isAnswered) this.heard.leaveOut(channelId, writtenAt);
     })();
   }
@@ -1544,9 +1671,13 @@ export class ChannelManager implements MessageTaker {
     const { sharing } = this.options ?? {};
     if (this.telegramPollInFlight.size > 0) return [];
     const account = `telegram:${botId}`;
+    const isBesideEarlier = sharing !== undefined && sharing.countEarlier() > 0;
     const fetchesHere = sharing?.fetchesHere(account) !== false;
+    const isShared = this.places().some((place) => place.startsWith(`${account}:`) && sharing?.isShared(place) === true);
+    if (!fetchesHere || isBesideEarlier) this.telegramAskedAt = 0;
+    if (!isBesideEarlier && !(fetchesHere && isShared)) this.telegramHeard = 'unknown';
     if (!fetchesHere) this.telegramTurn.leave();
-    if (!fetchesHere && this.keptUpdates(botId).length === 0) return [];
+    if (!fetchesHere && !isBesideEarlier && this.keptUpdates(botId).length === 0) return [];
     this.telegramPollInFlight.add(channelId);
     const pollAc = new AbortController();
     this.telegramPollControllers.set(channelId, pollAc);
@@ -1557,42 +1688,60 @@ export class ChannelManager implements MessageTaker {
     };
     const ingested: ChannelInboundMessage[] = [];
     const take = (update: unknown): Promise<boolean> => this.takeTelegramUpdate(update, { botId, polled, sessionId, isCurrent, ingested });
-    const takeKept = async (): Promise<boolean> => {
-      for (const { update_id, update_json } of this.keptUpdates(botId)) {
-        if (!await take(JSON.parse(update_json))) return false;
-        this.db.query('DELETE FROM mod_channel_fetched_updates WHERE bot_id = ? AND update_id = ?').run(botId, update_id);
-      }
-      return true;
-    };
+    const takeKept = (): Promise<boolean> => this.takeKeptUpdates(botId, take);
     try {
+      if (isBesideEarlier) {
+        await this.pollBesideEarlier({ token, botId, channelId, account, signal: pollAc.signal, isCurrent });
+        const isTaken = takeKept();
+        // Until it is known who answers one of them, the others must not be missed.
+        if (options) await isTaken;
+        else isTaken.catch(() => { /* it stays for the next time */ });
+        return ingested;
+      }
+      this.earlierFetches.clear();
       if (!fetchesHere) await takeKept();
       while (fetchesHere) {
         const askedAt = Date.now();
         const offset = this.offsets.getBotOffset(botId, channelId);
         const updates = await this.askTelegram(token, offset, pollAc.signal, isCurrent);
         // Telegram gives nobody any more what comes before the offset.
-        if (!updates || !await takeKept()) break;
+        if (!updates) break;
+        if (isShared) {
+          const came = { from: this.telegramAskedAt, to: Date.now() };
+          this.noteNumbers(channelId, askedAt, updates.flatMap((update) => {
+            const id = updateIdOf(update);
+            return id === undefined ? [] : [{ id, update, came }];
+          }));
+          this.heardTelegram(askedAt);
+        }
+        this.telegramAskedAt = askedAt;
+        if (!await takeKept()) break;
         const ids = updates.map(updateIdOf).filter((id) => id !== undefined);
         const place = sharing?.placeAmongUnreached(account);
         if (!this.telegramTurn.isMine(place, askedAt, ids.length > 0 ? Math.min(...ids) : undefined)) break;
+        if (!ids.some((id) => id >= offset)) break;
         if (place === undefined) {
-          for (const update of updates) {
-            if (!await take(update)) break;
-            // Only now, so that it comes again when GoodVibes ends in the middle.
-            const id = updateIdOf(update);
-            if (id !== undefined && id >= offset) this.offsets.saveBotOffset(botId, channelId, id + 1);
+          let areTaken = true;
+          try {
+            for (const update of updates) {
+              areTaken = await take(update);
+              if (!areTaken) break;
+              // Only now, so that it comes again when GoodVibes ends in the middle.
+              const id = updateIdOf(update);
+              if (id !== undefined && id >= offset) this.offsets.saveBotOffset(botId, channelId, id + 1);
+            }
+          } catch (err) {
+            const next = this.offsets.getBotOffset(botId, channelId);
+            if (next > offset) await this.askTelegram(token, next, pollAc.signal, isCurrent).catch(() => {});
+            throw err;
           }
+          // Telegram only forgets them when it is asked the next time, and gives them to any other machine until then.
+          if (areTaken) continue;
           break;
         }
-        if (ids.length === 0) break;
         // Another machine may be there that can't be asked. It must not get them too, so they are taken from Telegram first.
         this.db.transaction(() => {
-          for (const update of updates) {
-            const id = updateIdOf(update);
-            if (id !== undefined) {
-              this.db.query('INSERT OR IGNORE INTO mod_channel_fetched_updates (bot_id, update_id, update_json) VALUES (?, ?, ?)').run(botId, id, JSON.stringify(update));
-            }
-          }
+          for (const update of updates) this.keepUpdate(botId, update);
           this.offsets.saveBotOffset(botId, channelId, Math.max(...ids) + 1);
         })();
       }
@@ -1603,6 +1752,192 @@ export class ChannelManager implements MessageTaker {
       }
       this.telegramPollInFlight.delete(channelId);
     }
+  }
+
+  /**
+   * A machine with an earlier version asks for the same messages, answers them while it leads, and else lets them go.
+   * So this one looks at what waits without making Telegram forget it, until it is known who answers.
+   */
+  private async pollBesideEarlier({ token, botId, channelId, account, signal, isCurrent }: {
+    readonly token: string;
+    readonly botId: string;
+    readonly channelId: string;
+    readonly account: string;
+    readonly signal: AbortSignal;
+    readonly isCurrent: () => boolean;
+  }): Promise<void> {
+    const { earlierFetches } = this;
+    const sharing = this.options!.sharing!;
+    const kept = this.telegramHeard ? undefined : this.heard.of(channelId).numbers;
+    const last = kept?.messages.at(-1);
+    if (kept && last) {
+      this.numbersIn('').restore(kept);
+      this.telegramHeard = { number: last[0], at: kept.until };
+    }
+    for (;;) {
+      const heard = typeof this.telegramHeard === 'object' ? this.telegramHeard : undefined;
+      const isLate = (): boolean => heard !== undefined && Date.now() - heard.at > TELEGRAM_POLL_MS;
+      const unknown = heard && isLate() ? await this.unknownInChats(heard, this.askingTelegram(token)).catch(() => undefined) : undefined;
+      if (!isCurrent()) return;
+      const askedAt = Date.now();
+      const updates = await this.askTelegram(token, this.offsets.getBotOffset(botId, channelId), signal, isCurrent);
+      if (!updates) return;
+      const waiting = new Map(updates.flatMap((update) => {
+        const id = updateIdOf(update);
+        return id === undefined ? [] : [[id, update] as const];
+      }));
+      const isOnlyOne = sharing.countEarlier() < 2;
+      const gone = earlierFetches.saw(waiting, updates.length < TELEGRAM_PAGE, askedAt, isOnlyOne);
+      this.db.transaction(() => {
+        for (const { update, fetched } of gone) this.keepUpdate(botId, update, fetched);
+      })();
+      const open = earlierFetches.open();
+      this.noteNumbers(
+        channelId,
+        askedAt,
+        // The other machine gets it within its next round.
+        open.map(({ came, ...rest }) => ({ ...rest, came: { from: came.from, to: came.to + TELEGRAM_POLL_MS } })),
+        [...gone, ...open.flatMap(({ update, came, fetched }) => (fetched ? [{ update, fetched: { ...fetched, since: came.from } }] : []))],
+      );
+      // What Telegram has forgotten was fetched a round before.
+      if (unknown && heard) this.keepMissed(botId, heard, unknown, isOnlyOne ? askedAt - TELEGRAM_POLL_MS : askedAt);
+      // When the chats could not be looked at, or Telegram answered late, that is made up for the next time.
+      if (unknown || !isLate()) this.heardTelegram(askedAt);
+      const isMine = sharing.fetchesHere(account)
+        && this.telegramTurn.isMine(sharing.placeAmongUnreached(account), askedAt, earlierFetches.open()[0]?.id);
+      const ledUntil = sharing.earlierLedUntil();
+      const isForgotten = this.db.transaction(() => {
+        for (const each of isMine ? earlierFetches.open() : []) {
+          const fetched = earlierFetches.fetchedThere(each, ledUntil);
+          this.keepUpdate(botId, each.update, fetched && { ...fetched, since: each.came.from });
+          earlierFetches.settle(each.id);
+        }
+        const next = isMine ? earlierFetches.settledBelow() : undefined;
+        if (next === undefined) return false;
+        this.offsets.saveBotOffset(botId, channelId, next);
+        earlierFetches.forgets(next);
+        return true;
+      })();
+      earlierFetches.looked();
+      // Telegram forgets them when it is asked the next time.
+      if (!isForgotten) return;
+    }
+  }
+
+  /**
+   * Keeps which messages the numbers belong to that Telegram has given out. A machine that goes back to an earlier
+   * version may answer the chat from then on, and is only known by the messages nobody else has sent.
+   */
+  private noteNumbers(
+    channelId: string,
+    askedAt: number,
+    updates: readonly { readonly id: number; readonly update: unknown; readonly came: TimeSpan }[],
+    gone: readonly FetchedUpdate[] = [],
+  ): void {
+    if (updates.length + gone.length === 0 && !this.isHandingOver) return;
+    const kept = this.heard.of(channelId).numbers;
+    if (kept) this.numbersIn('').restore(kept);
+    const isNew = updates.map(({ id, update, came: { from, to } }) => {
+      const { message } = NumberedUpdateSchema.safeParse(update).data ?? {};
+      // After a start only Telegram knows how long it has waited there.
+      const since = from > 0 ? from : Math.min(to, Math.max(0, (message?.date ?? 0) - 1) * 1_000);
+      const chatId = String(message?.chat.id);
+      return message !== undefined && this.numbersIn(chatId).came(message.message_id, { chatId, id: telegramId(id), from: since, to });
+    }).some(Boolean);
+    const isFetched = gone.map(({ update, fetched }) => {
+      const { message } = NumberedUpdateSchema.safeParse(update).data ?? {};
+      return message !== undefined && this.numbersIn(String(message.chat.id)).wasFetched(message.message_id, fetched);
+    }).some(Boolean);
+    if (isNew || isFetched || this.isHandingOver) this.heard.keep(channelId, { numbers: this.numbersIn('').toKeep(askedAt) });
+  }
+
+  /** All that came until then is known here. */
+  private heardTelegram(at: number): void {
+    const number = this.numbersIn('').last();
+    if (number !== undefined) this.telegramHeard = { number, at };
+  }
+
+  /**
+   * A machine with an earlier version that doesn't lead fetches what is written to the bot too, and lets it go. So what
+   * came while this one didn't ask for longer than a round of the other may be gone from Telegram. It still stands in
+   * the chat. In a group it may not be meant for the bot, so only the user's own chats are looked at.
+   */
+  private async unknownInChats(heard: HeardUpTo, ask: AskTelegram): Promise<ReadonlyMap<string, readonly number[]>> {
+    const chatIds = this.places().flatMap((place) => /^telegram:[^:]*:([1-9]\d*)$/.exec(place)?.[1] ?? []);
+    return new Map(await Promise.all(chatIds.map(async (chatId) => [chatId, await this.numbersIn(chatId).unknownSince(heard, chatId, ask)] as const)));
+  }
+
+  /**
+   * `unknown`: what stood in the chats before Telegram was asked for what waits. What it didn't give out then, it never
+   * will: another machine has fetched it, by `until` at the latest.
+   */
+  private keepMissed(botId: string, heard: HeardUpTo, unknown: ReadonlyMap<string, readonly number[]>, until: number): void {
+    for (const [chatId, numbers] of unknown) {
+      for (const number of numbers) {
+        const came = this.numbersIn(chatId).missed(number, chatId, heard, until);
+        const message = { message_id: number, chat: { id: chatId, type: 'private' }, from: { id: chatId, is_bot: false } };
+        if (came) this.keepUpdate(botId, { update_id: number - BEFORE_ALL_UPDATES, isMissed: true, message }, { ...came, since: came.from });
+      }
+    }
+  }
+
+  /** The text of a message that never came here. */
+  private async readMissed(channel: ChannelProfile, chatId: string, number: number): Promise<string | undefined> {
+    const token = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
+    if (!token) throw noTokenSaved('Telegram', 'TELEGRAM_BOT_TOKEN');
+    const from = Date.now();
+    return textOnTelegram(chatId, number, this.askingTelegram(token), (copy) => {
+      this.noteSent(channel, telegramMessageId(copy));
+      this.numbersIn(chatId).sent(copy, { chatId, from, to: Date.now() });
+    });
+  }
+
+  async whenClear(): Promise<void> {
+    if (this.telegramPolling.size > 0) await this.earlierFetches.whenClear();
+  }
+
+  isCatchingUp(): boolean {
+    return [...this.missed.values()].some(({ isBehind }) => isBehind) || [...this.ntfySubscribers.values()].some(({ isOpen }) => !isOpen);
+  }
+
+  cameBefore(): readonly NonNullable<ArrivedMessage['cameAt']>[] {
+    if (!this.telegramBotId || this.telegramPolling.size === 0) return [];
+    return this.keptUpdates(this.telegramBotId).flatMap(({ update_json }) => {
+      const { fetched } = JSON.parse(update_json) as { readonly fetched?: FetchedByAnother };
+      return fetched ? [fetched] : [];
+    });
+  }
+
+  handsOver(): void {
+    this.isHandingOver = true;
+  }
+
+  async whenHandedOver(): Promise<void> {
+    if (this.telegramPolling.size > 0) await this.earlierFetches.whenFetched();
+    // Whoever asked Telegram begins with it now.
+    await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+    await this.takingKept;
+  }
+
+  /** Goes through what was taken from Telegram, one after the other; false when it could not be finished. */
+  private takeKeptUpdates(botId: string, take: (update: unknown) => Promise<boolean>): Promise<boolean> {
+    this.takingKept ??= (async () => {
+      for (;;) {
+        const [kept] = this.keptUpdates(botId);
+        if (!kept) return true;
+        if (!await take(JSON.parse(kept.update_json))) return false;
+        this.db.query('DELETE FROM mod_channel_fetched_updates WHERE bot_id = ? AND update_id = ?').run(botId, kept.update_id);
+      }
+    })().finally(() => { this.takingKept = undefined; });
+    return this.takingKept;
+  }
+
+  /** With `fetched`, another machine has got it too, in this time, or may have. */
+  private keepUpdate(botId: string, update: unknown, fetched?: FetchedByAnother): void {
+    const id = updateIdOf(update);
+    if (id === undefined) return;
+    this.db.query('INSERT OR IGNORE INTO mod_channel_fetched_updates (bot_id, update_id, update_json) VALUES (?, ?, ?)')
+      .run(botId, id, JSON.stringify(fetched ? { ...(update as object), fetched } : update));
   }
 
   /** What was taken from Telegram but not answered yet. */
@@ -1616,7 +1951,7 @@ export class ChannelManager implements MessageTaker {
   private async askTelegram(token: string, offset: number, stopped: AbortSignal, isCurrent: () => boolean): Promise<readonly unknown[] | undefined> {
     const pollErrorSecrets = [token];
     const fetchImpl = this.options?.fetchImpl ?? fetch;
-    const url = `https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&limit=25`;
+    const url = `https://api.telegram.org/bot${token}/getUpdates?offset=${offset}&limit=${TELEGRAM_PAGE}`;
     let resp: Response;
     try {
       const dest = fetchImpl === fetch ? await resolveSafePublicDestination(url, this.options?.dnsLookupFn, { requireHttps: true }) : undefined;
@@ -1670,7 +2005,12 @@ export class ChannelManager implements MessageTaker {
       update_id?: number;
       /** It came here in a backup, see `keepFromBackup`. */
       isFromBackup?: boolean;
+      /** See `keepUpdate`. */
+      fetched?: FetchedByAnother;
+      /** It never came here, see `keepMissed`. */
+      isMissed?: boolean;
       message?: {
+        message_id?: number;
         chat?: { id?: number | string; type?: string } | null;
         from?: { id?: number | string; is_bot?: boolean; username?: string; first_name?: string } | null;
         text?: string;
@@ -1682,7 +2022,7 @@ export class ChannelManager implements MessageTaker {
       ? String(rawFrom.id)
       : (typeof rawFrom?.id === 'string' && /^-?\d+$/.test(rawFrom.id.trim()) ? rawFrom.id.trim() : '');
     // Require an explicit non-bot sender with a valid immutable from.id (reject missing msg.from / msg.from.id).
-    if (!msg?.text || !rawFrom || rawFrom.is_bot === true || !fromId) return true;
+    if (!msg || (!msg.text && !upd.isMissed) || !rawFrom || rawFrom.is_bot === true || !fromId) return true;
     const { sharing } = this.options ?? {};
     const chatId = String(msg.chat?.id ?? '');
     const sender = `tg:${fromId}`;
@@ -1695,30 +2035,38 @@ export class ChannelManager implements MessageTaker {
       && /^[1-9]\d*$/.test(chatId)
       && msg.chat?.type === 'private'
       && fromId === chatId;
-    const externalMessageId = typeof upd.update_id === 'number' ? `tg_${upd.update_id}` : undefined;
+    const externalMessageId = upd.isMissed ? telegramMessageId(msg.message_id!) : typeof upd.update_id === 'number' ? telegramId(upd.update_id) : undefined;
     const listenerSessionId = target === polled ? sessionId || undefined : undefined;
     const isShared = externalMessageId !== undefined && !upd.isFromBackup && sharing?.isShared(place) === true;
+    const { fetched } = upd;
+    const read = upd.isMissed ? () => this.readMissed(target ?? polled, chatId, msg.message_id!) : undefined;
     const isAnswered = isShared && await sharing!.settle({
-      place, id: externalMessageId, sender, content: msg.text, isGroup: isGroupChat, isDirect: isPrivateOwnerDm, sessionId: listenerSessionId,
+      place, id: externalMessageId, sender, content: msg.text ?? '', read, isGroup: isGroupChat, isDirect: isPrivateOwnerDm, sessionId: listenerSessionId,
+      ...(typeof msg.message_id === 'number' ? { writtenAt: String(msg.message_id) } : {}),
+      ...(fetched ? { cameAt: { from: fetched.from, to: fetched.to, since: fetched.since, fetched: fetched.isUnsure ? 'maybe' : 'yes' } } : {}),
     });
     if (!isCurrent()) return false;
+    if (isAnswered) return true;
+    const content = read ? await read() : msg.text;
+    if (!isCurrent()) return false;
+    if (!content) return true;
 
     // Enforce sender allowlist when configured, AND require an explicit sender allowlist for group/supergroup chats.
     if (!target || !this.isTelegramSenderAllowed(target, fromId, isGroupChat)) {
       const holder = target ?? polled;
-      if (!isAnswered && holder.quarantineNonOwner) {
-        this.delegatedReviews.enqueue({ channelId: holder.id, sender, content: msg.text });
+      if (holder.quarantineNonOwner) {
+        this.delegatedReviews.enqueue({ channelId: holder.id, sender, content });
         this.onChanged?.();
       }
     } else if (upd.isFromBackup) {
-      this.keepFromBackup(target, { place, id: externalMessageId, sender, content: msg.text });
+      this.keepFromBackup(target, { place, id: externalMessageId, sender, content });
       this.onChanged?.();
     } else if (!isShared) {
-      const takenByPayments = isPrivateOwnerDm && await this.offerReply(msg.text, false);
+      const takenByPayments = isPrivateOwnerDm && await this.offerReply(content, false);
       if (!isCurrent()) return false;
       if (!takenByPayments) {
         try {
-          ingested.push(this.receiveInbound({ channelId: target.id, sender, content: msg.text, sessionId: listenerSessionId, externalMessageId }));
+          ingested.push(this.receiveInbound({ channelId: target.id, sender, content, sessionId: listenerSessionId, externalMessageId }));
         } catch (err) {
           if (!isDroppedInbound(err)) throw err;
         }
@@ -1924,17 +2272,21 @@ export class ChannelManager implements MessageTaker {
       ? Math.max(1_000, Math.min(Math.floor(rawInterval), TELEGRAM_POLL_MAX_BACKOFF_MS))
       : TELEGRAM_POLL_MS;
     let consecutiveFailures = 0;
+    const pauseMs = (): number => {
+      if (!this.options?.sharing?.countEarlier()) return baseIntervalMs;
+      return this.isHandingOver || this.earlierFetches.isWatched() ? HURRIED_POLL_MS : Math.min(baseIntervalMs, BESIDE_EARLIER_POLL_MS);
+    };
 
     const scheduleNext = (delayMs: number): void => {
       if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
-      const clampedDelay = Math.max(1_000, Math.min(Math.floor(delayMs), TELEGRAM_POLL_MAX_BACKOFF_MS));
+      const clampedDelay = Math.max(HURRIED_POLL_MS, Math.min(Math.floor(delayMs), TELEGRAM_POLL_MAX_BACKOFF_MS));
       const timer = setTimeout(() => {
         if (this.telegramPollTimers.get(channelId) === timer) {
           this.telegramPollTimers.delete(channelId);
         }
         if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
         if (this.telegramPollInFlight.has(channelId)) {
-          scheduleNext(baseIntervalMs);
+          scheduleNext(pauseMs());
           return;
         }
         // Each poll reads the listed IDs and the review setting as they are saved now.
@@ -1946,10 +2298,11 @@ export class ChannelManager implements MessageTaker {
               if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             }
             consecutiveFailures = 0;
-            scheduleNext(baseIntervalMs);
+            scheduleNext(pauseMs());
           },
           (err) => {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
+            this.earlierFetches.looked(true);
             consecutiveFailures += 1;
             const safeMsg = maskChannelTarget(err instanceof Error ? err.message : String(err));
             const alert = this.health.recordFailure(this.named(channelId), safeMsg, this.healthyPeerChannelIds(channelId));
@@ -1976,11 +2329,12 @@ export class ChannelManager implements MessageTaker {
       this.telegramPollTimers.set(channelId, timer);
     };
 
-    scheduleNext(baseIntervalMs);
+    scheduleNext(pauseMs());
   }
 
   stopTelegramPolling(channelId: string, opts?: { readonly persistStopped?: boolean | undefined }): boolean {
     this.telegramPolling.delete(channelId);
+    if (this.telegramPolling.size === 0) this.earlierFetches.clear();
     if (opts?.persistStopped !== false) {
       this.setListenerEnabledFlag(channelId, false);
     }
@@ -2287,11 +2641,13 @@ export class ChannelManager implements MessageTaker {
         if (msg.isBot || msg.isSystem || !msg.content.trim()) return;
         // Strict channel scoping: ignore messages from guild/DM channels other than profile.target
         if (msg.channelId !== profile.target) return;
+        const cameAt = around(Date.now());
         missed.live(msg.id, () => this.pass({
           place: `discord:${msg.channelId}`,
           id: discordMessageId(msg.id),
           sender: `discord:${msg.authorId}`,
           content: msg.content,
+          cameAt,
           sessionId: sessionId || undefined,
         }, channelId)).catch(() => { /* a repeat, an account that is not added, or the one-time code */ });
       },
@@ -2339,26 +2695,34 @@ export class ChannelManager implements MessageTaker {
     topicUrl: string,
     token: string | undefined,
     configuredServerUrl: string | undefined,
+    isFor?: string,
   ): string | undefined {
     if (!token || !configuredServerUrl) return undefined;
+    // GoodVibes up to 4.4 also saved a name alone, such as ntfy.example.com.
+    const server = /^[a-z][a-z0-9+.-]*:\/\//i.test(configuredServerUrl) ? configuredServerUrl : `https://${configuredServerUrl}`;
     try {
       const targetParsed = new URL(topicUrl);
       if (targetParsed.protocol !== 'https:') return undefined;
       const targetOrigin = assertSafePublicHttpsUrl(topicUrl).origin;
-      const pinnedOrigin = assertSafePublicHttpsUrl(configuredServerUrl).origin;
-      return targetOrigin === pinnedOrigin ? token : undefined;
+      const pinnedOrigin = assertSafePublicHttpsUrl(server).origin;
+      if (targetOrigin !== pinnedOrigin) return undefined;
     } catch {
       return undefined;
     }
+    const { problem } = ownToken('ntfy', true, { token, server, isFor });
+    if (problem !== undefined) throw new Error(problem);
+    return token;
   }
 
   private resolvePinnedNtfyAccessTokenSync(topicUrl: string): string | undefined {
     const vaultToken = this.lookupVaultSecret('NTFY_ACCESS_TOKEN');
     let token: string | undefined;
     let configuredServerUrl: string | undefined;
+    let isFor: string | undefined;
     if (vaultToken) {
       token = vaultToken;
       configuredServerUrl = this.lookupVaultSecret('NTFY_SERVER_URL');
+      isFor = this.options?.secretStore?.savedFor?.('NTFY_ACCESS_TOKEN');
     } else {
       token = this.lookupEnvSecret('NTFY_ACCESS_TOKEN');
       configuredServerUrl = this.lookupEnvSecret('NTFY_SERVER_URL');
@@ -2366,19 +2730,21 @@ export class ChannelManager implements MessageTaker {
     if (token && isUnresolvedSecretRef(token)) {
       throw notReadFromManager('NTFY_ACCESS_TOKEN');
     }
-    if (configuredServerUrl && isUnresolvedSecretRef(configuredServerUrl, true)) {
+    if ([configuredServerUrl, isFor].some((server) => server && isUnresolvedSecretRef(server, true))) {
       throw notReadFromManager('NTFY_SERVER_URL');
     }
-    return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl);
+    return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl, isFor);
   }
 
   private async resolvePinnedNtfyAccessTokenAsync(topicUrl: string): Promise<string | undefined> {
     const vaultToken = await this.lookupVaultSecretAsync('NTFY_ACCESS_TOKEN');
     let token: string | undefined;
     let configuredServerUrl: string | undefined;
+    let isFor: string | undefined;
     if (vaultToken) {
       token = vaultToken;
       configuredServerUrl = await this.lookupVaultSecretAsync('NTFY_SERVER_URL');
+      isFor = await this.savedForAsync('NTFY_ACCESS_TOKEN', 'NTFY_SERVER_URL');
     } else if (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
       const resolvedTok = (await this.options.secretResolverAsync('NTFY_ACCESS_TOKEN'))?.trim();
       if (resolvedTok) {
@@ -2393,7 +2759,7 @@ export class ChannelManager implements MessageTaker {
       token = await this.lookupEnvSecretAsync('NTFY_ACCESS_TOKEN');
       configuredServerUrl = await this.lookupEnvSecretAsync('NTFY_SERVER_URL');
     }
-    return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl);
+    return this.pinNtfyTokenToOrigin(topicUrl, token, configuredServerUrl, isFor);
   }
 
   /**
@@ -2404,7 +2770,8 @@ export class ChannelManager implements MessageTaker {
     readonly isListening: () => boolean;
     /** What another run of GoodVibes has done with what was written since then. */
     readonly seenSince: (time: number) => Promise<SeenOnNtfy>;
-    readonly take: (ev: NtfyInboundEvent) => Promise<unknown>;
+    /** `cameAt` is missing for what was written before the connection. */
+    readonly take: (ev: NtfyInboundEvent, cameAt?: ArrivedMessage['cameAt']) => Promise<unknown>;
     readonly leaveOut: (ev: NtfyInboundEvent) => Promise<unknown>;
   }): NtfyIntake {
     const { heard } = this;
@@ -2413,8 +2780,8 @@ export class ChannelManager implements MessageTaker {
     let isBehind = false;
     /** What was written between these times comes now, but was missed. */
     let missed: { readonly from: number; readonly to: number; seen?: Promise<SeenOnNtfy> } | undefined;
-    const settle = async (ev: NtfyInboundEvent): Promise<unknown> => {
-      if (!missed || ev.timeMs > missed.to * 1000) return take(ev);
+    const settle = async (ev: NtfyInboundEvent, cameAt: ArrivedMessage['cameAt']): Promise<unknown> => {
+      if (!missed || ev.timeMs > missed.to * 1000) return take(ev, cameAt);
       missed.seen ??= seenSince(missed.from);
       const { seen, marked } = await missed.seen;
       if (marked.has(ev.id)) return undefined;
@@ -2433,7 +2800,8 @@ export class ChannelManager implements MessageTaker {
         // ntfy sends the messages of the last second again.
         if (arrived.has(ev.id) || (before.time === time && before.ids?.includes(ev.id))) return;
         arrived.add(ev.id);
-        inOrder = inOrder.then(() => settle(ev)).then(() => true, isDroppedInbound).then((isSettled) => {
+        const cameAt = around(Date.now());
+        inOrder = inOrder.then(() => settle(ev, cameAt)).then(() => true, isDroppedInbound).then((isSettled) => {
           arrived.delete(ev.id);
           // What could not be taken before GoodVibes ended is fetched again at the next start, and what follows it too.
           isBehind ||= !isSettled || this.disposed;
@@ -2459,12 +2827,14 @@ export class ChannelManager implements MessageTaker {
       : this.resolvePinnedNtfyAccessTokenSync(profile.target);
     if (this.disposed || this.ntfyStartGen.get(channelId) !== gen) return;
     const place = `ntfy:${profile.target}`;
-    const arrivedMessage = (ev: NtfyInboundEvent): ArrivedMessage => ({
+    const arrivedMessage = (ev: NtfyInboundEvent, cameAt: ArrivedMessage['cameAt']): ArrivedMessage => ({
       place,
       id: ntfyMessageId(ev.id),
       sender: ev.title ?? ev.topic,
       content: ev.message,
       writtenAt: String(Math.floor(ev.timeMs / 1000)),
+      // It gives the second only.
+      cameAt: cameAt ?? { from: ev.timeMs, to: ev.timeMs + 999 },
       sessionId: sessionId || undefined,
     });
     const sub: NtfySubscriber = new NtfySubscriber({
@@ -2478,8 +2848,8 @@ export class ChannelManager implements MessageTaker {
         seenSince: (since) => seenOnNtfy({
           call: this.callService, token: accessToken, topicUrl: profile.target, since, own: this.ownMessages(place), signal: sub.stopping,
         }),
-        take: (ev) => this.pass(arrivedMessage(ev), channelId),
-        leaveOut: (ev) => this.leaveOut(arrivedMessage(ev), channelId, ev.timeMs),
+        take: (ev, cameAt) => this.pass(arrivedMessage(ev, cameAt), channelId),
+        leaveOut: (ev) => this.leaveOut(arrivedMessage(ev, undefined), channelId, ev.timeMs),
       }),
     });
     // Register BEFORE awaiting sub.start() so stopNtfySubscriber()/dispose() can immediately abort a stalled openStream().
@@ -2606,9 +2976,10 @@ export class ChannelManager implements MessageTaker {
 
   /** Later, a message of GoodVibes that is not known here is one of another run of it. */
   private noteSent({ id: channelId, kind, target }: ChannelProfile, messageId: string): void {
+    const place = placeOf(kind, target, this.telegramBotId);
     // When GoodVibes is ending, no channel is listened to any more.
     if (this.disposed) this.dedup.claim(`${channelId}:${messageId}`);
-    else this.noteTaken({ place: `${kind}:${target.trim()}`, id: messageId });
+    else if (place !== undefined) this.noteTaken({ place, id: messageId });
   }
 
   private async sendText(channelId: string, text: string, opts: SendOptions): Promise<Delivery> {
@@ -2706,12 +3077,23 @@ export class ChannelManager implements MessageTaker {
         route = {
           service,
           limit: TELEGRAM_CHARS,
-          send: async (message, _id, stop) => sentOf(await post(
-            `https://api.telegram.org/bot${token}/sendMessage`,
-            { 'content-type': 'application/json' },
-            JSON.stringify({ chat_id: telegramChatId, text: message }),
-            stop,
-          ), TELEGRAM_STATUSES),
+          send: async (message, _id, stop) => {
+            const from = Date.now();
+            const resp = await post(
+              `https://api.telegram.org/bot${token}/sendMessage`,
+              { 'content-type': 'application/json' },
+              JSON.stringify({ chat_id: telegramChatId, text: message }),
+              stop,
+            );
+            const place = placeOf(profile.kind, profile.target, this.telegramBotId);
+            if (!resp.ok || place === undefined || !this.options?.sharing?.isShared(place)) return sentOf(resp, TELEGRAM_STATUSES);
+            const number = TelegramSentSchema.safeParse(await resp.json().catch(() => undefined)).data?.result.message_id;
+            if (number !== undefined) {
+              this.noteSent(profile, telegramMessageId(number));
+              this.numbersIn(telegramChatId).sent(number, { chatId: telegramChatId, from, to: Date.now() });
+            }
+            return {};
+          },
         };
       } else if (profile.kind === 'slack' && !isUrl) {
         const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');
@@ -2942,7 +3324,7 @@ export class ChannelManager implements MessageTaker {
         const lookupLegacySecretAsync = !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync
           ? async (k: string): Promise<string | undefined> => { const r = (await this.options!.secretResolverAsync!(k))?.trim(); return r ? this.resolveExternalRefOrThrow(k, r) : undefined; }
           : undefined;
-        route = await extendedRoute({ kind: profile.kind, target: profile.target, lookupSecretAsync: (k) => this.lookupSecretAsync(k), ...(hasVault ? { lookupVaultSecretAsync: (k) => this.lookupVaultSecretAsync(k) } : {}), ...(lookupLegacySecretAsync ? { lookupLegacySecretAsync } : {}), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport, post });
+        route = await extendedRoute({ kind: profile.kind, target: profile.target, lookupSecretAsync: (k) => this.lookupSecretAsync(k), ...(hasVault ? this.savedSecrets : {}), ...(lookupLegacySecretAsync ? { lookupLegacySecretAsync } : {}), lookupEnvSecretAsync: (k) => this.lookupEnvSecretAsync(k), addErrorSecret, fetchImpl, dnsLookupFn: this.options?.dnsLookupFn, ircTransport: this.options?.ircTransport, post });
       } else {
         // Webhook / URL delivery with full SSRF + DNS rebinding guard (always validated synchronously even with injected fetchImpl)
         const requireHttps = requiresHttpsUrlTarget(profile.kind);
@@ -3049,6 +3431,7 @@ export class ChannelManager implements MessageTaker {
     for (const timer of this.telegramPollTimers.values()) clearTimeout(timer);
     this.telegramPollTimers.clear();
     this.telegramPolling.clear();
+    this.earlierFetches.clear();
     for (const timer of this.retries.values()) clearTimeout(timer);
     this.retries.clear();
     this.end.abort();
@@ -3489,7 +3872,12 @@ export function createChannelsModule(
           };
         },
       });
-      registerExtendedChannelRpcs(ctx, { assertOwnerSession, secretStore: options?.secretStore, lookupSecretAsync: (k) => getManager().lookupSecretAsync(k) });
+      registerExtendedChannelRpcs(ctx, {
+        assertOwnerSession,
+        secretStore: options?.secretStore,
+        lookupSecretAsync: (k) => getManager().lookupSecretAsync(k),
+        savedSecrets: () => getManager().savedSecrets,
+      });
       ctx.registerTool?.({
         name: 'channel_send',
         description: 'Send a message through an enabled GoodVibes messaging channel (Slack, Discord, Telegram, WhatsApp, ntfy, Home Assistant, Webhook, Matrix, Teams, Mattermost, IRC).',

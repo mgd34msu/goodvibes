@@ -17,7 +17,7 @@ export function writeNewFile(
   try {
     const name = basename(target.realPath);
     if (folder.has(name)) return isTaken;
-    writeWholeIn(folder, name, bytes, 0o644);
+    writeWholeIn(folder, name, bytes);
     return { ok: true };
   } finally {
     folder.close();

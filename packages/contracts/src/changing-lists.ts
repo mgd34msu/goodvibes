@@ -24,6 +24,8 @@ export const CHANGING_LISTS = [
   'machines',
   /** Those that are paired: one is added, gets another name, or is removed. */
   'devices',
+  /** Those of the providers, and why one of these could not be read. */
+  'models',
 ] as const;
 
 export const ChangingListSchema = z.enum(CHANGING_LISTS);

@@ -7,6 +7,7 @@ import {
   HOOK_STAGES,
   HOOK_TIMEOUT_HELP,
   hookEndText,
+  hookText,
   hookTimeoutOf,
   newHookOf,
   runningHookText,
@@ -100,11 +101,11 @@ export class HookScreen extends PagesScreen<HookPage> {
     }
     if (this.isMaking) return;
     this.isMaking = true;
-    this.say('Registering…');
+    this.say('Adding…');
     this.attempt(async () => {
       try {
         const { id, name } = await this.client.call<ListedHook>('hooks.register', input);
-        this.leave(doneNotice(`Registered "${name}"`));
+        this.leave(doneNotice(`Added "${name}"`));
         const { list } = this;
         list.query = '';
         if (!await reloadList(this.tui, list, this.isShown)) return;
@@ -121,7 +122,7 @@ export class HookScreen extends PagesScreen<HookPage> {
       case 'new': return this.formView();
       case 'stage': return this.choiceView('When it runs', HOOK_STAGES, (stage) => ({ stage }));
       case 'action': return this.choiceView('What it does with the tool', HOOK_ACTIONS, (action) => ({ action }));
-      case 'runner': return this.choiceView('How it decides', Object.keys(HOOK_RUNNERS) as Array<HookDraft['runner']>, (runner) => ({ runner }), HOOK_RUNNERS);
+      case 'runner': return this.choiceView('How it decides', HOOK_RUNNERS, (runner) => ({ runner }));
       case 'run': return this.runView();
     }
     const { hook } = this;
@@ -148,10 +149,10 @@ export class HookScreen extends PagesScreen<HookPage> {
   }
 
   private hookView(hook: ListedHook): View {
-    const { id, name, stage, toolPattern, action, timeout } = hook;
+    const { id, name, timeout } = hook;
     return {
       title: name,
-      lines: [{ text: `${stage} · ${toolPattern} · ${action}` }, { text: whatItDoes(hook) }],
+      lines: [{ text: hookText(hook) }, { text: whatItDoes(hook) }],
       rows: [
         ...(takesTime(hook)
           ? [{
@@ -185,9 +186,9 @@ export class HookScreen extends PagesScreen<HookPage> {
       lines: [{ text: 'It runs by itself before or after a tool or a reply, and can warn, refuse or ask.' }],
       rows: [
         line('name', 'Name'),
-        { id: 'stage', label: 'When it runs', detail: draft.stage, run: () => this.open({ at: 'stage' }) },
+        { id: 'stage', label: 'When it runs', detail: HOOK_STAGES[draft.stage], run: () => this.open({ at: 'stage' }) },
         line('toolPattern', 'For which tools', '* for all of them, or a name such as exec.'),
-        { id: 'action', label: 'What it does with the tool', detail: draft.action, run: () => this.open({ at: 'action' }) },
+        { id: 'action', label: 'What it does with the tool', detail: HOOK_ACTIONS[draft.action], run: () => this.open({ at: 'action' }) },
         { id: 'runner', label: 'How it decides', detail: HOOK_RUNNERS[draft.runner], run: () => this.open({ at: 'runner' }) },
         ...(draft.runner === 'command' ? [line('command', 'Command', 'Such as ./scripts/check-hook.sh. It gets what the tool is called with on its standard input.')] : []),
         ...(draft.runner === 'http' ? [line('url', 'Address', 'Such as https://hooks.example.com/policy')] : []),
@@ -206,20 +207,18 @@ export class HookScreen extends PagesScreen<HookPage> {
               }),
             }]
           : []),
-        { id: 'create', label: 'Register it', run: () => this.make() },
+        { id: 'create', label: 'Add it', run: () => this.make() },
       ],
     };
   }
 
-  private choiceView<Choice extends string>(
-    title: string, choices: readonly Choice[], partOf: (choice: Choice) => Partial<HookDraft>, labels?: Readonly<Record<Choice, string>>,
-  ): View {
+  private choiceView<Choice extends string>(title: string, labels: Readonly<Record<Choice, string>>, partOf: (choice: Choice) => Partial<HookDraft>): View {
     return {
       title,
       lines: [],
-      rows: choices.map((choice) => ({
+      rows: (Object.keys(labels) as Choice[]).map((choice) => ({
         id: choice,
-        label: labels?.[choice] ?? choice,
+        label: labels[choice],
         run: () => {
           this.back();
           this.change(partOf(choice));

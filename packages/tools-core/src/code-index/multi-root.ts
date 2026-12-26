@@ -1,7 +1,9 @@
 import { basename, join } from 'node:path';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
+import { paceProgress } from '../mcp/progress.ts';
 import { resolveWorkspaceRoots, type MultiWorkspaceContextLike } from '../multi-workspace.ts';
+import { MOST_NAMES, type FoundFiles } from './index-search.ts';
 import type { CodeIndexBuildReport, CodeIndexSearchHit, CodeIndexStatus, CodeIndexStore } from './store.ts';
 
 export interface MultiRootCodeIndexSearchHit extends CodeIndexSearchHit {
@@ -14,6 +16,8 @@ export interface MultiRootCodeIndexSearchResult {
   readonly hits: readonly MultiRootCodeIndexSearchHit[];
   readonly retrieval: 'semantic' | 'lexical' | 'mixed';
   readonly searchedRoots: readonly string[];
+  /** The files with all the words in their path, by their full paths. */
+  readonly files?: FoundFiles | undefined;
   readonly warnings?: readonly string[] | undefined;
 }
 
@@ -51,6 +55,8 @@ export async function searchCodeIndexAcrossRoots(
   const warnings: string[] = [];
   const retrievalModes = new Set<'semantic' | 'lexical'>();
   const mergedHits: MultiRootCodeIndexSearchHit[] = [];
+  const named: { readonly place: number; readonly path: string }[] = [];
+  let namedInAll = 0;
 
   const results = await Promise.all(
     uniqueRoots.map(async (root) => {
@@ -80,6 +86,8 @@ export async function searchCodeIndexAcrossRoots(
     if (item.res.reason) {
       warnings.push(`Root "${basename(item.root)}": ${item.res.reason}`);
     }
+    namedInAll += item.res.files?.total ?? 0;
+    item.res.files?.paths.forEach((path, place) => named.push({ place, path: join(item.root, path) }));
     const label = basename(item.root);
     for (const hit of item.res.hits) {
       mergedHits.push({
@@ -99,6 +107,8 @@ export async function searchCodeIndexAcrossRoots(
     hits: mergedHits.slice(0, limit),
     retrieval,
     searchedRoots: uniqueRoots,
+    // The best of each root before the second best of any.
+    ...(namedInAll > 0 ? { files: { total: namedInAll, paths: named.sort((a, b) => a.place - b.place).slice(0, MOST_NAMES).map(({ path }) => path) } } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
@@ -136,16 +146,16 @@ export async function runCodebaseSearchForContext(
   };
 }
 
-export function getCodebaseStatusForContext(
+export async function getCodebaseStatusForContext(
   storeOrResolver: CodeIndexStore | ((workspaceRoot: string) => CodeIndexStore),
   ctx: MultiWorkspaceContextLike,
-): { readonly status: CodeIndexStatus | (CodeIndexStatus & { readonly attachedRoots: readonly CodeIndexStatus[] }); readonly summary: string } {
+): Promise<{ readonly status: CodeIndexStatus | (CodeIndexStatus & { readonly attachedRoots: readonly CodeIndexStatus[] }); readonly summary: string }> {
   const { allRoots } = resolveWorkspaceRoots(ctx);
   const resolveStore = (root: string): CodeIndexStore =>
     typeof storeOrResolver === 'function' ? storeOrResolver(root) : storeOrResolver;
-  const primary = resolveStore(ctx.workspaceRoot).status();
+  const primary = await resolveStore(ctx.workspaceRoot).status();
   if (typeof storeOrResolver === 'function' && allRoots.length > 1) {
-    const attached = allRoots.slice(1).map((r) => resolveStore(r).status());
+    const attached = await Promise.all(allRoots.slice(1).map((r) => resolveStore(r).status()));
     const totalFiles = primary.fileCount + attached.reduce((sum, s) => sum + s.fileCount, 0);
     const totalChunks = primary.chunkCount + attached.reduce((sum, s) => sum + s.chunkCount, 0);
     return {
@@ -159,37 +169,58 @@ export function getCodebaseStatusForContext(
   };
 }
 
+export interface CodebaseBuildOutcome {
+  readonly ok: boolean;
+  readonly report: CodeIndexBuildReport | (CodeIndexBuildReport & { readonly attachedRoots: readonly CodeIndexBuildReport[] });
+  readonly summary: string;
+  /** What is still missing in the index of any root, and why. */
+  readonly lacks?: string | undefined;
+}
+
 export async function buildCodebaseForContext(
   storeOrResolver: CodeIndexStore | ((workspaceRoot: string) => CodeIndexStore),
-  ctx: MultiWorkspaceContextLike & { readonly signal: AbortSignal },
-): Promise<{ readonly ok: boolean; readonly report: CodeIndexBuildReport | (CodeIndexBuildReport & { readonly attachedRoots: readonly CodeIndexBuildReport[] }); readonly summary: string }> {
+  ctx: MultiWorkspaceContextLike & {
+    readonly signal: AbortSignal;
+    readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+  },
+): Promise<CodebaseBuildOutcome> {
   const { allRoots } = resolveWorkspaceRoots(ctx);
-  const resolveStore = (root: string): CodeIndexStore =>
-    typeof storeOrResolver === 'function' ? storeOrResolver(root) : storeOrResolver;
-  const primary = await resolveStore(ctx.workspaceRoot).buildFull(ctx.signal);
-  if (typeof storeOrResolver === 'function' && allRoots.length > 1 && !primary.aborted) {
-    const attached: CodeIndexBuildReport[] = [];
-    let anyAborted = false;
-    for (const root of allRoots.slice(1)) {
-      if (ctx.signal.aborted) {
-        anyAborted = true;
-        break;
-      }
-      const rep = await resolveStore(root).buildFull(ctx.signal);
-      attached.push(rep);
-      if (rep.aborted) anyAborted = true;
-    }
-    const totalIndexed = primary.indexedFiles + attached.reduce((sum, r) => sum + r.indexedFiles, 0);
-    const totalUnchanged = primary.skippedUnchanged + attached.reduce((sum, r) => sum + r.skippedUnchanged, 0);
-    return {
-      ok: !anyAborted,
-      report: { ...primary, attachedRoots: attached },
-      summary: `${totalIndexed} indexed, ${totalUnchanged} unchanged across ${allRoots.length} roots (${primary.vectorBackend})`,
-    };
-  }
-  return {
-    ok: !primary.aborted,
-    report: primary,
-    summary: `${primary.indexedFiles} indexed, ${primary.skippedUnchanged} unchanged (${primary.vectorBackend})`,
+  const hasMore = typeof storeOrResolver === 'function' && allRoots.length > 1;
+  const progress = ctx.onProgress && paceProgress(ctx.onProgress);
+  const lacks: string[] = [];
+  const build = async (root: string): Promise<CodeIndexBuildReport> => {
+    const store = typeof storeOrResolver === 'function' ? storeOrResolver(root) : storeOrResolver;
+    const report = await store.buildFull(ctx.signal, (said) => progress?.said(hasMore ? `${basename(root)}: ${said}` : said));
+    if (report.lacks) lacks.push(hasMore ? `Root "${basename(root)}": ${report.lacks}` : report.lacks);
+    return report;
   };
+  try {
+    const primary = await build(ctx.workspaceRoot);
+    const attached: CodeIndexBuildReport[] = [];
+    let isStopped = primary.aborted;
+    if (hasMore && !isStopped) {
+      for (const root of allRoots.slice(1)) {
+        if (ctx.signal.aborted) {
+          isStopped = true;
+          break;
+        }
+        const report = await build(root);
+        attached.push(report);
+        if (report.aborted) isStopped = true;
+      }
+    }
+    const sum = (count: (report: CodeIndexBuildReport) => number): number => [primary, ...attached].reduce((all, report) => all + count(report), 0);
+    const where = attached.length > 0 ? ` across ${allRoots.length} roots` : '';
+    const sent = new Map<string, number>();
+    for (const { sent: some } of [primary, ...attached]) if (some) sent.set(some.to, (sent.get(some.to) ?? 0) + some.files);
+    const sentText = [...sent].map(([to, files]) => `. The text of ${files === 1 ? '1 file' : `${files} files`} was sent to ${to}`).join('');
+    return {
+      ok: !isStopped,
+      report: attached.length > 0 ? { ...primary, attachedRoots: attached } : primary,
+      summary: `${sum(({ indexedFiles }) => indexedFiles)} indexed, ${sum(({ skippedUnchanged }) => skippedUnchanged)} unchanged${where} (${primary.vectorBackend})${sentText}`,
+      ...(lacks.length > 0 ? { lacks: lacks.join(' ') } : {}),
+    };
+  } finally {
+    progress?.end();
+  }
 }

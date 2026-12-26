@@ -1,26 +1,25 @@
 /**
- * Asks a proxy or model server for its list of models, and finds out from the answers how its address has to
+ * Asks a provider, proxy or model server for its list of models, and finds out from the answers how its address has to
  * be written and which format it speaks.
  */
-import { readableErrorBody } from '@goodvibes/contracts';
+import { readableErrorBody, refusal } from '@goodvibes/contracts';
 import { CONNECTION_FORMATS, type ConnectionCheck, type ConnectionFormat } from '@goodvibes/contracts/connections';
 import { orAborted } from '@goodvibes/driver-core';
+import { redactKnownValues } from '@goodvibes/redaction';
 import {
   isRestrictedHost,
   NoAnswerError,
   pinnedHttpRequestAnyAddress,
-  readBoundedTextStream,
+  readFittingText,
+  requestUntilSilent,
   resolveSafeServiceDestination,
+  TooLargeError,
+  wasConnectionLost,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { addressProblem } from './connection-file.ts';
+import { inputsOfEntry, type ModelInputs } from './model-inputs.ts';
 import { asRecord, finiteNumber, nonEmptyString, type FetchLike } from './wire-shared.ts';
-
-/** A proxy may first have to ask every service behind it. */
-const LIST_TIMEOUT_SECONDS = 20;
-/** A server on this computer may first have to load the model. */
-const REPLY_TIMEOUT_SECONDS = 120;
-const MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 export interface ConnectionNet {
   readonly fetchImpl?: FetchLike | undefined;
@@ -33,6 +32,8 @@ export interface ListedModel {
   readonly id: string;
   /** How much it can read, where the list says it. */
   readonly window?: number | undefined;
+  /** What it reads beside text, where the list says it. */
+  readonly inputs?: ModelInputs | undefined;
 }
 
 export interface ConnectionAddress {
@@ -120,12 +121,16 @@ function listUrl(address: string, format: ConnectionFormat): string {
 
 // --- One request --------------------------------------------------------------------------------------
 
+/** `next` is what the address of the next part ends with, where the list comes in several. */
+type ListAnswer = { readonly kind: 'list'; readonly models: readonly ListedModel[]; readonly format: ConnectionFormat; readonly next?: string | undefined };
+
 type Answer =
-  | { readonly kind: 'list'; readonly models: readonly ListedModel[]; readonly format: ConnectionFormat }
-  | { readonly kind: 'refused' | 'missing' | 'other' }
-  | { readonly kind: 'failed'; readonly status: number; readonly text: string }
+  | ListAnswer
+  | { readonly kind: 'missing' | 'other' }
+  | { readonly kind: 'refused' | 'failed'; readonly status: number; readonly text: string }
   | { readonly kind: 'moved'; readonly to: URL }
-  | { readonly kind: 'silent'; readonly why: string };
+  /** `isThere`: something took the request there. */
+  | { readonly kind: 'silent'; readonly why: string; readonly isThere: boolean };
 
 const ANTHROPIC_VERSION = { 'anthropic-version': '2023-06-01' };
 
@@ -135,32 +140,38 @@ function keyHeaders(format: ConnectionFormat, key: string | undefined): Record<s
   return format === 'gemini' ? { 'x-goog-api-key': key } : { authorization: `Bearer ${key}` };
 }
 
-async function send(
-  url: string,
-  headers: Record<string, string>,
-  net: ConnectionNet,
-  { body, seconds = LIST_TIMEOUT_SECONDS }: { readonly body?: unknown; readonly seconds?: number } = {},
-): Promise<Response> {
-  net.signal?.throwIfAborted();
-  const inTime = AbortSignal.timeout(seconds * 1000);
+/** Ends when nothing comes any more, or with `net.signal`. */
+async function send(url: string, headers: Record<string, string>, net: ConnectionNet, body?: unknown): Promise<Response> {
+  return requestUntilSilent(new URL(url).host, (signal) => sendPatiently(url, headers, { ...net, signal }, body), net.signal);
+}
+
+/** Waits for the answer for as long as the server is there. */
+async function sendPatiently(url: string, headers: Record<string, string>, net: ConnectionNet, body?: unknown): Promise<Response> {
+  const { fetchImpl = fetch, dnsLookupFn, signal } = net;
+  signal?.throwIfAborted();
   const init = {
     method: body === undefined ? 'GET' : 'POST',
     headers: { accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    signal: net.signal ? AbortSignal.any([inTime, net.signal]) : inTime,
+    ...(signal ? { signal } : {}),
   };
-  if (net.fetchImpl && net.fetchImpl !== fetch) return net.fetchImpl(url, { ...init, redirect: 'manual' });
   const target = new URL(url);
   // Without a connection it takes a while until a lookup gives up, and it can't be ended.
-  const { addresses } = await orAborted(resolveSafeServiceDestination(target.origin, 'The address', { dnsLookupFn: net.dnsLookupFn }), net.signal);
-  return pinnedHttpRequestAnyAddress(target, addresses, init);
+  const { addresses } = await orAborted(resolveSafeServiceDestination(target.origin, 'The address', {
+    dnsLookupFn,
+    allowUnresolvedDns: fetchImpl !== fetch && !dnsLookupFn,
+  }), signal);
+  return fetchImpl === fetch
+    ? pinnedHttpRequestAnyAddress(target, addresses, { ...init, isOpenEnded: true })
+    : fetchImpl(url, { ...init, redirect: 'manual' });
 }
 
-function whySilent(error: unknown, url: string, seconds = LIST_TIMEOUT_SECONDS): string {
-  if (error instanceof NoAnswerError) return error.message;
+/** Why no answer came from there, in a sentence. */
+export function whySilent(error: unknown, url: string): string {
+  if (error instanceof NoAnswerError || error instanceof TooLargeError) return error.message;
   const { host, hostname } = new URL(url);
   const said = error instanceof Error ? error.message : String(error);
-  if (error instanceof Error && error.name === 'TimeoutError') return `${host} did not answer within ${seconds} seconds.`;
+  if (error instanceof Error && error.name === 'TimeoutError') return `${said}.`;
   if (/cloud metadata/i.test(said)) return `${hostname} leads to the credentials of a cloud machine and is never asked.`;
   return `${host} can't be reached: ${said}`;
 }
@@ -168,26 +179,24 @@ function whySilent(error: unknown, url: string, seconds = LIST_TIMEOUT_SECONDS):
 async function readList(url: string, headers: Record<string, string>, net: ConnectionNet): Promise<Answer> {
   let status: number;
   let text: string;
-  let isWhole: boolean;
+  let isThere = false;
   try {
     const response = await send(url, headers, net);
+    isThere = true;
     status = response.status;
     const location = response.headers.get('location');
     if (status >= 300 && status < 400 && location) {
       await response.body?.cancel().catch(() => {});
       return { kind: 'moved', to: new URL(location, url) };
     }
-    const read = await readBoundedTextStream(response, MAX_BODY_BYTES);
-    text = read.text;
-    isWhole = !read.truncated;
+    text = await readFittingText(response, `The list of models of ${new URL(url).host}`);
   } catch (error) {
     net.signal?.throwIfAborted();
-    return { kind: 'silent', why: whySilent(error, url) };
+    return { kind: 'silent', why: whySilent(error, url), isThere: isThere || (error instanceof Error && error.name === 'TimeoutError') || wasConnectionLost(error) };
   }
-  if (status === 401 || status === 403) return { kind: 'refused' };
+  if (status === 401 || status === 403) return { kind: 'refused', status, text };
   if (status === 404 || status === 405 || status === 501) return { kind: 'missing' };
   if (status < 200 || status >= 300) return { kind: 'failed', status, text };
-  if (!isWhole) return { kind: 'other' };
   try {
     return modelsIn(JSON.parse(text)) ?? { kind: 'other' };
   } catch {
@@ -195,38 +204,71 @@ async function readList(url: string, headers: Record<string, string>, net: Conne
   }
 }
 
+/** The list with all its parts. */
+async function readWholeList(url: string, headers: Record<string, string>, net: ConnectionNet): Promise<Answer> {
+  const first = await readList(url, headers, net);
+  if (first.kind !== 'list') return first;
+  const models = new Map(first.models.map((model) => [model.id, model]));
+  for (let { next } = first; next !== undefined;) {
+    const part = await readList(`${url}${url.includes('?') ? '&' : '?'}${next}`, headers, net);
+    if (part.kind !== 'list') return part;
+    const before = models.size;
+    for (const model of part.models) models.set(model.id, model);
+    // One that brings nothing new would come for ever.
+    next = models.size > before ? part.next : undefined;
+  }
+  return { ...first, models: [...models.values()] };
+}
+
 const WINDOW_FIELDS = ['context_length', 'context_window', 'max_model_len', 'max_context_length', 'max_input_tokens', 'inputTokenLimit'];
 
+const recordsIn = (list: unknown): Record<string, unknown>[] => (Array.isArray(list) ? list : [])
+  .map((entry: unknown) => (typeof entry === 'string' ? { id: entry } : asRecord(entry)))
+  .filter((entry): entry is Record<string, unknown> => entry !== null);
+
+const nameOf = (entry: Record<string, unknown>): string | undefined =>
+  (nonEmptyString(entry['id']) ?? nonEmptyString(entry['name']) ?? nonEmptyString(entry['model']))?.trim();
+
 /** The models of a list in any of the formats; also of a bare list, as some servers send it. */
-function modelsIn(body: unknown): Answer | undefined {
+function modelsIn(body: unknown): ListAnswer | undefined {
   const root = asRecord(body);
-  const entries = [body, root?.['data'], root?.['models']].find((list): list is unknown[] => Array.isArray(list))
-    // A server without a model may send `null` for the list.
-    ?? (root?.['object'] === 'list' ? [] : undefined);
-  if (!entries) return undefined;
-  const records = entries.map((entry) => (typeof entry === 'string' ? { id: entry } : asRecord(entry)))
-    .filter((entry): entry is Record<string, unknown> => entry !== null);
+  const lists = [body, root?.['data'], root?.['models']].filter((list) => Array.isArray(list));
+  // A server without a model may send `null` for the list.
+  if (lists.length === 0 && root?.['object'] !== 'list') return undefined;
+  const records = recordsIn(lists[0]);
   const isGemini = records.some((entry) => Array.isArray(entry['supportedGenerationMethods']) || nonEmptyString(entry['name'])?.startsWith('models/'));
   const isAnthropic = !root?.['object'] && records.some((entry) => entry['type'] === 'model' && entry['object'] === undefined);
+  // llama.cpp says in one of its two lists what the other leaves out.
+  const inputs = new Map(lists.flatMap(recordsIn).reverse().flatMap((entry) => {
+    const said = inputsOfEntry(entry);
+    return said.pictures === undefined && said.pdfs === undefined ? [] : [[nameOf(entry), said] as const];
+  }));
   const models = new Map<string, ListedModel>();
   for (const entry of records) {
     const methods = entry['supportedGenerationMethods'];
     if (Array.isArray(methods) && !methods.includes('generateContent')) continue;
-    const named = nonEmptyString(entry['id']) ?? nonEmptyString(entry['name']) ?? nonEmptyString(entry['model']);
-    const id = (isGemini ? named?.replace(/^models\//, '') : named)?.trim();
+    const named = nameOf(entry);
+    const id = isGemini ? named?.replace(/^models\//, '') : named;
     if (!id || models.has(id)) continue;
     const window = WINDOW_FIELDS.map((field) => finiteNumber(entry[field])).find((tokens) => tokens !== undefined && tokens > 0);
-    models.set(id, { id, window });
+    models.set(id, { id, window, inputs: inputs.get(named) });
   }
-  return { kind: 'list', format: isGemini ? 'gemini' : isAnthropic ? 'anthropic' : 'openai', models: [...models.values()] };
+  const pageToken = nonEmptyString(root?.['nextPageToken']);
+  const lastId = root?.['has_more'] === true ? nonEmptyString(root['last_id']) : undefined;
+  return {
+    kind: 'list',
+    format: isGemini ? 'gemini' : isAnthropic ? 'anthropic' : 'openai',
+    models: [...models.values()],
+    next: isGemini && pageToken ? `pageToken=${encodeURIComponent(pageToken)}` : isAnthropic && lastId ? `after_id=${encodeURIComponent(lastId)}` : undefined,
+  };
 }
 
 /** Asks with the key as the format sends it, and when that is refused as most proxies take it. */
 async function readListAs({ address, format, key }: ConnectionAddress, net: ConnectionNet): Promise<Answer> {
   const url = listUrl(address, format);
-  const answer = await readList(url, keyHeaders(format, key), net);
+  const answer = await readWholeList(url, keyHeaders(format, key), net);
   if (answer.kind !== 'refused' || format === 'openai' || !key) return answer;
-  const second = await readList(url, { ...(format === 'anthropic' ? ANTHROPIC_VERSION : {}), authorization: `Bearer ${key}` }, net);
+  const second = await readWholeList(url, { ...(format === 'anthropic' ? ANTHROPIC_VERSION : {}), authorization: `Bearer ${key}` }, net);
   // Messages in the Gemini format are sent with its own header alone.
   return format === 'gemini' && second.kind === 'list' ? answer : second;
 }
@@ -244,10 +286,11 @@ function problemIn(answer: Answer | undefined, address: string, key: string | un
   const { host } = new URL(address);
   switch (answer?.kind) {
     case 'silent': return answer.why;
-    case 'refused': return key ? `${host} refused the key.` : `${host} asks for a key.`;
+    case 'refused':
     case 'failed': {
+      if (answer.kind === 'refused' && !key) return `${host} asks for a key.`;
       const said = readableErrorBody(answer.text);
-      return `${host} answered with HTTP ${answer.status}${said ? `: ${said}` : '.'}`;
+      return refusal(host, answer.status, said && redactKnownValues(said, key ? [key] : [])).message.replace(/(?<![.!?…])$/, '.');
     }
     case 'moved': return `${host} sends on to ${answer.to.origin}${answer.to.pathname}.`;
     case 'list': return `The list of models of ${host} is empty.`;
@@ -258,13 +301,19 @@ function problemIn(answer: Answer | undefined, address: string, key: string | un
 
 /** Why the list of a connection could not be read, in a sentence. */
 export class ConnectionListError extends Error {
-  constructor(message: string, /** It answers and simply has no list. */ readonly hasNoList: boolean) {
+  constructor(
+    message: string,
+    /** It answers and has nothing at the place of the list. */
+    readonly hasNoList: boolean,
+    /** There is a server, but what it has for models did not come. */
+    readonly isKeptBack: boolean,
+  ) {
     super(message);
     this.name = 'ConnectionListError';
   }
 }
 
-/** The models of a connection that is set up; throws when they can't be read. */
+/** The models of a provider or connection that is set up; throws when they can't be read. */
 export async function readConnectionModels(connection: ConnectionAddress, net: ConnectionNet): Promise<readonly ListedModel[]> {
   const { address, format, key } = connection;
   const answers: Answer[] = [];
@@ -276,7 +325,8 @@ export async function readConnectionModels(connection: ConnectionAddress, net: C
     if (['silent', 'refused', 'list'].includes(answer.kind)) break;
   }
   const answer = tellingAnswer(answers);
-  throw new ConnectionListError(problemIn(answer, address, key), answer !== undefined && ['missing', 'other', 'list'].includes(answer.kind));
+  const isKeptBack = answer?.kind === 'silent' ? answer.isThere : answer !== undefined && !['missing', 'other', 'list'].includes(answer.kind);
+  throw new ConnectionListError(problemIn(answer, address, key), answer?.kind === 'missing', isKeptBack);
 }
 
 export interface ConnectionQuestion {
@@ -385,7 +435,7 @@ async function findRoutes(
   for (const [address, spoken, path] of routes) {
     if (wanted && spoken !== wanted) continue;
     try {
-      const response = await send(`${address}${path}`, keyHeaders(spoken, key), net, { body: {} });
+      const response = await send(`${address}${path}`, keyHeaders(spoken, key), net, {});
       await response.body?.cancel().catch(() => {});
       if (![404, 405, 501].includes(response.status)) return { address, format: spoken };
     } catch {
@@ -402,17 +452,21 @@ function messageUrl(address: string, format: ConnectionFormat, model: string): s
 
 /** Why the key of a connection is no good, though the list of models came. Many proxies give that to anyone. */
 export async function keyProblem({ address, format, key }: ConnectionAddress, model: string, net: ConnectionNet): Promise<string | undefined> {
+  let text = '';
   for (const headers of [keyHeaders(format, key), ...(format === 'anthropic' && key ? [{ ...ANTHROPIC_VERSION, authorization: `Bearer ${key}` }] : [])]) {
     try {
       // An empty message costs nothing.
-      const response = await send(messageUrl(address, format, model), headers, net, { body: {} });
-      await response.body?.cancel().catch(() => {});
-      if (response.status !== 401) return undefined;
+      const response = await send(messageUrl(address, format, model), headers, net, {});
+      if (response.status !== 401) {
+        await response.body?.cancel().catch(() => {});
+        return undefined;
+      }
+      text = await readFittingText(response, `The answer of ${new URL(address).host}`);
     } catch {
       return undefined;
     }
   }
-  return problemIn({ kind: 'refused' }, address, key);
+  return problemIn({ kind: 'refused', status: 401, text }, address, key);
 }
 
 /** What an answer without a reply in it says. Some proxies send their errors as if all had gone well. */
@@ -425,7 +479,10 @@ function noReplyIn(text: string, address: string): string | undefined {
   return `${new URL(address).host} answers, but not with a reply${said ? `: ${said}` : '.'}`;
 }
 
-/** Sends a model a short message and says what came of it. Nothing when it answered. */
+/**
+ * Sends a model a short message and says what came of it. Nothing when it answered. A server on this computer may first have
+ * to load the model and gives no sign of life then, so it is waited for until `net.signal`.
+ */
 export async function askConnection({ address, format, key }: ConnectionAddress, model: string, net: ConnectionNet): Promise<string | undefined> {
   const message = { role: 'user', content: 'Answer with "ok".' };
   const url = messageUrl(address, format, model);
@@ -433,20 +490,20 @@ export async function askConnection({ address, format, key }: ConnectionAddress,
     ? { contents: [{ role: 'user', parts: [{ text: message.content }] }] }
     : { model, ...(format === 'anthropic' ? { max_tokens: 16 } : {}), messages: [message] };
   try {
-    let response = await send(url, keyHeaders(format, key), net, { body, seconds: REPLY_TIMEOUT_SECONDS });
+    let response = await sendPatiently(url, keyHeaders(format, key), net, body);
     if (format === 'anthropic' && key && (response.status === 401 || response.status === 403)) {
       await response.body?.cancel().catch(() => {});
-      response = await send(url, { ...ANTHROPIC_VERSION, authorization: `Bearer ${key}` }, net, { body, seconds: REPLY_TIMEOUT_SECONDS });
+      response = await sendPatiently(url, { ...ANTHROPIC_VERSION, authorization: `Bearer ${key}` }, net, body);
     }
     if (response.ok && /event-stream/i.test(response.headers.get('content-type') ?? '')) {
       await response.body?.cancel().catch(() => {});
       return undefined;
     }
-    const { text } = await readBoundedTextStream(response, MAX_BODY_BYTES);
+    const { status } = response;
+    const text = await readFittingText(response, `The answer of ${new URL(address).host}`);
     if (response.ok) return noReplyIn(text, address);
-    if (response.status === 401 || response.status === 403) return problemIn({ kind: 'refused' }, address, key);
-    return problemIn({ kind: 'failed', status: response.status, text }, address, key);
+    return problemIn({ kind: status === 401 || status === 403 ? 'refused' : 'failed', status, text }, address, key);
   } catch (error) {
-    return whySilent(error, url, REPLY_TIMEOUT_SECONDS);
+    return whySilent(error, url);
   }
 }

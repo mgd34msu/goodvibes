@@ -80,7 +80,7 @@ export async function provisionOperation(
   if (components.durableObjects) unsupported.push('durableObjects');
   if (unsupported.length > 0) {
     throw new CloudflareControlPlaneError(
-      `Cloudflare component provisioning requires a Worker script deployment and is not supported via provision(): ${unsupported.join(', ')}.`,
+      `GoodVibes doesn't put a Worker of its own at Cloudflare, so this can't be set up here: ${unsupported.join(', ')}.`,
       'CLOUDFLARE_COMPONENT_UNSUPPORTED',
       400,
     );
@@ -88,7 +88,7 @@ export async function provisionOperation(
   const anySelected = Object.values(components).some(Boolean);
   if (!anySelected) {
     throw new CloudflareControlPlaneError(
-      'At least one supported Cloudflare component must be enabled for provisioning.',
+      'Choose what to set up at Cloudflare: the tunnel, a name for it, or the sign-in.',
       'CLOUDFLARE_NO_COMPONENTS_SELECTED',
       400,
     );
@@ -118,7 +118,7 @@ export async function provisionOperation(
   const accountId = cleanString(input.accountId) || selectedAccount?.id || config.accountId;
   if (!accountId) {
     throw new CloudflareControlPlaneError(
-      'Cloudflare accountId is required for provisioning.',
+      'No Cloudflare account was found with this token. Enter the ID of the account.',
       'CLOUDFLARE_ACCOUNT_REQUIRED',
       400,
     );
@@ -177,7 +177,7 @@ export async function provisionOperation(
     && explicitAccessAppId === configuredPrevAccessAppId
   ) {
     throw new CloudflareControlPlaneError(
-      `Refusing to mutate previous Cloudflare Access application "${explicitAccessAppId}" protecting "${prevDaemonHostname}" in place while rotating to "${daemonHostname}". Omit accessAppId or specify an Access application dedicated to "${daemonHostname}".`,
+      `The Access application "${explicitAccessAppId}" guards ${prevDaemonHostname} and is not changed over to ${daemonHostname}. Leave its ID empty for a new one, or enter one that is for ${daemonHostname}.`,
       'CLOUDFLARE_ACCESS_APP_DOMAIN_MISMATCH',
       409,
     );
@@ -222,8 +222,8 @@ export async function provisionOperation(
   ) {
     throw new CloudflareControlPlaneError(
       existingAccessAppId && existingAccessHostname && normalizedDaemonHostname && existingAccessHostname !== normalizedDaemonHostname
-        ? `Refusing to provision Tunnel/DNS for "${daemonHostname}" without components.zeroTrustAccess=true: existing Zero Trust Access protects "${existingAccessHostname}", not "${normalizedDaemonHostname}". Include components.zeroTrustAccess=true or remove Access via disable({ deleteAccess: true }) first.`
-        : `Refusing to provision Tunnel/DNS without components.zeroTrustAccess=true because Zero Trust Access is configured or was previously attempted on account "${accountId}" without an active Access application protecting "${daemonHostname || 'the daemon hostname'}". Include components.zeroTrustAccess=true or remove Access via disable({ deleteAccess: true }) first.`,
+        ? `Nothing was set up: Cloudflare asks for a sign-in at ${existingAccessHostname}, but not at ${normalizedDaemonHostname}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`
+        : `Nothing was set up: a sign-in was wanted at Cloudflare before, and there is none at ${daemonHostname || 'the name that leads to GoodVibes'}. Set up the sign-in along with it (components.zeroTrustAccess), or take the sign-in away first.`,
       'CLOUDFLARE_ACCESS_NOT_READY',
       409,
     );
@@ -510,7 +510,7 @@ export async function provisionOperation(
           steps.push({
             name: 'zero-trust-tunnel-config-revert',
             status: 'warning',
-            message: `Failed to revert Tunnel ingress for ${cfg.hostname}: ${redactLocalText(revertErr instanceof Error ? revertErr.message : String(revertErr), currentDynamicSecrets())}`,
+            message: `${cfg.hostname} could not be set back in the tunnel to what it was: ${redactLocalText(revertErr instanceof Error ? revertErr.message : String(revertErr), currentDynamicSecrets())}`,
             resourceId: cfg.tunnelId,
           });
         }
@@ -521,13 +521,13 @@ export async function provisionOperation(
     };
     if (accessBlocked) {
       problems.push(
-        `Zero Trust Access protection was requested and was not applied to ${daemonHostname || 'the daemon hostname'}, so Tunnel ingress, DNS publication, and connector startup were withheld.`,
+        `The sign-in at Cloudflare could not be set up for ${daemonHostname || 'the name on the internet'}, and without it anybody could open GoodVibes there.`,
       );
       await revertUpdatedTunnelConfigs('Zero Trust Access protection was not applied');
     }
     if (tunnelIngressBlocked) {
       problems.push(
-        `Existing Tunnel ingress rules for ${daemonHostname || 'the daemon hostname'} could not be read, so Tunnel ingress was not updated and hostname publication was withheld.`,
+        `It could not be read where ${daemonHostname || 'the name on the internet'} leads now, so nothing was changed in the tunnel.`,
       );
     }
 
@@ -538,13 +538,13 @@ export async function provisionOperation(
           steps.push({
             name: 'dns-daemon-cname',
             status: 'warning',
-            message: `Withheld publishing DNS CNAME for ${daemonHostname} because requested Zero Trust Access protection was not applied. Fix the Access step and provision again.`,
+            message: `${daemonHostname} was not put on the internet, because Cloudflare doesn't ask for a sign-in there yet. Put that right and set it up again.`,
           });
         } else if (tunnelIngressBlocked) {
           steps.push({
             name: 'dns-daemon-cname',
             status: 'warning',
-            message: `Withheld publishing DNS CNAME for ${daemonHostname} because existing Tunnel ingress rules could not be read.`,
+            message: `${daemonHostname} was not put on the internet, because it could not be read where the names of the tunnel lead now.`,
           });
         } else {
           const ensuredDns = await ensureCnameRecord(client, {
@@ -586,11 +586,11 @@ export async function provisionOperation(
     if (dnsBlocked || tunnelIngressBlocked) {
       if (dnsRotationBlocked) {
         problems.push(
-          `DNS CNAME publication for ${daemonHostname} was blocked by an existing conflicting record, so hostname rotation from ${prevDaemonHostname} was aborted.`,
+          `${daemonHostname} has a DNS record already that leads somewhere else, so ${prevDaemonHostname} stays the name for GoodVibes.`,
         );
       } else if (dnsBlocked) {
         problems.push(
-          `DNS CNAME publication for ${daemonHostname} was blocked by an existing conflicting record, so Tunnel ingress was reverted and provisioning was not enabled.`,
+          `${daemonHostname} has a DNS record already that leads somewhere else. Delete it at Cloudflare or take another name.`,
         );
       }
       const tunnelIngressReverted = await revertUpdatedTunnelConfigs(
@@ -609,7 +609,7 @@ export async function provisionOperation(
           steps.push({
             name: 'zero-trust-access-app-revert',
             status: 'warning',
-            message: `Withheld deleting Access application ${createdApp.appId} for ${daemonHostname} because reverting Tunnel ingress failed; tracking it in retired Access apps for disable().`,
+            message: `The new sign-in for ${daemonHostname} (Access application ${createdApp.appId}) stays, because the tunnel could not be set back. It is deleted when you switch this off and delete everything.`,
             resourceId: createdApp.appId,
           });
         } else {
@@ -639,7 +639,7 @@ export async function provisionOperation(
               steps.push({
                 name: 'zero-trust-access-app-revert',
                 status: 'warning',
-                message: `Could not delete replacement Access application ${createdApp.appId} after aborting provisioning; tracking it in retired Access apps for disable(): ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+                message: `The new sign-in (Access application ${createdApp.appId}) stays until you switch this off and delete everything, because it could not be deleted: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
                 resourceId: createdApp.appId,
               });
             }
@@ -666,7 +666,7 @@ export async function provisionOperation(
             steps.push({
               name: 'zero-trust-access-app-revert',
               status: 'warning',
-              message: `Failed to restore previous Access application ${updatedApp.appId}: ${redactLocalText(restoreErr instanceof Error ? restoreErr.message : String(restoreErr), currentDynamicSecrets())}`,
+              message: `The sign-in (Access application ${updatedApp.appId}) could not be set back to what it was: ${redactLocalText(restoreErr instanceof Error ? restoreErr.message : String(restoreErr), currentDynamicSecrets())}`,
               resourceId: updatedApp.appId,
             });
           }
@@ -703,7 +703,7 @@ export async function provisionOperation(
           steps.push({
             name: 'zero-trust-access-service-token-revert',
             status: 'warning',
-            message: `Could not delete newly created Access service token ${createdSt.tokenId} after aborting provisioning; tracking it in retired service tokens for disable(): ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+            message: `The new service token ${createdSt.tokenId} stays until you switch this off and delete everything, because it could not be deleted: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
             resourceId: createdSt.tokenId,
           });
         }
@@ -740,7 +740,7 @@ export async function provisionOperation(
           steps.push({
             name: 'zero-trust-tunnel-revert',
             status: 'warning',
-            message: `Could not delete newly created Zero Trust Tunnel ${tunnelOutcome.id} after aborting provisioning; tracking it in retired tunnels for disable(): ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+            message: `The new tunnel ${tunnelOutcome.id} stays until you switch this off and delete everything, because it could not be deleted: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
             resourceId: tunnelOutcome.id,
           });
         }
@@ -799,7 +799,7 @@ export async function provisionOperation(
         steps.push({
           name: 'zero-trust-tunnel-token-ref-cleared',
           status: 'warning',
-          message: `Cleared previous Tunnel token vault reference because active tunnel changed from ${prevTunnelId} to ${tunnelOutcome!.id} without persisting a new tunnel token or an explicit tunnelTokenRef.`,
+          message: `The key of the earlier tunnel ${prevTunnelId} is no longer used. For the tunnel ${tunnelOutcome!.id} none is saved yet.`,
           resourceId: tunnelOutcome!.id,
         });
       }
@@ -811,19 +811,19 @@ export async function provisionOperation(
         steps.push({
           name: 'tunnel-connector',
           status: 'warning',
-          message: `Withheld starting cloudflared tunnel connector because requested Zero Trust Access protection was not applied to ${daemonHostname || 'the daemon hostname'}.`,
+          message: `The tunnel was not opened, because Cloudflare doesn't ask for a sign-in at ${daemonHostname || 'the name on the internet'} yet.`,
         });
       } else if (tunnelIngressBlocked) {
         steps.push({
           name: 'tunnel-connector',
           status: 'warning',
-          message: `Withheld starting cloudflared tunnel connector because existing Tunnel ingress rules for ${daemonHostname || 'the daemon hostname'} could not be read.`,
+          message: `The tunnel was not opened, because it could not be read where ${daemonHostname || 'the name on the internet'} leads now.`,
         });
       } else if (dnsBlocked) {
         steps.push({
           name: 'tunnel-connector',
           status: 'warning',
-          message: `Withheld starting cloudflared tunnel connector because DNS CNAME publication for ${daemonHostname} was blocked by an existing conflicting record.`,
+          message: `The tunnel was not opened, because ${daemonHostname} has a DNS record already that leads somewhere else.`,
         });
       } else if (
         (accessConfiguredOrAttempted || components.zeroTrustAccess)
@@ -832,7 +832,7 @@ export async function provisionOperation(
         steps.push({
           name: 'tunnel-connector',
           status: 'warning',
-          message: `Withheld starting cloudflared tunnel connector because no active Zero Trust Access application protects ${daemonHostname || 'the daemon hostname'}.`,
+          message: `The tunnel was not opened, because Cloudflare asks for no sign-in at ${daemonHostname || 'the name on the internet'}.`,
         });
       } else {
         if (ctx.isDisposed()) {
@@ -888,7 +888,7 @@ export async function provisionOperation(
       steps.push({
         name: 'zero-trust-access-service-token-ref-cleared',
         status: 'warning',
-        message: `Cleared previous Access service token vault reference because active service token changed from ${priorConfiguredServiceTokenId} to ${effectiveServiceTokenId} without persisting new credentials or an explicit accessServiceTokenRef.`,
+        message: `The earlier service token ${priorConfiguredServiceTokenId} is no longer used. For ${effectiveServiceTokenId} no key is saved yet.`,
         resourceId: effectiveServiceTokenId,
       });
     }
@@ -925,7 +925,7 @@ export async function provisionOperation(
       steps.push({
         name: 'switch-on',
         status: 'warning',
-        message: `The Cloudflare integration was not enabled because: ${problems.join(' ')}`,
+        message: `GoodVibes can't be reached through Cloudflare yet. ${problems.join(' ')}`,
       });
     }
 
@@ -995,7 +995,7 @@ export async function provisionOperation(
         steps.push({
           name: 'zero-trust-tunnel-previous-retired',
           status: 'warning',
-          message: `Previous owned Zero Trust Tunnel ${replacedOwnedPrevTunnelId} was replaced by ${effectiveTunnelToPersist!.id}; tracking it in retired tunnels for disable().`,
+          message: `The tunnel ${replacedOwnedPrevTunnelId} was replaced by ${effectiveTunnelToPersist!.id}. The old one is deleted when you switch this off and delete everything.`,
           resourceId: replacedOwnedPrevTunnelId,
         });
       }
@@ -1026,7 +1026,7 @@ export async function provisionOperation(
         steps.push({
           name: 'zero-trust-access-service-token-previous-retired',
           status: 'warning',
-          message: `Previous owned Zero Trust Access service token ${replacedOwnedPrevServiceTokenId} was replaced by ${effectiveServiceTokenId}; tracking it in retired service tokens for disable().`,
+          message: `The service token ${replacedOwnedPrevServiceTokenId} was replaced by ${effectiveServiceTokenId}. The old one is deleted when you switch this off and delete everything.`,
           resourceId: replacedOwnedPrevServiceTokenId,
         });
       }
@@ -1302,7 +1302,7 @@ export async function provisionOperation(
         steps.push({
           name: 'dns-previous-daemon-cname-retired',
           status: 'warning',
-          message: `Retained previous daemon DNS CNAME for ${prevDaemonHostname} because the replacement DNS CNAME for ${daemonHostname} was not published.`,
+          message: `${prevDaemonHostname} still leads to GoodVibes, because ${daemonHostname} was not put on the internet.`,
         });
       } else {
         for (const prevRec of sameAccountProvisioned.dns) {
@@ -1313,7 +1313,7 @@ export async function provisionOperation(
             steps.push({
               name: 'dns-previous-daemon-cname-retired',
               status: 'warning',
-              message: `Skipped deleting previous daemon DNS CNAME ${prevRec.name} because it was pre-existing (not created by GoodVibes).`,
+              message: `The DNS record ${prevRec.name} stays, as GoodVibes did not make it.`,
               resourceId: prevRecId,
             });
             continue;
@@ -1322,7 +1322,7 @@ export async function provisionOperation(
             steps.push({
               name: 'dns-previous-daemon-cname-retired',
               status: 'warning',
-              message: `Left DNS record ${prevRec.name} in place because your tunnel has rules of your own for it.`,
+              message: `The DNS record ${prevRec.name} stays, because you use that name in your tunnel for something else, too.`,
               resourceId: prevRecId,
             });
             continue;
@@ -1343,7 +1343,7 @@ export async function provisionOperation(
               steps.push({
                 name: 'dns-previous-daemon-cname-retired',
                 status: 'warning',
-                message: `Could not delete previous daemon DNS CNAME ${prevRec.name}; retaining it in tracked DNS records for disable(): ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+                message: `The earlier DNS record ${prevRec.name} stays until you switch this off and delete everything, because it could not be deleted: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
                 resourceId: prevRecId,
               });
             }
@@ -1363,7 +1363,7 @@ export async function provisionOperation(
             steps.push({
               name: 'dns-previous-daemon-cname-retired',
               status: 'warning',
-              message: `Deleted previous daemon DNS CNAME(s) but could not prune retired record IDs from local state: ${redactLocalText(mergeErr instanceof Error ? mergeErr.message : String(mergeErr), currentDynamicSecrets())}`,
+              message: `The earlier DNS records are deleted, but still stand in the list here: ${redactLocalText(mergeErr instanceof Error ? mergeErr.message : String(mergeErr), currentDynamicSecrets())}`,
             });
           }
         }
@@ -1398,7 +1398,7 @@ export async function provisionOperation(
           steps.push({
             name: 'zero-trust-access-previous-app-retired',
             status: 'warning',
-            message: `Retired previous Access application ${prevAccessAppId} remotely but could not prune its ID from local state: ${redactLocalText(mergeErr instanceof Error ? mergeErr.message : String(mergeErr), currentDynamicSecrets())}`,
+            message: `The earlier sign-in (Access application ${prevAccessAppId}) is deleted, but still stands in the list here: ${redactLocalText(mergeErr instanceof Error ? mergeErr.message : String(mergeErr), currentDynamicSecrets())}`,
             resourceId: prevAccessAppId,
           });
         }
@@ -1407,7 +1407,7 @@ export async function provisionOperation(
         steps.push({
           name: 'zero-trust-access-previous-app-retired',
           status: 'warning',
-          message: `Skipped deleting previous Access application ${prevAccessAppId} for ${prevDaemonHostname} because it was pre-existing (not created by GoodVibes).`,
+          message: `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, as GoodVibes did not make it.`,
           resourceId: prevAccessAppId,
         });
       } else if (!prevDnsRetirementConfirmed) {
@@ -1415,15 +1415,15 @@ export async function provisionOperation(
           name: 'zero-trust-access-previous-app-retired',
           status: 'warning',
           message: !components.dns || prevHostnameDnsRecords.length === 0
-            ? `Retained previous Access application ${prevAccessAppId} for ${prevDaemonHostname} because DNS for the previous hostname is externally managed; remove external DNS and delete the app via disable().`
-            : `Retained previous Access application ${prevAccessAppId} for ${prevDaemonHostname} because its DNS CNAME is still live; it remains tracked for disable().`,
+            ? `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because GoodVibes did not make the DNS record for that name. Delete the record at Cloudflare first.`
+            : `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because that name still leads to GoodVibes.`,
           resourceId: prevAccessAppId,
         });
       } else if (!prevTunnelIngressRetirementConfirmed) {
         steps.push({
           name: 'zero-trust-access-previous-app-retired',
           status: 'warning',
-          message: `Retained previous Access application ${prevAccessAppId} for ${prevDaemonHostname} because removal of ${prevDaemonHostname} from Tunnel ingress could not be confirmed; it remains tracked for disable().`,
+          message: `The sign-in for ${prevDaemonHostname} (Access application ${prevAccessAppId}) stays, because it is not sure that the name was taken out of the tunnel.`,
           resourceId: prevAccessAppId,
         });
       } else {
@@ -1449,7 +1449,7 @@ export async function provisionOperation(
             steps.push({
               name: 'zero-trust-access-previous-app-retired',
               status: 'warning',
-              message: `Could not delete previous Access application ${prevAccessAppId}; retaining it in tracked state for disable(): ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
+              message: `The earlier sign-in (Access application ${prevAccessAppId}) stays until you switch this off and delete everything, because it could not be deleted: ${redactLocalText(delErr instanceof Error ? delErr.message : String(delErr), currentDynamicSecrets())}`,
               resourceId: prevAccessAppId,
             });
           }
@@ -1519,12 +1519,14 @@ export async function provisionOperation(
         await ctx.connector.stop().catch(() => {});
       }
       const rollbackSteps = await rollbackProvisionedResources(client, rollbackTracker, ctx.secretStore);
-      const rolledSummary = rollbackSteps.map((s) => `${s.name}:${s.status}`).join(', ');
+      const stayed = rollbackSteps.filter(({ status }) => status !== 'ok').map(({ name, message }) => message ?? name);
+      const takenBack = stayed.length > 0
+        ? `Not everything that was made for it could be taken back: ${stayed.join(' ')}`
+        : rollbackSteps.length > 0
+          ? 'What was made for it was taken back.'
+          : 'Nothing was made for it.';
       throw new CloudflareControlPlaneError(
-        redactLocalText(
-          `Cloudflare provisioning failed (${safeMsg}); rollback executed [${rolledSummary || 'none'}]`,
-          secretsToRedact,
-        ),
+        redactLocalText(`This could not be set up: ${safeMsg.replace(/\.$/, '')}. ${takenBack}`, secretsToRedact),
         err instanceof CloudflareControlPlaneError ? err.code : 'CLOUDFLARE_PROVISION_FAILED',
         err instanceof CloudflareControlPlaneError ? err.status : 502,
       );

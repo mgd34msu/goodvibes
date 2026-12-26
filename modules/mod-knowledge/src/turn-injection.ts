@@ -4,7 +4,8 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { runStatements } from '@goodvibes/kernel';
 import { contentRankBattery, scopeSelectionBattery } from './batteries.ts';
 import type { KnowledgeEdgeProvenance, KnowledgeGraphStore, KnowledgeNode } from './index.ts';
-import { firstChars, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, shortTitle, unrefTimer } from '@goodvibes/contracts';
+import { charsToShow, partOfEntry, placeInEntry } from '@goodvibes/tools-core';
 
 export interface InjectableMemoryRecord {
   readonly id: string;
@@ -27,6 +28,7 @@ export interface TurnInjectionCandidate {
   readonly source: 'memory' | 'knowledge';
   readonly title: string;
   readonly body: string;
+  readonly closestPiece?: number | undefined;
   readonly cls: string;
   readonly trustTier: 'owner' | 'external-agent';
   readonly reviewState: string;
@@ -267,7 +269,12 @@ export interface BuildTurnInjectionOptions {
     readonly scope?: 'global' | 'project' | 'session' | undefined;
     readonly scopeId?: string | undefined;
     readonly limit: number;
-  }) => Promise<readonly { readonly record: InjectableMemoryRecord; readonly score: number }[]>) | undefined;
+  }) => Promise<readonly {
+    readonly record: InjectableMemoryRecord;
+    readonly score: number;
+    /** Which piece of a long memory is the closest to the query. */
+    readonly closestPiece?: number | undefined;
+  }[]>) | undefined;
   readonly knowledgeStore?: KnowledgeGraphStore | null | undefined;
   readonly includeBrowserHistory?: boolean | undefined;
   readonly ownerPrivateAllowed?: boolean | undefined;
@@ -440,6 +447,7 @@ export async function buildTurnKnowledgeInjection(
             source: 'memory',
             title: rec.title,
             body: rec.content,
+            closestPiece: h.closestPiece,
             cls: rec.cls,
             trustTier: isUntrusted ? 'external-agent' : 'owner',
             reviewState: rec.reviewState,
@@ -510,6 +518,7 @@ export async function buildTurnKnowledgeInjection(
             source: 'knowledge',
             title: node.title,
             body: node.body,
+            closestPiece: h.closestPiece,
             cls: `knowledge:${node.space}`,
             trustTier: isUntrusted ? 'external-agent' : 'owner',
             reviewState: `rev-${node.revision}`,
@@ -599,7 +608,7 @@ export async function buildTurnKnowledgeInjection(
                 judgmentPort,
                 {
                   query,
-                  candidate: `${cand.title}: ${firstChars(cand.body, 360)}`,
+                  candidate: `${cand.title}: ${partOfEntry(cand.body, trimmedQuery, 360, cand.closestPiece)}`,
                 },
                 { site: 'daemon.turn-injection.rank', signal: rankController.signal },
               );
@@ -664,12 +673,13 @@ export async function buildTurnKnowledgeInjection(
     const safeTrust = sanitizeProvenanceToken(candidate.trustTier);
     const safeReview = sanitizeProvenanceToken(candidate.reviewState);
     const safeTitle = shortTitle(sanitizeInlineInjectionText(candidate.title), MAX_INJECTED_TITLE_CHARS);
-    const excerpt = textPiece(
-      sanitizeInlineInjectionText(candidate.body),
-      0,
-      MAX_INJECTED_EXCERPT_CHARS,
-      () => `${candidate.source}_search with this id reads all of it.`,
-    ).replace('\n', ' ');
+    const body = sanitizeInlineInjectionText(candidate.body);
+    const chars = charsToShow(MAX_INJECTED_EXCERPT_CHARS, candidate.closestPiece);
+    const from = placeInEntry(candidate.body, trimmedQuery, chars, candidate.closestPiece, sanitizeInlineInjectionText);
+    const part = firstChars(body.slice(from), chars);
+    const excerpt = part.length === body.length
+      ? body
+      : `${part} [Characters ${from}-${from + part.length} of ${body.length}. ${candidate.source}_search with this id reads all of it.]`;
     const line = `- [${safeId} | ${safeCls} | ${safeTrust} | ${safeReview}] ${safeTitle}: ${excerpt}`;
     const lineTokens = Math.max(1, Math.ceil((line.length + 1) / 4));
     const isUntrustedItem = candidate.trustTier !== 'owner'

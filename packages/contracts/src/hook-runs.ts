@@ -96,9 +96,9 @@ export function hookTimeoutOf(typed: string): number | null | undefined {
 /** A new hook as it is filled in, in both apps. */
 export interface HookDraft {
   readonly name: string;
-  readonly stage: string;
+  readonly stage: keyof typeof HOOK_STAGES;
   readonly toolPattern: string;
-  readonly action: string;
+  readonly action: keyof typeof HOOK_ACTIONS;
   readonly runner: keyof typeof HOOK_RUNNERS;
   readonly command: string;
   readonly url: string;
@@ -106,9 +106,32 @@ export interface HookDraft {
   readonly timeout: string;
 }
 
-export const HOOK_STAGES = ['pre-tool', 'post-tool', 'pre-turn', 'post-turn'] as const;
-export const HOOK_ACTIONS = ['warn', 'deny', 'allow', 'ask'] as const;
-export const HOOK_RUNNERS = { pattern: 'Rule (pattern)', command: 'Command', http: 'HTTP' } as const;
+/** What can be chosen for a new hook, and how a person reads it. */
+export const HOOK_STAGES = {
+  'pre-tool': 'Before a tool', 'post-tool': 'After a tool', 'pre-turn': 'Before a reply', 'post-turn': 'After a reply',
+} as const;
+export const HOOK_ACTIONS = { warn: 'Warns', deny: 'Refuses', allow: 'Allows', ask: 'Asks you' } as const;
+export const HOOK_RUNNERS = { pattern: 'Always', command: 'As a command says', http: 'As a web address says' } as const;
+
+const WHEN: Readonly<Record<string, string>> = {
+  ...HOOK_STAGES,
+  'pre-session': 'Before a chat begins', 'post-session': 'After a chat has ended',
+  'pre-compact': 'Before a chat is shortened', 'post-compact': 'After a chat was shortened', 'on-error': 'After an error',
+};
+
+/** When a hook runs, such as `Before a tool`. */
+export const hookStageText = (stage: string): string => WHEN[stage] ?? stage;
+
+/** What a hook does and when, such as `Refuses · before a tool: exec`. */
+export function hookText({ stage, toolPattern, action, runner = 'pattern' }: ListedHook): string {
+  const actions: Readonly<Record<string, string>> = HOOK_ACTIONS;
+  const runners: Readonly<Record<string, string>> = HOOK_RUNNERS;
+  return [
+    actions[action] ?? action,
+    `${hookStageText(stage).toLowerCase()}${stage.endsWith('-tool') ? `: ${toolPattern === '*' ? 'all of them' : toolPattern}` : ''}`,
+    ...(runner === 'pattern' ? [] : [(runners[runner] ?? runner).toLowerCase()]),
+  ].join(' · ');
+}
 
 export const EMPTY_HOOK: HookDraft = {
   name: '', stage: 'pre-tool', toolPattern: '*', action: 'warn', runner: 'pattern', command: '', url: '', message: '', timeout: '',
@@ -138,5 +161,5 @@ export function newHookOf(draft: HookDraft): { readonly problem: string; readonl
 /** A hook that runs and for how long already, as a person reads it. */
 export function runningHookText({ stage, target, isBackground, startedAt }: RunningHook, now: number): string {
   const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
-  return `${stage} · ${target} · for ${seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`}${isBackground ? ' · in the background' : ''}`;
+  return `${hookStageText(stage)} · ${target} · for ${seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`}${isBackground ? ' · in the background' : ''}`;
 }

@@ -182,7 +182,7 @@ describe('mod-cloudflare', () => {
     expect(statusB.configured.operationalToken).toBe(false);
     expect(statusB.credentialTier).toBe('missing');
     expect(statusB.ready).toBe(false);
-    expect(statusB.warnings.some((w) => w.includes('no API token is configured'))).toBe(true);
+    expect(statusB.warnings.some((w) => w.includes('has no key for it'))).toBe(true);
 
     // 4. Restore config.accountId to acc_A and add env CLOUDFLARE_API_TOKEN:
     //    Foreign-account calls MUST fall through to env CLOUDFLARE_API_TOKEN (NOT acc_A's operational token!)

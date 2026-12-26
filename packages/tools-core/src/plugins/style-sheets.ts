@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
-import { MAX_PANEL_UI_HTML_BYTES } from './validators.ts';
+import { MAX_PLUGIN_BYTES } from './trust.ts';
 
 /** What a plugin's style sheet can use besides other sheets: pictures and fonts, by the ending of their names. */
 export const STYLE_SHEET_FILE_TYPES: ReadonlyMap<string, string> = new Map([
@@ -116,49 +116,23 @@ export class StyleSheetAddresses {
   }
 
   writeInto(css: string): string {
-    if (this.texts.length === 0) return css;
-    const written = css.replace(/"data:image\/png;base64,([A-Za-z0-9+/=]{50,80})"/g, (all, coded: string) => {
+    return this.texts.length === 0 ? css : css.replace(/"data:image\/png;base64,([A-Za-z0-9+/=]{50,80})"/g, (all, coded: string) => {
       const [mark, at] = Buffer.from(coded, 'base64').toString('latin1').split(' ');
       const text = mark === this.mark ? this.texts[Number(at)] : undefined;
       return text === undefined ? all : `"${text}"`;
     });
-    assertFitsIntoPage(Buffer.byteLength(written));
-    return written;
   }
 
   /** Bun writes a small file with the name of a picture into the sheet by itself. */
   private standInFor(text: string): Bun.OnResolveResult {
+    // Each use of a file writes it into the sheet once more.
     this.bytes += text.length;
-    assertFitsIntoPage(this.bytes);
+    if (this.bytes > MAX_PLUGIN_BYTES) {
+      throw new Error(
+        `The plugin's style sheets come to more than ${MAX_PLUGIN_BYTES / 1024 / 1024} MB with the pictures and fonts written into them. Use smaller files, or fewer.`,
+      );
+    }
     this.texts.push(text);
     return { path: `/${this.texts.length - 1}.png`, namespace: STAND_INS };
   }
-}
-
-/** A panel shows a page of 2 MB with its sheet in it. */
-function assertFitsIntoPage(bytes: number): void {
-  const most = 2 * 1024 * 1024 - MAX_PANEL_UI_HTML_BYTES;
-  if (bytes <= most) return;
-  throw new Error(
-    `The plugin's style sheets come to more than ${most / 1024} KB with the pictures and fonts written into them. Use smaller files, or fewer.`,
-  );
-}
-
-function endOfDoctype(page: string): number {
-  let at = 0;
-  for (;;) {
-    while (at < page.length && /\s/.test(page.charAt(at))) at += 1;
-    if (!page.startsWith('<!--', at)) break;
-    const end = page.indexOf('-->', at + 4);
-    if (end < 0) return 0;
-    at = end + 3;
-  }
-  if (page.slice(at, at + 9).toLowerCase() !== '<!doctype') return 0;
-  return page.indexOf('>', at) + 1;
-}
-
-/** The page of a panel with the plugin's style sheet in it, before the page's own content and styles. */
-export function pageWithStyleSheet(page: string, css: string): string {
-  const at = endOfDoctype(page);
-  return `${page.slice(0, at)}<style>${css.replace(/<\/(?=style)/gi, '<\\/')}</style>${page.slice(at)}`;
 }

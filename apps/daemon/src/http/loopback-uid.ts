@@ -17,6 +17,8 @@ export interface HttpRequestContext {
   readonly remoteAddress: string;
   readonly remotePort?: number | undefined;
   readonly upgradeWs?: ((r: Request, opts: { readonly headers?: Record<string, string> | undefined; readonly data: WsData }) => boolean) | undefined;
+  /** For an answer that may be silent: from now on the connection ends when nothing moves on it. */
+  readonly endWhenIdle?: (() => void) | undefined;
 }
 
 export function constantTimeEqualUtf8(a: string, b: string): boolean {

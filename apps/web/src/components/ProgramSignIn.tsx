@@ -199,7 +199,7 @@ function FieldsForm(props: {
             autoComplete="off"
             autoCapitalize="off"
             spellCheck={false}
-            placeholder={field.isStored ? 'Stored. Leave it empty to keep it.' : ''}
+            placeholder={field.isStored ? 'Stored' : ''}
             value={values[field.name] ?? ''}
             onText={(value) => setValues((typed) => ({ ...typed, [field.name]: value }))}
           />
@@ -314,6 +314,7 @@ export function SignInSteps(props: {
   } else if (step?.kind === 'form') {
     content = (
       <>
+        {step.toCopy && <div className="gv-row"><CopyButton text={step.toCopy.text} label={`Copy ${step.toCopy.what}`} /></div>}
         <FieldsForm key={signIn.id} fields={step.fields} isBusy={isAnswering} onSend={(values) => answer({ kind: 'form', values })} />
         <div className="gv-row">{cancel}</div>
       </>

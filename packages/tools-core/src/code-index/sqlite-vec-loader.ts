@@ -103,7 +103,7 @@ export function decodeEmbeddingBlob(blob: Uint8Array): Float32Array {
   return new Float32Array(copy.buffer);
 }
 
-export function normalizeVector(vec: readonly number[], dims = CODE_VECTOR_DIMS): number[] {
+export function normalizeVector(vec: ArrayLike<number>, dims = CODE_VECTOR_DIMS): number[] {
   const out = new Array<number>(dims).fill(0);
   let normSq = 0;
   const len = Math.min(dims, vec.length);
@@ -124,13 +124,21 @@ export function distanceToSimilarity(distance: number): number {
   return Math.max(0, Math.min(1, 1 - (distance * distance) / 2));
 }
 
+/** So many more than are wanted are kept before the farthest of them are left out. */
+const KEPT_BESIDE = 1_000;
+
 export function topKCosineSearch(
   queryVec: readonly number[],
-  rows: ReadonlyArray<{ readonly rowid: number; readonly embedding: Uint8Array }>,
+  rows: Iterable<{ readonly rowid: number; readonly embedding: Uint8Array }>,
   k: number,
 ): Array<{ readonly rowid: number; readonly distance: number; readonly similarity: number }> {
   const q = normalizeVector(queryVec, queryVec.length);
+  const safeK = Number.isFinite(k) ? Math.max(1, Math.floor(k)) : 1;
   const scored: Array<{ readonly rowid: number; readonly distance: number; readonly similarity: number }> = [];
+  const leaveClosest = (): void => {
+    scored.sort((a, b) => a.distance - b.distance);
+    scored.length = Math.min(scored.length, safeK);
+  };
   for (const row of rows) {
     const vec = decodeEmbeddingBlob(row.embedding);
     if (vec.length === 0) continue;
@@ -150,8 +158,8 @@ export function topKCosineSearch(
     const distance = Math.sqrt(Math.max(0, 2 - 2 * cos));
     const similarity = distanceToSimilarity(distance);
     scored.push({ rowid: row.rowid, distance, similarity });
+    if (scored.length >= safeK + KEPT_BESIDE) leaveClosest();
   }
-  scored.sort((a, b) => a.distance - b.distance);
-  const safeK = Number.isFinite(k) ? Math.max(1, Math.floor(k)) : 1;
-  return scored.slice(0, safeK);
+  leaveClosest();
+  return scored;
 }

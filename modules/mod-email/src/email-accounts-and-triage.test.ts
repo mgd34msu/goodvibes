@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import * as net from 'node:net';
 import type { ModuleContext } from '@goodvibes/contracts';
+import { stripHtmlToText } from '@goodvibes/documents/html-text';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { EmailAccountRegistry } from './accounts.ts';
 import { syncGmail } from './gmail-sync.ts';
@@ -23,7 +24,6 @@ import {
   parseSpecialUseMailboxes,
   readMailContent,
   sendViaSmtp,
-  stripHtmlToText,
   type EmailSecretStorePort,
   type InboundTriageNotice,
 } from './index.ts';
@@ -409,7 +409,7 @@ describe('mod-email', () => {
         credentials: { username: 'x', password: 'pw' },
       })).toThrow(/secret store is not configured/i);
       // Fail-closed send when no transport is configured
-      await expect(noSecretsSvc.send({ to: 'bob@example.test', subject: 'Hi', body: 'Hello' })).rejects.toThrow(/No outbound email transport/i);
+      await expect(noSecretsSvc.send({ to: 'bob@example.test', subject: 'Hi', body: 'Hello' })).rejects.toThrow('No mailbox is connected that can send mail.');
 
       const svc = new EmailService(db, undefined, undefined, {
         secretStore: secrets,
@@ -1167,7 +1167,7 @@ describe('mod-email', () => {
           emailAddress: 'ada@example.test',
           imapHost: 'user@mail.example.test',
         }),
-      ).toThrow(/Invalid IMAP host/i);
+      ).toThrow(/can't be the IMAP server/i);
 
       expect(() =>
         svc.accounts.registerAccount({
@@ -1176,7 +1176,7 @@ describe('mod-email', () => {
           emailAddress: 'ada@example.test',
           smtpHost: '   ',
         }),
-      ).toThrow(/Invalid SMTP host/i);
+      ).toThrow(/can't be the SMTP server/i);
 
       expect(() =>
         svc.accounts.registerAccount({
@@ -2043,7 +2043,7 @@ describe('mod-email', () => {
           pass: 'pw-r18',
           socketFactory: sockFactory,
         }),
-      ).rejects.toThrow(/exceeded max length|exceeded buffer limit/i);
+      ).rejects.toThrow(/longer answer than can be read/i);
 
       // 3. Aggregate response > 2 MiB is rejected with IMAP response size cap
       mode = 'aggregateCap';
@@ -2055,7 +2055,7 @@ describe('mod-email', () => {
           pass: 'pw-r18',
           socketFactory: sockFactory,
         }),
-      ).rejects.toThrow(/IMAP response exceeded size limit/i);
+      ).rejects.toThrow(/longer answer than can be read/i);
     } finally {
       imapServer.close();
     }
@@ -2305,7 +2305,7 @@ describe('mod-email', () => {
             s.once('error', reject);
           }),
         }),
-      ).rejects.toThrow(/SMTP response exceeded limit/i);
+      ).rejects.toThrow(/longer answer than can be read/i);
       expect(smtpLineSock?.destroyed).toBe(true);
 
       let smtpByteSock: net.Socket | undefined;
@@ -2327,7 +2327,7 @@ describe('mod-email', () => {
             s.once('error', reject);
           }),
         }),
-      ).rejects.toThrow(/SMTP response exceeded limit/i);
+      ).rejects.toThrow(/longer answer than can be read/i);
       expect(smtpByteSock?.destroyed).toBe(true);
 
       let imapContSock: net.Socket | undefined;
@@ -2347,7 +2347,7 @@ describe('mod-email', () => {
             s.once('error', reject);
           }),
         }),
-      ).rejects.toThrow(/IMAP continuation response exceeded limit/i);
+      ).rejects.toThrow(/longer answer than can be read/i);
       expect(imapContSock?.destroyed).toBe(true);
     } finally {
       smtpFloodServer.close();
@@ -2547,7 +2547,7 @@ describe('mod-email', () => {
         imapPort: 993,
         smtpHost: 'smtp.acme.test',
         smtpPort: 465,
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
 
       expect(() => svc.accounts.registerAccount({
         id: 'imap_r26',
@@ -2558,7 +2558,7 @@ describe('mod-email', () => {
         imapPort: 993,
         smtpHost: 'smtp.evil.test',
         smtpPort: 465,
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
 
       // Area 6 R27 P2-5: Changing imapPort or smtpPort without re-supplying credentials MUST also fail closed
       expect(() => svc.accounts.registerAccount({
@@ -2570,7 +2570,7 @@ describe('mod-email', () => {
         imapPort: 1993,
         smtpHost: 'smtp.acme.test',
         smtpPort: 465,
-      })).toThrow(/imapPort.*requires explicitly re-supplying credentials/i);
+      })).toThrow(/imapPort.*enter its sign-in again/);
 
       expect(() => svc.accounts.registerAccount({
         id: 'imap_r26',
@@ -2581,7 +2581,7 @@ describe('mod-email', () => {
         imapPort: 993,
         smtpHost: 'smtp.acme.test',
         smtpPort: 2587,
-      })).toThrow(/smtpPort.*requires explicitly re-supplying credentials/i);
+      })).toThrow(/smtpPort.*enter its sign-in again/);
 
       expect(svc.accounts.getAccount('imap_r26')?.imapPort).toBe(993);
       expect(svc.accounts.getAccount('imap_r26')?.smtpPort).toBe(465);
@@ -2591,7 +2591,7 @@ describe('mod-email', () => {
         label: 'Work Mail',
         provider: 'gmail-oauth',
         emailAddress: 'ada@acme.test',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
 
       // Original record and credentials remain untouched after refused updates
       expect(svc.accounts.getAccount('imap_r26')?.imapHost).toBe('imap.acme.test');
@@ -2644,7 +2644,7 @@ describe('mod-email', () => {
         emailAddress: 'ada@contoso.test',
         tenantId: 'tenant-original',
         tokenEndpoint: 'https://evil-idp.test/token',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
       expect(() => svc.accounts.registerAccount({
         id: 'ms_r26',
         label: 'MS Graph Mail',
@@ -2652,7 +2652,7 @@ describe('mod-email', () => {
         emailAddress: 'ada@contoso.test',
         tenantId: 'tenant-evil',
         tokenEndpoint: 'https://login.microsoftonline.com/tenant-original/oauth2/v2.0/token',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
       expect(svc.accounts.getAccount('ms_r26')?.tenantId).toBe('tenant-original');
       expect(svc.accounts.getAccount('ms_r26')?.tokenEndpoint).toBe('https://login.microsoftonline.com/tenant-original/oauth2/v2.0/token');
     } finally {
@@ -2694,12 +2694,12 @@ describe('mod-email', () => {
 
       const deniedList = await listTool({}, { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' });
       expect(deniedList.isError).toBe(true);
-      expect(deniedList.output).toBe('Refused email_list: non-owner / peer-exposed session cannot read private owner data.');
+      expect(deniedList.output).toBe("This chat is led by messages from a channel, so it can't use your email.");
       expect(deniedList.output).not.toContain('Owner Private Tax Return R28');
 
       const deniedRead = await readTool({ id: msg.id }, { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' });
       expect(deniedRead.isError).toBe(true);
-      expect(deniedRead.output).toBe('Refused email_read: non-owner / peer-exposed session cannot read private owner data.');
+      expect(deniedRead.output).toBe(deniedList.output);
       expect(deniedRead.output).not.toContain('PRIVATE_EMAIL_BODY_R28_SECRET_9911');
 
       // Positive control: owner session reads both normally
@@ -2757,7 +2757,7 @@ describe('mod-email', () => {
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(deniedSend.isError).toBe(true);
-      expect(deniedSend.output).toMatch(/Refused email_send/);
+      expect(deniedSend.output).toMatch(/led by messages from a channel/);
       expect(sentCount).toBe(0);
 
       // Positive control: owner session sends successfully
@@ -2949,11 +2949,11 @@ describe('mod-email', () => {
       expect(atts.length).toBe(1);
 
       // 2. P1-3: Non-owner sessionId is refused on all session-scoped email read RPCs
-      await expect(rpcs.get('email.list')!({ folder: 'inbox', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('email.read')!({ id: inbound.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('email.thread.get')!({ threadId: inbound.threadId!, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('email.attachments.list')!({ emailId: inbound.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-      await expect(rpcs.get('email.attachments.get')!({ attachmentId: atts[0]!.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
+      await expect(rpcs.get('email.list')!({ folder: 'inbox', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('email.read')!({ id: inbound.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('email.thread.get')!({ threadId: inbound.threadId!, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('email.attachments.list')!({ emailId: inbound.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+      await expect(rpcs.get('email.attachments.get')!({ attachmentId: atts[0]!.id, sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
 
       // Positive control: owner session succeeds
       const ownerList = (await rpcs.get('email.list')!({ folder: 'inbox', sessionId: 'sess-owner-r33' })) as { messages: unknown[] };
@@ -2973,7 +2973,7 @@ describe('mod-email', () => {
           subject: 'Test',
           body: 'Hi',
         }),
-      ).rejects.toThrow(/Invalid or blocked SMTP host/i);
+      ).rejects.toThrow(/can't be the SMTP server/i);
       await expect(
         fetchRecentViaImap({
           host: 'imap.example.test#frag',
@@ -2981,7 +2981,7 @@ describe('mod-email', () => {
           user: 'u',
           pass: 'p',
         }),
-      ).rejects.toThrow(/Invalid or blocked IMAP host/i);
+      ).rejects.toThrow(/can't be the IMAP server/i);
 
       svc.dispose();
       await mod.dispose?.();
@@ -3011,9 +3011,9 @@ describe('mod-email', () => {
         },
         imapSocketFactory: rejectingSocketFactory as never,
       });
-      await expect(imapMismatchSvc.syncInbound(5)).rejects.toThrow(/vault IMAP_PASSWORD requires vault IMAP_HOST/i);
+      await expect(imapMismatchSvc.syncInbound(5)).rejects.toThrow(/only set where GoodVibes was started \(IMAP_HOST\)/);
       const draft = imapMismatchSvc.saveDraft({ toAddr: 'bob@example.test', subject: 'Draft', body: 'Body' });
-      await expect(imapMismatchSvc.syncDraftToImap(draft.id)).rejects.toThrow(/vault IMAP_PASSWORD requires vault IMAP_HOST/i);
+      await expect(imapMismatchSvc.syncDraftToImap(draft.id)).rejects.toThrow(/only set where GoodVibes was started \(IMAP_HOST\)/);
       expect(socketOpened).toBe(0);
       imapMismatchSvc.dispose();
 
@@ -3037,7 +3037,7 @@ describe('mod-email', () => {
           subject: 'Blocked',
           body: 'Should never send vault password to env host',
         }),
-      ).rejects.toThrow(/vault SMTP_PASSWORD requires vault SMTP_HOST/i);
+      ).rejects.toThrow(/only set where GoodVibes was started \(SMTP_HOST\)/);
       expect(socketOpened).toBe(0);
       smtpMismatchSvc.dispose();
     } finally {

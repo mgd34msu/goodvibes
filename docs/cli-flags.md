@@ -39,11 +39,11 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes sessions [list\|show <id>\|export <id> [markdown\|json]\|resume <id>] [--json]` | Inspect, export (without your home folder, user name and profile), or resume persisted WAL SQLite sessions |
 | `goodvibes sessions import [<program> [<id>...]] [--all] [--json]` | List the conversations Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder, or with `--all` in all folders, newest first; with a program and ids from the list, import those |
 | `goodvibes ps\|fleet [list\|inspect <id>\|stop <id>\|clean\|wait <id>]` | Inspect and control active Fleet / subagent nodes (`-w`/`--wide`, `--flat`, `--sort status\|label\|kind`, `-q`, `--all`, `--timeout`) |
-| `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server |
+| `goodvibes mcp [list\|serve\|import\|remove <id>\|repin <server>\|oauth <server>]` | Manage external MCP servers, SHA-256 tool schema pins, OAuth 2.1 login, or run GoodVibes as an MCP stdio server. `oauth` takes `--client-id <ID>` and `--client-secret` for a sign-in service that doesn't let apps register by themselves |
 | `goodvibes mcp <add\|change> <id> [options] <url \| command...>` | Add an MCP server or change one: `--key[=<key>]` with `--header <name>`, `--no-key`, `--secret <NAME[=value]>`, `--env <NAME=value>`, `--unset <NAME>`, `--stdin`, `--sse`, `--all-projects`, `--this-project`. Options stand before the command of a local program; a key or secret without its value is asked for |
 | `goodvibes plugin\|plugins <status\|reload\|panel\|run\|unload\|bundles\|init\|validate\|sign\|verify\|trust>` | Manage live plugins, panels, SHA-256 pinned capability bundles, Ed25519 signing/verification, and trust tiers (`untrusted\|limited\|trusted`) |
 | `goodvibes modules` | List or toggle the 37 opt-in modules |
-| `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc` |
+| `goodvibes secrets [list\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|reset [--yes]]` | Manage AES-256-GCM encrypted secrets in `~/.goodvibes/v4/secrets.enc`. `reset`: when they can't be opened any more, start without them; the files with the old ones are kept |
 | `goodvibes config` | Read or update daemon settings |
 | `goodvibes work\|tasks [list\|show\|create]` | Manage workspaces and autonomous work contracts |
 | `goodvibes remote [discover\|pair]` / `goodvibes pair [--origin <url>]` | Discover remote daemons and generate single-use QR pairing codes |
@@ -110,8 +110,8 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--source <dir>` / `--archive-v3` | Specify custom v3 source directory or archive loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/` (`goodvibes import-v3`) |
 | `--all`, `-a` / `--wide`, `-w` / `--flat` / `--sort <status\|label\|kind>` | Output layout and sorting flags for `goodvibes ps` / `fleet` |
 | `--strict` | Fail with non-zero exit on warnings (`goodvibes doctor --strict`) |
-| `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set` / `goodvibes mcp add` and `change`) |
-| `--yes`, `-y` | Confirm non-interactive destructive or install operations (`secrets delete`, `auth delete`, `plugin bundles install`) |
+| `--stdin` | Read secret value from stdin (`goodvibes auth set` / `goodvibes secrets set` / `goodvibes mcp add`, `change` and `oauth`) |
+| `--yes`, `-y` | Confirm non-interactive destructive or install operations (`secrets delete`, `secrets reset`, `auth delete`, `plugin bundles install`) |
 | `--quiet`, `-q` / `--verbose` | Reduce or increase diagnostic output |
 | `--intake-status` / `--intake-retry` / `--intake-resume` / `--intake-cancel` | Inspect or recover durable headless intake journal runs (mutually exclusive; cannot be combined with a replacement prompt) |
 
@@ -121,7 +121,8 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 ```sh
 goodvibes plugin status [--json]
-goodvibes plugin reload [--json]
+goodvibes plugin reload [<id>] [--json]
+goodvibes plugin unload <id> [--json]
 goodvibes plugin panel [<panelId> [actionId]] [--json]
 goodvibes plugin bundles browse <index-url-or-file>
 goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]

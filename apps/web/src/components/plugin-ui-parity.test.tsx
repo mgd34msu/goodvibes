@@ -1153,7 +1153,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
     expect(stepUpCalls).toEqual([]);
 
     // 1. Verify plugin -> calls plugins.verify via callWithStepUp
-    const verifyBtn = rootEl.querySelector('[data-plugin-verify="demo-plug"]');
+    const verifyBtn = rootEl.querySelector('[data-plugin-verify="plugin:demo-plug"]');
     expect(verifyBtn).not.toBeNull();
     await act(async () => {
       clickElement(verifyBtn!);
@@ -1208,7 +1208,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
     ).toBe(true);
 
     // 5. Revoke trust -> ConfirmDialog -> callWithStepUp('plugins.trust.revoke')
-    const revokeBtn = rootEl.querySelector('[data-trust-revoke="demo-plug"]');
+    const revokeBtn = rootEl.querySelector('[data-trust-revoke="plugin:demo-plug"]');
     expect(revokeBtn).not.toBeNull();
     await act(async () => {
       clickElement(revokeBtn!);
@@ -1225,7 +1225,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
     expect(stepUpCalls.some((c) => c.method === 'plugins.trust.revoke' && c.params?.['id'] === 'demo-plug')).toBe(true);
 
     // 6. Unload plugin -> ConfirmDialog -> callWithStepUp('plugins.unload')
-    const unloadBtn = rootEl.querySelector('[data-plugin-unload="demo-plug"]');
+    const unloadBtn = rootEl.querySelector('[data-plugin-unload="plugin:demo-plug"]');
     expect(unloadBtn).not.toBeNull();
     await act(async () => {
       clickElement(unloadBtn!);
@@ -1239,7 +1239,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       clickElement(confirmUnloadBtn!);
       await flushMicrotasks();
     });
-    expect(stepUpCalls.some((c) => c.method === 'plugins.unload' && c.params?.['id'] === 'demo-plug')).toBe(true);
+    expect(stepUpCalls.some((c) => c.method === 'plugins.unload' && c.params?.['id'] === 'plugin:demo-plug')).toBe(true);
 
     // 7. Uninstall bundle -> ConfirmDialog -> callWithStepUp('plugins.bundles.uninstall')
     const uninstallBtn = rootEl.querySelector('[data-bundle-uninstall="plugin:demo-plug"]');
@@ -1328,7 +1328,7 @@ describe('PluginsManagerTab RPCs, step-up wrapping, /reload & autocomplete', () 
       client: null,
       callRpc: async <TResult = unknown>(method: string): Promise<TResult> => {
         rpcCalls.push(method);
-        return { ok: true, activeVmCount: 2, plugins: [{ id: 'a' }, { id: 'b' }] } as TResult;
+        return { ok: true, activeVmCount: 1, plugins: [{ id: 'a', state: 'active' }, { id: 'b', state: 'quarantined' }] } as TResult;
       },
       ensureSession: async () => undefined,
       setActiveSessionId: () => {},

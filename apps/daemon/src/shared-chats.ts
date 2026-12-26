@@ -39,8 +39,10 @@ const SaidSchema = z.object({
 type Said = z.infer<typeof SaidSchema>;
 const HeardSchema = z.object({ place: IdSchema, ids: z.array(IdSchema) });
 const IdsSchema = z.array(IdSchema);
-/** A reply a machine has begun, and the message it is to. */
-const BegunSchema = z.array(z.object({ id: IdSchema, place: IdSchema, sender: z.string(), goesOn: z.boolean(), isTold: z.boolean().optional() }));
+/** A reply a machine has begun, and the message it is to. `text`: what that message says, while it still waits in the queue of its session. */
+const BegunSchema = z.array(z.object({
+  id: IdSchema, place: IdSchema, sender: z.string(), goesOn: z.boolean(), text: z.string().optional(), isTold: z.boolean().optional(),
+}));
 type Begun = z.infer<typeof BegunSchema>;
 const AllBegunSchema = z.record(z.string(), BegunSchema);
 
@@ -53,8 +55,11 @@ export interface ChatMachines {
   /** The chats that machine has. */
   placesOf(nodeId: string): readonly string[];
   canReach(nodeId: string): boolean;
+  hasEarlierVersion(nodeId: string): boolean;
   /** Whether this machine is the one that answers in this chat. */
   isFirst(place: string): boolean;
+  /** Has a message answered by the machine that answers in its chat; the same one only once. */
+  answer(message: { readonly place: string; readonly id: string; readonly sender: string; readonly content: string }): Promise<unknown>;
   /** Settles when there is a way to that machine, or it is clear that there is none. */
   lookFor(nodeId: string): Promise<void>;
   tellMachine(nodeId: string, kind: string, about: unknown): void;
@@ -83,6 +88,12 @@ interface SaidRow {
   readonly read_from: string;
 }
 
+/**
+ * A message read from the chat service has no answer yet, as far as is known. In a session it goes by this id, so that it
+ * is not taken for one that was given to the session to be answered.
+ */
+const readAs = (id: string): string => `read_${id}`;
+
 const saidOf = ({ node_id, read_from, ...row }: SaidRow): Said => SaidSchema.parse({ ...row, nodeId: node_id, readFrom: JSON.parse(read_from) });
 
 export class SharedChats implements ChatSharer {
@@ -91,9 +102,15 @@ export class SharedChats implements ChatSharer {
   /** The chats in which another machine answered while it could not be reached. */
   private readonly unread = new Set<string>();
   private begunElsewhere: Map<string, Begun> | undefined;
+  /** The machines that are back with an earlier version: what they had begun is being answered, and then the rest is told. */
+  private readonly wentBack = new Map<string, 'answering' | 'telling'>();
+  /** What was said here and the other machines don't have yet. */
+  private readonly toTell: Said[] = [];
+  private hasStarted = false;
   private isAboutToTell = false;
 
   constructor(private readonly port: SharedChatsPort) {
+    port.sink.keepWithEvents((event) => this.keepSaid(event));
     port.sink.subscribe(({ event }) => this.follow(event));
     port.replies.onAwaitedChanged(() => {
       if (this.isAboutToTell) return;
@@ -107,7 +124,8 @@ export class SharedChats implements ChatSharer {
 
   /** Every channel is there now, and so are the messages from before a restart. */
   start(): void {
-    for (const nodeId of this.begun().keys()) void this.gone(nodeId);
+    this.hasStarted = true;
+    for (const nodeId of [...this.begun().keys()]) void (this.port.machines()?.hasEarlierVersion(nodeId) ? this.isBackAsBefore(nodeId) : this.gone(nodeId));
   }
 
   /** There is a way to that machine, and it has said which chats it has. */
@@ -131,6 +149,41 @@ export class SharedChats implements ChatSharer {
     if (!this.begun().get(nodeId)?.some(({ isTold }) => !isTold)) return;
     await this.port.machines()?.lookFor(nodeId);
     await this.tellGone();
+  }
+
+  /**
+   * That machine has an earlier version now, and with it the data from before its update. So it knows nothing of what it
+   * had begun, and the messages are answered here.
+   */
+  async isBackAsBefore(nodeId: string): Promise<void> {
+    const machines = this.port.machines();
+    const begun = this.begun().get(nodeId);
+    if (!machines || !begun || !this.hasStarted || this.wentBack.has(nodeId)) return;
+    this.wentBack.set(nodeId, 'answering');
+    const { db } = this.port.sink;
+    const settled = (ids: ReadonlySet<string>): void => this.keepBegun(nodeId, (this.begun().get(nodeId) ?? []).filter(({ id }) => !ids.has(id)));
+    try {
+      const open = begun.filter(({ goesOn }) => goesOn).map(({ text, ...reply }) => ({
+        ...reply, text: text ?? db.query<{ text: string }, [string]>('SELECT text FROM daemon_shared_chats WHERE id = ?').get(reply.id)?.text,
+      }));
+      // They come into the session here with their answer, and not as something that is being answered elsewhere.
+      for (const { id, text } of open) if (text !== undefined) db.query('UPDATE daemon_shared_chats SET is_here = 1 WHERE id = ?').run(id);
+      const what = `[${machines.nameOf(nodeId)} was at work on this before it went back to an earlier version of GoodVibes, and does not go on with it. It may be done in part there.]`;
+      for (const { id, place, sender, text } of open) {
+        if (text === undefined) continue;
+        await machines.answer({ place, id: `again_${id}`, sender, content: `${what}\n\n${text}` });
+        settled(new Set([id]));
+      }
+      // The rest can only be told. That a reply goes on there is no longer true.
+      this.keepBegun(nodeId, (this.begun().get(nodeId) ?? []).map((reply) => (reply.goesOn ? { ...reply, isTold: false } : reply)));
+      this.wentBack.set(nodeId, 'telling');
+      await this.tellGone();
+      settled(new Set(begun.map(({ id }) => id)));
+    } catch {
+      // GoodVibes ends, and goes on with this after the next start.
+    } finally {
+      this.wentBack.delete(nodeId);
+    }
   }
 
   /** Another machine has answered a message of this chat and can't be asked what it said. */
@@ -206,9 +259,9 @@ export class SharedChats implements ChatSharer {
     };
     db.transaction(() => {
       engine.addNote({ sessionId, id: `chat_${said[0]!.id}`, tone: 'plain', text: this.whereSaid(said) });
-      for (const { id, kind, text, at: writtenAt } of said) {
-        if (sink.getMessage(id)) continue;
-        bring(id, kind === 'reply' ? 'assistant' : 'user', kind === 'chat' ? chatLine(chat, text) : text, writtenAt);
+      for (const { id, nodeId, kind, text, at: writtenAt } of said) {
+        if (this.isInSession(id)) continue;
+        bring(nodeId === '' ? readAs(id) : id, kind === 'reply' ? 'assistant' : 'user', kind === 'chat' ? chatLine(chat, text) : text, writtenAt);
         const begun = begunOn.get(id);
         if (begun !== undefined) bring(`${id}_begun`, 'assistant', begun, writtenAt);
       }
@@ -248,18 +301,24 @@ export class SharedChats implements ChatSharer {
       .all(place, chat.sender).map(({ text }) => text);
     for (const { id, isReply, text, at } of listed.slice(0, until)) {
       // A long reply went out in several messages.
-      const isKnown = sink.getMessage(id) !== undefined || (isReply && texts.some((known) => known.includes(text.trim())));
+      const isKnown = this.isInSession(id) || (isReply && texts.some((known) => known.includes(text.trim())));
       this.insert({ id, place, sender: chat.sender, nodeId: '', kind: isReply ? 'reply' : 'chat', text, at, readFrom: [] }, '', isKnown);
     }
+  }
+
+  private keepSaid(event: SessionEvent): void {
+    if (event.type === 'turn.started') this.keepAsked(event);
+    else if (event.type === 'turn.completed') this.keepReply(event.sessionId, event.assistantMessageId, event.content);
   }
 
   private follow(event: SessionEvent): void {
     switch (event.type) {
       case 'turn.started':
-        this.keepAsked(event);
-        return;
       case 'turn.completed':
-        this.keepReply(event.sessionId, event.assistantMessageId, event.content);
+        this.tellSaid();
+        return;
+      case 'queue.edited':
+        this.tellBegun();
         return;
       case 'session.deleted':
         this.forget(event.sessionId);
@@ -290,8 +349,14 @@ export class SharedChats implements ChatSharer {
     if (!machines || !message.text.trim()) return;
     const readFrom = this.port.exposure.get(sessionId).map(({ surface, origin }) => ({ surface, origin }));
     const said: Said = { ...message, place: chat.place, sender: chat.sender, nodeId: machines.nodeId, readFrom };
-    if (!this.insert(said, sessionId, true)) return;
-    for (const nodeId of machines.othersWith(chat.place)) if (machines.canReach(nodeId)) machines.tellMachine(nodeId, SAID_KIND, said);
+    if (this.insert(said, sessionId, true)) this.toTell.push(said);
+  }
+
+  private tellSaid(): void {
+    const machines = this.port.machines();
+    for (const said of this.toTell.splice(0)) {
+      for (const nodeId of machines?.othersWith(said.place) ?? []) if (machines?.canReach(nodeId)) machines.tellMachine(nodeId, SAID_KIND, said);
+    }
   }
 
   /** What was said before another machine had this chat too. */
@@ -325,9 +390,12 @@ export class SharedChats implements ChatSharer {
 
   private insert({ id, place, sender, nodeId, kind, text, at, readFrom }: Said, sessionId: string, isHere: boolean): boolean {
     const { db } = this.port.sink;
+    // What was only read from the chat service becomes that of the machine that answers it.
     const isNew = db.query(`
-      INSERT OR IGNORE INTO daemon_shared_chats (id, place, sender, node_id, session_id, kind, text, at, read_from, is_here)
+      INSERT INTO daemon_shared_chats (id, place, sender, node_id, session_id, kind, text, at, read_from, is_here)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (id) DO UPDATE SET node_id = excluded.node_id, session_id = excluded.session_id, read_from = excluded.read_from
+      WHERE daemon_shared_chats.node_id = '' AND excluded.node_id <> ''
     `).run(id, place, sender, nodeId, sessionId, kind, text, at, JSON.stringify(readFrom), isHere ? 1 : 0).changes > 0;
     if (isNew) {
       db.query(`
@@ -340,11 +408,15 @@ export class SharedChats implements ChatSharer {
 
   /** A session here has it already, from the other machine or as the chat service had it. */
   private isKnown({ id, place, sender, kind, text }: Said): boolean {
-    const { sink } = this.port;
-    if (sink.getMessage(id)) return true;
-    return kind === 'reply' && sink.db.query<{ text: string }, [string, string]>(
+    if (this.isInSession(id)) return true;
+    return kind === 'reply' && this.port.sink.db.query<{ text: string }, [string, string]>(
       "SELECT text FROM daemon_shared_chats WHERE place = ? AND sender = ? AND node_id = '' AND kind = 'reply'",
     ).all(place, sender).some((known) => text.includes(known.text.trim()));
+  }
+
+  private isInSession(id: string): boolean {
+    const { sink } = this.port;
+    return sink.getMessage(id) !== undefined || sink.getMessage(readAs(id)) !== undefined;
   }
 
   /** The user has deleted the session, so the other machines don't begin with it either. */
@@ -358,9 +430,13 @@ export class SharedChats implements ChatSharer {
   /** The replies begun here that a chat waits for. */
   private begunHere(): Begun {
     const goesOn = this.port.goesOnAfterRestart();
+    const { db } = this.port.sink;
     return this.port.replies.awaited().flatMap(({ messageId: id, channelId, sender }) => {
       const place = this.placeOf(channelId);
-      return place === undefined ? [] : [{ id, place, sender, goesOn }];
+      if (place === undefined) return [];
+      const waiting = db.query<{ content: string }, [string]>('SELECT content FROM queued_messages WHERE id = ?').get(id)?.content;
+      const line = chatLine({ channelId, sender }, '');
+      return [{ id, place, sender, goesOn, ...(waiting === undefined ? {} : { text: waiting.startsWith(line) ? waiting.slice(line.length) : waiting }) }];
     });
   }
 
@@ -387,16 +463,19 @@ export class SharedChats implements ChatSharer {
     const machines = this.port.machines();
     if (!machines || !channelManager) return;
     for (const [nodeId, begun] of this.begun()) {
-      if (machines.canReach(nodeId)) continue;
+      const isBackAsBefore = this.wentBack.get(nodeId);
+      if (isBackAsBefore === 'answering' || (machines.canReach(nodeId) && !isBackAsBefore)) continue;
       for (const { channelId, place } of this.chatsHere()) {
         const replies = begun.filter((reply) => reply.place === place && !reply.isTold);
         if (replies.length === 0 || !machines.isFirst(place)) continue;
         const ids = new Set(replies.map(({ id }) => id));
         this.keepTold(nodeId, ids, true);
         const [name, here] = [machines.nameOf(nodeId), machines.nameOf(machines.nodeId)];
-        const text = replies.some(({ goesOn }) => goesOn)
-          ? `[GoodVibes] ${name} is at work on the reply, and ${here} can't reach it any more. The reply goes on as soon as ${name} is back. ${here} answers what you write until then.`
-          : `[GoodVibes] ${name} was at work on the reply, and ${here} can't reach it any more. Write your message again, and ${here} answers it.`;
+        const goesOn = `[GoodVibes] ${name} is at work on the reply, and ${here} can't reach it any more. The reply goes on as soon as ${name} is back. ${here} answers what you write until then.`;
+        const isOver = `[GoodVibes] ${name} was at work on the reply, and ${here} can't reach it any more. Write your message again, and ${here} answers it.`;
+        const text = isBackAsBefore
+          ? `[GoodVibes] ${name} was at work on the reply before it went back to an earlier version, and does not go on with it. Write your message again.`
+          : replies.some((reply) => reply.goesOn) ? goesOn : isOver;
         const sent = await channelManager.send(channelId, text, { skipDlq: true }).catch(() => undefined);
         // Without a connection of its own, this machine can't tell whether the other one is gone.
         if (!sent?.delivered && sent?.triedAt === undefined) this.keepTold(nodeId, ids, false);

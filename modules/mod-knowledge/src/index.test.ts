@@ -12,7 +12,11 @@ describe('mod-knowledge', () => {
       expect(n1v2.id).toBe(n1.id);
       expect(n1v2.revision).toBe(2);
       const n2 = store.upsertNode({ space: 'eng', title: 'WS Hub', body: 'Cursor replay' });
-      store.link(n1.id, n2.id, 'feeds');
+      // As a person types it, as an agent sends it, and as 4.4.0 stored what it got
+      const { id } = store.link(n1.id, n2.id, 'Feeds into');
+      expect(store.link(n1.id, n2.id, 'feeds_into').id).toBe(id);
+      db.query('INSERT INTO mod_knowledge_edges (id, from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?, ?)').run('ke_old', n1.id, n2.id, 'feeds-into', 1);
+      expect(store.withConnections([n2])[0]!.links.map(({ relation }) => relation)).toEqual(['feeds_into']);
       expect(store.getNode(n1.id)?.edges.length).toBe(1);
       expect(store.search('outbox', 'eng')[0]?.id).toBe(n1.id);
       const graph = store.getGraph({ limit: 10 });
@@ -44,23 +48,21 @@ describe('mod-knowledge', () => {
       expect(titles.map((title) => store.upsertNode({ title, body: `more about ${title}` }).id)).toEqual(ids);
       expect(ids.map((id) => store.getNode(id)?.node.body)).toEqual(titles.map((title) => `more about ${title}`));
 
-      // Two notes with one title that don't fit into one note both stay whole; the short one is still combined
+      // Notes with one title become one that holds the whole text of each, however long they are
       const long = (letter: string) => `${letter.repeat(39_000)} end of ${letter}`;
-      const [a, b, c] = ['a', 'b', 'c'].map((slug) =>
+      const trips = ['a', 'b', 'c'].map((slug) =>
         store.upsertNode({ space: 'trips', slug, title: 'Trip', body: slug === 'c' ? 'short' : long(slug) }).id);
-      expect(store.consolidate('trips')).toEqual({ merged: 1, tooLong: 1 });
-      const bodies = [a, b, c].map((id) => store.getNode(id!)?.node.body ?? '').join('\n');
-      for (const text of ['end of a', 'end of b', 'short']) expect(bodies).toContain(text);
+      expect(store.consolidate('trips')).toEqual({ merged: 2 });
+      const [body, ...others] = trips.flatMap((id) => store.getNode(id)?.node.body ?? []);
+      expect(others).toEqual([]);
+      for (const text of [long('a'), long('b'), 'short']) expect(body).toContain(text);
 
-      // Where each note is from is kept too, also when both say the same or their sources leave no room
-      const notes = (space: string, body: string) => ['a', 'b'].map((slug) =>
-        store.upsertNode({ space, slug, title: 'Trip', body, sourceUri: `https://example.com/${slug}` }).id);
-      const combined = notes('same', 'the plan').map((id) => store.getNode(id)?.node);
-      expect(store.consolidate('same')).toEqual({ merged: 1, tooLong: 0 });
-      const left = combined.map((note) => store.getNode(note!.id)?.node).find((note) => note !== undefined)!;
-      for (const { sourceUri } of combined as Array<{ sourceUri: string }>) expect(`${left.sourceUri} ${left.body}`).toContain(sourceUri);
-      notes('full', 'x'.repeat(65_530));
-      expect(store.consolidate('full')).toEqual({ merged: 0, tooLong: 1 });
+      // Where each note is from is kept too, also when both say the same
+      const combined = ['a', 'b'].map((slug) =>
+        store.upsertNode({ space: 'same', slug, title: 'Trip', body: 'the plan', sourceUri: `https://example.com/${slug}` }));
+      expect(store.consolidate('same')).toEqual({ merged: 1 });
+      const left = combined.map((note) => store.getNode(note.id)?.node).find((note) => note !== undefined)!;
+      for (const { sourceUri } of combined) expect(`${left.sourceUri} ${left.body}`).toContain(sourceUri!);
     } finally {
       db.close();
     }

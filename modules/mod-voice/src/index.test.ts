@@ -87,7 +87,7 @@ describe('mod-voice', () => {
       (k) => k === 'OPENAI_API_KEY' || k === 'OPENAI_BASE_URL',
     );
     await expect(svc.synthesize({ text: 'Hello', provider: 'openai' })).rejects.toThrow(
-      /OPENAI_BASE_URL in vault is malformed or contains an unresolved secret reference/i,
+      "The address for OpenAI can't be read from where it is kept (OPENAI_BASE_URL).",
     );
     expect(requestedUrls).toEqual([]);
   });

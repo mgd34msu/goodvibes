@@ -49,13 +49,9 @@ import {
   claimModuleStorageNamespace,
   createModuleStorageOwnershipRegistry,
 } from './module-storage-namespace.ts';
-import {
-  buildDeltaAckEnvelope,
-  ClientLiveDeltaTracker,
-  deltaKindFromEventType,
-} from './delta-coalescer.ts';
+import { ClientLiveDeltaTracker } from './delta-coalescer.ts';
 import { RpcLatencyTracker, type RpcLatencySnapshot } from './rpc-latency.ts';
-import { WebSocketMessageAssembler } from './ws-transport.ts';
+import { lengthOf, WebSocketMessageAssembler } from './ws-transport.ts';
 
 const IDEMPOTENCY_DENIED_METHOD_PREFIXES: readonly string[] = [
   'remote.',
@@ -1046,14 +1042,20 @@ export const WS_FRAME_TOO_LARGE = 'too-large';
 export interface WsConnectionAdapter {
   /**
    * Send a frame to the client. Returning `false` signals a revoked/closed client and detaches it immediately, and
-   * `WS_FRAME_TOO_LARGE` that something else has to go out in its place.
+   * `WS_FRAME_TOO_LARGE` that something else has to go out in its place. `of` is the event that the frame was made of, for
+   * others who want it too.
    */
-  send(frame: WsServerFrame): unknown;
+  send(frame: WsServerFrame, of?: EventEnvelope): unknown;
   /** Optional pre-serialized frame delivery path used for WeakMap-memoized fanout and outbox backpressure. Returning `false` signals a revoked/closed client and detaches it immediately. */
   sendRaw?: ((serializedFrame: string) => unknown) | undefined;
   /** Whether the client has read nearly all it was sent. Until then it gets no events: later it gets them from the log. */
   readonly hasRoom?: (() => boolean) | undefined;
-  close?: (() => void) | undefined;
+  /** Waits while so many answers wait for the client that nothing more is read for it. */
+  readonly untilAnswersRead?: (() => Promise<void> | undefined) | undefined;
+  /** The client can tell how much it has read (`readReports`). */
+  readonly goByReads?: (() => void) | undefined;
+  /** Ends the connection: the client may not have it any more, or with `'failed'` the service couldn't go on with it. */
+  close?: ((why?: 'failed') => void) | undefined;
   /** The client said that it loads large files by itself (`session.file`). All others get them with their message. */
   readonly loadsFilesLater?: boolean | undefined;
   readonly deviceId?: string | undefined;
@@ -1078,9 +1080,16 @@ interface ClientSubState {
   domainFilter?: ReadonlySet<EventDomain> | undefined;
   /** What it gets once it has subscribed. */
   feed?: EventFeed | undefined;
+  /** It knows an event that is older than an answer it has, so answers don't have to wait for the events before them. */
+  sortsAnswers?: boolean | undefined;
   /** The session it loaded or sent a message in last, which is the one it shows. */
   openSessionId?: string | undefined;
+  /** How long the answers are that wait until it has read the events before them. */
+  charsHeld: number;
 }
+
+/** So much may wait for a client in memory. With more, a call that only reads is worked on later. */
+const MOST_CHARS_HELD = 4 * 1024 * 1024;
 
 export interface KernelWsHubMetrics {
   readonly connectedClients: number;
@@ -1103,7 +1112,6 @@ export class KernelWsHub {
   private readonly lightFrameCache = new WeakMap<EventEnvelope, string | null>();
   private readonly unsubSink: () => void;
   private readonly unsubLiveDelta: () => void;
-  private lastAck: { readonly of: EventEnvelope; readonly ack: EventEnvelope | null } | undefined;
   private memoHits = 0;
   private memoMisses = 0;
   private broadcastDeliveries = 0;
@@ -1130,30 +1138,11 @@ export class KernelWsHub {
     return !client.domainFilter || client.domainFilter.has(getEventDomain(envelope.event));
   }
 
-  /** Gives a client an event that it wants. Of a piece of a reply it has got already, it only hears that it is stored now. */
+  /** Gives a client an event that it wants. */
   private giveEvent(client: ClientSubState, envelope: EventEnvelope): void {
     if (!this.wants(client, envelope)) return;
-    const { liveDeltas } = client;
-    const ev = envelope.event;
-    if (ev.type === 'turn.started') liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
-    if ((ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta') && ev.offset !== undefined) {
-      const piece = [ev.sessionId, ev.turnId, ev.assistantMessageId, deltaKindFromEventType(ev.type), ev.offset, ev.delta.length] as const;
-      const ack = envelope.seq > 0 && liveDeltas.coversRange(...piece) ? this.ackOf(envelope) : null;
-      if (this.deliverEvent(client, ack ?? envelope) && !ack) liveDeltas.recordRange(...piece);
-      return;
-    }
-    this.deliverEvent(client, envelope);
-    if (ev.type === 'turn.completed' || ev.type === 'turn.cancelled' || ev.type === 'turn.failed') {
-      liveDeltas.clearTurn(ev.sessionId, ev.turnId, ev.assistantMessageId);
-    } else if (ev.type === 'session.deleted' || ev.type === 'session.rewound') {
-      liveDeltas.clearSession(ev.sessionId);
-    }
-  }
-
-  /** One for all clients, so that it is made into a text only once. */
-  private ackOf(envelope: EventEnvelope): EventEnvelope | null {
-    if (this.lastAck?.of !== envelope) this.lastAck = { of: envelope, ack: buildDeltaAckEnvelope(envelope) };
-    return this.lastAck.ack;
+    const sent = client.liveDeltas.inPlaceOf(envelope);
+    if (sent && this.deliverEvent(client, sent)) client.liveDeltas.given(envelope);
   }
 
   /**
@@ -1174,9 +1163,9 @@ export class KernelWsHub {
     return serialized;
   }
 
-  private dropClient(client: ClientSubState): void {
+  private dropClient(client: ClientSubState, why?: 'failed'): void {
     this.forget(client);
-    try { client.adapter.close?.(); } catch { /* already closed */ }
+    try { client.adapter.close?.(why); } catch { /* already closed */ }
   }
 
   private forget(client: ClientSubState): void {
@@ -1199,15 +1188,12 @@ export class KernelWsHub {
           error: { code: 'RESPONSE_TOO_LARGE', message: 'The answer is too large to be sent', status: 413 },
         });
       }
-      if (result === false || result === WS_FRAME_TOO_LARGE) {
-        this.dropClient(client);
-        return false;
-      }
-      return true;
+      if (result !== false && result !== WS_FRAME_TOO_LARGE) return true;
+      this.dropClient(client, result === false ? undefined : 'failed');
     } catch {
-      this.dropClient(client);
-      return false;
+      this.dropClient(client, 'failed');
     }
+    return false;
   }
 
   private deliverEvent(client: ClientSubState, envelope: EventEnvelope): boolean {
@@ -1225,7 +1211,7 @@ export class KernelWsHub {
       this.broadcastDeliveries += 1;
       return true;
     } catch {
-      this.dropClient(client);
+      this.dropClient(client, 'failed');
       return false;
     }
   }
@@ -1233,7 +1219,7 @@ export class KernelWsHub {
   private sendEvent({ adapter }: ClientSubState, envelope: EventEnvelope): unknown {
     const sent = adapter.loadsFilesLater ? eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) : envelope;
     const serialized = adapter.sendRaw ? this.getSerializedEventFrame(envelope, sent) : null;
-    if (!adapter.sendRaw || serialized === null) return adapter.send({ kind: 'event', envelope: sent });
+    if (!adapter.sendRaw || serialized === null) return adapter.send({ kind: 'event', envelope: sent }, envelope);
     return serialized.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS ? WS_FRAME_TOO_LARGE : adapter.sendRaw(serialized);
   }
 
@@ -1246,7 +1232,7 @@ export class KernelWsHub {
       kind: 'subscribe',
       ...(client.sessionFilter ? { sessionId: client.sessionFilter } : {}),
       ...(client.domainFilter ? { domains: [...client.domainFilter] } : {}),
-    }, {}).catch(() => this.dropClient(client));
+    }, {}).catch(() => this.dropClient(client, 'failed'));
   }
 
   /** What is stored has changed without an event: every client loads what it shows anew. */
@@ -1298,6 +1284,7 @@ export class KernelWsHub {
       adapter,
       assembler: new WebSocketMessageAssembler(),
       liveDeltas: new ClientLiveDeltaTracker(),
+      charsHeld: 0,
     };
     this.clients.add(state);
 
@@ -1332,7 +1319,7 @@ export class KernelWsHub {
 
     return {
       onMessage,
-      onRoom: () => { state.feed?.readOn().catch(() => this.dropClient(state)); },
+      onRoom: () => { state.feed?.readOn().catch(() => this.dropClient(state, 'failed')); },
       onClose: () => this.forget(state),
     };
   }
@@ -1383,6 +1370,10 @@ export class KernelWsHub {
             message: 'Session-scoped connection cannot subscribe to another session',
           });
           return;
+        }
+        if (frame.readReports) {
+          client.sortsAnswers = true;
+          client.adapter.goByReads?.();
         }
         client.feed?.end();
         client.liveDeltas.clear();
@@ -1458,8 +1449,11 @@ export class KernelWsHub {
           const base = client.adapter.deviceId ? `device:${client.adapter.deviceId}` : 'owner';
           return client.adapter.sessionId ? `${base}:session:${client.adapter.sessionId}` : base;
         };
-        // Its answer would have to be kept until then
-        if (this.registry.onlyReads(frame.method)) await client.feed?.givenAll();
+        if (this.registry.onlyReads(frame.method)) {
+          if (client.charsHeld > MOST_CHARS_HELD) await client.feed?.givenAll();
+          await client.adapter.untilAnswersRead?.();
+          if (!this.clients.has(client)) break;
+        }
         const invokeRpc = () => this.registry.invoke(
           frame.method,
           rpcParams,
@@ -1481,9 +1475,14 @@ export class KernelWsHub {
             status: 500,
           };
         }
-        // An answer that is newer than events still to come would be undone by them
-        const givenAll = client.feed?.givenAll();
-        if (givenAll) await givenAll;
+        // In an app up to 4.4.0, an answer that is newer than events still to come would be undone by them
+        const givenAll = client.sortsAnswers ? undefined : client.feed?.givenAll();
+        if (givenAll) {
+          const chars = res.ok ? lengthOf(jsonOf(res.result ?? null)) : 0;
+          client.charsHeld += chars;
+          await givenAll;
+          client.charsHeld -= chars;
+        }
         if (!this.clients.has(client)) break;
         if (res.ok) {
           if (frame.method === 'session.detail' || frame.method === 'turn.send') {

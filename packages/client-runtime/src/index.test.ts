@@ -623,7 +623,6 @@ describe('client-runtime state reducer', () => {
           fetchCalls.push({ url: u, method: init?.method ?? 'GET', credentials: init?.credentials, auth: hdrs.get('authorization') });
           if (u.endsWith('/api/browser-session')) return Response.json({ ok: true });
           if (u.endsWith('/api/ws-ticket')) return Response.json({ ok: true, ticket: 'tk_abc_123' });
-          if (u.endsWith('/api/logout')) return Response.json({ ok: true });
           return new Response('', { status: 200 });
         }) as unknown as typeof fetch,
         webSocketImpl: class extends FakeSocket {
@@ -641,8 +640,7 @@ describe('client-runtime state reducer', () => {
       expect(fetchCalls.some((c) => c.url.endsWith('/api/ws-ticket') && c.auth === 'Bearer owner-tok')).toBe(true);
       browserSock.emit('open', {});
       await bConnectP;
-      await browserClient.logout();
-      expect(fetchCalls.some((c) => c.url.endsWith('/api/logout') && c.credentials === 'include')).toBe(true);
+      expect(browserClient.logout()?.token).toBe('owner-tok');
       expect(browserClient.getState().connection).toBe('disconnected');
 
       // Same-origin browser mode exchanges token via POST /api/browser-session with credentials:'include'
@@ -759,7 +757,7 @@ describe('client-runtime state reducer', () => {
         reconnect: false,
       });
       await expect(malformedClient.connect()).rejects.toThrow();
-      await malformedClient.logout();
+      malformedClient.logout();
       expect(malformedClient.getState().connection).toBe('disconnected');
 
       // A-R8 #2 & #1: stale session.detail (detail.cursor < state.cursor) never regresses settled message/session back to streaming/running,
@@ -1071,6 +1069,55 @@ describe('client-runtime state reducer', () => {
     clientB.disconnect();
   });
 
+  test('events older than a loaded conversation change nothing in it, and newer ones do', () => {
+    const session = {
+      id: 's1',
+      projectId: 'p1',
+      title: 'Loaded',
+      driverId: 'native' as const,
+      status: 'running' as const,
+      activeTurnId: 't1',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    let state = applySessionDetail(createInitialClientState(), {
+      cursor: 5,
+      session,
+      messages: [
+        { id: 'u1', sessionId: 's1', turnId: 't1', role: 'user', content: 'Question', deliveryState: 'sent', createdAt: 1, updatedAt: 1 },
+        { id: 'a1', sessionId: 's1', turnId: 't1', role: 'assistant', content: 'A reply that is loaded', deliveryState: 'streaming', createdAt: 2, updatedAt: 5 },
+      ],
+      queued: [],
+      checkpoints: [],
+    });
+    const loaded = state.messagesBySession['s1'];
+    state = applyEnvelope(state, {
+      seq: 3,
+      eventId: 'e3',
+      ts: 3,
+      sessionId: 's1',
+      event: { type: 'turn.started', sessionId: 's1', turnId: 't1', userMessageId: 'u1', assistantMessageId: 'a1', driverId: 'native' },
+    });
+    state = applyEnvelope(state, {
+      seq: 4,
+      eventId: 'e4',
+      ts: 4,
+      sessionId: 's1',
+      event: { type: 'session.rewound', sessionId: 's1', clearAll: true, removedCount: 2 },
+    });
+    expect(state.cursor).toBe(4);
+    expect(state.messagesBySession['s1']).toEqual(loaded ?? []);
+
+    state = applyEnvelope(state, {
+      seq: 6,
+      eventId: 'e6',
+      ts: 6,
+      sessionId: 's1',
+      event: { type: 'turn.completed', sessionId: 's1', turnId: 't1', assistantMessageId: 'a1', content: 'A reply that is loaded, and its end' },
+    });
+    expect(state.messagesBySession['s1']?.map((m) => m.content)).toEqual(['Question', 'A reply that is loaded, and its end']);
+  });
+
   test('late turn.thinking_delta ignored for settled/deleted sessions and applyShellSnapshot(..., false) prunes deleted-session thinking', () => {
     const s1 = {
       id: 's1',
@@ -1333,7 +1380,7 @@ describe('client-runtime state reducer', () => {
     expect(wsClient.getState().lastError).toBeUndefined();
   });
 
-  test('logout() stops transport immediately, wipes all projected state, bounds /api/logout with AbortSignal, and blocks post-logout detail hydration', async () => {
+  test('logout() stops transport immediately, wipes all projected state, answers what is to be ended in the service, and blocks post-logout detail hydration', async () => {
     type WsListener = (ev: { data?: string }) => void;
     let activeSock!: FakeLogoutWs;
     class FakeLogoutWs {
@@ -1364,10 +1411,6 @@ describe('client-runtime state reducer', () => {
       }
     }
 
-    let resolveLogoutFetch!: (res: Response) => void;
-    const logoutCapture: { signal?: AbortSignal | undefined; method?: string | undefined; auth: string | null } = {
-      auth: null,
-    };
     const client = new GoodVibesClient({
       wsUrl: 'ws://127.0.0.1:4878/ws',
       httpBaseUrl: 'http://127.0.0.1:4878',
@@ -1376,18 +1419,7 @@ describe('client-runtime state reducer', () => {
       reconnect: true,
       heartbeatIntervalMs: 0,
       webSocketImpl: FakeLogoutWs as unknown as typeof WebSocket,
-      fetchImpl: (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        if (url.endsWith('/api/logout')) {
-          logoutCapture.signal = init?.signal ?? undefined;
-          logoutCapture.method = init?.method;
-          logoutCapture.auth = new Headers(init?.headers).get('authorization');
-          return new Promise<Response>((resolve) => {
-            resolveLogoutFetch = resolve;
-          });
-        }
-        return Response.json({ ok: true });
-      }) as typeof fetch,
+      fetchImpl: (async (_input: string | URL | Request, _init?: RequestInit): Promise<Response> => Response.json({ ok: true })) as typeof fetch,
     });
 
     const connectP = client.connect();
@@ -1509,8 +1541,8 @@ describe('client-runtime state reducer', () => {
     // Start an in-flight RPC before calling logout()
     const pendingRpc = client.call('daemon.ping', {});
 
-    // Invoke logout() — BEFORE /api/logout resolves, transport MUST already be stopped and state wiped!
-    const logoutP = client.logout();
+    // The transport is stopped and the state wiped at once, whether the service can be reached or not
+    expect(client.logout()).toMatchObject({ base: 'http://127.0.0.1:4878', token: 'secret-session-tok' });
     expect(activeSock.closed).toBe(true);
     expect(client.getState()).toEqual(createInitialClientState());
     expect(client.getPtyBufferedOutput('pty1')).toBe('');
@@ -1531,17 +1563,6 @@ describe('client-runtime state reducer', () => {
     });
     expect(client.getState()).toEqual(createInitialClientState());
     expect(client.getPtyBufferedOutput('pty1')).toBe('');
-
-    // Verify /api/logout request used POST, auth header, and a bounded AbortSignal
-    expect(logoutCapture.method).toBe('POST');
-    expect(logoutCapture.auth).toBe('Bearer secret-session-tok');
-    expect(logoutCapture.signal).toBeInstanceOf(AbortSignal);
-    expect(logoutCapture.signal?.aborted).toBe(false);
-
-    // Finish deferred /api/logout fetch
-    resolveLogoutFetch(Response.json({ ok: true }));
-    await logoutP;
-    expect(client.getState()).toEqual(createInitialClientState());
 
     // SSE transport: logout() aborts SSE immediately and blocks an in-flight loadSessionDetail from re-hydrating state
     let sseStreamSignal: AbortSignal | undefined;
@@ -1568,16 +1589,13 @@ describe('client-runtime state reducer', () => {
             resolveRpcDetail = resolve;
           });
         }
-        if (url.endsWith('/api/logout')) {
-          return Response.json({ ok: true });
-        }
         return Response.json({ ok: true });
       }) as typeof fetch,
     });
     await sseClient.connect();
     expect(sseClient.getState().connection).toBe('connected');
     const inFlightDetail = sseClient.loadSessionDetail('s_sse');
-    const sseLogoutP = sseClient.logout();
+    sseClient.logout();
     expect(sseStreamSignal?.aborted).toBe(true);
     expect(sseClient.getState()).toEqual(createInitialClientState());
     // Resolve in-flight session.detail AFTER logout -> must NOT re-hydrate state!
@@ -1594,7 +1612,6 @@ describe('client-runtime state reducer', () => {
       }),
     );
     await inFlightDetail;
-    await sseLogoutP;
     expect(sseClient.getState()).toEqual(createInitialClientState());
   });
 

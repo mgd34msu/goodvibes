@@ -6,6 +6,7 @@ import {
   newIdempotencyKey,
   pickedConversation,
   programParams,
+  whyNotDone,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { ConversationImport, ConversationPage, ConversationSource, ListedConversation } from '@goodvibes/contracts';
@@ -40,7 +41,7 @@ async function readRows(
         ...(cursor === undefined ? {} : { cursor }),
       });
     } catch (err) {
-      return { rows, problem: `${source.name}: ${err instanceof Error ? err.message : String(err)}` };
+      return { rows, problem: whyNotDone(source.name, err) };
     }
     if (page.isPending) {
       if (!isWaiting) complain(`${source.name} has not answered yet. Ctrl+C ends the wait.`);
@@ -99,7 +100,7 @@ export async function runImportConversations(
       out(`${JSON.stringify({ imported: imported.map(({ id, sessionId }) => ({ id, sessionId })), failed }, null, 2)}\n`);
     } else {
       for (const { title, sessionId } of imported) say(`Imported "${title}". Go on in it with: goodvibes --resume ${sessionId}`);
-      for (const { id, reason } of failed) complain(`${id} was not imported: ${reason}`);
+      for (const { id, reason } of failed) complain(whyNotDone(`${id} was not imported`, reason));
     }
     return failed.length === 0 ? 0 : 1;
   }

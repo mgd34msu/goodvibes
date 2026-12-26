@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, Paperclip } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AttachmentRecord } from '@goodvibes/contracts';
 import { pictureTypeOf } from '@goodvibes/documents/picture-types';
 import { useActiveClientStore } from '../lib/client-store.ts';
@@ -106,7 +106,7 @@ export function PictureFromService({ client, picture, maxHeight }: {
   if (!shown) {
     return (
       <span className="gv-pill" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
-        <Paperclip size={11} style={{ flexShrink: 0 }} /> {name}{problem === null ? '' : ` can't be shown here: ${problem}`}
+        <Paperclip size={11} style={{ flexShrink: 0 }} /> {problem === null ? name : whyNotDone(`${name} can't be shown here`, problem)}
       </span>
     );
   }
@@ -130,7 +130,7 @@ export function PictureFromService({ client, picture, maxHeight }: {
           Next <ChevronRight size={12} />
         </button>
       </div>
-      {problem !== null && <span className="gv-text-danger">Page {page} can't be shown here: {problem}</span>}
+      {problem !== null && <span className="gv-text-danger">{whyNotDone(`Page ${page} can't be shown here`, problem)}</span>}
     </div>
   );
 }

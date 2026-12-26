@@ -181,7 +181,7 @@ function asFailure(error: unknown, override?: CancellationOverride): JudgmentErr
   const http = status === undefined ? '' : `HTTP ${status}${status === 402 ? ': Payment Required' : ''}`;
   // A wait is called a rate limit only when a rate limit caused it.
   const diagnostic = retryAfterMs !== undefined ? (reason === 'rate-limited' ? rateLimitedNotice(retryAfterMs) : cooldownNotice(retryAfterMs, status))
-    : reason === 'endpoint-status' && status !== undefined ? `The decision endpoint answered ${http}; retry in a moment.`
+    : reason === 'endpoint-status' && status !== undefined ? `The decision model's server answered ${http}. Try again in a moment.`
     : status === undefined ? sentence
     : sentence.endsWith('.') ? `${sentence.slice(0, -1)} (${http}).` : `${sentence} (${http})`;
   const message = kind === 'rejected' && (status === 401 || status === 403)

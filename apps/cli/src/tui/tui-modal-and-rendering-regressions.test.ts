@@ -666,7 +666,7 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
       servers: [],
       query: '',
       selectedIndex: 0,
-      statusNotice: 'Target contains redacted display text — enter the full command/URL before saving',
+      statusNotice: 'A secret in the address is hidden here. To change the address, type all of it.',
       form: {
         name: 'my-mcp',
         scope: 'project',
@@ -678,8 +678,8 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
       rows: 24,
     });
     const text = layerText(layer);
-    expect(text).toContain('Target contains redacted display text');
-    expect(text).toContain('Command / URL');
+    expect(text).toContain('A secret in the address is hidden here');
+    expect(text).toContain('Address');
     expect(text).toContain('tail-end▏');
   });
 
@@ -710,6 +710,8 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
     const diff = '\x1b[32m+    const limit = 100;\x1b[0m\n-    const limit = 50;\u202e';
     const lines = wrapLines(diff, 60);
     expect(lines).toEqual(['+    const limit = 100;', '-    const limit = 50;']);
+    // A path that is wider than the line can be read whole
+    expect(wrapLines('In: /home/a/日本/b and on', 10)).toEqual(['In:', '/home/a/日', '本/b and', 'on']);
   });
 
   test('L7: appendMarkdownBlock preserves Mermaid OSC 8 click hyperlinks', () => {

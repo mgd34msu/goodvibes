@@ -103,9 +103,9 @@ export function MessagesOfBackup(props: PanelProps) {
   );
 }
 
-/** What unknown senders wrote to a Telegram bot, to approve or reject. `children` stand above the messages. */
-export function UnknownSenderMessages(props: PanelProps & { readonly children?: ReactNode }) {
-  const { channelName, children } = props;
+/** What unknown senders wrote to a Telegram bot, to approve or reject. */
+export function UnknownSenderMessages(props: PanelProps) {
+  const { channelName } = props;
   const { waiting, decide } = useHeldMessages(props, false, ({ sender }, decision) =>
     `${decision === 'approved' ? 'Approved' : 'Rejected'} the message from ${sender}`);
   const { list, reading, load } = waiting;
@@ -115,7 +115,6 @@ export function UnknownSenderMessages(props: PanelProps & { readonly children?: 
         <strong>Messages Waiting for Your Decision{reading?.isShown ? ` (${list.total})` : ''}</strong>
         <button type="button" className="gv-btn" onClick={() => load()}>Refresh</button>
       </div>
-      {children}
       <WaitingList waiting={waiting} whenNone="No message from another Telegram account is waiting.">
         {(message) => (
           <div key={message.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>

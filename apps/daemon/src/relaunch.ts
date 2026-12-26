@@ -1,10 +1,12 @@
 /** How the service was started, and how it is started again. Loaded before anything large is. */
 import { spawn as spawnChildProcess, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { existsSync, fstatSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { CheckoutPlace } from './checkout-update.ts';
+import { OWN_APPIMAGE } from './own-appimage.ts';
 import { CHECK_START_ENV, startArgs } from './whole-checkout.ts';
 
-/** Set for a service that an update has started. Nobody is there who would start it again. */
+/** Set for a service that an update has started: the process that starts it again while it stays. */
 const UNWATCHED_ENV = 'GOODVIBES_UNWATCHED';
 
 /**
@@ -56,6 +58,11 @@ function ownArgs(): string[] {
   return runsFromSource() ? startArgs([...process.execArgv, ...args]) : args;
 }
 
+/** What starts this program again, in the version that is in place then. The program itself stays the old one in an AppImage. */
+function ownCommand(): readonly [program: string, ...args: string[]] {
+  return OWN_APPIMAGE && existsSync(OWN_APPIMAGE.file) ? [OWN_APPIMAGE.file, '--service', ...ownArgs()] : [process.execPath, ...ownArgs()];
+}
+
 /** The Git checkout this service runs from. Tests run from one too, and may not have it updated. */
 export function ownCheckout(): CheckoutPlace | undefined {
   if (!runsFromSource() || process.env['GOODVIBES_TEST_ISOLATED'] === '1') return undefined;
@@ -81,23 +88,37 @@ export interface RelaunchDaemonDetachedResult {
   readonly reason?: string | undefined;
 }
 
+/** The file this service writes to, as that of the desktop app, for the next one. A terminal belongs to whatever comes after this service. */
+function ownLog(output: 1 | 2): 'inherit' | 'ignore' {
+  try {
+    return fstatSync(output).isFile() ? 'inherit' : 'ignore';
+  } catch {
+    return 'ignore';
+  }
+}
+
+/** For the log, when an update is installed but the version that is there now does not run. */
+export const notStartedAgain = (reason: string): string =>
+  `The update is installed, but GoodVibes could not start itself again: ${reason.replace(/\.$/, '')}.`;
+
 /**
  * Spawn the swapped daemon binary detached in its own session (`setsid`) and `unref()` it
  * so an unsupervised daemon can hand over cleanly after releasing its port and SQLite lock.
  */
 export function relaunchDaemonDetached(opts?: RelaunchDaemonDetachedOptions): RelaunchDaemonDetachedResult {
-  const executable = opts?.executable ?? process.execPath;
-  const args = opts?.args !== undefined ? [...opts.args] : ownArgs();
+  const [ownProgram, ...own] = ownCommand();
+  const executable = opts?.executable ?? ownProgram;
+  const args = opts?.args !== undefined ? [...opts.args] : own;
   const envSource = opts?.env ?? process.env;
   const spawnFn = opts?.spawnImpl ?? spawnChildProcess;
   if (!executable || !executable.trim()) {
-    return { ok: false, reason: 'Daemon executable path is empty' };
+    return { ok: false, reason: 'the place of its program is not known' };
   }
-  const cleanEnv = { ...stripInheritedSupervisorEnv(envSource), [UNWATCHED_ENV]: '1' };
+  const cleanEnv = { ...stripInheritedSupervisorEnv(envSource), [UNWATCHED_ENV]: String(process.pid) };
   try {
     const child = spawnFn(executable, args, {
       detached: true,
-      stdio: 'ignore',
+      stdio: ['ignore', ownLog(1), ownLog(2)],
       env: cleanEnv,
       ...(opts?.cwd ? { cwd: opts.cwd } : {}),
     });
@@ -114,9 +135,20 @@ export function relaunchDaemonDetached(opts?: RelaunchDaemonDetachedOptions): Re
   }
 }
 
+/** It is not always the parent of this one: an AppImage may run its programs under another process than the one started. */
+function isThere(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Starts the version before that was put back, when nobody watches this process who would. */
 export function relaunchWhenUnwatched(): void {
-  if (process.env[UNWATCHED_ENV] !== '1') return;
+  const watcher = process.env[UNWATCHED_ENV];
+  if (watcher === undefined || isThere(Number(watcher))) return;
   const { ok, reason } = relaunchDaemonDetached();
   if (!ok) console.error(`[goodvibes-daemon] GoodVibes could not be started again: ${reason}`);
 }

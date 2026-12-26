@@ -383,7 +383,7 @@ describe('regressions', () => {
 
       const secondRes = await secondPromise;
       expect(secondRes.ok).toBe(false);
-      expect(secondRes.message ?? '').toMatch(/already configured/i);
+      expect(secondRes.message ?? '').toMatch(/There is already an MCP server/);
       // Second call rejected before starting a client, so no spurious DELETE on the first client
       expect(deleteCount).toBe(deletesBeforeRelease);
 
@@ -413,7 +413,7 @@ describe('regressions', () => {
         replace: false,
       });
       expect(offlineDup.ok).toBe(false);
-      expect(offlineDup.message ?? '').toMatch(/already configured/i);
+      expect(offlineDup.message ?? '').toMatch(/There is already an MCP server/);
       expect(JSON.parse(new EncryptedSecretsStore(mcpDataDir).get('mcp.offline-srv.headers')!)).toEqual({ 'X-Original': 'keep-me' });
       const offlineRow = daemon.sink.db
         .query<{ url: string | null }, [string]>('SELECT url FROM mcp_servers WHERE id = ?')

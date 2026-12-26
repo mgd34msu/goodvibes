@@ -647,7 +647,7 @@ describe('Encrypted Home Backup & Import', () => {
         mode: 'migrate',
         keyStorage: 'file',
       }),
-    ).rejects.toThrow(/non-empty target directory/i);
+    ).rejects.toThrow(/There is data in .* already\./);
 
     // With force: true, import succeeds cleanly
     const forcedRes = await importEncryptedHomeBackup({

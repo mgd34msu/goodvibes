@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { gitSettings, hasOsContainmentBackend } from '@goodvibes/sandbox';
 import { look } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, type VcsContainmentOptions } from './index.ts';
@@ -32,9 +33,13 @@ export async function readFileSettings(top: string, c: VcsContainmentOptions): P
       || look(join(commonDir ?? gitDir ?? join(top, '.git'), 'info', 'attributes')) !== undefined,
     modes: isOff('core.filemode') || isOff('core.symlinks'),
     ignoresCase: isOn('core.ignorecase'),
-    excludesFile: await findExcludesFile(top, settings.get('core.excludesfile'), c),
+    excludesFile: await findExcludesFile(top, ownIgnoreList(settings.get('core.excludesfile')), c),
   };
 }
+
+/** In its sandbox, Git is told where a copy of the user's list is. */
+const ownIgnoreList = (set: string | undefined): string | undefined =>
+  (set !== undefined && hasOsContainmentBackend() ? gitSettings().ignoreLists.get(set) ?? set : set);
 
 async function findExcludesFile(top: string, set: string | undefined, c: VcsContainmentOptions): Promise<string | undefined> {
   const home = process.env['HOME'] || homedir();

@@ -19,6 +19,7 @@ import {
   SessionRecordSchema,
   ToolActivitySummarySchema,
   TurnUsageSchema,
+  type MessageRecord,
   type RiskClass,
 } from './core-records.ts';
 import {
@@ -37,7 +38,7 @@ import {
 } from './execution-schemas.ts';
 import { ChangingListSchema, type ChangingList } from './changing-lists.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
-import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
+import { ReplyDivisionSchema, SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './branch-names.ts';
 export * from './changing-lists.ts';
@@ -63,6 +64,7 @@ export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';
 export * from './panel-table.ts';
+export * from './plugin-states.ts';
 export * from './pasted-secret.ts';
 export * from './rpc-parts.ts';
 export * from './files-along.ts';
@@ -77,11 +79,13 @@ export * from './speech-parts.ts';
 export * from './spoken-text.ts';
 export * from './stored-keys.ts';
 export * from './text-piece.ts';
+export * from './texts-once.ts';
 export * from './character-sets.ts';
 export * from './file-text.ts';
 export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
 export {
+  assertAddresses,
   KEYS_FOR_SERVERS,
   noteAfter,
   placesOfOlderKeys,
@@ -277,6 +281,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     assistantMessageId: z.string(),
     delta: z.string(),
     offset: z.number().int().nonnegative().optional(),
+    division: ReplyDivisionSchema.optional(),
   }),
   z.object({
     type: z.literal('turn.thinking_delta'),
@@ -285,6 +290,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     assistantMessageId: z.string(),
     delta: z.string(),
     offset: z.number().int().nonnegative().optional(),
+    division: ReplyDivisionSchema.optional(),
   }),
   z.object({
     type: z.literal('turn.delta_ack'),
@@ -294,6 +300,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     deltaKind: z.enum(['text', 'thinking']),
     offset: z.number().int().nonnegative(),
     length: z.number().int().nonnegative(),
+    division: ReplyDivisionSchema.optional(),
   }),
   z.object({
     type: z.literal('turn.usage'),
@@ -397,6 +404,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('settings.program_servers'), programServers: z.array(ProgramServerSchema) }),
   z.object({ type: z.literal('settings.program_accounts'), programAccounts: z.array(ProgramAccountSettingsSchema) }),
   z.object({ type: z.literal('settings.failed_modules'), failedModules: z.array(FailedModuleSchema) }),
+  /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. Not stored. */
+  z.object({ type: z.literal('service.ending'), waitsFor: z.string() }),
   RoomCreatedEventSchema,
   RoomMessageEventSchema,
   RoomParticipantUpdatedEventSchema,
@@ -409,12 +418,25 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
 ]);
 export type SessionEvent = z.infer<typeof SessionEventSchema>;
 
+/** Whether a text is this one can be told from it. */
+const TextMarkSchema = z.object({ length: z.number().int().nonnegative(), sum: z.number().int().nonnegative() });
+export type TextMark = z.infer<typeof TextMarkSchema>;
+/** Of the text of a reply, and of its thinking. */
+export const ReplyMarksSchema = z.object({ content: TextMarkSchema, thinking: TextMarkSchema.optional() });
+export type ReplyMarks = z.infer<typeof ReplyMarksSchema>;
+
 export const EventEnvelopeSchema = z.object({
   seq: z.number().int().nonnegative(),
   eventId: z.string().min(1),
   ts: z.number().int(),
   sessionId: z.string().optional(),
   event: SessionEventSchema,
+  /**
+   * The text of a reply, and its thinking, that the event would bring once more after they went out piece by piece. They
+   * are empty in it. Only an app that said it keeps the pieces (`texts=once`) gets events like that; `session.reply` has
+   * the reply for one that lacks some of them.
+   */
+  textsLeftOut: ReplyMarksSchema.optional(),
 });
 export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>;
 
@@ -438,6 +460,8 @@ export const ShellSnapshotSchema = z.object({
   secretPrompts: z.array(OneUseSecretPromptRecordSchema).optional(),
   /** The modules that are switched on and did not start. Only who may switch them gets them. */
   failedModules: z.array(FailedModuleSchema).optional(),
+  /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. */
+  endsAfter: z.string().optional(),
   fleet: z.array(FleetNodeRecordSchema),
   previews: z.array(PreviewTargetRecordSchema),
 });
@@ -463,6 +487,14 @@ export const SessionDetailSnapshotSchema = z.object({
   programAccounts: z.array(ProgramAccountSettingsSchema).optional(),
 });
 export type SessionDetailSnapshot = z.infer<typeof SessionDetailSnapshotSchema>;
+
+/** A reply as it is after the event `cursor`. */
+export interface SessionReply {
+  readonly cursor: number;
+  readonly message: MessageRecord;
+  /** How many characters of its text and of its thinking the app has already. They are left out in front of what `message` has. */
+  readonly goesOnAt?: { readonly content: number; readonly thinking: number } | undefined;
+}
 
 export const EVENT_DOMAINS = [
   'session',
@@ -546,6 +578,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'settings.program_servers':
     case 'settings.program_accounts':
     case 'settings.failed_modules':
+    case 'service.ending':
       return 'settings';
     case 'room.created':
     case 'room.message':
@@ -590,6 +623,8 @@ export const WsClientFrameSchema = z.discriminatedUnion('kind', [
     sinceSeq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     sessionId: z.string().max(256).optional(),
     domains: z.array(EventDomainSchema).max(EVENT_DOMAINS.length).optional(),
+    /** The client tells how much it has read once it is asked (`hello`), and takes messages whose chunks come mixed. */
+    readReports: z.boolean().optional(),
   }),
   z.object({
     kind: z.literal('unsubscribe'),
@@ -629,6 +664,8 @@ export const WsServerFrameSchema = z.discriminatedUnion('kind', [
     protocolVersion: z.number().int().positive().optional(),
     minClientProtocolVersion: z.number().int().positive().optional(),
     version: z.string().optional(),
+    /** Asks the client to tell how much it has read. */
+    readReports: z.boolean().optional(),
   }),
   z.object({
     kind: z.literal('subscribed'),

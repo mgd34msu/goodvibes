@@ -122,8 +122,8 @@ describe('mod-calendar RPC coverage', () => {
       // Provider mismatch and unknown account fail closed
       await expect(harness.call('calendar.syncGoogle', { accountId: 'acct_ms_1' })).rejects.toThrow(/not a Google OAuth account/i);
       await expect(harness.call('calendar.syncMicrosoftGraph', { accountId: 'acct_google_1' })).rejects.toThrow(/not a Microsoft Graph account/i);
-      await expect(harness.call('calendar.syncGoogle', { accountId: 'missing' })).rejects.toThrow(/Unknown calendar account/i);
-      await expect(harness.call('calendar.syncMicrosoftGraph', { accountId: 'missing' })).rejects.toThrow(/Unknown calendar account/i);
+      await expect(harness.call('calendar.syncGoogle', { accountId: 'missing' })).rejects.toThrow(/not connected/);
+      await expect(harness.call('calendar.syncMicrosoftGraph', { accountId: 'missing' })).rejects.toThrow(/not connected/);
 
       // Remove deletes metadata & secret store entries
       expect(await harness.call('calendar.accounts.remove', { id: 'acct_google_1' })).toEqual({ removed: true });
@@ -206,7 +206,7 @@ describe('mod-calendar RPC coverage', () => {
       expect(second).toEqual({ notModified: true, imported: 0 });
       expect(seenIfNoneMatch).toEqual([null, '"etag-v1"']);
 
-      await expect(harness.call('calendar.subscriptions.sync', { subscriptionId: 'missing_sub' })).rejects.toThrow(/Unknown calendar subscription/i);
+      await expect(harness.call('calendar.subscriptions.sync', { subscriptionId: 'missing_sub' })).rejects.toThrow(/not followed/);
       await expect(harness.call('calendar.subscriptions.sync', { subscriptionId: '' })).rejects.toThrow();
 
       await mod.dispose?.();

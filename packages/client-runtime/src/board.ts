@@ -1,5 +1,5 @@
 /** The board of a project and the skills that were proposed, from a client. What the service refuses is thrown. */
-import type { BoardCard, BoardColumn, IncomingItem, SkillProposal } from '@goodvibes/contracts/board';
+import { TAKEN_BY_USER, type BoardCard, type BoardColumn, type IncomingItem, type SkillProposal } from '@goodvibes/contracts/board';
 import type { ProgramRpcCall } from './program-models.ts';
 
 const CARDS_PER_CALL = 500;
@@ -45,10 +45,10 @@ export async function moveBoardCard(call: ProgramRpcCall, card: BoardCard, statu
   }));
 }
 
-/** Takes a card for a while, under this name. */
-export async function takeBoardCard(call: ProgramRpcCall, card: BoardCard, name: string): Promise<BoardCard> {
+/** Takes a card for a while. */
+export async function takeBoardCard(call: ProgramRpcCall, card: BoardCard): Promise<BoardCard> {
   return cardOf(await call('kanban.cards.claim', {
-    cardId: card.id, workerId: name, expectedVersion: card.version, wipCap: USER_WIP_CAP,
+    cardId: card.id, workerId: TAKEN_BY_USER,expectedVersion: card.version, wipCap: USER_WIP_CAP,
   }));
 }
 

@@ -13,6 +13,7 @@ import {
   scheduleRunText,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
+  WEEKDAYS,
   type EveryUnit,
   type ListedScheduleRun,
   type ScheduleDraft,
@@ -105,9 +106,13 @@ function NewSchedule({ projects, activeProjectId, defaultTimeZone, onMake }: {
       <div className="gv-row-wrap">
         <select aria-label="When it runs" className="gv-select" value={draft.when} onChange={(e) => change({ when: e.target.value as ScheduleDraft['when'] })}>
           <option value="once">Once</option>
-          <option value="every">Every</option>
+          <option value="days">On days of the week</option>
+          <option value="every">Every so often</option>
           <option value="cron">By a cron line</option>
         </select>
+        {draft.when === 'days' && (
+          <input className="gv-input" type="time" aria-label="Time on these days" value={draft.dayTime} onChange={(e) => change({ dayTime: e.target.value })} />
+        )}
         {draft.when === 'once' && (
           <input className="gv-input" type="datetime-local" aria-label="Date and time" value={draft.onceAt} onChange={(e) => change({ onceAt: e.target.value })} />
         )}
@@ -123,6 +128,20 @@ function NewSchedule({ projects, activeProjectId, defaultTimeZone, onMake }: {
           <input className="gv-input gv-mono" aria-label="Cron line" placeholder="0 9 * * *" value={draft.cron} onChange={(e) => change({ cron: e.target.value })} />
         )}
       </div>
+      {draft.when === 'days' && (
+        <div className="gv-row-wrap" role="group" aria-label="Days it runs on" style={{ gap: '6px 14px' }}>
+          {WEEKDAYS.map(({ day, name }) => (
+            <label key={day} className="gv-check-label">
+              <input
+                type="checkbox"
+                checked={draft.days.includes(day)}
+                onChange={(e) => change({ days: e.target.checked ? [...draft.days, day] : draft.days.filter((other) => other !== day) })}
+              />
+              {name}
+            </label>
+          ))}
+        </div>
+      )}
       {draft.when !== 'every' && (
         <>
           <input className="gv-input" aria-label="Time zone" list={zonesId} value={draft.timeZone} onChange={(e) => change({ timeZone: e.target.value })} />
@@ -131,6 +150,7 @@ function NewSchedule({ projects, activeProjectId, defaultTimeZone, onMake }: {
       )}
       <div className="gv-muted" style={{ fontSize: 12 }}>
         {draft.when === 'once' && 'The date and time are those of this time zone.'}
+        {draft.when === 'days' && 'The time is that of this time zone.'}
         {draft.when === 'every' && 'It runs for the first time when this time has gone by.'}
         {draft.when === 'cron' && `${CRON_HELP} The times are those of this time zone.`}
       </div>
@@ -209,13 +229,17 @@ export function SchedulesPanel(props: {
                     <strong>{s.name}</strong> · {scheduleTimeText(s, defaultTimeZone)}
                     <ProjectTag projects={projects} projectId={s.projectId} otherwise="runs in the project used last" />
                   </div>
-                  <input
-                    type="checkbox"
-                    aria-label={`Toggle schedule ${s.name}`}
-                    checked={s.enabled}
-                    disabled={isScheduleOver(s)}
-                    onChange={(e) => void run((c) => c.call('schedules.toggle', { id: s.id, enabled: e.target.checked }), () => load())}
-                  />
+                  {!isScheduleOver(s) && (
+                    <label className="gv-check-label" style={{ flex: 'none' }}>
+                      <input
+                        type="checkbox"
+                        aria-label={`${s.name} is on`}
+                        checked={s.enabled}
+                        onChange={(e) => void run((c) => c.call('schedules.toggle', { id: s.id, enabled: e.target.checked }), () => load())}
+                      />
+                      On
+                    </label>
+                  )}
                 </div>
                 <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}><LongText text={s.prompt} chars={PROMPT_CHARS} /></div>
                 <div className="gv-row-between">

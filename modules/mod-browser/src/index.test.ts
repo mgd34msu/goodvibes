@@ -43,20 +43,20 @@ describe('mod-browser', () => {
     } as ModuleContext);
 
     // Padded non-owner sessionId is trimmed and blocked
-    await expect(rpcs.get('browser.open')!({ url: 'https://example.com', sessionId: ' peer-sess ' })).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('browser.history.read')!({ profileId: 'chrome:Default', sessionId: ' peer-sess ' })).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('browser.list')!({ sessionId: ' peer-sess ' })).rejects.toThrow(/non-owner/i);
+    await expect(rpcs.get('browser.open')!({ url: 'https://example.com', sessionId: ' peer-sess ' })).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('browser.history.read')!({ profileId: 'chrome:Default', sessionId: ' peer-sess ' })).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('browser.list')!({ sessionId: ' peer-sess ' })).rejects.toThrow(/led by messages from a channel/);
 
     // Whitespace-only sessionId is rejected by Zod .trim().min(1)
     await expect(rpcs.get('browser.history.read')!({ profileId: 'chrome:Default', sessionId: '   ' })).rejects.toThrow();
     await expect(rpcs.get('browser.list')!({ sessionId: '   ' })).rejects.toThrow();
 
     // Omitted sessionId calls isNonOwnerSession('') and fails closed when callback rejects empty sessionId
-    await expect(rpcs.get('browser.status')!(undefined)).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('browser.shutdown')!(undefined)).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('browser.launch')!(undefined)).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('browser.history.profiles')!(undefined)).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('browser.list')!(undefined)).rejects.toThrow(/non-owner/i);
+    await expect(rpcs.get('browser.status')!(undefined)).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('browser.shutdown')!(undefined)).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('browser.launch')!(undefined)).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('browser.history.profiles')!(undefined)).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('browser.list')!(undefined)).rejects.toThrow(/led by messages from a channel/);
 
     await mod.dispose?.();
   });

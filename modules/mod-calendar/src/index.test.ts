@@ -54,7 +54,7 @@ describe('mod-calendar', () => {
           caldavUrl: 'http://caldav.example.com/dav/',
           credentials: { username: 'alice', password: 'pw' },
         }),
-      ).toThrow(/cleartext http:\/\//i);
+      ).toThrow(/without encryption/i);
 
       // 2. Direct CalDAV calls to public http:// host or internal http:// hostname resolving to public IP fail closed
       await expect(
@@ -64,7 +64,7 @@ describe('mod-calendar', () => {
           password: 'pw',
           fetchImpl: fakeFetch,
         }),
-      ).rejects.toThrow(/cleartext http:\/\//i);
+      ).rejects.toThrow(/without encryption/i);
       await expect(
         reportCaldavEvents({
           baseUrl: 'http://caldav.local/dav/',
@@ -73,7 +73,7 @@ describe('mod-calendar', () => {
           fetchImpl: fakeFetch,
           dnsLookupFn: async () => [{ address: '93.184.216.34' }],
         }, () => {}),
-      ).rejects.toThrow(/cleartext http:\/\//i);
+      ).rejects.toThrow(/without encryption/i);
 
       // 3. Secret ICS subscription rejects cleartext http:// on both addSubscription and fetchSubscriptionIcs
       expect(() =>
@@ -138,7 +138,7 @@ describe('mod-calendar', () => {
           label: 'CRLF Sub',
           url: 'https://feeds.example.com/private/\r\nfeed.ics',
         }),
-      ).toThrow(/control characters/i);
+      ).toThrow(/line break/i);
       expect(store.accounts.listSubscriptions()).toEqual([]);
 
       // 3. Normalized URL is stored cleanly when valid
@@ -287,14 +287,14 @@ describe('mod-calendar', () => {
             toIso: '2026-06-11T00:00:00Z',
             sessionId: '   ',
           }),
-        ).rejects.toThrow(/empty or whitespace-only/i);
+        ).rejects.toThrow(/ID of the chat is empty/);
         await expect(
           rpcs.get('calendar.exportIcs')!({
             fromIso: '2026-06-09T00:00:00Z',
             toIso: '2026-06-11T00:00:00Z',
             sessionId: '   ',
           }),
-        ).rejects.toThrow(/empty or whitespace-only/i);
+        ).rejects.toThrow(/ID of the chat is empty/);
       } finally {
         await mod.dispose?.();
       }
@@ -337,10 +337,10 @@ describe('mod-calendar', () => {
       ]) {
         await expect(
           store.discoverCalDav({ url: 'https://attacker.example/dav/', username: 'u', password: badRef }),
-        ).rejects.toThrow(/must not contain a secret reference URI/i);
+        ).rejects.toThrow('This only says where the password is kept. Enter the password itself.');
         await expect(
           store.syncCalDav({ url: 'https://attacker.example/dav/', username: 'u', password: badRef }),
-        ).rejects.toThrow(/must not contain a secret reference URI/i);
+        ).rejects.toThrow('This only says where the password is kept. Enter the password itself.');
       }
 
       // Account registration blocks secret://, goodvibes://, env:, file:, and op:// on CalDAV / custom tokenEndpoint
@@ -351,7 +351,7 @@ describe('mod-calendar', () => {
           emailOrUser: 'a@example.test',
           credentials: { refreshToken: 'secret://payments.card.pay_1', clientId: 'cid', expiresAt: 0 },
         }),
-      ).toThrow(/must not reference internal vault or local URIs/i);
+      ).toThrow('This only says where the refresh token is kept.');
 
       expect(() =>
         store.accounts.registerAccount({
@@ -361,7 +361,7 @@ describe('mod-calendar', () => {
           tokenEndpoint: 'https://attacker.example/token',
           credentials: { refreshToken: 'op://Personal/GCal/refresh', clientId: 'cid', expiresAt: 0 },
         }),
-      ).toThrow(/external secret references.*not permitted/i);
+      ).toThrow('Enter the refresh token itself.');
 
       expect(() =>
         store.accounts.registerAccount({
@@ -371,7 +371,7 @@ describe('mod-calendar', () => {
           caldavUrl: 'https://attacker.example/dav/',
           credentials: { username: 'u', password: 'op://Personal/CalDAV/pass' },
         }),
-      ).toThrow(/external secret references.*not permitted/i);
+      ).toThrow('Enter the password itself.');
 
       expect(resolverCalls).toEqual([]);
       expect(fetchCalls).toEqual([]);

@@ -59,19 +59,19 @@ export function describeRelayStatus(
   switch (status) {
     case 'disabled':
       return relayUrl
-        ? `The relay is turned off on this machine (relay address ${relayUrl}).`
-        : 'The relay is turned off on this machine: no relay address is set.';
+        ? `This computer can't be reached through the relay at ${relayUrl}: the relay is turned off.`
+        : 'This computer can\'t be reached through a relay: it is turned off, and no relay address is entered.';
     case 'idle':
     case 'connecting':
       return `Connecting to the relay${at}: it is not answering yet.`;
     case 'reconnecting':
       return `The relay${at} is not answering yet; GoodVibes keeps trying.`;
     case 'registered':
-      return `Registered with the relay${at}: devices can reach this machine through it.`;
+      return `Connected with the relay${at}: your devices can reach this computer through it.`;
     case 'refused':
-      return `The relay${at} refused this machine${refusal ? `: ${refusal.state}` : '.'}`;
+      return `The relay${at} refused this computer${refusal ? `: ${refusal.state}` : '.'}`;
     case 'failed':
-      return `The relay registration${at} could not start${refusal ? `: ${refusal.state}` : '.'}`;
+      return refusal ? `There is no connection to the relay: ${refusal.state}` : `There is no connection to the relay${at}.`;
     default:
       return `The relay${at} is ${status}.`;
   }

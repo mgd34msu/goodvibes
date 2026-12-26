@@ -3,13 +3,15 @@ import { dirname, resolve } from 'node:path';
 import { harnessSearchPath } from '@goodvibes/driver-core';
 import { HomeLockBusyError, HomeLockUnavailableError } from '@goodvibes/kernel';
 import { endProgram } from '@goodvibes/sandbox';
-import { KeyOutOfReachError } from '@goodvibes/secrets';
+import { SecretStoreUnreadableError } from '@goodvibes/secrets';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
-import { isStartCheck, ownCheckout, relaunchDaemonDetached, relaunchWhenUnwatched } from './relaunch.ts';
+import { isStartCheck, notStartedAgain, ownCheckout, relaunchWhenUnwatched } from './relaunch.ts';
 import { startWhenThereIsRoom } from './room-to-start.ts';
 import type { RunningDaemon } from './server.ts';
 import type { ServiceStart } from './service-start.ts';
+import { adoptUmaskOfShell } from './shell-umask.ts';
+import { relaunchUntilItRuns } from './start-watched.ts';
 import { isDaemonSupervised, resolveGoodVibesV4Home, START_AGAIN } from './supervised.ts';
 
 export interface ResolveDaemonWebDistDirOptions {
@@ -71,14 +73,16 @@ export function formatDaemonStartupLines(input: {
 
 /**
  * launchd, systemd and the desktop app start the service with a short search path, on which the commands of the agent
- * would find neither Homebrew's programs nor those in the user's own folders.
+ * would find neither Homebrew's programs nor those in the user's own folders. Nor do they know what the person's shell sets
+ * for new files. That is looked up while the service starts, and nothing waits for it.
  */
-export function completeSearchPath(): void {
+export function setUpAsInTerminal(): void {
   process.env['PATH'] = harnessSearchPath(process.env);
+  if (!isStartCheck()) void adoptUmaskOfShell();
 }
 
 export async function runDaemonCli(start: ServiceStart | undefined): Promise<void> {
-  completeSearchPath();
+  setUpAsInTerminal();
   const rawPort = process.env['GOODVIBES_PORT'];
   const parsedPort = rawPort !== undefined ? Number.parseInt(rawPort, 10) : Number.NaN;
   const port = Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535 ? parsedPort : 4878;
@@ -107,16 +111,14 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
           if (daemon) {
             await daemon.stop();
           }
-          const relaunched = relaunchDaemonDetached();
-          if (!relaunched.ok) {
-            return { ok: false, reason: relaunched.reason ?? 'Failed to relaunch updated daemon binary' };
-          }
+          const { ok, reason = 'the new version could not be started', whenItRuns } = relaunchUntilItRuns(resolveGoodVibesV4Home());
+          if (!ok) return { ok, reason };
           process.exitCode = 0;
-          setTimeout(() => endProgram(0), 50);
-          return { ok: true };
+          void whenItRuns?.finally(() => endProgram(0));
+          return { ok };
         },
         onIncompleteHandover: (reason, stopStarted) => {
-          console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);
+          console.error(`[goodvibes-daemon] ${notStartedAgain(reason)}`);
           if (stopStarted) {
             process.exitCode = START_AGAIN;
             setTimeout(() => endProgram(START_AGAIN), 50);
@@ -125,8 +127,8 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
       },
     });
   } catch (err) {
-    // Up to there the new version starts, and the service will wait for the key.
-    if (isStartCheck() && err instanceof KeyOutOfReachError) endProgram(0);
+    // Up to there the new version starts, and the service will wait for the key or the file that is missing.
+    if (isStartCheck() && err instanceof SecretStoreUnreadableError) endProgram(0);
     if (err instanceof BootRollbackTriggeredError) {
       console.error(`[goodvibes-daemon] ${err.message}`);
       // Non-zero exit (EX_TEMPFAIL) signals systemd (`Restart=on-failure`) / launchd (`KeepAlive`)

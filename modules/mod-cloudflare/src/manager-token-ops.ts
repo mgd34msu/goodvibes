@@ -121,7 +121,7 @@ export async function createClientWithSecrets(
 }> {
   const resolved = await resolveApiToken(buildTokenResolverContext(ctx), input);
   if (!resolved.value || resolved.tier === 'missing') {
-    throw new CloudflareControlPlaneError('CLOUDFLARE_API_TOKEN is not configured', 'CLOUDFLARE_TOKEN_MISSING', 400);
+    throw new CloudflareControlPlaneError('GoodVibes has no key for Cloudflare yet.', 'CLOUDFLARE_TOKEN_MISSING', 400);
   }
   const { client, baseSecrets } = await createClientForToken(ctx, resolved.value, [], extraSecretsProvider);
   return { client, tier: resolved.tier, baseSecrets };
@@ -230,7 +230,7 @@ export async function createOperationalTokenOperation(
   const rawAccountId = cleanString(input.accountId) || selectedAccount?.id || config.accountId;
   if (!rawAccountId) {
     throw new CloudflareControlPlaneError(
-      'Cloudflare accountId is required to create an operational token.',
+      'Choose the account at Cloudflare first.',
       'CLOUDFLARE_ACCOUNT_REQUIRED',
       400,
     );
@@ -251,7 +251,7 @@ export async function createOperationalTokenOperation(
   const zoneId = zone?.id || undefined;
   if (components.dns && !zoneId) {
     throw new CloudflareControlPlaneError(
-      'Cloudflare zone is required when creating an operational token with DNS permissions.',
+      'Choose the domain first.',
       'CLOUDFLARE_ZONE_REQUIRED',
       400,
     );
@@ -322,7 +322,7 @@ export async function createOperationalTokenOperation(
         };
       }
       warnings.push(
-        `Cached operational token ${existingRecord.tokenId} is no longer active or failed verification; rotating to a fresh token.`,
+        'The earlier key of GoodVibes no longer worked at Cloudflare, so it got a new one.',
       );
     }
   }
@@ -331,7 +331,7 @@ export async function createOperationalTokenOperation(
   const { resolved, missing } = resolvePermissionGroups(requirements, permissionGroups);
   if (missing.length > 0) {
     throw new CloudflareControlPlaneError(
-      `Missing Cloudflare permission groups: ${missing.map((m) => `${m.scope}:${m.permission}`).join(', ')}`,
+      `Cloudflare doesn't know these rights: ${missing.map((m) => m.permission).join(', ')}.`,
       'CLOUDFLARE_PERMISSION_GROUPS_MISSING',
       400,
     );
@@ -374,7 +374,7 @@ export async function createOperationalTokenOperation(
     verifyCreatedTokenPolicies(policies, created.policies);
     if (!created.id || !created.value) {
       throw new CloudflareControlPlaneError(
-        'Cloudflare created operational token without id or token value.',
+        'Cloudflare made a key for GoodVibes and did not give it out.',
         'CLOUDFLARE_TOKEN_CREATE_FAILED',
         502,
       );
@@ -387,7 +387,7 @@ export async function createOperationalTokenOperation(
         apiTokenRef = vaultRes.ref;
       } else if (!input.returnGeneratedToken) {
         throw new CloudflareControlPlaneError(
-          'Operational token could not be stored in the GoodVibes secret vault and returnGeneratedToken is false.',
+          'The key for GoodVibes was made at Cloudflare, but could not be saved here, so it was deleted there again.',
           'CLOUDFLARE_TOKEN_NOT_STORED',
           500,
         );

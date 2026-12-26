@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { compactWireIds } from '@goodvibes/client-runtime';
+import { charsRead, compactWireIds } from '@goodvibes/client-runtime';
 import {
   MIN_COMPATIBLE_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
   type RiskClass,
+  type WsServerFrame,
 } from '@goodvibes/contracts';
 import { isLongerThan, jsonOf } from '@goodvibes/contracts/long-json';
 import { waitingFolder, WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
@@ -43,7 +44,9 @@ import {
   createPreviewTunnelSession,
   hasPreviewTunnelScope,
 } from '../preview-tunnel.ts';
+import { TextsOnce } from '../texts-once.ts';
 import { createWsRevalidationCache } from '../ws-auth-cache.ts';
+import { HeldNotes, type Note } from './held-notes.ts';
 import {
   isWsDataRemoteNonLoopback,
   resolveEffectiveStepUpScope,
@@ -272,6 +275,7 @@ export function createBunWebsocketHandler(
         close: (code, reason) => {
           detachAndClose(code ?? 1008, reason ?? 'WebSocket outbox closed');
         },
+        cutOff: () => ws.terminate(),
         getBufferedAmount: () => {
           const candidate: unknown = Reflect.get(ws, 'getBufferedAmount');
           if (typeof candidate !== 'function') return 0;
@@ -283,24 +287,31 @@ export function createBunWebsocketHandler(
         },
       }, {
         folder: waitingFolder(daemon.dataDir),
-        onDropped: (count) => {
-          for (let i = 0; i < count; i += 1) auth.incrementWsEventsDropped();
+        onRoom: () => {
+          notes.goOn();
+          ws.data.handlers?.onRoom();
         },
-        onRoom: () => ws.data.handlers?.onRoom(),
       });
       ws.data.outbox = outbox;
       auth.activeWsOutboxes.add(outbox);
       const liveWsClient: ActiveLiveWsClient = {
         getPrincipal: () => ws.data.principal,
         revalidatePrincipal: revalidateWsPrincipal,
-        sendCustomEvent: (envelope: Readonly<Record<string, unknown>>): boolean => {
+        sendCustomEvent: (note: Note): boolean => {
           if (!revalidateWsPrincipal()) return false;
-          const frame = { kind: 'event', envelope };
-          const payload = ws.data.compactWire === true ? compactWireIds(frame) : frame;
-          outbox.send(JSON.stringify(payload));
+          notes.send(note);
           return true;
         },
       };
+      const notes = new HeldNotes({
+        hasRoom: () => outbox.hasRoom(),
+        textOf: (envelope) => {
+          const frame = { kind: 'event', envelope };
+          return JSON.stringify(ws.data.compactWire === true ? compactWireIds(frame) : frame);
+        },
+        send: (text) => outbox.send(text),
+        connectAnew: () => detachAndClose(1013, 'Too much waits for this connection'),
+      });
       ws.data.liveWsClient = liveWsClient;
       auth.activeLiveWsClients.add(liveWsClient);
       if (ws.data.cookieId) {
@@ -401,13 +412,14 @@ export function createBunWebsocketHandler(
         }
       };
       const cleanedReplies = new CleanedReplies((messageId) => sink.replySoFar(messageId));
+      const textsOnce = ws.data.wantsTextsOnce ? new TextsOnce() : undefined;
       ws.data.handlers = live.hub!.attach({
-        send: (frame) => {
+        send: (frame, of) => {
           const liveWsPrincipal = revalidateWsPrincipal();
           if (!liveWsPrincipal) {
             return false;
           }
-          let outFrames: readonly unknown[] = [frame];
+          let outFrames: readonly WsServerFrame[] = [frame];
           if (frame.kind === 'event') {
             if (!isOwnerPrincipal(liveWsPrincipal) || isSessionScopedPrincipal(liveWsPrincipal)) {
               const sanitizedEnv = sanitizeEventEnvelopeForPrincipal(
@@ -433,9 +445,10 @@ export function createBunWebsocketHandler(
               snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
             }];
           }
+          if (textsOnce) outFrames = outFrames.map((outFrame) => textsOnce.inPlaceOfFrame(outFrame));
           const payloads = outFrames.map((outFrame) => jsonOf(ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame));
           if (payloads.some((payload) => isLongerThan(payload, WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS))) return WS_FRAME_TOO_LARGE;
-          for (const payload of payloads) outbox.send(payload);
+          for (const payload of payloads) outbox.send(payload, frame.kind === 'rpc.response', of);
           return true;
         },
         ...(isOwnerPrincipal(principal) && !isSessionScopedPrincipal(principal) && ws.data.compactWire !== true
@@ -455,8 +468,19 @@ export function createBunWebsocketHandler(
             }
           : {}),
         hasRoom: () => outbox.hasRoom(),
-        close: () => {
-          detachAndClose(4003, 'Device revoked');
+        close: (why) => {
+          if (why === 'failed') detachAndClose(1011, 'GoodVibes could not go on with this connection');
+          else detachAndClose(4003, 'Device revoked');
+        },
+        untilAnswersRead: () => outbox.untilAnswersRead(),
+        goByReads: () => {
+          outbox.send(JSON.stringify({
+            kind: 'hello',
+            protocolVersion: PROTOCOL_VERSION,
+            minClientProtocolVersion: MIN_COMPATIBLE_PROTOCOL_VERSION,
+            readReports: true,
+          } satisfies WsServerFrame));
+          outbox.goByReads();
         },
         loadsFilesLater: ws.data.loadsFilesLater,
         ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
@@ -679,6 +703,11 @@ export function createBunWebsocketHandler(
       };
       if (live.daemonStopped) {
         closeNow(1001, 'Daemon shutting down');
+        return;
+      }
+      const read = ws.data.outbox && typeof message === 'string' ? charsRead(message) : undefined;
+      if (read !== undefined) {
+        ws.data.outbox?.clientHasRead(read);
         return;
       }
       // Re-validate cookie session & live token principal on EVERY incoming WS message so

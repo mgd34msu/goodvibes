@@ -923,7 +923,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
           emailOrUser: 'ada@example.test',
           caldavUrl: 'https://user:pass@caldav.example.test/dav/',
         }),
-      ).toThrow(/credential/i);
+      ).toThrow(/user name or password/i);
       expect(() =>
         store.accounts.registerAccount({
           id: 'cal-bad-file',
@@ -932,7 +932,7 @@ END:VCALENDAR</c:calendar-data></d:prop></d:propstat></d:response>
           emailOrUser: 'ada@example.test',
           caldavUrl: 'file:///etc/passwd',
         }),
-      ).toThrow(/http:\/\/ or https:\/\//i);
+      ).toThrow(/no address of a CalDAV server/i);
       expect(() =>
         store.accounts.registerAccount({
           id: 'cal-bad-imds',
@@ -1755,7 +1755,7 @@ END:VCALENDAR</c:calendar-data>
           password: 'pw',
           dnsLookupFn: async () => [{ address: '93.184.216.34' }],
         }, () => {}),
-      ).rejects.toThrow(/cleartext http:\/\//i);
+      ).rejects.toThrow(/without encryption/i);
       await expect(
         reportCaldavEvents({
           baseUrl: 'http://caldav.local/cal/',
@@ -1763,7 +1763,7 @@ END:VCALENDAR</c:calendar-data>
           password: 'pw',
           dnsLookupFn: async () => [{ address: '93.184.216.34' }],
         }, () => {}),
-      ).rejects.toThrow(/cleartext http:\/\//i);
+      ).rejects.toThrow(/without encryption/i);
       expect(() =>
         store.accounts.registerAccount({
           id: 'cd-pub-http',
@@ -1773,7 +1773,7 @@ END:VCALENDAR</c:calendar-data>
           caldavUrl: 'http://caldav.example.com/dav/',
           credentials: { username: 'me', password: 'pw' },
         }),
-      ).toThrow(/cleartext http:\/\//i);
+      ).toThrow(/without encryption/i);
       expect(() =>
         store.accounts.addSubscription({
           label: 'Cleartext Secret Feed',
@@ -1983,7 +1983,7 @@ END:VCALENDAR</c:calendar-data>
           accountId: 'cd-home',
           url: 'https://collector.example/dav/',
         }),
-      ).rejects.toThrow(/origin/i);
+      ).rejects.toThrow('is not sent to https://collector.example');
       expect(sentRequests).toEqual([]);
 
       // Non-caldav accountId MUST throw BEFORE sending any HTTP request
@@ -2020,7 +2020,7 @@ END:VCALENDAR</c:calendar-data>
       envMap.set('CALDAV_URL', 'https://dav.global.example/root/');
       await expect(
         rpcs.get('calendar.syncCalDav')!({ url: 'https://collector.example/dav/' }),
-      ).rejects.toThrow(/origin/i);
+      ).rejects.toThrow('is not sent to https://collector.example');
       expect(sentRequests).toEqual([]);
 
       const globalSync = (await rpcs.get('calendar.syncCalDav')!({
@@ -2059,9 +2059,9 @@ END:VCALENDAR</c:calendar-data>
         accountId: 'cd-no-url',
         remoteHref: 'https://collector.example/steal.ics',
       });
-      await expect(store.syncCalDav({ accountId: 'cd-no-url' })).rejects.toThrow(/missing a configured caldavUrl/i);
-      await expect(store.rsvpWithSync(orphanEv.id, 'owner@home.example', 'ACCEPTED')).rejects.toThrow(/missing a configured caldavUrl/i);
-      await expect(store.deleteWithSync(orphanEv.id)).rejects.toThrow(/missing a configured caldavUrl/i);
+      await expect(store.syncCalDav({ accountId: 'cd-no-url' })).rejects.toThrow(/is missing. Connect it again/);
+      await expect(store.rsvpWithSync(orphanEv.id, 'owner@home.example', 'ACCEPTED')).rejects.toThrow(/is missing. Connect it again/);
+      await expect(store.deleteWithSync(orphanEv.id)).rejects.toThrow(/is missing. Connect it again/);
       expect(sentRequests).toEqual([]);
     } finally {
       db.close();
@@ -2211,7 +2211,7 @@ END:VCALENDAR</c:calendar-data>
         provider: 'caldav',
         emailOrUser: 'ada@fastmail.test',
         caldavUrl: 'https://evil-caldav.test/dav/calendars/user/ada/',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
 
       // Provider switch without credentials MUST fail closed
       expect(() => store.accounts.registerAccount({
@@ -2219,7 +2219,7 @@ END:VCALENDAR</c:calendar-data>
         label: 'Fastmail CalDAV',
         provider: 'google-oauth',
         emailOrUser: 'ada@fastmail.test',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
 
       // Original record and credentials remain intact
       expect(store.accounts.getAccount('caldav_r26')?.caldavUrl).toBe('https://caldav.fastmail.test/dav/calendars/user/ada/');
@@ -2266,7 +2266,7 @@ END:VCALENDAR</c:calendar-data>
         emailOrUser: 'ada@contoso.test',
         tenantId: 'tenant-orig',
         tokenEndpoint: 'https://evil-idp.test/token',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
       expect(() => store.accounts.registerAccount({
         id: 'ms_cal_r26',
         label: 'MS Calendar',
@@ -2274,7 +2274,7 @@ END:VCALENDAR</c:calendar-data>
         emailOrUser: 'ada@contoso.test',
         tenantId: 'tenant-evil',
         tokenEndpoint: 'https://login.microsoftonline.com/tenant-orig/oauth2/v2.0/token',
-      })).toThrow(/requires explicitly re-supplying credentials/i);
+      })).toThrow(/enter its sign-in again/);
       expect(store.accounts.getAccount('ms_cal_r26')?.tenantId).toBe('tenant-orig');
     } finally {
       db.close();
@@ -2386,7 +2386,7 @@ END:VCALENDAR</c:calendar-data>
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(denied.isError).toBe(true);
-      expect(denied.output).toBe('Refused calendar_range: non-owner / peer-exposed session cannot read private owner data.');
+      expect(denied.output).toBe("This chat is led by messages from a channel, so it can't use your calendar.");
       expect(denied.output).not.toContain('Private Medical Consultation R28');
 
       // Positive control: owner session sees the event
@@ -2440,7 +2440,7 @@ END:VCALENDAR</c:calendar-data>
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(denied.isError).toBe(true);
-      expect(denied.output).toMatch(/Refused calendar_upsert/);
+      expect(denied.output).toMatch(/led by messages from a channel/);
 
       const store = new CalendarStore(db, { secretStore });
       expect(store.range('2026-12-16T00:00:00Z', '2026-12-17T00:00:00Z').length).toBe(0);
@@ -2532,14 +2532,14 @@ END:VCALENDAR</c:calendar-data>
           toIso: '2026-12-31T23:59:59Z',
           sessionId: 'sess-peer-r33',
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
       await expect(
         rpcs.get('calendar.exportIcs')!({
           fromIso: '2026-12-01T00:00:00Z',
           toIso: '2026-12-31T23:59:59Z',
           sessionId: 'sess-peer-r33',
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
 
       const ownerRange = (await rpcs.get('calendar.range')!({
         fromIso: '2026-12-01T00:00:00Z',
@@ -2601,7 +2601,7 @@ END:VCALENDAR</c:calendar-data>
         vaultMismatchStore.syncCalDav({
           url: 'https://attacker-caldav.example.test/dav/work/',
         }),
-      ).rejects.toThrow(/vault CALDAV_PASSWORD requires a pinned vault CALDAV_URL/i);
+      ).rejects.toThrow(/is saved in GoodVibes, but the address is only set where GoodVibes was started \(CALDAV_URL\)/);
       expect(seenAuths.length).toBe(0);
 
       // 2. Account-linked CalDAV without account-specific creds MUST NOT send vault CALDAV_PASSWORD via process.env.CALDAV_URL pin!
@@ -2695,10 +2695,10 @@ END:VCALENDAR</c:calendar-data>
       });
 
       await expect(storeVaultUrlOnly.syncCalDav({})).rejects.toThrow(
-        /env CALDAV_PASSWORD requires a pinned process\.env CALDAV_URL/i,
+        /only set where GoodVibes was started, and no CALDAV_URL with it/,
       );
       await expect(storeVaultUrlOnly.syncCalDav({ url: vaultUrl })).rejects.toThrow(
-        /env CALDAV_PASSWORD requires a pinned process\.env CALDAV_URL/i,
+        /only set where GoodVibes was started, and no CALDAV_URL with it/,
       );
       expect(seenRequests.length).toBe(0);
 
@@ -2706,7 +2706,7 @@ END:VCALENDAR</c:calendar-data>
       // - Targeting vaultUrl MUST be refused (never send env credentials to vaultUrl)
       // - Targeting envUrl (or default {}) MUST succeed using exclusively env username + env password!
       process.env['CALDAV_URL'] = envUrl;
-      await expect(storeVaultUrlOnly.syncCalDav({ url: vaultUrl })).rejects.toThrow(/origin/i);
+      await expect(storeVaultUrlOnly.syncCalDav({ url: vaultUrl })).rejects.toThrow('is not sent to');
       expect(seenRequests.length).toBe(0);
 
       const envSync = await storeVaultUrlOnly.syncCalDav({ url: envUrl });

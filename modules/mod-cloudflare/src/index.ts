@@ -676,13 +676,13 @@ export function createCloudflareModule(
       ctx.registerRpc({
         method: 'cloudflare.access.policies.update',
         riskClass: 'admin',
-        description: 'Change the given settings of a Cloudflare Access policy and leave the others as they are',
+        description: 'Change the given settings of a Cloudflare Access policy and leave the others as they are. allowedEmails replaces the email addresses and "everyone" in it, its other rules stay',
         inputSchema: z
           .object({
             accountId: z.string().min(1),
             appId: z.string().min(1),
             policyId: z.string().min(1),
-            policy: AccessPolicyInputSchema.partial().extend({ allowedEmail: z.string().trim().min(3).optional() }),
+            policy: AccessPolicyInputSchema.partial().extend({ allowedEmails: z.array(z.string().trim().min(3)).min(1).optional() }),
           })
           .strict(),
         handler: async (p) => {

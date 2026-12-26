@@ -1,6 +1,12 @@
-import { cpSync, linkSync, lstatSync, readdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync, type Stats } from 'node:fs';
+import {
+  closeSync, constants, cpSync, linkSync, lstatSync, readdirSync, readlinkSync, readSync, renameSync, symlinkSync, unlinkSync, type Stats,
+} from 'node:fs';
 import { join } from 'node:path';
+import { TO_READ, writeAllSync, type HeldFolder } from './held-folder.ts';
 import { isRefused, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode } from './rights.ts';
+import { unfinishedName } from './unfinished-files.ts';
+
+const COPIED_AT_ONCE = 1024 * 1024;
 
 const codeOf = (err: unknown): unknown => (err instanceof Error && 'code' in err ? err.code : undefined);
 
@@ -83,8 +89,72 @@ export function moveToFreeName(from: string, folder: string, name: string, st: S
   moveEntry(from, folder, name, st);
 }
 
+/** Copies a file, a link or a folder with its permissions. */
+function copyBetween(from: HeldFolder, name: string, to: HeldFolder, as: string): void {
+  const at = join(from.path, name);
+  const st = lstatSync(at);
+  if (st.isSymbolicLink()) return to.makeLink(as, from.target(name));
+  if (!isKept(st)) return;
+  const mode = openForOwner(at, st.isDirectory() ? OWNER : 0o400) ?? st.mode & 0o7777;
+  if (st.isDirectory()) {
+    const inside = from.folder(name);
+    try {
+      const made = to.folder(as, 'make');
+      try {
+        for (const one of inside.names()) copyBetween(inside, one, made, one);
+      } finally {
+        made.close();
+      }
+    } finally {
+      inside.close();
+    }
+  } else {
+    const fd = from.open(name, TO_READ);
+    try {
+      const made = to.open(as, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+      try {
+        const piece = Buffer.allocUnsafe(COPIED_AT_ONCE);
+        for (let bytes = readSync(fd, piece); bytes > 0; bytes = readSync(fd, piece)) writeAllSync(made, piece.subarray(0, bytes));
+      } finally {
+        closeSync(made);
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+  to.chmod(as, mode);
+}
+
+/**
+ * Moves one entry of a command, whatever rights the command has left on it, into a folder that another command can exchange for a
+ * link meanwhile.
+ */
+export function moveBetween(from: HeldFolder, name: string, to: HeldFolder, st: Stats): void {
+  // A folder can only be moved to another one by who may write to it.
+  const before = st.isDirectory() ? openForOwner(join(from.path, name), OWNER) : undefined;
+  try {
+    try {
+      from.rename(name, name, to);
+    } catch (err) {
+      if (codeOf(err) !== 'EXDEV') throw err;
+      // Another disk: the original goes only once the copy stands complete under its name.
+      const part = unfinishedName(name);
+      try {
+        copyBetween(from, name, to, part);
+        to.rename(part, name);
+      } catch (failure) {
+        to.removeNow(part);
+        throw failure;
+      }
+      from.removeNow(name);
+    }
+  } finally {
+    if (before !== undefined) (from.has(name) ? from : to).chmod(name, before);
+  }
+}
+
 /** The same in one step, for a file or folder in a place where something may still be at work. */
-export function moveEntry(from: string, folder: string, name: string, st: Stats): void {
+function moveEntry(from: string, folder: string, name: string, st: Stats): void {
   const target = join(folder, name);
   // A folder can only be moved to another one by who may write to it.
   const before = st.isDirectory() ? openForOwner(from, OWNER) : undefined;

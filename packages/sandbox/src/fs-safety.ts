@@ -316,7 +316,7 @@ export function removeTreeSync(path: string | Buffer): void {
 }
 
 /** As `removeTreeSync`, while everything else goes on. */
-export async function removeTree(path: string): Promise<void> {
+export async function removeTree(path: string | Buffer): Promise<void> {
   let failed: unknown;
   for (let round = 0; round < DELETION_ROUNDS; round++) {
     const failedBefore = failed;

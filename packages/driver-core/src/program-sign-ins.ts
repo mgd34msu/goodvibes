@@ -81,7 +81,7 @@ export class ProgramSignIns {
   }
 
   private view(kept: Kept, device: string): ProgramSignIn {
-    const { flowId, method, status, startedAt, step, message, error } = this.look(kept);
+    const { flowId, method, status, startedAt, endsAt = startedAt + SIGN_IN_LIMIT_MS, step, message, error } = this.look(kept);
     const { driverId, account, server } = kept.request;
     const isElsewhere = kept.request.device !== device;
     return {
@@ -92,7 +92,7 @@ export class ProgramSignIns {
       method,
       state: status,
       startedAt,
-      endsAt: startedAt + SIGN_IN_LIMIT_MS,
+      endsAt,
       ...(isElsewhere ? { isElsewhere } : {
         ...(step ? { step } : {}),
         ...(message ? { message } : {}),

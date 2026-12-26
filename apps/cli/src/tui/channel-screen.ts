@@ -4,6 +4,8 @@
  */
 import {
   changeChannel,
+  channelAddress,
+  channelKindName,
   channelListener,
   decideHeldMessage,
   heldMessages,
@@ -12,10 +14,13 @@ import {
   sendToChannel,
   typedAccountIds,
   undeliveredMessages,
+  whyNotDone,
+  type ChannelSignIn,
   type HeldMessage,
   type MessagingChannel,
   type UndeliveredMessage,
 } from '@goodvibes/client-runtime';
+import { openChannelSignIn, openNewChannel, signInOfChannel } from './channel-form.ts';
 import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import {
   channelAccountLines,
@@ -105,6 +110,17 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
     this.renderNow();
   }
 
+  signIn(signIn: ChannelSignIn): void {
+    const { tui, screen, renderNow } = this;
+    openChannelSignIn(tui, { renderNow }, signIn, (notice) => {
+      screen.statusNotice = notice;
+      tui.activeWorkspaceModal = screen;
+      renderNow();
+      // What was missing may be there now.
+      void reload(tui, screen.list).then((isNew) => { if (isNew) renderNow(); });
+    });
+  }
+
   /** What is typed stays open until the service has taken it. */
   private save(work: () => Promise<unknown>, saving: string, said: string): void {
     const { screen } = this;
@@ -192,7 +208,7 @@ function countText({ rows, total, problem }: RowsView<unknown>): string {
 
 function accountsRow(channel: MessagingChannel): Row {
   const { kind, label, accountRequired, allowedSenderIds = [] } = channel;
-  const name = !accountRequired ? 'Allowed sender IDs' : kind === 'whatsapp' ? 'Your phone numbers' : 'Your account IDs';
+  const name = !accountRequired ? 'IDs of the accounts that may write' : kind === 'whatsapp' ? 'Your phone numbers' : 'Your account IDs';
   const before = allowedSenderIds.join(', ');
   return {
     id: 'accounts',
@@ -220,6 +236,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
   const isListening = listenerActive === true;
   const isWarning = needsAccount(channel);
   const missing = missingSecretsText(channel);
+  const signIn = signInOfChannel(channel);
   return {
     title: label,
     lines: [
@@ -227,7 +244,7 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
       ...(channel.missedProblem ? [{ text: channel.missedProblem, isWarning: true }] : []),
       ...channelAccountLines(channel).map((text, idx, all) => ({ text, isWarning: isWarning && idx === all.length - 1 })),
       ...(enabled ? [] : [{ text: 'It is turned off.', isWarning: true }]),
-      { text: `${kind} · ${target}` },
+      { text: `${channelKindName(kind)} · ${channelAddress(target)}` },
     ],
     rows: [
       {
@@ -236,7 +253,19 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
         right: channelProjectText(channel, projects),
         run: (visit) => visit.open({ at: 'project' }, 1 + projects.findIndex(({ id }) => id === projectId)),
       },
+      ...(signIn ? [{ id: 'signIn', label: `Sign-in for ${signIn.name}…`, right: missing ? 'missing' : undefined, run: (visit: ChannelVisit) => visit.signIn(signIn) }] : []),
       ...(accountRequired || (kind === 'telegram' && channelListener(channel)) ? [accountsRow(channel)] : []),
+      ...(kind === 'telegram' && channelListener(channel)
+        ? [{
+            id: 'others',
+            label: 'What other accounts write',
+            right: quarantineNonOwner ? 'waits for you' : 'is left out',
+            run: (visit: ChannelVisit) => visit.change(
+              { quarantineNonOwner: !quarantineNonOwner },
+              quarantineNonOwner ? 'What other accounts write is left out' : 'What other accounts write waits for you',
+            ),
+          }]
+        : []),
       ...(enabled && accountRequired
         ? [{
             id: 'code',
@@ -301,7 +330,7 @@ function waitingView<Message extends { readonly id: string; readonly text: strin
   return {
     title,
     lines: problem !== undefined
-      ? [{ text: `The messages could not be loaded: ${problem}`, isWarning: true }]
+      ? [{ text: whyNotDone('The messages could not be loaded', problem), isWarning: true }]
       : !rows
         ? [{ text: 'Loading…' }]
         : total === 0 ? [{ text: whenNone }] : [],
@@ -340,7 +369,7 @@ function newAddressView(message: UndeliveredMessage | undefined, { label, target
   if (!message) return doneView(label);
   return {
     title: `${label}: send to the new address?`,
-    lines: [{ text: newAddressText(label) }, { text: `Then: ${message.originalTarget}` }, { text: `Now: ${target}` }],
+    lines: [{ text: newAddressText(label) }, { text: `Then: ${message.originalTarget}` }, { text: `Now: ${channelAddress(target)}` }],
     rows: [
       { id: 'leave', label: 'Leave it as it is', run: (visit) => visit.back() },
       { id: 'there', label: 'Send there', decides: true, run: (visit) => visit.sendAgain(message, label, true) },
@@ -439,7 +468,21 @@ export function channelOnScreen(screen: ChannelScreen, tui: TuiSessionState): Pa
   return pagesOnScreen(screen, shownView(screen, tui));
 }
 
-export function openChannel(tui: TuiSessionState, actions: Actions, list: InspectorModal, channelId: string): void {
+/** The form for a new channel, which leads to that channel. */
+export function addChannel(tui: TuiSessionState, actions: Actions, list: InspectorModal): void {
+  openNewChannel(tui, actions, (notice, added) => {
+    list.statusNotice = notice;
+    tui.activeWorkspaceModal = list;
+    actions.renderNow();
+    if (added === undefined) return;
+    void reload(tui, list).then(() => {
+      if (tui.activeWorkspaceModal === list && channelOf(list, added)) openChannel(tui, actions, list, added, notice);
+      else actions.renderNow();
+    });
+  });
+}
+
+export function openChannel(tui: TuiSessionState, actions: Actions, list: InspectorModal, channelId: string, statusNotice?: string): void {
   const screen: ChannelScreen = {
     kind: 'channel',
     list,
@@ -455,6 +498,7 @@ export function openChannel(tui: TuiSessionState, actions: Actions, list: Inspec
     path: [{ page: { at: 'channel' }, selectedIndex: 0 }],
     selectedIndex: 0,
     search: '',
+    statusNotice,
   };
   const visit = new ChannelVisit(tui, actions.renderNow, screen);
   tui.activeWorkspaceModal = screen;

@@ -17,6 +17,8 @@ use crate::discovery::{
 use crate::emit_webview_app_event;
 use crate::hosts::ensure_safe_state_dir;
 use crate::installed::{daemon_binary_candidates, newest_first};
+use crate::outside;
+use crate::update::{own_service, service_now};
 
 pub(crate) const DAEMON_BOOT_LOG_MAX_BYTES: u64 = 1024 * 1024;
 const DAEMON_BOOT_LOG_TAIL_LINES: usize = 40;
@@ -53,6 +55,9 @@ pub struct DaemonBootDiagnostics {
     pub daemon_alive: bool,
     /// What is waited for while the daemon does not answer yet.
     pub waiting: Option<String>,
+    /// When that are the stored passwords and API keys and it can also start without them: the
+    /// folder in which it then keeps the old ones.
+    pub set_aside_in: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -261,8 +266,28 @@ pub fn collect_daemon_boot_diagnostics_in(
         last_error,
         tail_lines: read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES),
         daemon_alive,
+        set_aside_in: holder
+            .as_ref()
+            .filter(|h| h.can_start_without_secrets())
+            .map(|_| data_dir.display().to_string()),
         waiting: holder.map(|h| h.describe()),
     }
+}
+
+/// Has the daemon that waits for the key to the stored passwords and API keys put them aside and
+/// start without them. It looks for this file, and does it itself.
+pub fn ask_to_start_without_secrets(data_dir: &Path) -> Result<(), String> {
+    if !home_holder(data_dir).is_some_and(|holder| holder.can_start_without_secrets()) {
+        return Err("GoodVibes does not wait for your stored passwords and API keys any more.".to_string());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(data_dir.join("secrets.start-without"))
+        .map(|_| ())
+        .map_err(|e| format!("GoodVibes could not be told to start without them: {e}"))
 }
 
 /// A daemon that this app has started.
@@ -331,21 +356,29 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         .ok()
         .filter(|h| !h.trim().is_empty())
         .map(PathBuf::from);
-    let own_daemon = exe_dir.as_deref().map(|dir| dir.join("goodvibes-daemon"));
+    let own_daemon = own_service();
+    let (own_version, app_image) = service_now();
     let candidates = newest_first(
         daemon_binary_candidates(exe_dir.as_deref(), home_dir.as_deref()),
         own_daemon.as_deref(),
+        &own_version,
     );
 
     for (bin, needs_daemon_arg) in candidates {
-        let mut cmd = Command::new(&bin);
-        if needs_daemon_arg {
-            cmd.arg("daemon");
-        }
-        let label = if needs_daemon_arg {
-            format!("{} daemon", bin.display())
-        } else {
-            bin.display().to_string()
+        let is_own = own_daemon.as_ref() == Some(&bin);
+        let (mut cmd, label) = match app_image {
+            Some(app) if is_own => {
+                let mut cmd = outside::command(app);
+                cmd.arg("--service");
+                (cmd, format!("{} --service", app.display()))
+            }
+            _ if is_own => (outside::command_of_service(&bin), bin.display().to_string()),
+            _ if needs_daemon_arg => {
+                let mut cmd = outside::command(&bin);
+                cmd.arg("daemon");
+                (cmd, format!("{} daemon", bin.display()))
+            }
+            _ => (outside::command(&bin), bin.display().to_string()),
         };
         if let Ok(started) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
             return Ok(started);
@@ -364,7 +397,7 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         }
         bun_bins.push(PathBuf::from("bun"));
         for bun in bun_bins {
-            let mut cmd = Command::new(&bun);
+            let mut cmd = outside::command(&bun);
             // `whole-checkout.ts` says what Bun would otherwise read in the folder it is started in.
             cmd.args(["--config=/dev/null", "--no-env-file", "--tsconfig-override=/dev"]);
             cmd.arg(&entry);
@@ -514,6 +547,7 @@ pub(crate) fn ensure_local_daemon_and_notify(
                         pid: s.pid,
                         service: Some("starting".to_string()),
                         why: None,
+                        way_out: None,
                     }
                     .describe(),
                 ),
@@ -585,12 +619,15 @@ pub fn terminate_live_local_daemon_in(
     if !ask_to_end(pid) && is_daemon_pid_alive(pid) {
         return Err(format!("The local daemon (process {pid}) could not be asked to end"));
     }
-    let ending = HomeHolder {
-        pid,
-        service: Some("ending".to_string()),
-        why: None,
-    };
     while is_daemon_pid_alive(pid) {
+        let ending = home_holder(data_dir)
+            .filter(|holder| holder.pid == pid && holder.service.as_deref() == Some("ending"))
+            .unwrap_or_else(|| HomeHolder {
+                pid,
+                service: Some("ending".to_string()),
+                why: None,
+                way_out: None,
+            });
         on_wait(ending.describe());
         std::thread::sleep(Duration::from_millis(100));
     }

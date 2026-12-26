@@ -41,6 +41,12 @@
   gap: 16px;
   align-items: start;
 }
+/* In line with the rest of the card */
+.gv-dest-grid .gv-section-label { padding-inline: 0; }
+/* In one column, what there is stands above the long forms */
+@media (max-width: 680px) {
+  .gv-dest-grid > .gv-first-on-phone { order: -1; }
+}
 
 .gv-dest-stack { display: flex; flex-direction: column; gap: 12px; }
 

@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import type { KeyPlaces } from '@goodvibes/contracts';
+import { onlySaysWhere, partHasLineBreak, partsNotRead, type KeyPlaces } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -14,13 +14,15 @@ import { parseRecipients } from './headers-and-attachments.ts';
 import { sendWithOutlook, type MailLine, type Sending } from './mail-handover.ts';
 import { dropWalks, MAIL_WALKS_DDL, openGap } from './mail-walks.ts';
 import type { OutgoingFile } from './mime.ts';
-import { buildContainedUrl, orLost, pinnedEmailHttpsFetch, type MailRequestInit } from './pinned-transport.ts';
+import { buildContainedUrl, notAMailServer, orLost, pinnedEmailHttpsFetch, type MailRequestInit } from './pinned-transport.ts';
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
 
 export interface EmailSecretStorePort extends KeyPlaces {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
+  /** Also of one whose value can't be read from where it is kept. */
+  has?(key: string): boolean;
   set(key: string, value: string, isFor?: string): void;
   delete(key: string): boolean;
 }
@@ -86,9 +88,7 @@ function assertSafeTenantId(raw: string): string {
 
 export function validateMailHost(raw: string, label: string): string {
   const clean = raw.trim();
-  if (!clean || /[\s/\\@:?#]/.test(clean)) {
-    throw new Error(`Invalid ${label} host: "${raw}"`);
-  }
+  if (!clean || /[\s/\\@:?#]/.test(clean)) throw notAMailServer(clean, label);
   assertSafeServiceBaseUrl(`https://${clean}`, `${label} host`);
   return clean;
 }
@@ -317,7 +317,6 @@ export class EmailAccountRegistry {
 
     if (input.credentials) {
       EmailAccountRegistry.assertSafeCredentialsInput(
-        id,
         input.provider,
         input.credentials,
         validatedTokenEndpoint !== null,
@@ -335,9 +334,7 @@ export class EmailAccountRegistry {
       if ((existing.tokenEndpoint ?? null) !== validatedTokenEndpoint) changed.push('tokenEndpoint');
       if ((existing.tenantId?.trim() || null) !== normalizedTenantId) changed.push('tenantId');
       if (changed.length > 0) {
-        throw new Error(
-          `Refused updating email account "${id}": changing credential-bearing destination (${changed.join(', ')}) requires explicitly re-supplying credentials.`,
-        );
+        throw new Error(`To change ${changed.join(', ')} of "${existing.label}", enter its sign-in again.`);
       }
     }
 
@@ -497,7 +494,6 @@ export class EmailAccountRegistry {
   private static readonly AUTH_PREFIXED_OP_REF_RE = /^([A-Za-z][A-Za-z0-9._-]*\s+)(op:\/\/.*)$/i;
 
   private static assertSafeCredentialsInput(
-    accountId: string,
     provider: EmailAccountProvider,
     credentials: EmailAccountCredentials,
     hasCustomTokenEndpoint: boolean,
@@ -513,30 +509,15 @@ export class EmailAccountRegistry {
     for (const [name, raw] of fields) {
       if (raw === undefined) continue;
       if (/[\r\n\0]/.test(raw)) {
-        throw new Error(`Refused registering email account "${accountId}": credential field "${name}" contains invalid control characters.`);
+        throw new Error(partHasLineBreak(name));
       }
       const trimmed = raw.trim();
-      if (!trimmed) continue;
-      if (EmailAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)) {
-        throw new Error(
-          `Refused registering email account "${accountId}": credential field "${name}" must not reference internal vault or local URIs (secret://, goodvibes://, env:, file:).`,
-        );
-      }
-      if (EmailAccountRegistry.isUnresolvedSecretRef(trimmed)) {
-        const isOpRef =
-          EmailAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed)
-          || EmailAccountRegistry.AUTH_PREFIXED_OP_REF_RE.test(trimmed);
-        if (!isOpRef) {
-          throw new Error(
-            `Refused registering email account "${accountId}": credential field "${name}" contains an unsupported secret reference URI.`,
-          );
-        }
-        if (provider === 'imap-smtp' || hasCustomTokenEndpoint) {
-          throw new Error(
-            `Refused registering email account "${accountId}": external secret references in "${name}" are not permitted for IMAP/SMTP or custom tokenEndpoint accounts.`,
-          );
-        }
-      }
+      if (!trimmed || !EmailAccountRegistry.isUnresolvedSecretRef(trimmed)) continue;
+      // Only 1Password is asked, and only for a sign-in at Google or Microsoft: any other server gets what is typed.
+      const canBeInOnePassword = provider !== 'imap-smtp' && !hasCustomTokenEndpoint;
+      const isInOnePassword = !EmailAccountRegistry.DISALLOWED_INTERNAL_OR_LOCAL_REF_RE.test(trimmed)
+        && (EmailAccountRegistry.ALLOWED_OP_REF_RE.test(trimmed) || EmailAccountRegistry.AUTH_PREFIXED_OP_REF_RE.test(trimmed));
+      if (!canBeInOnePassword || !isInOnePassword) throw new Error(onlySaysWhere(name, canBeInOnePassword));
     }
   }
 
@@ -641,7 +622,7 @@ export class EmailAccountRegistry {
 
   private assertAccountProvider(accountId: string, expectedProvider: EmailAccountProvider): EmailAccountRecord {
     const account = this.getAccount(accountId);
-    if (!account) throw new Error(`Unknown email account: ${accountId}`);
+    if (!account) throw new Error('This mailbox is not connected.');
     if (account.provider !== expectedProvider) {
       throw new Error(
         `Email account "${accountId}" has provider "${account.provider}", expected "${expectedProvider}"`,
@@ -650,21 +631,11 @@ export class EmailAccountRegistry {
     return account;
   }
 
-  private static validateRefreshedOAuthToken(raw: unknown, fieldName: string, accountId: string): string {
-    if (typeof raw !== 'string') {
-      throw new Error(`OAuth token refresh returned non-string ${fieldName} for account "${accountId}"`);
-    }
-    if (/[\r\n\0]/.test(raw)) {
-      throw new Error(`OAuth token refresh returned ${fieldName} with invalid control characters for account "${accountId}"`);
-    }
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      throw new Error(`OAuth token refresh returned empty ${fieldName} for account "${accountId}"`);
-    }
-    if (EmailAccountRegistry.isUnresolvedSecretRef(trimmed)) {
-      throw new Error(`OAuth token refresh returned ${fieldName} containing an unresolved secret reference for account "${accountId}"`);
-    }
-    return trimmed;
+  /** A token as it was sent, or nothing where it can't be one. */
+  private static usableToken(raw: unknown): string | undefined {
+    if (typeof raw !== 'string' || /[\r\n\0]/.test(raw)) return undefined;
+    const token = raw.trim();
+    return token && !EmailAccountRegistry.isUnresolvedSecretRef(token) ? token : undefined;
   }
 
   async readCredentialsStrictAsync(id: string): Promise<{
@@ -731,7 +702,7 @@ export class EmailAccountRegistry {
     }
     const { creds, unresolvedFields } = await this.readOAuthCredentials(accountId);
     if (unresolvedFields.includes('accessToken')) {
-      throw new Error(`Refused OAuth token use for email account "${accountId}": unresolved secret reference for accessToken.`);
+      throw new Error(partsNotRead('this mailbox', ['accessToken']));
     }
     const { accessToken, expiresAt } = creds;
     const canRenew = Boolean(creds.refreshToken && creds.clientId);
@@ -793,7 +764,7 @@ export class EmailAccountRegistry {
   }> {
     const gen = this.accountGen.get(accountId) ?? 0;
     const account = this.getAccount(accountId);
-    if (!account) throw new Error(`Unknown email account: ${accountId}`);
+    if (!account) throw new Error('This mailbox is not connected.');
     const { provider } = account;
     if (provider !== 'gmail-oauth' && provider !== 'msgraph-oauth') {
       throw new Error(`Email account "${accountId}" is not an OAuth account (provider="${provider}")`);
@@ -802,7 +773,7 @@ export class EmailAccountRegistry {
     if ((this.accountGen.get(accountId) ?? 0) !== gen || !this.getAccount(accountId)) {
       throw new Error(`Account "${accountId}" was removed or rotated while reading OAuth credentials`);
     }
-    if (!creds) throw new Error(`No credentials stored for email account "${accountId}"`);
+    if (!creds) throw new SignInOverError('No sign-in is stored for this mailbox. Sign in again with a refresh token and its client ID: they keep it signed in.');
     return { provider, account, creds, unresolvedFields };
   }
 
@@ -814,11 +785,7 @@ export class EmailAccountRegistry {
     const refreshUnresolved = unresolvedFields.filter((f) =>
       f === 'refreshToken' || f === 'clientId' || f === 'clientSecret',
     );
-    if (refreshUnresolved.length > 0) {
-      throw new Error(
-        `Refused OAuth token refresh for email account "${accountId}": unresolved secret reference(s) for ${refreshUnresolved.join(', ')}.`,
-      );
-    }
+    if (refreshUnresolved.length > 0) throw new Error(partsNotRead('this mailbox', refreshUnresolved));
     if (!creds.refreshToken || !creds.clientId) {
       throw new SignInOverError(`The access token of ${SIGN_IN_AT[provider]} for this mailbox has run out. Sign in again with a refresh token and its client ID: they keep it signed in.`);
     }
@@ -862,37 +829,16 @@ export class EmailAccountRegistry {
       throw new Error(`${SIGN_IN_AT[provider]} did not renew the sign-in of this mailbox: HTTP ${resp.status}`);
     }
     const rawPayload: unknown = await readBoundedJsonStrict(resp, 64 * 1024, 'email OAuth refresh');
-    if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
-      throw new Error(`OAuth token refresh returned invalid payload for account "${accountId}"`);
-    }
-    const payload = rawPayload as {
+    const payload = (rawPayload && typeof rawPayload === 'object' ? rawPayload : {}) as {
       access_token?: unknown;
       refresh_token?: unknown;
       expires_in?: unknown;
     };
-    if (payload.access_token === undefined || payload.access_token === null) {
-      throw new Error(`OAuth token refresh returned no access_token for account "${accountId}"`);
-    }
-    const validatedAccessToken = EmailAccountRegistry.validateRefreshedOAuthToken(
-      payload.access_token,
-      'access_token',
-      accountId,
-    );
-    let validatedRefreshToken: string | undefined;
-    if (payload.refresh_token !== undefined && payload.refresh_token !== null) {
-      if (typeof payload.refresh_token !== 'string') {
-        throw new Error(`OAuth token refresh returned non-string refresh_token for account "${accountId}"`);
-      }
-      if (/[\r\n\0]/.test(payload.refresh_token)) {
-        throw new Error(`OAuth token refresh returned refresh_token with invalid control characters for account "${accountId}"`);
-      }
-      const trimmedRefresh = payload.refresh_token.trim();
-      if (trimmedRefresh) {
-        if (EmailAccountRegistry.isUnresolvedSecretRef(trimmedRefresh)) {
-          throw new Error(`OAuth token refresh returned refresh_token containing an unresolved secret reference for account "${accountId}"`);
-        }
-        validatedRefreshToken = trimmedRefresh;
-      }
+    const validatedAccessToken = EmailAccountRegistry.usableToken(payload.access_token);
+    const validatedRefreshToken = EmailAccountRegistry.usableToken(payload.refresh_token);
+    const sendsNoRefreshToken = String(payload.refresh_token ?? '').trim() === '';
+    if (!validatedAccessToken || (!validatedRefreshToken && !sendsNoRefreshToken)) {
+      throw new Error(`${SIGN_IN_AT[provider]} sent no token that can be used when the sign-in of this mailbox was renewed.`);
     }
     const rawExpiresIn = typeof payload.expires_in === 'number'
       ? payload.expires_in

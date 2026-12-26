@@ -285,6 +285,10 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     '  --sse                      The address speaks SSE instead of Streamable HTTP',
     '  --all-projects | --this-project   Who gets its tools; a new server is for this project',
     '',
+    'goodvibes mcp oauth <id> [options]',
+    '  --client-id <ID>           Of an app you registered yourself, when the sign-in service does not let apps register',
+    '  --client-secret            Its secret, if it has one. You are asked for it, or give it with --stdin',
+    '',
     'Examples:',
     '  goodvibes mcp add tickets https://mcp.example.com/mcp --key',
     '  goodvibes mcp add db --secret DB_PASSWORD --env DB_NAME=shop npx -y some-mcp-server',
@@ -304,8 +308,9 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     'Manage encrypted credentials and OAuth device-code sign-in (use --stdin or hidden TTY prompt rather than argv).',
   ].join('\n'),
   secrets: [
-    'goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]]',
+    'goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]|reset [--yes]]',
     'Manage AES-256-GCM encrypted secrets in ~/.goodvibes/v4/secrets.enc.',
+    'reset: when they can\'t be opened any more, start without them. The files with the old ones are kept.',
   ].join('\n'),
   remote: [
     'goodvibes remote [discover|pair] | goodvibes pair — Pair mobile/remote devices via single-use QR code',
@@ -346,7 +351,7 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     '  goodvibes plugin sign --dir <dir> --key <ed25519.pem>',
     '  goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]',
     '  goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>]',
-    '  goodvibes plugin status | reload | panel [<panelId> [actionId]] [--json]',
+    '  goodvibes plugin status | reload [<id>] | unload <id> | panel [<panelId> [actionId]] [--json]',
   ].join('\n'),
 };
 
@@ -364,7 +369,10 @@ const OWN_FLAGS: Readonly<Record<string, Readonly<Record<string, 'value' | 'swit
   pair: { '--origin': 'value' },
   'mcp add': MCP_SERVER_FLAGS,
   'mcp change': MCP_SERVER_FLAGS,
-  'mcp oauth': { '--allow-http': 'switch', '--allow-private-host': 'switch', '--code': 'value', '--state': 'value', '--iss': 'value' },
+  'mcp oauth': {
+    '--allow-http': 'switch', '--allow-private-host': 'switch', '--client-id': 'value', '--client-secret': 'switch',
+    '--code': 'value', '--state': 'value', '--iss': 'value',
+  },
 };
 
 export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, dataDir?: string): ParsedCliArgs {
@@ -1054,7 +1062,7 @@ export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'su
     '  goodvibes service <print|status|check|install|start|stop|restart|refresh|uninstall>',
     '  goodvibes providers|models [list|current|use <m>|discover <p>] | drivers | sessions [list|show|export|resume|import]',
     '  goodvibes ps|fleet [list|inspect|stop|clean|wait] [-w|--wide|--flat|--sort <k>|-q|--all]',
-    '  goodvibes modules | secrets [list|set [--stdin]|delete] | config | work [list|show|create]',
+    '  goodvibes modules | secrets [list|set [--stdin]|delete|reset] | config | work [list|show|create]',
     '  goodvibes remote [discover|pair] | pair | relay serve [--port 4880] | support-bundle [export [path]|inspect <path>] | open goodvibes://...',
     '  goodvibes db check|restore                                         Say whether this version can read the data | put it back as before the last update',
     '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] Repair a damaged database while GoodVibes is stopped',

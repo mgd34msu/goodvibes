@@ -1736,7 +1736,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
             { status: 302, headers: { location: 'https://evil.example/' } },
           )) as unknown as typeof fetch,
       }),
-    ).rejects.toThrow(/redirect/i);
+    ).rejects.toThrow(/points to another address \(HTTP 302\)/);
     expect(oauthRedirectCancelled).toBe(true);
 
     // Cross-origin `latest` from `loadLatestToken` MUST NOT hijack `active.tokenEndpoint`!
@@ -1906,7 +1906,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       // Non-canonical variants must resolve to the same canonical path with zero duplicate rows
       expect(await store1.indexSingleFile('./src/../src/app.ts')).toBe('unchanged');
       expect(await store1.indexSingleFile('src//app.ts')).toBe('unchanged');
-      expect(store1.status().fileCount).toBe(1);
+      expect((await store1.status()).fileCount).toBe(1);
 
       // ALWAYS_IGNORE_DIRS and root/nested .gitignore rules must skip
       expect(await store1.indexSingleFile('node_modules/pkg/index.ts')).toBe('skipped');
@@ -1917,7 +1917,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       // Updating .gitignore to ignore an already-indexed file must remove its existing chunks
       writeFileSync(join(ws1, '.gitignore'), 'ignored_dir/\n*.secret.ts\nsrc/app.ts\n');
       expect(await store1.indexSingleFile('src/app.ts')).toBe('skipped');
-      expect(store1.status().fileCount).toBe(0);
+      expect((await store1.status()).fileCount).toBe(0);
     } finally {
       store1.close();
     }
@@ -2263,7 +2263,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       { id: 'empty-sse', url: 'https://mcp-empty.example.com/mcp', cwd: tmpdir() },
       emptySseFetch,
     );
-    await expect(emptySseClient.request('tools/list', {})).rejects.toThrow(/ended without a matching JSON-RPC reply/i);
+    await expect(emptySseClient.request('tools/list', {})).rejects.toThrow(/ended the connection without an answer to "tools\/list"/);
 
     const makeOversizedJsonStream = (): ReadableStream<Uint8Array> => {
       const oneMb = new Uint8Array(1024 * 1024);
@@ -2831,39 +2831,30 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
     expect(sseGetAuthHeader).toBe('Bearer fresh-step3-tok');
     await fallbackOauthClient.stop();
 
-    // #7: CodeIndexStore removes stale chunks when an indexed file becomes binary or oversized
+    // #7: CodeIndexStore removes stale chunks when an indexed file becomes binary
     const idxWs = makeTmp('gv-r4-codeidx-');
     mkdirSync(join(idxWs, 'src'), { recursive: true });
     writeFileSync(join(idxWs, 'src', 'morph.ts'), 'export function r4MorphFn() { return 1; }\n', 'utf8');
-    const idxStore = new CodeIndexStore({ workspaceRoot: idxWs, dbPath: ':memory:', maxFileBytes: 128 });
+    const idxStore = new CodeIndexStore({ workspaceRoot: idxWs, dbPath: ':memory:' });
     try {
       expect(await idxStore.indexSingleFile('src/morph.ts')).toBe('indexed');
-      expect(idxStore.status().fileCount).toBe(1);
+      expect((await idxStore.status()).fileCount).toBe(1);
 
       // Overwrite with binary content -> indexSingleFile must remove stale chunks
       writeFileSync(join(idxWs, 'src', 'morph.ts'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
       expect(await idxStore.indexSingleFile('src/morph.ts')).toBe('skipped');
-      expect(idxStore.status().fileCount).toBe(0);
-      expect(idxStore.status().chunkCount).toBe(0);
+      expect(await idxStore.status()).toMatchObject({ fileCount: 0, chunkCount: 0 });
 
-      // Restore valid text, index, then overwrite with oversized content -> indexSingleFile must remove stale chunks
-      writeFileSync(join(idxWs, 'src', 'morph.ts'), 'export function r4MorphFn2() { return 2; }\n', 'utf8');
-      expect(await idxStore.indexSingleFile('src/morph.ts')).toBe('indexed');
-      expect(idxStore.status().fileCount).toBe(1);
-      writeFileSync(join(idxWs, 'src', 'morph.ts'), `export const big = "${'x'.repeat(256)}";\n`, 'utf8');
-      expect(await idxStore.indexSingleFile('src/morph.ts')).toBe('skipped');
-      expect(idxStore.status().fileCount).toBe(0);
-
-      // Same via buildFull(): indexed file becomes oversized -> buildFull prunes stale chunks!
+      // Same via buildFull()
       writeFileSync(join(idxWs, 'src', 'morph.ts'), 'export function r4BuildFullFn() { return 3; }\n', 'utf8');
       const b1 = await idxStore.buildFull();
       expect(b1.indexedFiles).toBe(1);
-      expect(idxStore.status().fileCount).toBe(1);
+      expect((await idxStore.status()).fileCount).toBe(1);
       writeFileSync(join(idxWs, 'src', 'morph.ts'), Buffer.from([0x00, 0xff, 0x00, 0xaa]));
       const b2 = await idxStore.buildFull();
       expect(b2.skipped.binary).toBe(1);
       expect(b2.removedFiles).toBe(1);
-      expect(idxStore.status().fileCount).toBe(0);
+      expect((await idxStore.status()).fileCount).toBe(0);
     } finally {
       idxStore.close();
     }

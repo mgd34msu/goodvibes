@@ -46,6 +46,7 @@ import {
   type PreviewTunnelClientHandle,
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
+import { useOtherMachines } from '../lib/machines.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
@@ -54,6 +55,7 @@ import { CommitBox } from './CommitBox.tsx';
 import { DiffFileCard } from './DiffFileCard.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
 import { ListEnd } from './ListEnd.tsx';
+import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { FramedPreview, RelayedPreview } from './PreviewPage.tsx';
@@ -158,6 +160,7 @@ export function InspectorPanels(props: {
   const [delegateTargetNodeId, setDelegateTargetNodeId] = useState('');
   const [delegateRequiredCaps, setDelegateRequiredCaps] = useState('');
   const [delegateFallbackLocal, setDelegateFallbackLocal] = useState(true);
+  const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, activeTab === 'fleet');
   const [spawningDelegate, setSpawningDelegate] = useState(false);
   const spawningDelegateRef = useRef(false);
   const [confirmStopFleetNode, setConfirmStopFleetNode] = useState<{ readonly nodeId: string; readonly label: string } | null>(null);
@@ -799,7 +802,7 @@ export function InspectorPanels(props: {
                       <div className="gv-row" style={{ gap: 4 }}>
                         {node.hostNodeId && (
                           <span className="gv-pill" data-remote-node={node.hostNodeId}>
-                            on {node.hostNodeId}
+                            on {otherMachines.nameOf(node.hostNodeId)}
                           </span>
                         )}
                         <span className="gv-pill">{stateWords(fleetNodeStatus(state, node))}</span>
@@ -966,54 +969,53 @@ export function InspectorPanels(props: {
             )}
 
             <div className="gv-card">
-              <strong>Spawn Parallel Subagent</strong>
+              <strong>New Agent Beside This Chat</strong>
               <input
                 className="gv-input"
-                placeholder="Subagent task title..."
+                placeholder="Title of its task"
                 value={delegateTitle}
                 onChange={(e) => setDelegateTitle(e.target.value)}
               />
               <textarea
                 className="gv-input"
                 rows={3}
-                placeholder="Prompt for child subagent..."
+                placeholder="What it is to do"
                 value={delegatePrompt}
                 onChange={(e) => setDelegatePrompt(e.target.value)}
               />
-              <div className="gv-row-wrap" style={{ gap: 6 }} data-testid="delegate-cluster-placement">
-                <input
-                  className="gv-input gv-mono"
-                  style={{ flex: 1, minWidth: 120 }}
-                  aria-label="Target cluster node ID"
-                  placeholder="Target Node ID (optional)"
-                  value={delegateTargetNodeId}
-                  onChange={(e) => setDelegateTargetNodeId(e.target.value)}
-                />
-                <input
-                  className="gv-input"
-                  style={{ flex: 1, minWidth: 140 }}
-                  aria-label="Required cluster capabilities"
-                  placeholder="Capabilities (comma-separated)"
-                  value={delegateRequiredCaps}
-                  onChange={(e) => setDelegateRequiredCaps(e.target.value)}
-                />
-                <label className="gv-check-label" style={{ fontSize: 11 }}>
+              <MachinesLine {...otherMachines} />
+              {otherMachines.machines.length > 0 && (
+                <div className="gv-row-wrap" style={{ gap: 6 }} data-testid="delegate-cluster-placement">
+                  <MachineChoice label="Machine of the new agent" machines={otherMachines.machines} value={delegateTargetNodeId} onChange={setDelegateTargetNodeId} />
                   <input
-                    type="checkbox"
-                    aria-label="Fallback local if remote node unavailable"
-                    checked={delegateFallbackLocal}
-                    onChange={(e) => setDelegateFallbackLocal(e.target.checked)}
+                    className="gv-input"
+                    style={{ flex: '1 1 210px', minWidth: 0 }}
+                    aria-label="What its machine needs"
+                    placeholder="What it needs, such as gpu"
+                    value={delegateRequiredCaps}
+                    onChange={(e) => setDelegateRequiredCaps(e.target.value)}
                   />
-                  Fallback local
-                </label>
-              </div>
+                  {(delegateTargetNodeId || delegateRequiredCaps.trim()) && (
+                    <label className="gv-check-label" style={{ fontSize: 11 }}>
+                      <input
+                        type="checkbox"
+                        aria-label="The new agent runs here if no such machine is free"
+                        checked={delegateFallbackLocal}
+                        onChange={(e) => setDelegateFallbackLocal(e.target.checked)}
+                      />
+                      Runs here if no such machine is free
+                    </label>
+                  )}
+                </div>
+              )}
               <div className="gv-row-between">
                 <select
                   className="gv-select"
+                  aria-label="Program of the new agent"
                   value={delegateDriver}
                   onChange={(e) => setDelegateDriver(e.target.value as DriverId)}
                 >
-                  {DRIVER_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
+                  {DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>)}
                 </select>
                 <button
                   type="button"
@@ -1023,15 +1025,13 @@ export function InspectorPanels(props: {
                     if (!activeProjectId || spawningDelegateRef.current) return;
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
-                    const trimmedNodeId = delegateTargetNodeId.trim();
                     const parsedCaps = delegateRequiredCaps
                       .split(',')
                       .map((c) => c.trim())
                       .filter((c) => c.length > 0);
-                    const hasPlacement = trimmedNodeId.length > 0 || parsedCaps.length > 0 || !delegateFallbackLocal;
-                    const placement = hasPlacement
+                    const placement = otherMachines.machines.length > 0 && (delegateTargetNodeId || parsedCaps.length > 0)
                       ? {
-                          ...(trimmedNodeId ? { nodeId: trimmedNodeId } : {}),
+                          ...(delegateTargetNodeId ? { nodeId: delegateTargetNodeId } : {}),
                           ...(parsedCaps.length > 0 ? { requiredCapabilities: parsedCaps } : {}),
                           fallbackLocal: delegateFallbackLocal,
                         }
@@ -1040,13 +1040,12 @@ export function InspectorPanels(props: {
                     setSpawningDelegate(true);
                     const emptied = emptiedSince();
                     try {
-                      await reqClient.call('delegate.spawn', {
+                      const { whyHere } = await reqClient.call<{ whyHere?: string }>('delegate.spawn', {
                         projectId: activeProjectId,
                         parentSessionId: activeSessionId,
                         title: delegateTitle.trim(),
                         prompt: delegatePrompt.trim(),
                         driverId: delegateDriver,
-                        ...(trimmedNodeId ? { targetNodeId: trimmedNodeId } : {}),
                         ...(placement ? { placement } : {}),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -1055,7 +1054,7 @@ export function InspectorPanels(props: {
                       setDelegateTargetNodeId(emptied(delegateTargetNodeId));
                       setDelegateRequiredCaps(emptied(delegateRequiredCaps));
                       setDelegateFallbackLocal((now) => now || now === delegateFallbackLocal);
-                      onNotify('Subagent spawned in Fleet', 'success');
+                      onNotify(whyHere ?? 'The new agent has started', 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(err instanceof Error ? err.message : String(err), 'error');
@@ -1067,7 +1066,7 @@ export function InspectorPanels(props: {
                     }
                   }}
                 >
-                  {spawningDelegate ? 'Spawning…' : 'Spawn Subagent'}
+                  {spawningDelegate ? 'Starting…' : 'Start Agent'}
                 </button>
               </div>
             </div>
@@ -1285,9 +1284,9 @@ export function InspectorPanels(props: {
                 <strong>Checkpoints of This Chat ({checkpoints.length})</strong>
                 {checkpoints.map((cp) => (
                   <div key={cp.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
-                    <span className="gv-row-wrap" style={{ gap: 4 }}>
-                      <span>{cp.label} · <code>{cp.commitSha.slice(0, 8)}</code></span>
-                      {cp.repoPath && <span className="gv-pill gv-mono">{cp.repoPath}</span>}
+                    <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                      {cp.label} · {new Date(cp.createdAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} · <code>{cp.commitSha.slice(0, 8)}</code>
+                      {cp.repoPath && <div className="gv-muted gv-mono">{cp.repoPath}</div>}
                     </span>
                     <button
                       type="button"

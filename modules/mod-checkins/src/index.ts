@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { chatsOf, defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 
 export interface CheckinStoreOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
@@ -23,11 +23,14 @@ const MAX_CHECKIN_NOTE_CHARS = 16_384;
 export class CheckinStore {
   /** Called when a check-in comes or goes. */
   onListChanged: (() => void) | undefined;
+  /** Which chats may use the check-ins. */
+  readonly chats: ReturnType<typeof chatsOf>;
 
   constructor(
     private readonly db: Database,
-    private readonly options?: CheckinStoreOptions,
+    options?: CheckinStoreOptions,
   ) {
+    this.chats = chatsOf({ ...options, isKnownSession: options?.isKnownSession ?? ((id) => this.isKnownInDb(id)) }, 'your check-ins');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS mod_checkins (
         id TEXT PRIMARY KEY,
@@ -39,7 +42,7 @@ export class CheckinStore {
     `);
   }
 
-  hasSessionsTable(): boolean {
+  private hasSessionsTable(): boolean {
     try {
       const row = this.db.query<{ name: string }, []>(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1",
@@ -50,48 +53,15 @@ export class CheckinStore {
     }
   }
 
-  hasSessionVerifier(): boolean {
-    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
-  }
-
-  isVerifiedSession(sessionId: string): boolean {
-    if (this.options?.isKnownSession) {
-      return Boolean(this.options.isKnownSession(sessionId));
-    }
-    if (this.hasSessionsTable()) {
-      try {
-        const row = this.db.query<{ status: string }, [string]>(
-          'SELECT status FROM sessions WHERE id = ?',
-        ).get(sessionId);
-        return row !== null && row.status !== 'closed';
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
-
-  private assertWritable(sessionId?: string): void {
-    const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-    if (sessionId !== undefined && !normalized) {
-      throw new Error('sessionId cannot be empty or whitespace-only.');
-    }
-    const callerSessionId = this.options?.resolveCallerSessionId?.()?.trim() || undefined;
-    if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-      throw new Error(`Refused check-in write: sessionId "${normalized}" does not match caller session "${callerSessionId}".`);
-    }
-    const effectiveSessionId = normalized ?? callerSessionId;
-    if (effectiveSessionId) {
-      if (this.options?.isNonOwnerSession?.(effectiveSessionId)) {
-        throw new Error(`Refused check-in write from non-owner session "${effectiveSessionId}" (prompt-injection protection).`);
-      }
-      if (this.hasSessionVerifier() && !this.isVerifiedSession(effectiveSessionId)) {
-        throw new Error(`Refused check-in write: unknown or closed sessionId "${effectiveSessionId}".`);
-      }
-      return;
-    }
-    if (this.options?.isNonOwnerSession?.('')) {
-      throw new Error('Refused check-in write without sessionId: non-owner / fail-closed session policy active.');
+  private isKnownInDb(sessionId: string): boolean {
+    if (!this.hasSessionsTable()) return true;
+    try {
+      const row = this.db.query<{ status: string }, [string]>(
+        'SELECT status FROM sessions WHERE id = ?',
+      ).get(sessionId);
+      return row !== null && row.status !== 'closed';
+    } catch {
+      return false;
     }
   }
 
@@ -101,7 +71,7 @@ export class CheckinStore {
     readonly note: string;
     readonly sessionId?: string | undefined;
   }): CheckinRecord {
-    this.assertWritable(input.sessionId);
+    this.chats.ofCall(input.sessionId);
     const note = input.note.trim();
     if (!note) throw new Error('Check-in note cannot be empty');
     if (note.length > MAX_CHECKIN_NOTE_CHARS) {
@@ -143,7 +113,7 @@ export class CheckinStore {
   }
 
   delete(id: string, sessionId?: string): boolean {
-    this.assertWritable(sessionId);
+    this.chats.ofCall(sessionId);
     const isDeleted = this.db.query('DELETE FROM mod_checkins WHERE id = ?').run(id).changes > 0;
     if (isDeleted) this.onListChanged?.();
     return isDeleted;
@@ -184,29 +154,7 @@ export function createCheckinsModule(
         }
         return activeStore;
       };
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const normalized = sessionId !== undefined ? sessionId.trim() : undefined;
-        if (sessionId !== undefined && !normalized) {
-          throw new Error('sessionId cannot be empty or whitespace-only.');
-        }
-        const callerSessionId = options?.resolveCallerSessionId?.()?.trim() || undefined;
-        if (callerSessionId !== undefined && normalized !== undefined && normalized !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${normalized}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = normalized ?? callerSessionId;
-        if (options?.isNonOwnerSession?.(effectiveSessionId ?? '')) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session "${effectiveSessionId ?? '(unattributed)'}" cannot access private owner check-ins.`,
-          );
-        }
-        const active = assertActive();
-        if (effectiveSessionId && active.hasSessionVerifier() && !active.isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const { chats } = activeStore;
       ctx.registerRpc({
         method: 'checkins.record',
         riskClass: 'admin',
@@ -218,7 +166,7 @@ export function createCheckinsModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('checkins.record', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return assertActive().record({ ...p, ...(sessionId !== undefined ? { sessionId } : {}) });
         },
       });
@@ -231,7 +179,7 @@ export function createCheckinsModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
         handler: async (p) => {
-          assertOwnerSession('checkins.list', p?.sessionId);
+          chats.ofCall(p?.sessionId);
           return { checkins: assertActive().list(p?.limit ?? 50) };
         },
       });
@@ -244,7 +192,7 @@ export function createCheckinsModule(
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {
-          const sessionId = assertOwnerSession('checkins.delete', p.sessionId);
+          const sessionId = chats.ofCall(p.sessionId);
           return { deleted: assertActive().delete(p.id, sessionId) };
         },
       });

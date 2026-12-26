@@ -5,9 +5,9 @@ import type { ClientRoute } from './routes.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 import {
   decodeIncomingWirePayload,
-  PendingChunkStream,
   reassembleIncomingWsMessage,
   type ClientTransportContext,
+  type PendingMessages,
 } from './ws-framing.ts';
 
 /** The pauses between two tries double. A network that lets no socket through is asked once a minute in the end. */
@@ -65,7 +65,7 @@ function socketRoutes(ctx: ClientTransportContext): readonly ClientRoute[] {
  */
 function takeOver(ctx: ClientTransportContext, ws: WebSocket, route: ClientRoute, stream: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
-    const chunks = new PendingChunkStream();
+    const pending: PendingMessages = new Map();
     let settled = false;
     const finish = (taken: boolean): void => {
       settled = true;
@@ -94,7 +94,7 @@ function takeOver(ctx: ClientTransportContext, ws: WebSocket, route: ClientRoute
     ws.addEventListener('message', (ev) => {
       if (settled || typeof ev.data !== 'string') return;
       try {
-        const frame = reassembleIncomingWsMessage(chunks, ev.data);
+        const frame = reassembleIncomingWsMessage(pending, ev.data);
         if (!frame || typeof frame !== 'object') return;
         take(decodeIncomingWirePayload(ctx.options.compact, frame) as WsServerFrame);
       } catch {

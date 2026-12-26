@@ -1,7 +1,8 @@
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { shortTitle } from '@goodvibes/contracts';
 import { PLUGIN_HOOK_STAGES, type PluginHookStage } from '@goodvibes/plugin-sdk';
-import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
+import { doInSteps, safeRegexOrWhy, type SafeRegex } from '@goodvibes/sandbox';
 import {
   createBundleCapabilityGuard,
   listInstalledBundles,
@@ -17,11 +18,14 @@ import {
   ALL_REFUSED_BY_POLICY,
   filesNotRead,
   FOLDER_ELSEWHERE,
+  isNamed,
+  isSomethingElse,
   notTrusted,
+  oldOneRuns,
   REFUSED_BY_POLICY,
   UNLOADED,
 } from './not-running.ts';
-import { nearForms, pathFits } from './rule-paths.ts';
+import { nearForms, pathFits, someFits, type FitSteps } from './rule-paths.ts';
 import { isBundleAllowedByPolicy, normalizeAllowedPluginsSet } from './status-mappers.ts';
 import {
   capturePluginDirectorySnapshot,
@@ -125,9 +129,6 @@ export function matchesPluginHookPattern(pattern: string, stage: string, target:
   return false;
 }
 
-const MAX_HOOK_PREDICATE_REGEX_LEN = 256;
-const MAX_HOOK_PREDICATE_GLOB_LEN = 1024;
-
 function trustTierRank(tier: PluginTrustTier): number {
   switch (tier) {
     case 'trusted':
@@ -167,19 +168,24 @@ export function isBundlePrivilegeDowngraded(
   );
 }
 
-function compileSafePredicateRegex(source: string, flags?: string): SafeRegex | null {
-  if (!source || source.length > MAX_HOOK_PREDICATE_REGEX_LEN) return null;
-  const safeFlags = typeof flags === 'string' ? flags.replace(/[^imsgu]/g, '') : '';
-  try {
-    return compileSafeRegex(source, {
-      ignoreCase: safeFlags.includes('i'),
-      multiline: safeFlags.includes('m'),
-      dotAll: safeFlags.includes('s'),
-      label: 'Hook predicate regex',
-    });
-  } catch {
-    return null;
-  }
+interface PatternOfHook {
+  readonly source: string;
+  readonly flags: string;
+}
+
+/** Of one that can't be used, why. */
+function compiledOrWhy({ source, flags }: PatternOfHook): SafeRegex | string {
+  return safeRegexOrWhy(source, { ignoreCase: flags.includes('i'), multiline: flags.includes('m'), dotAll: flags.includes('s') });
+}
+
+function compiledOrNull(pattern: PatternOfHook): SafeRegex | null {
+  const compiled = compiledOrWhy(pattern);
+  return typeof compiled === 'string' ? null : compiled;
+}
+
+/** `{ "regex": …, "flags": … }` in a condition. */
+function regexObject({ regex, flags }: Readonly<Record<string, unknown>>): PatternOfHook | null {
+  return typeof regex === 'string' ? { source: regex, flags: typeof flags === 'string' ? flags : '' } : null;
 }
 
 const REGEX_META_RE = /[\\^$*+?()[\]{}|.]/;
@@ -212,7 +218,8 @@ function hasUnescapedSlashOutsideCharClass(source: string): boolean {
   return false;
 }
 
-function parseRegexLiteral(pattern: string, explicitRegexContext = false): SafeRegex | null {
+/** A text that is written as `/pattern/flags`. */
+function regexLiteral(pattern: string, explicitRegexContext = false): PatternOfHook | null {
   if (pattern.length < 3 || !pattern.startsWith('/')) return null;
   const lastSlash = pattern.lastIndexOf('/');
   if (lastSlash <= 1) return null;
@@ -228,12 +235,19 @@ function parseRegexLiteral(pattern: string, explicitRegexContext = false): SafeR
     if (flags.includes('s') && !source.includes('.')) return null;
     if (flags.length === 0 && !REGEX_META_RE.test(source)) return null;
   }
-  return compileSafePredicateRegex(source, flags);
+  return { source, flags };
 }
 
-function matchGlobPattern(pattern: string, value: string): boolean {
+function parseRegexLiteral(pattern: string, explicitRegexContext?: boolean): SafeRegex | null {
+  const literal = regexLiteral(pattern, explicitRegexContext);
+  return literal && compiledOrNull(literal);
+}
+
+/** Comparing so many characters takes less than a millisecond. */
+const COMPARISONS_PER_STEP = 65_536;
+
+function* matchGlobPattern(pattern: string, value: string): FitSteps {
   const normPat = pattern.replaceAll('\\', '/');
-  if (normPat.length > MAX_HOOK_PREDICATE_GLOB_LEN) return false;
   const normVal = value.replaceAll('\\', '/');
   if (normPat === '*' || normPat === '**') return true;
   if (!normPat.includes('*') && !normPat.includes('?')) {
@@ -241,15 +255,17 @@ function matchGlobPattern(pattern: string, value: string): boolean {
   }
   const p = normPat.replace(/\*+/g, '*');
   if (p === '*') return true;
-  // Guaranteed linear-time two-pointer wildcard matcher for '*' and '?'
-  // (zero native RegExp / zero exponential backtracking).
+  // Two pointers and no backtracking further than the last '*'.
   let pi = 0;
   let vi = 0;
   let starPi = -1;
   let starVi = 0;
   const pLen = p.length;
   const vLen = normVal.length;
+  let compared = 0;
   while (vi < vLen) {
+    compared += 1;
+    if (compared % COMPARISONS_PER_STEP === 0) yield;
     if (pi < pLen && (p[pi] === '?' || p[pi] === normVal[vi])) {
       pi += 1;
       vi += 1;
@@ -276,9 +292,9 @@ interface MatchSingleValueOptions {
   readonly explicitRegexContext?: boolean | undefined;
 }
 
-function matchSingleValue(actual: unknown, expected: unknown, opts?: MatchSingleValueOptions): boolean {
+function* matchSingleValue(actual: unknown, expected: unknown, opts?: MatchSingleValueOptions): FitSteps {
   if (Array.isArray(expected)) {
-    return expected.some((item) => matchSingleValue(actual, item, opts));
+    return yield* someFits(expected, (item) => matchSingleValue(actual, item, opts));
   }
   if (typeof expected === 'string') {
     const actualStr = typeof actual === 'string'
@@ -288,11 +304,11 @@ function matchSingleValue(actual: unknown, expected: unknown, opts?: MatchSingle
         : undefined;
     if (actualStr === undefined) return false;
     if (opts?.allowRegexLiteral !== false) {
-      const regexLit = parseRegexLiteral(expected, opts?.explicitRegexContext === true);
-      if (regexLit) return regexLit.test(actualStr);
+      const regexLit = parseRegexLiteral(expected, opts?.explicitRegexContext);
+      if (regexLit) return yield* regexLit.testSteps(actualStr);
     }
     if (expected.includes('*') || expected.includes('?')) {
-      return matchGlobPattern(expected, actualStr);
+      return yield* matchGlobPattern(expected, actualStr);
     }
     return actualStr === expected;
   }
@@ -301,15 +317,13 @@ function matchSingleValue(actual: unknown, expected: unknown, opts?: MatchSingle
   }
   if (expected && typeof expected === 'object') {
     const expObj = expected as Record<string, unknown>;
-    if (typeof expObj['regex'] === 'string') {
-      const re = compileSafePredicateRegex(
-        expObj['regex'],
-        typeof expObj['flags'] === 'string' ? expObj['flags'] : undefined,
-      );
-      return re !== null && typeof actual === 'string' && re.test(actual);
+    const asRegex = regexObject(expObj);
+    if (asRegex) {
+      const re = compiledOrNull(asRegex);
+      return re !== null && typeof actual === 'string' && (yield* re.testSteps(actual));
     }
     if (typeof expObj['glob'] === 'string') {
-      return typeof actual === 'string' && matchGlobPattern(expObj['glob'], actual);
+      return typeof actual === 'string' && (yield* matchGlobPattern(expObj['glob'], actual));
     }
     if (typeof expObj['includes'] === 'string') {
       return typeof actual === 'string' && actual.includes(expObj['includes']);
@@ -318,13 +332,13 @@ function matchSingleValue(actual: unknown, expected: unknown, opts?: MatchSingle
       return actual === expObj['equals'];
     }
     if (Object.hasOwn(expObj, 'not')) {
-      return !matchSingleValue(actual, expObj['not'], opts);
+      return !(yield* matchSingleValue(actual, expObj['not'], opts));
     }
     if (actual && typeof actual === 'object' && !Array.isArray(actual)) {
       const actualObj = actual as Record<string, unknown>;
       for (const [k, v] of Object.entries(expObj)) {
         if (FORBIDDEN_JSON_KEYS.has(k)) continue;
-        if (!matchSingleValue(actualObj[k], v)) return false;
+        if (!(yield* matchSingleValue(actualObj[k], v))) return false;
       }
       return true;
     }
@@ -345,6 +359,8 @@ function readDotPath(obj: Readonly<Record<string, unknown>>, dotPath: string): u
 
 const PATH_FIELDS = ['path', 'filePath', 'file_path', 'targetPath', 'target_path'] as const;
 const PATH_FIELD_SET: ReadonlySet<string> = new Set(PATH_FIELDS);
+/** With these a condition is about every path an event names. */
+const PATH_KEYS: ReadonlySet<string> = new Set(['path', 'paths', 'filePath', 'targetPath']);
 
 /** "Anything but": it is about the files of a call, not about the folder the call happens in. */
 const isAllBut = (expected: unknown): boolean =>
@@ -400,15 +416,32 @@ function collectPayloadCommands(payload: Readonly<Record<string, unknown>>): str
  * All keys in `match` use AND semantics; array values within a key use OR semantics.
  * Supports tool names, paths (glob/exact/regex), commands, regex patterns, and arbitrary event properties.
  * `attachedFolders` gives the folders the session has besides its own; a path of a rule counts from each.
+ * Everything else goes on while it looks through a long text. Stopped in between, it says that it doesn't match.
  */
-export function matchesHookPackPredicate(
+export async function matchesHookPackPredicate(
   match: Readonly<Record<string, unknown>> | undefined,
   payload: Readonly<Record<string, unknown>>,
   stage: PluginHookStage,
   target: string,
   attachedFolders?: () => readonly string[],
-): boolean {
+  stop?: AbortSignal,
+): Promise<boolean> {
   if (!match) return true;
+  try {
+    return await doInSteps(predicateSteps(match, payload, stage, target, attachedFolders), stop);
+  } catch (err) {
+    if (stop?.aborted) return false;
+    throw err;
+  }
+}
+
+function* predicateSteps(
+  match: Readonly<Record<string, unknown>>,
+  payload: Readonly<Record<string, unknown>>,
+  stage: PluginHookStage,
+  target: string,
+  attachedFolders?: () => readonly string[],
+): FitSteps {
   const entries = Object.entries(match).filter(([k]) => !FORBIDDEN_JSON_KEYS.has(k));
   if (entries.length === 0) return true;
   let knownFolders: readonly string[] | undefined;
@@ -416,12 +449,12 @@ export function matchesHookPackPredicate(
     const own = payload['cwd'] ?? payload['workspaceRoot'];
     return (knownFolders ??= typeof own === 'string' && own.trim() ? [own.trim(), ...(attachedFolders?.() ?? [])] : []);
   };
-  const fitsPath = (path: string, expected: unknown): boolean =>
+  const fitsPath = (path: string, expected: unknown): FitSteps =>
     pathFits(path, expected, folders(), (value, wanted) => matchSingleValue(value, wanted, { allowRegexLiteral: false }));
 
   for (const [key, expected] of entries) {
     if (key === 'stage' || key === 'stages') {
-      if (!matchSingleValue(stage, expected)) return false;
+      if (!(yield* matchSingleValue(stage, expected))) return false;
       continue;
     }
     if (key === 'tool' || key === 'toolName' || key === 'tools') {
@@ -431,18 +464,15 @@ export function matchesHookPackPredicate(
         : typeof payload['toolName'] === 'string' && payload['toolName'].trim()
           ? payload['toolName'].trim()
           : '';
-      if (!matchSingleValue(toolCandidate, expected)) return false;
+      if (!(yield* matchSingleValue(toolCandidate, expected))) return false;
       continue;
     }
-    if (key === 'path' || key === 'paths' || key === 'filePath' || key === 'targetPath') {
-      if (!collectPayloadPaths(payload, !isAllBut(expected)).some((p) => fitsPath(p, expected))) return false;
+    if (PATH_KEYS.has(key)) {
+      if (!(yield* someFits(collectPayloadPaths(payload, !isAllBut(expected)), (p) => fitsPath(p, expected)))) return false;
       continue;
     }
     if (key === 'command' || key === 'commands') {
-      const commands = collectPayloadCommands(payload);
-      if (commands.length === 0 || !commands.some((c) => matchSingleValue(c, expected))) {
-        return false;
-      }
+      if (!(yield* someFits(collectPayloadCommands(payload), (c) => matchSingleValue(c, expected)))) return false;
       continue;
     }
     if (key === 'regex' || key === 'pattern') {
@@ -463,9 +493,7 @@ export function matchesHookPackPredicate(
       const matcher = typeof expected === 'string' && parseRegexLiteral(expected, true) === null
         ? { regex: expected }
         : expected;
-      if (!candidates.some((c) => matchSingleValue(c, matcher, { explicitRegexContext: true }))) {
-        return false;
-      }
+      if (!(yield* someFits(candidates, (c) => matchSingleValue(c, matcher, { explicitRegexContext: true })))) return false;
       continue;
     }
 
@@ -485,13 +513,63 @@ export function matchesHookPackPredicate(
       }
     }
     const isPath = PATH_FIELD_SET.has(key.slice(key.lastIndexOf('.') + 1));
-    const fits = (value: unknown): boolean => {
-      if (!isPath || typeof value !== 'string') return matchSingleValue(value, expected);
-      return fitsPath(value, expected) || (!isAllBut(expected) && matchSingleValue(value, expected));
+    const fits = function* (value: unknown): FitSteps {
+      if (!isPath || typeof value !== 'string') return yield* matchSingleValue(value, expected);
+      return (yield* fitsPath(value, expected)) || (!isAllBut(expected) && (yield* matchSingleValue(value, expected)));
     };
-    if (!(Array.isArray(actual) ? actual.some(fits) : fits(actual))) return false;
+    if (!(yield* Array.isArray(actual) ? someFits(actual, fits) : fits(actual))) return false;
   }
   return true;
+}
+
+function* unusable(pattern: PatternOfHook | null, written: string): Generator<string, void> {
+  const compiled = pattern && compiledOrWhy(pattern);
+  if (typeof compiled === 'string') yield `the pattern "${shortTitle(written, 80)}": ${compiled}.`;
+}
+
+/** The patterns in what is expected of a value that can't be used. It goes through it as `matchSingleValue` does. */
+function* unusableIn(expected: unknown, opts?: MatchSingleValueOptions): Generator<string, void> {
+  if (Array.isArray(expected)) {
+    for (const item of expected) yield* unusableIn(item, opts);
+    return;
+  }
+  if (typeof expected === 'string') {
+    if (opts?.allowRegexLiteral !== false) yield* unusable(regexLiteral(expected, opts?.explicitRegexContext), expected);
+    return;
+  }
+  if (!expected || typeof expected !== 'object') return;
+  const rule = expected as Readonly<Record<string, unknown>>;
+  const asRegex = regexObject(rule);
+  if (asRegex) yield* unusable(asRegex, asRegex.source);
+  else if (typeof rule['glob'] !== 'string' && typeof rule['includes'] !== 'string' && !Object.hasOwn(rule, 'equals')) {
+    if (Object.hasOwn(rule, 'not')) yield* unusableIn(rule['not'], opts);
+    else for (const value of Object.values(rule)) yield* unusableIn(value);
+  }
+}
+
+function* unusablePatterns(match: Readonly<Record<string, unknown>>): Generator<string, void> {
+  for (const [key, expected] of Object.entries(match)) {
+    if (key === 'regex' || key === 'pattern') {
+      yield* unusableIn(typeof expected === 'string' && !regexLiteral(expected, true) ? { regex: expected } : expected, { explicitRegexContext: true });
+    } else yield* unusableIn(expected, { allowRegexLiteral: !PATH_KEYS.has(key) && !PATH_FIELD_SET.has(key.slice(key.lastIndexOf('.') + 1)) });
+  }
+}
+
+const unusableByMatch = new WeakMap<object, readonly string[]>();
+
+/** The patterns in the conditions of these hooks that can't be used, a sentence with the reason for each. */
+export function unusableConditions(
+  hooks: readonly { readonly id?: string; readonly pattern: string; readonly match?: Readonly<Record<string, unknown>> | undefined }[],
+): readonly string[] {
+  return hooks.flatMap(({ id, pattern, match }) => {
+    if (!match) return [];
+    let found = unusableByMatch.get(match);
+    if (!found) {
+      found = [...unusablePatterns(match)];
+      unusableByMatch.set(match, found);
+    }
+    return found.map((why) => `Its hook ${id === undefined ? `for ${pattern}` : `"${id}"`} can't use ${why}`);
+  });
 }
 
 export interface ActivatedSkillEntry {
@@ -566,6 +644,8 @@ export interface BundleRuntimeStatusEntry {
   readonly trustTier: PluginTrustTier;
   readonly state: 'active' | 'quarantined' | 'error' | 'disabled';
   readonly reason?: string | undefined;
+  /** This version did not start, and the one before goes on running. */
+  readonly olderRuns?: boolean | undefined;
   readonly hooks: readonly string[];
 }
 
@@ -576,6 +656,8 @@ export interface BundleActivationLoaderOptions {
   readonly allowUnverifiedTrusted?: boolean | undefined;
   readonly allowedPlugins?: readonly string[] | undefined;
   readonly runtimeVersion?: string | undefined;
+  /** Unloaded by the owner, as `kind:id`; they are not loaded. */
+  readonly unwanted?: ReadonlySet<string> | undefined;
   readonly callbacks?: BundleActivationCallbacks | undefined;
 }
 
@@ -1064,6 +1146,10 @@ function bundleMapKey(kind: NonPluginBundleKind, id: string): string {
   return `${kind}:${id}`;
 }
 
+function unloaded({ reason: _, ...status }: Omit<BundleRuntimeStatusEntry, 'state' | 'hooks'>): BundleRuntimeStatusEntry {
+  return { ...status, state: 'disabled', reason: UNLOADED, hooks: [] };
+}
+
 function readBundleManifestFromSnapshot(
   snapshot: CapturedPluginDirectorySnapshot,
 ): { readonly ok: true; readonly manifest: BundleManifestV1; readonly raw: Record<string, unknown> } | { readonly ok: false; readonly reason: string } {
@@ -1097,6 +1183,7 @@ export class BundleActivationLoader {
   private readonly allowUnverifiedTrusted: boolean;
   private readonly allowedPluginsSet: ReadonlySet<string> | undefined;
   private readonly runtimeVersion: string;
+  private readonly unwanted: ReadonlySet<string> | undefined;
   private readonly callbacks: BundleActivationCallbacks;
 
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
@@ -1111,6 +1198,7 @@ export class BundleActivationLoader {
     this.allowUnverifiedTrusted = options.allowUnverifiedTrusted === true;
     this.allowedPluginsSet = normalizeAllowedPluginsSet(options.allowedPlugins);
     this.runtimeVersion = options.runtimeVersion ?? DEFAULT_PLUGIN_RUNTIME_VERSION;
+    this.unwanted = options.unwanted;
     this.callbacks = options.callbacks ?? {};
   }
 
@@ -1156,30 +1244,23 @@ export class BundleActivationLoader {
     if (this.disposed) return false;
     let found = false;
     for (const [key, rec] of [...this.activeBundles.entries()]) {
-      if (rec.id !== bundleId && key !== bundleId) continue;
+      if (!isNamed(key, bundleId)) continue;
       found = true;
       await this.deactivateRecord(key, rec);
       if (this.disposed) return found;
-      this.statuses.set(key, {
-        id: rec.id,
-        name: rec.id,
-        displayName: rec.displayName,
-        kind: rec.kind,
-        version: rec.version,
-        trustTier: rec.trustTier,
-        state: 'disabled',
-        reason: UNLOADED,
-        hooks: [],
-      });
+    }
+    for (const [key, status] of this.statuses) {
+      if (isNamed(key, bundleId) && status.state !== 'quarantined') this.statuses.set(key, unloaded(status));
     }
     return found;
   }
 
-  async reload(): Promise<readonly BundleRuntimeStatusEntry[]> {
-    return this.serialize(() => this.performReload());
+  /** `isMeant` gets `kind:id`: of the installed ones, only these are loaded. */
+  async reload(isMeant: (key: string) => boolean = () => true): Promise<readonly BundleRuntimeStatusEntry[]> {
+    return this.serialize(() => this.performReload(isMeant));
   }
 
-  private async performReload(): Promise<readonly BundleRuntimeStatusEntry[]> {
+  private async performReload(isMeant: (key: string) => boolean): Promise<readonly BundleRuntimeStatusEntry[]> {
     if (this.disposed) {
       throw new Error('BundleActivationLoader has been disposed.');
     }
@@ -1231,6 +1312,16 @@ export class BundleActivationLoader {
     for (const receipt of installed) {
       if (this.disposed) break;
       const key = bundleMapKey(receipt.kind, receipt.id);
+      if (!isMeant(key)) continue;
+      if (this.unwanted?.has(key)) {
+        // One that still runs is ended by the unload itself.
+        if (!this.activeBundles.has(key)) {
+          this.statuses.set(key, unloaded(this.statuses.get(key) ?? {
+            id: receipt.id, name: receipt.id, displayName: receipt.name, kind: receipt.kind, version: receipt.version, trustTier: 'untrusted',
+          }));
+        }
+        continue;
+      }
 
       const setQuarantined = (reason: string): void => {
         this.statuses.set(key, {
@@ -1303,7 +1394,7 @@ export class BundleActivationLoader {
           trustTier: 'untrusted',
           state: 'quarantined',
           reason: manifestRead.ok
-            ? `Bundle manifest id/kind ("${manifestRead.manifest.id}"/${manifestRead.manifest.kind}) does not match installed receipt.`
+            ? isSomethingElse(manifestRead.manifest)
             : manifestRead.reason,
           hooks: [],
         });
@@ -1537,7 +1628,8 @@ export class BundleActivationLoader {
             version: prior.version,
             trustTier: prior.trustTier,
             state: 'error',
-            reason: `Reload failed (previous version preserved): ${errMsg}`,
+            reason: oldOneRuns(errMsg),
+            olderRuns: true,
             hooks: prior.kind === 'hook-pack' ? prior.bundle.hooks.map((h) => h.pattern) : [],
           });
         } else {

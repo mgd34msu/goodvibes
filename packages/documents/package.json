@@ -7,6 +7,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./html-text": {
+      "types": "./src/html-text.ts",
+      "default": "./src/html-text.ts"
+    },
     "./text-file": {
       "types": "./src/text-file.ts",
       "default": "./src/text-file.ts"
@@ -40,6 +44,7 @@
     "@goodvibes/sandbox": "workspace:*",
     "@hyzyla/pdfium": "3.0.1",
     "@jsquash/avif": "2.1.1",
+    "entities": "^9.0.0",
     "libheif-js": "1.23.7",
     "utif2": "4.1.0"
   }

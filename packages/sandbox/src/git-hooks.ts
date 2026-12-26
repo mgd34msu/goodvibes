@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import {
   accessSync, closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
@@ -7,7 +6,9 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { detectBubblewrapPath, runBackendSyncProbe } from './backends.ts';
 import { readTextFileNoFollowSync } from './fs-safety.ts';
 import { pythonEnvironment, quote } from './git-filters.ts';
+import { GIT_FOLDER_VARIABLE } from './git-finds-settings.ts';
 import { explainHookName } from './git-identity.ts';
+import { relayedHook } from './git-relay.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
@@ -160,8 +161,7 @@ const MAX_OUTPUT_BYTES = 1024 * 1024;
 export interface CommitHookInput {
   readonly hooks: CommitHooks;
   readonly worktree: string;
-  /** The Git folder of this worktree, and the one it shares with the others. */
-  readonly gitDir: string;
+  /** The Git folder that this worktree shares with the others. */
   readonly gitFolder: string;
   /** Git as a whole runs in the sandbox, and the hooks with it. */
   readonly contained: boolean;
@@ -248,25 +248,18 @@ export class HooksUnderWay {
     if (this.isOver) return;
     this.write('stop', '');
     if (this.pid === undefined) return;
-    const all = listProcesses();
-    const below = (some: readonly SeenProcess[]): SeenProcess[] => some.flatMap((one) => all.filter((other) => other.parent === one.pid));
-    /** The nearest ones that fit, from the process the commit was started with on down. */
-    const nearest = (fits: (one: SeenProcess) => boolean): SeenProcess[] => {
-      let level = all.filter((one) => one.pid === this.pid);
-      while (level.length > 0 && !level.some(fits)) level = below(level);
-      return level.filter(fits);
-    };
     const [script, name] = this.note('running')?.split(' ') ?? [];
     if (!name) {
-      // No further hook starts. If Git itself takes its time, it can still be ended, and removes its locks then.
-      if (force) signal(nearest((one) => one.name === 'git'), 'SIGTERM');
+      // No further hook starts. If Git itself takes its time, it can still be ended.
+      if (force) endGit(this.pid);
       return;
     }
+    const all = listProcesses();
     // In a sandbox the script knows itself by another number. The system names it after its file, cut to 15 letters.
-    let level = nearest((one) => one.pid === Number(script) || one.name === name.slice(0, 15));
+    let level = nearestFrom(all, this.pid, (one) => one.pid === Number(script) || one.name === name.slice(0, 15));
     const hook: SeenProcess[] = [];
     while (level.length > 0) {
-      level = below(level);
+      level = below(all, level);
       hook.push(...level);
     }
     // The sandbox itself would take everything in it along at once.
@@ -289,8 +282,11 @@ export class HooksUnderWay {
 export class CommitHookRun extends HooksUnderWay {
   /** For Git, behind the safety flags. */
   readonly flags: readonly string[];
+  /** The same for Git in a sandbox that is not the one of the hooks. What it finds in `folder` asks for them, see `makeRelay`. */
+  readonly asking: { readonly flags: readonly string[]; readonly folder: string };
+  /** Where an index belongs that is only for this commit: the hooks can write to it. */
+  readonly indexFolder: string;
   /** What the sandbox has to show when Git as a whole runs in it. */
-  readonly writable: readonly string[];
   readonly readable: readonly string[];
   /** What the hooks of this commit see as `/tmp`, as for a session. With it they see all that an agent's commands see. */
   readonly sessionFolder: string;
@@ -302,10 +298,12 @@ export class CommitHookRun extends HooksUnderWay {
   }
 
   private constructor(input: CommitHookInput, private readonly ownFolder: PrivateFolder) {
-    const { hooks, worktree, gitDir, gitFolder, contained } = input;
+    const { hooks, worktree, gitFolder, contained } = input;
     super(ownFolder.path, hooks.programs);
     try {
-      if (contained) this.folder = ownFolder.makeElsewhere(join(gitDir, `gv-hooks-${randomUUID()}`));
+      if (contained) this.folder = ownFolder.makeShared('hooks');
+      this.indexFolder = ownFolder.makeShared('index');
+      const asking = ownFolder.makeShared('asking');
       this.sessionFolder = ownFolder.makeSessionFolder();
       const inSight = [worktree, gitFolder, ...foldersOfPerson(realpathSync(homeFolder()))];
       const isShown = (path: string): boolean => inSight.some((folder) => isPathAtOrInside(path, folder));
@@ -317,11 +315,12 @@ export class CommitHookRun extends HooksUnderWay {
         const script = join(this.folder, at);
         // As Git does it, all of them run, also when one has failed.
         writeFileSync(script, `#!/bin/sh\nunset ${NOT_FOR_HOOKS}\n${ownLanguage}failed=0\n${steps.join('')}exit "$failed"\n`, { mode: 0o700, flag: 'wx' });
+        writeFileSync(join(asking, at), relayedHook(at), { mode: 0o700, flag: 'wx' });
         // Git leaves out what it can't start, and says nothing.
         accessSync(script, constants.X_OK);
       }
       this.flags = ['-c', `core.hooksPath=${this.folder}`];
-      this.writable = [this.folder];
+      this.asking = { flags: ['-c', `core.hooksPath=${asking}`], folder: asking };
       this.readable = [...shown];
     } catch (err) {
       this.finish();
@@ -360,7 +359,10 @@ export class CommitHookRun extends HooksUnderWay {
 
     let command = argv.map(quote).join(' ');
     if (contained) {
-      if (detectBubblewrapPath()) command = `${inTemp('/tmp')}\n${command}`;
+      // Git has put its own folder first on `PATH`.
+      command = detectBubblewrapPath()
+        ? `${inTemp('/tmp')}\n${command}`
+        : `[ -z "\${${GIT_FOLDER_VARIABLE}-}" ] || PATH=$${GIT_FOLDER_VARIABLE}:$PATH\nunset ${GIT_FOLDER_VARIABLE}\n${command}`;
     } else if (useSandbox) {
       const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(this.sessionFolder);
       const wrapped = wrapContainedCommand(['/bin/sh', '-c', `${inTemp(temp)}\n${inSandbox}`, argv.at(-1)!], {
@@ -368,6 +370,7 @@ export class CommitHookRun extends HooksUnderWay {
         useBubblewrap: true,
         boundary: 'host-allowed',
         extraRoBinds: outside,
+        forGit: { reads: [], writes: [this.indexFolder] },
         privateTmpDir: join(this.sessionFolder, 'tmp'),
         sessionFolder: this.sessionFolder,
       });
@@ -412,6 +415,22 @@ interface SeenProcess {
   readonly pid: number;
   readonly parent: number;
   readonly name: string;
+}
+
+const below = (all: readonly SeenProcess[], some: readonly SeenProcess[]): SeenProcess[] => some.flatMap((one) => all.filter((other) => other.parent === one.pid));
+
+/** The nearest ones that fit, from the process `pid` on down. */
+function nearestFrom(all: readonly SeenProcess[], pid: number, fits: (one: SeenProcess) => boolean): SeenProcess[] {
+  let level = all.filter((one) => one.pid === pid);
+  while (level.length > 0 && !level.some(fits)) level = below(all, level);
+  return level.filter(fits);
+}
+
+/** Tells Git itself to end, for it takes its locks away then. `pid` is what it was started through. False when it isn't there. */
+export function endGit(pid: number): boolean {
+  const found = nearestFrom(listProcesses(), pid, (one) => one.name === 'git');
+  signal(found, 'SIGTERM');
+  return found.length > 0;
 }
 
 function listProcesses(): SeenProcess[] {

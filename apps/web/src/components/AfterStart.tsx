@@ -1,6 +1,6 @@
 /** What the page needs, but not before it is there. It is loaded once the page has nothing else to do. */
 import { useEffect, useState } from 'react';
-import { stopWaitingLabel, waitingLine, waitingWork, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { endingLine, stopWaitingLabel, waitingLine, waitingWork, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { X } from 'lucide-react';
 import { useClientStore, type ClientStore } from '../lib/client-store.ts';
 import { useBegunCommits } from '../lib/folder-commits.ts';
@@ -8,7 +8,7 @@ import { useBegunUpdate } from '../lib/update-watch.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 
 /** What takes long, each with a control that ends it. Without a connection the page says so by itself. */
-function WaitingCalls({ store }: { readonly store: ClientStore }) {
+function WaitingCalls({ store, onNotify }: { readonly store: ClientStore; readonly onNotify: Notify }) {
   const calls = useClientStore(store, (s) => (s.connection === 'connected' ? s.waitingCalls : undefined));
   const [hidden, setHidden] = useState<readonly string[]>([]);
   const [now, setNow] = useState(Date.now);
@@ -23,7 +23,15 @@ function WaitingCalls({ store }: { readonly store: ClientStore }) {
     <div key={work.name} className="gv-toast info" role="group" aria-label={work.name || 'Still working'}>
       <span>{waitingLine(work, 'connected', now)}</span>
       <span className="gv-row">
-        <button type="button" className="gv-btn" onClick={() => { for (const id of work.callIds) store.getClient()?.stopCall(id); }}>
+        <button
+          type="button"
+          className="gv-btn"
+          onClick={() => {
+            const said = store.getClient()?.stopCalls(work.callIds);
+            // As whoever made the call says it, so that it stands there once
+            if (said) onNotify(said, 'error');
+          }}
+        >
           {stopWaitingLabel(work)}
         </button>
         <button type="button" className="gv-icon-btn" aria-label="Hide" title="Hide. The work goes on." onClick={() => setHidden([...hidden, ...work.callIds])}>
@@ -32,6 +40,11 @@ function WaitingCalls({ store }: { readonly store: ClientStore }) {
       </span>
     </div>
   ));
+}
+
+function Ending({ store }: { readonly store: ClientStore }) {
+  const line = useClientStore(store, endingLine);
+  return line === undefined ? null : <div className="gv-toast info" role="status"><span>{line}</span></div>;
 }
 
 export function AfterStart({ client, computer, store, onNotify }: {
@@ -43,5 +56,10 @@ export function AfterStart({ client, computer, store, onNotify }: {
 }) {
   useBegunUpdate(client, onNotify);
   useBegunCommits(client, computer, onNotify);
-  return <WaitingCalls store={store} />;
+  return (
+    <>
+      <Ending store={store} />
+      <WaitingCalls store={store} onNotify={onNotify} />
+    </>
+  );
 }

@@ -92,6 +92,9 @@ export const CONTINUE_AFTER_RESTART: ProgramSwitch = {
   isOnByDefault: true,
 };
 
+/** The setting that holds the replies a restart cut off, until each has gone on or is known not to. */
+export const CUT_OFF_REPLIES = 'replies.cutOff';
+
 export const SUGGEST_NEXT_MESSAGE: ProgramSwitch = {
   key: 'drivers.suggestNextMessage',
   label: 'Suggest the next message',

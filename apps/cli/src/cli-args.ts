@@ -1,37 +1,40 @@
-import { begunMention } from '@goodvibes/client-runtime';
+import { begunMention, mentionOf } from '@goodvibes/client-runtime';
 import type { ApprovalRecord } from '@goodvibes/contracts';
 import {
   CORE_SLASH_COMMANDS,
   type SlashCommandDef,
 } from './commands.ts';
-import { completeAtFileCandidates, UNSAFE_COMPLETION_CHARS_RE } from './mentioned-files.ts';
+import { UNSAFE_COMPLETION_CHARS_RE, type FilePage } from './mentioned-files.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 export * from './cli/args-parse.ts';
 
+/** The hits, and the end of the line that one of them stands in for. */
+type Completed = [string[], string];
+
 /**
- * Readline tab-completer for inline / accessible TUI sessions.
- * Completes `@file` mentions (via `completeAtFileCandidates`) and `/slash` commands while
- * rejecting/stripping ANSI escape, control, and Unicode BiDi characters so untrusted
- * filenames or dynamic command suggestions can never inject raw terminal escapes.
+ * What Tab puts into the line of `--inline`: a file behind an `@`, or a `/slash` command. Names with control characters
+ * or ones that turn the direction of a text are left out, so that none of them writes escapes to the terminal.
  */
 export function createInlineLineCompleter(options: {
-  readonly getCwd: () => string;
+  /** Finds files of the project by a part of their path. Missing with `--ssh`. */
+  readonly findFiles?: ((query: string) => Promise<FilePage>) | undefined;
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
-  readonly sshActive?: boolean | undefined;
   /** The open approval cards, so `/approve` completes only the answers a card offers. */
   readonly getApprovals?: (() => readonly ApprovalRecord[]) | undefined;
-}): (line: string) => [string[], string] {
-  const { getCwd, commands, slashMap, sshActive, getApprovals } = options;
-  return (line: string): [string[], string] => {
-    const partial = begunMention(line);
-    if (partial !== undefined) {
-      if (sshActive) return [[], line];
-      const entries = completeAtFileCandidates(partial, getCwd());
-      const prefix = line.slice(0, line.length - partial.length);
-      return [entries.map((e) => `${prefix}${e}`), line];
-    }
+}): (line: string, done: (err: null, completed: Completed) => void) => void {
+  const { findFiles, commands, slashMap, getApprovals } = options;
+  const completeFile = async (typed: string): Promise<Completed> => {
+    if (!findFiles) return [[], typed];
+    const { files, total = files.length } = await findFiles(typed.replace(/^"/, ''));
+    const hits = files.filter((path) => !UNSAFE_COMPLETION_CHARS_RE.test(path)).map((path) => `${mentionOf(path)}${path.endsWith('/') ? '' : ' '}`);
+    if (hits.length < 2 || (total <= files.length && hits.every((hit) => hit.startsWith(typed)))) return [hits, typed];
+    // With this line among them, what the hits begin with isn't put in the place of what is typed.
+    const said = total > files.length ? `The first ${hits.length} of ${total.toLocaleString('en-US')} files.` : `${hits.length} files.`;
+    return [[...hits, `${said} Type more of the name.`], typed];
+  };
+  const completeCommand = (line: string): Completed => {
     if (!line.startsWith('/')) return [[], line];
     const spaceIdx = line.indexOf(' ');
     if (spaceIdx === -1) {
@@ -55,5 +58,10 @@ export function createInlineLineCompleter(options: {
       .map((s) => `${prefix}${stripAllAnsi(s)}`)
       .filter((s) => !UNSAFE_COMPLETION_CHARS_RE.test(s));
     return [hits, line];
+  };
+  return (line, done) => {
+    const typed = begunMention(line);
+    if (typed === undefined) done(null, completeCommand(line));
+    else completeFile(typed).then((completed) => done(null, completed), () => done(null, [[], typed]));
   };
 }

@@ -108,6 +108,27 @@ async function handleEarlyCliCommandsLazy(input: {
     return { kind: 'exit', exitCode };
   }
 
+  // The service may wait for just that.
+  if (parsed.command === 'secrets' && parsed.subArgs[0] === 'reset') {
+    const [{ resetSecrets }, { confirmDestructiveCliAction }] = await Promise.all([import('../secrets-reset.ts'), import('../subcommands.ts')]);
+    const exitCode = await resetSecrets({
+      dataDir,
+      output: parsed.output,
+      out,
+      errOut,
+      confirm: (prompt) => confirmDestructiveCliAction({
+        yes: parsed.yes,
+        isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        output: parsed.output,
+        stdin: options.stdin,
+        out,
+        errOut,
+        prompt,
+      }),
+    });
+    return { kind: 'exit', exitCode };
+  }
+
   if (parsed.command === 'service' && parsed.subArgs[0]?.toLowerCase() === 'refresh') {
     const { refreshService } = await import('../service-refresh.ts');
     return { kind: 'exit', exitCode: await refreshService(dataDir, (text) => out(`${text}\n`)) };
@@ -180,8 +201,12 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   }
 
   let { typedAhead } = options;
-  // `--accessible` leaves the keyboard to the terminal, which shows and edits a line itself.
-  const canTypeAhead = options.isTty !== false && !options.stdin && !options.stdout && !parsed.accessible;
+  /** For the chat that opens. What is typed from now on is for it. */
+  const takeTyping = async (): Promise<void> => {
+    if (options.isTty === false || options.stdin || options.stdout) return;
+    if (parsed.accessible || process.env['TERM'] === 'dumb') (await import('./long-lines.ts')).takeLongLines();
+    else typedAhead ??= takeKeyboard();
+  };
   try {
     const cwd = resolve(parsed.cwd ?? options.cwd ?? process.cwd());
     if (parsed.cwd !== undefined && !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
@@ -191,8 +216,12 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     const earlyResult = await handleEarlyCliCommandsLazy({ parsed, options, cwd, dataDir, out, errOut });
     if (earlyResult.kind === 'exit') return earlyResult.exitCode;
     parsed = earlyResult.parsed;
-    if (parsed.command !== 'tui') typedAhead?.giveBack();
-    else if (canTypeAhead) typedAhead ??= takeKeyboard();
+    if (parsed.command === 'tui') {
+      await takeTyping();
+    } else {
+      typedAhead?.giveBack();
+      typedAhead = undefined;
+    }
 
     const { isHomeReplacementReady } = await import('@goodvibes/sandbox');
     if (isHomeReplacementReady(dataDir)) {
@@ -306,7 +335,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       if (mgmtResult.kind === 'handled') return mgmtResult.exitCode;
       if (mgmtResult.kind === 'resume-tui') {
         parsed = { ...parsed, command: 'tui', resumeSessionId: mgmtResult.resumeSessionId, prompt: undefined };
-        if (canTypeAhead) typedAhead = takeKeyboard();
+        await takeTyping();
       }
 
       // Extended subcommands (`setup`, `auth`, `ps`/`fleet`, `memory`, `knowledge`, `skills`, `hooks`, `schedules`, `workflows`, `channels`, `tailscale`, `ssh`, `cluster`, `browser`, `ci`)
@@ -338,8 +367,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       });
       if (extCode !== null) return extCode;
 
-      const start = { parsed, options, cwd, dataDir, intakePrep, typedAhead, out, errOut };
       const { prepareSessionAndMaybeRunHeadless } = await import('./cmd-run.ts');
+      const { TypedLines } = await import('./pasted-lines.ts');
+      const typedLines = typedAhead ? undefined : new TypedLines(options.stdin ?? process.stdin);
+      const start = { parsed, options, cwd, dataDir, intakePrep, typedAhead, typedLines, out, errOut };
       const there = await defaultHost?.startThere({ ...start, wsUrl, snapshot });
       if (there?.kind === 'interactive') onHost = there;
       const ready = there ?? await prepareSessionAndMaybeRunHeadless({ ...start, wsUrl, activeClient, snapshot, lifecycle });
@@ -365,6 +396,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         activeModeOverride: ready.activeModeOverride,
         startNote: ready.startNote,
         typedAhead,
+        typedLines,
         followDefaultHost: defaultHost && !onHost
           ? (window) => defaultHost.follow(start, {
               ...window,
@@ -390,7 +422,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
     } else {
-      const wasStopped = err instanceof Error && err.name === 'StoppedCallError';
+      const wasStopped = err instanceof Error && (err.name === 'StoppedCallError' || err.name === 'StoppedWaitingError');
       errOut(`${wasStopped ? '' : 'Error: '}${stripAllAnsi(msg)}\n`);
     }
     return 1;

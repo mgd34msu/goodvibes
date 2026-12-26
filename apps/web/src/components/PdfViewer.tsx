@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut } from 'lucide-react';
+import { whyNotDone } from '@goodvibes/client-runtime';
 import {
   layoutOf,
   pageAt,
@@ -37,7 +38,7 @@ const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part
   readonly part: PagePicture | undefined;
   readonly words: readonly PdfWords[] | undefined;
   readonly problem: string | undefined;
-  /** For a page that is only shown with the passkey. */
+  /** While the pages are only shown with the passkey. */
   readonly onShow: (() => void) | undefined;
 }) {
   const layer = useRef<HTMLDivElement | null>(null);
@@ -56,10 +57,10 @@ const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part
           style={{ left: part.part.x * scale, top: part.part.y * scale, width: part.part.width * scale, height: part.part.height * scale }}
         />
       )}
-      {problem !== undefined && <p className="gv-pdf-problem">This page can't be shown here: {problem}</p>}
+      {problem !== undefined && <p className="gv-pdf-problem">{whyNotDone("This page can't be shown here", problem)}</p>}
       {onShow && !picture && problem === undefined && (
         <p className="gv-pdf-problem">
-          Over this connection, each page is only shown with your passkey. <button type="button" className="gv-btn" onClick={onShow}>Show page {number}</button>
+          Over this connection, the pages are only shown with your passkey. <button type="button" className="gv-btn" onClick={onShow}>Show them</button>
         </p>
       )}
       <div ref={layer} className="gv-pdf-words" style={{ width: WORDS_WIDTH, height: WORDS_WIDTH * height / width, transform: `scale(${width / WORDS_WIDTH})` }} />
@@ -196,7 +197,7 @@ export function PdfViewer({ name, file, ask }: ShownPdf) {
   )), [pdf, layout, version]);
 
   if (pdf.problem !== undefined) {
-    return <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>This PDF can't be shown here: {pdf.problem}</div>;
+    return <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>{whyNotDone("This PDF can't be shown here", pdf.problem)}</div>;
   }
   const count = sizes?.length;
   const goTo = (page: number): void => {

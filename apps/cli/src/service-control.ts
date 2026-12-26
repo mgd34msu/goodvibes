@@ -6,7 +6,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { isDaemonSupervised } from '@goodvibes/daemon';
-import { homeHolder, type HomeOwnerClaim } from '@goodvibes/kernel';
+import { homeHolder, whyItWaits, type HomeOwnerClaim } from '@goodvibes/kernel';
 import { compareVersions } from '../../daemon/src/boot-rollback.ts';
 import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
 import {
@@ -28,6 +28,7 @@ import {
   output,
   restartDetached,
   restartUnit,
+  untilEnded,
   untilIdle,
   untilNewRuns,
   type Say,
@@ -40,7 +41,7 @@ export interface ServiceRequest {
   readonly dataDir?: string | undefined;
   readonly say: Say;
   readonly sayWaiting: Say;
-  readonly whileWaiting: <T>(job: Promise<T>) => Promise<T>;
+  readonly whileWaiting: <T>(job: Promise<T>, dataDir: string) => Promise<T>;
 }
 
 interface Place extends ServiceRequest {
@@ -125,10 +126,12 @@ const HOW_FAR: Readonly<Record<NonNullable<HomeOwnerClaim['service']>, string>> 
 };
 
 /** What runs, for a person. */
-async function describe({ isInstalled, notInstalled, keptPid }: Place, running: Running): Promise<readonly string[]> {
+async function describe({ dataDir, isInstalled, notInstalled, keptPid }: Place, running: Running): Promise<readonly string[]> {
   if (!running.address) {
     if (running.service === undefined) return [`Another GoodVibes program${numbered(running)} is at work on the data.`];
-    return [`GoodVibes${numbered(running)} ${HOW_FAR[running.service]}.`, ...(running.why === undefined ? [] : [running.why])];
+    const why = whyItWaits(dataDir, running);
+    const howFar = running.service === 'ending' && why !== undefined ? 'is ending' : HOW_FAR[running.service];
+    return [`GoodVibes${numbered(running)} ${howFar}.`, ...(why === undefined ? [] : [why])];
   }
   const where = `${running.address.url} (process ${running.pid})`;
   const pid = await keptPid();
@@ -141,10 +144,16 @@ async function describe({ isInstalled, notInstalled, keptPid }: Place, running: 
   ];
 }
 
+/** One that was told to end and only waits for another machine, ends at once when it is told again. systemd and launchd tell it once. */
+function tellAgain({ service, why, pid }: HomeOwnerClaim): void {
+  if (service !== 'ending' || why === undefined || pid <= 0) return;
+  try { process.kill(pid, 'SIGTERM'); } catch { /* It has ended by now. */ }
+}
+
 /** Restarts the service that systemd or launchd keeps, or starts it. `ownPid` is its process when it is the one that runs. */
 async function startKept({ manager, entry, dataDir, sayWaiting, whileWaiting }: Place, ownPid: number | undefined): Promise<DiscoveryFile | undefined> {
   if (manager === 'systemd') return restartUnit(dataDir, ownPid, sayWaiting);
-  await whileWaiting(stopWithLaunchd(entry));
+  await whileWaiting(stopWithLaunchd(entry), dataDir);
   await startWithLaunchd(entry);
   const seen = new Set<number>();
   const isComing = async (): Promise<boolean> => {
@@ -182,8 +191,9 @@ async function takeOver(place: Place, running: Running | undefined): Promise<num
       say(`${named(running)} runs in an open terminal window${numbered(running)}. The background service starts as soon as you close that.`);
       return 0;
     }
-    if (stays === undefined) await endProcess(running.pid, sayWaiting);
+    if (stays === undefined) await endProcess(place.dataDir, running.pid, sayWaiting);
   }
+  if (isOwn) tellAgain(running);
   const now = runningAt(await startKept(place, isOwn ? running.pid : undefined));
   if (!now) {
     say(`The background service does not start. This shows why: goodvibes ${manager === 'systemd' ? 'service status' : 'daemon'}`);
@@ -223,10 +233,12 @@ async function start(place: Place): Promise<number> {
 async function stop(place: Place): Promise<number> {
   const { manager, entry, dataDir, say, sayWaiting, whileWaiting } = place;
   const before = await whatRuns(dataDir);
-  if (place.isInstalled) await whileWaiting<unknown>(manager === 'launchd' ? stopWithLaunchd(entry) : output(['systemctl', '--user', 'stop', SYSTEMD_UNIT]));
+  if (before) tellAgain(before);
+  if (place.isInstalled) await whileWaiting<unknown>(manager === 'launchd' ? stopWithLaunchd(entry) : output(['systemctl', '--user', 'stop', SYSTEMD_UNIT]), dataDir);
   const running = await whatRuns(dataDir);
   const stays = running && await whyItStays(running, undefined);
-  if (running && stays !== undefined) {
+  const isClosed = stays === 'in a window' && running?.service === 'ending';
+  if (running && stays !== undefined && !isClosed) {
     say({
       'in a window': `${named(running)} runs in an open terminal window${numbered(running)}. Close the window to end it.`,
       'kept by another': keptByAnother(running),
@@ -235,7 +247,7 @@ async function stop(place: Place): Promise<number> {
     }[stays]);
     return 1;
   }
-  if (running) await endProcess(running.pid, sayWaiting);
+  if (running) await (isClosed ? untilEnded : endProcess)(dataDir, running.pid, sayWaiting);
   say(before ?? running ? 'GoodVibes has ended.' : 'GoodVibes is not running.');
   return 0;
 }

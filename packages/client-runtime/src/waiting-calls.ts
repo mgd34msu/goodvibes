@@ -46,6 +46,7 @@ const NAMES: readonly (readonly [string, string])[] = [
   ['session.file', 'file'],
   ['session.fork', 'fork'],
   ['session.handoff', 'handoff'],
+  ['session.reply', 'loading the chat'],
   ['session.restoreCheckpoint', 'checkpoint'],
   ['session.rewind', 'rewind'],
   ['session.search', 'search'],
@@ -88,6 +89,9 @@ export function waitingLine({ name, since }: WaitingWork, connection: ClientRunt
   const state = connection === 'connected' ? 'Still working' : 'No connection, waiting for the answer';
   return `${state}${name && `: ${name}`} · ${formatRunning(now - since)}`;
 }
+
+/** GoodVibes was told to end, and still works until something is over. */
+export const endingLine = ({ endsAfter }: Pick<ClientRuntimeState, 'endsAfter'>): string | undefined => endsAfter && `GoodVibes is ending. ${endsAfter}`;
 
 /** What the control beside it says. The work of most calls goes on without somebody who waits for it. */
 export const stopWaitingLabel = ({ canStop }: WaitingWork): string => (canStop ? 'Stop' : 'Stop waiting');

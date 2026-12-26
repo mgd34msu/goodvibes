@@ -3,6 +3,7 @@ import {
   GoodVibesClient,
   MultiEnvironmentConnectionPool,
   MultiRouteSelector,
+  endSignIn,
 } from './index.ts';
 
 type WsListener = (ev: { data?: string }) => void;
@@ -69,6 +70,11 @@ describe('client-runtime logout credential wipe, WS open guards, and route pool 
   test('logout() immediately wipes in-memory authToken, relayOptions, and boundEndpointKeys while sending captured Authorization header', async () => {
     const capturedLogoutHeaders: Array<string | null> = [];
     const sockets: ControlledWebSocket[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/logout')) capturedLogoutHeaders.push(new Headers(init?.headers).get('Authorization'));
+      return Response.json({ ok: true, result: { pong: true } });
+    }) as typeof fetch;
 
     const client = new GoodVibesClient({
       wsUrl: 'ws://127.0.0.1:4878/ws',
@@ -82,15 +88,7 @@ describe('client-runtime logout credential wipe, WS open guards, and route pool 
       },
       reconnect: false,
       webSocketImpl: makeFakeWebSocketCtor((s) => { sockets.push(s); }),
-      fetchImpl: (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        const headers = new Headers(init?.headers);
-        if (url.endsWith('/api/logout')) {
-          capturedLogoutHeaders.push(headers.get('Authorization'));
-          return Response.json({ ok: true });
-        }
-        return Response.json({ ok: true, result: { pong: true } });
-      }) as typeof fetch,
+      fetchImpl,
     });
 
     const connectP = client.connect();
@@ -100,13 +98,12 @@ describe('client-runtime logout credential wipe, WS open guards, and route pool 
     await connectP;
     expect(client.getAuthToken()).toBe('secret-live-token-xyz');
 
-    const logoutP = client.logout();
-    // Immediately wiped BEFORE /api/logout even resolves
+    const signIn = client.logout();
+    // Wiped before the service is told
     expect(client.getAuthToken()).toBeUndefined();
-    await logoutP;
+    expect(await endSignIn(signIn!, { fetchImpl })).toBe(true);
 
     expect(capturedLogoutHeaders).toEqual(['Bearer secret-live-token-xyz']);
-    expect(client.getAuthToken()).toBeUndefined();
 
     // Reconnecting after logout must NOT pass the old bearer token to WebSocket
     const reconnectP = client.connect();

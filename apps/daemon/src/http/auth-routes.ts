@@ -228,10 +228,18 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     }
     const badRelayCode = auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelayCode) return withCors(badRelayCode);
-    if (cookieId) auth.endBrowserSession(cookieId);
-    if (!authRes && !cookieId) {
-      return withCors(Response.json({ ok: false, code: 'UNAUTHORIZED', message: 'Unauthorized' }, { status: 401 }));
+    const signedInWith = new Set([authRes?.rawToken]);
+    for (let id = cookieId; id;) {
+      const session = auth.browserSessions.get(id);
+      signedInWith.add(session?.rawToken);
+      auth.endBrowserSession(id);
+      id = session?.before ?? null;
     }
+    // A paired device ends its pairing too: only it has the token, and it forgets it now.
+    for (const rawToken of signedInWith) {
+      if (rawToken) live.remoteAccessService?.signOutDevice(rawToken);
+    }
+    // Where nothing was left to end, the sign-out is done all the same.
     const secureAttr = isHttpsRequest ? '; Secure' : '';
     return withCors(
       Response.json(
@@ -312,6 +320,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       authSource: 'token',
       principalKey,
       expiresAt: nowMs + auth.BROWSER_SESSION_TTL_MS,
+      before: auth.replacedBrowserSession(req),
     });
     const secureAttr = isHttpsRequest ? '; Secure' : '';
     return withCors(
@@ -412,6 +421,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       principalKey,
       ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
       expiresAt: cookieExpiresAt,
+      before: auth.replacedBrowserSession(req),
     });
     const secureAttr = isHttpsRequest ? '; Secure' : '';
     return withCors(

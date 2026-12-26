@@ -8,9 +8,10 @@ import type { ShellSnapshot } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD, isDaemonSupervised } from '@goodvibes/daemon';
 import { runCommand } from '@goodvibes/driver-core';
-import { homeHolder } from '@goodvibes/kernel';
+import { claimIn, homeHolder } from '@goodvibes/kernel';
 import { programOnMac, whyNoRoom } from '@goodvibes/sandbox';
 import {
+  isEnding,
   isSpawnedPidAlive,
   keyBringer,
   readLiveDiscovery,
@@ -114,15 +115,17 @@ export async function untilIdle(dataDir: string, pid: number, command: string, s
   while (isSpawnedPidAlive(pid)) {
     const service = await readLiveDiscovery(dataDir);
     if (service && service.pid !== pid) return true;
+    const claim = service ? null : claimIn(dataDir);
+    const ending = claim?.pid === pid && claim.service === 'ending' ? whyWaiting(dataDir, claim) : undefined;
     // One that has much to do may not answer at once.
-    const work = service ? await workOf(service) : 'Waiting for the running GoodVibes to answer';
+    const work = service ? await workOf(service) : ending ?? 'Waiting for the running GoodVibes to answer';
     if (work === undefined) return true;
     // A reply that runs this command waits for its end. In a terminal of GoodVibes, somebody reads what it says.
     if (said === undefined && !process.stdout.isTTY && await runsIn(pid).catch(() => false)) {
       say(`This command runs in GoodVibes itself, which has to end for it. Once the running replies are finished, run it in a terminal of your own: ${command}`);
       return false;
     }
-    if (work !== said) say(`${work}. To leave it for later, press Ctrl+C and run: ${command}`);
+    if (work !== said) say(ending ?? `${work}. To leave it for later, press Ctrl+C and run: ${command}`);
     said = work;
     await pause(IDLE_LOOK_MS);
   }
@@ -148,8 +151,7 @@ export async function untilNewRuns(dataDir: string, oldPid: number, isComing: ()
       if (!await isComing()) return undefined;
       const holder = homeHolder(dataDir);
       if (holder) {
-        if (holder.pid !== oldPid) bringKey(holder);
-        tell(whyWaiting(holder));
+        tell(holder.pid === oldPid ? whyWaiting(dataDir, holder) : bringKey(holder));
       }
       await pause(lookMs);
     }
@@ -177,11 +179,16 @@ export async function restartUnit(dataDir: string, pid: number | undefined, say:
   return untilNewRuns(dataDir, pid ?? 0, isComing, IDLE_LOOK_MS, say);
 }
 
-export async function endProcess(pid: number, say: Say): Promise<void> {
-  const tell = waitingLines(say);
+export async function endProcess(dataDir: string, pid: number, say: Say): Promise<void> {
   if (isSpawnedPidAlive(pid)) process.kill(pid, 'SIGTERM');
+  await untilEnded(dataDir, pid, say);
+}
+
+export async function untilEnded(dataDir: string, pid: number, say: Say): Promise<void> {
+  const tell = waitingLines(say);
   while (isSpawnedPidAlive(pid)) {
-    tell(whyWaiting({ pid, claimedAt: 0, service: 'ending' }));
+    const claim = claimIn(dataDir);
+    tell(isEnding(pid, claim?.pid === pid && claim.service === 'ending' ? claim.why : undefined));
     await pause(LOOK_MS);
   }
 }
@@ -192,7 +199,7 @@ export async function restartDetached(dataDir: string, folder: string, old: Runn
   const env = old.env ?? { ...process.env, GOODVIBES_HOME: dataDir, GOODVIBES_HOST: host, GOODVIBES_PORT: port === undefined ? undefined : String(port) };
   const cwd = old.cwd !== undefined && existsSync(old.cwd) ? old.cwd : undefined;
   const start = (): ReturnType<typeof spawnDetachedSharedDaemon> => spawnDetachedSharedDaemon(command, { cwd, env });
-  await endProcess(old.pid, say);
+  await endProcess(dataDir, old.pid, say);
   let started = start();
   let failures = 0;
   return untilNewRuns(dataDir, old.pid, () => {
@@ -231,7 +238,7 @@ export async function refreshService(dataDir: string, say: Say): Promise<number>
   const copy = new BootRollbackCoordinator({ dataDir, currentVersion: GOODVIBES_VERSION, dbPath: join(dataDir, 'goodvibes.db') }).dbBackupNeeds(dataDir);
   const noRoom = whyNoRoom(dataDir, copy || undefined);
   if (noRoom !== undefined) {
-    say(`GoodVibes ${service.version} goes on running, as ${noRoom}. When there is room, start ${GOODVIBES_VERSION} with: goodvibes service restart`);
+    say(`GoodVibes ${GOODVIBES_VERSION} can't start yet, as ${noRoom}. ${service.version} goes on running. When there is room, run: goodvibes service restart`);
     return 0;
   }
   // It may have ended meanwhile, and then nobody knows.
@@ -241,7 +248,7 @@ export async function refreshService(dataDir: string, say: Say): Promise<number>
     now = await restartUnit(dataDir, pid, say);
   } else if (process.platform === 'darwin' && (await launchdJob())?.pid === pid) {
     // launchd starts it again whenever it ends.
-    await endProcess(pid, say);
+    await endProcess(dataDir, pid, say);
     now = await untilNewRuns(dataDir, pid, async () => await launchdJob() !== undefined, IDLE_LOOK_MS, say);
   } else if (old.env && isDaemonSupervised(old.env, process.platform, pid)) {
     say(`GoodVibes ${service.version} still runs, and is kept running by a service of yours. Restart that to use ${GOODVIBES_VERSION}.`);

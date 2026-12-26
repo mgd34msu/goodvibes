@@ -755,7 +755,7 @@ describe('turn.usage before turn.completed renders after streamed assistant text
       // Turn 2 (cancelled)
       const idxCancelPartial = outText.indexOf('Partial before cancel');
       const idxUsage2 = outText.indexOf('[usage: 20 in / 5 out]');
-      const idxCancelMarker = outText.indexOf('[Turn cancelled]');
+      const idxCancelMarker = outText.indexOf('[Stopped]');
       expect(idxCancelPartial).toBeGreaterThan(-1);
       expect(idxUsage2).toBeGreaterThan(idxCancelPartial);
       expect(idxCancelMarker).toBeGreaterThan(idxUsage2);
@@ -800,8 +800,6 @@ describe('Sanitize ANSI / OSC 8 escape pass-through in exports and CLI/TUI outpu
       setTheme: () => {},
       openPalette: async () => {},
       clearScreen: () => {},
-      pushUndoPrompt: () => {},
-      popUndoPrompt: () => undefined,
       refreshStatus: () => {},
       exit: () => {},
     };

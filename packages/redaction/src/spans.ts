@@ -96,6 +96,16 @@ export function mergeSpans(text: string, spans: readonly RedactionSpan[]): reado
   return out;
 }
 
+/** Where a place in the text is once `applySpans` has replaced its spans. One inside of a span is behind what stands there then. */
+export function placeAfterSpans(at: number, merged: readonly RedactionSpan[]): number {
+  let moved = at;
+  for (const { start, end, replacement } of merged) {
+    if (start >= at) break;
+    moved += replacement.length - (Math.min(end, at) - start);
+  }
+  return moved;
+}
+
 export function applySpans(text: string, merged: readonly RedactionSpan[]): string {
   if (merged.length === 0) return text;
   let out = '';

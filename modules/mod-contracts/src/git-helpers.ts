@@ -1,27 +1,19 @@
 import { createHash, type Hash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { firstChars } from '@goodvibes/contracts';
+import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
-  assertSafeWorkspaceDir,
-  buildSanitizedEnv,
-  readStreamBounded,
-  runContained,
-  spawnContainedProcess,
-  untilSandboxIsKnown,
-} from '@goodvibes/sandbox';
-import {
-  buildHardenedGitEnv,
   countCommitsOnlyHere,
   discoverRepoLayout,
+  execHardenedGit,
   filesHiddenFromStatus,
+  type GitExecOptions,
   GitHardeningError,
   inspectSubmodules,
   listMarkedFiles,
   nameText,
-  type PreparedGit,
   stageFiles,
-  withPreparedGit,
 } from '@goodvibes/vcs-git';
 import {
   MAX_PROOF_PATHS,
@@ -50,169 +42,13 @@ export function isValidGitCommitSha(sha: string | undefined): sha is string {
   return typeof sha === 'string' && GIT_COMMIT_SHA_RE.test(sha.trim());
 }
 
-const MAX_WORKTREE_GITFILE_BYTES = 8 * 1024;
-
 export function resolveRequireOsContainment(opt: boolean | (() => boolean) | undefined): boolean {
   return typeof opt === 'function' ? Boolean(opt()) : Boolean(opt);
 }
 
-function readRegularSmallGitPointerFile(filePath: string): string | null {
-  try {
-    const st = lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size === 0 || st.size > MAX_WORKTREE_GITFILE_BYTES) {
-      return null;
-    }
-    return readFileSync(filePath, 'utf8');
-  } catch {
-    return null;
-  }
-}
-
-function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
-  const candNorm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
-  const ancNorm = ancestor.length > 1 ? ancestor.replace(/\/+$/, '') : ancestor;
-  if (candNorm === ancNorm) return true;
-  const rel = relative(ancNorm, candNorm);
-  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel);
-}
-
-function resolveWorktreeGitRoBinds(safeWorktreePath: string): string[] {
-  let realWorktree = resolve(safeWorktreePath);
-  try {
-    realWorktree = realpathSync(realWorktree);
-  } catch {
-    // Keep resolved path
-  }
-  const candidates: string[] = [];
-  const dotGitText = readRegularSmallGitPointerFile(join(realWorktree, '.git'));
-  if (dotGitText !== null) {
-    const firstLine = dotGitText.replace(/\r\n/g, '\n').split('\n')[0]?.trim() ?? '';
-    if (firstLine.startsWith('gitdir:') && !firstLine.includes('\0')) {
-      const rawTarget = firstLine.slice('gitdir:'.length).trim();
-      if (rawTarget) {
-        try {
-          const realGitDir = realpathSync(resolve(realWorktree, rawTarget));
-          candidates.push(realGitDir);
-          const commonDirText = readRegularSmallGitPointerFile(join(realGitDir, 'commondir'));
-          if (commonDirText !== null) {
-            const commonRel = commonDirText.replace(/\r\n/g, '\n').split('\n')[0]?.trim() ?? '';
-            if (commonRel && !commonRel.includes('\0')) {
-              candidates.push(realpathSync(resolve(realGitDir, commonRel)));
-            }
-          }
-        } catch {
-          // Best-effort; git fails closed if worktree metadata is invalid
-        }
-      }
-    }
-  }
-  const uniqueOutside = [...new Set(candidates)].filter((cand) => !isPathEqualOrInside(cand, realWorktree));
-  uniqueOutside.sort((a, b) => a.split(sep).length - b.split(sep).length || a.localeCompare(b));
-  const pruned: string[] = [];
-  for (const cand of uniqueOutside) {
-    if (pruned.some((existing) => isPathEqualOrInside(cand, existing))) continue;
-    pruned.push(cand);
-  }
-  return pruned;
-}
-
-function buildHardenedContractGitEnv(): Record<string, string> {
-  const baseProcessEnv: Record<string, string | undefined> = { ...process.env };
-  delete baseProcessEnv['GIT_INDEX_FILE'];
-  const sanitizedEnv = buildSanitizedEnv(baseProcessEnv, undefined, []);
-  return buildHardenedGitEnv(sanitizedEnv);
-}
-
-interface HardenedGitOptions {
-  /** What Git reads. */
-  readonly input?: Uint8Array | undefined;
-  /** Gets all that Git writes, as it comes. Otherwise `stdout` has the start of it. */
-  readonly onOutput?: ((piece: Uint8Array) => void) | undefined;
-  readonly requireOsContainment?: boolean | undefined;
-  readonly writableGitDirs?: boolean | undefined;
-  readonly extraEnv?: Readonly<Record<string, string>> | undefined;
-  /** The submodules that Git can go into, where that depends on more than its arguments. */
-  readonly submodules?: readonly string[] | undefined;
-}
-
-interface HardenedGitResult {
-  readonly ok: boolean;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly exitCode: number;
-}
-
-const MAX_OUTPUT_BYTES = 256 * 1024;
-
-function runHardenedGit(safeWorktreePath: string, args: readonly string[], opts?: HardenedGitOptions): Promise<HardenedGitResult> {
-  const gitEnv = { ...buildHardenedContractGitEnv(), ...opts?.extraEnv };
-  return withPreparedGit(safeWorktreePath, args, gitEnv, { contained: Boolean(opts?.requireOsContainment), submodules: opts?.submodules }, (prepared) =>
-    runPreparedGit(safeWorktreePath, prepared, opts));
-}
-
-async function runPreparedGit(
-  safeWorktreePath: string,
-  { hardenedArgs, hardenedEnv, filters }: PreparedGit,
-  opts: HardenedGitOptions | undefined,
-): Promise<HardenedGitResult> {
-  const requireContainment = Boolean(opts?.requireOsContainment);
-  const gitArgv = ['git', '--no-optional-locks', ...hardenedArgs];
-
-  if (requireContainment) {
-    await untilSandboxIsKnown();
-    const gitDirBinds = resolveWorktreeGitRoBinds(safeWorktreePath);
-    const writableGitDirs = opts?.writableGitDirs || filters.active;
-    const extraRoBinds = [...filters.programs, ...(writableGitDirs ? [] : gitDirBinds)];
-    const proc = spawnContainedProcess(gitArgv, {
-      cwd: safeWorktreePath,
-      env: hardenedEnv,
-      stdin: opts?.input ? 'pipe' : 'ignore',
-      stdout: 'pipe',
-      stderr: 'pipe',
-      sandboxPolicy: 'contain',
-      boundary: 'required',
-      noOtherPrograms: !filters.active,
-      sessionFolder: filters.sessionFolder,
-      ...(writableGitDirs && gitDirBinds.length > 0 ? { extraRwBinds: gitDirBinds } : {}),
-      ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
-      ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
-    });
-    filters.begun(proc.pid);
-    if (opts?.input) {
-      // When Git ends before it has read all, it says why itself.
-      for (const written of [proc.stdin?.write(opts.input), proc.stdin?.end?.()]) void Promise.resolve(written).catch(() => {});
-    }
-    const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-      readStreamBounded(proc.stdout, MAX_OUTPUT_BYTES, undefined, opts?.onOutput),
-      readStreamBounded(proc.stderr, MAX_OUTPUT_BYTES),
-      proc.exited.catch(() => -1),
-    ]);
-    return {
-      ok: exitCode === 0,
-      stdout: stdoutRes.text,
-      stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
-      exitCode,
-    };
-  }
-
-  const res = await runContained(gitArgv, {
-    cwd: safeWorktreePath,
-    workspaceRoot: safeWorktreePath,
-    maxOutputBytes: MAX_OUTPUT_BYTES,
-    env: hardenedEnv,
-    replaceEnv: true,
-    boundary: 'host-allowed',
-    onStart: filters.begun,
-    input: opts?.input,
-    onOutput: opts?.onOutput,
-  });
-  return {
-    ok: res.exitCode === 0,
-    stdout: res.stdout,
-    stderr: res.exitCode === 0 ? res.stderr : filters.explain(res.stderr),
-    exitCode: res.exitCode,
-  };
-}
+/** Git takes no lock to look at something, which would be in the way of what an agent does there. */
+const runHardenedGit = (safeWorktreePath: string, args: readonly string[], options: GitExecOptions): ReturnType<typeof execHardenedGit> =>
+  execHardenedGit(safeWorktreePath, ['--no-optional-locks', ...args], options);
 
 /** What `git ls-tree` says of each of these files, with the name as Git gives it. Those that the commit doesn't have are missing. */
 async function listCommitted(
@@ -682,9 +518,8 @@ export async function autoCommitContractWorktree(
     const cleanMsg = firstChars(commitMessage.trim().replace(/[\r\n\0]+/g, ' '), 200) || 'Auto-commit contract attempt changes';
     const commitRes = await runHardenedGit(safeWorktreePath, ['commit', '--no-gpg-sign', '-m', cleanMsg], {
       requireOsContainment,
-      writableGitDirs: true,
       submodules: [],
-      ...(Object.keys(identityEnv).length > 0 ? { extraEnv: identityEnv } : {}),
+      env: identityEnv,
     });
     if (!commitRes.ok) {
       return {

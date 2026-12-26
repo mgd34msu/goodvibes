@@ -8,6 +8,7 @@ import {
   base64UrlEncode,
   isLoopbackRelayHost,
   validateRelayUrlSyntax,
+  type LargerMessages,
   type RelayCipherSuite,
   type RelayKeyAgreement,
   type RelayTunnelRequestInput,
@@ -94,6 +95,7 @@ export interface RelayTunnelConnection {
   readonly lastReceivedAt?: number | undefined;
   /** Bytes that have not left this device yet. */
   readonly bufferedAmount?: number | undefined;
+  readonly largerMessages?: LargerMessages | undefined;
   readonly activePipeId: string | null;
   readonly transcriptHash: Uint8Array | null;
   readonly verificationCode: RelayVerificationCode | null;

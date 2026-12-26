@@ -131,16 +131,17 @@ export function createPurchaseHost(deps: {
         }
         deps.cutOffWork.addResult(sessionId, text);
       }
-      for (const { sessionId, windowId, forUser } of orders) {
+      for (const { sessionId, windowId, forUser, noteTold } of orders) {
         const readIn = engine.userSessionOf(sessionId);
-        deps.cutOffWork.sayFirst(readIn, () => {
+        deps.cutOffWork.sayFirst(readIn, sink.db.transaction(() => {
           if (deps.channelReplies.isInChat(readIn)) {
             engine.addLateReply(readIn, randomUUID(), forUser);
           } else {
             engine.addNote({ sessionId: readIn, id: `order_${windowId}`, text: forUser, tone: 'plain' });
             if (askedInChats[windowId] !== undefined) tellOwner(sessionId, forUser);
           }
-        });
+          noteTold();
+        }));
       }
     },
     changed: () => { if (!isStopped()) deps.changed(); },

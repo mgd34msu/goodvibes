@@ -1,11 +1,10 @@
 /** How the agent's tools change a file, on this computer or on another: it is read, changed in memory, and put in its place whole. */
-import { existsSync } from 'node:fs';
 import { fileSizeText } from '@goodvibes/contracts';
-import { endThread, hasRoomForText, LONGEST_TEXT, startThread } from '@goodvibes/sandbox';
-import type { ChangeAnswer, ChangeRequest, SiteAnswer } from './change-worker-entry.ts';
+import { hasRoomForText, LONGEST_TEXT } from '@goodvibes/sandbox';
 import { changeBytes, restoreBytes, type ChangedFile, type FileChange, type IsIntended, type RestoredFile } from './changed-bytes.ts';
 import { isIntendedSite } from './edit-match.ts';
 import type { ToolExecutionContext, ToolRunOutput } from './index.ts';
+import { inThread, SMALL_BYTES } from './large-work.ts';
 import { MAX_TEXT_READ_BYTES } from './shown-file.ts';
 import type { KeptChange } from './undo-change.ts';
 
@@ -31,15 +30,6 @@ export class ChangedMeanwhile extends NotChanged {
 }
 
 const MOST_TRIES = 3;
-/** What is larger is changed in a thread, as it takes longer than others can wait. */
-const SMALL_BYTES = 1024 * 1024;
-const BUNDLED_WORKER = '/$bunfs/root/packages/tools-core/src/change-worker-entry.js';
-
-function workerFile(): string | URL {
-  return import.meta.url.includes('/$bunfs/') && existsSync(BUNDLED_WORKER)
-    ? BUNDLED_WORKER
-    : new URL('./change-worker-entry.ts', import.meta.url);
-}
 
 /** Why a file of this size can't be changed as a whole, if so. */
 export function whyTooLarge(path: string, sizeBytes: number): string | undefined {
@@ -48,32 +38,6 @@ export function whyTooLarge(path: string, sizeBytes: number): string | undefined
   return sizeBytes < LONGEST_TEXT
     ? `${what}, and there is not enough free memory to change it here. A command such as sed can.`
     : `${what}, and only files of up to ${fileSizeText(LONGEST_TEXT)} can be changed here. A command such as sed can change it.`;
-}
-
-type LastAnswer = Exclude<ChangeAnswer, { readonly asked: unknown }>;
-
-/** Asks a thread. `bytes` belong to it from then on, when they have their memory for themselves. */
-async function inThread(request: ChangeRequest, signal: AbortSignal, isIntended?: IsIntended): Promise<LastAnswer> {
-  signal.throwIfAborted();
-  const worker = startThread(workerFile());
-  const { promise, resolve, reject } = Promise.withResolvers<LastAnswer>();
-  const stop = (): void => reject(signal.reason);
-  signal.addEventListener('abort', stop, { once: true });
-  worker.onmessage = ({ data }: MessageEvent<ChangeAnswer>) => {
-    if ('problem' in data) return reject(new Error(data.problem));
-    if (!('asked' in data)) return resolve(data);
-    const tell = (answer: boolean): void => worker.postMessage({ isIntended: answer } satisfies SiteAnswer);
-    void (isIntended?.(data.asked) ?? Promise.resolve(false)).then(tell, () => tell(false));
-  };
-  worker.onerror = ({ message }) => reject(new Error(message || 'The change could not be made.'));
-  try {
-    const { bytes } = request;
-    worker.postMessage(request, bytes && bytes.byteLength === bytes.buffer.byteLength ? [bytes.buffer] : []);
-    return await promise;
-  } finally {
-    signal.removeEventListener('abort', stop);
-    void endThread(worker);
-  }
 }
 
 type Context = Pick<ToolExecutionContext, 'judgmentPort' | 'signal'>;

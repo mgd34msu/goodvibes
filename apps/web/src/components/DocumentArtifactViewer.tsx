@@ -1,17 +1,16 @@
 import { Suspense, useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, FileText } from 'lucide-react';
-import { fileSizeText } from '@goodvibes/contracts';
-import type { OfficeKind } from '@goodvibes/documents';
+import { whyNotDone } from '@goodvibes/client-runtime';
+import { noteMark, type OfficeKind, type ParsedDocxDocument } from '@goodvibes/documents';
 import {
   decodeBase64Bytes,
-  MAX_DOCUMENT_BYTES,
-  MAX_SHEET_COLUMNS,
-  parseDocumentArtifact,
+  readDocument,
   type DocumentArtifactKind,
   type ParsedDocumentArtifact,
 } from '../lib/document-parsers.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import type { ShownPdf, StoredFile } from '../lib/shown-pdf.ts';
+import { ListEnd } from './ListEnd.tsx';
 import { SheetTable } from './SheetTable.tsx';
 
 const PdfViewer = lazy(() => import('./PdfViewer.tsx').then((m) => ({ default: m.PdfViewer })));
@@ -63,6 +62,70 @@ export function DocumentArtifactViewer({ kind, title, pdf, onDownload, ...conten
   );
 }
 
+/** So many paragraphs of a text, or rows of a table in it, are drawn at a time. The rest comes when somebody scrolls there. */
+const DRAWN_AT_ONCE = 300;
+
+function useDrawnPart<T>(all: readonly T[]) {
+  const [shown, setShown] = useState(DRAWN_AT_ONCE);
+  return {
+    part: all.slice(0, shown),
+    end: <ListEnd shown={shown} hasMore={shown < all.length} onMore={() => setShown((now) => now + DRAWN_AT_ONCE)} />,
+  };
+}
+
+const WORD_PARAGRAPH = { margin: 0, fontSize: 13, lineHeight: 1.5, whiteSpace: 'pre-wrap' } as const;
+
+function WordTable({ rows }: { readonly rows: readonly (readonly string[])[] }) {
+  const { part, end } = useDrawnPart(rows);
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
+        <tbody>
+          {part.map((row, rIdx) => (
+            <tr key={rIdx}>
+              {row.map((cell, cIdx) => (
+                <td
+                  key={cIdx}
+                  style={{
+                    border: '1px solid var(--line, rgba(255,255,255,0.14))',
+                    padding: '4px 8px',
+                    verticalAlign: 'top',
+                  }}
+                >
+                  {cell}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {end}
+    </div>
+  );
+}
+
+/** What a Word file says, with its footnotes, endnotes and comments below. */
+function WordText({ blocks, notes }: Pick<ParsedDocxDocument, 'blocks' | 'notes'>) {
+  const { part, end } = useDrawnPart([...blocks, ...notes]);
+  return (
+    <>
+      {part.map((block, idx) => {
+        if (block.kind === 'heading') {
+          return <h4 key={idx} style={{ margin: '6px 0 2px', fontSize: Math.max(13, 18 - block.level) }}>{block.text}</h4>;
+        }
+        if (block.kind === 'table') return <WordTable key={idx} rows={block.rows} />;
+        if (block.kind === 'paragraph') return <p key={idx} style={WORD_PARAGRAPH}>{block.text}</p>;
+        return (
+          <p key={idx} className="gv-muted" style={WORD_PARAGRAPH}>
+            {noteMark(block.kind, block.id)} {block.author ? `${block.author}: ` : ''}{block.text}
+          </p>
+        );
+      })}
+      {end}
+    </>
+  );
+}
+
 function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { readonly kind: OfficeKind } & Pick<DocumentArtifactViewerProps, 'dataBase64OrUri' | 'file' | 'stored' | 'preParsed'>) {
   const [parsed, setParsed] = useState<ParsedDocumentArtifact | null>(preParsed ?? null);
   const [error, setError] = useState<string | null>(null);
@@ -77,14 +140,9 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
       setLoading(false);
       return undefined;
     }
-    const problem = !dataBase64OrUri && !file && !stored
-      ? 'the file itself was not kept.'
-      : stored && stored.sizeBytes > MAX_DOCUMENT_BYTES
-        ? `it is larger than ${fileSizeText(MAX_DOCUMENT_BYTES)}. You can download it under "Files of this chat".`
-        : undefined;
-    if (problem !== undefined) {
+    if (!dataBase64OrUri && !file && !stored) {
       setParsed(null);
-      setError(problem);
+      setError('The file itself was not kept.');
       setLoading(false);
       return undefined;
     }
@@ -97,14 +155,12 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
 
     void Promise.resolve(file ?? (stored ? stored.load(leaving.signal) : decodeBase64Bytes(dataBase64OrUri ?? '')))
       .then((bytes) => {
-        if (!bytes || bytes.length > MAX_DOCUMENT_BYTES) throw new Error('it is damaged or larger than 16 MB.');
-        return parseDocumentArtifact(kind, bytes);
-      })
-      .then((doc) => {
-        if (!cancelled) {
+        if (!bytes) throw new Error('The file is damaged.');
+        return readDocument(kind, bytes, (doc) => {
+          if (cancelled) return;
           setParsed(doc);
           setLoading(false);
-        }
+        }, leaving.signal);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -124,7 +180,7 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
       {loading && <div className="gv-muted" style={{ fontSize: 12 }}>Parsing {kind.toUpperCase()} locally…</div>}
       {error && (
         <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-          This {kind.toUpperCase()} can't be shown here: {error}
+          {whyNotDone(`This ${kind.toUpperCase()} can't be shown here`, error)}
         </div>
       )}
 
@@ -133,56 +189,17 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
           data-testid="docx-document-surface"
           style={{ maxHeight: '56vh', overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}
         >
-          {parsed.blocks.length === 0 ? (
-            <div className="gv-muted" style={{ fontSize: 12 }}>Empty Word document.</div>
-          ) : (
-            parsed.blocks.map((block, idx) => {
-              if (block.kind === 'heading') {
-                return (
-                  <h4 key={idx} style={{ margin: '6px 0 2px', fontSize: Math.max(13, 18 - block.level) }}>
-                    {block.text}
-                  </h4>
-                );
-              }
-              if (block.kind === 'paragraph') {
-                return (
-                  <p key={idx} style={{ margin: 0, fontSize: 13, lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
-                    {block.text}
-                  </p>
-                );
-              }
-              return (
-                <div key={idx} style={{ overflowX: 'auto' }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                    <tbody>
-                      {block.rows.map((row, rIdx) => (
-                        <tr key={rIdx}>
-                          {row.map((cell, cIdx) => (
-                            <td
-                              key={cIdx}
-                              style={{
-                                border: '1px solid var(--line, rgba(255,255,255,0.14))',
-                                padding: '4px 8px',
-                                verticalAlign: 'top',
-                              }}
-                            >
-                              {cell}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              );
-            })
-          )}
+          {parsed.blocks.length + parsed.notes.length === 0
+            ? <div className="gv-muted" style={{ fontSize: 12 }}>Empty Word document.</div>
+            : <WordText {...parsed} />}
         </div>
       )}
 
       {!loading && !error && parsed?.kind === 'xlsx' && (() => {
         const clampedSheetIdx = Math.min(Math.max(0, sheetIdx), Math.max(0, parsed.sheets.length - 1));
         const activeSheet = parsed.sheets[clampedSheetIdx];
+        const rowCount = activeSheet?.rows.length ?? 0;
+        const isReading = parsed.reading !== undefined && clampedSheetIdx >= parsed.reading;
         return (
           <div data-testid="xlsx-workbook-surface" className="gv-dest-stack" style={{ gap: 8 }}>
             <div className="gv-row-wrap" style={{ gap: 6 }}>
@@ -196,14 +213,19 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
                   {sheet.name}
                 </button>
               ))}
+              <span className="gv-muted" style={{ fontSize: 12 }}>
+                {isReading && 'Reading… '}
+                {rowCount > 0 && `${rowCount.toLocaleString('en-US')} ${rowCount === 1 ? 'row' : 'rows'}${isReading ? ' so far' : ''}`}
+              </span>
             </div>
-            {activeSheet && activeSheet.rows.length > 0
-              ? <SheetTable key={clampedSheetIdx} rows={activeSheet.rows} />
-              : <div className="gv-muted" style={{ fontSize: 12 }}>Empty worksheet.</div>}
-            {activeSheet?.isCut && (
-              <div className="gv-muted" style={{ fontSize: 12 }}>
-                This sheet is too wide to show all of it here. The columns after the first {MAX_SHEET_COLUMNS.toLocaleString('en-US')} are left out.
+            {parsed.problem !== undefined && (
+              <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
+                {whyNotDone(`${parsed.sheets.some(({ rows }) => rows.length > 0) ? 'The rest of this file' : 'This XLSX'} can't be shown here`, parsed.problem)}
               </div>
+            )}
+            {activeSheet && rowCount > 0 && <SheetTable key={clampedSheetIdx} rows={activeSheet.rows} />}
+            {rowCount === 0 && !isReading && parsed.problem === undefined && (
+              <div className="gv-muted" style={{ fontSize: 12 }}>Empty worksheet.</div>
             )}
             {parsed.hasMissingResults && (
               <div className="gv-muted" style={{ fontSize: 12 }}>

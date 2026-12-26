@@ -323,7 +323,7 @@ describe('mod-cloudflare', () => {
     const discovered = await mgr.discover({ accountId: 'acc_A', zoneId: 'zone_B' });
     expect(discovered.selectedZone).toBeUndefined();
     expect(discovered.dnsRecords).toEqual([]);
-    expect(discovered.warnings.some((w) => w.includes('zone_B') && w.includes('acc_B') && w.includes('acc_A'))).toBe(true);
+    expect(discovered.warnings.some((w) => w.includes('belongs to another account'))).toBe(true);
 
     // 5. selectDiscoveredZone() directly also refuses foreign zone whether fetched or in-list
     const listWarnings: string[] = [];
@@ -339,7 +339,7 @@ describe('mod-cloudflare', () => {
       },
     );
     expect(fromForeignList).toBeUndefined();
-    expect(listWarnings.some((w) => w.includes('zone_B') && w.includes('acc_B'))).toBe(true);
+    expect(listWarnings.some((w) => w.includes('beta.corp.io belongs to another account'))).toBe(true);
 
     // Positive discover with same-account zoneId selects zone_A with no foreign-zone warning
     const goodDiscover = await mgr.discover({ accountId: 'acc_A', zoneId: 'zone_A' });

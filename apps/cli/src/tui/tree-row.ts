@@ -110,8 +110,8 @@ function keycaps(keys: readonly (readonly [key: string, does: string])[], tokens
   ]).map((c) => ({ ...c, chrome: true }));
 }
 
-/** The link under a cut-off table when it is the selected row: marked at the left, with its keys after it. */
-function selectTableLink(line: Line, focusBar: string, tokens: TuiThemeTokens): Line {
+/** A row that is a link, such as the one under a cut-off table, when it is the selected one: marked at the left, with its keys after it. */
+function selectLink(line: Line, keys: Parameters<typeof keycaps>[0], focusBar: string, tokens: TuiThemeTokens): Line {
   const end = line.findLastIndex((c) => c.char.trim() !== '') + 1;
   const cells: Line = line.slice(0, end).map((c) => ({
     ...c,
@@ -119,7 +119,7 @@ function selectTableLink(line: Line, focusBar: string, tokens: TuiThemeTokens): 
     fg: c.fg === tokens.textFaint ? tokens.textMuted : c.fg,
   }));
   if (cells[0]) cells[0] = { ...cells[0], char: focusBar, fg: tokens.brand, bold: true };
-  const caps = keycaps([['⏎', 'open'], ['y', 'copy whole table']], tokens);
+  const caps = keycaps(keys, tokens);
   if (end + 3 + caps.length <= line.length) cells.push(...gap(3), ...caps);
   while (cells.length < line.length) cells.push(createEmptyCell());
   return cells;
@@ -143,12 +143,15 @@ function selectCodeEnd(line: Line, focusBar: string, tokens: TuiThemeTokens): Li
 
 /** A row of a reply as the selected one. */
 export function selectTextRow(line: Line, focusBar: string, tokens: TuiThemeTokens): Line {
-  return line[0]?.folds ? selectCodeEnd(line, focusBar, tokens) : selectTableLink(line, focusBar, tokens);
+  const { folds, offers } = line[0] ?? {};
+  if (folds) return selectCodeEnd(line, focusBar, tokens);
+  return selectLink(line, offers ? [['⏎', 'do it']] : [['⏎', 'open'], ['y', 'copy whole table']], focusBar, tokens);
 }
 
-/** The block of a reply's row that can be selected: the link under a cut-off table, or the end of long code. */
+/** The block of a reply's row that can be selected: the link under a cut-off table, the end of long code, or a way on after a failure. */
 export function textRowBlock(line: Line, name: string, row: number, ownerId?: string): PaintedWorkTreeBlock | undefined {
-  const { opens: table, folds: code } = line[0] ?? {};
+  const { opens: table, folds: code, offers } = line[0] ?? {};
+  if (offers) return { id: `way:${name}`, kind: 'way', startRow: row, endRow: row, rawContent: offers.reason, offers };
   return table || code ? linkBlock({ table, code }, name, row, ownerId) : undefined;
 }
 

@@ -541,10 +541,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const reservationId = `pending_${randomUUID()}`;
     pendingDelegateReservations.add(reservationId);
     try {
-      if ((req.targetNodeId || req.placement) && daemon.clusterBridges) {
-        const remoteSpawned = await daemon.clusterBridges.trySpawnRemoteDelegatedSession(req);
-        if (remoteSpawned) return remoteSpawned;
-      }
+      const elsewhere = req.targetNodeId || req.placement ? await daemon.clusterBridges?.trySpawnRemoteDelegatedSession(req) : undefined;
+      if (elsewhere && 'sessionId' in elsewhere) return elsewhere;
+      const whyHere = elsewhere?.whyHere;
       const parent = req.parentSessionId ? sink.getSession(req.parentSessionId) : undefined;
       const project = resolveTargetProject(req.projectId ?? parent?.projectId, 'spawn delegated subagent');
       const projectId = project.id;
@@ -661,9 +660,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         });
         const prompt = req.longTexts?.length ? await withLongTexts(dataDir, child, req.prompt, req.longTexts) : req.prompt;
         const sent = engine.sendMessage(child.id, prompt, { explicitOwnerTurn: false });
-        const resultSummary = worktreeWarning
-          ? `${req.title} — Warning: ${worktreeWarning}`
-          : req.title;
+        const resultSummary = [req.title, worktreeWarning && `Warning: ${worktreeWarning}`, whyHere].filter(Boolean).join(' — ');
         const delegateResult: SpawnDelegatedSessionResult & { readonly warning?: string | undefined } = {
           sessionId: child.id,
           turnId: sent.turnId,
@@ -672,6 +669,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ...(effectiveWorktreePath ? { worktreePath: effectiveWorktreePath } : {}),
           ...(effectiveBranchName ? { branchName: effectiveBranchName } : {}),
           ...(worktreeWarning ? { warning: worktreeWarning } : {}),
+          ...(whyHere ? { whyHere } : {}),
         };
         return delegateResult;
       } catch (err) {
@@ -1313,6 +1311,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(desc.command !== undefined ? { command: desc.command } : {}),
             ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
             placesThere: desc.placesThere,
+            temporaryFolders: desc.temporaryFolders,
             rawInput: rawInputObj,
             rawCommandUnverifiable: codemodeUnverifiable,
             ...(codemodeParty ? { turnInputParty: codemodeParty } : {}),
@@ -1514,14 +1513,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         projectId: turnCtx.projectId,
         ownerPrivateAllowed: !isNonOwner,
         searchMemories: memHandle
-          ? async (q, opts) => {
-              const hits = await memHandle.store.hybridSearch(q, {
-                scope: opts.scope,
-                scopeId: opts.scopeId,
-                limit: opts.limit,
-              });
-              return hits.map((h) => ({ record: h.record, score: h.score }));
-            }
+          ? (q, opts) => memHandle.store.hybridSearch(q, { scope: opts.scope, scopeId: opts.scopeId, limit: opts.limit })
           : undefined,
         knowledgeStore: live.knowledgeStore,
         judgmentPort: live.currentJudgmentPort,
@@ -1800,12 +1792,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             engine.showRow(ctx.session.id, ctx.turnId, row);
           }, SHOW_START_AFTER_MS);
           unrefTimer(timer);
-          const end = (hasStarted: boolean): void => {
+          const end = (status: ToolActivitySummary['status']): void => {
             clearTimeout(timer);
-            if (!isShown || ctx.signal.aborted || live.daemonStopped) return;
-            engine.showRow(ctx.session.id, ctx.turnId, { ...row, status: hasStarted ? 'done' : 'error', finishedAt: Date.now() });
+            if (isShown && !live.daemonStopped) engine.showRow(ctx.session.id, ctx.turnId, { ...row, status, finishedAt: Date.now() });
           };
-          started.then((hasStarted) => end(hasStarted !== false), () => end(false));
+          orAborted(started, ctx.signal).then((hasStarted) => end(hasStarted === false ? 'error' : 'done'), () => end(ctx.signal.aborted ? 'cancelled' : 'error'));
+        };
+        /** The same for the text of a large Office file. */
+        const readingFiles = <T>(files: Promise<T>): Promise<T> => {
+          showStart(files, 'Reading the attached files');
+          return files;
         };
         /** Stop also ends a program that does not answer to a change; the next message starts it as it is set then. */
         const changeRunning = async (entry: ActiveDriverSessionEntry, change: Promise<void> | void): Promise<void> => {
@@ -1923,8 +1919,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ),
             );
           const before: Pick<DriverSessionOptions, 'history' | 'historyTokens'> = driver.id === 'native'
-            ? { history: await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel), ctx.signal) }
-            : await earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal);
+            ? { history: await readingFiles(withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel), ctx.signal)) }
+            : await readingFiles(earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
           let startedPlace: string | undefined;
@@ -2355,6 +2351,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               command: effectiveCommand,
               targetPaths: mergedTargetPaths.length > 0 ? mergedTargetPaths : req.targetPaths,
               placesThere: req.placesThere,
+              temporaryFolders: req.temporaryFolders,
               rawInput: effectiveRawInput,
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
@@ -2396,13 +2393,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               const delta = tracker.diff(live.skillsRegistry.list({ onlyEnabled: true, project }));
               skillsDeltaBlock = delta.renderedDelta;
             }
-            const triggered = live.skillsRegistry.matchTriggers(ctx.prompt, { project });
-            if (triggered.length > 0) {
-              const lines = triggered.map(
-                (m) => `- **${m.skill.name}** (id: \`${m.skill.id}\`, matched: ${m.matchedTriggers.join(', ')}): ${m.skill.description}`,
-              );
-              triggeredSkillsBlock = `[Triggered Active Skills — call \`skills_read\` to load full instructions]\n${lines.join('\n')}`;
-            }
+            triggeredSkillsBlock = await live.skillsRegistry.textForMessage(ctx.prompt, project);
           }
           const promptBlocks: string[] = [];
           if (turnRecallBlock) promptBlocks.push(`[Turn Recall — Memory & Knowledge]\n${turnRecallBlock}`);
@@ -2434,19 +2425,21 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // Also instructions that have changed since its conversation began.
               ...(program.instructionsHash === currentInstructions ? {} : { systemPrompt: liveSec.systemPrompt }),
               ...(hasMissedMessage
-                ? await earlierMessages(dataDir, ctx.session.id, unseen.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal)
+                ? await readingFiles(earlierMessages(dataDir, ctx.session.id, unseen.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal))
                 : {}),
             }).trimEnd();
             if (catchUp) promptBlocks.unshift(catchUp);
-            const current = await withAttachedFiles(dataDir, ctx.session.id, ctx.prompt, attachments, ctx.signal);
+            const [current, earlier] = await readingFiles(Promise.all([
+              withAttachedFiles(dataDir, ctx.session.id, ctx.prompt, attachments, ctx.signal),
+              Promise.all(missed.map((m) => withAttachedFiles(dataDir, ctx.session.id, m.text, m.attachments, ctx.signal))),
+            ]));
             userRequest = current.text;
-            const earlier = await Promise.all(missed.map((m) => withAttachedFiles(dataDir, ctx.session.id, m.text, m.attachments, ctx.signal)));
             attachments = [...earlier.flatMap((m) => m.files), ...current.files];
             if (earlier.length > 0) {
               promptBlocks.push(`[Earlier messages that did not reach you]\n${earlier.map((m) => m.text).join('\n\n')}`);
             }
           } else if (driver.id === 'native') {
-            const message = await withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments }, windowOf(effectiveModel), ctx.signal);
+            const message = await readingFiles(withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments }, windowOf(effectiveModel), ctx.signal));
             userRequest = message.content;
             attachments = message.attachments;
           }
@@ -3141,6 +3134,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(desc.command !== undefined ? { command: desc.command } : {}),
       ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
       placesThere: desc.placesThere,
+      temporaryFolders: desc.temporaryFolders,
       rawInput: parsedInputObj,
       rawCommandUnverifiable: wfUnverifiable,
       ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),

@@ -162,7 +162,7 @@ export class UserCommits {
         throw new Error(`Git can't use the hooks in its settings for this folder. Nothing was committed.\n\n${hooks.fault}`);
       }
       const hookRun = hooks.programs.length > 0 && isTrusted
-        ? await CommitHookRun.prepare({ hooks, ...place, contained: isGitContained(this.containment), useSandbox: !this.options.isSandboxOff?.() })
+        ? await CommitHookRun.prepare({ hooks, worktree: place.worktree, gitFolder: place.gitFolder, contained: isGitContained(this.containment), useSandbox: !this.options.isSandboxOff?.() })
         : undefined;
       const startedAt = Date.now();
       under = { id, startedAt, hooks, hookRun, stoppedBy: null };

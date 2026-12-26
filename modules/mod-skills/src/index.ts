@@ -12,7 +12,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule, ledFromChannel, shortTitle } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
@@ -23,11 +23,13 @@ import { classifyCredentialScope } from '@goodvibes/policy';
 import {
   assertSafeWorkspaceDir,
   assertWithinWorkspace,
-  compileSafeRegex,
+  doInSteps,
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
   openInPlace,
+  Pace,
   resolvePathThroughSymlinks,
+  safeRegexOrWhy,
   type SafeRegex,
 } from '@goodvibes/sandbox';
 
@@ -78,9 +80,6 @@ const MAX_SKILL_BYTES = 512 * 1024;
 export const DEFAULT_SKILL_READ_MAX_BYTES = 32 * 1024;
 export const MAX_SKILL_READ_CAP_BYTES = 128 * 1024;
 
-const MAX_TRIGGER_PROMPT_CHARS = 16 * 1024;
-const MAX_TRIGGERS_PER_SKILL = 32;
-const DEFAULT_MAX_TRIGGER_MATCHES = 16;
 const DEFAULT_INDEX_MAX_CHARS = 4_096;
 const DEFAULT_INDEX_MAX_DESCRIPTION_CHARS = 160;
 const DEFAULT_INDEX_MAX_TRIGGER_HINTS = 5;
@@ -114,7 +113,6 @@ export interface SkillDiscoveryRoot {
 export interface MatchTriggeredSkillsOptions {
   /** Only what sessions of the project in this folder get. */
   readonly project?: string | undefined;
-  readonly maxMatches?: number | undefined;
   readonly includeUnapproved?: boolean | undefined;
 }
 
@@ -253,9 +251,17 @@ function stripInlineContentFromSkill(skill: DiscoveredSkill): DiscoveredSkill {
   return rest;
 }
 
-const triggerRegexCache = new Map<string, SafeRegex | null>();
+/** The compiled patterns of triggers, and of those that can't be used, why. */
+const triggerRegexCache = new Map<string, SafeRegex | string>();
 
-function parseRegexTrigger(trigger: string): { readonly pattern: string; readonly ignoreCase: boolean; readonly multiline: boolean; readonly dotAll: boolean } | null {
+interface RegexTrigger {
+  readonly pattern: string;
+  readonly ignoreCase: boolean;
+  readonly multiline: boolean;
+  readonly dotAll: boolean;
+}
+
+function parseRegexTrigger(trigger: string): RegexTrigger | null {
   const slashMatch = /^\/(.+)\/([ims]*)$/.exec(trigger);
   if (slashMatch) {
     const flags = slashMatch[2] ?? '';
@@ -275,26 +281,11 @@ function parseRegexTrigger(trigger: string): { readonly pattern: string; readonl
   return null;
 }
 
-function getCachedTriggerSafeRegex(
-  pattern: string,
-  opts: { readonly ignoreCase: boolean; readonly multiline: boolean; readonly dotAll: boolean },
-): SafeRegex | null {
-  const cacheKey = `${opts.ignoreCase ? 'i' : ''}${opts.multiline ? 'm' : ''}${opts.dotAll ? 's' : ''}:${pattern}`;
-  if (triggerRegexCache.has(cacheKey)) {
-    return triggerRegexCache.get(cacheKey) ?? null;
-  }
-  let compiled: SafeRegex | null = null;
-  try {
-    compiled = compileSafeRegex(pattern, {
-      ignoreCase: opts.ignoreCase,
-      multiline: opts.multiline,
-      dotAll: opts.dotAll,
-      maxInputChars: MAX_TRIGGER_PROMPT_CHARS,
-      label: 'Skill trigger regex',
-    });
-  } catch {
-    compiled = null;
-  }
+function compiledTrigger({ pattern, ...flags }: RegexTrigger): SafeRegex | string {
+  const cacheKey = `${flags.ignoreCase ? 'i' : ''}${flags.multiline ? 'm' : ''}${flags.dotAll ? 's' : ''}:${pattern}`;
+  const known = triggerRegexCache.get(cacheKey);
+  if (known !== undefined) return known;
+  const compiled = safeRegexOrWhy(pattern, flags);
   if (triggerRegexCache.size >= SAFE_REGEX_CACHE_LIMIT) {
     const oldest = triggerRegexCache.keys().next().value;
     if (oldest !== undefined) triggerRegexCache.delete(oldest);
@@ -303,21 +294,30 @@ function getCachedTriggerSafeRegex(
   return compiled;
 }
 
+/** Why a skill isn't brought up by some of its triggers. */
+export function triggerProblem({ triggers }: Pick<DiscoveredSkill, 'triggers'>): string | undefined {
+  const problems = triggers.flatMap((trigger) => {
+    const regex = parseRegexTrigger(trigger.trim());
+    const compiled = regex && compiledTrigger(regex);
+    return typeof compiled === 'string' ? [`Its trigger "${shortTitle(trigger, 80)}" can't be used: ${compiled}.`] : [];
+  });
+  return problems.length > 0 ? problems.join(' ') : undefined;
+}
+
 /**
- * Match a user prompt against parsed skill `triggers` using bounded-cost case-insensitive
- * substring matching and linear-time `SafeRegex` patterns (`/pattern/flags` or `regex:pattern`).
+ * The skills that a text brings up, the ones with the most matches first. A trigger is a piece of text in any case, or a
+ * pattern (`/pattern/flags` or `regex:pattern`). Everything else goes on while it looks through a long text.
  * Only matches enabled & approved skills unless `opts.includeUnapproved` is true.
  */
-export function matchTriggeredSkills(
+export async function matchTriggeredSkills(
   prompt: string,
   skills: readonly DiscoveredSkill[],
   opts?: MatchTriggeredSkillsOptions,
-): TriggeredSkillMatch[] {
-  const boundedPrompt = prompt.length > MAX_TRIGGER_PROMPT_CHARS ? prompt.slice(0, MAX_TRIGGER_PROMPT_CHARS) : prompt;
-  if (!boundedPrompt.trim()) return [];
-  const lowerPrompt = boundedPrompt.toLowerCase();
+): Promise<TriggeredSkillMatch[]> {
+  if (!prompt.trim()) return [];
+  const lowerPrompt = prompt.toLowerCase();
   const includeUnapproved = opts?.includeUnapproved === true;
-  const maxMatches = Math.max(1, Math.min(Math.floor(opts?.maxMatches ?? DEFAULT_MAX_TRIGGER_MATCHES), 64));
+  const pace = new Pace();
 
   const matches: TriggeredSkillMatch[] = [];
   for (const skill of skills) {
@@ -325,24 +325,15 @@ export function matchTriggeredSkills(
     if (skill.triggers.length === 0) continue;
 
     const matched: string[] = [];
-    const seen = new Set<string>();
-    const limit = Math.min(skill.triggers.length, MAX_TRIGGERS_PER_SKILL);
-    for (let i = 0; i < limit; i += 1) {
-      const rawTrigger = skill.triggers[i]!.trim();
-      if (!rawTrigger || seen.has(rawTrigger)) continue;
-
-      const regexSpec = parseRegexTrigger(rawTrigger);
-      let isHit = false;
-      if (regexSpec) {
-        const re = getCachedTriggerSafeRegex(regexSpec.pattern, regexSpec);
-        isHit = re ? re.test(boundedPrompt) : false;
-      } else {
-        isHit = lowerPrompt.includes(rawTrigger.toLowerCase());
-      }
-      if (isHit) {
-        seen.add(rawTrigger);
-        matched.push(rawTrigger);
-      }
+    for (const trigger of new Set(skill.triggers.map((raw) => raw.trim()))) {
+      if (!trigger) continue;
+      const regex = parseRegexTrigger(trigger);
+      const compiled = regex && compiledTrigger(regex);
+      const isHit = compiled === null
+        ? lowerPrompt.includes(trigger.toLowerCase())
+        : typeof compiled !== 'string' && await doInSteps(compiled.testSteps(prompt));
+      if (isHit) matched.push(trigger);
+      if (pace.isDue()) await pace.rest();
     }
     if (matched.length > 0) {
       matches.push({
@@ -352,8 +343,20 @@ export function matchTriggeredSkills(
     }
   }
 
-  matches.sort((a, b) => (b.matchedTriggers.length - a.matchedTriggers.length) || a.skill.id.localeCompare(b.skill.id));
-  return matches.slice(0, maxMatches);
+  return matches.sort((a, b) => (b.matchedTriggers.length - a.matchedTriggers.length) || a.skill.id.localeCompare(b.skill.id));
+}
+
+/** So many skills are described to the agent with a message; of more it gets the names. */
+const DESCRIBED_WITH_A_MESSAGE = 16;
+
+function triggeredSkillsText(matches: readonly TriggeredSkillMatch[]): string {
+  if (matches.length === 0) return '';
+  const lines = matches.slice(0, DESCRIBED_WITH_A_MESSAGE).map(
+    ({ skill, matchedTriggers }) => `- **${skill.name}** (id: \`${skill.id}\`, matched: ${matchedTriggers.join(', ')}): ${skill.description}`,
+  );
+  const others = matches.slice(DESCRIBED_WITH_A_MESSAGE).map(({ skill }) => `\`${skill.id}\``);
+  if (others.length > 0) lines.push(`- ${others.length} more by their id: ${others.join(', ')}`);
+  return `[Triggered Active Skills — call \`skills_read\` to load full instructions]\n${lines.join('\n')}`;
 }
 
 function sanitizeIndexField(raw: string, maxLen: number): string {
@@ -972,8 +975,8 @@ export function parseSkillFrontmatter(rawContent: string): {
       if (!rawVal) {
         activeList = targetList;
       } else if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
-        const inner = rawVal.slice(1, -1);
-        for (const item of inner.split(',')) {
+        // A comma between quotes belongs to the item, as in the pattern "/a{1,3}/".
+        for (const [item] of rawVal.slice(1, -1).matchAll(/\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^,]+)/g)) {
           const clean = stripMatchedQuotes(item.trim());
           if (clean) targetList.push(clean);
         }
@@ -1041,13 +1044,13 @@ function checkBundleSourceUrl(rawUrl: string): string {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('Refused skill bundle sourceUrl: invalid URL.');
+    throw new Error('The address the skills came from is not an address on the web.');
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error(`Refused skill bundle sourceUrl: unsupported URL scheme "${parsed.protocol}" (only http: and https: are allowed).`);
+    throw new Error('The address the skills came from has to begin with https:// or http://.');
   }
   if (parsed.username || parsed.password) {
-    throw new Error('Refused skill bundle sourceUrl: embedded URL credentials are not allowed.');
+    throw new Error('The address the skills came from has a name or a password in it. Leave it out.');
   }
   return parsed.href;
 }
@@ -1844,9 +1847,14 @@ export class SkillRegistry {
   /**
    * Match a prompt against active skills' parsed trigger patterns.
    */
-  matchTriggers(prompt: string, opts?: MatchTriggeredSkillsOptions): TriggeredSkillMatch[] {
+  matchTriggers(prompt: string, opts?: MatchTriggeredSkillsOptions): Promise<TriggeredSkillMatch[]> {
     const { project, includeUnapproved } = opts ?? {};
     return matchTriggeredSkills(prompt, this.list({ onlyEnabled: includeUnapproved !== true, project }), opts);
+  }
+
+  /** What the agent is told with a message about the skills it brings up; empty when there are none. */
+  async textForMessage(prompt: string, project?: string): Promise<string> {
+    return triggeredSkillsText(await this.matchTriggers(prompt, { project }));
   }
 
   listLedger(opts?: Parameters<SkillRegistry['ledgerPage']>[0]): readonly SkillLedgerEntry[] {
@@ -1991,17 +1999,17 @@ export class SkillRegistry {
     const existing = this.skills.get(id);
     if (existing) {
       if (existing.sourceTier !== 'db') {
-        throw new SkillNotRewritableError(`Refused overwriting non-DB skill "${id}" (sourceTier="${existing.sourceTier ?? 'unknown'}") via upsert.`);
+        throw new SkillNotRewritableError(`Skill "${id}" is the file ${existing.path}. Change that file, or take another name.`);
       }
       if (reconcileOpts) {
         if (!reconcileOpts.ownedIds.has(id)) {
           throw new SkillNotRewritableError(
-            `Refused overwriting pre-existing unowned DB skill "${id}" (reviewState="${existing.reviewState}") during bundle reconciliation.`,
+            `There is a skill "${id}" already that doesn't come from this plugin, so it stays as it is.`,
           );
         }
       } else if (existing.reviewState === 'approved') {
         throw new SkillNotRewritableError(
-          `Refused overwriting approved skill "${id}" via upsert; demote via admin governance first.`,
+          `Skill "${id}" is approved, so it isn't overwritten. Reject it first, or take another name.`,
         );
       }
     }
@@ -2156,7 +2164,7 @@ export class SkillRegistry {
     const current = this.skills.get(entry.skillId);
     if ((entry.sourceTier && entry.sourceTier !== 'db') || (current && current.sourceTier !== 'db')) {
       throw new SkillNotRewritableError(
-        `Refused rolling back non-DB skill "${entry.skillId}" (sourceTier="${current?.sourceTier ?? entry.sourceTier ?? 'unknown'}").`,
+        `Skill "${entry.skillId}" is a file${current?.path ? `, ${current.path}` : ''}. GoodVibes doesn't change it back; do that in the file.`,
       );
     }
 
@@ -2377,7 +2385,7 @@ export class SkillRegistry {
     // Enforce governance on read so disabled, draft, or rejected skills cannot be bypassed by ID
     if (!options?.allowUnapproved && (!skill.enabled || skill.reviewState !== 'approved')) {
       throw new Error(
-        `Refused reading skill "${id}": skill is ${!skill.enabled ? 'disabled' : `not approved (reviewState="${skill.reviewState}")`}.`,
+        `Skill "${id}" is ${!skill.enabled ? 'disabled' : `not approved${skill.reviewState === 'rejected' ? '; it was rejected' : ''}`}. That is changed in the library, under Skills.`,
       );
     }
     if (skill.inlineContent !== undefined && !skill.rootDir) {
@@ -2537,7 +2545,12 @@ export function createSkillsModule(
           onlyEnabled: z.boolean().optional(),
           project: SkillProjectSchema.describe('Only the skills of the project in this folder and those for every project'),
         }).optional(),
-        handler: async (p) => ({ skills: reg.list({ onlyEnabled: p?.onlyEnabled, project: projectFor(p?.project) }) }),
+        handler: async (p) => ({
+          skills: reg.list({ onlyEnabled: p?.onlyEnabled, project: projectFor(p?.project) }).map((skill) => {
+            const problem = triggerProblem(skill);
+            return problem === undefined ? skill : { ...skill, problem };
+          }),
+        }),
       });
       ctx.registerRpc({
         method: 'skills.availableIndex',
@@ -2560,15 +2573,20 @@ export function createSkillsModule(
       ctx.registerRpc({
         method: 'skills.matchTriggers',
         riskClass: 'admin',
-        description: 'Match a prompt against enabled and approved skills using bounded substring and SafeRegex triggers',
+        description: 'Match a prompt against the triggers of enabled and approved skills. With maxMatches, leftOut names the others',
         inputSchema: z.object({
           prompt: z.string(),
-          maxMatches: z.number().int().min(1).max(64).optional(),
+          maxMatches: z.number().int().min(1).optional(),
           project: SkillProjectSchema,
         }),
-        handler: async (p) => ({
-          matches: reg.matchTriggers(p.prompt, { maxMatches: p.maxMatches, project: projectFor(p.project) }),
-        }),
+        handler: async (p) => {
+          const matches = await reg.matchTriggers(p.prompt, { project: projectFor(p.project) });
+          const { maxMatches: most = matches.length } = p;
+          return {
+            matches: matches.slice(0, most),
+            ...(matches.length > most ? { leftOut: matches.slice(most).map(({ skill: { id, name } }) => ({ id, name })) } : {}),
+          };
+        },
       });
       ctx.registerRpc({
         method: 'skills.read',
@@ -2687,10 +2705,7 @@ export function createSkillsModule(
         activityLabel: () => 'Listing available skills',
         execute: async (_i, toolCtx) => {
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
-            return {
-              output: 'Refused skills_list: non-owner / peer-exposed session cannot read private owner skills.',
-              isError: true,
-            };
+            return { output: ledFromChannel('your skills'), isError: true };
           }
           const skills = reg.list({ onlyEnabled: true, project: projectOf(toolCtx?.sessionId) });
           return { output: skills.map((s) => `- ${s.id}: ${s.description}`).join('\n') || '(no skills)', detail: `${skills.length} skills` };
@@ -2707,10 +2722,7 @@ export function createSkillsModule(
         activityLabel: (i) => `Reading skill ${(i as { id?: string }).id ?? ''}`,
         execute: async (i, toolCtx) => {
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId ?? '')) {
-            return {
-              output: 'Refused skills_read: non-owner / peer-exposed session cannot read private owner skills.',
-              isError: true,
-            };
+            return { output: ledFromChannel('your skills'), isError: true };
           }
           const parsed = i as { readonly id: string; readonly maxReadBytes?: number | undefined };
           const { skill, content } = reg.read(parsed.id, { project: projectOf(toolCtx?.sessionId) });

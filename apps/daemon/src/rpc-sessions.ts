@@ -2132,10 +2132,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           'session.handoff with targetUrl requires a non-empty targetBearerToken (or bearerToken) to authenticate against the target daemon',
         );
       }
-      const find = async (): Promise<PlaceOfComputer> => {
-        if (!resolvedLinkId) return resolveSafeServiceDestination(p.targetUrl!, 'session handoff target URL');
+      const find = async (signal?: AbortSignal): Promise<PlaceOfComputer> => {
+        if (!resolvedLinkId) return resolveSafeServiceDestination(p.targetUrl!, 'session handoff target URL', { signal });
         if (!live.peerLinksStore) throw new Error('mod-peer-links must be enabled to hand off a session via peerId/linkId');
-        return live.peerLinksStore.placeOf({ linkId: resolvedLinkId });
+        return live.peerLinksStore.placeOf({ linkId: resolvedLinkId, signal });
       };
 
       /** What there is in the worktree of the session that nothing else has, when it stayed here. */
@@ -2175,7 +2175,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         await evictCachedDriver(p.sessionId);
       };
 
-      const { url } = await find();
+      const { url } = await find(call?.signal);
       let leftHere: Awaited<ReturnType<typeof workLeftHere>>;
       const { waits, moved } = moves.move({
         sessionId: p.sessionId,

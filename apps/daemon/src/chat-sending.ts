@@ -46,7 +46,7 @@ export interface ChatMove {
   readonly sessionId: string;
   /** What the person calls the computer. */
   readonly to: string;
-  readonly find: () => Promise<PlaceOfComputer>;
+  readonly find: (signal: AbortSignal) => Promise<PlaceOfComputer>;
   readonly token: string;
   readonly targetProjectId?: string | undefined;
   /** Whether the files and the history of its folders go along. */

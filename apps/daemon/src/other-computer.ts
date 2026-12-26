@@ -91,7 +91,7 @@ export class OtherComputer {
 
   constructor(
     /** Asked again after a lost connection: the computer can have another address by then. */
-    private readonly find: () => Promise<PlaceOfComputer>,
+    private readonly find: (signal: AbortSignal) => Promise<PlaceOfComputer>,
     private readonly token: string,
     private readonly signal: AbortSignal,
     /** Hears when there is no connection, and when there is one again. */
@@ -199,7 +199,7 @@ export class OtherComputer {
   }
 
   private async line(): Promise<ReturnType<typeof requestsToOther>> {
-    this.requests ??= requestsToOther({ name: 'The other computer', ...await this.find(), keepsConnection: true });
+    this.requests ??= requestsToOther({ name: 'The other computer', ...await this.find(this.signal), keepsConnection: true });
     return this.requests;
   }
 

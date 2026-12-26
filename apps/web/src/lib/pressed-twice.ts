@@ -3,9 +3,10 @@
  * and then opened, a message is taken back and then sent again. So what a press asks for is kept together with what it asks
  * for after each answer. When the same button is pressed meanwhile and asks for the same, it gets the answers of the first
  * press, up to the last of them. So does the second half of a double click, also when all of it is done already.
+ * Once something was typed or chosen there again, the next press is for another one, also when that is equal.
  */
 import { controlOf } from './click-place.ts';
-import { isSecondClick, pressNumber } from './one-press.ts';
+import { changeNumber, isSecondClick, pressNumber } from './one-press.ts';
 
 interface Asked {
   readonly client: object;
@@ -13,6 +14,8 @@ interface Asked {
   readonly params: unknown;
   readonly press: number;
   readonly button: EventTarget | null;
+  /** How often something was typed or chosen before it. */
+  readonly changes: number;
   readonly answer: Promise<unknown>;
   /** What was asked for when the answer was there. */
   readonly next: Asked[];
@@ -62,17 +65,18 @@ export function askOnce<T>(client: object, method: string, params: unknown, ask:
   if ((!before && !isPress(event)) || MEANT_TWICE.has(method)) return ask();
   const press = before?.press ?? pressNumber();
   const button = before ? before.button : event ? buttonOf(event) : null;
+  const changes = before ? before.changes : changeNumber(button);
   const isSame = (one: Asked): boolean =>
     one.client === client && one.method === method && JSON.stringify(one.params) === JSON.stringify(params);
   const same = before
     ? (before.isShared ? before.next.find(isSame) : undefined)
     // What the first press has done already, the second one may leave out: it begins at a later call
-    : pressed.flatMap(withNext).find((one) => one.button === button && (isUnderWay(one) || (one.press === press && isSecondClick())) && isSame(one));
+    : pressed.flatMap(withNext).find((one) => one.button === button && one.changes === changes && (isUnderWay(one) || (one.press === press && isSecondClick())) && isSame(one));
   if (same) {
     same.isShared = true;
     return handOver(same);
   }
-  const asked: Asked = { client, method, params, press, button, answer: ask(), next: [], isAnswered: false, isShared: false };
+  const asked: Asked = { client, method, params, press, button, changes, answer: ask(), next: [], isAnswered: false, isShared: false };
   const end = (): void => { asked.isAnswered = true; };
   asked.answer.then(end, end);
   if (before) before.next.push(asked);

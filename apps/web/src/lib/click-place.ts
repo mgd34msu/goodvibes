@@ -10,7 +10,7 @@
 import { NOTICES_ID, openDialog } from './modal-portal.ts';
 
 /** Where a click only puts the cursor. */
-const FIELD = 'textarea, [contenteditable="true"], input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="file"], [type="range"], [type="color"], [type="hidden"])';
+export const FIELD = 'textarea, [contenteditable="true"], input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="file"], [type="range"], [type="color"], [type="hidden"])';
 const CONTROL = `button, a[href], summary, select, label, input:not([type="hidden"]), [role="button"], [role="switch"], [role="tab"], ${FIELD}`;
 /** What comes up by itself, over the page or in the middle of it. */
 const COMES_UP = '[role="dialog"], [role="alertdialog"], [role="alert"]';

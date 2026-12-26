@@ -253,7 +253,10 @@ export async function argumentsOf({ pid, variables }: SeenProcess): Promise<read
  * can have such arguments, so what may end is decided by where a process stands.
  */
 export const saysItHelps = (args: readonly string[]): boolean =>
-  args.slice(1, 6).some((one) => one.includes(`# ${HELPER}`) || one.includes(`/* ${HELPER}`));
+  args.slice(1, 6).some((one) => one.includes(`# ${HELPER}`)) || helpsInBun(args);
+
+/** Whether that helper is one in JavaScript. */
+export const helpsInBun = (args: readonly string[]): boolean => args.slice(1, 6).some((one) => one.includes(`/* ${HELPER}`));
 
 /** Signals each of them that is still the one that was seen. */
 export async function signalProcesses(processes: readonly SeenProcess[], signal: NodeJS.Signals): Promise<void> {

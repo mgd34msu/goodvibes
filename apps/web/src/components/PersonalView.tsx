@@ -33,6 +33,7 @@ import { MailPage } from './MailPage.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { Tab } from './Tab.tsx';
 
 type PersonalTab = 'mail' | 'calendar' | 'occasions' | 'checkins' | 'payments' | 'home' | 'profile';
 
@@ -310,7 +311,6 @@ export function PersonalView(props: {
       setCardVaultNumber('');
       setCardVaultCvv('');
     }
-    if (tab !== 'calendar') unsavedSourceRef.current = withoutSecrets(unsavedSourceRef.current);
     payCheckGenRef.current += 1;
   }, [tab]);
 
@@ -345,6 +345,8 @@ export function PersonalView(props: {
   const payLimitValid = Number.isFinite(parsedPayLimit) && parsedPayLimit > 0;
   const parsedPayCheckAmt = payCheckAmt.trim() ? Number(payCheckAmt) : NaN;
   const payCheckAmtValid = Number.isFinite(parsedPayCheckAmt) && parsedPayCheckAmt > 0;
+  const isTabOff = isOwnPage ? pageOff === tab : readings[tab]?.isOff === true;
+  const shown = client && isTabOff ? undefined : tab;
 
   return (
     <div className="gv-dest-root">
@@ -370,7 +372,7 @@ export function PersonalView(props: {
         </div>
       </div>
 
-      {client && (isOwnPage ? pageOff === tab : readings[tab]?.isOff) ? (
+      {client && isTabOff ? (
         <SwitchedOff
           key={tab}
           client={client}
@@ -384,47 +386,6 @@ export function PersonalView(props: {
       ) : (
         <>
           {!isOwnPage && <ReadingLine reading={readings[tab]} what={PARTS[tab].what} onLoad={() => void loadTab()} />}
-          {tab === 'calendar' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>New Event</strong>
-                <EventForm client={client} unsaved={unsavedEventRef} onNotify={onNotify} onSaved={() => setCalendarChanges((n) => n + 1)} />
-                <CalendarSources client={client} {...calendars} unsaved={unsavedSourceRef} onNotify={onNotify} onChanged={calendarChanged} />
-              </div>
-              <CalendarEvents
-                client={client}
-                isConnected={state.connection === 'connected'}
-                changes={calendarChanges}
-                news={state.calendarChanges}
-                accounts={calendars.accounts}
-                ownerEmail={ownerEmail}
-                onNotify={onNotify}
-              />
-            </div>
-          )}
-
-          {tab === 'mail' && (
-            <MailPage
-              client={client}
-              hostId={hostId}
-              isConnected={state.connection === 'connected'}
-              changes={state.mailChanges}
-              onNotify={onNotify}
-              onModuleOff={() => setPageOff('mail')}
-            />
-          )}
-
-          {tab === 'occasions' && (
-            <DatesPage
-              client={client}
-              isConnected={state.connection === 'connected'}
-              changes={state.occasionChanges}
-              unsaved={unsavedDatesRef}
-              onNotify={onNotify}
-              onModuleOff={() => setPageOff('occasions')}
-            />
-          )}
-
           {tab === 'checkins' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
@@ -889,15 +850,6 @@ export function PersonalView(props: {
             </div>
           )}
 
-          {tab === 'home' && (
-            <HomePage
-              client={client}
-              isConnected={state.connection === 'connected'}
-              onNotify={onNotify}
-              onModuleOff={() => setPageOff('home')}
-            />
-          )}
-
           {tab === 'profile' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
@@ -1030,6 +982,52 @@ export function PersonalView(props: {
           )}
         </>
       )}
+      <Tab id="calendar" shown={shown}>
+        <div className="gv-dest-grid">
+          <div className="gv-card">
+            <strong>New Event</strong>
+            <EventForm client={client} unsaved={unsavedEventRef} onNotify={onNotify} onSaved={() => setCalendarChanges((n) => n + 1)} />
+            <CalendarSources client={client} {...calendars} unsaved={unsavedSourceRef} onNotify={onNotify} onChanged={calendarChanged} />
+          </div>
+          <CalendarEvents
+            client={client}
+            isConnected={state.connection === 'connected'}
+            changes={calendarChanges}
+            news={state.calendarChanges}
+            accounts={calendars.accounts}
+            ownerEmail={ownerEmail}
+            onNotify={onNotify}
+          />
+        </div>
+      </Tab>
+      <Tab id="mail" shown={shown}>
+        <MailPage
+          client={client}
+          hostId={hostId}
+          isConnected={state.connection === 'connected'}
+          changes={state.mailChanges}
+          onNotify={onNotify}
+          onModuleOff={() => setPageOff('mail')}
+        />
+      </Tab>
+      <Tab id="occasions" shown={shown}>
+        <DatesPage
+          client={client}
+          isConnected={state.connection === 'connected'}
+          changes={state.occasionChanges}
+          unsaved={unsavedDatesRef}
+          onNotify={onNotify}
+          onModuleOff={() => setPageOff('occasions')}
+        />
+      </Tab>
+      <Tab id="home" shown={shown}>
+        <HomePage
+          client={client}
+          isConnected={state.connection === 'connected'}
+          onNotify={onNotify}
+          onModuleOff={() => setPageOff('home')}
+        />
+      </Tab>
 
       <ConfirmDialog
         open={confirmAction !== null}

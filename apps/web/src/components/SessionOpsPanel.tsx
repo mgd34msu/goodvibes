@@ -12,6 +12,7 @@ import { ChatWait } from './ChatWait.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import { Rooms } from './Rooms.tsx';
 import { ShareLinks } from './ShareLinks.tsx';
+import { Tab } from './Tab.tsx';
 
 const TABS = [
   ['chat', 'This chat', Layers],
@@ -47,20 +48,18 @@ export function SessionOpsPanel({ client, state, activeSessionId, onSelectSessio
       {/* What is typed for one chat never goes to another. */}
       {session && (
         <div key={session.id} className="gv-dest-stack" style={tab === 'rooms' ? { display: 'none' } : undefined}>
-          {tab === 'chat' && (
-            <>
-              <ShortenChat {...all} session={session} />
-              <ChatWait {...all} session={session} wait={state.suspendedBySession?.[session.id]} lastSignal={state.lastSignalBySession?.[session.id]} />
-              <ChatFolders {...all} session={session} />
-              {session.driverId === 'native' && <ContextEdits {...all} session={session} />}
-            </>
-          )}
-          {tab === 'branches' && <ChatBranches {...all} session={session} />}
-          {tab === 'move' && <ChatMove {...all} session={session} />}
-          {tab === 'links' && <ShareLinks {...all} session={session} />}
+          <Tab id="chat" shown={tab}>
+            <ShortenChat {...all} session={session} />
+            <ChatWait {...all} session={session} wait={state.suspendedBySession?.[session.id]} lastSignal={state.lastSignalBySession?.[session.id]} />
+            <ChatFolders {...all} session={session} />
+            {session.driverId === 'native' && <ContextEdits {...all} session={session} />}
+          </Tab>
+          <Tab id="branches" shown={tab}><ChatBranches {...all} session={session} /></Tab>
+          <Tab id="move" shown={tab}><ChatMove {...all} session={session} /></Tab>
+          <Tab id="links" shown={tab}><ShareLinks {...all} session={session} /></Tab>
         </div>
       )}
-      {tab === 'rooms' && <Rooms {...all} changes={state.roomChanges} onSelectSession={onSelectSession} />}
+      <Tab id="rooms" shown={tab}><Rooms {...all} changes={state.roomChanges} onSelectSession={onSelectSession} /></Tab>
       <StepUpVerificationModal
         open={pendingPrompt !== null}
         prompt={pendingPrompt}

@@ -13,9 +13,11 @@ import { NO_SIGN_IN, refusedByServer } from './imap.ts';
 import { assertFits, MailEndUnknownError } from './mail-handover.ts';
 import { composeRfc5322Message, type ComposedMail } from './mime.ts';
 import {
+  ConnectionOverError,
   connectPinnedMailSocket,
   createLineSocketReader,
   mailServerSilent,
+  MAX_REASON_CHARS,
   noConnection,
   resolveSafeMailDestination,
 } from './pinned-transport.ts';
@@ -23,8 +25,8 @@ import {
 /** Some servers let a sender wait before they answer. This is how long they may (RFC 5321, 4.5.3.2). */
 const SMTP_ANSWER_MS = 5 * 60_000;
 
-/** So much of what the server says is shown. */
-const MAX_REASON_CHARS = 400;
+/** While a mail is on its way, whatever the server says is its refusal. */
+const A_LINE = /\n/;
 
 interface SmtpAnswer {
   readonly code: number;
@@ -94,6 +96,7 @@ export async function sendViaSmtp(config: {
   }
 
   let io: ReturnType<typeof createLineSocketReader> | null = null;
+  let isAllSent = false;
   try {
     io = createLineSocketReader(sock, { silenceMs: SMTP_ANSWER_MS, signal: config.signal });
     const greet = await io.readSmtpResponse();
@@ -194,18 +197,24 @@ export async function sendViaSmtp(config: {
     const dataRes = await io.readSmtpResponse();
     if (dataRes.code !== 354) throw refusal(NOT_TAKEN, dataRes);
 
-    await io.sendAll(withDoubledDots(mail.pieces()));
+    // Without its end the server sends nothing of the mail.
+    if (!await io.sendAll(withDoubledDots(mail.pieces()), A_LINE)) throw refusal(NOT_TAKEN, await io.readSmtpResponse());
     await config.onLastStep?.();
+    if (io.breaksOff(A_LINE)) throw refusal(NOT_TAKEN, await io.readSmtpResponse());
+    isAllSent = true;
     let doneRes: SmtpAnswer;
     try {
-      await io.sendAll(['\r\n.\r\n']);
+      await io.sendAll(['\r\n.\r\n'], A_LINE);
       doneRes = await io.readSmtpResponse();
     } catch (err) {
       throw new MailEndUnknownError(err instanceof Error ? err.message : String(err), 'See whether it arrived before you send it again.');
     }
     if (doneRes.code !== 250) throw refusal(NOT_TAKEN, doneRes);
-    io.sendLine('QUIT');
+    try { io.sendLine('QUIT'); } catch { /* the mail is out */ }
     return { messageId: mail.messageId };
+  } catch (err) {
+    if (err instanceof ConnectionOverError && !isAllSent) throw new Error(`${err.message.replace(/\.$/, '')}. The mail did not go out.`, { cause: err });
+    throw err;
   } finally {
     try { io?.detach(); } catch { /* ignore */ }
     try { sock.destroy(); } catch { /* ignore */ }

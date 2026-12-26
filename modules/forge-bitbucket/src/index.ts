@@ -7,6 +7,7 @@ import {
   chatsOf,
   defineModule,
   type EnteredKeys,
+  firstChars,
   type GoodVibesModule,
   hasLineBreak,
   hasToLookLike,
@@ -388,7 +389,7 @@ export interface BitbucketModuleOptions {
 /** What the call of a tool says it works on, when the repository is named. */
 const labelOf = (what: string, input: unknown): string => {
   const { workspace, repoSlug } = input as { readonly workspace?: string; readonly repoSlug?: string };
-  return `Listing Bitbucket ${what}${workspace && repoSlug ? ` (${workspace}/${repoSlug})` : ''}`.slice(0, 120);
+  return firstChars(`Listing Bitbucket ${what}${workspace && repoSlug ? ` (${workspace}/${repoSlug})` : ''}`, 120);
 };
 
 const sayCheck = ({ name, state, description, url }: BitbucketCheck): string =>

@@ -194,7 +194,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
       title: name,
       lines: [...(desc ? [{ text: desc }] : []), ...(areOff ? [{ text: areOff, isWarning: true }] : [])],
       rows: [
-        ...(hasRunOnce ? [] : [{ id: 'enabled', label: enabled ? 'Turn it off' : 'Turn it on', right: enabled ? 'on' : 'off', run: () => this.toggle(schedule) }]),
+        ...(hasRunOnce ? [] : [{ id: 'enabled', label: enabled ? 'Turn it off' : 'Turn it on', right: enabled ? 'on' : 'off', decides: true, run: () => this.toggle(schedule) }]),
         { id: 'prompt', label: 'What it does', detail: prompt.slice(0, ROW_CHARS), run: () => this.open({ at: 'prompt' }) },
         {
           id: 'history',

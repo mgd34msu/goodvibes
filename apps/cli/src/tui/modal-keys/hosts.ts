@@ -349,6 +349,8 @@ export function handleHostsModalKey(
     const removeId = wm.confirmRemoveId;
     if (nav === 'choose' || ev.name === 'y' || ev.char === 'y' || ev.char === 'Y') {
       wm.confirmRemoveId = undefined;
+      // The next computer stands in its place then, and Enter would connect to it.
+      const spendAgain = tui.onePress.spend();
       const hostGen = tui.hostGen;
       const removePromise = tui.deps.removeHostProfile
         ? Promise.resolve(tui.deps.removeHostProfile(removeId))
@@ -356,6 +358,7 @@ export function handleHostsModalKey(
       void removePromise
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm) return;
+          spendAgain();
           refreshHostsIntoModal(tui, actions, wm, `Removed saved profile "${sanitizeDisplayText(removeId)}"`);
         })
         .catch((err) => {

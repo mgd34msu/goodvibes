@@ -23,6 +23,7 @@ import {
 import { isSearching, readMoreFound, searchMessages, shownSessions } from '../found-chats.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
+import { PRESS_AGAIN_MS } from '../one-press.ts';
 import { MODULE_SWITCH_OVER_SSH, moduleBehind, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
 import { getAllTuiThemes } from '../themes.ts';
 import { deleteLastCodePoint } from '../width.ts';
@@ -122,6 +123,7 @@ export function activateSettingsEntry(
       const nextLvl = entry.choices[nextIdx] as AutonomyLevel;
       if (nextLvl === 'yolo' && !wm.pendingYoloConfirm) {
         wm.pendingYoloConfirm = true;
+        tui.onePress.spend(PRESS_AGAIN_MS);
         wm.statusNotice = 'Press Enter/→ again to confirm YOLO! (← to cancel; hard floor still enforced)';
         actions.renderNow();
         return;
@@ -386,7 +388,7 @@ export function handleSettingsModalKey(
 }
 
 export function handleAutonomyModalKey(
-  _tui: TuiSessionState,
+  tui: TuiSessionState,
   actions: TuiSessionActions,
   wm: Extract<ActiveWorkspaceModal, { kind: 'autonomy' }>,
   ev: ModalKeyEvent,
@@ -410,6 +412,7 @@ export function handleAutonomyModalKey(
     const nextLvl = AUTONOMY_LEVELS[Math.max(0, Math.min(AUTONOMY_LEVELS.length - 1, wm.selectedIndex))]!;
     if (nextLvl === 'yolo' && !wm.confirmingYolo) {
       wm.confirmingYolo = true;
+      tui.onePress.spend(PRESS_AGAIN_MS);
       actions.syncSpinner();
       actions.renderNow();
       return;
@@ -761,6 +764,7 @@ export function handleOnboardingModalKey(
     }
     if (pendingYoloLocation && !wm.pendingYoloConfirm) {
       wm.pendingYoloConfirm = true;
+      tui.onePress.spend(PRESS_AGAIN_MS);
       wm.topicIndex = pendingYoloLocation.topicIdx;
       wm.selectedIndex = pendingYoloLocation.fieldIdx;
       actions.setTransientStatus('Confirm YOLO! autonomy (skips confirmations; hard floor enforced): press Ctrl+S again to apply, or edit Autonomy to cancel.');

@@ -33,6 +33,7 @@ import {
 import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
 import type { doneNotice } from '../modals/notice.ts';
+import { PRESS_AGAIN_MS } from '../one-press.ts';
 import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 
 export type ModalKeyEvent = Extract<TerminalEvent, { kind: 'key' }>;
@@ -766,14 +767,17 @@ export function setModalInFlight(wm: ActiveWorkspaceModal, opKey: string, active
   else set.delete(opKey);
 }
 
-export function checkOrArmModalConfirm(wm: ActiveWorkspaceModal, key: string): boolean {
+/** The first press asks, the second one confirms. A key that is held down does only the first. */
+export function checkOrArmModalConfirm(tui: Pick<TuiSessionState, 'onePress'>, wm: ActiveWorkspaceModal, key: string): boolean {
   const now = Date.now();
   const cur = modalConfirmMap.get(wm);
   if (cur && cur.key === key && now <= cur.expiresAt) {
     modalConfirmMap.delete(wm);
+    tui.onePress.spend();
     return true;
   }
   modalConfirmMap.set(wm, { key, expiresAt: now + DESTRUCTIVE_CONFIRM_MS });
+  tui.onePress.spend(PRESS_AGAIN_MS);
   return false;
 }
 

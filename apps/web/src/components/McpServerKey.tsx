@@ -9,6 +9,7 @@ import {
   type McpServerVariable,
   type McpVariableDraft,
 } from '@goodvibes/contracts/programs';
+import { useRowKeys } from '../lib/row-keys.ts';
 
 const AS_TYPED = { autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false } as const;
 const SAVED = 'Saved. Type a new one to replace it.';
@@ -51,6 +52,7 @@ export function McpVariableFields(props: {
   readonly onChange: (drafts: readonly McpVariableDraft[]) => void;
 }) {
   const { drafts, onChange } = props;
+  const rows = useRowKeys(drafts.length);
   const change = (at: number, part: Partial<McpVariableDraft>): void => onChange(drafts.map((one, i) => (i === at ? { ...one, ...part } : one)));
   return (
     <div style={COLUMN}>
@@ -58,8 +60,8 @@ export function McpVariableFields(props: {
         const name = draft.saved?.name ?? draft.name;
         const called = name || `variable ${at + 1}`;
         return (
-          // Rows are only added at the end, and removed ones that were saved stay to be taken back.
-          <div key={at} className="gv-row-wrap">
+          // Removed ones that were saved stay to be taken back.
+          <div key={rows.keys[at]} className="gv-row-wrap">
             {draft.saved ? (
               <code style={{ flex: '1 1 120px', minWidth: 0, overflowWrap: 'anywhere', ...(draft.isRemoved ? { textDecoration: 'line-through' } : {}) }}>{name}</code>
             ) : (
@@ -103,7 +105,14 @@ export function McpVariableFields(props: {
                 type="button"
                 className="gv-btn"
                 aria-label={`Remove ${called}`}
-                onClick={() => (draft.saved ? change(at, { isRemoved: true }) : onChange(drafts.filter((_, i) => i !== at)))}
+                onClick={() => {
+                  if (draft.saved) {
+                    change(at, { isRemoved: true });
+                    return;
+                  }
+                  rows.drop(at);
+                  onChange(drafts.filter((_, i) => i !== at));
+                }}
               >
                 <X size={13} />
               </button>

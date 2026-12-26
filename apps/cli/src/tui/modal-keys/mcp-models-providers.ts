@@ -130,6 +130,7 @@ export function handleMcpModalKey(
       if (isModalInFlight(wm, opKey)) return;
       wm.confirmRemoveId = undefined;
       mcpConfirmRemoveExpiresMap.delete(wm);
+      tui.onePress.spend();
       setModalInFlight(wm, opKey, true);
       actions.renderNow();
       void tui.client.call('mcp.servers.remove', { id })
@@ -404,7 +405,7 @@ export function handleMcpModalKey(
       return;
     }
     if (isModalInFlight(wm, 'mcp:import')) return;
-    if (!checkOrArmModalConfirm(wm, 'mcp:import')) {
+    if (!checkOrArmModalConfirm(tui, wm, 'mcp:import')) {
       wm.statusNotice = 'Press Ctrl+O again within 5s to confirm importing & spawning MCP servers from .mcp.json (Esc to cancel)';
       actions.renderNow();
       return;
@@ -797,7 +798,7 @@ export function handleProvidersModalKey(
       actions.renderNow();
       return;
     }
-    if (!checkOrArmModalConfirm(wm, opKey)) {
+    if (!checkOrArmModalConfirm(tui, wm, opKey)) {
       wm.statusNotice = focused.program
         ? `Press Ctrl+X again within 5s to sign out of ${focused.program.status.name}. Running conversations of this account stop. Their history stays.`
         : `Press Ctrl+X again within 5s to confirm removing credentials for ${focused.displayName} (Esc to cancel)`;
@@ -1128,7 +1129,7 @@ export function handlePermissionsModalKey(
     const targetSessionId = wm.sessionId ?? tui.activeSessionId;
     const opKey = `perm:exposure:${targetSessionId}`;
     if (isModalInFlight(wm, opKey)) return;
-    if (!checkOrArmModalConfirm(wm, opKey)) {
+    if (!checkOrArmModalConfirm(tui, wm, opKey)) {
       wm.statusNotice = 'Press c again within 5s to confirm clearing session untrusted-content exposure (Esc to cancel)';
       actions.renderNow();
       return;
@@ -1161,7 +1162,7 @@ export function handlePermissionsModalKey(
     if (target) {
       const opKey = `perm:rule:${target.id}`;
       if (isModalInFlight(wm, opKey)) return;
-      if (!checkOrArmModalConfirm(wm, opKey)) {
+      if (!checkOrArmModalConfirm(tui, wm, opKey)) {
         wm.statusNotice = `Press ${ev.name === 'delete' ? 'Delete' : 'd'} again within 5s to confirm revoking rule for "${target.toolName}" (Esc to cancel)`;
         actions.renderNow();
         return;
@@ -1195,7 +1196,7 @@ export function handlePermissionsModalKey(
     if (target) {
       const opKey = `perm:neverRun:${target.id}`;
       if (isModalInFlight(wm, opKey)) return;
-      if (!checkOrArmModalConfirm(wm, opKey)) {
+      if (!checkOrArmModalConfirm(tui, wm, opKey)) {
         wm.statusNotice = `Press ${ev.name === 'delete' ? 'Delete' : 'd'} again within 5s to confirm removing hard-deny pattern "${target.pattern}" (Esc to cancel)`;
         actions.renderNow();
         return;

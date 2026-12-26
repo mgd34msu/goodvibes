@@ -159,6 +159,7 @@ import {
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
+  noteAsked,
   openQuestionCard,
   readSafeSavedBookmarkFile,
   rebuildTranscriptLines,
@@ -2662,7 +2663,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       // The line stays where it was written, to be corrected.
       tui.composer.setValue(rawText);
       setTransientStatus(step.reason);
-    } else if (step.kind === 'send') {
+    } else {
+      tui.onePress.spend();
+    }
+    if (step.kind === 'send') {
       const hostGen = tui.hostGen;
       tui.resolvingApprovalIds.add(card.id);
       void tui.client
@@ -2700,6 +2704,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return;
       }
       tui.pendingPluginPrompts.shift();
+      tui.onePress.spend();
       const hostGen = tui.hostGen;
       const switchGen = tui.sessionSwitchGen;
       void tui.client
@@ -2885,6 +2890,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   // Subscribe to daemon stream events and update transcript + Work Tree live (deduplicated + subagent-routed)
   const unsubEvents = tui.client.subscribeEvents((rawEnv: EventEnvelope) => {
     frameScheduler.batch(() => handleDaemonEvent(tui, actions, rawEnv), 'frame');
+    noteAsked(tui);
   });
 
   let prevObservedState = tui.client.getState();
@@ -2918,6 +2924,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resyncActiveSession();
     }
     dropArrivedDrafts(tui);
+    if (st.approvals !== prevState.approvals) noteAsked(tui);
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
@@ -3177,6 +3184,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
   }).finally(async () => {
     tui.closed = true;
+    tui.onePress.stopWaiting();
     frameScheduler.dispose();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;

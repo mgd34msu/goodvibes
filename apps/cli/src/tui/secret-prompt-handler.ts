@@ -91,7 +91,10 @@ function answerSecretPrompt(
   notDone: string,
 ): void {
   field.submitting = true;
+  // Afterwards the same key would send the message that is being written, or stop the turn.
+  const spendAgain = tui.onePress.spend();
   void tui.client.call(method, { promptId: field.prompt.id, ...params }).then(() => {
+    spendAgain();
     closeSecretField(tui, field);
     actions.setTransientStatus(`${done} "${sanitizeDisplayText(field.prompt.label)}"`, 3_000);
     actions.renderNow();
@@ -196,7 +199,10 @@ export function handleTuiSecretPromptInput(
   if (current.submitting) return true;
   current.problem = undefined;
   if (current.over) {
-    if (ev.kind === 'key' && (ev.name === 'escape' || ev.name === 'enter' || ev.name === 'return')) switchSecretField(fields, current, actions);
+    if (ev.kind === 'key' && (ev.name === 'escape' || ev.name === 'enter' || ev.name === 'return')) {
+      tui.onePress.spend();
+      switchSecretField(fields, current, actions);
+    }
     return true;
   }
 

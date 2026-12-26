@@ -15,6 +15,12 @@ function flushMicrotasks(): Promise<void> {
   return new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
 }
 
+/** A press of its own, not a key that is still held down: F9 does nothing, but it comes in between. */
+function pressAnew(ctrl: FullScreenTuiController, key: string): void {
+  ctrl.feedInput('\x1b[20~');
+  ctrl.feedInput(key);
+}
+
 function makeFakeClient(
   initialState: ClientRuntimeState,
   onCall: (method: string, params: Record<string, unknown>) => Promise<unknown>,
@@ -264,7 +270,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('✦ Settings');
       expect(gridText(ctrl!)).toContain('Autonomy');
-      ctrl!.feedInput('\x1b');
+      pressAnew(ctrl!, '\x1b');
       await flushMicrotasks();
       expect(gridText(ctrl!)).not.toContain('✦ Settings');
 
@@ -467,7 +473,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(gridText(ctrl!)).toContain('○ off');
       expect(gridText(ctrl!)).toContain('✓ Background Schedules & Watchers: off');
       ctrl!.feedInput('\x1b'); // clear search
-      ctrl!.feedInput('\x1b'); // close Settings
+      pressAnew(ctrl!, '\x1b'); // close Settings
       await flushMicrotasks();
 
       // 2. Command Palette (Ctrl+K) deduplicates modal entries & Tab fills composer with `/settings `
@@ -485,7 +491,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await ctrl!.openWorkspaceModal('model');
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('group: provider · all');
-      ctrl!.feedInput('\t');
+      pressAnew(ctrl!, '\t');
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('group: provider · free');
       ctrl!.feedInput('\x01'); // Ctrl+A toggles availableOnly
@@ -540,7 +546,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'mcp.servers.importProjectConfig')).toBe(false);
       expect(gridText(ctrl!)).toContain('Press Ctrl+O again within 5s');
-      ctrl!.feedInput('\x0f');
+      pressAnew(ctrl!, '\x0f');
       await flushMicrotasks();
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'mcp.servers.importProjectConfig')).toBe(true);
@@ -605,7 +611,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(modalBounds()).toEqual(baseSettingsBounds);
       ctrl!.feedInput('\x1b'); // clear search
       expect(modalBounds()).toEqual(baseSettingsBounds);
-      ctrl!.feedInput('\x1b'); // close Settings
+      pressAnew(ctrl!, '\x1b'); // close Settings
       await flushMicrotasks();
 
       // 10. Command Palette & Autonomy modal bounds stay rock-steady when filtering / entering YOLO confirm!
@@ -623,7 +629,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('\x1b[F\r'); // End -> YOLO! -> confirm prompt
       expect(modalBounds()).toEqual(autoBounds);
       ctrl!.feedInput('\x1b'); // cancel YOLO confirm
-      ctrl!.feedInput('\x1b'); // close Autonomy
+      pressAnew(ctrl!, '\x1b'); // close Autonomy
       await flushMicrotasks();
 
       // 11. Slash completion filters strictly to matching command names/aliases (`/autonomy` shows ONLY `/autonomy`, NOT `/agent`), AND `@file` popup resolves real workspace files!
@@ -1007,7 +1013,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(provText).not.toContain('more lines');
       expect(rawTranscriptWrites.length).toBe(0);
       // Press Enter to enter masked API key mode, type synthetic test value, save!
-      ctrl!.feedInput('\r');
+      pressAnew(ctrl!, '\r');
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Enter OPENAI_API_KEY');
       ctrl!.feedInput('demo-test-provider-value\r');
@@ -1031,7 +1037,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(gridText(ctrl!)).toContain('● signed in / configured');
       // Ctrl+X twice (2-step destructive confirmation) signs out cleanly
       ctrl!.feedInput('\x18');
-      ctrl!.feedInput('\x18');
+      pressAnew(ctrl!, '\x18');
       for (let i = 0; i < 6; i += 1) await flushMicrotasks();
       expect(calls.some((c) => c.method === 'auth.subscription.logout' && c.params['provider'] === 'openai-codex')).toBe(true);
       ctrl!.feedInput('\x1b');
@@ -1058,7 +1064,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(gridText(ctrl!)).toContain('Permissions & Safety');
       expect(gridText(ctrl!)).toContain('shell.exec');
       ctrl!.feedInput('d'); // arm revoke rule-1 (2-step destructive confirm)
-      ctrl!.feedInput('d'); // confirm revoke rule-1
+      pressAnew(ctrl!, 'd'); // confirm revoke rule-1
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'permissions.rules.revoke' && c.params['id'] === 'rule-1')).toBe(true);
       ctrl!.feedInput('\t'); // Never-Run tab
@@ -1072,7 +1078,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('https://example.com');
       ctrl!.feedInput('c'); // arm clear exposure (2-step destructive confirm)
-      ctrl!.feedInput('c'); // confirm clear exposure
+      pressAnew(ctrl!, 'c'); // confirm clear exposure
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'exposure.clear')).toBe(true);
       ctrl!.feedInput('\x1b');
@@ -1085,24 +1091,28 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(gridText(ctrl!)).toContain('Schedules');
       expect(gridText(ctrl!)).toContain('Nightly Check');
       expect(gridText(ctrl!)).not.toContain('more lines');
-      ctrl!.feedInput('\r'); // open it
+      pressAnew(ctrl!, '\r'); // open it
       await flushMicrotasks();
-      ctrl!.feedInput('\r'); // turn it off
+      pressAnew(ctrl!, '\r'); // its first row has only just come up
+      await flushMicrotasks();
+      expect(gridText(ctrl!)).toContain('This has only just come up.');
+      expect(calls.some((c) => c.method === 'schedules.toggle')).toBe(false);
+      pressAnew(ctrl!, '\r'); // turn it off
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'schedules.toggle' && c.params['id'] === 'sch-1' && c.params['enabled'] === false)).toBe(true);
       ctrl!.feedInput('\x1b'); // back to the list
-      ctrl!.feedInput('\x1b');
+      pressAnew(ctrl!, '\x1b');
       await flushMicrotasks();
 
       ctrl!.feedInput('/skills\r');
       await flushMicrotasks();
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Workspace Skills');
-      ctrl!.feedInput('\r'); // read SKILL.md into detail pane
+      pressAnew(ctrl!, '\r'); // read SKILL.md into detail pane
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Run bun run validate first');
       ctrl!.feedInput('\x1b'); // back to the list
-      ctrl!.feedInput('\x1b');
+      pressAnew(ctrl!, '\x1b');
       await flushMicrotasks();
 
       ctrl!.feedInput('/memory\r');
@@ -1181,7 +1191,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('auto compact▏');
       ctrl!.feedInput('\x1b'); // clears query
-      ctrl!.feedInput('\x1b'); // closes settings
+      pressAnew(ctrl!, '\x1b'); // closes settings
       await flushMicrotasks();
 
       // Providers & Auth: Ctrl+O (0x0f, never colliding with Enter=0x0d/Ctrl+M!) jumps to Model Workspace

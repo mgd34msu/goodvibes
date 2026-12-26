@@ -423,6 +423,7 @@ function handleTrustChoiceKey(
   nav: ModalNav,
 ): void {
   if (nav === 'choose' || ev.name === 'return' || ev.name === 'enter') {
+    tui.onePress.spend();
     setTrust(tui, actions, wm, choice);
     return;
   }
@@ -470,6 +471,7 @@ function handlePluginListKey(
     const pending = wm.confirmAction;
     if (ev.name === 'return' || ev.name === 'enter' || (!ev.ctrl && !ev.alt && ev.char?.toLowerCase() === 'y')) {
       wm.confirmAction = undefined;
+      tui.onePress.spend();
       const hostGen = tui.hostGen;
       wm.statusNotice = `Unloading "${sanitizeDisplayText(pending.pluginId)}"…`;
       actions.renderNow();

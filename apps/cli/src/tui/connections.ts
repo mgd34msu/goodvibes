@@ -334,7 +334,7 @@ export function leaveConnection(tui: TuiSessionState, actions: Actions, screen: 
 
 export function handleConnectionKey(tui: TuiSessionState, actions: Actions, screen: ConnectionScreen, ev: ModalKeyEvent, nav: ModalNav): void {
   const visit = new ConnectionVisit(tui, actions, screen);
-  if (pressOnPage(screen, shownView(screen), visit, ev, nav)) actions.renderNow();
+  if (pressOnPage(screen, () => shownView(screen), visit, ev, nav)) actions.renderNow();
 }
 
 export function pasteIntoConnection(actions: Actions, screen: ConnectionScreen, text: string): void {

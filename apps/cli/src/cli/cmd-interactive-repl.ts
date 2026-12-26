@@ -2117,7 +2117,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       process.off('SIGINT', onSigint);
       process.off('SIGTERM', onSigterm);
       process.off('SIGHUP', onSighup);
-      typedHistory.save();
+      typedHistory.finish();
       void stopSending(activeClient).finally(resolveLoop);
     };
     const drainAccessibleLines = (): void => {

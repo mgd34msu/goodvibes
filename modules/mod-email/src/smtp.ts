@@ -5,9 +5,9 @@ import { redactKnownValues } from '@goodvibes/redaction';
 import { SILENCE_MS, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   assertNoHeaderInjection,
+  assertSignInIsRead,
   parseRecipients,
   SINGLE_EMAIL_RE,
-  UNRESOLVED_MAIL_SECRET_REF_RE,
 } from './headers-and-attachments.ts';
 import { NO_SIGN_IN, refusedByServer } from './imap.ts';
 import { assertFits, MailEndUnknownError } from './mail-handover.ts';
@@ -74,12 +74,7 @@ export async function sendViaSmtp(config: {
   const { mailboxes, header: to } = parseRecipients(assertNoHeaderInjection(config.to, 'to'));
   const subject = assertNoHeaderInjection(config.subject, 'subject');
   const mail = config.mail ?? composeRfc5322Message({ from: fromAddr, to, subject, body: config.body });
-  if (/[\r\n\0]/.test(config.user) || /[\r\n\0]/.test(config.pass)) {
-    throw new Error('Invalid control character in SMTP credentials');
-  }
-  if (UNRESOLVED_MAIL_SECRET_REF_RE.test(config.user.trim()) || UNRESOLVED_MAIL_SECRET_REF_RE.test(config.pass.trim())) {
-    throw new Error('Refused SMTP send: credentials contain an unresolved secret reference');
-  }
+  assertSignInIsRead(config.user, config.pass);
   if (!SINGLE_EMAIL_RE.test(fromAddr)) throw new Error('Invalid SMTP sender address');
   const port = Math.max(1, Math.min(65535, Math.floor(config.port)));
   const useImplicitTls = port === 465;

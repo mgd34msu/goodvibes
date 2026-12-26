@@ -194,7 +194,7 @@ export class McpHttpRedirectError extends Error {
   readonly location: string | undefined;
 
   constructor(serverId: string, status: number, location: string | undefined) {
-    super(`MCP HTTP "${serverId}" refused redirect HTTP ${status}${location ? ` -> ${location}` : ''}`);
+    super(`The MCP server "${serverId}" points to another address (HTTP ${status})${location ? `: ${location}` : ''}. If that one is right, change the server's address to it.`);
     this.name = 'McpHttpRedirectError';
     this.status = status;
     this.location = location;
@@ -315,19 +315,17 @@ function verifyToolPins(
     && pinnedDigest === computeToolsDigest(rawTools.slice(0, onFirstPage));
   if (pinnedDigest && pinnedDigest !== digest && !fromOldVersion) {
     throw new McpToolsChangedError(
-      `MCP rug-pull protection: server "${serverId}" changed tool schemas unexpectedly (expected ${pinnedDigest.slice(0, 12)}, got ${digest.slice(0, 12)})`,
+      `The MCP server "${serverId}" describes its tools differently than when you added it, so none of them is used.`,
       [],
     );
   }
   if (pinStore) {
     const check = pinStore.verifyOrAutoPin(serverId, endpoint, rawTools, onFirstPage);
     if (check.status === 'drifted') {
-      const summary = check.drifted
-        .map((d) => `${d.toolName} (${d.expectedHash.slice(0, 12)} != ${d.actualHash.slice(0, 12)})`)
-        .join(', ');
+      const changed = check.drifted.map((tool) => tool.toolName);
       throw new McpToolsChangedError(
-        `MCP rug-pull protection: server "${serverId}" tool schema drift detected: ${summary}`,
-        check.drifted.map((tool) => tool.toolName),
+        `The MCP server "${serverId}" describes these tools differently than when you added it: ${changed.join(', ')}`,
+        changed,
       );
     }
   }
@@ -849,6 +847,8 @@ function whyNotFound({ command: [program = ''] = [], cwd, env }: McpServerConfig
     : `GoodVibes finds no program "${program}" on this computer. Install it, or name it with its full path.`;
 }
 
+const httpErrorText = (serverId: string, status: number): string => `The MCP server "${serverId}" answered with an error (HTTP ${status})`;
+
 /** What a server said, without the keys GoodVibes itself calls that server with. */
 function withoutOwnKeys(said: string, { env, headers, url, command = [] }: McpServerConfig, token?: McpOAuthTokenRecord): string {
   return redactKnownValues(said, [
@@ -866,16 +866,15 @@ function refusedRedirect(config: McpServerConfig, resp: Response, token: McpOAut
 /** The error a server answers with, without the keys GoodVibes itself calls that server with. */
 function extractJsonRpcError(
   error: unknown,
-  fallback: string,
   config: McpServerConfig,
   token?: McpOAuthTokenRecord,
 ): Error & { code?: number } {
   const errObj = typeof error === 'object' && error !== null ? (error as Record<string, unknown>) : undefined;
+  const rawCode = errObj?.['code'];
   const rawMessage = typeof errObj?.['message'] === 'string' && errObj['message'].length > 0
     ? errObj['message']
-    : fallback;
+    : `MCP server "${config.id}" reported an error${typeof rawCode === 'number' ? ` (${rawCode})` : ''} without saying which`;
   const err = new Error(withoutOwnKeys(rawMessage, config, token)) as Error & { code?: number };
-  const rawCode = errObj?.['code'];
   if (typeof rawCode === 'number' && Number.isFinite(rawCode)) {
     err.code = rawCode;
   }
@@ -975,10 +974,10 @@ async function resolveSseEndpointDestination(
   if (resolved.origin !== base.origin) {
     // What follows the "?" can be a key.
     throw new Error(
-      `Refused cross-origin MCP SSE endpoint "${resolved.origin}${resolved.pathname}" (expected origin "${base.origin}")`,
+      `The MCP server at ${base.origin} wants its messages at another address, and yours only go to it: ${resolved.origin}${resolved.pathname}`,
     );
   }
-  return resolveSafeServiceDestination(resolved.toString(), 'MCP SSE message endpoint', {
+  return resolveSafeServiceDestination(resolved.toString(), 'MCP server message address', {
     allowQuery: true,
     preserveTrailingSlash: true,
     ...(dnsLookupFn
@@ -1254,7 +1253,7 @@ export class McpStdioPluginClient extends McpClientBase {
     }
     if (typeof msg.id !== 'number' || !isValidJsonRpcResponse(msg)) return;
     const waiting = this.pending.get(msg.id);
-    if (msg.error !== undefined && msg.error !== null) waiting?.reject(extractJsonRpcError(msg.error, 'MCP error', this.config));
+    if (msg.error !== undefined && msg.error !== null) waiting?.reject(extractJsonRpcError(msg.error, this.config));
     else waiting?.resolve(msg.result);
   }
 
@@ -1302,7 +1301,7 @@ export class McpStdioPluginClient extends McpClientBase {
         this.teardownPromise = reason.then(() => this.beginProcTeardown());
         const why = await reason;
         for (const p of unanswered) {
-          p.reject(new Error(`MCP plugin "${this.config.id}" disconnected: ${why}`));
+          p.reject(new Error(`MCP server "${this.config.id}" is not running: ${why}`));
         }
         this.reportEnd(why);
       }
@@ -1352,7 +1351,7 @@ export class McpStdioPluginClient extends McpClientBase {
     const isRunning = this.proc !== undefined;
     this.proc = undefined;
     for (const p of this.pending.values()) {
-      p.reject(new Error(`MCP plugin "${this.config.id}" stopped`));
+      p.reject(new Error(`MCP server "${this.config.id}" was stopped before the answer came`));
     }
     this.pending.clear();
     await (isRunning ? this.beginProcTeardown() : this.teardownPromise);
@@ -1442,8 +1441,8 @@ export class McpHttpSseClient extends McpClientBase {
     if (this.messageEndpoint) return;
     this.begin();
     const raw = this.config.url?.trim();
-    if (!raw) throw new Error(`MCP HTTP+SSE server "${this.config.id}" url is empty`);
-    const sseDest = await resolveSafeServiceDestination(raw, `MCP HTTP+SSE server "${this.config.id}" URL`, {
+    if (!raw) throw new Error(`MCP server "${this.config.id}" url is empty`);
+    const sseDest = await resolveSafeServiceDestination(raw, `MCP server "${this.config.id}" URL`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.config.dnsLookupFn
@@ -1453,7 +1452,7 @@ export class McpHttpSseClient extends McpClientBase {
           : {}),
     });
     if (this.closed) {
-      throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+      throw new Error(`MCP server "${this.config.id}" stopped during start`);
     }
     const url = sseDest.url.toString();
     this.sseUrl = url;
@@ -1463,7 +1462,7 @@ export class McpHttpSseClient extends McpClientBase {
 
     const openSseStream = async (allowOAuthRetry: boolean): Promise<Response> => {
       if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
-        throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
       }
       const accessTokenAtSend = this.oauthToken?.accessToken;
       const r = await sendMcpHttpRequest(this.fetchImpl, sseDest, {
@@ -1488,7 +1487,7 @@ export class McpHttpSseClient extends McpClientBase {
       }
       if (!r.ok || !r.body) {
         await cancelResponseBody(r);
-        throw Object.assign(new Error(`MCP HTTP+SSE "${this.config.id}" stream open failed: HTTP ${r.status}`), { status: r.status });
+        throw Object.assign(new Error(httpErrorText(this.config.id, r.status)), { status: r.status });
       }
       return r;
     };
@@ -1496,7 +1495,7 @@ export class McpHttpSseClient extends McpClientBase {
     const resp = await openSseStream(true);
     if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
       await cancelResponseBody(resp);
-      throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+      throw new Error(`MCP server "${this.config.id}" stopped during start`);
     }
     try {
       const endpointReady = new Promise<string>((resolve, reject) => {
@@ -1514,7 +1513,7 @@ export class McpHttpSseClient extends McpClientBase {
           reject(err);
         };
         const onAbort = (): void => {
-          finishReject(new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`));
+          finishReject(new Error(`MCP server "${this.config.id}" stopped during start`));
         };
         if (abort.signal.aborted) {
           onAbort();
@@ -1531,11 +1530,11 @@ export class McpHttpSseClient extends McpClientBase {
 
       const advertised = await endpointReady;
       if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
-        throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
       }
       const validatedEndpoint = await validateSseEndpointUrl(url, advertised, this.fetchImpl !== fetch, this.config.dnsLookupFn);
       if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
-        throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
       }
       this.messageEndpoint = validatedEndpoint;
 
@@ -1545,7 +1544,7 @@ export class McpHttpSseClient extends McpClientBase {
         capabilities: clientCapabilities(this.config),
       });
       if (this.closed || this.sseAbort !== abort || abort.signal.aborted) {
-        throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped during start`);
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
       }
       await this.notify('notifications/initialized', {});
     } catch (err) {
@@ -1585,7 +1584,7 @@ export class McpHttpSseClient extends McpClientBase {
       }
       for (const evt of parser.flush()) handleEvent(evt);
       if (!resolvedEndpoint) {
-        onEndpointError(new Error(`MCP HTTP+SSE "${this.config.id}" closed before sending endpoint event`));
+        onEndpointError(new Error(`MCP server "${this.config.id}" ended the connection before it was ready`));
       }
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
@@ -1652,7 +1651,7 @@ export class McpHttpSseClient extends McpClientBase {
       const p = this.pending.get(msg.id);
       if (p) {
         const rpcErr = msg.error !== undefined && msg.error !== null
-          ? extractJsonRpcError(msg.error, 'MCP HTTP+SSE error', this.config, this.oauthToken)
+          ? extractJsonRpcError(msg.error, this.config, this.oauthToken)
           : undefined;
         if (rpcErr) p.reject(rpcErr);
         else p.resolve(msg.result);
@@ -1692,9 +1691,9 @@ export class McpHttpSseClient extends McpClientBase {
     const endpoint = this.messageEndpoint;
     const abort = this.sseAbort;
     if (this.closed || !endpoint || !abort || abort.signal.aborted) {
-      throw new Error(`MCP HTTP+SSE "${this.config.id}" is not started`);
+      throw new Error(`MCP server "${this.config.id}" is not started`);
     }
-    const dest = await resolveSafeServiceDestination(endpoint, `MCP HTTP+SSE server "${this.config.id}" endpoint`, {
+    const dest = await resolveSafeServiceDestination(endpoint, `MCP server "${this.config.id}" endpoint`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.config.dnsLookupFn
@@ -1704,7 +1703,7 @@ export class McpHttpSseClient extends McpClientBase {
           : {}),
     });
     if (this.closed || this.sseAbort !== abort || abort.signal.aborted || !this.messageEndpoint) {
-      throw new Error(`MCP HTTP+SSE "${this.config.id}" stopped`);
+      throw new Error(`MCP server "${this.config.id}" was stopped before the answer came`);
     }
     const authTargetUrl = this.resolvePostOAuthTargetUrl();
     const accessTokenAtSend = this.oauthToken?.accessToken;
@@ -1747,7 +1746,7 @@ export class McpHttpSseClient extends McpClientBase {
 
   private async send(method: string, params: unknown, limit: number | RunningCall): Promise<unknown> {
     if (!this.messageEndpoint) {
-      throw new Error(`MCP HTTP+SSE "${this.config.id}" is not ${this.why ? `running: ${this.why}` : 'started'}`);
+      throw new Error(`MCP server "${this.config.id}" is not ${this.why ? `running: ${this.why}` : 'started'}`);
     }
     const id = this.nextId++;
     const answer = waitForAnswer(this.pending, id, limit, () => {
@@ -1769,7 +1768,7 @@ export class McpHttpSseClient extends McpClientBase {
     }
     if (!resp.ok) {
       await cancelResponseBody(resp);
-      return fail(new Error(`MCP HTTP+SSE "${this.config.id}" POST failed: HTTP ${resp.status}`));
+      return fail(new Error(httpErrorText(this.config.id, resp.status)));
     }
     const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
     if (resp.status === 200 && ct.includes('application/json')) {
@@ -1781,7 +1780,7 @@ export class McpHttpSseClient extends McpClientBase {
             const p = this.pending.get(id);
             if (p) {
               const rpcErr = parsed.error !== undefined && parsed.error !== null
-                ? extractJsonRpcError(parsed.error, 'MCP HTTP+SSE error', this.config, this.oauthToken)
+                ? extractJsonRpcError(parsed.error, this.config, this.oauthToken)
                 : undefined;
               if (rpcErr) p.reject(rpcErr);
               else p.resolve(parsed.result);
@@ -1807,7 +1806,7 @@ export class McpHttpSseClient extends McpClientBase {
     this.sseAbort = undefined;
     this.messageEndpoint = undefined;
     for (const p of this.pending.values()) {
-      p.reject(new Error(`MCP HTTP+SSE "${this.config.id}" stopped`));
+      p.reject(new Error(`MCP server "${this.config.id}" was stopped before the answer came`));
     }
     this.pending.clear();
   }
@@ -1897,8 +1896,8 @@ export class McpHttpClient extends McpClientBase {
 
   private async resolveDestination(): Promise<ResolvedDestination> {
     const raw = this.config.url?.trim();
-    if (!raw) throw new Error(`MCP HTTP server "${this.config.id}" url is empty`);
-    return resolveSafeServiceDestination(raw, `MCP HTTP server "${this.config.id}" URL`, {
+    if (!raw) throw new Error(`MCP server "${this.config.id}" url is empty`);
+    return resolveSafeServiceDestination(raw, `MCP server "${this.config.id}" URL`, {
       allowQuery: true,
       preserveTrailingSlash: true,
       ...(this.config.dnsLookupFn
@@ -1930,10 +1929,10 @@ export class McpHttpClient extends McpClientBase {
     if (rawHeader === null) return;
     const valid = validateMcpSessionId(rawHeader);
     if (!valid) {
-      throw new Error(`MCP HTTP "${this.config.id}" returned invalid Mcp-Session-Id header`);
+      throw new Error(`MCP server "${this.config.id}" gave its session a name that can't be used`);
     }
     if (this.mcpSessionId && this.mcpSessionId !== valid && !isInitialize) {
-      throw new Error(`MCP HTTP "${this.config.id}" attempted to overwrite active Mcp-Session-Id outside initialize`);
+      throw new Error(`MCP server "${this.config.id}" changed its session in the middle of it`);
     }
     this.mcpSessionId = valid;
   }
@@ -2124,14 +2123,14 @@ export class McpHttpClient extends McpClientBase {
   private async send(method: string, params: unknown, internalOpts?: HttpRequestOptions): Promise<unknown> {
     const call = internalOpts?.call;
     if (this.closed || this.lifecycleAbort.signal.aborted) {
-      throw new Error(`MCP HTTP "${this.config.id}" is stopped`);
+      throw new Error(`MCP server "${this.config.id}" is stopped`);
     }
     const dest = await this.resolveDestination().catch((err: unknown) => {
       if (this.lastAnswerAt > 0) this.reportUnreachable(`it cannot be reached: ${err instanceof Error ? err.message : String(err)}`, call !== undefined);
       throw err;
     });
     if (this.closed || this.lifecycleAbort.signal.aborted) {
-      throw new Error(`MCP HTTP "${this.config.id}" is stopped`);
+      throw new Error(`MCP server "${this.config.id}" is stopped`);
     }
     const url = dest.url.toString();
     const id = this.nextId++;
@@ -2217,7 +2216,7 @@ export class McpHttpClient extends McpClientBase {
 
     if (!resp.ok) {
       await cancelResponseBody(resp);
-      const err = new Error(`MCP HTTP "${this.config.id}" failed: HTTP ${resp.status}`) as Error & { status?: number };
+      const err = new Error(httpErrorText(this.config.id, resp.status)) as Error & { status?: number };
       err.status = resp.status;
       throw err;
     }
@@ -2231,7 +2230,7 @@ export class McpHttpClient extends McpClientBase {
 
     if (resp.status === 202 || resp.status === 204) {
       await cancelResponseBody(resp);
-      throw new Error(`MCP HTTP "${this.config.id}" request "${method}" received HTTP ${resp.status} without JSON-RPC response`);
+      throw new Error(`MCP server "${this.config.id}" gave no answer to "${method}" (HTTP ${resp.status})`);
     }
 
     const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
@@ -2244,33 +2243,30 @@ export class McpHttpClient extends McpClientBase {
       const matched = first.matched ?? await this.resumePostSse(id, first, tooLate, call);
       if (!matched) {
         this.checkIsAlive(0);
-        throw new Error(call ? connectionLostText(this.config.id) : `MCP HTTP "${this.config.id}" SSE stream for "${method}" ended without a matching JSON-RPC reply`);
+        throw new Error(call ? connectionLostText(this.config.id) : `MCP server "${this.config.id}" ended the connection without an answer to "${method}"`);
       }
       if (matched.error !== undefined && matched.error !== null) {
-        throw extractJsonRpcError(matched.error, 'MCP HTTP SSE error', this.config, this.oauthToken);
+        throw extractJsonRpcError(matched.error, this.config, this.oauthToken);
       }
       return resultOf(method, matched.result);
     }
 
     const trimmed = (await readBody(resp, this.config)).trim();
     if (!trimmed) {
-      throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned empty response body`);
+      throw new Error(`MCP server "${this.config.id}" gave an empty answer to "${method}"`);
     }
+    const isNoMcp = `What is at the address of the MCP server "${this.config.id}" doesn't answer as an MCP server ("${method}")`;
     let parsedRaw: unknown;
     try {
       parsedRaw = parseJsonExactly(trimmed);
     } catch {
-      throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned non-JSON response body`);
+      throw new Error(isNoMcp);
     }
-    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
-      throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned non-object JSON-RPC response`);
-    }
+    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) throw new Error(isNoMcp);
     const parsed = parsedRaw as JsonRpcMessage;
-    if (!isValidJsonRpcResponse(parsed)) {
-      throw new Error(`MCP HTTP "${this.config.id}" request "${method}" returned invalid JSON-RPC response envelope`);
-    }
+    if (!isValidJsonRpcResponse(parsed)) throw new Error(isNoMcp);
     if (parsed.error !== undefined && parsed.error !== null) {
-      throw extractJsonRpcError(parsed.error, 'MCP HTTP error', this.config, this.oauthToken);
+      throw extractJsonRpcError(parsed.error, this.config, this.oauthToken);
     }
     return resultOf(method, parsed.result);
   }
@@ -2322,7 +2318,7 @@ export class McpHttpClient extends McpClientBase {
     const startAbort = this.lifecycleAbort;
     const startLegacySseDelegate = async (): Promise<void> => {
       if (this.closed || startAbort.signal.aborted) {
-        throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
       }
       const sse = new McpHttpSseClient(
         {
@@ -2342,7 +2338,7 @@ export class McpHttpClient extends McpClientBase {
         if (this.closed || startAbort.signal.aborted || this.legacySseDelegate !== sse) {
           await sse.stop();
           if (this.legacySseDelegate === sse) this.legacySseDelegate = undefined;
-          throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+          throw new Error(`MCP server "${this.config.id}" stopped during start`);
         }
       } catch (err) {
         if (this.legacySseDelegate === sse) this.legacySseDelegate = undefined;
@@ -2366,14 +2362,14 @@ export class McpHttpClient extends McpClientBase {
           protocolVersion?: string;
         } | undefined;
         if (this.closed || startAbort.signal.aborted) {
-          throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+          throw new Error(`MCP server "${this.config.id}" stopped during start`);
         }
         if (discovered && (!discovered.protocolVersion || discovered.protocolVersion === LATEST_MCP_PROTOCOL_VERSION)) {
           return;
         }
       } catch (err) {
         if (this.closed || startAbort.signal.aborted) {
-          throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+          throw new Error(`MCP server "${this.config.id}" stopped during start`);
         }
         if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError || err instanceof McpSignInOverError) throw err;
         // Fall through to legacy Streamable HTTP handshake
@@ -2383,18 +2379,18 @@ export class McpHttpClient extends McpClientBase {
     // Step 2: Try stateful Streamable HTTP `initialize` (2025-11-25)
     try {
       if (this.closed || startAbort.signal.aborted) {
-        throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
       }
       this.goOn();
       await this.performLegacyInitialize();
       if (this.closed || startAbort.signal.aborted) {
-        throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
       }
       this.listenForChanges();
       return;
     } catch (err) {
       if (this.closed || startAbort.signal.aborted) {
-        throw new Error(`MCP HTTP "${this.config.id}" stopped during start`);
+        throw new Error(`MCP server "${this.config.id}" stopped during start`);
       }
       if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError || err instanceof McpSignInOverError) throw err;
       const status = (err as { status?: number }).status;
@@ -2591,7 +2587,7 @@ export class McpHttpClient extends McpClientBase {
 
   async stop(): Promise<void> {
     this.closed = true;
-    this.lifecycleAbort.abort(new Error(`MCP HTTP "${this.config.id}" stopped`));
+    this.lifecycleAbort.abort(new Error(`MCP server "${this.config.id}" was stopped before the answer came`));
     this.standaloneSseAbort?.abort();
     this.standaloneSseAbort = undefined;
     if (this.legacySseDelegate) {

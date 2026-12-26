@@ -377,7 +377,7 @@ describe('Persisted offline MCP servers: visibility, background backoff reconnec
         // Calling reconnect on the removed server must reject as not found.
         const reconnectRemoved = await callRpc(d2.url, d2.token, 'mcp.servers.reconnect', { id: 'remove-me' });
         expect(reconnectRemoved.ok).toBe(false);
-        expect(reconnectRemoved.message ?? '').toMatch(/not found/i);
+        expect(reconnectRemoved.message ?? '').toMatch(/There is no MCP server/);
 
         // Yield several event-loop turns and confirm the removed server stays gone.
         for (let i = 0; i < 10; i += 1) {

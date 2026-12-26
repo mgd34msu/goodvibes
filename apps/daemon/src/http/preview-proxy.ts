@@ -17,6 +17,8 @@ import {
   relayStepUpVerifiedStorage,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
+import type { PanelPage } from '../plugin-loader.ts';
+import { styleSheetVersion } from '../rpc-plugin-admin.ts';
 import {
   previewTunnelRequiresStepUp,
   validatePreviewTunnelRequest,
@@ -461,9 +463,27 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
         })))
       : text;
 
-    let rawUiHtml: string | null | undefined;
+    const part = url.searchParams.get('part');
+    if (part === 'style-sheet') {
+      const styleSheet = daemon.pluginHost.panelStyleSheet(pluginId);
+      if (styleSheet === undefined) {
+        return withPanelHtmlSandbox(
+          Response.json(
+            { ok: false, code: 'NOT_FOUND', message: `The plugin "${pluginId}" has no style sheet in use.` },
+            { status: 404 },
+          ),
+        );
+      }
+      const answer = withPanelHtmlSandbox(new Response(styleSheet, { headers: { 'content-type': 'text/css; charset=utf-8' } }));
+      if (url.searchParams.get('version') === styleSheetVersion(styleSheet)) {
+        answer.headers.set('Cache-Control', 'private, max-age=31536000, immutable');
+      }
+      return answer;
+    }
+
+    let page: PanelPage | null | undefined;
     try {
-      rawUiHtml = await daemon.pluginHost.panelPage(pluginId, panelId);
+      page = await daemon.pluginHost.panelPage(pluginId, panelId);
     } catch (err) {
       return withPanelHtmlSandbox(
         Response.json(
@@ -473,8 +493,8 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       );
     }
 
-    if (!rawUiHtml?.trim()) {
-      const why = rawUiHtml === null ? 'not found' : 'does not provide uiHtml';
+    if (!page) {
+      const why = page === null ? 'not found' : 'does not provide uiHtml';
       return withPanelHtmlSandbox(
         Response.json(
           { ok: false, code: 'NOT_FOUND', message: `Plugin panel "${pluginId}:${panelId}" ${why}.` },
@@ -485,12 +505,16 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
 
     let hardenedHtml: string;
     try {
-      hardenedHtml = stripDangerousSandboxedHtml(textFor(rawUiHtml));
+      hardenedHtml = stripDangerousSandboxedHtml(textFor(page.html), part === 'page' ? {} : { styleSheet: page.styleSheet });
     } catch (err) {
       if (err instanceof SandboxedHtmlTooLargeError) {
         return withPanelHtmlSandbox(
           Response.json(
-            { ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Plugin panel HTML exceeds 2 MiB limit.' },
+            {
+              ok: false,
+              code: 'PAYLOAD_TOO_LARGE',
+              message: `${err.message} The plugin's style sheet does not count towards that.`,
+            },
             { status: 413 },
           ),
         );

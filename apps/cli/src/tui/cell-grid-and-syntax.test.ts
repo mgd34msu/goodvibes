@@ -17,6 +17,7 @@ import {
 import { ComposerBuffer } from './composer.ts';
 import { buildScreenFrame } from './compositor.ts';
 import { createBuiltinSlashCommands, buildSlashCommandMap } from '../commands.ts';
+import { FilesBeside } from '../files-beside.ts';
 import { followEvent } from '../test-live-state.ts';
 import { runFullScreenTuiSession, sanitizeTranscriptAnsi, type FullScreenTuiController } from './session-loop.ts';
 import {
@@ -323,8 +324,10 @@ describe('Work Tree, Focus Controller, Fold Store, and Semantic Diffs', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-mf-fold-'));
     try {
       const store = new WorkTreeFoldStore(join(dir, 'folds.json'));
-      store.save({ 'bead-1': true, 'bead-2': false });
-      expect(store.load()).toEqual({ 'bead-1': true, 'bead-2': false });
+      const files = new FilesBeside();
+      files.order(store.saveForSession('s', { 'bead-1': true, 'bead-2': false }));
+      files.finish();
+      expect(new WorkTreeFoldStore(store.filePath).loadForSession('s')).toEqual({ 'bead-1': true, 'bead-2': false });
       expect(statSync(store.filePath).mode & 0o777).toBe(0o600);
     } finally {
       rmSync(dir, { recursive: true, force: true });

@@ -766,8 +766,8 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
       },
       (async () => responses[idx++]!) as unknown as typeof fetch,
     );
-    await expect(httpClient.request('tools/list', {})).rejects.toThrow(/MCP HTTP error/);
-    await expect(httpClient.request('tools/list', {})).rejects.toThrow(/invalid JSON-RPC response envelope/);
+    await expect(httpClient.request('tools/list', {})).rejects.toThrow(/reported an error/);
+    await expect(httpClient.request('tools/list', {})).rejects.toThrow(/doesn't answer as an MCP server/);
 
     // M13: concurrent 401 token refresh race does not issue redundant second rotation
     let refreshCount = 0;

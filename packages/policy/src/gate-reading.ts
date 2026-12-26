@@ -227,6 +227,7 @@ const SAFE_LINK_FETCH_TOP_KEYS: ReadonlySet<string> = new Set([
   'max_bytes',
   'maxchars',
   'max_chars',
+  'offset',
   'format',
   'raw',
   'extract',

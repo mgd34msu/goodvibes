@@ -20,6 +20,7 @@ import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runt
 import { CI_WATCH_NODE_PREFIX, joinCommandLine, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
+import { useOtherMachines } from '../lib/machines.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -34,6 +35,7 @@ import { JiraIssues } from './JiraIssues.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
+import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
@@ -166,7 +168,7 @@ function ciStatusText(status: CiTargetView['lastStatus'], checks?: readonly CiCh
 /** Whether a step may run here instead of on another machine: not when it always runs here, or never does. */
 function canFallBack(step: WorkflowDraftStep): boolean {
   if (step.placementAffinity) return step.placementAffinity === 'prefer-remote';
-  return Boolean(step.placementNodeId.trim() || step.placementCapabilitiesText.trim());
+  return Boolean(step.placementNodeId || step.placementCapabilitiesText.trim());
 }
 
 function createDraftStep(index: number): WorkflowDraftStep {
@@ -210,6 +212,7 @@ export function AutomationView(props: {
   const [wfMaxConcurrency, setWfMaxConcurrency] = useState('4');
   const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
   const wfRows = useRowKeys(wfSteps.length);
+  const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, tab === 'workflows');
 
   // Triggers & Action Grants
   const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string; grantId?: string; grantDigest?: string }>>([]);
@@ -248,7 +251,10 @@ export function AutomationView(props: {
   // Linear
   const [linTeamKey, setLinTeamKey] = useState('');
   const linIssues = useForgeList<LinearIssueRow>(idOf, client);
+  const [linTeams, setLinTeams] = useState<ReadonlyArray<{ readonly id: string; readonly key: string; readonly name: string }>>([]);
   const [linTeamId, setLinTeamId] = useState('');
+  /** The team of the new issue. The only one there is needs no choice. */
+  const linNewTeam = (linTeams.length === 1 ? linTeams[0] : linTeams.find(({ id }) => id === linTeamId))?.id ?? '';
   const [linTitle, setLinTitle] = useState('');
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -323,6 +329,7 @@ export function AutomationView(props: {
       setWatcherChanges([]);
       setCiTargets([]);
       setCiChecks({});
+      setLinTeams([]);
     }
   }, [client]);
 
@@ -343,10 +350,13 @@ export function AutomationView(props: {
     } else if (tab === 'ci') {
       await read<{ targets?: typeof ciTargets }>('ci', 'ci.watch.list', { includeRetired: true }, (res) => setCiTargets(res.targets ?? []), why);
     } else if (tab !== 'schedules' && tab !== 'hooks') {
-      // They are only asked for something once it is known what for.
-      await read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
-        if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
-      });
+      // Their issues are only asked for once it is known which.
+      await Promise.all([
+        read<{ modules: ReadonlyArray<{ id: string; enabled: boolean }> }>('modules', 'modules.list', {}, ({ modules }) => {
+          if (!modules.find(({ id }) => id === AUTO_MOD[tab])?.enabled) setOffTab(tab);
+        }),
+        ...(tab === 'linear' ? [read<{ teams?: typeof linTeams }>('linearTeams', 'linear.teams.list', {}, (res) => setLinTeams(res.teams ?? []), why)] : []),
+      ]);
     }
   };
 
@@ -568,14 +578,12 @@ export function AutomationView(props: {
                           })}
                         </div>
                       )}
-                      <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }} data-testid={`workflow-step-placement-${idx + 1}`}>
-                        <input
-                          className="gv-input"
-                          style={{ flex: '1 1 210px', minWidth: 0 }}
-                          aria-label={`Machine of step ${idx + 1}`}
-                          placeholder="ID of its machine (optional)"
+                      {otherMachines.machines.length > 0 && <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }} data-testid={`workflow-step-placement-${idx + 1}`}>
+                        <MachineChoice
+                          label={`Machine of step ${idx + 1}`}
+                          machines={otherMachines.machines}
                           value={step.placementNodeId}
-                          onChange={(e) => updateStep({ placementNodeId: e.target.value })}
+                          onChange={(placementNodeId) => updateStep({ placementNodeId })}
                         />
                         <input
                           className="gv-input"
@@ -607,10 +615,11 @@ export function AutomationView(props: {
                             <span>Runs here if no such machine is free</span>
                           </label>
                         )}
-                      </div>
+                      </div>}
                     </div>
                   );
                 })}
+                <MachinesLine {...otherMachines} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -641,17 +650,14 @@ export function AutomationView(props: {
                         ? s.choicesText.split(',').map((c) => c.trim()).filter((c) => c.length > 0)
                         : [];
                       const validDeps = s.dependsOn.filter((d) => d.trim().length > 0 && d !== s.id.trim());
-                      const placementNodeId = s.placementNodeId.trim();
+                      const { placementNodeId } = s;
                       const placementCaps = s.placementCapabilitiesText
                         .split(',')
                         .map((cap) => cap.trim())
                         .filter((cap) => cap.length > 0);
                       const staysAway = canFallBack(s) && !s.placementFallbackLocal;
-                      const hasPlacement =
-                        placementNodeId.length > 0
-                        || placementCaps.length > 0
-                        || s.placementAffinity !== ''
-                        || staysAway;
+                      const hasPlacement = otherMachines.machines.length > 0
+                        && (placementNodeId !== '' || placementCaps.length > 0 || s.placementAffinity !== '' || staysAway);
                       const placement = hasPlacement
                         ? {
                             ...(placementNodeId ? { nodeId: placementNodeId } : {}),
@@ -1209,7 +1215,10 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Issues on Linear</strong>
                 <div className="gv-row">
-                  <input className="gv-input" placeholder="Only of a team, such as ENG" value={linTeamKey} onChange={(e) => setLinTeamKey(e.target.value)} />
+                  <select className="gv-select" style={{ flex: 1, minWidth: 0 }} aria-label="Whose issues" value={linTeamKey} onChange={(e) => setLinTeamKey(e.target.value)}>
+                    <option value="">Of all teams</option>
+                    {linTeams.map((team) => <option key={team.id} value={team.key}>Only of {team.name} ({team.key})</option>)}
+                  </select>
                   <button
                     type="button"
                     className="gv-btn"
@@ -1218,14 +1227,19 @@ export function AutomationView(props: {
                     Show
                   </button>
                 </div>
-                <input className="gv-input" placeholder="ID of the team for the new issue" value={linTeamId} onChange={(e) => setLinTeamId(e.target.value)} />
+                <ReadingLine reading={readings['linearTeams']} what="The teams" onLoad={() => void loadTab({ isByPerson: true })} />
+                {isRead(readings['linearTeams']) && linTeams.length === 0 && <div className="gv-muted">Linear shows no team for this token.</div>}
+                <select className="gv-select" aria-label="Team of the new issue" value={linNewTeam} disabled={linTeams.length === 0} onChange={(e) => setLinTeamId(e.target.value)}>
+                  {linTeams.length !== 1 && <option value="">Choose the team of the new issue</option>}
+                  {linTeams.map((team) => <option key={team.id} value={team.id}>New issue for {team.name} ({team.key})</option>)}
+                </select>
                 <input className="gv-input" placeholder="Title of the new issue" value={linTitle} onChange={(e) => setLinTitle(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
-                  disabled={busyAction !== null || !linTeamId.trim() || !linTitle.trim()}
+                  disabled={busyAction !== null || !linNewTeam || !linTitle.trim()}
                   onClick={() => void runGuardedMutation(
-                    (c) => c.call('linear.issues.create', { teamId: linTeamId.trim(), title: linTitle.trim() }),
+                    (c) => c.call('linear.issues.create', { teamId: linNewTeam, title: linTitle.trim() }),
                     async (_, emptied) => {
                       setLinTitle(emptied(linTitle));
                       await loadLinearIssues({ isChanged: true });

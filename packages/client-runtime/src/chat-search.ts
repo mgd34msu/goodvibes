@@ -2,6 +2,7 @@
 import { firstChars, type FoundChat, type FoundChats, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { StoppedCallError } from './answered-call.ts';
 import type { GoodVibesClient } from './client.ts';
+import { whyNotDone } from './not-reached.ts';
 
 /** What a service that doesn't count by chat answers. */
 interface FoundMessages {
@@ -34,7 +35,7 @@ export async function searchChats(
 
 /** What stands where the found chats would, when the search ended without them. */
 export const searchProblem = (err: unknown): string =>
-  (err instanceof StoppedCallError ? 'Search stopped' : `Search failed: ${err instanceof Error ? err.message : String(err)}`);
+  (err instanceof StoppedCallError ? 'Search stopped' : whyNotDone('Search failed', err));
 
 /** "12 matches", or that only the title holds the words. */
 export const foundText = ({ hits }: FoundChat): string => (hits === 0 ? 'title' : `${hits} ${hits === 1 ? 'match' : 'matches'}`);

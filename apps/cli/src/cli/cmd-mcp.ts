@@ -1,4 +1,4 @@
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { DaemonOptions } from '@goodvibes/daemon';
 import type { ContainedProcessHandle } from '@goodvibes/sandbox';
 import type { ParsedCliArgs } from '../cli-args.ts';
@@ -84,7 +84,7 @@ export async function tryInvokePluginSlashCommand(input: {
       input.out(`${formatted}\n`);
     }
   } catch (err) {
-    input.errOut(`Plugin command "/${sanitizeDisplayText(match.name)}" failed: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+    input.errOut(`${sanitizeDisplayText(whyNotDone(`Plugin command "/${match.name}" failed`, err))}\n`);
   }
   return true;
 }

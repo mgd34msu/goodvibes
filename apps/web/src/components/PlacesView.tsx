@@ -3,7 +3,9 @@ import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Shie
 import {
   deletedKeyNote,
   isMcpServerConnected,
+  isMcpServerLeaving,
   isSigningIn,
+  mcpNotKeptLine,
   mcpServerAfterCallsLine,
   mcpServerNeedLabel,
   mcpServerNextLine,
@@ -14,6 +16,7 @@ import {
   typedSecret,
   variableChanges,
   type DeletedKey,
+  type McpNotKept,
   type McpServerStanding,
   type McpServerVariable,
   type McpVariableDraft,
@@ -41,7 +44,7 @@ import { ChannelAccountSetup } from './ChannelAccountSetup.tsx';
 import { MessagesOfBackup, UndeliveredMessages, UnknownSenderMessages } from './ChannelMessages.tsx';
 import { MachineGroup, type OtherMachine } from './MachineGroup.tsx';
 import { McpProjectSelect } from './McpProjectSelect.tsx';
-import { McpKeyFields, McpServerKey, McpVariableFields } from './McpServerKey.tsx';
+import { McpKeyFields, McpServerForm, McpVariableFields } from './McpServerForm.tsx';
 import { McpServerSignIn } from './McpServerSignIn.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
@@ -271,7 +274,7 @@ export function PlacesView(props: {
   const [mcpKey, setMcpKey] = useState('');
   const [mcpKeyHeader, setMcpKeyHeader] = useState('');
   const [mcpVariables, setMcpVariables] = useState<readonly McpVariableDraft[]>([]);
-  /** The server whose key or variables are being changed. */
+  /** The server that is being changed. */
   const [openMcpId, setOpenMcpId] = useState<string | null>(null);
 
   const [secretKeys, setSecretKeys] = useState<Array<{ key: string; scope: string; updatedAt: number }>>([]);
@@ -659,14 +662,17 @@ export function PlacesView(props: {
     }
   };
 
-  /** Gives a server another key or other variables. Returns whether that is saved; the row says when the server refuses them. */
+  /** Gives a server another address, key or variables. Returns whether that is saved; the row says when the server refuses it. */
   const changeMcpServer = async (id: string, change: Readonly<Record<string, unknown>>): Promise<boolean> => {
     const reqClient = client;
     if (!reqClient) return false;
     const reqHostGen = hostGenRef.current;
     try {
-      await callWithStepUp('mcp.servers.add', { id, replace: true, waitForStart: false, ...change });
-      if (isCurrentHost(reqClient, reqHostGen)) await loadTab('mcp');
+      const saved = await callWithStepUp<{ notKept?: readonly McpNotKept[] }>('mcp.servers.add', { id, replace: true, waitForStart: false, ...change });
+      if (!isCurrentHost(reqClient, reqHostGen)) return true;
+      const notKept = mcpNotKeptLine(saved.notKept);
+      if (notKept) onNotify(`"${id}": ${notKept}`, 'info');
+      await loadTab('mcp');
       return true;
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
@@ -901,6 +907,14 @@ export function PlacesView(props: {
                   <ReadingLine reading={readings['mcp']} what="The MCP servers" onLoad={() => void readMcpServers({ isByPerson: true })} />
                 )}
                 {mcpServers.map((s) => {
+                  if (isMcpServerLeaving(s)) {
+                    return (
+                      <div key={s.id}>
+                        <strong>{s.id}</strong> ({s.transport}) <span className="gv-pill gv-pill-warn">{mcpServerStateLabel(s)}</span>
+                        <div className="gv-muted" role="status" style={{ fontSize: 11 }}>{mcpServerNextLine(s)}</div>
+                      </div>
+                    );
+                  }
                   const isConnected = isMcpServerConnected(s);
                   const isStarting = s.isStarting === true && !isConnected;
                   const pillClass = mcpServerNeedLabel(s) || isStarting || (!isConnected && s.nextRetryAt !== undefined)
@@ -962,9 +976,9 @@ export function PlacesView(props: {
                               Use these tools
                             </button>
                           )}
-                          {!showsKey && takesKey && (
+                          {!showsKey && (
                             <button type="button" className="gv-btn" aria-expanded={openMcpId === s.id} onClick={() => setOpenMcpId((cur) => (cur === s.id ? null : s.id))}>
-                              {isProgram ? 'Variables' : 'Key'}
+                              Change
                             </button>
                           )}
                           {!isStarting && (
@@ -1037,9 +1051,10 @@ export function PlacesView(props: {
                         </span>
                       )}
                       {client && <McpServerSignIn client={client} server={s} onChanged={() => void loadTab('mcp')} onNotify={onNotify} />}
-                      {(showsKey || (openMcpId === s.id && takesKey)) && (
-                        <McpServerKey
+                      {(showsKey || openMcpId === s.id) && (
+                        <McpServerForm
                           server={s}
+                          takesKey={takesKey}
                           save={(change) => changeMcpServer(s.id, change)}
                           onProblem={(problem) => onNotify(problem, 'error')}
                           {...(showsKey ? {} : { onClose: () => setOpenMcpId((cur) => (cur === s.id ? null : cur)) })}

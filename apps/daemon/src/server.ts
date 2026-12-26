@@ -295,14 +295,21 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
     options.start?.handOver();
-    if (!options.checkStartOnly) {
-      clearBackupLeftovers(dataDir);
-      // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
-      removeUnfinishedFiles(dataDir);
-      clearWaiting(dataDir);
-      rmSync(discoveryPath, { force: true });
-      cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
-      serviceId = readServiceId(dataDir);
+    try {
+      if (!options.checkStartOnly) {
+        clearBackupLeftovers(dataDir);
+        // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
+        removeUnfinishedFiles(dataDir);
+        clearWaiting(dataDir);
+        rmSync(discoveryPath, { force: true });
+        cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
+        serviceId = readServiceId(dataDir);
+      }
+    } catch (err) {
+      // For the next try, when there is room on the disk again.
+      cleanupRefs.writtenFolders?.close();
+      cleanupRefs.homeLock.release();
+      throw err;
     }
   }
   bootTimer.endPhase('lockMs');
@@ -1010,6 +1017,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       onPluginSettled: (pluginId) => {
         auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded', pluginId, timestamp: clockNow() });
       },
+      onPluginEnded: (pluginId) => {
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'ended', pluginId, timestamp: clockNow() });
+      },
       onNewLogLine: (pluginId) => {
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
       },
@@ -1715,7 +1725,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
-      stopMcpClient: async (client) => mcpManager.stopMcpClient(client),
+      hasCallsAt: (client) => mcpManager.hasCallsAt(client),
+      stopMcpClient: async (client, then) => mcpManager.stopMcpClient(client, then),
       whyMcpProgramIsLeft: (id) => mcpManager.whyMcpProgramIsLeft(id),
       cancelMcpReconnect: () => {},
       whenToolsReady: async (toolNames, limit) => {
@@ -2150,19 +2161,17 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
-export { completeSearchPath } from './daemon-cli.ts';
+export { setUpAsInTerminal } from './daemon-cli.ts';
 export { startWhenThereIsRoom } from './room-to-start.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isStartCheck,
   ownCheckout,
   relaunchWhenUnwatched,
-  relaunchDaemonDetached,
   resolveDaemonRelaunchArgs,
   stripInheritedSupervisorEnv,
-  type RelaunchDaemonDetachedOptions,
-  type RelaunchDaemonDetachedResult,
 } from './relaunch.ts';
 export type { ServiceStart } from './service-start.ts';
+export { relaunchUntilItRuns } from './start-watched.ts';
 export { isDaemonSupervised, START_AGAIN } from './supervised.ts';
 export { startArgs } from './whole-checkout.ts';

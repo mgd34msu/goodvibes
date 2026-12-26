@@ -5,6 +5,9 @@ import { typedSecret } from '@goodvibes/contracts';
 import {
   aboutAnswer,
   aboutNoGroup,
+  aboutOlder,
+  aboutOlderMember,
+  aboutOlderNewMachine,
   aboutRemovingMachine,
   answerRequest,
   changeTakesWork,
@@ -146,7 +149,7 @@ function JoinGroup({ call, others, isOff, act, onNotify, onDone }: {
   const { groups, silent } = useOtherGroups(others);
   const members = others.flatMap((other) => {
     const group = groups.get(other.id);
-    return group !== undefined && group !== 'off' && group.name !== undefined ? [{ ...other, group: group.name }] : [];
+    return group !== undefined && group !== 'off' && group.name !== undefined ? [{ ...other, group: group.name, isOlder: group.isOlder }] : [];
   });
   const joinKey = typedSecret(key);
 
@@ -156,7 +159,7 @@ function JoinGroup({ call, others, isOff, act, onNotify, onDone }: {
   return (
     <div className="gv-dest-stack" style={{ gap: 8 }}>
       <JoinKeyField value={key} onText={setKey} />
-      {members.map(({ id, name, group, client }) => (
+      {members.map(({ id, name, group, client, isOlder }) => (isOlder ? <div key={id} style={SMALL}>{aboutOlderMember(name, group)}</div> : (
         <div key={id} className="gv-row-between" style={SMALL}>
           <span>&quot;{name}&quot; is in the group &quot;{group}&quot;.</span>
           <button
@@ -168,7 +171,7 @@ function JoinGroup({ call, others, isOff, act, onNotify, onDone }: {
             Join it
           </button>
         </div>
-      ))}
+      )))}
       {silent}
       {members.length > 0 && <div className="gv-muted" style={SMALL}>For a group on a machine this app is not connected with:</div>}
       <div>
@@ -224,12 +227,13 @@ function LetIn({ call, others, knownKey, isOff, act, onNotify, onDone }: {
   const joinKey = knownKey ?? typedSecret(typedKey);
   const candidates = others.flatMap((other) => {
     const group = groups.get(other.id);
-    return group === 'off' || (group !== undefined && group.name === undefined) ? [{ ...other, isSwitchedOff: group === 'off' }] : [];
+    if (group === 'off') return [{ ...other, isSwitchedOff: true, isOlder: false }];
+    return group !== undefined && group.name === undefined ? [{ ...other, isSwitchedOff: false, isOlder: group.isOlder }] : [];
   });
   return (
     <div className="gv-dest-stack" style={{ gap: 8 }}>
       {knownKey === undefined && <JoinKeyField value={typedKey} onText={setTypedKey} />}
-      {candidates.map(({ id, name, client, isSwitchedOff }) => (
+      {candidates.map(({ id, name, client, isSwitchedOff, isOlder }) => (isOlder ? <div key={id} style={SMALL}>{aboutOlderNewMachine(name)}</div> : (
         <div key={id} className="gv-row-between" style={SMALL}>
           <span>&quot;{name}&quot; is in no group yet.</span>
           <button
@@ -242,7 +246,7 @@ function LetIn({ call, others, knownKey, isOff, act, onNotify, onDone }: {
             Let it in
           </button>
         </div>
-      ))}
+      )))}
       {silent}
       {candidates.length > 0 && <div className="gv-muted" style={SMALL}>For a machine this app is not connected with:</div>}
       <Form
@@ -411,6 +415,12 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
     return true;
   }, why);
   useReadingByItself(client, isConnected, changes, read);
+  const isOlder = machines?.group.isOlder === true;
+  useEffect(() => {
+    if (!isOlder || !isConnected) return undefined;
+    const timer = setInterval(() => read({}), 5_000);
+    return () => clearInterval(timer);
+  }, [client, isOlder, isConnected]);
 
   const change: Act = async (work) => {
     const isDone = await act(work);
@@ -465,10 +475,10 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
           <div style={SMALL}>{aboutNoGroup(group)}</div>
           <div className="gv-row-wrap">
             <button type="button" className="gv-btn" aria-expanded={open === 'create'} onClick={() => toggle('create')}>{WORDS.create}</button>
-            <button type="button" className="gv-btn" aria-expanded={open === 'join'} onClick={() => toggle('join')}>{WORDS.join}</button>
+            {!isOlder && <button type="button" className="gv-btn" aria-expanded={open === 'join'} onClick={() => toggle('join')}>{WORDS.join}</button>}
           </div>
           {open === 'create' && <CreateGroup isOff={isOff} onCreate={create} />}
-          {open === 'join' && <JoinGroup call={call} others={others} isOff={isOff} act={change} onNotify={onNotify} onDone={close} />}
+          {open === 'join' && !isOlder && <JoinGroup call={call} others={others} isOff={isOff} act={change} onNotify={onNotify} onDone={close} />}
         </>
       )}
       {group && isInGroup && (
@@ -494,7 +504,7 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
           {unreachable && <div role="alert" style={WARNING}>{unreachable}</div>}
           <Reachable group={group} refusal={refusal} isOff={isOff} onChange={reach} />
           <div className="gv-row-wrap">
-            <button type="button" className="gv-btn" aria-expanded={open === 'letIn'} onClick={() => toggle('letIn')}>{WORDS.letIn}</button>
+            {!isOlder && <button type="button" className="gv-btn" aria-expanded={open === 'letIn'} onClick={() => toggle('letIn')}>{WORDS.letIn}</button>}
             <button
               type="button"
               className="gv-btn"
@@ -531,9 +541,10 @@ export function MachineGroup({ client, call, isConnected, changes, others, onNot
               {WORDS.leave}
             </button>
           </div>
-          {open === 'letIn' && <LetIn call={call} others={others} knownKey={shownKey} isOff={isOff} act={change} onNotify={onNotify} onDone={close} />}
+          {open === 'letIn' && !isOlder && <LetIn call={call} others={others} knownKey={shownKey} isOff={isOff} act={change} onNotify={onNotify} onDone={close} />}
         </>
       )}
+      {group && isOlder && <div style={SMALL}>{aboutOlder(group)}</div>}
       {strangers.length > 0 && (
         <div>
           <div className="gv-section-label">{WORDS.enteredByHand}</div>

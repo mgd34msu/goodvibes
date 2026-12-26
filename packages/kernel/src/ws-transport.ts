@@ -173,7 +173,7 @@ interface OnDisk {
   onDisk: number;
 }
 
-const lengthOf = (message: string | LongJson): number => (typeof message === 'string' ? message.length : message.leastChars);
+export const lengthOf = (message: string | LongJson): number => (typeof message === 'string' ? message.length : message.leastChars);
 
 function* resumeFrames(first: string, rest: Generator<string>): Generator<string> {
   yield first;

@@ -1149,6 +1149,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const wait = options?.wait;
     if (!wait) return EncryptedSecretsStore.openOnce(dataDir, options);
     const isToGoWithout = (): boolean => existsSync(join(dataDir, START_WITHOUT));
+    // It was said to an earlier start, which has ended before it saw that. This one asks anew.
+    rmSync(join(dataDir, START_WITHOUT), { force: true });
     while (true) {
       const before = vaultFilesNow(dataDir);
       try {

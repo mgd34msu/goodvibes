@@ -21,9 +21,9 @@ import {
   renderStatusBar,
   resolveTuiTheme,
   runCli,
-  saveCliHistory,
   StreamingMarkdownRenderer,
   TUI_THEME_IDS,
+  TypedHistory,
 } from './cli.ts';
 
 describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
@@ -211,7 +211,10 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
 
       // Persistent redacted history
       const map = buildSlashCommandMap(createBuiltinSlashCommands());
-      saveCliHistory(dir, ['/secret set OPENAI_API_KEY sk-secret-val', '/status'], map);
+      const typed = new TypedHistory([], dir, map);
+      typed.add('/status');
+      typed.add('/secret set OPENAI_API_KEY sk-secret-val');
+      typed.finish();
       const loaded = loadCliHistory(dir);
       expect(loaded[0]).toBe('/secret set OPENAI_API_KEY [REDACTED]');
       expect(loaded[1]).toBe('/status');

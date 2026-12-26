@@ -1,3 +1,4 @@
+import { notEncrypted, partHasLineBreak, partsNotRead } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -49,13 +50,9 @@ export interface CaldavResource {
 
 const UNRESOLVED_CALDAV_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
-function assertResolvedCaldavCredential(value: string, label: string): void {
-  if (/[\r\n\0]/.test(value)) {
-    throw new Error(`CalDAV ${label} contains invalid control characters`);
-  }
-  if (UNRESOLVED_CALDAV_SECRET_REF_RE.test(value.trim())) {
-    throw new Error(`CalDAV ${label} contains an unresolved secret reference`);
-  }
+function assertResolvedCaldavCredential(value: string, part: 'username' | 'password'): void {
+  if (/[\r\n\0]/.test(value)) throw new Error(partHasLineBreak(part));
+  if (UNRESOLVED_CALDAV_SECRET_REF_RE.test(value.trim())) throw new Error(partsNotRead('this calendar', [part]));
 }
 
 function sanitizeHttpHeaderValue(raw: string | undefined): string | undefined {
@@ -347,17 +344,19 @@ export function assertSafeCaldavBaseUrl(
   rawUrl: string,
   options?: { readonly rejectPublicHttpHostname?: boolean | undefined },
 ): string {
+  const typed = URL.canParse(rawUrl.trim()) ? new URL(rawUrl.trim()) : undefined;
+  if (!typed || !/^https?:$/.test(typed.protocol) || typed.search || typed.hash) {
+    throw new Error('That is no address of a CalDAV server. Write it like https://example.com/dav/.');
+  }
+  const { username, password } = typed;
+  if (username || password) throw new Error("The address of a CalDAV server can't have a user name or password in it. Enter them on their own.");
   const normalized = assertSafeServiceBaseUrl(rawUrl, 'CalDAV URL', { preserveTrailingSlash: true });
   const parsed = new URL(normalized);
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     const isPublicHost = !isRestrictedHost(host) || isCloudMetadataHost(host);
-    if ((isIpLiteral || options?.rejectPublicHttpHostname) && isPublicHost) {
-      throw new Error(
-        `Refusing to send CalDAV Basic Auth credentials over cleartext http:// to public host "${host}"; use https://`,
-      );
-    }
+    if ((isIpLiteral || options?.rejectPublicHttpHostname) && isPublicHost) throw new Error(notEncrypted('CALDAV_PASSWORD', host));
   }
   return normalized;
 }
@@ -379,11 +378,7 @@ async function resolveCaldavDestination(
     const isPrivateTarget = dest.addresses.length > 0
       ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
       : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
-    if (!isPrivateTarget) {
-      throw new Error(
-        `Refusing to send CalDAV Basic Auth credentials over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
-      );
-    }
+    if (!isPrivateTarget) throw new Error(notEncrypted('CALDAV_PASSWORD', dest.url.hostname));
   }
   return dest;
 }

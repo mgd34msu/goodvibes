@@ -189,4 +189,4 @@ export {
   completeAtFileCandidates,
   expandAtFileMentions,
 } from './mentioned-files.ts';
-export { loadCliHistory, saveCliHistory } from './prompt-history.ts';
+export { loadCliHistory, TypedHistory } from './prompt-history.ts';

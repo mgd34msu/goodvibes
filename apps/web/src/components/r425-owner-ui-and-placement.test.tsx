@@ -795,6 +795,7 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
         'fleet.pause': () => ({ ok: true }),
         'fleet.resume': () => ({ ok: true }),
         'delegate.spawn': () => ({ sessionId: 'sess_remote_1', hostNodeId: 'gpu-box' }),
+        'cluster.listNodes': () => ({ nodes: [{ id: 'gpu-box', label: 'Workshop', online: true, draining: false }], thisId: 'here' }),
         'git.status': () => ({ branch: 'main', dirty: false, totalAdditions: 0, totalDeletions: 0, files: [] }),
         'git.diff': () => ({ diff: '' }),
         'git.worktree.list': () => ({ worktrees: [] }),
@@ -842,9 +843,11 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       await act(async () => {
         fireChange(titleInput, 'GPU Run');
         fireChange(promptArea, 'Execute CUDA tests');
-        fireChange(findByAriaLabel(rootEl, 'Target cluster node ID'), 'gpu-box');
-        fireChange(findByAriaLabel(rootEl, 'Required cluster capabilities'), 'gpu, docker');
-        fireCheckbox(findByAriaLabel(rootEl, 'Fallback local if remote node unavailable'), false);
+        fireChange(findByAriaLabel(rootEl, 'Machine of the new agent'), 'gpu-box');
+        fireChange(findByAriaLabel(rootEl, 'What its machine needs'), 'gpu, docker');
+      });
+      await act(async () => {
+        fireCheckbox(findByAriaLabel(rootEl, 'The new agent runs here if no such machine is free'), false);
       });
       await act(async () => {
         findButtonByText(rootEl, 'Spawn Subagent').click();
@@ -856,7 +859,6 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
         title: 'GPU Run',
         prompt: 'Execute CUDA tests',
         driverId: 'native',
-        targetNodeId: 'gpu-box',
         placement: {
           nodeId: 'gpu-box',
           requiredCapabilities: ['gpu', 'docker'],
@@ -914,6 +916,7 @@ describe('R425 Owner UI Controls, Cluster Placement & SessionOps Secure-Context 
       'workflows.list': () => ({ workflows: [] }),
       'workflows.runs': () => ({ runs: [] }),
       'workflows.define': () => ({ id: 'wf-gpu' }),
+      'cluster.listNodes': () => ({ nodes: [{ id: 'worker-a100', label: 'Workshop', online: true, draining: false }], thisId: 'here' }),
     });
 
     const root = createRoot(toDomContainer(rootEl));

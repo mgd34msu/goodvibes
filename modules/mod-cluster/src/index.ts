@@ -738,6 +738,14 @@ export class ClusterService {
     return nodes.find(({ id }) => id === entered.id) ?? nodes.find(({ endpoint }) => endpoint === entered.endpoint) ?? entered;
   }
 
+  /** Those that take work or could. One that was just turned off still counts as there for a minute, but isn't connected. */
+  listMachines(staleAfterMs?: number): (ClusterNodeRecord & { readonly isConnected?: boolean })[] {
+    const others = this.otherMembers();
+    return this.coordinator.listNodes(staleAfterMs).map((node) => (
+      others.has(node.id) ? { ...node, isConnected: this.isPeerReachableOnMesh(node.id) } : node
+    ));
+  }
+
   /** Whether a machine takes work from the others: for one of the group on all of its machines, for another one here. */
   setTakesWork(nodeId: string, takesWork: boolean): boolean {
     const isKnown = this.workers.setTakesWork(nodeId, takesWork) || this.coordinator.setDraining(nodeId, !takesWork);
@@ -1019,7 +1027,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
         riskClass: 'read',
         description: 'List the machines of the group and those entered by hand, with whether they are there and take work',
         inputSchema: z.object({ staleAfterMs: z.number().int().positive().optional() }).strict().optional(),
-        handler: async (p) => ({ nodes: getService().coordinator.listNodes(p?.staleAfterMs) }),
+        handler: async (p) => ({ nodes: getService().listMachines(p?.staleAfterMs), thisId: getService().group.nodeId }),
       });
       ctx.registerRpc({
         method: 'cluster.routeJob',

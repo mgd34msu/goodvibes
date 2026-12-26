@@ -20,7 +20,9 @@ import {
 } from './env.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
+import { LongOutput, type WholeOutput } from './long-output.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside } from './paths.ts';
+import { temporaryPath } from './session-folder.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 // Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
@@ -86,7 +88,13 @@ export interface ContainedRunOptions {
    */
   readonly allowDangerousEnvKeys?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
+  /** For whoever reads the output with a program: what comes after so many bytes is lost, and `truncated` says so. */
   readonly maxOutputBytes?: number | undefined;
+  /**
+   * For whoever reads the output with their eyes, instead of `maxOutputBytes`: `stdout` and `stderr` have the beginning and
+   * the end of a longer output, with a line between them that says what is missing. All of it is in a file in `folder`.
+   */
+  readonly longOutput?: { readonly shown: number; readonly folder?: string | undefined } | undefined;
   /** Gets what the command writes, as it comes. Then `stdout` stays empty, and there is no limit to it. */
   readonly onOutput?: ((piece: Uint8Array) => void) | undefined;
   /** What the command reads. Nothing without it. */
@@ -107,6 +115,9 @@ export interface ContainedRunResult {
   readonly timedOut: boolean;
   readonly aborted: boolean;
   readonly truncated: boolean;
+  /** With `longOutput`, when `stdout` or `stderr` isn't all of it. */
+  readonly wholeStdout?: WholeOutput | undefined;
+  readonly wholeStderr?: WholeOutput | undefined;
   readonly durationMs: number;
   readonly sandboxedWithBwrap: boolean;
   readonly sandboxBackend?: SandboxBackend | undefined;
@@ -125,6 +136,32 @@ function definedEnv(env: Readonly<Record<string, string | undefined>> | undefine
   return out;
 }
 
+/** Hands on everything that comes until the end, or until `killSignal`. */
+export async function readPieces(
+  stream: ReadableStream<Uint8Array>,
+  take: (piece: Uint8Array) => Promise<void> | void,
+  killSignal?: AbortSignal,
+): Promise<void> {
+  const reader = stream.getReader();
+  const onKill = (): void => {
+    void reader.cancel().catch(() => {});
+  };
+  if (killSignal?.aborted) onKill();
+  killSignal?.addEventListener('abort', onKill, { once: true });
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) await take(value);
+    }
+  } catch {
+    // Stream cancelled during forced termination
+  } finally {
+    killSignal?.removeEventListener('abort', onKill);
+    reader.releaseLock();
+  }
+}
+
 export async function readStreamBounded(
   stream: ReadableStream<Uint8Array> | null | undefined,
   maxBytes: number,
@@ -133,39 +170,19 @@ export async function readStreamBounded(
   onPiece?: (piece: Uint8Array) => void,
 ): Promise<{ text: string; truncated: boolean }> {
   if (!stream) return { text: '', truncated: false };
-  const reader = stream.getReader();
+  if (onPiece) {
+    await readPieces(stream, onPiece, killSignal);
+    return { text: '', truncated: false };
+  }
   const chunks: Uint8Array[] = [];
   let total = 0;
   let truncated = false;
-  const onKill = (): void => {
-    void reader.cancel().catch(() => {});
-  };
-  killSignal?.addEventListener('abort', onKill, { once: true });
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (onPiece) {
-        onPiece(value);
-      } else if (total + value.byteLength <= maxBytes) {
-        chunks.push(value);
-        total += value.byteLength;
-      } else {
-        const remaining = maxBytes - total;
-        if (remaining > 0) {
-          chunks.push(value.subarray(0, remaining));
-          total += remaining;
-        }
-        truncated = true;
-      }
-    }
-  } catch {
-    // Stream cancelled during forced termination
-  } finally {
-    killSignal?.removeEventListener('abort', onKill);
-    reader.releaseLock();
-  }
+  await readPieces(stream, (piece) => {
+    const kept = piece.subarray(0, maxBytes - total);
+    if (kept.byteLength > 0) chunks.push(kept);
+    total += kept.byteLength;
+    if (kept.byteLength < piece.byteLength) truncated = true;
+  }, killSignal);
   const combined = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -266,6 +283,7 @@ export async function runContained(
     );
   const madeTmpDir = needsPrivateTmp && !options.sessionFolder ? mkdtempSync(join(tmpdir(), 'gv-sb-')) : undefined;
   const privateTmpDir = needsPrivateTmp && options.sessionFolder ? join(options.sessionFolder, 'tmp') : madeTmpDir;
+  const tmp = needsPrivateTmp && options.sessionFolder ? temporaryPath(options.sessionFolder) : madeTmpDir;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   let release: (() => readonly string[]) | undefined;
@@ -273,7 +291,7 @@ export async function runContained(
   try {
     const given = {
       ...options.env,
-      ...(privateTmpDir ? { TMPDIR: privateTmpDir, TEMP: privateTmpDir, TMP: privateTmpDir } : {}),
+      ...(tmp ? { TMPDIR: tmp, TEMP: tmp, TMP: tmp } : {}),
       // Without the others, a program looks for its folders in its home folder.
       ...(options.homeFolder
         ? { HOME: options.homeFolder, XDG_CONFIG_HOME: undefined, XDG_DATA_HOME: undefined, XDG_CACHE_HOME: undefined, XDG_STATE_HOME: undefined }
@@ -346,11 +364,19 @@ export async function runContained(
     }
     options.onStart?.(proc.pid);
 
-    const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-      readStreamBounded(proc.stdout, maxBytes, readerKillController.signal, options.onOutput),
-      readStreamBounded(proc.stderr, maxBytes, readerKillController.signal),
-      proc.exited,
-    ]);
+    const { longOutput } = options;
+    const readOutput = async (
+      stream: ReadableStream<Uint8Array>,
+      onPiece?: (piece: Uint8Array) => void,
+    ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined }> => {
+      if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece);
+      const { shown, folder } = longOutput;
+      const output = new LongOutput(shown, folder === undefined ? undefined : { folder, shownAs: sandboxedWithBwrap ? '/tmp' : folder });
+      await readPieces(stream, (piece) => output.add(piece), readerKillController.signal);
+      await output.finish();
+      return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole };
+    };
+    const [stdoutRes, stderrRes, exitCode] = await Promise.all([readOutput(proc.stdout, options.onOutput), readOutput(proc.stderr), proc.exited]);
     const newFileNotes = release?.() ?? [];
     return {
       exitCode,
@@ -359,6 +385,8 @@ export async function runContained(
       timedOut,
       aborted,
       truncated: stdoutRes.truncated || stderrRes.truncated,
+      ...(stdoutRes.whole ? { wholeStdout: stdoutRes.whole } : {}),
+      ...(stderrRes.whole ? { wholeStderr: stderrRes.whole } : {}),
       durationMs: Date.now() - startedAt,
       sandboxedWithBwrap,
       sandboxBackend,
@@ -534,10 +562,11 @@ export function spawnContainedProcess(
     const chosenTmp = options.exactEnv && options.sessionFolder ? cleanEnv['TMPDIR'] : undefined;
     const writable = options.sessionFolder ? [safeCwd, join(options.sessionFolder, 'tmp'), ...(options.extraRwBinds ?? [])] : [];
     const temporaryFolder = chosenTmp && writable.some((place) => isPathAtOrInside(chosenTmp, place)) ? chosenTmp : undefined;
-    if (privateTmpDir && !temporaryFolder) {
-      cleanEnv['TMPDIR'] = privateTmpDir;
-      cleanEnv['TEMP'] = privateTmpDir;
-      cleanEnv['TMP'] = privateTmpDir;
+    const tmp = needsPrivateTmp && !temporaryFolder && options.sessionFolder ? temporaryPath(options.sessionFolder) : madeTmpDir;
+    if (tmp) {
+      cleanEnv['TMPDIR'] = tmp;
+      cleanEnv['TEMP'] = tmp;
+      cleanEnv['TMP'] = tmp;
     }
 
     const wrapped = useSandbox

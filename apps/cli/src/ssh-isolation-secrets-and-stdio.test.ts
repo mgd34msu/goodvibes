@@ -452,11 +452,14 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
   test('L2: plugin-command readBooleanFlag and readFlag skip VALUE_FLAGS values and reject flag-like missing values', async () => {
     const dir = makeTmpDir('gv-plugin-flags-');
     try {
+      const pluginDir = join(dir, 'my-plugin');
+      mkdirSync(pluginDir);
+      writeFileSync(join(pluginDir, 'manifest.json'), JSON.stringify({ name: 'my-plugin', version: '1.0.0', description: 'A plugin', main: 'index.js' }), 'utf8');
       let outText = '';
       let errText = '';
-      // `--dir --yes` MUST NOT activate `confirmYes = true` AND MUST NOT accept `--yes` as `--dir`!
+      // `--pubkey --yes` MUST NOT activate `confirmYes = true` AND MUST NOT accept `--yes` as `--pubkey`!
       const code = await handlePluginSubcommand({
-        subArgs: ['trust', 'my-plugin', 'trusted', '--dir', '--yes'],
+        subArgs: ['trust', 'my-plugin', 'trusted', '--dir', pluginDir, '--pubkey', '--yes'],
         cwd: dir,
         dataDir: dir,
         output: 'text',
@@ -464,8 +467,8 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         errOut: (s) => { errText += s; },
       });
       expect(code).not.toBe(0);
-      // Should refuse missing --yes confirmation (NOT try to stat a directory named "--yes"!)
-      expect(errText).toContain('--yes');
+      // Should refuse missing --yes confirmation (NOT try to read a key file named "--yes"!)
+      expect(errText).toContain('explicit --yes confirmation');
       expect(outText).not.toContain('Trusted plugin');
     } finally {
       rmSync(dir, { recursive: true, force: true });

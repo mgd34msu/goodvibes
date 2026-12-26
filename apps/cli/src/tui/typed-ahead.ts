@@ -1,5 +1,3 @@
-import { StringDecoder } from 'node:string_decoder';
-
 export const TERM_PASTE_ENABLE = '\x1b[?2004h';
 export const TERM_PASTE_DISABLE = '\x1b[?2004l';
 /** What a terminal that marks its pastes puts before and after one. */
@@ -20,9 +18,21 @@ export interface TypedKeys {
 export type TypingStdin = NodeJS.ReadableStream & {
   setRawMode?(isRaw: boolean): unknown;
   unshift(chunk: Buffer): void;
+  readonly readableEnded?: boolean;
 };
 
 const ENDS = ['end', 'error'] as const;
+
+/** How many bytes at the end belong to a character that has not come whole yet. */
+function bytesOfHalfCharacter(typed: Buffer): number {
+  for (let bytes = 1; bytes <= Math.min(3, typed.length); bytes += 1) {
+    const byte = typed[typed.length - bytes]!;
+    if ((byte & 0xc0) === 0x80) continue;
+    const length = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+    return bytes < length ? bytes : 0;
+  }
+  return 0;
+}
 
 /**
  * Has the keyboard while the program starts, and hands on in order what was typed. Without it the terminal takes some
@@ -34,7 +44,8 @@ export class TypedAhead implements TypedKeys {
   private hasLetGo = false;
   private take: ((typed: string, isAhead: boolean) => void) | undefined;
   private onEnd: (() => void) | undefined;
-  private readonly decoder = new StringDecoder('utf8');
+  /** The first bytes of a character whose others have not come yet. */
+  private half: Buffer = Buffer.alloc(0);
 
   constructor(
     private readonly stdin: TypingStdin,
@@ -64,7 +75,7 @@ export class TypedAhead implements TypedKeys {
     this.write(text);
   }
 
-  /** Leaves the keyboard to the chat, and gives what was typed until now. */
+  /** Leaves the keyboard to the chat, and gives what was typed until now. Half a character stays there for the rest of it. */
   handOver(): string {
     if (this.hasLetGo) return '';
     this.hasLetGo = true;
@@ -72,6 +83,7 @@ export class TypedAhead implements TypedKeys {
     for (const end of ENDS) this.stdin.off(end, this.onStdinEnd);
     process.off('exit', this.giveBack);
     this.stdin.pause();
+    if (this.half.length > 0 && !this.stdin.readableEnded) this.stdin.unshift(this.half);
     return this.typed;
   }
 
@@ -85,7 +97,7 @@ export class TypedAhead implements TypedKeys {
   };
 
   private readonly onData = (chunk: Buffer | string): void => {
-    let typed = typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
+    let typed = typeof chunk === 'string' ? chunk : this.wholeCharacters(chunk);
     if (this.isFirst) typed = withEnter(typed);
     this.isFirst = false;
     if (typed.includes('\x03')) {
@@ -98,6 +110,13 @@ export class TypedAhead implements TypedKeys {
       this.typed += typed;
     }
   };
+
+  private wholeCharacters(chunk: Buffer): string {
+    const bytes = Buffer.concat([this.half, chunk]);
+    const end = bytes.length - bytesOfHalfCharacter(bytes);
+    this.half = bytes.subarray(end);
+    return bytes.toString('utf8', 0, end);
+  }
 
   private readonly onStdinEnd = (): void => this.onEnd?.();
 }

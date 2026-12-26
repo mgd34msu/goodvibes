@@ -95,6 +95,7 @@ import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import type { RunningHooks } from './running-hooks.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
@@ -295,6 +296,8 @@ export interface McpServerConnectionState {
   readonly lastAttemptAt: number;
   readonly nextRetryAt?: number | undefined;
   readonly attemptCount: number;
+  /** It is being started, for as long as that takes. A connected one is being tried with changed settings meanwhile. */
+  readonly isStarting?: true | undefined;
   /** A saved server that has not been connected since the start, nor has it failed to be. */
   readonly isFirstTry?: true | undefined;
   /** New and changed tools of the server; they are not used before the user says so. */
@@ -315,6 +318,8 @@ export interface McpReconnectResult {
   readonly digest: string;
   /** Calls run at the server: it connects anew when they have ended. */
   readonly afterCalls?: true | undefined;
+  /** Its tools come when it is up. */
+  readonly isStarting?: true | undefined;
 }
 
 export interface McpClientEntry {
@@ -354,8 +359,10 @@ export interface McpConnectConfig {
   readonly keepsTheRest?: boolean | undefined;
   /** The saved server that gets this name, with its sign-in and everything else that isn't named here. */
   readonly renames?: string | undefined;
-  /** A server that wants a sign-in or a key first is saved all the same, for the user to give it that. */
+  /** A change of a running server is saved all the same when that then wants a sign-in or a key, for the user to give it that. */
   readonly savesBeforeSignIn?: boolean | undefined;
+  /** The caller holds the lock of the server, and goes on only when it is up. */
+  readonly waitsUnderLock?: boolean | undefined;
 }
 
 export type McpNotKept = 'headers' | 'variables' | 'sign-in';
@@ -371,6 +378,8 @@ export interface McpConnectResult {
   readonly needsKey?: McpServerSignIn['needsKey'];
   /** It is saved, and applies when the calls that run at the server have ended. */
   readonly afterCalls?: true | undefined;
+  /** It is saved and being started; `whenMcpServerIsUp` tells what came of it. */
+  readonly isStarting?: true | undefined;
 }
 
 export interface DecisionTargetInfo {
@@ -419,6 +428,8 @@ export interface DaemonLiveServices {
   activeBrowserHandle: BrowserController | null;
   activePaymentsHandle: PaymentsRuntimeHandle | null;
   readonly optInRuntimes: DaemonOptInRuntimes;
+  /** Called with the name of each secret that is stored or deleted. */
+  readonly secretListeners: Set<(key: string) => void>;
   currentJudgmentPort: JudgmentPort | undefined;
   currentDecisionTarget: DecisionTargetInfo | undefined;
   hub: KernelWsHub | null;
@@ -501,6 +512,7 @@ export interface DaemonContext {
   readonly usageHistory: DaemonUsageHistory;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
+  readonly runningHooks: RunningHooks;
   readonly exposure: ExposureTracker;
   /** What the pages of MCP tools want the agent to know. */
   readonly pageContexts: PageContexts;
@@ -632,9 +644,21 @@ export interface DaemonContext {
     readonly content: string;
     readonly sessionId?: string | undefined;
   }) => Promise<boolean>;
+  /** Saves a server and has it started. One that runs goes on until it works with its new settings, and stays as it is if it doesn't. */
   connectAndPersistMcpServer: (cfg: McpConnectConfig) => Promise<McpConnectResult>;
-  /** Connects a saved server anew. After a change its old connection is given up also when that fails. */
-  reconnectMcpServer: (id: string, why?: 'change' | 'reconnect') => Promise<McpReconnectResult>;
+  /** Settles once a server that is being started is up or wants a sign-in or a key, and throws when it could not be started. */
+  whenMcpServerIsUp: (id: string) => Promise<McpConnectResult>;
+  /** Settles once a server that ended is up again, or can't be started. */
+  whenMcpServerRunsAgain: (id: string, signal?: AbortSignal) => Promise<void>;
+  /**
+   * Connects a saved server anew. After a change its old connection is given up also when that fails.
+   * With `waitsForStart: false` it doesn't wait for one that has to be started.
+   */
+  reconnectMcpServer: (
+    id: string,
+    why?: 'change' | 'reconnect',
+    options?: { readonly waitsForStart?: boolean | undefined },
+  ) => Promise<McpReconnectResult>;
   /** Deletes the sign-in of a server and connects it again without one. */
   signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;
   /** A request that a call makes: a change of the server waits for it, and unless it `waits: false` it waits for a change that is to come. */
@@ -648,10 +672,13 @@ export interface DaemonContext {
   cancelMcpReconnect: (id: string) => void;
   /** Settles once the daemon has started and what has these tools is there, a plugin or a server, or the limit is reached. */
   whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;
-  /** The saved servers that are being connected for the first time since the start: all, those a session gets, or that of a tool. */
-  mcpServersInFirstTry: (of?: { readonly sessionId: string } | { readonly toolName: string }) => string[];
-  /** Settles once the first try of these servers is over, whatever came of it, or the limit is reached. */
-  whenFirstTriesAreOver: (ids: readonly string[], limit?: AbortSignal) => Promise<void>;
+  /**
+   * The saved servers that are being connected for the first time since the start: all, those a session gets, or that
+   * of a tool. One whose try takes longer than `inAll` milliseconds doesn't count any more.
+   */
+  mcpServersInFirstTry: (of?: { readonly sessionId: string } | { readonly toolName: string }, inAll?: number) => string[];
+  /** Settles once the first try of these servers is over, whatever came of it, or takes longer than `inAll`, or the limit is reached. */
+  whenFirstTriesAreOver: (ids: readonly string[], limit?: AbortSignal, inAll?: number) => Promise<void>;
   /** Nothing is connected any more by itself; settles once what was being connected has ended. */
   disposeMcpReconnectTimers: () => Promise<void>;
   evictExternalDriverSessionsForMcpChange: () => Promise<void>;

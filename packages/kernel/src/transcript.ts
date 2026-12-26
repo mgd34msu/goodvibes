@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import {
+  addCosts,
   partsOf,
   startingCalls,
   type AgentRunRecord,
@@ -55,11 +56,6 @@ const startedSessions = (message: MessageRecord): string[] => (message.parts ?? 
 const MAX_AGENT_DEPTH = 8;
 const MAX_TASK_CHARS = 400;
 
-const sumCost = (costs: ReadonlyArray<number | undefined>): number | undefined => {
-  const known = costs.filter((c) => c !== undefined);
-  return known.length > 0 ? known.reduce((sum, c) => sum + c, 0) : undefined;
-};
-
 const RUN_STATUS: Readonly<Record<string, AgentRunRecord['status']>> = {
   sent: 'completed',
   failed: 'failed',
@@ -109,12 +105,11 @@ function listAgentRuns(
     const own: AgentRunRecord = { sessionId, title: session.title, status, tools: 0, startedAt: session.created_at };
     runs.set(sessionId, own);
     const nested = message ? startedSessions(message).flatMap((id) => read(id, shown, depth + 1) ?? []) : [];
-    const costUsd = sumCost([message?.usage?.costUsd, ...nested.map((n) => n.costUsd)]);
     const run: AgentRunRecord = {
       ...own,
       ...(asked ? { task: asked.content } : {}),
       tools: (message?.tools?.length ?? 0) - (message ? startingCalls(message).size : 0) + nested.reduce((sum, n) => sum + n.tools, 0),
-      ...(costUsd !== undefined ? { costUsd } : {}),
+      ...addCosts(...(message?.usage ? [message.usage] : []), ...nested),
       ...(status !== 'running' ? { finishedAt: message?.updatedAt ?? session.updated_at } : {}),
       ...(message && shown ? { message } : {}),
     };

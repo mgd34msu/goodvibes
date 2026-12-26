@@ -10,7 +10,7 @@ import {
   type ProjectResolver,
   type StartedFrom,
 } from '@goodvibes/contracts';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { importedHome, onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { asItCounts, type FailedJobMeans, type RunOfCheck } from '@goodvibes/sandbox';
 import { MOD_CI_WATCH_MIGRATIONS } from './migrations.ts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
@@ -78,6 +78,11 @@ export interface CiWatchTarget {
   readonly repairAttempts: number;
   /** It failed again while an agent was still repairing the branch, and gets its repair when that one has ended. */
   readonly failureWaits?: boolean | undefined;
+  /**
+   * What is reported is the first thing heard since the watch came here in a backup. The failure may have been repaired
+   * where the backup comes from, so the user is told and no repair begins by itself. Never stored.
+   */
+  readonly isFromBackup?: true | undefined;
   readonly updatedAt: number;
 }
 
@@ -562,18 +567,28 @@ export class CiWatchService {
   ];
   /** The watches whose forge is being asked after a repair. */
   private readonly lookedAfter = new Set<string>();
+  /** When this home came here in a backup; 0 when it did not. */
+  private readonly importedAt: number;
 
   constructor(
     private readonly github = new GitHubForgeService(),
     private readonly db?: Database,
     private readonly options?: CiWatchServiceOptions,
   ) {
+    this.importedAt = this.db ? importedHome(this.db)?.at ?? 0 : 0;
     if (this.db) {
-      this.ensureSchema(this.db);
-      this.loadFromDb(this.db);
+      const { db: stored } = this;
+      this.ensureSchema(stored);
+      onceAfterImport(stored, 'ci-watch', () => { stored.exec('UPDATE mod_ci_watch_targets SET failure_waits = 0'); });
+      this.loadFromDb(stored);
     }
     this.knownFailures = new KnownCiFailures(this.db);
     void this.takeUpRepairs().catch(() => {});
+  }
+
+  /** `now` as it is reported; `before` is the last that was known of the watch. */
+  asReported(now: CiWatchTarget, before = now): CiWatchTarget {
+    return before.updatedAt <= this.importedAt ? { ...now, isFromBackup: true } : now;
   }
 
   /** After a start: a repair that is paused or works on another machine goes on, the others were cut off. */
@@ -1044,6 +1059,7 @@ export class CiWatchService {
     if (this.lookedAfter.has(watchId) || this.targets.get(watchId)?.retiredAt !== undefined) return;
     this.lookedAfter.add(watchId);
     const look = async (): Promise<void> => {
+      const before = this.targets.get(watchId);
       // Where the forge can't be asked, what the webhooks have told decides.
       const seen = await this.check(watchId).catch(() => undefined);
       const target = this.targets.get(watchId);
@@ -1056,7 +1072,7 @@ export class CiWatchService {
       this.targets.set(watchId, released);
       this.persist(released);
       // The user has heard of one that waited.
-      if (!failureWaits || !this.whyNoRepair(watchId, released.policyRevision)) this.onHeldFailure?.(released, checks);
+      if (!failureWaits || !this.whyNoRepair(watchId, released.policyRevision)) this.onHeldFailure?.(this.asReported(released, before), checks);
     };
     void look().catch(() => {}).finally(() => this.lookedAfter.delete(watchId));
   }
@@ -1337,7 +1353,7 @@ export class CiWatchService {
         }
       }
     }
-    return { target: updated, newlyFailing, checks };
+    return { target: this.asReported(updated, latest), newlyFailing, checks };
   }
 
   hasOnFailureCallback(): boolean {

@@ -133,8 +133,7 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
   }
 
   async readWaiting(): Promise<void> {
-    const { undelivered, held, list, channelId } = this.screen;
-    await Promise.all([undelivered.reload(), channelOf(list, channelId)?.kind === 'telegram' && held.reload()]);
+    await Promise.all([this.screen.undelivered.reload(), this.screen.held.reload()]);
   }
 
   /** Does something with the message that is open. Its list is shown again when that worked. */
@@ -165,10 +164,14 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
     });
   }
 
-  decide({ id, sender }: HeldMessage, decision: 'approved' | 'denied'): void {
-    this.settle(decision === 'approved' ? 'Approving…' : 'Rejecting…', 1, async () => {
+  decide({ id, sender, isFromBackup }: HeldMessage, decision: 'approved' | 'denied'): void {
+    const isApproved = decision === 'approved';
+    const [doing, done] = isFromBackup
+      ? isApproved ? ['Passing it on…', 'The agent answers the message'] : ['Removing…', 'The message was removed']
+      : [isApproved ? 'Approving…' : 'Rejecting…', `${isApproved ? 'Approved' : 'Rejected'} the message from ${sender}`];
+    this.settle(doing, 1, async () => {
       await decideHeldMessage(this.call, id, decision);
-      return `${decision === 'approved' ? 'Approved' : 'Rejected'} the message from ${sender}`;
+      return done;
     });
   }
 }
@@ -267,10 +270,10 @@ function channelView(channel: MessagingChannel, { undelivered, held }: ChannelSc
         right: countText(undelivered),
         run: (visit) => visit.open({ at: 'undelivered' }, undelivered.selectedIndex),
       },
-      ...(kind === 'telegram' && (quarantineNonOwner || held.total > 0)
+      ...((kind === 'telegram' && quarantineNonOwner) || held.total > 0
         ? [{
             id: 'held',
-            label: 'Messages waiting for your approval',
+            label: 'Messages waiting for your decision',
             right: countText(held),
             run: (visit: ChannelVisit) => visit.open({ at: 'held' }, held.selectedIndex),
           }]
@@ -340,6 +343,20 @@ function newAddressView(message: UndeliveredMessage | undefined, { label, target
 
 function heldView(message: HeldMessage | undefined, label: string): View {
   if (!message) return doneView(label);
+  if (message.isFromBackup) {
+    return {
+      title: `${label}: message without an answer`,
+      lines: [
+        { text: `From ${message.sender} · ${writtenAt(message.createdAt)}` },
+        { text: 'The agent had not begun with it when the backup was made. It may have been answered since, so the agent does not begin by itself.' },
+      ],
+      rows: [
+        { id: 'answer', label: 'Have it answered', run: (visit) => visit.decide(message, 'approved') },
+        { id: 'remove', label: 'Remove it', run: (visit) => visit.decide(message, 'denied') },
+      ],
+      written: message,
+    };
+  }
   return {
     title: `${label}: message from ${message.sender}`,
     lines: [
@@ -394,9 +411,9 @@ function shownView(screen: ChannelScreen, tui: TuiSessionState): View {
         page: 'undelivered-message',
       });
     case 'held':
-      return waitingView(`${channel.label}: messages waiting for your approval`, held, {
+      return waitingView(`${channel.label}: messages waiting for your decision`, held, {
         whenNone: 'No message is waiting.',
-        detailOf: ({ sender }) => sender,
+        detailOf: ({ sender, isFromBackup }) => (isFromBackup ? `${sender} · no answer yet` : sender),
         page: 'held-message',
       });
     case 'undelivered-message':
@@ -425,7 +442,7 @@ export function openChannel(tui: TuiSessionState, actions: Actions, list: Inspec
       () => visit.follow(({ at }) => at === 'undelivered', screen.undelivered.selectedIndex),
     ),
     held: new PagedRows(
-      (part) => heldMessages(visit.call, part, channelId),
+      (part) => heldMessages(visit.call, part, { channelId }),
       () => visit.follow(({ at }) => at === 'held', screen.held.selectedIndex),
     ),
     path: [{ page: { at: 'channel' }, selectedIndex: 0 }],

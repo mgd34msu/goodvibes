@@ -11,7 +11,8 @@ import {
 } from './inline-code-inspection.ts';
 import {
   ANCESTOR_TARGET_CMD_NAMES,
-  maskOwnWorktree,
+  isInOwnFolder,
+  maskOwnFolders,
   stateHomesFor,
   type StateHomes,
   AWK_COMMANDS,
@@ -1291,7 +1292,7 @@ function checkWalkedProgram(
   for (const r of prog.redirects) {
     const target = r.target.value;
     if (!target) continue;
-    if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(target, gvHomes))) {
+    if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(target, gvHomes))) {
       return { reachesProduct: true, reason: `Command redirection "${target}" reaches GoodVibes state directory.` };
     }
     if (shellPathCandidateReachesHomes(target, cmdBase, gvHomes, homeDir, isAncestorTargetCmd, r.target.built, assignedValues, true)) {
@@ -1308,9 +1309,9 @@ function checkWalkedProgram(
   const NON_PATH_XARGS_TARGETS: ReadonlySet<string> = new Set([
     'echo', 'printf', 'true', 'false', ':', 'basename', 'dirname',
   ]);
-  // The folder a followed `cd` arrives in is `cmdBase`, judged above; in the agent's own worktree its operand
-  // must not be read a second time from there, where `..` would name the folder around the worktree.
-  const arrived = gvHomes.ownWorktree !== undefined && !prog.cwdOpaque && (prog.program === 'cd' || prog.program === 'pushd');
+  // The folder a followed `cd` arrives in is `cmdBase`, judged above; in the agent's own folders its operand
+  // must not be read a second time from there, where `..` would name the folder around them.
+  const arrived = (gvHomes.ownWorktree !== undefined || isInOwnFolder(cmdBase, gvHomes)) && !prog.cwdOpaque && (prog.program === 'cd' || prog.program === 'pushd');
   for (let argIdx = 0; !arrived && argIdx < prog.args.length; argIdx += 1) {
     const arg = prog.args[argIdx]!;
     const argWord = prog.words[argIdx + 1];
@@ -1410,6 +1411,7 @@ export function reachesProductPastGate(
       : resolveDefaultGoodVibesHomes(trustedEnv),
     input.goodvibesHomes ?? [],
     homeDir,
+    input.sessionId,
   );
 
   const normalizedToolName = input.toolName.trim().toLowerCase();
@@ -1515,7 +1517,7 @@ export function reachesProductPastGate(
   }
 
   for (const p of allPaths) {
-    if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(p, gvHomes))) {
+    if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(p, gvHomes))) {
       return { reachesProduct: true, reason: `Target path "${p}" reaches GoodVibes state directory.` };
     }
     const isDirectoryGrantPath = isDirectoryGrantTool || directoryGrantSet.has(p);
@@ -1548,7 +1550,7 @@ export function reachesProductPastGate(
   }
   const bindingStrings = extractBindingStringsForTool(input.toolName, input.rawInput);
   for (const bindingVal of bindingStrings) {
-    const named = maskOwnWorktree(bindingVal, gvHomes);
+    const named = maskOwnFolders(bindingVal, gvHomes);
     if (PRODUCT_HOME_LITERAL_RE.test(named) || gvHomes.some((h) => named.includes(h))) {
       return {
         reachesProduct: true,

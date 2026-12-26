@@ -581,7 +581,7 @@ describe('driver-opencode', () => {
     expect(postCumRes.content).toBe('Hello world!');
     await postCumSess.stop();
 
-    // 3. Explicit message.part.delta -> /event reconnect -> message.part.updated (suppressed) + message.part.delta + JSON backfill
+    // 3. message.part.delta -> /event breaks and reopens in the middle of the text -> the finished part tells the rest + JSON backfill
     let deltaAttempts = 0;
     let resolveDeltaDone!: () => void;
     const deltaDone = new Promise<void>((r) => { resolveDeltaDone = r; });
@@ -599,22 +599,20 @@ describe('driver-opencode', () => {
               if (attempt === 1) {
                 c.enqueue(encoder.encode(`data: ${JSON.stringify({
                   type: 'message.part.delta',
-                  properties: { sessionID: 'oc-r14-delta', field: 'text', delta: 'Hello' },
+                  properties: { sessionID: 'oc-r14-delta', messageID: 'm-1', partID: 'p-1', field: 'text', delta: 'Hello' },
                 })}\n\n`));
                 c.close();
               } else {
-                // Server replays cumulative message.part.updated snapshot after reconnect before next delta
-                c.enqueue(encoder.encode(`data: ${JSON.stringify({
-                  type: 'message.part.updated',
-                  properties: { part: { id: 'p-1', sessionID: 'oc-r14-delta', type: 'text', text: 'Hello' } },
-                })}\n\n`));
-                c.enqueue(encoder.encode(`data: ${JSON.stringify({
-                  type: 'message.part.updated',
-                  properties: { part: { id: 'p-1', sessionID: 'oc-r14-delta', type: 'text', text: 'Hello world' } },
-                })}\n\n`));
+                // What came in between is not repeated, so this piece alone would stand in the wrong place.
                 c.enqueue(encoder.encode(`data: ${JSON.stringify({
                   type: 'message.part.delta',
-                  properties: { sessionID: 'oc-r14-delta', field: 'text', delta: ' world' },
+                  properties: { sessionID: 'oc-r14-delta', messageID: 'm-1', partID: 'p-1', field: 'text', delta: 'rld' },
+                })}\n\n`));
+                c.enqueue(encoder.encode(`data: ${JSON.stringify({
+                  type: 'message.part.updated',
+                  properties: {
+                    part: { id: 'p-1', messageID: 'm-1', sessionID: 'oc-r14-delta', type: 'text', text: 'Hello world', time: { start: 1, end: 2 } },
+                  },
                 })}\n\n`));
                 c.enqueue(encoder.encode(`data: ${JSON.stringify({ sessionID: 'oc-r14-delta', type: 'session.idle' })}\n\n`));
                 c.close();
@@ -622,6 +620,10 @@ describe('driver-opencode', () => {
             },
           });
           return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        }
+        // A text that is being written has no words in the list yet.
+        if (url.includes('/message?')) {
+          return Response.json([{ info: { id: 'm-1', role: 'assistant' }, parts: [{ id: 'p-1', type: 'text', text: '', time: { start: 1 } }] }]);
         }
         await deltaDone;
         return Response.json({ parts: [{ type: 'text', text: 'Hello world!' }] });

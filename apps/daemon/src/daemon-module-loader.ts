@@ -739,6 +739,7 @@ export function populateOptInCatalog(deps: {
     onHookWarning: (sessionId, warning) => {
       if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
     },
+    onHookRun: daemonCtx.runningHooks.watch,
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);
@@ -1051,6 +1052,17 @@ export function populateOptInCatalog(deps: {
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },
+    onCalendarChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'calendar.updated' }, { adminOnly: true });
+    },
+    onOccasionsChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'occasions.updated' }, { adminOnly: true });
+    },
+    whenStarted: () => daemonCtx.whenToolsReady([]),
+    onSecretChanged: (listener) => {
+      live.secretListeners.add(listener);
+      return () => live.secretListeners.delete(listener);
+    },
     messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
@@ -1223,6 +1235,7 @@ export async function registerCoreAndBuiltinModules(deps: {
   await registry.register(coreModule);
   await registry.register(createSecretsModule(secrets, {
     onChange: (changedKey) => {
+      for (const listener of live.secretListeners) listener(changedKey);
       daemonCtx.execution?.onSecretChanged(changedKey);
       const syncEval = buildJevEvaluator();
       policy.setJevEvaluator(syncEval);
@@ -1273,7 +1286,7 @@ export async function registerCoreAndBuiltinModules(deps: {
               if (reg.method !== 'git.checkpoint.restore') {
                 ctx.registerRpc({
                   ...reg,
-                  handler: async (input) => sanitizeGitResult(await reg.handler(input)),
+                  handler: async (input, call) => sanitizeGitResult(await reg.handler(input, call)),
                 });
                 return;
               }
@@ -1425,9 +1438,9 @@ export async function registerCoreAndBuiltinModules(deps: {
             registerRpc: (reg) => {
               ctx.registerRpc({
                 ...reg,
-                handler: async (input) => {
+                handler: async (input, call) => {
                   await secrets.warmExternalRefsAsync(undefined, process.env).catch(() => {});
-                  return reg.handler(input);
+                  return reg.handler(input, call);
                 },
               });
             },
@@ -1474,12 +1487,12 @@ export async function registerCoreAndBuiltinModules(deps: {
           if (reg.method === 'fleet.list') {
             ctx.registerRpc({
               ...reg,
-              handler: async (input) => {
+              handler: async (input, call) => {
                 const caller = requestPrincipalStorage.getStore();
                 if (!isRestrictedDevicePrincipal(caller)) {
                   await syncObservedFleetProcesses();
                 }
-                return reg.handler(input);
+                return reg.handler(input, call);
               },
             });
             return;
@@ -1487,26 +1500,23 @@ export async function registerCoreAndBuiltinModules(deps: {
           if (reg.method === 'fleet.inspect') {
             ctx.registerRpc({
               ...reg,
-              handler: async (input) => {
+              handler: async (input, call) => {
                 const caller = requestPrincipalStorage.getStore();
                 if (!isRestrictedDevicePrincipal(caller)) {
                   await syncObservedFleetProcesses();
                 }
-                return reg.handler(input);
+                return reg.handler(input, call);
               },
             });
             return;
           }
           if (reg.method === 'fleet.archive') {
-            ctx.registerRpc({
-              ...reg,
-              handler: async (input) => reg.handler(input),
-            });
+            ctx.registerRpc(reg);
             return;
           }
           ctx.registerRpc({
             ...reg,
-            handler: async (input) => {
+            handler: async (input, call) => {
               const denied = authorizePrincipalSessionScope(
                 requestPrincipalStorage.getStore(),
                 reg.method,
@@ -1522,10 +1532,10 @@ export async function registerCoreAndBuiltinModules(deps: {
                 const nodeId = typeof rec?.['nodeId'] === 'string' ? rec['nodeId'].trim() : '';
                 const targetSessionId = nodeId ? fleet.getProcessNode(nodeId)?.sessionId : undefined;
                 if (targetSessionId) {
-                  return withKeyedLock(sessionMutationLocks, targetSessionId, () => Promise.resolve(reg.handler(input)));
+                  return withKeyedLock(sessionMutationLocks, targetSessionId, () => Promise.resolve(reg.handler(input, call)));
                 }
               }
-              return reg.handler(input);
+              return reg.handler(input, call);
             },
           });
         },

@@ -198,6 +198,7 @@ export function isStreamingOnlyStateDelta(
     || prev.programAccounts !== next.programAccounts
     || prev.lastSignalBySession !== next.lastSignalBySession
     || prev.lastError !== next.lastError
+    || prev.waitingCalls !== next.waitingCalls
     || prev.needsResync !== next.needsResync
   ) {
     return false;

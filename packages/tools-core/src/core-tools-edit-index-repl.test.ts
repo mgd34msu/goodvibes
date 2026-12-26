@@ -259,9 +259,8 @@ describe('workspace dot-only path confinement in core read/write/edit tools', ()
 
       for (const dotPath of ['.', './', `${ws}/.`]) {
         const rRes = await readTool.execute({ path: dotPath }, ctx);
-        expect(rRes.ok).toBe(false);
-        expect(rRes.error).toMatch(/is a directory/i);
-        expect(rRes.error).toContain('hello.txt');
+        expect(rRes.output).toContain('1 entry');
+        expect(rRes.output).toContain('hello.txt');
 
         const eRes = await editTool.execute({ path: dotPath, oldText: 'a', newText: 'b' }, ctx);
         expect(eRes.ok).toBe(false);

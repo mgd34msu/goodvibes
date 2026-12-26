@@ -113,9 +113,10 @@ class AccountsVisit extends PagesVisit<AccountPage, AccountsVisit, ProgramAccoun
   }
 
   async readStatus(account: ProgramRef): Promise<void> {
-    const status = await loadProgramAccount(this.call, account);
-    this.screen.statuses.set(keyOf(account), status);
-    if (!this.isOver()) this.actions.renderNow();
+    await loadProgramAccount(this.call, account, (status) => {
+      this.screen.statuses.set(keyOf(account), status);
+      this.actions.renderNow();
+    }, () => this.isOver());
   }
 
   /** A program that does not answer is no reason to leave the others out. */

@@ -35,6 +35,7 @@ import {
   isCompactCommand,
   backgroundWorkLabel,
   doneOrAborted,
+  orAborted,
   type AgentDriver,
   type DriverBackgroundWork,
   type DriverChoice,
@@ -46,6 +47,7 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type ProgramQuestion,
   type ProgramRecordFolders,
   type StoredConversations,
 } from '@goodvibes/driver-core';
@@ -58,12 +60,16 @@ import {
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
 import { listOpenCodeCommands, openCodeCommandOf, openCodeLastModel } from './commands.ts';
+import { openedOrAborted, QUIET_LIMIT_MS, readData, type OpenCodeEvent } from './event-stream.ts';
 import { joinGivenServer, type GivenServerConversation } from './given-mcp.ts';
 import { checkGivenServer, givenServerBase, openCodeAuthorization, type GivenOpenCodeServer } from './given-server.ts';
+import { openCodeMessage, type OpenCodeMessage } from './message-pages.ts';
+import { cutReplyError, isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests } from './missed.ts';
 import { OpenCodeChoices, readAgentOption, readOpenCodeOffer } from './model-options.ts';
 import { openCodeToolOutput } from './tool-display.ts';
 import { OpenCodeHelperSessions, openCodeSessionReader } from './helper-sessions.ts';
 import { OpenCodeOwnReplies } from './own-replies.ts';
+import { rewoundCopy } from './rewound-copy.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
 import { watchReply } from './reply-watch.ts';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -77,21 +83,24 @@ import {
   encodeOpenCodeDirectoryHeader,
   encodeSafePathSegment,
   extractOpenCodeRateLimitHeaders,
-  forkOpenCodeSessionHttp,
-  isOpenCodePortConflict,
   listOpenCodeModels,
   readOpenCodeCallInput,
+  OPENCODE_REQUEST_TIMEOUT_MS,
   OPENCODE_STOP_CHECK_MS,
   OPENCODE_STOP_LIMIT_MS,
   openCodeParts,
   openCodeTurnFailure,
   pause,
-  probeOpenCodeGeneration,
+  reopenDelayMs,
   requestOpenCode,
   sendOpenCodeReply,
   splitOpenCodeModel,
   steerOpenCodeSessionHttp,
   updateOpenCodePartTextState,
+  whenOpenCodeAnswers,
+  withAnswerLimit,
+  withOpeningLimit,
+  type OpenCodeGap,
   type OpenCodeGeneration,
   type OpenCodePermissionRule,
   type OpenCodeServer,
@@ -136,18 +145,15 @@ export interface OpenCodeDriverOptions {
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
 }
 
-const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024;
 /** Every program of this computer can reach a server GoodVibes starts. */
 const MIN_PASSWORD_CHARS = 16;
-/** A slow disk, or the first start after an update, can take this long. */
-const OPENCODE_START_TIMEOUT_MS = 30_000;
-/** A model probe has to be over, listing included, before the app that asked gives up after 30 seconds. */
-const OPENCODE_PROBE_START_TIMEOUT_MS = 15_000;
 /** A forced stop kills the server right after asking it to end. */
 const FORCED_STOP_GRACE_MS = 10;
 const EXIT_NOTICE_MS = 500;
 /** OpenCode 1 says only when asked which helpers go on after a reply. */
 const WORK_CHECK_MS = 5_000;
+/** How long until OpenCode is asked again what it waits for, when it could not be reached. */
+const REQUESTS_RETRY_MS = 1_000;
 const MAX_HANDLED_PERMISSIONS = 2_048;
 const MAX_OPENCODE_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_RESPONSE_JSON_BYTES = 8 * 1024 * 1024;
@@ -196,10 +202,25 @@ interface OpenCodeTurnState {
   steered: boolean;
   readonly partTypes: Map<string, string>;
   readonly stepIds: Set<string>;
+  readonly finishedCalls: Set<string>;
+  /** The newest of OpenCode's messages that was told of; each step of a reply is one. */
+  lastReplyId?: string;
   usage?: DriverTurnUsage;
   error?: string;
   aborted: boolean;
+  /** Set once the answer to the message can no longer come: the session is done with it. */
+  onIdle?: () => void;
 }
+
+interface OpenCodeStreamResult {
+  readonly text: string;
+  readonly truncated: boolean;
+  /** Why the stream broke off. */
+  readonly failure?: Error;
+}
+
+/** Whether a text or a thought is written to its end. */
+const isFinishedText = (part: Readonly<Record<string, unknown>>): boolean => asRecord(part['time'])?.['end'] !== undefined;
 
 export class OpenCodeAgentDriver implements AgentDriver {
   readonly id = 'opencode' as const;
@@ -267,38 +288,46 @@ export class OpenCodeAgentDriver implements AgentDriver {
     };
   }
 
-  async probeModels(): Promise<DriverModelList> {
-    const { server, generation, close } = await this.openServer();
+  async probeModels({ signal }: ProgramQuestion = {}): Promise<DriverModelList> {
+    const { server, generation, close } = await this.openServer(signal);
     try {
-      return generation === 'v2'
-        ? { models: await listOpenCodeV2Models(server, resolveSafeProbeCwd()), options: [] }
-        : await readOpenCodeOffer(server);
+      const reading = generation === 'v2'
+        ? listOpenCodeV2Models(server, resolveSafeProbeCwd()).then((models) => ({ models, options: [] }))
+        : readOpenCodeOffer(server);
+      return await orAborted(reading, signal);
     } finally {
       await close();
     }
   }
 
-  async openConversations(): Promise<StoredConversations> {
+  async openConversations({ signal }: ProgramQuestion = {}): Promise<StoredConversations> {
     const { binaryPath, baseUrl, env, server } = this.options;
     if (!baseUrl && !server && !resolveHarnessBinary(binaryPath ?? 'opencode', { env })) {
       throw new ProgramNotInstalledError('OpenCode is not installed.');
     }
-    return openCodeConversations(await this.openServer());
+    return openCodeConversations(await this.openServer(signal));
   }
 
   /** A server for requests that belong to no conversation: the user's own where there is one. */
-  private async openServer(): Promise<RunningOpenCode> {
+  private async openServer(signal: AbortSignal | undefined): Promise<RunningOpenCode> {
+    signal?.throwIfAborted();
     const fetchImpl = this.options.fetchImpl ?? fetch;
+    const headers: Record<string, string> = {
+      accept: 'application/json',
+      'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
+      'x-goodvibes-client': 'goodvibes',
+    };
     let baseClean: string;
     let password = this.options.password;
     let ephemeralProc: ContainedProcessHandle | null = null;
     let generation: OpenCodeGeneration | undefined;
-    let childExited = false;
+    const ended = new AbortController();
     const probeStreamAbort = new AbortController();
     const close = async (): Promise<void> => {
       probeStreamAbort.abort();
       if (ephemeralProc) {
         await stopChildGracefully(ephemeralProc, { graceMs: 250, forcedExitMs: 2_000 }).catch(() => {});
+        ended.abort();
       }
     };
     try {
@@ -323,41 +352,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
         });
         void drainStream(ephemeralProc.stdout, undefined, probeStreamAbort.signal);
         void drainStream(ephemeralProc.stderr, undefined, probeStreamAbort.signal);
-        void ephemeralProc.exited.then(() => { childExited = true; }).catch(() => { childExited = true; });
-        const deadline = Date.now() + OPENCODE_PROBE_START_TIMEOUT_MS;
-        const probeAuth = openCodeAuthorization(password);
-        while (Date.now() < deadline && !childExited) {
-          try {
-            generation = await probeOpenCodeGeneration({
-              baseClean,
-              fetchImpl,
-              authorization: probeAuth,
-              headers: {},
-              timeoutMs: 500,
-            });
-          } catch (err) {
-            if (isOpenCodePortConflict(err)) throw err;
-          }
-          if (generation) break;
-          await new Promise<void>((r) => {
-            const t = setTimeout(r, 100);
-            unrefTimer(t);
-          });
-        }
-        if (childExited) throw new Error('OpenCode ended while it was starting.');
-        if (!generation) throw new Error('OpenCode did not answer.');
+        void ephemeralProc.exited.catch(() => {}).then(() => { ended.abort(); });
+        const authorization = openCodeAuthorization(password);
+        generation = await whenOpenCodeAnswers({ baseClean, fetchImpl, authorization, headers, ended: ended.signal }, signal);
+        if (!generation) throw new Error('OpenCode ended while it was starting.');
       }
-      const headers: Record<string, string> = {
-        accept: 'application/json',
-        'user-agent': `GoodVibes/${GOODVIBES_VERSION}`,
-        'x-goodvibes-client': 'goodvibes',
-      };
       if (password) {
         headers['authorization'] = openCodeAuthorization(password);
       }
-      const server = { baseClean, headers, fetchImpl };
-      if (this.options.server) generation = await checkGivenServer(server);
-      return { server, generation: generation ?? 'v1', hasEnded: () => childExited, close };
+      const server = { baseClean, headers, fetchImpl, ...(ephemeralProc ? { ended: ended.signal } : {}) };
+      if (this.options.server) generation = await checkGivenServer(server, signal);
+      return { server, generation: generation ?? 'v1', hasEnded: () => ended.signal.aborted, close };
     } catch (err) {
       await close();
       throw err;
@@ -417,6 +422,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       childExitAbort.abort();
     };
 
+    let server: OpenCodeServer;
     let remoteSessionId: string;
     let encodedRemoteSessionId: string;
     let reopened = false;
@@ -471,45 +477,24 @@ export class OpenCodeAgentDriver implements AgentDriver {
         ? (url, init) => fetchImpl(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, startSignal]) : startSignal })
         : fetchImpl;
 
-      if (given) generation = await checkGivenServer({ baseClean, headers, fetchImpl }, startSignal);
-      // When we spawned `opencode serve`, wait until it names itself (with early child-exit detection)
+      server = { baseClean, headers, fetchImpl, ...(proc ? { ended: childExitAbort.signal } : {}) };
+      const starting = { ...server, fetchImpl: startFetch };
+      if (given) generation = await checkGivenServer(server, startSignal);
       if (proc) {
-        let ready: OpenCodeGeneration | undefined;
-        let lastHealthErr: unknown;
-        const deadline = Date.now() + OPENCODE_START_TIMEOUT_MS;
-        while (Date.now() < deadline) {
-          startSignal?.throwIfAborted();
-          assertChildAlive();
-          try {
-            ready = await probeOpenCodeGeneration({
-              baseClean,
-              fetchImpl: startFetch,
-              authorization: openCodeAuthorization(password),
-              headers: { 'x-opencode-directory': encodedDirectoryHeader, 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` },
-              timeoutMs: 1_500,
-            });
-            if (ready) break;
-          } catch (err) {
-            lastHealthErr = err;
-            if (isOpenCodePortConflict(err)) throw err;
-          }
-          await new Promise<void>((r) => {
-            const t = setTimeout(r, 150);
-            unrefTimer(t);
-          });
-        }
+        const ready = await whenOpenCodeAnswers({
+          baseClean,
+          fetchImpl,
+          authorization: openCodeAuthorization(password),
+          headers: { 'x-opencode-directory': encodedDirectoryHeader, 'user-agent': `GoodVibes/${GOODVIBES_VERSION}` },
+          ended: childExitAbort.signal,
+        }, startSignal);
         assertChildAlive();
-        if (!ready) {
-          const last = lastHealthErr instanceof Error ? `: ${lastHealthErr.message}` : '';
-          throw new Error(`OpenCode server did not start within ${OPENCODE_START_TIMEOUT_MS / 1000} seconds${last}`, {
-            cause: lastHealthErr,
-          });
-        }
+        if (!ready) throw new Error('OpenCode ended while it was starting.');
         generation = ready;
       }
       const servers = permPolicy.isNonOwner ? [] : sanitizeMcpServers(sessionOpts.mcpServers);
       const joinGiven = async (rulesBefore?: unknown): Promise<GivenServerConversation | undefined> => given && joinGivenServer({
-        list: { server: { baseClean, headers, fetchImpl }, generation, directory: sessionOpts.cwd },
+        list: { server, generation, directory: sessionOpts.cwd },
         conversationId: sessionOpts.sessionId,
         policy: permPolicy,
         stateDir: this.options.stateDir,
@@ -518,11 +503,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         signal: startSignal,
       });
       if (!given) {
-        addingServers = giveSessionServers(
-          { server: { baseClean, headers, fetchImpl: startFetch }, generation, directory: sessionOpts.cwd },
-          servers,
-          startSignal,
-        );
+        addingServers = giveSessionServers({ server: starting, generation, directory: sessionOpts.cwd }, servers, startSignal);
         // A start that fails before it is waited for says why itself.
         addingServers.catch(() => {});
       }
@@ -532,36 +513,28 @@ export class OpenCodeAgentDriver implements AgentDriver {
       const resumeId = sessionOpts.resumeSessionId;
       if (resumeId) {
         try {
-          const route = generation === 'v2' ? '/api/session' : '/session';
-          const resumeUrl = `${baseClean}${route}/${encodeSafePathSegment(resumeId, 'sessionId')}`;
-          const found = await startFetch(resumeUrl, {
-            method: 'GET',
-            redirect: 'error',
-            headers,
-            signal: AbortSignal.timeout(15_000),
-          });
+          const resumePath = `${generation === 'v2' ? '/api/session' : '/session'}/${encodeSafePathSegment(resumeId, 'sessionId')}`;
+          const found = await requestOpenCode(starting, 'GET', resumePath);
           if (found.ok) {
             const foundRec = asRecord(await readBoundedJsonStrict(found, MAX_RESPONSE_JSON_BYTES, 'OpenCode session'));
             const session = asRecord(foundRec?.['data']) ?? foundRec;
             if (session?.['id'] === resumeId) {
               inGiven = await joinGiven(session[generation === 'v2' ? 'permissions' : 'permission']);
-              const updated = await startFetch(resumeUrl, {
-                method: 'PATCH',
-                redirect: 'error',
-                headers,
-                body: JSON.stringify(generation === 'v2' ? { permissions: v2Rules() } : { permission: rules() }),
-                signal: AbortSignal.timeout(15_000),
+              const updated = await requestOpenCode(starting, 'PATCH', resumePath, {
+                body: generation === 'v2' ? { permissions: v2Rules() } : { permission: rules() },
               });
-              await updated.body?.cancel().catch(() => {});
+              await discardBody(updated);
               if (updated.ok && generation === 'v2' && (session['agent'] === 'plan') !== permPolicy.isReadOnly) {
-                await setOpenCodeV2Agent({ baseClean, headers, fetchImpl: startFetch }, resumeId, permPolicy.isReadOnly ? 'plan' : 'build');
+                await setOpenCodeV2Agent(starting, resumeId, permPolicy.isReadOnly ? 'plan' : 'build');
               }
               reopened = updated.ok;
             }
           } else {
-            await found.body?.cancel().catch(() => {});
+            await discardBody(found);
           }
         } catch {
+          startSignal?.throwIfAborted();
+          assertChildAlive();
           // Not reopened: a new conversation is made below, with the history as text.
         }
       }
@@ -569,7 +542,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       if (reopened && resumeId) {
         remoteSessionId = resumeId;
       } else if (generation === 'v2') {
-        remoteSessionId = await createOpenCodeV2Session({ baseClean, headers, fetchImpl: startFetch }, {
+        remoteSessionId = await createOpenCodeV2Session(starting, {
           cwd: sessionOpts.cwd,
           title: `GoodVibes ${sessionOpts.sessionId}`,
           model: sessionOpts.model,
@@ -577,19 +550,15 @@ export class OpenCodeAgentDriver implements AgentDriver {
           rules: v2Rules(),
         });
       } else {
-        const createResp = await startFetch(`${baseClean}/session`, {
-          method: 'POST',
-          redirect: 'error',
-          headers,
-          body: JSON.stringify({
+        const createResp = await requestOpenCode(starting, 'POST', '/session', {
+          body: {
             title: `GoodVibes ${sessionOpts.sessionId}`,
             permission: rules(),
             ...createModel(sessionOpts.model),
-          }),
-          signal: AbortSignal.timeout(15_000),
+          },
         });
         if (!createResp.ok) {
-          await createResp.body?.cancel().catch(() => {});
+          await discardBody(createResp);
           throw new Error(`OpenCode session create failed: HTTP ${createResp.status}`);
         }
         const rawCreated = await readBoundedJsonStrict(createResp, MAX_RESPONSE_JSON_BYTES, 'OpenCode session create');
@@ -627,32 +596,32 @@ export class OpenCodeAgentDriver implements AgentDriver {
     }
 
     const choices = new OpenCodeChoices(sessionOpts, {
-      models: () => (generation === 'v2'
-        ? listOpenCodeV2Models({ baseClean, headers, fetchImpl }, sessionOpts.cwd)
-        : listOpenCodeModels({ baseClean, headers, fetchImpl })),
-      agents: () => (generation === 'v2' ? Promise.resolve([]) : readAgentOption({ baseClean, headers, fetchImpl })),
+      models: () => (generation === 'v2' ? listOpenCodeV2Models(server, sessionOpts.cwd) : listOpenCodeModels(server)),
+      agents: () => (generation === 'v2' ? Promise.resolve([]) : readAgentOption(server)),
     });
     let activeModel = sessionOpts.model;
     let completedTurns = 0;
     const helpers = new OpenCodeHelperSessions(
       () => remoteSessionId,
-      openCodeSessionReader({ baseClean, headers, fetchImpl, route: generation === 'v2' ? '/api/session' : '/session' }),
+      openCodeSessionReader(server, generation === 'v2' ? '/api/session' : '/session'),
     );
     const handledPermissions = new Set<string>();
     /** OpenCode's ids of the messages we sent; their parts are our own words. */
     const userMessageIds = new Set<string>();
     const ownReplies = new OpenCodeOwnReplies({
-      server: { baseClean, headers, fetchImpl },
+      server,
       sessionId: () => remoteSessionId,
       isShown: (id) => userMessageIds.has(id),
+      isAtWork: (signal) => isReplyAtWork(signal),
       stopReply: () => { void stopReply(); },
+      serverExited: childExitAbort.signal,
       session: sessionOpts,
     });
     /** Its replies that only sum up the conversation to shorten it, and whether each is finished. */
     const summaries = new Map<string, boolean>();
     let commands: readonly DriverCommand[] | undefined;
     const loadCommands = async (): Promise<readonly DriverCommand[]> => {
-      commands = await listOpenCodeCommands({ baseClean, headers, fetchImpl }, generation, sessionOpts.cwd);
+      commands = await listOpenCodeCommands(server, generation, sessionOpts.cwd);
       return commands;
     };
     void loadCommands();
@@ -685,8 +654,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
       try { callbacks.onUsage?.(turnState.usage); } catch { /* isolate observer callback error */ }
     };
 
-    /** Open questions by OpenCode's id, to close a card answered somewhere else. */
-    const openQuestions = new Map<string, AbortController>();
+    /** The cards the user sees, by OpenCode's id of the request, to close one that was answered somewhere else. */
+    const openCards = new Map<string, AbortController>();
+    const closeCard = (requestId: string | undefined): void => { openCards.get(requestId ?? '')?.abort(); };
     const handledQuestions = new Set<string>();
     /**
      * Puts the questions to the user as one card. `declined` when the user said no on it, undefined
@@ -704,7 +674,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       if (reason === undefined && handledQuestions.has(requestId)) return 'closed';
       handledQuestions.add(requestId);
       const elsewhere = new AbortController();
-      openQuestions.set(requestId, elsewhere);
+      openCards.set(requestId, elsewhere);
       const waiting = AbortSignal.any([turnSignal, elsewhere.signal]);
       const canAsk = !permPolicy.isNonOwner && !closed && Boolean(callbacks.onApprovalDetailed) && questions.length > 0;
       const answers = !canAsk
@@ -720,7 +690,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           }),
           waiting,
         );
-      openQuestions.delete(requestId);
+      openCards.delete(requestId);
       if (elsewhere.signal.aborted) return 'closed';
       if (turnSignal.aborted || closed) return undefined;
       return answers ?? (canAsk ? 'declined' : undefined);
@@ -735,6 +705,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       const encodedId = encodeSafePathSegment(requestId, 'questionId');
       const questions = openCodeQuestions(request);
       const askingSessionId = typeof request['sessionID'] === 'string' ? request['sessionID'] : undefined;
+      const isOver = (): boolean => turnSignal.aborted || closed;
       await answerOpenCodeRequest({
         ask: (reason) => askUser(requestId, questions, askingSessionId, callbacks, turnSignal, reason),
         reply: async (answers) => {
@@ -746,10 +717,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
             'POST',
             headers,
             given && { answers: questions.map((q, i) => answerValues(q.options.map((o) => o.label), given[i])) },
+            isOver,
           );
         },
         fromCard: (answers) => answers !== undefined,
-        over: () => turnSignal.aborted || closed,
+        over: isOver,
         abandon: (error) => abandonTurn(error),
       });
     };
@@ -763,31 +735,18 @@ export class OpenCodeAgentDriver implements AgentDriver {
       approvalSignal?: AbortSignal,
       streamState?: OpenCodeSseStreamState,
       stopOnTerminal = true,
-    ): Promise<{ readonly text: string; readonly sawTerminal: boolean; readonly truncated: boolean }> => {
-      const reader = body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      let droppingOversizedLine = false;
+      /** What it returns is awaited before the first event, for what happened while no stream was open. */
+      onBegin?: (show: (event: OpenCodeEvent) => void) => Promise<void> | undefined,
+    ): Promise<OpenCodeStreamResult> => {
       let full = '';
-      let sawTerminal = false;
       let outputTruncated = false;
-      let shouldStop = false;
+      const over = new AbortController();
       const state: OpenCodeSseStreamState = streamState ?? {
         sawExplicitDelta: false,
         seenPartText: new Map<string, string>(),
         seenPartLen: new Map<string, number>(),
       };
       const seenPartLen = state.seenPartLen ?? new Map<string, number>();
-      let cancelPromise: Promise<void> | null = null;
-      const cancelReaderOnce = (): Promise<void> => {
-        if (!cancelPromise) cancelPromise = reader.cancel().catch(() => {});
-        return cancelPromise;
-      };
-      const onAbort = (): void => {
-        void cancelReaderOnce();
-      };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
 
       const appendFull = (chunkText: string): void => {
         if (full.length + chunkText.length <= MAX_OPENCODE_OUTPUT_BYTES) {
@@ -832,19 +791,53 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
       };
 
-      const processSseLine = (rawLine: string): void => {
-        const line = rawLine.replace(/\r$/, '');
-        if (!line.startsWith('data:')) return;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === '[DONE]') return;
-        let parsedRaw: unknown;
+      const showText = (text: string): void => {
+        if (!text || suppressDeltas?.()) return;
+        appendFull(text);
+        safeInvokeCallback(() => { callbacks.onDelta(text); });
+      };
+      const showThought = (thought: string): void => {
+        if (thought && !suppressDeltas?.()) safeInvokeCallback(() => { callbacks.onThinkingDelta?.(thought); });
+      };
+
+      /** The stream was not open for a while: these are the messages since then, as OpenCode has them now. */
+      const showMissed = (messages: readonly OpenCodeMessage[]): void => {
+        state.gap = { begun: new Set(), finished: state.gap?.finished ?? new Set() };
+        for (const { info, parts } of messages) {
+          const sessionID = filterSessionId;
+          const isWritten = asRec(info['time'])?.['completed'] !== undefined;
+          processEvent({ type: 'message.updated', properties: { sessionID, info } });
+          for (const part of parts) {
+            const isText = part['type'] === 'text' || part['type'] === 'reasoning';
+            // What is still being written has no text here yet. It comes whole when it is finished.
+            if (isText && (typeof part['id'] !== 'string' || (!isWritten && !isFinishedText(part)))) continue;
+            processEvent({ type: 'message.part.updated', properties: { sessionID, part: isText ? { ...part, time: { end: 0 } } : part } });
+          }
+        }
+      };
+      /** After a gap: shows what is still missing of a text or thought. */
+      const showRest = (gap: OpenCodeGap, partId: string, part: Record<string, unknown>): void => {
+        if (gap.finished.has(partId)) return;
+        const text = typeof part['text'] === 'string' ? part['text'] : '';
+        const shownLength = seenPartLen.get(partId) ?? 0;
+        seenPartLen.set(partId, Math.max(text.length, shownLength));
+        (isFinishedText(part) ? gap.finished : gap.begun).add(partId);
+        if (part['type'] === 'reasoning') showThought(text.slice(shownLength));
+        else showText(text.slice(shownLength));
+      };
+
+      const processData = (payload: string): void => {
+        let parsed: unknown;
         try {
-          parsedRaw = JSON.parse(payload);
+          parsed = JSON.parse(payload);
         } catch {
           return;
         }
-        const parsedObj = asRec(parsedRaw);
-        if (!parsedObj) return;
+        const event = asRec(parsed);
+        if (event) processEvent(event);
+      };
+
+      const processEvent = (parsedObj: Record<string, unknown>): void => {
         // Support OpenCode `/global/event` `{ payload: { type, properties } }` wrapper as well as direct `/event` envelopes
         const unwrapped = asRec(parsedObj['payload']) ?? parsedObj;
         const evType = firstString(unwrapped['type']);
@@ -863,18 +856,17 @@ export class OpenCodeAgentDriver implements AgentDriver {
           partRec?.['sessionID'],
           infoRec?.['sessionID'],
         );
+        if (evType === 'question.replied' || evType === 'question.rejected' || evType === 'permission.replied') {
+          closeCard(firstString(propsRec?.['requestID'], propsRec?.['permissionID']));
+          return;
+        }
         // Fail closed on shared /event bus: only our session, and what its helpers ask.
         if (filterSessionId && evSession !== filterSessionId) {
-          if (evType === 'question.replied' || evType === 'question.rejected') {
-            const requestId = firstString(propsRec?.['requestID']);
-            if (requestId) openQuestions.get(requestId)?.abort();
-            return;
-          }
           const asks = evType === 'permission.asked' || evType === 'permission.updated' || evType === 'question.asked';
           if (!asks || !evSession) return;
           if (!helpers.has(evSession)) {
             void helpers.isHelper(evSession).then((ours) => {
-              if (ours) processSseLine(rawLine);
+              if (ours) processEvent(parsedObj);
             }).catch(() => {});
             return;
           }
@@ -884,10 +876,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
         // bus (`stopOnTerminal === false`), keep listening until the POST completes so a stale
         // initial `session.idle` can never close the permission responder before the turn finishes.
         if (evType === 'session.idle') {
-          sawTerminal = true;
-          if (stopOnTerminal) {
-            shouldStop = true;
-          }
+          turnState?.onIdle?.();
+          if (stopOnTerminal) over.abort();
+          return;
+        }
+        if (evType === MISSED_MESSAGES) {
+          showMissed((Array.isArray(propsRec?.['messages']) ? propsRec['messages'] : []).map(openCodeMessage));
           return;
         }
         if (evType === 'session.error') {
@@ -925,6 +919,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
         }
         const ofMessage = firstString(partRec?.['messageID'], propsRec?.['messageID']);
         if (partRec?.['role'] === 'user' || (ofMessage && userMessageIds.has(ofMessage))) return;
+        const replyId = ofMessage ?? (infoRec?.['role'] === 'assistant' ? firstString(infoRec['id']) : undefined);
+        if (replyId && turnState) turnState.lastReplyId = replyId;
         if (ofMessage && summaries.has(ofMessage)) {
           const stepId = firstNonEmptyString(partRec?.['id']);
           if (partRec?.['type'] === 'step-finish' && stepId) addStep(stepId, partRec, callbacks);
@@ -940,13 +936,18 @@ export class OpenCodeAgentDriver implements AgentDriver {
           addStep(partId, partRec, callbacks);
           return;
         }
-        if (evType === 'message.part.delta' && turnState?.partTypes.get(firstString(propsRec?.['partID']) ?? '') === 'reasoning') {
-          const thought = firstNonEmptyString(propsRec?.['delta']);
-          if (thought && !suppressDeltas?.()) {
-            safeInvokeCallback(() => {
-              callbacks.onThinkingDelta?.(thought);
-            });
-          }
+        if (state.gap && partRec && partId && (partType === 'text' || partType === 'reasoning')) {
+          showRest(state.gap, partId, partRec);
+          return;
+        }
+        const deltaOf = evType === 'message.part.delta' ? firstNonEmptyString(propsRec?.['partID']) : undefined;
+        if (deltaOf) {
+          // The beginning was missed: what is said now goes behind it, when it comes whole.
+          if (state.gap && !state.gap.begun.has(deltaOf)) return;
+          seenPartLen.set(deltaOf, (seenPartLen.get(deltaOf) ?? 0) + (firstString(propsRec?.['delta']) ?? '').length);
+        }
+        if (evType === 'message.part.delta' && turnState?.partTypes.get(deltaOf ?? '') === 'reasoning') {
+          showThought(firstString(propsRec?.['delta']) ?? '');
           return;
         }
         const explicitDelta = firstString(unwrapped['delta'], unwrapped['text'], propsRec?.['delta']) ?? '';
@@ -961,12 +962,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             delta = partDelta;
           }
         }
-        if (delta && !suppressDeltas?.()) {
-          appendFull(delta);
-          safeInvokeCallback(() => {
-            callbacks.onDelta(delta);
-          });
-        }
+        showText(delta);
         if (partRec?.['type'] === 'tool') {
           const callId = firstNonEmptyString(partRec['callID'], partRec['id']);
           const toolName = withoutPlace(firstNonEmptyString(partRec['tool']) ?? 'opencode_tool');
@@ -978,7 +974,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (toolName === 'todowrite') {
             const steps = readTaskList(asRecord(stateRec?.['input'])?.['todos']);
             if (steps && st === 'completed') safeInvokeCallback(() => { showTaskList(callbacks, 'tasks', steps); });
-          } else if (callId) {
+          } else if (callId && !turnState?.finishedCalls.has(callId)) {
+            if (/^(?:completed|done|error|failed)$/.test(st)) turnState?.finishedCalls.add(callId);
             if (st === 'completed' || st === 'done') {
               const rawOutput = stringifySafeText(stateRec?.['output']);
               safeInvokeCallback(() => {
@@ -1033,11 +1030,6 @@ export class OpenCodeAgentDriver implements AgentDriver {
         // Support real OpenCode `permission.updated` / `permission.asked` events AND legacy `ev.permission` envelopes
         if (evType === 'question.asked') {
           void answerQuestion(propsRec ?? {}, callbacks, approvalSignal ?? signal).catch(() => {});
-          return;
-        }
-        if (evType === 'question.replied' || evType === 'question.rejected') {
-          const requestId = firstString(propsRec?.['requestID']);
-          if (requestId) openQuestions.get(requestId)?.abort();
           return;
         }
         const isPropPerm = evType === 'permission.updated' || evType === 'permission.asked';
@@ -1242,31 +1234,37 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const decide = async (reason: string | undefined) => {
             let decision: 'once' | 'always' | 'reject' = 'reject';
             let fromCard = false;
+            const elsewhere = new AbortController();
+            const waiting = AbortSignal.any([permAbortSignal, elsewhere.signal]);
             const hardDenyReadOnly =
               permPolicy.isNonOwner && (riskClass !== 'read' || Boolean(unverifiableReason));
             if (!permPolicy.isNonOwner && isFullAccessLevel(permPolicy.level)) {
               // The level allows whatever OpenCode still asks about.
               decision = 'once';
             } else if (!hardDenyReadOnly && !permAbortSignal.aborted && !closed) {
+              openCards.set(permId, elsewhere);
               const input = isAboutWholeTool
-                ? await readOpenCodeCallInput({ baseClean, headers, fetchImpl }, evSession ?? remoteSessionId, propsRec?.['tool'], permAbortSignal)
+                ? await readOpenCodeCallInput(server, evSession ?? remoteSessionId, propsRec?.['tool'], waiting)
                 : undefined;
               const card = {
                 ...approvalReq,
+                signal: waiting,
                 ...(input ? { detail: JSON.stringify(input, null, 2), detailKind: 'input' as const } : {}),
                 ...(reason ? { reason } : {}),
               };
               try {
                 if (callbacks.onApprovalDetailed) {
-                  const res = await callbacks.onApprovalDetailed(card, permAbortSignal);
+                  const res = await callbacks.onApprovalDetailed(card, waiting);
                   decision = !res.approved ? 'reject' : res.scope === 'workspace' ? 'always' : 'once';
                 } else {
-                  decision = await callbacks.onApproval(card, permAbortSignal) ? 'once' : 'reject';
+                  decision = await callbacks.onApproval(card, waiting) ? 'once' : 'reject';
                 }
                 fromCard = true;
               } catch {
                 decision = 'reject';
               }
+              openCards.delete(permId);
+              if (elsewhere.signal.aborted) return { decision: 'closed' as const, fromCard: true };
             }
             // Fence post-await allow against turn completion/abort or session close
             if (permAbortSignal.aborted || closed) {
@@ -1283,90 +1281,44 @@ export class OpenCodeAgentDriver implements AgentDriver {
           const path = generation === 'v2'
             ? `/api/session/${answerSessionId}/permission/${encodedPermId}/reply`
             : `/permission/${encodedPermId}/reply`;
+          const isOver = (): boolean => permAbortSignal.aborted || closed;
           void answerOpenCodeRequest({
             ask: decide,
-            reply: ({ decision }) => sendOpenCodeReply(
+            // Answered somewhere else, there is nothing left to send.
+            reply: async ({ decision }) => (decision === 'closed' ? undefined : sendOpenCodeReply(
               fetchImpl,
               `${baseClean}${path}`,
               'POST',
               headers,
               generation === 'v2' ? { decision } : { reply: decision },
-            ),
+              isOver,
+            )),
             fromCard: (answer) => answer.fromCard,
-            over: () => permAbortSignal.aborted || closed,
+            over: isOver,
             abandon: (error) => abandonTurn(error),
           });
         }
       };
 
-      const feedText = (decoded: string): void => {
-        let offset = 0;
-        while (offset < decoded.length && !signal.aborted && !shouldStop) {
-          const nl = decoded.indexOf('\n', offset);
-          if (droppingOversizedLine) {
-            if (nl === -1) {
-              offset = decoded.length;
-              break;
-            }
-            droppingOversizedLine = false;
-            offset = nl + 1;
-            continue;
-          }
-          const segEnd = nl === -1 ? decoded.length : nl;
-          const segLen = segEnd - offset;
-          if (buf.length + segLen > MAX_SSE_BUFFER_BYTES) {
-            // Unconditional per-line cap: drop any oversized line regardless of `\n` position in chunk
-            buf = '';
-            if (nl === -1) {
-              droppingOversizedLine = true;
-              offset = decoded.length;
-            } else {
-              offset = nl + 1;
-            }
-            continue;
-          }
-          if (nl === -1) {
-            buf += decoded.slice(offset);
-            offset = decoded.length;
-          } else {
-            const line = buf ? `${buf}${decoded.slice(offset, nl)}` : decoded.slice(offset, nl);
-            buf = '';
-            offset = nl + 1;
-            processSseLine(line);
-          }
-        }
-      };
-
-      try {
-        while (!signal.aborted && !shouldStop) {
-          let chunk: Awaited<ReturnType<typeof reader.read>>;
-          try {
-            chunk = await reader.read();
-          } catch (readErr) {
-            if (signal.aborted) break;
-            throw readErr;
-          }
-          if (signal.aborted) break;
-          if (chunk.done) {
-            const tail = decoder.decode();
-            if (tail) feedText(tail);
-            if (!droppingOversizedLine && buf.length > 0 && !shouldStop) {
-              if (buf.length <= MAX_SSE_BUFFER_BYTES) {
-                processSseLine(buf);
-              }
-              buf = '';
-            }
-            break;
-          }
-          if (!chunk.value) continue;
-          feedText(decoder.decode(chunk.value, { stream: true }));
-        }
-      } finally {
-        signal.removeEventListener('abort', onAbort);
-        await cancelReaderOnce();
-        reader.releaseLock();
-      }
-      return { text: full, sawTerminal, truncated: outputTruncated };
+      let failure: Error | undefined;
+      await readData(body, processData, {
+        onBegin: onBegin && (() => onBegin(({ type, data }) => { processEvent({ type, properties: data }); })),
+        closing: AbortSignal.any([signal, over.signal]),
+        quietLimitMs: onBegin && QUIET_LIMIT_MS,
+      }).catch((err: unknown) => { failure = err instanceof Error ? err : new Error(String(err)); });
+      return { text: full, truncated: outputTruncated, ...(failure ? { failure } : {}) };
+    };
+    /** Takes one event as if it had come over the stream. */
+    const readOneEvent = async (
+      { type, data }: OpenCodeEvent,
+      callbacks: DriverTurnCallbacks,
+      signal: AbortSignal,
+      streamState?: OpenCodeSseStreamState,
+    ): Promise<OpenCodeStreamResult> => {
+      const { body } = new Response(`data: ${JSON.stringify({ type, properties: data })}\n\n`);
+      return body
+        ? parseOpenCodeSseStream(body, callbacks, signal, undefined, undefined, signal, streamState, false)
+        : { text: '', truncated: false };
     };
 
     const appendSystem = buildConciseHarnessAppendPrompt({
@@ -1386,11 +1338,10 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const sessionAbort = new AbortController();
     let stopPromise: Promise<void> | null = null;
     let pendingStop: Promise<void> | null = null;
-    const server: OpenCodeServer = { baseClean, headers, fetchImpl };
 
     /** OpenCode 1: the sessions that work on something, or undefined when its answer does not say. */
     const askForWork = async (signal?: AbortSignal): Promise<readonly string[] | undefined> => {
-      const resp = await requestOpenCode(server, 'GET', '/session/status', { signal });
+      const resp = await requestOpenCode(server, 'GET', '/session/status', { signal: signal ?? AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS) });
       if (!resp.ok) {
         await discardBody(resp);
         return undefined;
@@ -1428,7 +1379,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return stop;
     };
 
-    const readSession = openCodeSessionReader({ baseClean, headers, fetchImpl, route: '/session' });
+    const readSession = openCodeSessionReader(server, '/session');
     /** What went on after the last reply, as OpenCode 1 said when it was last asked. */
     let work: readonly DriverBackgroundWork[] = [];
     let workTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1496,12 +1447,12 @@ export class OpenCodeAgentDriver implements AgentDriver {
         startedAnew,
         helpers,
         askUser,
-        closeQuestion: (requestId) => openQuestions.get(requestId)?.abort(),
+        openCards: () => [...openCards.keys()],
+        closeCard,
         // 2.x's request, handed to the path that judges 1.x's `permission.asked`.
         answerPermission: async (properties, callbacks, signal, abandon) => {
           abandonTurn = abandon;
-          const asked = new Response(`data: ${JSON.stringify({ type: 'permission.asked', properties })}\n\n`);
-          if (asked.body) await parseOpenCodeSseStream(asked.body, callbacks, signal, undefined, undefined, signal);
+          await readOneEvent({ type: 'permission.asked', data: properties }, callbacks, signal);
         },
       });
     }
@@ -1516,8 +1467,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
       const failed = new AbortController();
       // Not the end of the server: what it wrote before is shown all the same.
       const stopped = AbortSignal.any([signal, interrupted.signal, sessionAbort.signal, failed.signal]);
-      const ended = new AbortController();
-      const own = signal.aborted ? undefined : ownReplies.take(AbortSignal.any([stopped, ended.signal]));
+      const own = signal.aborted ? undefined : ownReplies.take(stopped);
       if (!own) return { content: '', cancelled: signal.aborted };
       turnInFlight = true;
       clearTimeout(workTimer);
@@ -1527,15 +1477,21 @@ export class OpenCodeAgentDriver implements AgentDriver {
         steered: false,
         partTypes: new Map(),
         stepIds: new Set(),
+        finishedCalls: new Set(),
         aborted: false,
         ...(lastPromptedWith ? { promptedWith: lastPromptedWith } : {}),
       };
       turnState = state;
       const completedBefore = completedTurns;
+      let isReadAgain = false;
       const endWatch = watchReply({
         isAtWork: isReplyAtWork,
         hasBegun: () => true,
-        onDone: () => ended.abort(),
+        onDone: () => {
+          if (isReadAgain) failed.abort(cutReplyError());
+          isReadAgain = true;
+          ownReplies.readAgain();
+        },
         onSilent: (error) => failed.abort(error),
       });
       abandonTurn = (error) => failed.abort(error);
@@ -1552,7 +1508,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
         if (failed.signal.reason instanceof Error) return { content, cancelled: false, failure: failed.signal.reason, ...usage };
         if (stopped.aborted || state.aborted) return { content, cancelled: true, ...usage };
         if (state.error) return { content, cancelled: false, failure: openCodeTurnFailure(state.error), ...usage };
-        if (!own.isOver() && !ended.signal.aborted) {
+        if (own.isCut()) return { content, cancelled: false, failure: cutReplyError(), ...usage };
+        if (!own.isOver()) {
           assertChildAlive();
           const failure = new Error('OpenCode closed the connection its reply came through. The rest of it is missing here.');
           return { content, cancelled: false, failure, ...usage };
@@ -1623,6 +1580,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           steered: false,
           partTypes: new Map(),
           stepIds: new Set(),
+          finishedCalls: new Set(),
           aborted: false,
           ...(usedByOwnReply ? { usage: usedByOwnReply } : {}),
         };
@@ -1693,36 +1651,55 @@ export class OpenCodeAgentDriver implements AgentDriver {
         } else {
           combinedSignal.addEventListener('abort', markEventBusReady, { once: true });
         }
-        const eventBusStreamState: {
-          sawExplicitDelta: boolean;
-          readonly seenPartText: Map<string, string>;
-          readonly seenPartLen: Map<string, number>;
-        } = {
+        const eventBusStreamState: OpenCodeSseStreamState = {
           sawExplicitDelta: false,
           seenPartText: new Map<string, string>(),
           seenPartLen: new Map<string, number>(),
+        };
+        const addStreamed = ({ text, truncated }: OpenCodeStreamResult): void => {
+          const room = MAX_OPENCODE_OUTPUT_BYTES - streamedFromEventBus.length;
+          streamedFromEventBus += text.slice(0, room);
+          if (truncated || text.length > room) eventBusOutputTruncated = true;
+        };
+        /** No stream was open for a while, and what happened since `missedFrom` has not been read yet. */
+        let isBehind = false;
+        /** The newest message that was told of before the gap. */
+        let missedFrom: string | undefined;
+        const readFrom = (from: string | undefined, stop: AbortSignal): Promise<readonly OpenCodeMessage[]> =>
+          (from === undefined ? Promise.resolve([]) : readMessagesFrom(server, remoteSessionId, ({ info }) => info['id'] === from, stop));
+        /** Asks the user what OpenCode waits for already, and closes the cards it no longer waits for. */
+        const showOpenRequests = async (show: (event: OpenCodeEvent) => void): Promise<void> => {
+          const { signal: stop } = eventStreamAbort;
+          while (!stop.aborted) {
+            const shown = [...openCards.keys()];
+            try {
+              const { events, isGone } = await readOpenRequests(server, stop);
+              for (const event of events) show(event);
+              for (const id of shown) if (isGone(id)) closeCard(id);
+              return;
+            } catch {
+              await doneOrAborted(pause(REQUESTS_RETRY_MS), stop);
+            }
+          }
+        };
+        const catchUp = async (show: (event: OpenCodeEvent) => void): Promise<void> => {
+          // Before the message was told of, only the answer to it says where the reply begins.
+          const from = missedFrom ?? state.userMessageId;
+          const messages = await readFrom(from, eventStreamAbort.signal);
+          show({ type: MISSED_MESSAGES, data: { sessionID: remoteSessionId, messages } });
+          isBehind = from === undefined;
+          if (state.onIdle && await isReplyAtWork(withAnswerLimit(eventStreamAbort.signal)) === false) state.onIdle();
         };
         /** Listens as long as the turn lasts: what OpenCode asks the user comes only this way. */
         const startEventBus = async (): Promise<void> => {
           try {
             let attempt = 0;
-            let consecutiveErrors = 0;
+            let unanswered = 0;
             while (!eventStreamAbort.signal.aborted) {
               if (attempt > 0) {
-                const backoffStep = Math.min(consecutiveErrors > 0 ? consecutiveErrors : attempt, 5);
-                const delayMs = Math.min(1_000, 50 * (2 ** Math.max(0, backoffStep - 1)));
-                await new Promise<void>((r) => {
-                  const onSleepAbort = (): void => {
-                    clearTimeout(t);
-                    r();
-                  };
-                  const t = setTimeout(() => {
-                    eventStreamAbort.signal.removeEventListener('abort', onSleepAbort);
-                    r();
-                  }, delayMs);
-                  unrefTimer(t);
-                  eventStreamAbort.signal.addEventListener('abort', onSleepAbort, { once: true });
-                });
+                if (!isBehind) missedFrom = state.lastReplyId ?? state.userMessageId;
+                isBehind = true;
+                await doneOrAborted(pause(reopenDelayMs(attempt)), eventStreamAbort.signal);
                 if (eventStreamAbort.signal.aborted) return;
               }
               const currentAttempt = attempt;
@@ -1742,11 +1719,15 @@ export class OpenCodeAgentDriver implements AgentDriver {
                   },
                   signal: eventStreamAbort.signal,
                 };
-                const evResp = await fetchImpl(`${baseClean}/event`, request);
+                const limit = currentAttempt === 0
+                  ? AbortSignal.timeout(QUIET_LIMIT_MS)
+                  : withOpeningLimit(eventStreamAbort.signal, unanswered);
+                unanswered += 1;
+                const evResp = await openedOrAborted(fetchImpl(`${baseClean}/event`, request), limit);
+                unanswered = 0;
                 if (currentAttempt === 0) markEventBusReady();
                 if (evResp.ok && evResp.body && (evResp.headers.get('content-type') ?? '').includes('text/event-stream')) {
-                  consecutiveErrors = 0;
-                  const streamRes = await parseOpenCodeSseStream(
+                  addStreamed(await parseOpenCodeSseStream(
                     evResp.body,
                     callbacks,
                     eventStreamAbort.signal,
@@ -1755,17 +1736,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
                     turnDoneAbort.signal,
                     eventBusStreamState,
                     false,
-                  );
-                  if (streamRes.truncated) eventBusOutputTruncated = true;
-                  if (streamRes.text) {
-                    if (streamedFromEventBus.length + streamRes.text.length <= MAX_OPENCODE_OUTPUT_BYTES) {
-                      streamedFromEventBus += streamRes.text;
-                    } else {
-                      const rem = Math.max(0, MAX_OPENCODE_OUTPUT_BYTES - streamedFromEventBus.length);
-                      if (rem > 0) streamedFromEventBus += streamRes.text.slice(0, rem);
-                      eventBusOutputTruncated = true;
-                    }
-                  }
+                    (show) => {
+                      void showOpenRequests(show);
+                      return isBehind ? catchUp(show) : undefined;
+                    },
+                  ));
                   // It ended while the message is still being answered: open it again.
                   continue;
                 }
@@ -1781,11 +1756,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
                   return;
                 }
                 // Transient non-200 (e.g. 502/503/504/429) or non-SSE glitch: reconnect with backoff
-                consecutiveErrors += 1;
               } catch {
                 if (currentAttempt === 0) markEventBusReady();
                 if (eventStreamAbort.signal.aborted) return;
-                consecutiveErrors += 1;
               }
             }
           } finally {
@@ -1805,15 +1778,97 @@ export class OpenCodeAgentDriver implements AgentDriver {
         const noticeExit = async (): Promise<void> => {
           if (proc && !turnOverAbort.signal.aborted) await doneOrAborted(pause(EXIT_NOTICE_MS), combinedSignal);
         };
-        /** OpenCode is done but its answer never came: the reply is what its events have told. */
-        const endAsShown = (): DriverTurnResult => {
+        /** Ends the reply with its last message; `messages` are the last ones, or those that were not told of in full. */
+        const endWith = async (answer: Record<string, unknown>, messages?: readonly OpenCodeMessage[]): Promise<DriverTurnResult> => {
+          const infoRec = asRecord(answer['info']);
+          const rawParts = Array.isArray(answer['parts']) ? answer['parts'] : [];
+          if (state.userMessageId === undefined && !state.steered && typeof infoRec?.['parentID'] === 'string') {
+            state.userMessageId = infoRec['parentID'];
+            userMessageIds.add(infoRec['parentID']);
+          }
+          const missed = messages ?? (isBehind ? await readFrom(missedFrom ?? state.userMessageId, combinedSignal).catch(() => []) : []);
+          // The stream was closed when the answer came, which can be ahead of the last events.
+          const event = { type: MISSED_MESSAGES, data: { messages: missed.length > 0 ? missed : [openCodeMessage(answer)] } };
+          addStreamed(await readOneEvent(event, callbacks, turnDoneAbort.signal, eventBusStreamState));
+          for (const rawPart of rawParts) {
+            const part = asRecord(rawPart);
+            if (part?.['type'] === 'step-finish' && typeof part['id'] === 'string') addStep(part['id'], part, callbacks);
+          }
+          // A reply without step parts still names what its last request used.
+          if (state.stepIds.size === 0 && (asRecord(infoRec?.['tokens']) || typeof infoRec?.['cost'] === 'number')) {
+            state.usage = addOpenCodeStepUsage(state.usage, infoRec?.['tokens'], infoRec?.['cost']);
+            try { callbacks.onUsage?.(state.usage); } catch { /* isolate observer callback error */ }
+          }
+          const usage = state.usage;
+          noteTurnError(infoRec?.['error']);
+          if (state.aborted) {
+            return { content: streamedFromEventBus, cancelled: true, ...(usage ? { usage } : {}) };
+          }
           if (state.error) throw openCodeTurnFailure(state.error);
-          if (!state.aborted) completedTurns += 1;
-          return { content: streamedFromEventBus, cancelled: state.aborted, ...(state.usage ? { usage: state.usage } : {}) };
+          completedTurns += 1;
+          const partsText = rawParts
+            .map((p) => {
+              const pr = asRecord(p);
+              return pr && pr['type'] === 'text' && typeof pr['text'] === 'string' ? pr['text'] : '';
+            })
+            .join('');
+          const text = (typeof answer['text'] === 'string' && answer['text'].length > 0)
+            ? answer['text']
+            : partsText;
+          if (text) {
+            if (!streamedFromEventBus) {
+              try { callbacks.onDelta(text); } catch { /* isolate observer callback error */ }
+            } else if (!eventBusOutputTruncated && text.startsWith(streamedFromEventBus) && text.length > streamedFromEventBus.length) {
+              try { callbacks.onDelta(text.slice(streamedFromEventBus.length)); } catch { /* isolate observer callback error */ }
+            }
+          }
+          return { content: text || streamedFromEventBus, cancelled: combinedSignal.aborted, ...(usage ? { usage } : {}) };
+        };
+        /** OpenCode is done but its answer never came: the reply is what OpenCode has written of it. */
+        const endWithoutAnswer = async (): Promise<DriverTurnResult> => {
+          const from = (isBehind ? missedFrom : state.lastReplyId) ?? state.userMessageId;
+          const messages = await readFrom(from, combinedSignal).catch(() => []);
+          if (combinedSignal.aborted) return { content: streamedFromEventBus, cancelled: true };
+          if (isCutShort(messages)) throw cutReplyError();
+          const last = messages.findLast(({ info }) => info['role'] === 'assistant' && info['summary'] !== true);
+          return endWith(last ? { ...last } : { text: streamedFromEventBus }, messages);
+        };
+        /** The answer to the message broke off. */
+        const onAnswerLost = async (err: unknown): Promise<DriverTurnResult> => {
+          await noticeExit();
+          const isOver = AbortSignal.any([combinedSignal, turnOverAbort.signal]);
+          if (state.userMessageId !== undefined && !isOver.aborted) {
+            // OpenCode has the message and goes on with its reply. The stream tells that, and its end.
+            state.onIdle = () => turnOverAbort.abort();
+            void isReplyAtWork(isOver).then((isAtWork) => {
+              if (isAtWork === false && state.lastReplyId !== undefined) turnOverAbort.abort();
+            }, () => {});
+            await doneOrAborted(new Promise(() => {}), isOver);
+          }
+          eventStreamAbort.abort();
+          await eventBusPromise.catch(() => {});
+          if (childExitAbort.signal.aborted && !closed) {
+            noteNotTaken();
+            assertChildAlive();
+          }
+          turnFailedAbort.signal.throwIfAborted();
+          if (combinedSignal.aborted) return { content: streamedFromEventBus, cancelled: true };
+          if (turnOverAbort.signal.aborted) return endWithoutAnswer();
+          noteNotTaken();
+          // Without its reply OpenCode would go on working unseen.
+          await stopReply();
+          throw err;
         };
 
         try {
           await eventBusReady;
+          // Its own commands go alone, and the earlier conversation with the message after them.
+          const isCompaction = isCompactCommand(prompt);
+          const preparing = Promise.all([
+            isCompaction ? undefined : openCodeCommandOf(prompt, loadCommands),
+            choices.of(activeModel),
+          ]);
+          await doneOrAborted(preparing, combinedSignal);
           if (combinedSignal.aborted) {
             eventStreamAbort.abort();
             await eventBusPromise.catch(() => {});
@@ -1823,16 +1878,13 @@ export class OpenCodeAgentDriver implements AgentDriver {
             turnFailedAbort.signal.throwIfAborted();
             return { content: streamedFromEventBus, cancelled: true };
           }
+          const [command, { variant, agent, refused }] = await preparing;
           if (startedAnew) {
             startedAnew = false;
             try { callbacks.onStartedAnew?.(); } catch { /* isolate observer callback error */ }
           }
-          // Its own commands go alone, and the earlier conversation with the message after them.
-          const isCompaction = isCompactCommand(prompt);
-          const command = isCompaction ? undefined : await openCodeCommandOf(prompt, loadCommands);
           const isOwnCommand = isCompaction || command !== undefined;
           const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
-          const { variant, agent, refused } = await choices.of(activeModel);
           if (refused.length > 0) {
             try { callbacks.onOptionsRefused?.(refused); } catch { /* isolate observer callback error */ }
           }
@@ -1857,7 +1909,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
               ? {
                   ...(activeModel
                     ? splitOpenCodeModel(activeModel)
-                    : await openCodeLastModel({ baseClean, headers, fetchImpl }, encodedRemoteSessionId).catch(() => undefined)),
+                    : await openCodeLastModel(server, encodedRemoteSessionId, combinedSignal).catch(() => undefined)),
                   auto: false,
                 }
               : command
@@ -1881,20 +1933,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             try { callbacks.onPromptSent?.(); } catch { /* isolate observer callback error */ }
             resp = await reply;
           } catch (err) {
-            await noticeExit();
-            eventStreamAbort.abort();
-            await eventBusPromise.catch(() => {});
-            if (childExitAbort.signal.aborted && !closed) {
-              noteNotTaken();
-              assertChildAlive();
-            }
-            turnFailedAbort.signal.throwIfAborted();
-            if (combinedSignal.aborted) return { content: streamedFromEventBus, cancelled: true };
-            if (turnOverAbort.signal.aborted) return endAsShown();
-            noteNotTaken();
-            // Without its reply OpenCode would go on working unseen.
-            await stopReply();
-            throw err;
+            return await onAnswerLost(err);
           }
           const observedLimits = extractOpenCodeRateLimitHeaders(resp.headers, resp.status);
           if (observedLimits) {
@@ -1961,25 +2000,16 @@ export class OpenCodeAgentDriver implements AgentDriver {
                 if (tail) callbacks.onDelta(tail);
               },
             };
-            let postRes: { readonly text: string; readonly sawTerminal: boolean; readonly truncated: boolean };
-            try {
-              postRes = await parseOpenCodeSseStream(resp.body, dedupCallbacks, turnDoneAbort.signal, undefined, undefined, turnDoneAbort.signal);
-            } catch (err) {
-              if (childExitAbort.signal.aborted) {
-                assertChildAlive();
-              }
-              turnFailedAbort.signal.throwIfAborted();
-              if (combinedSignal.aborted) {
-                return { content: streamedFromEventBus, cancelled: true };
-              }
-              if (turnOverAbort.signal.aborted) return endAsShown();
-              await stopReply();
-              throw err;
-            }
+            const postRes = await parseOpenCodeSseStream(resp.body, dedupCallbacks, turnDoneAbort.signal, undefined, undefined, turnDoneAbort.signal);
             if (childExitAbort.signal.aborted) {
               assertChildAlive();
             }
             turnFailedAbort.signal.throwIfAborted();
+            if (postRes.failure && !combinedSignal.aborted) {
+              if (turnOverAbort.signal.aborted) return await endWithoutAnswer();
+              await stopReply();
+              throw postRes.failure;
+            }
             const full = postRes.text;
             const content = diverged
               ? `${streamedFromEventBus}${full}`
@@ -1995,19 +2025,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
           }
           let rawJson: unknown;
           try {
-            rawJson = await readBoundedJsonStrict(resp, MAX_RESPONSE_JSON_BYTES, 'OpenCode message');
+            rawJson = await resp.json();
           } catch (err) {
-            await noticeExit();
-            eventStreamAbort.abort();
-            await eventBusPromise.catch(() => {});
-            if (childExitAbort.signal.aborted) {
-              assertChildAlive();
-            }
-            turnFailedAbort.signal.throwIfAborted();
-            if (combinedSignal.aborted) return { content: streamedFromEventBus, cancelled: true };
-            if (turnOverAbort.signal.aborted) return endAsShown();
-            await stopReply();
-            throw err;
+            return await onAnswerLost(err);
           }
           eventStreamAbort.abort();
           await eventBusPromise.catch(() => {});
@@ -2023,45 +2043,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           if (!msgRec) {
             throw new Error('OpenCode message returned a non-object JSON response');
           }
-          const infoRec = asRecord(msgRec['info']);
-          const rawParts = Array.isArray(msgRec['parts']) ? msgRec['parts'] : [];
-          for (const rawPart of rawParts) {
-            const part = asRecord(rawPart);
-            if (part?.['type'] === 'step-finish' && typeof part['id'] === 'string') addStep(part['id'], part, callbacks);
-          }
-          // A reply without step parts still names what its last request used.
-          if (state.stepIds.size === 0 && (asRecord(infoRec?.['tokens']) || typeof infoRec?.['cost'] === 'number')) {
-            state.usage = addOpenCodeStepUsage(state.usage, infoRec?.['tokens'], infoRec?.['cost']);
-            try { callbacks.onUsage?.(state.usage); } catch { /* isolate observer callback error */ }
-          }
-          const usage = state.usage;
-          if (state.userMessageId === undefined && !state.steered && typeof infoRec?.['parentID'] === 'string') {
-            state.userMessageId = infoRec['parentID'];
-            userMessageIds.add(infoRec['parentID']);
-          }
-          noteTurnError(infoRec?.['error']);
-          if (state.aborted) {
-            return { content: streamedFromEventBus, cancelled: true, ...(usage ? { usage } : {}) };
-          }
-          if (state.error) throw openCodeTurnFailure(state.error);
-          completedTurns += 1;
-          const partsText = rawParts
-            .map((p) => {
-              const pr = asRecord(p);
-              return pr && pr['type'] === 'text' && typeof pr['text'] === 'string' ? pr['text'] : '';
-            })
-            .join('');
-          const text = (typeof msgRec['text'] === 'string' && msgRec['text'].length > 0)
-            ? msgRec['text']
-            : partsText;
-          if (text) {
-            if (!streamedFromEventBus) {
-              try { callbacks.onDelta(text); } catch { /* isolate observer callback error */ }
-            } else if (!eventBusOutputTruncated && text.startsWith(streamedFromEventBus) && text.length > streamedFromEventBus.length) {
-              try { callbacks.onDelta(text.slice(streamedFromEventBus.length)); } catch { /* isolate observer callback error */ }
-            }
-          }
-          return { content: text || streamedFromEventBus, cancelled: combinedSignal.aborted, ...(usage ? { usage } : {}) };
+          return await endWith(msgRec);
         } finally {
           endWatch();
           if (activeTurnInterruptFn === onDirectInterrupt) {
@@ -2100,17 +2082,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         const running = turnState;
         if (messageSent !== sent || !running?.promptedWith) throw new SteerNotPossibleError(idle);
         running.steered = true;
-        await steerOpenCodeSessionHttp({
-          baseClean,
-          encodedRemoteSessionId,
-          sessionId: sessionOpts.sessionId,
-          prompt,
-          attachments,
-          turn: running.promptedWith,
-          headers,
-          fetchImpl,
-          childExitSignal: childExitAbort.signal,
-        });
+        await steerOpenCodeSessionHttp(server, { encodedRemoteSessionId, prompt, attachments, turn: running.promptedWith });
       },
       setModel: async (model: string, chosen?: DriverChoice) => {
         if (closed) {
@@ -2140,14 +2112,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         // The first turn can hold the history before it as text, which must stay.
         if (!first || index === 0) return false;
         try {
-          const copy = await forkOpenCodeSessionHttp({
-            baseClean,
-            encodedRemoteSessionId,
-            messageId: first.nativeId,
-            permission: rules(),
-            headers,
-            fetchImpl,
-          });
+          const copy = await rewoundCopy(server, { encodedRemoteSessionId, messageId: first.nativeId, permission: rules() });
           if (!copy) return false;
           remoteSessionId = copy.sessionId;
           encodedRemoteSessionId = encodeSafePathSegment(copy.sessionId, 'sessionId');

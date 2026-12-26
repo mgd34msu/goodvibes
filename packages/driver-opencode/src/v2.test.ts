@@ -49,7 +49,8 @@ function openStandIn(answers: {
     startedAnew: false,
     helpers: new OpenCodeHelperSessions(() => 'ses_own', async () => undefined),
     askUser: async () => undefined,
-    closeQuestion: () => {},
+    openCards: () => [],
+    closeCard: () => {},
     answerPermission: async () => {},
   });
   const emit = (type: string, data: Record<string, unknown> = {}): void => {

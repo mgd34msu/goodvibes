@@ -8,7 +8,7 @@ import {
   pathTouchesOrContainsHome,
   PRODUCT_ENV_MARK_RE,
   PRODUCT_HOME_LITERAL_RE,
-  maskOwnWorktree,
+  maskOwnFolders,
   shellPathCandidateReachesHomes,
   wasPathWrittenInCommand,
   type ProductReachResult,
@@ -412,7 +412,7 @@ export function checkAwkArgs(
         return { reachesProduct: true, reason: `awk program file "${pf.path}" cannot be safely inspected.` };
       }
       const text = readFileSync(norm, 'utf8');
-      if (awkCodeReaches(maskOwnWorktree(text, gvHomes))) {
+      if (awkCodeReaches(maskOwnFolders(text, gvHomes))) {
         return { reachesProduct: true, reason: `awk program file "${pf.path}" executes commands or accesses environment/files.` };
       }
     } catch {
@@ -423,7 +423,7 @@ export function checkAwkArgs(
     if (snippet.built) {
       return { reachesProduct: true, reason: 'awk executes dynamic source expression.' };
     }
-    if (awkCodeReaches(maskOwnWorktree(snippet.text, gvHomes))) {
+    if (awkCodeReaches(maskOwnFolders(snippet.text, gvHomes))) {
       return { reachesProduct: true, reason: 'awk program executes commands or accesses environment/files.' };
     }
   }
@@ -432,7 +432,7 @@ export function checkAwkArgs(
       return { reachesProduct: true, reason: 'awk executes dynamic inline program.' };
     }
     const code = args[positionalAt] ?? '';
-    if (code && awkCodeReaches(maskOwnWorktree(code, gvHomes))) {
+    if (code && awkCodeReaches(maskOwnFolders(code, gvHomes))) {
       return { reachesProduct: true, reason: 'awk program executes commands or accesses environment/files.' };
     }
   }
@@ -882,7 +882,7 @@ export function checkSedArgs(
       return { reachesProduct: true, reason: `sed ${label} contains unterminated delimiters or trailing continuation backslash.` };
     }
     for (const f of [...analysis.readFiles, ...analysis.writeFiles]) {
-      if (PRODUCT_HOME_LITERAL_RE.test(maskOwnWorktree(f, gvHomes)) || shellPathCandidateReachesHomes(f, cmdBase, gvHomes, homeDir, false, undefined, assignedValues, true)) {
+      if (PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(f, gvHomes)) || shellPathCandidateReachesHomes(f, cmdBase, gvHomes, homeDir, false, undefined, assignedValues, true)) {
         return { reachesProduct: true, reason: `sed ${label} accesses GoodVibes state file "${f}".` };
       }
     }
@@ -1153,7 +1153,7 @@ export function codeReachesProduct(code: string, gvHomes: readonly string[]): bo
   const decoded = decodeCodeStringEscapes(code);
   const forms = decoded !== code ? [code, decoded] : [code];
   for (const form of forms) {
-    const text = maskOwnWorktree(form, gvHomes);
+    const text = maskOwnFolders(form, gvHomes);
     if (
       /(['"`])goodvibes(?:-agent|-daemon)?\1/.test(text)
       || /\bgoodvibes(?:-agent|-daemon)?\s+(?:do|find|run|serve|pair|secrets|config|permissions|capabilities)\b/.test(text)

@@ -110,9 +110,9 @@ export function ConsolidationReceipts({ client, onChanged, onNotify }: {
 
   return (
     <div className="gv-card">
-      <div className="gv-row-between">
+      <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
         <strong><Sparkles size={14} /> Memory Consolidation ({receipts.total})</strong>
-        <div className="gv-row">
+        <div className="gv-row-wrap">
           <button type="button" className="gv-btn" onClick={() => void load()}>
             <RefreshCw size={12} /> Refresh
           </button>

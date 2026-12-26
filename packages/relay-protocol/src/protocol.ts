@@ -1,6 +1,6 @@
+import { RELAY_PAIRING_PREFIX, validateRelayUrlSyntax } from './address.ts';
+import { base64UrlDecode, base64UrlEncode } from './base64url.ts';
 import {
-  base64UrlDecode,
-  base64UrlEncode,
   bytesToHex,
   deriveRendezvousId,
   hexToBytes,
@@ -29,14 +29,11 @@ export const RELAY_PIPE_ID_BYTES = 16;
 export const MAX_RELAY_HANDSHAKE_FRAME_BYTES = 128;
 export const DEFAULT_MAX_RELAY_MESSAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_RELAY_CONTROL_FRAME_BYTES = 64 * 1024;
-/** What a relay passes on in each direction of one connection. It closes the connection when more comes. */
-export const RELAY_PIPE_BYTES_PER_SECOND = 16 * 1024 * 1024;
 /** A client that has read this much more tells the service how much it has read, and the service sends no faster than that. */
 export const RELAY_READ_REPORT_BYTES = 128 * 1024;
 /** Both sides count a frame as at least this much, so that a client is never sent more small ones than it can keep waiting. */
 const MIN_FRAME_CHARGE_BYTES = 8 * 1024;
 export const relayFrameCharge = (frameBytes: number): number => Math.max(MIN_FRAME_CHARGE_BYTES, frameBytes);
-export const RELAY_PAIRING_PREFIX = 'gvrelay1.';
 
 export const RELAY_VIA_HEADER = 'x-goodvibes-via-relay';
 export const RELAY_CODE_HEADER = 'x-goodvibes-relay-code';
@@ -119,32 +116,6 @@ export interface RelayPairingPayload {
 export interface RelayRegisterSignerPort {
   readonly rendezvousId: string;
   readonly ecdsaPrivateKey: CryptoKey;
-}
-
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-
-/** True iff `hostname` is an explicit loopback host (`127.0.0.1`, `localhost`, `::1`). */
-export function isLoopbackRelayHost(hostname: string): boolean {
-  return LOOPBACK_HOSTS.has(hostname.trim().toLowerCase());
-}
-
-/**
- * Runtime-neutral relay URL syntax check (protocol `wss:`/`ws:`, no embedded credentials).
- * Server-side callers MUST layer `@goodvibes/sandbox` SSRF host validation on top.
- */
-export function validateRelayUrlSyntax(
-  rawUrl: string,
-  options?: { readonly allowInsecureWs?: boolean | undefined },
-): URL {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) throw new Error('Relay URL cannot be empty');
-  const parsed = new URL(trimmed);
-  if (parsed.username || parsed.password) {
-    throw new Error('Embedded credentials are not allowed in relay URL');
-  }
-  if (parsed.protocol === 'wss:') return parsed;
-  if (parsed.protocol === 'ws:' && options?.allowInsecureWs) return parsed;
-  throw new Error(`Relay URL must use ${options?.allowInsecureWs ? 'wss:// or ws://' : 'wss://'} (got ${parsed.protocol})`);
 }
 
 function registerProofBytes(rid: string, nonce: string): Uint8Array {

@@ -30,6 +30,7 @@ import {
   ProgramNotInstalledError,
   ProgramSignInNeededError,
   sanitizeDriverErrorText,
+  SharedQuestion,
   type StoredConversation,
   type StoredConversations,
 } from '@goodvibes/driver-core';
@@ -45,6 +46,8 @@ const PAGE_ROWS = 50;
 const SEARCHED_ROWS = 1_000;
 /** After this a request answers with what it has found; the next one goes on from there. */
 const LOOK_MS = 15_000;
+/** After this it is said that the program has not answered yet. */
+const ANSWER_WITHIN_MS = 15_000;
 /** A program that was started for its list is probably asked again: for the next page, or for what was picked. */
 const KEPT_OPEN_MS = 60_000;
 const READS_AT_ONCE = 3;
@@ -53,10 +56,22 @@ type Program = Omit<ConversationSource, 'name'>;
 
 interface OpenProgram {
   readonly conversations: Promise<StoredConversations>;
+  /** Ends it while it is still starting. */
+  readonly stop: AbortController;
+  /** What it is being asked for, by folder, search and cursor. */
+  readonly pages: Map<string, SharedQuestion<ConversationPage>>;
+  /** Undefined while it is still starting. */
+  isOver?: () => boolean;
   uses: number;
   closing?: ReturnType<typeof setTimeout> | undefined;
   /** It ends with its last use instead of waiting for another one. */
   endsUnused?: boolean;
+}
+
+interface ListRequest {
+  readonly cwd?: string | undefined;
+  readonly search?: string | undefined;
+  readonly cursor?: string | undefined;
 }
 
 type Picked = Pick<ProgramConversation, 'id' | 'cwd' | 'additionalFolders' | 'lastUsedAt'> & { readonly title?: string | undefined };
@@ -92,38 +107,54 @@ export class ProgramConversations {
     }).filter((program) => programAccounts.isOn(program));
   }
 
-  /** A page of a program's conversations, newest first: those of one folder, or of all. */
-  async list(
-    program: Program,
-    options: { readonly cwd?: string | undefined; readonly search?: string | undefined; readonly cursor?: string | undefined },
-  ): Promise<ConversationPage> {
+  /**
+   * A page of a program's conversations, newest first: those of one folder, or of all. A program has all
+   * the time it needs as long as somebody asks again. With `isAnew` it is ended first and started again.
+   */
+  async list(program: Program, { isAnew, ...wanted }: ListRequest & { readonly isAnew?: boolean | undefined }): Promise<ConversationPage> {
     try {
       this.daemon.assertDriverAllowedByManagedPolicy(program.driverId);
-      return await this.ask(program, options.cwd, async (conversations) => {
-        const until = Date.now() + LOOK_MS;
-        const words = options.search?.trim().toLowerCase();
-        const rows: ListedConversation[] = [];
-        let { cursor } = options;
-        for (;;) {
-          const page = await conversations.list({ cwd: options.cwd, cursor, limit: words ? SEARCHED_ROWS : PAGE_ROWS });
-          for (const conversation of page.conversations) {
-            const row = this.row(program, conversation);
-            if (row && (!words || `${row.title}\n${row.cwd}`.toLowerCase().includes(words))) rows.push(row);
-          }
-          const isEnd = page.cursor === undefined || page.cursor === cursor;
-          cursor = isEnd ? undefined : page.cursor;
-          if (isEnd || rows.length >= PAGE_ROWS || Date.now() >= until) break;
+      if (isAnew) this.end(program);
+      const [key, entry] = this.opened(program, wanted.cwd);
+      const asked = JSON.stringify([wanted.cwd, wanted.search, wanted.cursor]);
+      const page = entry.pages.get(asked) ?? new SharedQuestion(async () => this.look(program, await entry.conversations, wanted));
+      entry.pages.set(asked, page);
+      return await this.use(key, entry, async () => {
+        let isAnswered = true;
+        try {
+          const found = await page.within(ANSWER_WITHIN_MS);
+          isAnswered = found !== undefined;
+          return found?.answer ?? { conversations: [], isPending: true };
+        } finally {
+          if (isAnswered) entry.pages.delete(asked);
         }
-        return {
-          conversations: await withMissingFolders(rows),
-          ...(cursor === undefined ? {} : { cursor }),
-          ...(conversations.isWithoutHistory ? { isWithoutHistory: true } : {}),
-          ...(conversations.delete ? { canDelete: true } : {}),
-        };
       });
     } catch (err) {
       return { conversations: [], problem: this.problem(program, err) };
     }
+  }
+
+  private async look(program: Program, conversations: StoredConversations, { cwd, search, cursor: from }: ListRequest): Promise<ConversationPage> {
+    const until = Date.now() + LOOK_MS;
+    const words = search?.trim().toLowerCase();
+    const rows: ListedConversation[] = [];
+    let cursor = from;
+    for (;;) {
+      const page = await conversations.list({ cwd, cursor, limit: words ? SEARCHED_ROWS : PAGE_ROWS });
+      for (const conversation of page.conversations) {
+        const row = this.row(program, conversation);
+        if (row && (!words || `${row.title}\n${row.cwd}`.toLowerCase().includes(words))) rows.push(row);
+      }
+      const isEnd = page.cursor === undefined || page.cursor === cursor;
+      cursor = isEnd ? undefined : page.cursor;
+      if (isEnd || rows.length >= PAGE_ROWS || Date.now() >= until) break;
+    }
+    return {
+      conversations: await withMissingFolders(rows),
+      ...(cursor === undefined ? {} : { cursor }),
+      ...(conversations.isWithoutHistory ? { isWithoutHistory: true } : {}),
+      ...(conversations.delete ? { canDelete: true } : {}),
+    };
   }
 
   /** Takes over the conversations picked. One that fails does not keep the others from coming. */
@@ -189,36 +220,49 @@ export class ProgramConversations {
     cwd: string | undefined,
     request: (conversations: StoredConversations) => Promise<T>,
   ): Promise<T> {
+    const [key, entry] = this.opened(program, cwd);
+    return this.use(key, entry, async () => request(await entry.conversations));
+  }
+
+  /** The program that runs for this, or one that is started now. */
+  private opened(program: Program, cwd: string | undefined): readonly [string, OpenProgram] {
     if (this.daemon.live.daemonStopped) throw new Error('GoodVibes is stopping.');
     if (program.driverId === 'acp') this.daemon.execution?.syncAcpRegistryFromSink();
     const refusal = this.daemon.programAccounts.refusal(program, undefined);
     if (refusal) throw new CannotListConversationsError(refusal);
     const key = this.openKey(program);
-    let entry = this.open.get(key);
-    if (!entry) {
-      const driver = this.daemon.drivers.get(program.driverId);
-      if (!driver?.openConversations) throw new CannotListConversationsError(`${this.nameOf(program)} does not list its conversations.`);
-      entry = { conversations: driver.openConversations({ acpAgentId: program.acpAgentId, cwd }), uses: 0 };
-      this.open.set(key, entry);
-    }
+    const running = this.open.get(key);
+    if (running) return [key, running];
+    const driver = this.daemon.drivers.get(program.driverId);
+    if (!driver?.openConversations) throw new CannotListConversationsError(`${this.nameOf(program)} does not list its conversations.`);
+    const stop = new AbortController();
+    const entry: OpenProgram = {
+      conversations: driver.openConversations({ acpAgentId: program.acpAgentId, cwd, signal: stop.signal }),
+      stop,
+      pages: new Map(),
+      uses: 0,
+    };
+    entry.conversations.then(
+      (conversations) => { entry.isOver = () => conversations.isOver?.() ?? false; },
+      () => { entry.isOver = () => true; },
+    );
+    this.open.set(key, entry);
+    return [key, entry];
+  }
+
+  private async use<T>(key: string, entry: OpenProgram, work: () => Promise<T>): Promise<T> {
     clearTimeout(entry.closing);
     entry.uses += 1;
-    let isOver = true;
     try {
-      const conversations = await entry.conversations;
-      try {
-        return await request(conversations);
-      } finally {
-        isOver = conversations.isOver?.() ?? false;
-      }
+      return await work();
     } finally {
       entry.uses -= 1;
-      this.release(key, entry, isOver);
+      this.release(key, entry);
     }
   }
 
-  private release(key: string, entry: OpenProgram, isOver: boolean): void {
-    if (isOver || this.daemon.live.daemonStopped) {
+  private release(key: string, entry: OpenProgram): void {
+    if (entry.isOver?.() || this.daemon.live.daemonStopped) {
       this.close(key, entry);
       return;
     }
@@ -239,9 +283,16 @@ export class ProgramConversations {
     if (entry.uses === 0) this.close(key, entry);
   }
 
+  private end(program: Program): void {
+    const key = this.openKey(program);
+    const entry = this.open.get(key);
+    if (entry) this.close(key, entry);
+  }
+
   private close(key: string, entry: OpenProgram): void {
     clearTimeout(entry.closing);
     if (this.open.get(key) === entry) this.open.delete(key);
+    entry.stop.abort();
     void entry.conversations.then((conversations) => conversations.close()).catch(() => {});
   }
 

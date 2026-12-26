@@ -1,7 +1,17 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
+import {
+  defineModule,
+  HOOK_ANSWER_TOO_LONG,
+  hookContext,
+  HookStoppedError,
+  MAX_HOOK_ANSWER_BYTES,
+  MAX_HOOK_VARIABLE_BYTES,
+  type GoodVibesModule,
+  type HookRunWatcher,
+  unrefTimer,
+} from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { RuleWarning } from '@goodvibes/policy';
@@ -38,7 +48,12 @@ export type HookStage =
 export type HookAction = 'allow' | 'deny' | 'warn' | 'ask';
 export type HookRunnerKind = 'pattern' | 'command' | 'http' | 'prompt';
 
-const DEFAULT_HTTP_HOOK_TIMEOUT_MS = 10_000;
+/** The longest a timer can wait, more than 24 days. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+const HTTP_TIMED_OUT = 'HTTP hook request timed out';
+
+const timeoutMsOf = (seconds: number): number => Math.min(MAX_TIMER_MS, Math.ceil(seconds * 1_000));
 
 async function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
@@ -75,6 +90,8 @@ const HOOK_STAGE_SCHEMA = z.enum([
   'post-compact',
   'on-error',
 ]);
+
+const HOOK_TIMEOUT_SCHEMA = z.number().positive().finite().describe('Seconds after which the hook is ended. Without it, it runs to its end.');
 
 /**
  * Mask path segments and query-string parameter values (and strip userinfo/fragment) from HTTP
@@ -157,6 +174,8 @@ export interface HookRule {
   readonly asyncBackground?: boolean | undefined;
   /** Opt-in to allow loopback/LAN HTTP hook destinations (default false: public destinations only; cloud metadata always blocked). */
   readonly allowInternal?: boolean | undefined;
+  /** The seconds after which it is ended. Without them it runs to its end. */
+  readonly timeout?: number | undefined;
 }
 
 export interface HookDispatchResult {
@@ -369,7 +388,8 @@ export type HookCommandRunnerFn = (
   options: {
     readonly cwd: string;
     readonly env: Record<string, string | undefined>;
-    readonly timeoutMs: number;
+    /** Without it, the command runs to its end. */
+    readonly timeoutMs?: number | undefined;
     readonly maxOutputBytes: number;
     readonly boundary?: 'host-allowed' | 'required' | undefined;
     readonly sessionFolder?: string | undefined;
@@ -377,19 +397,7 @@ export type HookCommandRunnerFn = (
   },
 ) => Promise<HookCommandRunResult>;
 
-async function runHookCommandWithStdin(
-  command: string,
-  stdinPayload: string,
-  options: {
-    readonly cwd: string;
-    readonly env: Record<string, string | undefined>;
-    readonly timeoutMs: number;
-    readonly maxOutputBytes: number;
-    readonly boundary?: 'host-allowed' | 'required' | undefined;
-    readonly sessionFolder?: string | undefined;
-    readonly signal?: AbortSignal | undefined;
-  },
-): Promise<HookCommandRunResult> {
+const runHookCommandWithStdin: HookCommandRunnerFn = async (command, stdinPayload, options) => {
   if (options.signal?.aborted) {
     return {
       exitCode: -1,
@@ -412,13 +420,11 @@ async function runHookCommandWithStdin(
     boundary: options.boundary ?? 'host-allowed',
     sessionFolder: options.sessionFolder,
   });
-  try {
-    proc.stdin?.write(stdinPayload);
-    proc.stdin?.flush?.();
-    proc.stdin?.end?.();
-  } catch {
-    // Child may have exited before consuming stdin
-  }
+  const giveInput = async (): Promise<void> => {
+    await proc.stdin?.write(stdinPayload);
+    await proc.stdin?.end?.();
+  };
+  void giveInput().catch(() => { /* It has ended without reading all of it. */ });
 
   let timedOut = false;
   let aborted = false;
@@ -442,11 +448,13 @@ async function runHookCommandWithStdin(
       options.signal.addEventListener('abort', onAbort, { once: true });
     }
   }
-  const timer = setTimeout(() => {
-    timedOut = true;
-    terminateChild();
-  }, options.timeoutMs);
-  unrefTimer(timer);
+  const timer = options.timeoutMs === undefined
+    ? undefined
+    : setTimeout(() => {
+        timedOut = true;
+        terminateChild();
+      }, options.timeoutMs);
+  if (timer) unrefTimer(timer);
 
   try {
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
@@ -467,7 +475,7 @@ async function runHookCommandWithStdin(
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onAbort);
   }
-}
+};
 
 export interface HookSecretStore {
   get(key: string): string | undefined;
@@ -484,6 +492,7 @@ export class HookChainEngine {
   private readonly requireOsContainment?: (() => boolean) | undefined;
   private readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
   private readonly onWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
+  private readonly onRun?: HookRunWatcher | undefined;
   private readonly memoryTraces: HookTraceRecord[] = [];
   private readonly disposeController = new AbortController();
 
@@ -498,10 +507,13 @@ export class HookChainEngine {
       readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
       /** Tells the user what a hook warns of in a session. */
       readonly onWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
+      /** Shows the user what runs. */
+      readonly onRun?: HookRunWatcher | undefined;
     },
   ) {
     this.db = db;
     this.onWarning = options?.onWarning;
+    this.onRun = options?.onRun;
     this.isNeverRun = options?.isNeverRun;
     this.judgmentPort = options?.judgmentPort;
     this.secretStore = options?.secretStore;
@@ -521,10 +533,10 @@ export class HookChainEngine {
       {
         id: string; name: string; stage: string; tool_pattern: string; action: string; message: string;
         priority: number; runner: string | null; command: string | null; url: string | null;
-        async_background: number | null; allow_internal: number | null;
+        async_background: number | null; allow_internal: number | null; timeout_seconds: number | null;
       },
       []
-    >('SELECT id, name, stage, tool_pattern, action, message, priority, runner, command, url, async_background, allow_internal FROM mod_hooks ORDER BY priority ASC').all();
+    >('SELECT id, name, stage, tool_pattern, action, message, priority, runner, command, url, async_background, allow_internal, timeout_seconds FROM mod_hooks ORDER BY priority ASC').all();
     for (const r of rows) {
       if (this.rules.has(r.id)) continue;
       this.rules.set(r.id, {
@@ -540,6 +552,7 @@ export class HookChainEngine {
         ...(r.url ? { url: r.url } : {}),
         ...(r.async_background === 1 ? { asyncBackground: true } : {}),
         ...(r.allow_internal === 1 ? { allowInternal: true } : {}),
+        ...(r.timeout_seconds !== null ? { timeout: r.timeout_seconds } : {}),
       });
     }
   }
@@ -595,6 +608,7 @@ export class HookChainEngine {
     readonly url?: string | undefined;
     readonly asyncBackground?: boolean | undefined;
     readonly allowInternal?: boolean | undefined;
+    readonly timeout?: number | undefined;
   }): HookRule {
     if (input.asyncBackground && input.stage.startsWith('pre-')) {
       throw new Error(`Background async hooks are forbidden on blocking stage "${input.stage}" (only allowed on post-* / on-error stages).`);
@@ -633,6 +647,7 @@ export class HookChainEngine {
       ...(persistedUrl ? { url: persistedUrl } : {}),
       ...(input.asyncBackground ? { asyncBackground: true } : {}),
       ...(allowInternal ? { allowInternal: true } : {}),
+      ...(input.timeout !== undefined ? { timeout: input.timeout } : {}),
     };
     let storedSecret = false;
     if (validatedUrl && this.secretStore) {
@@ -641,8 +656,8 @@ export class HookChainEngine {
     }
     try {
       this.db?.query(
-        'INSERT OR REPLACE INTO mod_hooks (id, name, stage, tool_pattern, action, message, priority, runner, command, url, async_background, allow_internal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      ).run(rule.id, rule.name, rule.stage, rule.toolPattern, rule.action, rule.message, rule.priority, rule.runner ?? null, rule.command ?? null, rule.url ?? null, rule.asyncBackground ? 1 : 0, rule.allowInternal ? 1 : 0);
+        'INSERT OR REPLACE INTO mod_hooks (id, name, stage, tool_pattern, action, message, priority, runner, command, url, async_background, allow_internal, timeout_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(rule.id, rule.name, rule.stage, rule.toolPattern, rule.action, rule.message, rule.priority, rule.runner ?? null, rule.command ?? null, rule.url ?? null, rule.asyncBackground ? 1 : 0, rule.allowInternal ? 1 : 0, rule.timeout ?? null);
     } catch (err) {
       if (storedSecret) {
         try {
@@ -653,6 +668,18 @@ export class HookChainEngine {
       }
       throw err;
     }
+    this.rules.set(id, rule);
+    return this.toPublicRule(rule);
+  }
+
+  /** Sets the seconds after which a hook is ended, from its next run on. With `null` it runs to its end. */
+  changeTimeout(id: string, timeout: number | null): HookRule {
+    this.loadFromDb();
+    const known = this.rules.get(id);
+    if (!known) throw new Error('This hook was removed.');
+    const { timeout: _before, ...rest } = known;
+    const rule: HookRule = timeout === null ? rest : { ...rest, timeout };
+    this.db?.query('UPDATE mod_hooks SET timeout_seconds = ? WHERE id = ?').run(timeout, id);
     this.rules.set(id, rule);
     return this.toPublicRule(rule);
   }
@@ -695,12 +722,28 @@ export class HookChainEngine {
     }
   }
 
-  private createLinkedSignal(
-    callerSignal: AbortSignal | undefined,
-    timeoutMs: number,
-    timeoutMessage: string,
+  /**
+   * A hook that does something of its own begins. Its signal aborts when the user stops it, when the reply it belongs to
+   * is stopped, and with `timeoutMessage` when it reaches its own bound. A command keeps to that one by itself.
+   */
+  private beginRun(
+    { name, timeout, asyncBackground }: HookRule,
+    { stage, target, sessionId, signal: callerSignal }: {
+      readonly stage: HookStage;
+      readonly target: string;
+      readonly sessionId?: string | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+    timeoutMessage?: string,
   ): { readonly signal: AbortSignal; readonly cleanup: () => void } {
     const controller = new AbortController();
+    const timer = timeoutMessage === undefined || timeout === undefined
+      ? undefined
+      : setTimeout(() => controller.abort(new DOMException(timeoutMessage, 'TimeoutError')), timeoutMsOf(timeout));
+    if (timer) unrefTimer(timer);
+    const ended = this.onRun?.({
+      name, stage, target, sessionId, isBackground: asyncBackground && !stage.startsWith('pre-'), stop: () => controller.abort(new HookStoppedError()),
+    });
     const onDispose = (): void => {
       if (!controller.signal.aborted) {
         controller.abort(this.disposeController.signal.reason ?? new Error('HookChainEngine disposed'));
@@ -723,53 +766,13 @@ export class HookChainEngine {
         callerSignal.addEventListener('abort', onCallerAbort, { once: true });
       }
     }
-    const timer = setTimeout(() => {
-      if (!controller.signal.aborted) {
-        controller.abort(new DOMException(timeoutMessage, 'TimeoutError'));
-      }
-    }, timeoutMs);
-    unrefTimer(timer);
     return {
       signal: controller.signal,
       cleanup: () => {
         clearTimeout(timer);
         this.disposeController.signal.removeEventListener('abort', onDispose);
         callerSignal?.removeEventListener('abort', onCallerAbort);
-      },
-    };
-  }
-
-  private createCancelSignal(
-    callerSignal: AbortSignal | undefined,
-  ): { readonly signal: AbortSignal; readonly cleanup: () => void } {
-    const controller = new AbortController();
-    const onDispose = (): void => {
-      if (!controller.signal.aborted) {
-        controller.abort(this.disposeController.signal.reason ?? new Error('HookChainEngine disposed'));
-      }
-    };
-    const onCallerAbort = (): void => {
-      if (!controller.signal.aborted) {
-        controller.abort(callerSignal?.reason ?? new Error('Hook dispatch cancelled'));
-      }
-    };
-    if (this.disposeController.signal.aborted) {
-      onDispose();
-    } else {
-      this.disposeController.signal.addEventListener('abort', onDispose, { once: true });
-    }
-    if (callerSignal) {
-      if (callerSignal.aborted) {
-        onCallerAbort();
-      } else {
-        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-      }
-    }
-    return {
-      signal: controller.signal,
-      cleanup: () => {
-        this.disposeController.signal.removeEventListener('abort', onDispose);
-        callerSignal?.removeEventListener('abort', onCallerAbort);
+        ended?.(controller.signal.aborted);
       },
     };
   }
@@ -820,15 +823,17 @@ export class HookChainEngine {
       readonly sessionId?: string | undefined;
       readonly summary?: string | undefined;
       readonly input?: Readonly<Record<string, unknown>> | undefined;
+      /** What went wrong, whole; the summary has the beginning. */
+      readonly error?: string | undefined;
       readonly effectClass?: string | undefined;
       readonly eventPath?: string | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly commandRunner?: HookCommandRunnerFn | undefined;
       readonly signal?: AbortSignal | undefined;
-      readonly httpTimeoutMs?: number | undefined;
     },
   ): Promise<HookDispatchResult> {
+    const call = { stage, target: toolName, sessionId: context?.sessionId, signal: context?.signal };
     const warnings: string[] = [];
     const additionalContext: string[] = [];
     let updatedInput: Record<string, unknown> | undefined;
@@ -843,7 +848,7 @@ export class HookChainEngine {
     for (const rule of this.listInternal()) {
       // Re-verify live rule membership across async `await` boundaries so rules removed or
       // cleared during an earlier hook never execute commands, HTTP calls, prompts, or decisions.
-      if (this.rules.get(rule.id) !== rule) continue;
+      if (!this.rules.has(rule.id)) continue;
       if (rule.stage !== stage) continue;
       if (!matchesHookPattern(rule.toolPattern, toolName, context)) continue;
 
@@ -882,31 +887,26 @@ export class HookChainEngine {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: blockedReason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: `Hook command blocked by never-run policy: ${blockedReason}`, ...(additionalContext.length ? { additionalContext } : {}) };
         }
-        const basePayloadObj = {
+        const stdinPayloadJson = JSON.stringify({
           stage,
           toolName,
-          ...(context?.sessionId !== undefined ? { sessionId: context.sessionId } : {}),
-          ...(context?.summary !== undefined ? { summary: context.summary } : {}),
-          ...(context?.effectClass !== undefined ? { effectClass: context.effectClass } : {}),
-          ...(context?.eventPath !== undefined ? { eventPath: context.eventPath } : {}),
-        };
-        const fullPayloadJson = JSON.stringify({
-          ...basePayloadObj,
-          ...(effectiveInput !== undefined ? { input: effectiveInput } : {}),
+          sessionId: context?.sessionId,
+          summary: context?.summary,
+          effectClass: context?.effectClass,
+          eventPath: context?.eventPath,
+          input: effectiveInput,
+          error: context?.error,
         });
-        const stdinPayloadJson = Buffer.byteLength(fullPayloadJson, 'utf8') <= 60_000
-          ? fullPayloadJson
-          : JSON.stringify({ ...basePayloadObj, inputTruncated: true });
         const inputEnvJson = effectiveInput !== undefined ? JSON.stringify(effectiveInput) : undefined;
-        const safeInputEnv = inputEnvJson && Buffer.byteLength(inputEnvJson, 'utf8') <= 32_768 ? inputEnvJson : undefined;
+        const safeInputEnv = inputEnvJson && Buffer.byteLength(inputEnvJson, 'utf8') <= MAX_HOOK_VARIABLE_BYTES ? inputEnvJson : undefined;
         const boundary: 'host-allowed' | 'required' = this.requireOsContainment?.() ? 'required' : 'host-allowed';
         const runCmd = async (signal: AbortSignal) => (context?.commandRunner ?? runHookCommandWithStdin)(
           command,
           stdinPayloadJson,
           {
             cwd,
-            timeoutMs: 15_000,
-            maxOutputBytes: 64 * 1024,
+            ...(rule.timeout !== undefined ? { timeoutMs: timeoutMsOf(rule.timeout) } : {}),
+            maxOutputBytes: MAX_HOOK_ANSWER_BYTES,
             boundary,
             sessionFolder: this.commandFolder?.(context?.sessionId),
             signal,
@@ -924,7 +924,7 @@ export class HookChainEngine {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: 0, detail: 'Hook command skipped (cancelled/disposed)' });
             continue;
           }
-          const { signal: bgSignal, cleanup: bgCleanup } = this.createCancelSignal(context?.signal);
+          const { signal: bgSignal, cleanup: bgCleanup } = this.beginRun(rule, call);
           void runCmd(bgSignal)
             .catch(() => { /* fire-and-forget post hook */ })
             .finally(() => bgCleanup());
@@ -938,13 +938,13 @@ export class HookChainEngine {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: 0, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
-        const { signal: cmdSignal, cleanup: cmdCleanup } = this.createCancelSignal(context?.signal);
+        const { signal: cmdSignal, cleanup: cmdCleanup } = this.beginRun(rule, call);
         let res;
         try {
           res = await runCmd(cmdSignal);
         } catch (err) {
           const dur = Date.now() - t0;
-          if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {
+          if (!this.disposeController.signal.aborted && !context?.signal?.aborted && !this.rules.has(rule.id)) {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
             continue;
           }
@@ -958,11 +958,13 @@ export class HookChainEngine {
         if (res.aborted || cmdSignal.aborted) {
           const reason = this.disposeController.signal.aborted
             ? 'Hook command cancelled: HookChainEngine disposed (fail-closed)'
-            : 'Hook command cancelled (fail-closed)';
+            : cmdSignal.reason instanceof HookStoppedError
+              ? cmdSignal.reason.message
+              : 'Hook command cancelled (fail-closed)';
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
-        if (this.rules.get(rule.id) !== rule) {
+        if (!this.rules.has(rule.id)) {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
           continue;
         }
@@ -972,13 +974,13 @@ export class HookChainEngine {
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
         if (res.exitCode !== 0) {
-          const reason = (res.stderr || res.stdout || rule.message).trim().slice(0, 300);
+          const reason = hookContext((res.stderr || res.stdout || rule.message).trim());
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
         const looksLikeJsonOutput = res.stdout.replace(/^\uFEFF/, '').trimStart().startsWith('{');
         if (res.stdoutTruncated === true && (stage.startsWith('pre-') || looksLikeJsonOutput)) {
-          const reason = 'Hook command stdout exceeded 64 KiB limit and was truncated (fail-closed)';
+          const reason = `${HOOK_ANSWER_TOO_LONG} (fail-closed)`;
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
@@ -989,7 +991,7 @@ export class HookChainEngine {
         }
         if (richParsed.kind === 'ok') {
           const rich = richParsed.value;
-          if (rich.additionalContext) additionalContext.push(rich.additionalContext);
+          if (rich.additionalContext) additionalContext.push(hookContext(rich.additionalContext));
           if (rich.updatedInput) updatedInput = { ...(updatedInput ?? {}), ...rich.updatedInput };
           if (rich.decision === 'deny' || rich.allow === false) {
             const reason = rich.reason ?? rule.message;
@@ -1035,13 +1037,6 @@ export class HookChainEngine {
           return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
         }
         const fetchImpl = context?.fetchImpl ?? fetch;
-        const httpTimeoutMs = Math.max(
-          1,
-          Math.min(
-            DEFAULT_HTTP_HOOK_TIMEOUT_MS,
-            Math.floor(Number.isFinite(context?.httpTimeoutMs) ? context!.httpTimeoutMs! : DEFAULT_HTTP_HOOK_TIMEOUT_MS),
-          ),
-        );
         const t0 = Date.now();
         let normalizedUrl: string;
         try {
@@ -1080,7 +1075,8 @@ export class HookChainEngine {
           summary: context?.summary,
           effectClass: context?.effectClass,
           eventPath: context?.eventPath,
-          ...(effectiveInput !== undefined ? { input: effectiveInput } : {}),
+          input: effectiveInput,
+          error: context?.error,
         });
         const invokeHttp = async (safeDest: ResolvedDestination, signal: AbortSignal): Promise<Response> => {
           if (signal.aborted) {
@@ -1093,6 +1089,7 @@ export class HookChainEngine {
               headers,
               body: httpBody,
               signal,
+              isOpenEnded: true,
             });
             if (pinnedResp.status >= 300 && pinnedResp.status < 400) {
               await pinnedResp.body?.cancel().catch(() => {});
@@ -1109,14 +1106,10 @@ export class HookChainEngine {
           });
         };
         if (isBackgroundHttp) {
-          const { signal: bgSignal, cleanup: bgCleanup } = this.createLinkedSignal(
-            context?.signal,
-            httpTimeoutMs,
-            'HTTP hook request timed out',
-          );
+          const { signal: bgSignal, cleanup: bgCleanup } = this.beginRun(rule, call, HTTP_TIMED_OUT);
           void (async () => {
             const safeDest = await resolveDestination(bgSignal);
-            if (this.disposeController.signal.aborted || bgSignal.aborted || this.rules.get(rule.id) !== rule) {
+            if (this.disposeController.signal.aborted || bgSignal.aborted || !this.rules.has(rule.id)) {
               return;
             }
             const r = await invokeHttp(safeDest, bgSignal);
@@ -1127,18 +1120,14 @@ export class HookChainEngine {
           this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'background', durationMs: 0 });
           continue;
         }
-        const { signal: httpSignal, cleanup: httpCleanup } = this.createLinkedSignal(
-          context?.signal,
-          httpTimeoutMs,
-          'HTTP hook request timed out',
-        );
+        const { signal: httpSignal, cleanup: httpCleanup } = this.beginRun(rule, call, HTTP_TIMED_OUT);
         try {
           let safeDest: ResolvedDestination;
           try {
             safeDest = await resolveDestination(httpSignal);
           } catch (err) {
             const dur = Date.now() - t0;
-            if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {
+            if (!this.disposeController.signal.aborted && !context?.signal?.aborted && !this.rules.has(rule.id)) {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
               continue;
             }
@@ -1154,7 +1143,7 @@ export class HookChainEngine {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
           }
-          if (this.rules.get(rule.id) !== rule) {
+          if (!this.rules.has(rule.id)) {
             const dur = Date.now() - t0;
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
             continue;
@@ -1164,7 +1153,7 @@ export class HookChainEngine {
             resp = await invokeHttp(safeDest, httpSignal);
           } catch (err) {
             const dur = Date.now() - t0;
-            if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {
+            if (!this.disposeController.signal.aborted && !context?.signal?.aborted && !this.rules.has(rule.id)) {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
               continue;
             }
@@ -1181,7 +1170,7 @@ export class HookChainEngine {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
           }
-          if (this.rules.get(rule.id) !== rule) {
+          if (!this.rules.has(rule.id)) {
             await resp.body?.cancel().catch(() => {});
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
             continue;
@@ -1196,10 +1185,10 @@ export class HookChainEngine {
           if (isJsonResp) {
             let parsed: unknown;
             try {
-              parsed = parseJsonExactly((await readBoundedTextStrict(resp, 32 * 1024, 'HTTP hook')).trim() || '{}');
+              parsed = parseJsonExactly((await readBoundedTextStrict(resp, MAX_HOOK_ANSWER_BYTES, 'HTTP hook')).trim() || '{}');
             } catch (err) {
               const bodyDur = Date.now() - t0;
-              if (!this.disposeController.signal.aborted && !context?.signal?.aborted && this.rules.get(rule.id) !== rule) {
+              if (!this.disposeController.signal.aborted && !context?.signal?.aborted && !this.rules.has(rule.id)) {
                 this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: bodyDur, detail: 'Hook removed while executing' });
                 continue;
               }
@@ -1215,7 +1204,7 @@ export class HookChainEngine {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
               return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
             }
-            if (this.rules.get(rule.id) !== rule) {
+            if (!this.rules.has(rule.id)) {
               this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
               continue;
             }
@@ -1224,7 +1213,7 @@ export class HookChainEngine {
               return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason: validated.reason, ...(additionalContext.length ? { additionalContext } : {}) };
             }
             const data = validated.value;
-            if (data.additionalContext) additionalContext.push(data.additionalContext);
+            if (data.additionalContext) additionalContext.push(hookContext(data.additionalContext));
             if (data.updatedInput) updatedInput = { ...(updatedInput ?? {}), ...data.updatedInput };
             if (data.allow === false || data.decision === 'deny') {
               const reason = data.reason ?? rule.message;
@@ -1278,11 +1267,7 @@ export class HookChainEngine {
           continue;
         }
         const t0 = Date.now();
-        const { signal, cleanup } = this.createLinkedSignal(
-          context?.signal,
-          15_000,
-          'Prompt hook evaluation timed out',
-        );
+        const { signal, cleanup } = this.beginRun(rule, call, 'Prompt hook evaluation timed out');
         try {
           const updatedInputSummary = updatedInput !== undefined
             ? JSON.stringify(effectiveInput).slice(0, 2_000)
@@ -1307,7 +1292,7 @@ export class HookChainEngine {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
           }
-          if (this.rules.get(rule.id) !== rule) {
+          if (!this.rules.has(rule.id)) {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
             continue;
           }
@@ -1339,7 +1324,7 @@ export class HookChainEngine {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'deny', durationMs: dur, detail: reason });
             return { allowed: false, decision: 'deny', warnings, deniedBy: rule.name, reason, ...(additionalContext.length ? { additionalContext } : {}) };
           }
-          if (this.rules.get(rule.id) !== rule) {
+          if (!this.rules.has(rule.id)) {
             this.recordTrace({ ruleId: rule.id, ruleName: rule.name, stage, target: toolName, decision: 'skip', durationMs: dur, detail: 'Hook removed while executing' });
             continue;
           }
@@ -1418,6 +1403,7 @@ export function createHooksModule(
     readonly requireOsContainment?: (() => boolean) | undefined;
     readonly commandFolder?: ((sessionId?: string) => string | undefined) | undefined;
     readonly onWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
+    readonly onRun?: HookRunWatcher | undefined;
   },
 ): GoodVibesModule {
   let engine: HookChainEngine | undefined = engineOrDb instanceof HookChainEngine ? engineOrDb : undefined;
@@ -1433,7 +1419,7 @@ export function createHooksModule(
       version: '4.4.0',
       kind: 'tool-pack',
       description: 'Pre/post tool and turn hook rules supporting effect/event-path matchers, rich JSON decisions, bounded trace logs, and async post-hooks',
-      capabilities: ['hooks.register', 'hooks.list', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
+      capabilities: ['hooks.register', 'hooks.list', 'hooks.update', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
     },
     setup(ctx) {
       const storageNs = ctx.getStorageNamespace?.();
@@ -1456,6 +1442,7 @@ export function createHooksModule(
           url: z.string().url().optional(),
           asyncBackground: z.boolean().optional(),
           allowInternal: z.boolean().optional(),
+          timeout: HOOK_TIMEOUT_SCHEMA.optional(),
         }).superRefine((val, issueCtx) => {
           if (val.runner === 'command' && !val.command?.trim()) {
             issueCtx.addIssue({
@@ -1480,6 +1467,13 @@ export function createHooksModule(
         description: 'List registered lifecycle hook rules',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ rules: eng.list() }),
+      });
+      ctx.registerRpc({
+        method: 'hooks.update',
+        riskClass: 'admin',
+        description: 'Set the seconds after which a lifecycle hook is ended. With timeout null it runs to its end.',
+        inputSchema: z.object({ id: z.string().min(1), timeout: HOOK_TIMEOUT_SCHEMA.nullable() }),
+        handler: async (p) => eng.changeTimeout(p.id, p.timeout),
       });
       ctx.registerRpc({
         method: 'hooks.remove',

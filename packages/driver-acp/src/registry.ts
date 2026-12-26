@@ -109,7 +109,6 @@ export interface DynamicAcpLaunchOptions {
   readonly extraStripEnv?: readonly string[] | undefined;
   readonly extraRoBinds?: readonly string[] | undefined;
   readonly extraRwBinds?: readonly string[] | undefined;
-  readonly handshakeTimeoutMs?: number | undefined;
   readonly spawnImpl?: AcpSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
@@ -509,7 +508,6 @@ export class DynamicAcpRegistry {
       ...(launchOpts.extraStripEnv ? { extraStripEnv: launchOpts.extraStripEnv } : {}),
       ...(mergedRoBinds.length > 0 ? { extraRoBinds: mergedRoBinds } : {}),
       ...(filteredRwBinds.length > 0 ? { extraRwBinds: filteredRwBinds } : {}),
-      ...(launchOpts.handshakeTimeoutMs !== undefined ? { handshakeTimeoutMs: launchOpts.handshakeTimeoutMs } : {}),
       ...(launchOpts.onModels ? { onModels: launchOpts.onModels } : {}),
       ...(launchOpts.onSignInSeen ? { onSignInSeen: launchOpts.onSignInSeen } : {}),
       ...(launchOpts.onInitialized ? { onInitialized: launchOpts.onInitialized } : {}),

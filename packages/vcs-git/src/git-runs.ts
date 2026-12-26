@@ -410,7 +410,7 @@ const besides = (sandboxCwd: string, paths: readonly (string | undefined)[]): st
   outermost(realPathsThere(paths).filter((path) => !isPathAtOrInside(path, sandboxCwd)));
 
 /** The commands that join two versions of a file, for which the person can have set a program. */
-const JOINING = new Set(['cherry-pick', 'merge', 'rebase', 'revert']);
+const JOINING = new Set(['cherry-pick', 'merge', 'merge-recursive', 'merge-tree', 'rebase', 'revert']);
 
 async function runInSandbox(run: Run, settings: GitSettings, isPolicy: boolean): Promise<GitExecResult> {
   const { safeCwd, options, allowed, hardenedArgs, hardenedEnv, filters, repository: { layout, files } } = run;

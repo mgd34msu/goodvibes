@@ -10,11 +10,13 @@ import {
   waitingLine,
   waitingWork,
   type GoodVibesClient,
+  type MailOnServer,
   type RouteKind,
 } from '@goodvibes/client-runtime';
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
+  costText,
   endedForSignIn,
   MAX_SESSION_NOTE_CHARS,
   partsOf,
@@ -200,6 +202,8 @@ export type ActiveWorkspaceModal =
       codeDraft: string;
       programSignIn?: ProgramSignInView | undefined;
       servers: McpWorkspaceServerEntry[];
+      /** Why the servers could not be read the last time. */
+      problem?: string | undefined;
       query: string;
       selectedIndex: number;
       confirmRemoveId?: string | undefined;
@@ -393,7 +397,7 @@ export type ActiveWorkspaceModal =
     }
   | (MailScreen & {
       readonly kind: 'mail';
-      mails: PagedRows<Mail>;
+      mails: PagedRows<Mail, readonly MailOnServer[]>;
       /** Goes up when something on it changes, which draws it again. */
       change: number;
       /** New mail is being fetched from the accounts. */
@@ -1657,9 +1661,9 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
 
 function drawReplyEnd(s: TuiSessionState, { usage, state, error }: ReplyEnd): readonly string[] {
   const theme = getTuiTheme(s);
-  const cost = usage?.costUsd !== undefined ? ` · $${usage.costUsd.toFixed(4)}` : '';
+  const cost = usage && costText(usage);
   return [
-    ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost}]`)] : []),
+    ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost ? ` · ${cost}` : ''}]`)] : []),
     ...(state === 'cancelled' ? [ansiWrap(theme.warning, '[Turn cancelled]')] : []),
     ...(state === 'failed' && error ? renderTurnFailureLines(error, theme, s.deps.noColor, endedForSignIn(error) ? programToSignInTo(s) : undefined) : ['']),
   ];

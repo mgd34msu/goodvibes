@@ -706,8 +706,8 @@ export function LibraryView(props: {
                   <pre className="gv-code" style={{ maxHeight: 340, overflowY: 'auto' }}>{skillPreview.content}</pre>
                 </div>
               )}
-              <Suspense fallback={<div className="gv-card gv-muted">Loading Skill Proposals Queue…</div>}>
-                <EcosystemOpsPanel client={client} initialSection="proposals" onNotify={onNotify} />
+              <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
+                <EcosystemOpsPanel client={client} state={state} initialSection="proposals" onNotify={onNotify} />
               </Suspense>
             </div>
           )}

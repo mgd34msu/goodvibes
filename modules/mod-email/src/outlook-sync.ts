@@ -245,14 +245,21 @@ export async function syncOutlook(request: AccountRequest, options: {
   };
 }
 
-/** The words of a search without the signs that Outlook takes for more than letters. */
-function plainWords(words: readonly string[]): string {
+/**
+ * What to ask Outlook for so that it finds the mails with these words, wherever a search here looks for them. Signs that
+ * it takes for more than letters are left out.
+ */
+function outlookSearch(words: readonly string[]): string {
   return words
     .flatMap((word) => word.toLowerCase().split(/[^\p{L}\p{M}\p{N}@._'&-]+/u))
     .map((word) => word.replace(/^[-'.&]+|[-'.&]+$/g, ''))
     .filter(Boolean)
-    .join(' ');
+    .map((word) => `(${word} OR to:${word} OR attachment:${word})`)
+    .join(' AND ');
 }
+
+/** A search ends after so many mails, however many hold its words. */
+const MAX_SEARCH_HITS = 1_000;
 
 /** One step down the inbox: the next mails that are not stored. */
 export async function walkOutlook(
@@ -261,13 +268,21 @@ export async function walkOutlook(
   isStored: (outlookId: string) => boolean,
   signal: AbortSignal,
 ): Promise<WalkStep<FetchedMail>> {
-  const at = wish.place?.at ?? Date.now();
+  const { place } = wish;
+  const at = place?.at ?? Date.now();
   const isSearch = wish.words.length > 0;
-  const words = plainWords(wish.words);
-  if (isSearch && !words) return { mails: [], place: { at }, isDone: true };
-  const from = wish.place?.link ?? `${INBOX}?${isSearch
-    ? `$search=${encodeURIComponent(`"${words}"`)}`
-    : `${wish.place ? `$filter=receivedDateTime%20le%20${second(at + 1_000)}&` : ''}$orderby=receivedDateTime%20desc`}&$top=100&${LISTED}`;
+  const search = outlookSearch(wish.words);
+  if (isSearch && !search) return { mails: [], place: { at }, isDone: true };
+  /** The day of a mail for a search, which knows no times; the next one, as the mailbox can be in any time zone. */
+  const dayOf = (time: number): string => new Date(time + 24 * 3600_000).toISOString().slice(0, 10);
+  const searchUntil = (day: string | undefined): string => (
+    `${INBOX}?$search=${encodeURIComponent(`"${search}${day === undefined ? '' : ` AND received<=${day}`}"`)}&$top=100&${LISTED}`
+  );
+  const begun = place?.searched ?? { day: place && dayOf(at), hits: 0 };
+  let { day, hits } = begun;
+  const from = place?.link ?? (isSearch
+    ? searchUntil(day)
+    : `${INBOX}?${place ? `$filter=receivedDateTime%20le%20${second(at + 1_000)}&` : ''}$orderby=receivedDateTime%20desc&$top=100&${LISTED}`);
   const seenLinks = new Set<string>();
   const wanted: OutlookMail[] = [];
   /** The page the next step begins with. */
@@ -281,6 +296,13 @@ export async function walkOutlook(
     wanted.push(...found.slice(0, room));
     if (found.length > room) break;
     link = page.nextLink;
+    hits += page.mails.length;
+    const last = page.mails.map(receivedAt).findLast((time) => time > 0);
+    if (isSearch && link === undefined && hits >= MAX_SEARCH_HITS && last !== undefined && dayOf(last) !== day) {
+      day = dayOf(last);
+      hits = 0;
+      link = searchUntil(day);
+    }
   }
   // Outlook answers four requests at a time, and a mail can take two.
   const { fetched, upTo, fault } = await fetchInTurn(wanted, 2, async (m) => {
@@ -292,10 +314,13 @@ export async function walkOutlook(
   if (fault !== undefined && fetched.size === 0) throw fault;
   const isWhole = upTo === wanted.length;
   const lowest = wanted.slice(0, upTo).map(receivedAt).findLast((time) => time > 0) ?? at;
-  const next = isWhole ? link : from;
   return {
     mails: wanted.flatMap((m) => fetched.get(m) ?? []),
-    place: { at: lowest, ...(isSearch && next !== undefined ? { link: next } : {}) },
+    // When some did not come, a search looks at the same pages again, where the others are stored then.
+    place: {
+      at: lowest,
+      ...(!isSearch ? {} : !isWhole ? { link: from, searched: begun } : link !== undefined ? { link, searched: { day, hits } } : {}),
+    },
     isDone: isWhole && link === undefined,
   };
 }

@@ -22,6 +22,7 @@ import { removeTreeSync } from './fs-safety.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside } from './paths.ts';
+import { temporaryPath } from './session-folder.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 // Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
@@ -287,6 +288,7 @@ export async function runContained(
     );
   const madeTmpDir = needsPrivateTmp && !options.sessionFolder ? mkdtempSync(join(tmpdir(), 'gv-sb-')) : undefined;
   const privateTmpDir = needsPrivateTmp && options.sessionFolder ? join(options.sessionFolder, 'tmp') : madeTmpDir;
+  const tmp = needsPrivateTmp && options.sessionFolder ? temporaryPath(options.sessionFolder) : madeTmpDir;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   let release: (() => readonly string[]) | undefined;
@@ -294,7 +296,7 @@ export async function runContained(
   try {
     const given = {
       ...options.env,
-      ...(privateTmpDir ? { TMPDIR: privateTmpDir, TEMP: privateTmpDir, TMP: privateTmpDir } : {}),
+      ...(tmp ? { TMPDIR: tmp, TEMP: tmp, TMP: tmp } : {}),
       // Without the others, a program looks for its folders in its home folder.
       ...(options.homeFolder
         ? { HOME: options.homeFolder, XDG_CONFIG_HOME: undefined, XDG_DATA_HOME: undefined, XDG_CACHE_HOME: undefined, XDG_STATE_HOME: undefined }
@@ -374,7 +376,7 @@ export async function runContained(
     ): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined }> => {
       if (!longOutput || onPiece) return readStreamBounded(stream, maxBytes, readerKillController.signal, onPiece);
       const { shown, folder } = longOutput;
-      const output = new LongOutput(shown, folder === undefined ? undefined : { folder, shownAs: sandboxedWithBwrap ? '/tmp' : '$TMPDIR' });
+      const output = new LongOutput(shown, folder === undefined ? undefined : { folder, shownAs: sandboxedWithBwrap ? '/tmp' : folder });
       await readPieces(stream, (piece) => output.add(piece), readerKillController.signal);
       await output.finish();
       return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole };
@@ -569,10 +571,11 @@ export function spawnContainedProcess(
     const chosenTmp = options.exactEnv && options.sessionFolder ? cleanEnv['TMPDIR'] : undefined;
     const writable = options.sessionFolder ? [safeCwd, join(options.sessionFolder, 'tmp'), ...(options.extraRwBinds ?? [])] : [];
     const temporaryFolder = chosenTmp && writable.some((place) => isPathAtOrInside(chosenTmp, place)) ? chosenTmp : undefined;
-    if (privateTmpDir && !temporaryFolder) {
-      cleanEnv['TMPDIR'] = privateTmpDir;
-      cleanEnv['TEMP'] = privateTmpDir;
-      cleanEnv['TMP'] = privateTmpDir;
+    const tmp = needsPrivateTmp && !temporaryFolder && options.sessionFolder ? temporaryPath(options.sessionFolder) : madeTmpDir;
+    if (tmp) {
+      cleanEnv['TMPDIR'] = tmp;
+      cleanEnv['TEMP'] = tmp;
+      cleanEnv['TMP'] = tmp;
     }
 
     const wrapped = useSandbox

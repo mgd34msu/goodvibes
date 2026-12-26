@@ -14,6 +14,9 @@ export interface Chat {
   readonly sender: string;
 }
 
+/** What is written in a chat, as its session gets it. */
+export const chatLine = ({ channelId, sender }: Chat, text: string): string => `[Channel ${channelId} from ${sender}]: ${text}`;
+
 /** A reply that ended before it was finished, and the message it was to. */
 export interface CutOffReply {
   readonly to: MessageRecord;
@@ -59,6 +62,7 @@ export class ChannelReplies {
   /** One text after the other in each channel. */
   private readonly sending = new Map<string, Promise<void>>();
   private hasStarted = false;
+  private awaitedChanged: (() => void) | undefined;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -97,8 +101,42 @@ export class ChannelReplies {
   /** The channels are there, at the start or turned on again: what waits for them is sent. */
   sendWaiting(): void {
     if (!this.hasStarted) return;
-    const waiting = this.sink.db.query<{ channelId: string }, []>('SELECT DISTINCT channel_id AS channelId FROM daemon_channel_texts').all();
+    this.keepTextsOfBackup();
+    const waiting = this.sink.db.query<{ channelId: string }, []>('SELECT DISTINCT channel_id AS channelId FROM daemon_channel_texts WHERE from_backup = 0').all();
     for (const { channelId } of waiting) this.sendTexts(channelId);
+  }
+
+  /** The texts a backup brought here may have arrived since: they are kept where the user can send them again. */
+  private keepTextsOfBackup(): void {
+    const { channelManager } = this.live;
+    const texts = this.sink.db.query<WaitingText, []>(`
+      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text
+      FROM daemon_channel_texts WHERE from_backup = 1 ORDER BY id
+    `).all();
+    for (const { id, channelId, sessionId, text } of texts) {
+      const isPlugin = channelId.startsWith(PLUGIN);
+      if (!isPlugin && !channelManager) continue;
+      this.sink.db.transaction(() => {
+        if (!isPlugin) {
+          const limit = this.limitOf(channelId);
+          for (let [part, rest] = split(text, limit); part; [part, rest] = split(rest, limit)) {
+            channelManager?.keepUndelivered(channelId, part, 'It was still to be sent when the backup was made, and may have arrived since.');
+          }
+        } else if (this.sink.getSession(sessionId)) {
+          this.engine.addNote({
+            sessionId,
+            id: `backup_text_${id}`,
+            text: `This was still to be sent to ${channelId.slice(PLUGIN.length)} when the backup was made. It may have arrived since, so it was not sent again:\n\n${text}`,
+            tone: 'plain',
+          });
+        }
+        this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(id);
+      })();
+    }
+  }
+
+  private limitOf(channelId: string): number {
+    return this.live.channelManager?.getProfile(channelId)?.kind === 'discord' ? DISCORD_MESSAGE_CHARS : MESSAGE_CHARS;
   }
 
   /** When nothing is on its way any more. What still waits is sent after the next start. */
@@ -191,6 +229,7 @@ export class ChannelReplies {
         return;
       case 'session.deleted':
         this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ?').run(event.sessionId);
+        this.awaitedChanged?.();
     }
   }
 
@@ -264,13 +303,26 @@ export class ChannelReplies {
     ).get(sessionId, messageId) ?? undefined;
   }
 
+  /** The messages that chats wait for a reply to. */
+  awaited(): readonly (Chat & { readonly messageId: string })[] {
+    return this.sink.db.query<Chat & { readonly messageId: string }, []>(
+      "SELECT message_id AS messageId, channel_id AS channelId, sender FROM daemon_channel_replies WHERE message_id <> ''",
+    ).all();
+  }
+
+  onAwaitedChanged(listener: () => void): void {
+    this.awaitedChanged = listener;
+  }
+
   private expect(sessionId: string, messageId: string, { channelId, sender }: Chat): void {
     this.sink.db.query('INSERT OR REPLACE INTO daemon_channel_replies (session_id, message_id, channel_id, sender) VALUES (?, ?, ?, ?)')
       .run(sessionId, messageId, channelId, sender);
+    if (messageId !== LATER) this.awaitedChanged?.();
   }
 
   private forget(sessionId: string, messageId: string): void {
     this.sink.db.query('DELETE FROM daemon_channel_replies WHERE session_id = ? AND message_id = ?').run(sessionId, messageId);
+    if (messageId !== LATER) this.awaitedChanged?.();
   }
 
   private say({ channelId, sender }: Chat, text: string, sessionId: string, turnId: string): void {
@@ -289,8 +341,7 @@ export class ChannelReplies {
   private async sendAll(channelId: string): Promise<void> {
     try {
       for (let text = this.nextText(channelId); text; text = this.nextText(channelId)) {
-        const isDiscord = this.live.channelManager?.getProfile(channelId)?.kind === 'discord';
-        const [part, rest] = split(text.text, isDiscord ? DISCORD_MESSAGE_CHARS : MESSAGE_CHARS);
+        const [part, rest] = split(text.text, this.limitOf(channelId));
         const isDone = await this.send(text, part);
         if (!isDone || this.sink.isClosed()) return;
         if (rest) this.sink.db.query('UPDATE daemon_channel_texts SET text = ? WHERE id = ?').run(rest, text.id);
@@ -305,7 +356,7 @@ export class ChannelReplies {
     if (this.live.daemonStopped || this.sink.isClosed()) return undefined;
     return this.sink.db.query<WaitingText, [string]>(`
       SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text
-      FROM daemon_channel_texts WHERE channel_id = ? ORDER BY id LIMIT 1
+      FROM daemon_channel_texts WHERE channel_id = ? AND from_backup = 0 ORDER BY id LIMIT 1
     `).get(channelId) ?? undefined;
   }
 
@@ -320,6 +371,10 @@ export class ChannelReplies {
     if (plugin === undefined) {
       const { channelManager } = this.live;
       if (!channelManager) return false;
+      if (channelManager.getProfile(channelId)?.enabled === false) {
+        channelManager.keepUndelivered(channelId, part, 'The channel was turned off.');
+        return true;
+      }
       // GoodVibes may end between the service taking it and the note of that here.
       const onceId = `gvt${createHash('sha256').update(JSON.stringify([id, sessionId, turnId, text])).digest('hex').slice(0, 20)}`;
       const sent = await channelManager.send(channelId, part, { onceId }).catch(() => undefined);

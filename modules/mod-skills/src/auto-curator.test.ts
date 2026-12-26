@@ -289,7 +289,7 @@ describe('mod-skills quarantined background auto-curator', () => {
           proposalId: prop.id,
           approveAndEnable: true,
         }),
-      ).rejects.toThrow(/already "promoted"/i);
+      ).rejects.toThrow(/already taken/);
 
       // Whitespace-only and punctuation-only names are rejected on both skills.promoteProposal and skills.upsert
       const wsCurator = new SkillAutoCurator(db);

@@ -50,6 +50,7 @@ import {
   type DriverTurnUsage,
   type DriverUsageLimits,
   type ExternalProgramOptions,
+  type ProgramQuestion,
   type ProgramRecordFolders,
   type StoredConversations,
 } from '@goodvibes/driver-core';
@@ -133,6 +134,8 @@ const MAX_MUSE_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_MUSE_ITEM_PREFIX_BYTES = 64 * 1024;
 const MAX_MUSE_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
 const MAX_MUSE_TRACKED_ITEMS = 256;
+/** For what is asked beside a running reply, which goes on without the answer. */
+const SIDE_REQUEST_MS = 15_000;
 
 /** The id Muse knows a model by: one of its own list as it is, any other without the provider in front. */
 export function normalizeMuseModelId(raw: string): string | undefined {
@@ -375,8 +378,9 @@ export class MuseAgentDriver implements AgentDriver {
     };
   }
 
-  async probeModels(): Promise<DriverModelList> {
+  async probeModels({ signal }: ProgramQuestion = {}): Promise<DriverModelList> {
     const models = await probeMuseModels({
+      signal,
       binaryPath: this.options.binaryPath,
       env: this.options.env,
       apiKey: this.options.apiKey,
@@ -392,14 +396,15 @@ export class MuseAgentDriver implements AgentDriver {
     return this.lastUsage;
   }
 
-  async openConversations(): Promise<StoredConversations> {
+  async openConversations({ signal }: ProgramQuestion = {}): Promise<StoredConversations> {
+    signal?.throwIfAborted();
     const bin = this.options.binaryPath ?? 'muse';
     const found = this.options.spawnImpl ? bin : resolveHarnessBinary(bin, { env: this.options.env });
     if (!found) throw new ProgramNotInstalledError('Muse is not installed.');
     return openMuseConversations(this.serve([found, 'serve', '--disable-shell', '--disable-write'], {
       cwd: resolveSafeProbeCwd(),
       env: buildMuseHarnessEnv(this.options.env ?? process.env, undefined, this.options.apiKey),
-    }));
+    }), signal);
   }
 
   private serve(
@@ -684,10 +689,11 @@ export class MuseAgentDriver implements AgentDriver {
       }
     };
 
+    /** Without `timeoutMs` Muse has as long as it runs; whoever waits can end it. */
     const request = (
       method: string,
       params: Record<string, unknown>,
-      timeoutMs = 15_000,
+      timeoutMs?: number,
       hooks?: {
         readonly onResolveSync?: ((val: unknown) => void) | undefined;
         readonly onRejectSync?: PendingReq['onRejectSync'];
@@ -705,13 +711,13 @@ export class MuseAgentDriver implements AgentDriver {
       const id = nextId++;
       hooks?.onAssignedId?.(id);
       return new Promise<unknown>((resolve, reject) => {
-        const timer = setTimeout(() => {
+        const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
           if (pending.delete(id)) {
             hooks?.onRejectSync?.();
-            reject(new Error(`Muse request "${method}" timed out after ${timeoutMs}ms`));
+            reject(new Error(`Muse did not answer within ${Math.round(timeoutMs / 1000)} seconds (${method}).`));
           }
         }, timeoutMs);
-        unrefTimer(timer);
+        if (timer) unrefTimer(timer);
         pending.set(id, { resolve, reject, timer, onResolveSync: hooks?.onResolveSync, onRejectSync: hooks?.onRejectSync });
         // Muse takes a command id on everything that acts on a session.
         const wireParams = method === 'initialize' ? params : { ...params, commandId: Bun.randomUUIDv7() };
@@ -924,7 +930,7 @@ export class MuseAgentDriver implements AgentDriver {
             ...(typed ? (chosen.length > 0 ? { note: typed } : { freeText: typed }) : {}),
           };
         }),
-      }, 10_000).catch(cancel);
+      }).catch(cancel);
     };
 
     const handleServerRequest = (id: number | string, method: string, params: Record<string, unknown>): void => {
@@ -1516,7 +1522,7 @@ export class MuseAgentDriver implements AgentDriver {
         capabilities: {
           requestedCapabilities: mcpServersConfig ? ['sessionMcp'] : [],
         },
-      }, 20_000));
+      }));
       const schemaVersion = asRecord(initResult?.['schema'])?.['version'];
       if (schemaVersion !== undefined && schemaVersion !== 1) {
         throw new Error(`This Muse version speaks protocol ${String(schemaVersion)}; GoodVibes supports 1.`);
@@ -1571,11 +1577,7 @@ export class MuseAgentDriver implements AgentDriver {
         ?? sessionOpts.sessionId;
       if (resumed) {
         // Fail closed: never allow a resumed session to keep the approval mode of an earlier level.
-        await request(
-          'session/setApprovalMode',
-          { sessionId: museSessionId, mode: approvalMode },
-          5_000,
-        );
+        await request('session/setApprovalMode', { sessionId: museSessionId, mode: approvalMode });
         // If session/resume explicitly reported a different model than requested, align it via session/setModel
         const startedSessionRec = asRecord(started?.['session']);
         const rawReportedModel =
@@ -1593,7 +1595,6 @@ export class MuseAgentDriver implements AgentDriver {
           await request(
             'session/setModel',
             { sessionId: museSessionId, model: { modelId: cleanModel, providerId: 'meta' } },
-            5_000,
           ).catch((err) => {
             if (closed || stopping || disconnected) throw err;
           });
@@ -1849,7 +1850,7 @@ export class MuseAgentDriver implements AgentDriver {
               ifBusy: 'queue',
               ...(reasoningEffort ? { reasoningEffort } : {}),
             },
-            600_000,
+            undefined,
             {
               onAssignedId: (rpcId) => {
                 turnStartRpcId = rpcId;
@@ -1980,7 +1981,7 @@ export class MuseAgentDriver implements AgentDriver {
           sessionId: museSessionId,
           expectedTurnId: activeTurnId,
           input: museInput(prompt, attachments),
-        });
+        }, SIDE_REQUEST_MS);
       },
       setOptions: async (next: DriverChoice) => {
         chosen = next;

@@ -161,10 +161,7 @@ export class MeshLinks {
     const now = Date.now();
     if (this.timer === null || now - this.tickedAt <= 5 * TICK_MS) return;
     // This machine was asleep or frozen: nothing could be heard of the others, and there is no reason to wait longer.
-    for (const [peerId, link] of this.links) {
-      link.isUnheard = true;
-      if (!this.peers.has(peerId)) link.heardAt = now;
-    }
+    for (const link of this.links.values()) link.isUnheard = true;
     this.retries.clear();
     this.lookingSince = now;
     this.tickedAt = now;
@@ -184,7 +181,8 @@ export class MeshLinks {
     this.tellLookers();
     if (!this.port.isInGroup()) return;
     if (this.place && !this.port.isListening() && this.isDue('')) this.listen(this.place);
-    for (const peerId of this.peers.keys()) if (this.isSilent(peerId)) this.port.disconnect(peerId);
+    // Whichever side opened the link: a machine that is there opens it again.
+    for (const peerId of [...this.links.keys()]) if (this.isSilent(peerId)) this.port.disconnect(peerId);
     for (const peerId of this.waitingFor(this.port.connectedPeerIds())) {
       if (this.isDue(peerId) && !this.dialing.has(peerId)) void this.dial(peerId);
     }

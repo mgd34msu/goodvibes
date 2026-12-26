@@ -378,12 +378,12 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
   const universalHttpMcp = createUniversalHttpMcpHandler({
     tools,
     whenToolsAreThere: async (signal) => {
-      const connecting = daemon.mcpServersInFirstTry();
+      const connecting = daemon.mcpServersInFirstTry(undefined, MCP_RESTART_WAIT_MS);
       if (!daemon.pluginHost.isLoading(['register.tool']) && connecting.length === 0) return;
       const tooLong = AbortSignal.timeout(MCP_RESTART_WAIT_MS);
       const limit = signal ? AbortSignal.any([signal, tooLong]) : tooLong;
       await daemon.pluginHost.whenLoaded(['register.tool'], limit);
-      await daemon.whenFirstTriesAreOver(connecting, limit);
+      await daemon.whenFirstTriesAreOver(connecting, limit, MCP_RESTART_WAIT_MS);
     },
     resolveHttpWorkspaceRoot: (req, session) => resolveHttpMcpRegisteredProject(req, session),
     exposure,

@@ -3,7 +3,6 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   CLIENT_RELAY_PAIRING_PREFIX,
-  deriveClientRendezvousId,
   parseRelayPairingPayload,
   relayBase64UrlEncode,
   type ParsedRelayPairingPayload,
@@ -358,7 +357,8 @@ async function makeValidRelayPayload(): Promise<{
 }> {
   const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
   const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
-  const rid = await deriveClientRendezvousId(rawPub);
+  const hash = await crypto.subtle.digest('SHA-256', Buffer.concat([Buffer.from('goodvibes-relay-rid-v1\n'), rawPub]));
+  const rid = `rid_${relayBase64UrlEncode(new Uint8Array(hash, 0, 24))}`;
   const payloadObj = {
     p: 1,
     u: 'wss://relay.example.test/ws',

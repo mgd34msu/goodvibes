@@ -1,13 +1,13 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { detectBubblewrapPath } from './backends.ts';
 import { listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
-import { removeOldSessionFolders, removeWithContents, sessionFolder } from './session-folder.ts';
+import { removeSessionFolder, removeWithContents, sessionFolder } from './session-folder.ts';
 
-/** What runs in a sandbox for one run of Git sees the same `/tmp`. In the private folder of that run it has this name. */
-const FOR_ONE_RUN = 'commit';
+/** What runs in a sandbox for one run of Git sees the same `/tmp`: what `sessionFolder` makes under the path of its private folder. */
+const temporaryPlace = (folder: string): [name: string, dataDir: string] => [join(basename(dirname(folder)), basename(folder)), dirname(dirname(folder))];
 /** In the private folder: which process Git is, and a folder in another place that goes with this one. */
 const GIT_NOTE = 'git';
 const ELSEWHERE_NOTE = 'elsewhere';
@@ -47,7 +47,7 @@ export class PrivateFolder {
 
   /** What stands in for the folder of a session, see `wrapContainedCommand`: with it, a program sees all that an agent's commands see. */
   makeSessionFolder(): string {
-    const folder = sessionFolder(FOR_ONE_RUN, this.path);
+    const folder = sessionFolder(...temporaryPlace(this.path));
     if (!folder) throw new Error('no folder could be made for their temporary files');
     return folder;
   }
@@ -94,8 +94,9 @@ function remove(folder: string): void {
   const removeAll = async (): Promise<void> => {
     const elsewhere = noteIn(folder, ELSEWHERE_NOTE);
     if (elsewhere) await removeWithContents(elsewhere);
-    // What the programs have in the real `/tmp` is only known from the list in here.
-    if (await removeOldSessionFolders(() => new Set(), folder)) await removeWithContents(folder);
+    // What the programs have in the real `/tmp` is only known from the list in there.
+    await removeSessionFolder(...temporaryPlace(folder));
+    await removeWithContents(folder);
   };
   inUse.delete(folder);
   removals.set(folder, removeAll().catch(() => {}).finally(() => removals.delete(folder)));

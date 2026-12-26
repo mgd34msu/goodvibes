@@ -717,6 +717,7 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   // 0e. Product-reach probe: actions touching GoodVibes binaries or ~/.goodvibes state are not approved by a rule.
   //     Pass raw commands (never quote-stripped `cmdCandidates`) so `reachesProductPastGate`'s built-in AST walker preserves POSIX quoting boundaries.
   const productReach = reachesProductPastGate({
+    sessionId: req.sessionId,
     toolName: req.toolName,
     workspaceRoot: req.workspaceRoot,
     command: plainReq.command,

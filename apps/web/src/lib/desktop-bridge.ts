@@ -42,6 +42,8 @@ export interface DaemonReadyEvent {
 export interface DesktopDaemonEventHandlers {
   readonly onReady?: ((event: DaemonReadyEvent) => void) | undefined;
   readonly onBootError?: ((event: DaemonBootErrorEvent) => void) | undefined;
+  /** Hears why the service does not answer yet. */
+  readonly onWaiting?: ((why: string) => void) | undefined;
 }
 
 export interface WaitForDesktopDaemonOptions {
@@ -679,6 +681,11 @@ export function subscribeDesktopDaemonEvents(handlers: DesktopDaemonEventHandler
       (raw) => { const p = parseDaemonBootErrorPayload(raw); if (p) fn(p); },
       (raw) => { const p = parseDaemonBootErrorPayload(raw); return p ? `${p.message}|${p.logTail}` : ''; },
     ));
+  }
+  if (handlers.onWaiting) {
+    const fn = handlers.onWaiting;
+    const why = (raw: unknown): string => String((Object(raw) as { readonly message?: unknown }).message ?? '');
+    unsubs.push(subscribeDesktopEvent('goodvibes:daemon-waiting', (raw) => fn(why(raw)), why));
   }
   return () => { for (const u of unsubs) u(); };
 }

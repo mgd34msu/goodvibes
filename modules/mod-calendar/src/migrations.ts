@@ -42,7 +42,7 @@ const MOD_CALENDAR_V2_MARK_ALL_DAY = `
 `;
 
 // Feeds that did not change since would answer "not modified" and keep the wrong times they were read with.
-const MOD_CALENDAR_READ_FEEDS_AGAIN ='UPDATE mod_calendar_subscriptions SET etag = NULL';
+const MOD_CALENDAR_READ_FEEDS_AGAIN = 'UPDATE mod_calendar_subscriptions SET etag = NULL';
 
 // 4.3.0 kept the events of a feed or an account that was removed. A feed's events were all in the calendar "sub_<feed>".
 const MOD_CALENDAR_V2_FEED_EVENTS = `
@@ -64,6 +64,27 @@ const MOD_CALENDAR_V4_DELETED_DDL = `
     calendar_id TEXT NOT NULL,
     dates_json TEXT
   );
+`;
+
+// How far each calendar of an account was read. A feed keeps that in its `etag`.
+const MOD_CALENDAR_V5_SYNC_MARKS_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_calendar_sync_marks (
+    source TEXT NOT NULL,
+    calendar_id TEXT NOT NULL,
+    address TEXT NOT NULL,
+    mark TEXT,
+    read_at INTEGER NOT NULL,
+    synced_at INTEGER,
+    PRIMARY KEY (source, calendar_id, address)
+  );
+`;
+
+// The calendars of a Google account that were synced so far go on being synced. The others have only one that has a name of its own.
+const MOD_CALENDAR_V5_KNOWN_CALENDARS = `
+  INSERT OR IGNORE INTO mod_calendar_sync_marks (source, calendar_id, address, mark, read_at, synced_at)
+    SELECT DISTINCT ev.account_id, ev.calendar_id, '', NULL, 0, NULL
+      FROM mod_calendar_events ev JOIN mod_calendar_accounts acc ON acc.id = ev.account_id
+     WHERE acc.provider = 'google-oauth';
 `;
 
 export function hasTable(db: Database, name: string): boolean {
@@ -119,6 +140,15 @@ export const MOD_CALENDAR_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CALENDAR_V4_DELETED_DDL,
     up(db: Database): void {
       db.exec(MOD_CALENDAR_V4_DELETED_DDL);
+    },
+  },
+  {
+    version: 5,
+    name: 'mod_calendar_v5_sync_marks',
+    checksumSource: `${MOD_CALENDAR_V5_SYNC_MARKS_DDL}\n${MOD_CALENDAR_V5_KNOWN_CALENDARS}`,
+    up(db: Database): void {
+      db.exec(MOD_CALENDAR_V5_SYNC_MARKS_DDL);
+      if (hasTable(db, 'mod_calendar_accounts')) db.exec(MOD_CALENDAR_V5_KNOWN_CALENDARS);
     },
   },
 ];

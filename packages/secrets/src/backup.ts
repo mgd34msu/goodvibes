@@ -36,7 +36,7 @@ import {
   makeLinks, ManifestSchema, nameInHome, wholeFoldersIn, type HomeContent, type LeftOut, type Manifest,
 } from './backup-content.ts';
 import {
-  CLONE_MODE_HOST_BOUND_TABLES, NOT_TAKEN_OVER_TABLE, sizeOfSnapshot, type PreparedMainDatabase,
+  CLONE_MODE_HOST_BOUND_TABLES, CUT_OFF_BY_BACKUP_SETTING, NOT_TAKEN_OVER_TABLE, sizeOfSnapshot, type PreparedMainDatabase,
 } from './backup-databases.ts';
 import {
   clearBackupLeftovers, dropStageFolder, expectSpace, makeStageFolder, notEnoughSpace, placeForBackup, saidPlainly, writeBackupFile,
@@ -52,6 +52,7 @@ import {
 export {
   clearBackupLeftovers,
   CLONE_MODE_HOST_BOUND_TABLES,
+  CUT_OFF_BY_BACKUP_SETTING,
   DEFAULT_BACKUP_SCRYPT_KEY_LEN,
   DEFAULT_BACKUP_SCRYPT_MAXMEM,
   DEFAULT_BACKUP_SCRYPT_N,
@@ -348,7 +349,8 @@ export class HomeBackup implements HomeBackupContent {
         options.onProgress?.(`Copying ${name}`);
         const target = join(stage, `${i}.db`);
         try {
-          outboxQuarantined += await inThread(['copy', { source, target, isMain: name === 'goodvibes.db', now: createdAt }], signal);
+          const job = { source, target, isMain: name === 'goodvibes.db', isInUse: options.allowWithoutLock === true, now: createdAt };
+          outboxQuarantined += await inThread(['copy', job], signal);
         } catch (err) {
           throw saidPlainly(err, stage);
         }

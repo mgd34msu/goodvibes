@@ -47,6 +47,8 @@ export interface ConversationPage {
   readonly isWithoutHistory?: boolean | undefined;
   /** The program can delete its conversations. */
   readonly canDelete?: boolean | undefined;
+  /** The program has not answered yet. Who asks for this page again gets it as soon as it is there. */
+  readonly isPending?: boolean | undefined;
   /** Why there is no list. */
   readonly problem?: {
     readonly reason: 'not-installed' | 'not-signed-in' | 'cannot-list' | 'no-answer';

@@ -15,8 +15,8 @@ import {
   type ApprovalScope,
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
+  costText,
   DRIVER_IDS,
-  mcpServerNeedLabel,
   MISSING_OWN_TURN_NOTE,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
@@ -25,7 +25,6 @@ import {
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
-  type McpServerSignIn,
   type OneUseSecretPromptRecord,
   type PermissionMode,
   type ProgramModels,
@@ -47,6 +46,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
+import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
 import {
   formatPluginNotifyLine,
   formatPluginPromptLines,
@@ -110,6 +110,9 @@ import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import { commandInLines, endsLine } from './command-in-lines.ts';
 import { isLineEditor, LinesTogether, PastesInLine } from './pasted-lines.ts';
+
+/** After this the picker opens without the list of a program that is still starting. */
+const MODELS_WAIT_MS = 15_000;
 
 export interface PendingLineScopeConfirm {
   readonly approvalId: string;
@@ -528,7 +531,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     } else if (env.event.type === 'turn.usage') {
       if (!parsed.quiet) {
         const u = env.event.usage;
-        const usageLine = `\n[usage: ${u.inputTokens} in / ${u.outputTokens} out${u.costUsd !== undefined ? ` · $${u.costUsd.toFixed(4)}` : ''}]\n`;
+        const cost = costText(u);
+        const usageLine = `\n[usage: ${u.inputTokens} in / ${u.outputTokens} out${cost ? ` · ${cost}` : ''}]\n`;
         if (inlineTurnActive) {
           pendingInlineUsage = usageLine;
         } else {
@@ -879,18 +883,25 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const answered = activeSession();
       let list: ProgramModels | undefined;
       let loadError: string | undefined;
+      let isStarting = true;
       await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, MODELS_WAIT_MS);
+        const show = (): void => {
+          isStarting = false;
+          clearTimeout(timer);
+          resolve();
+        };
         void loadPrograms(activeClient, program, (next, isAsking) => {
           list = next;
-          if (!isAsking || (!forceRefresh && next.models.length > 0)) resolve();
+          if (!isAsking || (!forceRefresh && next.models.length > 0)) show();
         }, forceRefresh).catch((err: unknown) => {
           loadError = err instanceof Error ? err.message : String(err);
-          resolve();
+          show();
         });
       });
       const picked = await invokePicker({
         title: `${programTitle(program)}: models of your account`,
-        items: programModelItems(program, answered, list, false, loadError),
+        items: programModelItems(program, answered, list, isStarting, loadError),
         placeholder: 'Filter models...',
         theme: getEffectiveTheme(),
         out: writeInline,
@@ -961,17 +972,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline('Local MCP servers are disabled while --ssh remote-only isolation is active.\n');
           return;
         }
-        const mcpRes = await activeClient.call<{
-          servers?: Array<McpServerSignIn & { id: string; transport?: string; status?: string; lastError?: string; toolCount?: number }>;
-        }>('mcp.servers.list', {}).catch(() => ({ servers: [] }));
-        const list = mcpRes.servers ?? [];
-        writeInline(list.length === 0
-          ? 'MCP Workspace: no servers configured.\n'
-          : `MCP Workspace (${list.length}):\n${list.map((s) => {
-              const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
-              const errSuffix = status !== 'connected' && s.lastError ? ` — ${sanitizeDisplayText(s.lastError)}` : '';
-              return `  - ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport ?? 'stdio')}) [${sanitizeDisplayText(status)}] · ${s.toolCount ?? 0} tools${errSuffix}`;
-            }).join('\n')}\n`);
+        try {
+          const { servers } = await activeClient.call<{ servers: readonly ListedMcpServer[] }>('mcp.servers.list', {});
+          writeInline(mcpServerListText(servers));
+        } catch (err) {
+          writeInline(`The MCP servers could not be read: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+        }
       } else if (kind === 'model') {
         await runWithModalPaused(async () => {
           const program = programOf(activeSession());

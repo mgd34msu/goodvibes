@@ -1,14 +1,16 @@
 import { createHash } from 'node:crypto';
 import { accessSync, constants, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, writeFileSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { beginIndex } from './checkpoint-index.ts';
 import { hashObjects, listTree, type OwnBytes } from './exact-files.ts';
 import { findNameBytes, listAllGit, placeOf, readGit } from './file-names.ts';
+import { readFileSettings, type FileSettings } from './file-settings.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
 import { isRepositoryDir } from './nested-repositories.ts';
+import { whenAllEnded } from './when-all-ended.ts';
 
 const NotesSchema = z.object({
   ignored: z.string(),
@@ -56,10 +58,10 @@ const rulesIn = (lines: string | undefined): string =>
   (lines ?? '').replace(/^\u00ef\u00bb\u00bf/, '').split('\n').filter((line) => /^[^#\r]/.test(line)).map((line) => `${line}\n`).join('');
 
 /** The rules of now, at the top of a repository. */
-export async function readIgnoreRules(top: string, c: VcsContainmentOptions): Promise<IgnoreRules> {
+export async function readIgnoreRules(top: string, c: VcsContainmentOptions, settings: Promise<FileSettings> = readFileSettings(top, c)): Promise<IgnoreRules> {
   const { commonDir, gitDir } = discoverRepoLayout(top);
-  const [setting, found] = await Promise.all([
-    execHardenedGit(top, ['config', '-z', '--type=path', '--get', 'core.excludesFile'], c),
+  const [{ excludesFile }, found] = await whenAllEnded([
+    settings,
     listAllGit(
       top,
       // With `--directory` Git doesn't look into folders that are ignored as a whole: rules in there change nothing.
@@ -67,10 +69,8 @@ export async function readIgnoreRules(top: string, c: VcsContainmentOptions): Pr
       c,
     ),
   ]);
-  const set = setting.ok ? setting.stdout.replace(/\0$/, '') : undefined;
-  const own = set ?? join(process.env['XDG_CONFIG_HOME'] || join(process.env['HOME'] || homedir(), '.config'), 'git', 'ignore');
   const sources = [
-    ...(own ? [resolve(top, own)] : []),
+    ...(excludesFile === undefined ? [] : [excludesFile]),
     join(commonDir ?? gitDir ?? join(top, '.git'), 'info', 'exclude'),
   ];
   return {
@@ -150,10 +150,20 @@ const NOTES_COMMIT = {
   },
 } as const;
 
-const lastNotes = new Map<string, { readonly text: string; readonly sha: string }>();
+/** All worktrees of a repository can share them. */
+const lastNotes = new Map<string, StoredNotes>();
 
-/** Stores the notes as a commit, which the commit of the checkpoint names as its last parent. */
-export async function storeNotes(top: string, notes: CheckpointNotes, c: VcsContainmentOptions): Promise<string> {
+/** Notes as text, and the commit that has them. */
+export interface StoredNotes {
+  readonly text: string;
+  readonly sha: string;
+}
+
+/**
+ * Stores the notes as a commit, which the commit of the checkpoint names as its last parent. `before` are those of the
+ * last checkpoint, if that is certain to be there still.
+ */
+export async function storeNotes(top: string, notes: CheckpointNotes, before: StoredNotes | undefined, c: VcsContainmentOptions): Promise<StoredNotes> {
   const run = async (args: readonly string[], options: GitExecOptions = c): Promise<string> => {
     const res = await execHardenedGit(top, args, options);
     if (!res.ok) throw new Error(`Checkpoint ${args[0]} failed: ${res.stderr || res.stdout}`);
@@ -161,16 +171,17 @@ export async function storeNotes(top: string, notes: CheckpointNotes, c: VcsCont
   };
   const { ignored, ignoreFiles, notHeld, notThere, own } = notes;
   const text = JSON.stringify({ ignored, ignoreFiles, notHeld, notThere, own } satisfies CheckpointNotes);
+  if (before?.text === text) return before;
   const { commonDir } = discoverRepoLayout(top);
   const last = commonDir === undefined ? undefined : lastNotes.get(commonDir);
-  if (last?.text === text && (await execHardenedGit(top, ['cat-file', '-e', last.sha], c)).ok) return last.sha;
+  if (last?.text === text && (await execHardenedGit(top, ['cat-file', '-e', last.sha], c)).ok) return last;
   const blob = await run(['hash-object', '-w', '--stdin'], { ...c, input: Buffer.from(text, 'utf8') });
   // As a part of this commit, the tree stays as long as the checkpoint does.
   const parts = [`100644 blob ${blob}\tnotes\n`, ...(own.raw ? [`040000 tree ${own.raw}\traw\n`] : [])];
   const tree = await run(['mktree'], { ...c, input: Buffer.from(parts.join('')) });
-  const sha = await run(['commit-tree', tree, '-m', NOTES_COMMIT.message], { ...c, env: NOTES_COMMIT.env });
-  if (commonDir !== undefined) lastNotes.set(commonDir, { text, sha });
-  return sha;
+  const stored = { text, sha: await run(['commit-tree', tree, '-m', NOTES_COMMIT.message], { ...c, env: NOTES_COMMIT.env }) };
+  if (commonDir !== undefined) lastNotes.set(commonDir, stored);
+  return stored;
 }
 
 /** What a checkpoint is, apart from the files in it. */

@@ -1,8 +1,6 @@
-import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   buildMuseHarnessEnv,
-  drainStream,
-  NdjsonLineBuffer,
+  orAborted,
   resolveHarnessBinary,
   resolveSafeProbeCwd,
   spawnExternalProgram,
@@ -11,6 +9,7 @@ import {
   type DriverUsageLimits,
   type DriverUsageWindow,
   type ModelOption,
+  type ProgramQuestion,
 } from '@goodvibes/driver-core';
 import {
   runContained,
@@ -19,7 +18,7 @@ import {
   type ContainedProcessHandle,
   type ContainedRunResult,
 } from '@goodvibes/sandbox';
-import { unrefTimer } from '@goodvibes/contracts';
+import { openMuse } from './stored-conversations.ts';
 
 /**
  * Meta Muse Code CLI version check, read-only MSP model discovery, usage normalization,
@@ -182,23 +181,22 @@ function museThinking(model: Record<string, unknown>): readonly ModelOption[] {
 /**
  * Spawn a short-lived read-only MSP host (`muse serve --disable-shell --disable-write --no-session-log`),
  * send `initialize` + `model/list`, strictly filter `providerId === 'meta'`, extract the thinking levels,
- * and shut down unconditionally. Throws when Muse does not start or answer.
+ * and shut down unconditionally. Throws when Muse ends without an answer.
  */
 export async function probeMuseModels(options?: {
   readonly binaryPath?: string | undefined;
   readonly cwd?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly apiKey?: string | undefined;
-  readonly timeoutMs?: number | undefined;
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   readonly stateDir?: string | undefined;
   readonly spawnImpl?: MuseProbeSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
-}): Promise<DriverModelInfo[]> {
+} & ProgramQuestion): Promise<DriverModelInfo[]> {
+  options?.signal?.throwIfAborted();
   const bin = options?.binaryPath ?? resolveHarnessBinary('muse', { env: options?.env }) ?? 'muse';
   const cwd = resolveSafeProbeCwd(options?.cwd);
   const env = buildMuseHarnessEnv(options?.env ?? process.env, undefined, options?.apiKey);
-  const timeoutMs = Math.max(500, options?.timeoutMs ?? 20_000);
   const args = ['serve', '--disable-shell', '--disable-write', '--no-session-log'];
   const proc: Pick<ContainedProcessHandle, 'stdin' | 'stdout' | 'stderr' | 'exited' | 'kill'> = options?.spawnImpl
     ? options.spawnImpl([bin, ...args], { cwd, env })
@@ -210,121 +208,16 @@ export async function probeMuseModels(options?: {
         stateDir: options?.stateDir,
         spawnContainedImpl: options?.spawnContainedImpl,
       });
-  const probeAbort = new AbortController();
-  void drainStream(proc.stderr, undefined, probeAbort.signal);
-
-  const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
-  let nextId = 1;
-  let closed = false;
-  let disconnected = false;
-
-  const request = (method: string, params: Record<string, unknown>): Promise<unknown> => {
-    if (closed || disconnected) return Promise.reject(new Error('Muse probe is closed'));
-    const stdin = proc.stdin;
-    if (!stdin) return Promise.reject(new Error('Muse probe stdin is unavailable'));
-    const id = nextId++;
-    return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (pending.delete(id)) reject(new Error(`Muse probe "${method}" timed out`));
-      }, timeoutMs);
-      unrefTimer(timer);
-      pending.set(id, { resolve, reject, timer });
-      try {
-        stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-      } catch (err) {
-        if (pending.delete(id)) {
-          clearTimeout(timer);
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
-      }
-    });
-  };
-
-  const readerState: { current: ReadableStreamDefaultReader<Uint8Array> | null } = { current: null };
-  let readerCancelPromise: Promise<void> | null = null;
-  const cancelProbeReaderOnce = (): Promise<void> => {
-    if (readerState.current && !readerCancelPromise) {
-      readerCancelPromise = readerState.current.cancel().catch(() => {});
-    }
-    return readerCancelPromise ?? Promise.resolve();
-  };
-  const readOut = async (): Promise<void> => {
-    if (!proc.stdout) {
-      disconnected = true;
-      return;
-    }
-    const reader = proc.stdout.getReader();
-    readerState.current = reader;
-    const decoder = new TextDecoder();
-    const lineBuf = new NdjsonLineBuffer(4 * 1024 * 1024);
-    const processProbeLine = (line: string): void => {
-      let parsed: unknown;
-      try { parsed = JSON.parse(line); } catch { return; }
-      const msg = asRecord(parsed);
-      if (!msg) return;
-      const id = msg['id'];
-      if (typeof id === 'number') {
-        const p = pending.get(id);
-        if (p) {
-          pending.delete(id);
-          clearTimeout(p.timer);
-          const err = asRecord(msg['error']);
-          if (err) p.reject(new Error(sanitizeDriverErrorText(err['message'] ?? 'Muse probe error')));
-          else p.resolve(msg['result']);
-        }
-      }
-    };
-    try {
-      while (!closed) {
-        const { value, done } = await reader.read();
-        if (done) {
-          const tail = decoder.decode();
-          if (tail) {
-            for (const line of lineBuf.push(tail)) processProbeLine(line);
-          }
-          for (const line of lineBuf.flush()) processProbeLine(line);
-          break;
-        }
-        if (!value) continue;
-        for (const line of lineBuf.push(decoder.decode(value, { stream: true }))) {
-          processProbeLine(line);
-        }
-      }
-    } catch {
-      // stream closed or errored during probe
-    } finally {
-      disconnected = true;
-      await (readerCancelPromise ?? reader.cancel().catch(() => {}));
-      if (readerState.current === reader) readerState.current = null;
-      reader.releaseLock();
-      for (const p of pending.values()) {
-        clearTimeout(p.timer);
-        p.reject(new Error('Muse probe disconnected'));
-      }
-      pending.clear();
-    }
-  };
-
-  let readOutPromise: Promise<void> = Promise.resolve();
-  try {
-    if (!proc.stdout || !proc.stdin) throw new Error('Muse failed to open stdio pipes');
-    readOutPromise = readOut();
-    const initResult = asRecord(await request('initialize', {
-      clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: GOODVIBES_VERSION },
-      capabilities: { requestedCapabilities: [] },
-    }));
-    const schemaVersion = asRecord(initResult?.['schema'])?.['version'];
-    if (schemaVersion !== undefined && schemaVersion !== 1) {
-      throw new Error(`Muse speaks version ${String(schemaVersion)} of its protocol; GoodVibes knows version 1.`);
-    }
-    proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized' })}\n`);
-    return museModels(await request('model/list', {}));
-  } finally {
-    closed = true;
-    probeAbort.abort();
-    await cancelProbeReaderOnce();
-    await readOutPromise.catch(() => {});
+  const { stdin, stdout, stderr, exited } = proc;
+  if (!stdin || !stdout) {
     await stopChildGracefully(proc, { graceMs: 250, forcedExitMs: 2_000 });
+    throw new Error('Muse failed to open stdio pipes');
+  }
+  const muse = await openMuse({ stdin, stdout, stderr, exited, kill: (signal) => proc.kill(signal) }, options?.signal);
+  try {
+    return museModels(await orAborted(muse.request('model/list', {}), options?.signal));
+  } finally {
+    await muse.close();
   }
 }
 

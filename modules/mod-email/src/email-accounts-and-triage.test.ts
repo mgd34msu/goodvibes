@@ -108,7 +108,34 @@ describe('mod-email', () => {
 
     const append = buildImapAppendHeader('A5', '[Gmail]/Drafts', 'Subject: Hi\r\n\r\nBody');
     expect(append.commandLine).toContain('A5 APPEND "[Gmail]/Drafts" (\\Draft \\Seen) {');
-    expect(parseImapIdleNotice('* 43 EXISTS')).toEqual({ kind: 'exists', count: 43 });
+  });
+
+  test('mails sent at the same time with an access token that is over go out once each, after one renewal', async () => {
+    const db = new Database(':memory:');
+    let renewals = 0;
+    const handedIn: string[] = [];
+    const service = new EmailService(db, new ExposureTracker(), undefined, {
+      secretStore: memorySecrets(),
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).includes('oauth2.googleapis.com/token')) {
+          renewals += 1;
+          return Response.json({ access_token: 'renewed', expires_in: 3600 });
+        }
+        if (new Headers(init?.headers).get('authorization') !== 'Bearer renewed') return new Response('', { status: 401 });
+        handedIn.push(String(input));
+        return Response.json({ id: `sent_${handedIn.length}` });
+      }) as typeof fetch,
+    });
+    const { id: accountId } = service.accounts.registerAccount({
+      label: 'Work',
+      provider: 'gmail-oauth',
+      emailAddress: 'me@example.test',
+      credentials: { accessToken: 'withdrawn', refreshToken: 'ref-tok', clientId: 'cid-1', expiresAt: Date.now() + 3_600_000 },
+    });
+    await Promise.all(['One', 'Two'].map((subject) => service.send({ accountId, to: 'ann@example.test', subject, body: 'Hello' })));
+    expect(handedIn).toHaveLength(2);
+    expect(renewals).toBe(1);
+    db.close();
   });
 
   test('Multi-account OAuth token refresh + Gmail historyId delta sync + threading, drafts, attachments, and triage', async () => {

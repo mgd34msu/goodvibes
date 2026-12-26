@@ -420,7 +420,7 @@ function mimeFilenameParameter(attribute: 'name' | 'filename', filename: string)
   return parts.map((p, i) => `;\r\n ${attribute}*${i}*=${i === 0 ? "UTF-8''" : ''}${p}`).join('');
 }
 
-const MIME_TYPE_TOKEN_RE =/^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/;
+const MIME_TYPE_TOKEN_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/;
 const MIME_CHARSET_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 
 /**

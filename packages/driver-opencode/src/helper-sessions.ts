@@ -4,12 +4,9 @@
  */
 import { unrefTimer } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
-import { encodeSafePathSegment } from './session-controls.ts';
-
-type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+import { discardBody, encodeSafePathSegment, requestOpenCode, type OpenCodeServer } from './session-controls.ts';
 
 const MAX_PARENT_STEPS = 5;
-const LOOKUP_TIMEOUT_MS = 5_000;
 const RETRY_DELAY_MS = 250;
 const MAX_SESSION_BYTES = 1024 * 1024;
 
@@ -18,24 +15,13 @@ export interface OpenCodeSessionInfo {
   readonly title?: string | undefined;
 }
 
-/** Reads one session; undefined when the server does not have it (yet). */
-export function openCodeSessionReader(server: {
-  readonly baseClean: string;
-  readonly headers: Readonly<Record<string, string>>;
-  readonly fetchImpl: FetchLike;
-  /** `/session` for OpenCode 1, `/api/session` for OpenCode 2. */
-  readonly route: string;
-}): (id: string) => Promise<OpenCodeSessionInfo | undefined> {
+/** Reads one session; undefined when the server does not have it (yet). `route` is `/session` for OpenCode 1 and `/api/session` for OpenCode 2. */
+export function openCodeSessionReader(server: OpenCodeServer, route: string): (id: string) => Promise<OpenCodeSessionInfo | undefined> {
   return async (id) => {
     try {
-      const resp = await server.fetchImpl(`${server.baseClean}${server.route}/${encodeSafePathSegment(id, 'sessionId')}`, {
-        method: 'GET',
-        redirect: 'error',
-        headers: server.headers,
-        signal: AbortSignal.timeout(LOOKUP_TIMEOUT_MS),
-      });
+      const resp = await requestOpenCode(server, 'GET', `${route}/${encodeSafePathSegment(id, 'sessionId')}`);
       if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
+        await discardBody(resp);
         return undefined;
       }
       const body = record(await readBoundedJsonStrict(resp, MAX_SESSION_BYTES, 'OpenCode session'));

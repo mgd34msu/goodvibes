@@ -1499,11 +1499,19 @@ export async function handlePluginSubcommand(input: {
     }
     // Auto-resolve installed bundle directory when `--dir` is omitted so CLI `plugin trust <id> <tier>`
     // produces a content-bound grant (matching daemon `plugins.trust.set`) that activates cleanly on load.
-    if (!pluginDir && tier !== 'untrusted') {
+    if (!pluginDir) {
       const installedMatches = listInstalledBundles(ecosystemDir).filter(
         (b) => b.id === bareId && (qualifiedKind === undefined || b.kind === qualifiedKind),
       );
-      if (installedMatches.length > 1) {
+      // What was stored for a plugin that is gone can still be taken back.
+      if (installedMatches.length === 0 && (tier !== 'untrusted' || trustStore.getTrust(id) === undefined)) {
+        return emitError(
+          `No plugin "${sanitizeDisplayText(id)}" is installed. "goodvibes plugin bundles list" shows the installed ones; for a plugin in another folder, add --dir <pluginDir>.`,
+          1,
+          'not_found',
+        );
+      }
+      if (tier !== 'untrusted' && installedMatches.length > 1) {
         const kinds = installedMatches.map((b) => b.kind).join(', ');
         return emitError(
           `Multiple installed bundles match "${id}" (${kinds}); specify a qualified id (e.g. "${installedMatches[0]!.kind}:${bareId}") or pass --dir.`,
@@ -1511,8 +1519,11 @@ export async function handlePluginSubcommand(input: {
           'ambiguous_bundle_id',
         );
       }
-      if (installedMatches.length === 1 && existsSync(installedMatches[0]!.installDir)) {
+      if (tier !== 'untrusted') {
         pluginDir = installedMatches[0]!.installDir;
+        if (!existsSync(pluginDir)) {
+          return emitError(`The folder of the plugin "${sanitizeDisplayText(id)}" is gone: ${pluginDir}. Install it again.`, 1, 'not_found');
+        }
       }
     }
 
@@ -1571,6 +1582,13 @@ export async function handlePluginSubcommand(input: {
       }
     }
 
+    if (pluginDir && tier !== 'untrusted' && manifestName === undefined && bundleManifestId === undefined) {
+      return emitError(
+        `Refused setting trust for "${id}": "${pluginDir}" contains neither manifest.json nor goodvibes-bundle.json.`,
+        1,
+        'manifest_name_mismatch',
+      );
+    }
     if (manifestName !== undefined && manifestName !== bareId) {
       return emitError(
         `Refused setting trust for "${id}": manifest.json name "${manifestName}" does not match target plugin id "${bareId}".`,

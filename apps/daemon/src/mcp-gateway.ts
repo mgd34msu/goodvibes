@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { PermissionMode, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
-import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
+import { orAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import {
@@ -27,7 +27,6 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
-import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
 import {
@@ -141,9 +140,9 @@ export async function readBoundedMcpResource(input: {
   return { ok: true, contents: safeContents, decodedTexts };
 }
 
-/** The resources of a server, read over the connection it has when the reading begins. */
-export function resourcesOf(daemon: Pick<DaemonContext, 'useMcpServer'>, serverName: string, signal?: AbortSignal): Pick<McpClientEntry['client'], 'readResource'> {
-  return { readResource: (uri, options) => daemon.useMcpServer(serverName, (client) => client.readResource(uri, options), { signal }) };
+/** The resources of a server, read over the connection it has when the reading begins. `signal` ends the wait for them. */
+export function resourcesOf(daemon: Pick<DaemonContext, 'useMcpServer'>, serverName: string, signal: AbortSignal): Pick<McpClientEntry['client'], 'readResource'> {
+  return { readResource: (uri, options) => daemon.useMcpServer(serverName, (client) => orAborted(client.readResource(uri, options), signal), { signal }) };
 }
 
 interface GatewayTokenRecord {
@@ -504,14 +503,9 @@ export class McpUpstreamGateway {
     };
   }
 
-  private async awaitPendingServerReconnect(serverName: string): Promise<void> {
-    const pending = this.daemon.mcpServerLocks.get(serverName);
-    if (pending) {
-      await pending.catch(() => {});
-    }
-    if (this.daemon.mcpClients.get(serverName)?.client.endedBecause !== undefined) {
-      await this.daemon.whenToolsReady([`mcp:${serverName}:`], AbortSignal.timeout(MCP_RESTART_WAIT_MS));
-    }
+  private async untilServerRuns(serverName: string, signal: AbortSignal): Promise<void> {
+    const entry = this.daemon.mcpClients.get(serverName);
+    if (!entry || entry.client.endedBecause !== undefined) await this.daemon.whenMcpServerRunsAgain(serverName, signal);
   }
 
   private async handleGatewayJsonRpc(
@@ -521,7 +515,7 @@ export class McpUpstreamGateway {
   ): Promise<Response> {
     const id = rpcReq.id ?? null;
     const method = typeof rpcReq.method === 'string' ? rpcReq.method : '';
-    await this.awaitPendingServerReconnect(record.serverName);
+    await this.untilServerRuns(record.serverName, signal);
     const entry = this.daemon.mcpClients.get(record.serverName);
     if (!entry) return jsonRpcError(id, -32000, `The MCP server "${record.serverName}" is not connected any more.`);
 
@@ -1028,7 +1022,7 @@ export class McpUpstreamGateway {
         ),
       );
     }
-    await this.awaitPendingServerReconnect(serverName);
+    await this.untilServerRuns(serverName, req.signal);
     if (!this.daemon.mcpClients.has(serverName)) {
       return helpers.withCors(
         Response.json(

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   acpModel,
   acpSelection,
@@ -19,6 +20,7 @@ import {
   type AttachmentRecord,
   type AutonomyLevel,
   type CheckpointRecord,
+  type Cost,
   type DriverId,
   type FleetNodeRecord,
   type MessageRecord,
@@ -1203,15 +1205,19 @@ export class SessionEngine {
     ]);
   }
 
-  /** What a reply has cost, known only after it has ended. Nothing happens when the reply is not there any more. */
-  addLateCost(sessionId: string, turnId: string, costUsd: number): void {
+  /**
+   * What a reply has cost, known only after it has ended. `said` is what was said of its use before. When the
+   * reply has been taken back since, the session still has the cost, for as long as no other reply has used anything.
+   */
+  addLateCost(sessionId: string, turnId: string, said: TurnUsage, cost: Cost): void {
     if (this.disposed || this.sink.isClosed()) return;
     const known = this.sink.usageOfTurn(sessionId, turnId);
-    if (!known) return;
+    if (!known && !isDeepStrictEqual(this.sink.getSession(sessionId)?.lastUsage, said)) return;
+    const { costUsd: _formerUsd, costIs: _formerKind, ...tokens } = known?.usage ?? said;
     this.sink.commit([{
       event: {
-        type: 'turn.usage', sessionId, turnId, usage: { ...known.usage, costUsd },
-        ...(known.isOfEarlierTurn ? { isOfEarlierTurn: true as const } : {}),
+        type: 'turn.usage', sessionId, turnId, usage: { ...tokens, ...cost },
+        ...(known?.isOfEarlierTurn ? { isOfEarlierTurn: true as const } : {}),
       },
       sessionId,
     }]);
@@ -1250,6 +1256,12 @@ export class SessionEngine {
       if (key.startsWith(prefix)) this.activeToolMeta.delete(key);
     }
     this.turnsWithExecutedTools.delete(SessionEngine.turnKey(sessionId, turnId));
+  }
+
+  /** A row of a turn that is no work of its own: the turn may still be tried again as if nothing had run. */
+  showRow(sessionId: string, turnId: string, row: ToolActivitySummary): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    this.sink.commit([{ event: { type: 'turn.tool_call', sessionId, turnId, tool: row }, sessionId }]);
   }
 
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
@@ -2435,12 +2447,12 @@ export class SessionEngine {
     return id;
   }
 
-  listDeadLetterOutbox(limit = 50): OutboxRow[] {
+  listDeadLetterOutbox(limit = 50): readonly OutboxRow[] {
     return this.sink.listDeadLetterOutbox(limit);
   }
 
   /** List `process_bound` outbox rows in `'unknown'` status after an unclean daemon restart. */
-  listUnknownOutboxRows(limit = 50): OutboxRow[] {
+  listUnknownOutboxRows(limit = 50): readonly OutboxRow[] {
     return this.sink.listUnknownOutboxRows(limit);
   }
 

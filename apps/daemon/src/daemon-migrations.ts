@@ -220,20 +220,45 @@ function changeServersOfAccounts(db: Database, change: (server: ServerOfAccount)
 /** What 4.4 called an account the user added. */
 const ADDED_ACCOUNT_RE = /^a[0-9a-f]{10}$/;
 
+/** The accounts of 4.4, without those that can't be read. */
+function accountsOf44(db: Database): readonly { readonly program: string; readonly id: string; readonly rowid: number; readonly stored: StoredAccount }[] {
+  return db
+    .query<{ rowid: number; program: string; id: string; account_json: string }, []>(
+      "SELECT rowid, driver_id || ' ' || acp_agent_id AS program, account_id AS id, account_json FROM daemon_program_accounts",
+    )
+    .all()
+    .flatMap(({ account_json, ...row }) => {
+      try {
+        const stored = JSON.parse(account_json) as StoredAccount | null;
+        return stored ? [{ ...row, stored }] : [];
+      } catch {
+        return [];
+      }
+    });
+}
+
+/** Whether there is more to it than its name, and where it was turned off. */
+function hasOwnSettings({ fields = {}, variables = [], storedFields = {}, models = {} }: StoredAccount): boolean {
+  return [fields, variables, storedFields, models].some((part) => Object.keys(part).length > 0);
+}
+
 /**
  * Up to 4.3 a setting could name the one account of a program, and 4.4 made an account of that name of it. Where
- * it is still the one in use, and nothing was set for the other, it is the one that stays.
+ * it is still the one in use, and nothing was set for the other but where it is off, it is the one that stays.
  */
 function keepNamedAccounts(db: Database): void {
+  const accounts = accountsOf44(db);
   for (const driverId of PROGRAMS_WITH_NAMED_ACCOUNT) {
     const id = settingValue(db, `drivers.${driverId}.account`);
     if (typeof id !== 'string' || id === 'default' || ADDED_ACCOUNT_RE.test(id)) continue;
-    const kept = db.query(
-      `UPDATE daemon_program_accounts SET account_id = 'default', account_json = json_set(account_json, '$.profile', account_id)
-       WHERE driver_id = ?1 AND acp_agent_id = '' AND account_id = ?2 AND json_valid(account_json)
-         AND NOT EXISTS (SELECT 1 FROM daemon_program_accounts WHERE driver_id = ?1 AND acp_agent_id = '' AND account_id = 'default')`,
-    ).run(driverId, id);
-    if (kept.changes === 0) continue;
+    const find = (wanted: string) => accounts.find((account) => account.program === `${driverId} ` && account.id === wanted);
+    const named = find(id);
+    const first = find('default');
+    if (!named || (first && hasOwnSettings(first.stored)) || (named.stored.isOff && !first?.stored.isOff)) continue;
+    // Also one that can't be read.
+    db.query("DELETE FROM daemon_program_accounts WHERE driver_id = ? AND acp_agent_id = '' AND account_id = 'default'").run(driverId);
+    db.query("UPDATE daemon_program_accounts SET account_id = 'default', account_json = ? WHERE rowid = ?")
+      .run(JSON.stringify({ ...named.stored, profile: id } satisfies StoredAccount), named.rowid);
     const rename = db.query('UPDATE OR REPLACE settings SET key = ? WHERE key = ?');
     rename.run(`drivers.${driverId}.model`, `drivers.${driverId}.model.${id}`);
     rename.run(`drivers.${driverId}.options.default`, `drivers.${driverId}.options.${id}`);
@@ -242,6 +267,31 @@ function keepNamedAccounts(db: Database): void {
       const { profileId, ...rest } = server;
       return profileId === id ? [rest] : [];
     });
+  }
+}
+
+/** A program was off, or off in a project, only where all of its accounts were. */
+function whereProgramsWereOff(db: Database): ReadonlyMap<string, Pick<StoredAccount, 'isOff' | 'projects'>> {
+  const accounts = accountsOf44(db);
+  return new Map([...new Set(accounts.map(({ program }) => program))].map((program) => {
+    const own = accounts.filter((account) => account.program === program);
+    // The first account was there without a row too, and then on everywhere.
+    const all: readonly StoredAccount[] = [...own.map(({ stored }) => stored), ...(own.some(({ id }) => id === 'default') ? [] : [{}])];
+    const on = all.filter(({ isOff }) => !isOff);
+    const [first, ...others] = on.length > 0 ? on : all;
+    const projects = Object.keys(first?.projects ?? {}).filter((id) => [first, ...others].every((account) => account?.projects?.[id] === false));
+    return [program, {
+      ...(on.length === 0 ? { isOff: true } : {}),
+      ...(projects.length > 0 ? { projects: Object.fromEntries(projects.map((id) => [id, false])) } : {}),
+    }];
+  }));
+}
+
+function turnOffWhereProgramsWereOff(db: Database, off: ReturnType<typeof whereProgramsWereOff>): void {
+  for (const { program, id, rowid, stored: { isOff: _isOff, projects: _projects, ...others } } of accountsOf44(db)) {
+    if (id !== 'default') continue;
+    db.query('UPDATE daemon_program_accounts SET account_json = ? WHERE rowid = ?')
+      .run(JSON.stringify({ ...others, ...off.get(program) } satisfies StoredAccount), rowid);
   }
 }
 
@@ -335,6 +385,26 @@ CREATE TABLE IF NOT EXISTS daemon_channel_texts (
 );
 `;
 
+/**
+ * What was said last in the chats that several machines have, here and on the others. `node_id` is where it was said,
+ * empty when it was read from the chat service, and `is_here` whether a session here has it.
+ */
+const DAEMON_SHARED_CHATS_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_shared_chats (
+  id TEXT PRIMARY KEY,
+  place TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  read_from TEXT NOT NULL,
+  is_here INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_daemon_shared_chats_place ON daemon_shared_chats (place, sender, at);
+`;
+
 /** Every conversation of an outside program that a session has gone on in. One belongs to one session only. */
 const DAEMON_PROGRAM_CONVERSATIONS_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_program_conversations (
@@ -413,6 +483,8 @@ export function ensureTurnPipelineSchema(db: Database): void {
 
 export function ensureChannelSessionBindingsSchema(db: Database): void {
   db.exec(CHANNEL_SESSION_BINDINGS_DDL);
+  const columns = db.query<{ name: string }, []>('PRAGMA table_info(channel_session_bindings)').all();
+  if (!columns.some(({ name }) => name === 'sender_key')) db.exec('ALTER TABLE channel_session_bindings ADD COLUMN sender_key TEXT');
 }
 
 export function ensureRoomsSchema(db: Database): void {
@@ -745,7 +817,10 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'daemon_one_account_each_v9',
     checksumSource: DAEMON_ONE_ACCOUNT_EACH_SQL,
     up(db) {
+      // Of all accounts, before one takes the place of another.
+      const off = whereProgramsWereOff(db);
       keepNamedAccounts(db);
+      turnOffWhereProgramsWereOff(db, off);
       db.exec(DAEMON_ONE_ACCOUNT_EACH_SQL);
       goOnWithNamedAccounts(db);
       changeServersOfAccounts(db, (server) => ('profileId' in server ? [] : [server]));
@@ -773,6 +848,27 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: DAEMON_CHANNEL_TEXTS_DDL,
     up(db) {
       db.exec(DAEMON_CHANNEL_TEXTS_DDL);
+    },
+  },
+  {
+    version: 13,
+    name: 'daemon_channel_texts_of_backups_v13',
+    checksumSource: 'Texts to chats that came here in a backup are known by that.',
+    up(db) {
+      // The import has added it already when it found texts.
+      const columns = db.query<{ name: string }, []>('PRAGMA table_info(daemon_channel_texts)').all();
+      if (columns.some(({ name }) => name === 'from_backup')) return;
+      db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN from_backup INTEGER NOT NULL DEFAULT 0');
+    },
+  },
+  {
+    version: 14,
+    name: 'daemon_shared_chats_v14',
+    checksumSource: DAEMON_SHARED_CHATS_DDL,
+    up(db) {
+      db.exec(DAEMON_SHARED_CHATS_DDL);
+      // What was said before is looked up by the sender.
+      ensureChannelSessionBindingsSchema(db);
     },
   },
 ];

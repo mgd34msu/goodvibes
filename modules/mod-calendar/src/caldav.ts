@@ -6,11 +6,13 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readBoundedTextStrict,
+  requestUntilSilent,
   resolveSafeServiceDestination,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { createIcsTimeReader } from './ics-times.ts';
+import { asSyncError, refusedSync } from './sync-errors.ts';
 
 /**
  * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
@@ -28,11 +30,6 @@ export interface CaldavConfig {
   readonly fetchImpl?: typeof fetch | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
-}
-
-function combineCaldavSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([timeout, signal]) : timeout;
 }
 
 export interface CaldavCollection {
@@ -333,34 +330,24 @@ async function caldavRequest(
     readonly method: string;
     readonly headers: Record<string, string>;
     readonly body?: string | undefined;
-    readonly signal: AbortSignal;
   },
-  password?: string,
+  { password, signal: stop }: Pick<CaldavConfig, 'password' | 'signal'>,
 ): Promise<Response> {
+  const { method, headers, body } = init;
   try {
-    if (fetchImpl === fetch && dest.addresses.length > 0) {
-      const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-        method: init.method,
-        headers: init.headers,
-        ...(init.body !== undefined ? { body: init.body } : {}),
-        signal: init.signal,
-      });
+    return await requestUntilSilent('The CalDAV server', async (signal) => {
+      const request = { method, headers, ...(body !== undefined ? { body } : {}), signal };
+      if (fetchImpl !== fetch || dest.addresses.length === 0) return fetchImpl(dest.url.toString(), { ...request, redirect: 'error' });
+      const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, request);
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(`CalDAV redirect rejected (HTTP ${resp.status})`);
       }
       return resp;
-    }
-    return await fetchImpl(dest.url.toString(), {
-      method: init.method,
-      redirect: 'error',
-      headers: init.headers,
-      ...(init.body !== undefined ? { body: init.body } : {}),
-      signal: init.signal,
-    });
+    }, stop);
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
-    throw new Error(redactKnownValues(rawMsg, [password]));
+    throw asSyncError(err, redactKnownValues(rawMsg, [password]));
   }
 }
 
@@ -422,8 +409,7 @@ export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<Caldav
     method: 'PROPFIND',
     headers: authHeaders(cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
     body,
-    signal: combineCaldavSignal(15_000, cfg.signal),
-  }, cfg.password);
+  }, cfg);
   if (!resp.ok && resp.status !== 207) {
     await resp.body?.cancel().catch(() => {});
     throw new Error(`CalDAV PROPFIND failed: HTTP ${resp.status}`);
@@ -439,6 +425,37 @@ export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<Caldav
     out.push({ href: validated.pathname, displayName: extractXmlTag(block, 'displayname') || validated.pathname });
   }
   return out;
+}
+
+const CHECK_SIGN_IN = 'Connect this calendar again with the right address, user name and password.';
+
+/**
+ * What the server says about the state of the whole calendar: it is another one as soon as anything in it has changed.
+ * `null` when the server has no such thing, or does not answer the question.
+ */
+export async function caldavCalendarMark(cfg: CaldavConfig): Promise<string | null> {
+  const fetchImpl = cfg.fetchImpl ?? fetch;
+  const dest = await resolveCaldavDestination(cfg.baseUrl, fetchImpl, cfg.dnsLookupFn);
+  const resp = await caldavRequest(dest, fetchImpl, {
+    method: 'PROPFIND',
+    headers: authHeaders(cfg, { depth: '0', 'content-type': 'application/xml; charset=utf-8' }),
+    body: `<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+  <d:prop>
+    <d:sync-token/>
+    <cs:getctag/>
+  </d:prop>
+</d:propfind>`,
+  }, cfg);
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => {});
+    if (resp.status === 401) throw refusedSync('The CalDAV server', resp.status, CHECK_SIGN_IN);
+    return null;
+  }
+  const { text: xml, truncated } = await readBoundedTextStream(resp, 64 * 1024);
+  if (truncated) return null;
+  const marks = splitXmlResponses(xml).slice(0, 1).flatMap((block) => ['sync-token', 'getctag'].map((name) => extractXmlTag(block, name)?.trim() ?? ''));
+  return marks.some(Boolean) ? marks.join(' ') : null;
 }
 
 export interface CaldavListing {
@@ -461,11 +478,10 @@ async function sendCaldavReport(cfg: CaldavConfig, dest: ResolvedDestination, bo
     method: 'REPORT',
     headers: authHeaders(cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
     body,
-    signal: combineCaldavSignal(20_000, cfg.signal),
-  }, cfg.password);
+  }, cfg);
   if (!resp.ok && resp.status !== 207) {
     await resp.body?.cancel().catch(() => {});
-    throw new Error(`CalDAV REPORT failed: HTTP ${resp.status}`);
+    throw refusedSync('The CalDAV server', resp.status, CHECK_SIGN_IN);
   }
   const { text: xml, truncated } = await readBoundedTextStream(resp, maxBytes);
   if (truncated) return null;
@@ -684,8 +700,7 @@ export async function getCaldavEvent(
   const resp = await caldavRequest(dest, fetchImpl, {
     method: 'GET',
     headers: authHeaders(cfg, { accept: 'text/calendar, */*' }),
-    signal: combineCaldavSignal(15_000, cfg.signal),
-  }, cfg.password);
+  }, cfg);
   if (!resp.ok) {
     await resp.body?.cancel().catch(() => {});
     throw new CaldavHttpError(resp.status, `CalDAV GET failed: HTTP ${resp.status}`);
@@ -712,8 +727,7 @@ export async function putCaldavEvent(
     method: 'PUT',
     headers,
     body: icsBody,
-    signal: combineCaldavSignal(15_000, cfg.signal),
-  }, cfg.password);
+  }, cfg);
   const etag = sanitizeHttpHeaderValue(resp.headers.get('etag') ?? undefined);
   await resp.body?.cancel().catch(() => {});
   if (!resp.ok) {
@@ -733,8 +747,7 @@ export async function deleteCaldavEvent(
   const resp = await caldavRequest(dest, fetchImpl, {
     method: 'DELETE',
     headers: authHeaders(cfg, safeIfMatch ? { 'if-match': safeIfMatch } : {}),
-    signal: combineCaldavSignal(15_000, cfg.signal),
-  }, cfg.password);
+  }, cfg);
   await resp.body?.cancel().catch(() => {});
   if (!resp.ok && resp.status !== 404 && resp.status !== 410) {
     throw new Error(`CalDAV DELETE failed: HTTP ${resp.status}`);

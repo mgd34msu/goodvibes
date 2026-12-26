@@ -10,7 +10,7 @@ import { pythonEnvironment, quote } from './git-filters.ts';
 import { explainHookName } from './git-identity.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
-import { foldersOfPerson } from './session-folder.ts';
+import { foldersOfPerson, temporaryPath } from './session-folder.ts';
 import { runContained, unrefTimer } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
@@ -362,14 +362,13 @@ export class CommitHookRun extends HooksUnderWay {
     if (contained) {
       if (detectBubblewrapPath()) command = `${inTemp('/tmp')}\n${command}`;
     } else if (useSandbox) {
-      const onDisk = join(this.sessionFolder, 'tmp');
-      const temp = detectBubblewrapPath() ? '/tmp' : onDisk;
+      const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(this.sessionFolder);
       const wrapped = wrapContainedCommand(['/bin/sh', '-c', `${inTemp(temp)}\n${inSandbox}`, argv.at(-1)!], {
         cwd: worktree,
         useBubblewrap: true,
         boundary: 'host-allowed',
         extraRoBinds: outside,
-        privateTmpDir: onDisk,
+        privateTmpDir: join(this.sessionFolder, 'tmp'),
         sessionFolder: this.sessionFolder,
       });
       if (wrapped.release) this.releases.push(wrapped.release);

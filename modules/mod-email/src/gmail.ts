@@ -1,5 +1,6 @@
 import { readUtf8Or } from '@goodvibes/contracts';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import type { AccountRequest } from './api-attachments.ts';
 import { isBoundedJsonOversizeOrParseError, type EmailFolder } from './headers-and-attachments.ts';
 import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
 import { readMailContent, type MailContent, type MailPart } from './mail-content.ts';
@@ -264,30 +265,54 @@ export async function fetchGmailMail(
 
 const LIST_PAGE_SIZE = 500;
 
-/** The ids of the mails a list is about, the newest first, page by page. */
-export async function* gmailIdPages(
+/** The pages of a list that Gmail gives, one after the other. */
+async function* gmailPages<Page>(
   request: GmailRequest,
-  list: Readonly<Record<string, string>>,
-): AsyncGenerator<{ readonly ids: readonly string[]; readonly isLast: boolean }> {
+  of: 'messages' | 'drafts',
+  list: Readonly<Record<string, string>> = {},
+): AsyncGenerator<Page & { readonly nextPageToken?: string }> {
   const seenPageTokens = new Set<string>();
   let pageToken: string | undefined;
   for (;;) {
-    const resp = await request(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${new URLSearchParams({
+    const resp = await request(`https://gmail.googleapis.com/gmail/v1/users/me/${of}?${new URLSearchParams({
       maxResults: String(LIST_PAGE_SIZE), ...list, ...(pageToken ? { pageToken } : {}),
     })}`);
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Gmail message list failed: HTTP ${resp.status}`);
     }
-    const data = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail list')) as {
-      messages?: Array<{ id?: string }>;
-      nextPageToken?: string;
-    };
-    pageToken = data.nextPageToken;
-    yield { ids: (data.messages ?? []).flatMap(({ id }) => id ?? []), isLast: !pageToken };
+    const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail list')) as Page & { readonly nextPageToken?: string };
+    pageToken = page.nextPageToken;
+    yield page;
     if (!pageToken) return;
     if (seenPageTokens.has(pageToken)) throw new Error('Gmail sent the same page of its message list twice');
     seenPageTokens.add(pageToken);
+  }
+}
+
+/** The ids of the mails a list is about, the newest first, page by page. */
+export async function* gmailIdPages(
+  request: GmailRequest,
+  list: Readonly<Record<string, string>>,
+): AsyncGenerator<{ readonly ids: readonly string[]; readonly isLast: boolean }> {
+  for await (const { messages, nextPageToken } of gmailPages<{ messages?: Array<{ id?: string }> }>(request, 'messages', list)) {
+    yield { ids: (messages ?? []).flatMap(({ id }) => id ?? []), isLast: !nextPageToken };
+  }
+}
+
+/**
+ * Deletes a draft in Gmail, which names it by another id than the mail that is in it. When it isn't there any more, or
+ * was changed there and so holds another mail, nothing happens.
+ */
+export async function deleteGmailDraft(request: AccountRequest, isItsMail: (gmailId: string) => boolean, signal: AbortSignal): Promise<void> {
+  const pages = gmailPages<{ drafts?: Array<{ id?: string; message?: { id?: string } }> }>((url) => request(url, signal), 'drafts');
+  for await (const { drafts } of pages) {
+    const id = drafts?.find(({ message }) => message?.id && isItsMail(message.id))?.id;
+    if (!id) continue;
+    const resp = await request(buildContainedUrl('https://gmail.googleapis.com/gmail/v1/users/me/drafts/', id, '', 'Gmail draft id'), signal, 'DELETE');
+    await resp.body?.cancel().catch(() => {});
+    if (!resp.ok && resp.status !== 404) throw new Error(`Gmail did not delete the draft: HTTP ${resp.status}`);
+    return;
   }
 }
 

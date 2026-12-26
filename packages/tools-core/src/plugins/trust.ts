@@ -15,6 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, posix, relative, resolve, sep } from 'node:path';
+import { fileSizeText } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   ALL_PLUGIN_CAPABILITIES,
@@ -147,6 +148,9 @@ export function checkMinRuntimeVersion(
   return { ok: true };
 }
 
+const fileTooLarge = (file: string, maxBytes: number): Error =>
+  new Error(`The file "${file}" is too large: at most ${fileSizeText(maxBytes)} are allowed.`);
+
 export function readRegularFileNoFollow(filePath: string, maxBytes?: number): Buffer {
   const lst = lstatSync(filePath);
   if (lst.isSymbolicLink()) {
@@ -155,9 +159,7 @@ export function readRegularFileNoFollow(filePath: string, maxBytes?: number): Bu
   if (!lst.isFile()) {
     throw new Error(`Refused non-regular file: "${filePath}"`);
   }
-  if (maxBytes !== undefined && lst.size > maxBytes) {
-    throw new Error(`File exceeded ${maxBytes} byte limit: "${filePath}"`);
-  }
+  if (maxBytes !== undefined && lst.size > maxBytes) throw fileTooLarge(filePath, maxBytes);
   const flags =
     fsConstants.O_RDONLY
     | (fsConstants.O_NOFOLLOW ?? 0)
@@ -168,12 +170,10 @@ export function readRegularFileNoFollow(filePath: string, maxBytes?: number): Bu
     if (!fst.isFile()) {
       throw new Error(`Refused non-regular file: "${filePath}"`);
     }
-    if (maxBytes !== undefined && fst.size > maxBytes) {
-      throw new Error(`File exceeded ${maxBytes} byte limit: "${filePath}"`);
-    }
     if (maxBytes === undefined) {
       return readFileSync(fd);
     }
+    if (fst.size > maxBytes) throw fileTooLarge(filePath, maxBytes);
     const chunks: Buffer[] = [];
     let total = 0;
     const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, maxBytes + 1)));
@@ -181,9 +181,7 @@ export function readRegularFileNoFollow(filePath: string, maxBytes?: number): Bu
       const n = readSync(fd, buf, 0, buf.byteLength, null);
       if (n <= 0) break;
       total += n;
-      if (total > maxBytes) {
-        throw new Error(`File exceeded ${maxBytes} byte limit: "${filePath}"`);
-      }
+      if (total > maxBytes) throw fileTooLarge(filePath, maxBytes);
       chunks.push(Buffer.from(buf.subarray(0, n)));
     }
     return Buffer.concat(chunks, total);
@@ -393,22 +391,31 @@ export interface PluginDirectorySnapshot {
 }
 
 export interface CapturedPluginDirectorySnapshot extends PluginDirectorySnapshot {
+  /** The files that were kept in memory. `readSnapshotFile` gives the others too. */
   readonly fileContents: Readonly<Record<string, Buffer>>;
+  /** All files of the folder together. */
+  readonly totalBytes: number;
 }
+
+/** What a plugin, skill or pack may come to, all its files together: when it is built, checked, installed and loaded. */
+export const MAX_PLUGIN_BYTES = 64 * 1024 * 1024;
 
 const DEFAULT_MAX_CAPTURE_FILE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CAPTURE_TOTAL_BYTES = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_ENTRIES = 10_000;
-const MAX_SNAPSHOT_FILE_BYTES = 16 * 1024 * 1024;
-const MAX_SNAPSHOT_TOTAL_BYTES = 64 * 1024 * 1024;
 const SNAPSHOT_STREAM_CHUNK_BYTES = 64 * 1024;
+
+/** What a plugin's files come to with `relPosix` is more than it may be. */
+export function pluginTooLarge(relPosix: string, bytes: number): Error {
+  return new Error(`Too large: with "${relPosix}" the files come to ${(bytes / 1024 / 1024).toFixed(1)} MB, and at most ${MAX_PLUGIN_BYTES / 1024 / 1024} MB are allowed.`);
+}
 
 function hashAndMaybeCaptureRegularFileNoFollow(
   filePath: string,
   relPosix: string,
   opts: {
-    readonly maxFileBytes: number;
-    readonly remainingTotalBytes: number;
+    /** What the files before it come to. */
+    readonly otherBytes: number;
     readonly capture?: {
       readonly maxFileBytes: number;
       readonly remainingTotalBytes: number;
@@ -423,12 +430,7 @@ function hashAndMaybeCaptureRegularFileNoFollow(
   if (!lst.isFile()) {
     throw new Error(`Refused non-regular file: "${filePath}"`);
   }
-  if (lst.size > opts.maxFileBytes) {
-    throw new Error(`Plugin file "${relPosix}" exceeded ${opts.maxFileBytes} byte snapshot limit.`);
-  }
-  if (lst.size > opts.remainingTotalBytes) {
-    throw new Error(`Plugin directory exceeded ${MAX_SNAPSHOT_TOTAL_BYTES} byte total snapshot limit.`);
-  }
+  if (opts.otherBytes + lst.size > MAX_PLUGIN_BYTES) throw pluginTooLarge(relPosix, opts.otherBytes + lst.size);
   const flags =
     fsConstants.O_RDONLY
     | (fsConstants.O_NOFOLLOW ?? 0)
@@ -438,12 +440,6 @@ function hashAndMaybeCaptureRegularFileNoFollow(
     const fst = fstatSync(fd);
     if (!fst.isFile()) {
       throw new Error(`Refused non-regular file: "${filePath}"`);
-    }
-    if (fst.size > opts.maxFileBytes) {
-      throw new Error(`Plugin file "${relPosix}" exceeded ${opts.maxFileBytes} byte snapshot limit.`);
-    }
-    if (fst.size > opts.remainingTotalBytes) {
-      throw new Error(`Plugin directory exceeded ${MAX_SNAPSHOT_TOTAL_BYTES} byte total snapshot limit.`);
     }
 
     const captureCfg = opts.capture;
@@ -466,12 +462,7 @@ function hashAndMaybeCaptureRegularFileNoFollow(
       const n = readSync(fd, chunkBuf, 0, chunkBuf.byteLength, null);
       if (n <= 0) break;
       totalRead += n;
-      if (totalRead > opts.maxFileBytes) {
-        throw new Error(`Plugin file "${relPosix}" exceeded ${opts.maxFileBytes} byte snapshot limit.`);
-      }
-      if (totalRead > opts.remainingTotalBytes) {
-        throw new Error(`Plugin directory exceeded ${MAX_SNAPSHOT_TOTAL_BYTES} byte total snapshot limit.`);
-      }
+      if (opts.otherBytes + totalRead > MAX_PLUGIN_BYTES) throw pluginTooLarge(relPosix, opts.otherBytes + totalRead);
       const slice = chunkBuf.subarray(0, n);
       hash.update(slice);
       if (shouldBuffer) {
@@ -546,10 +537,8 @@ function walkPluginDirectorySnapshot(
       const relPosix = relative(rootReal, absPath).split(sep).join('/');
       if (relPosix === '.bundle-grant.json') continue;
       const shouldHashCode = relPosix !== 'manifest.json';
-      const remainingTotalBytes = Math.max(0, MAX_SNAPSHOT_TOTAL_BYTES - totalWalkedBytes);
       const streamed = hashAndMaybeCaptureRegularFileNoFollow(absPath, relPosix, {
-        maxFileBytes: MAX_SNAPSHOT_FILE_BYTES,
-        remainingTotalBytes,
+        otherBytes: totalWalkedBytes,
         ...(capture
           ? {
               capture: {
@@ -588,7 +577,51 @@ function walkPluginDirectorySnapshot(
     aggregateDigest: `sha256:${agg.digest('hex')}`,
     ...(manifestDigest !== undefined ? { manifestDigest } : {}),
     fileContents,
+    totalBytes: totalWalkedBytes,
   };
+}
+
+function snapshotDigest(snapshot: PluginDirectorySnapshot, relPosix: string): string | undefined {
+  if (relPosix === 'manifest.json') return snapshot.manifestDigest;
+  return Object.hasOwn(snapshot.files, relPosix) ? snapshot.files[relPosix] : undefined;
+}
+
+export function hasSnapshotFile(snapshot: PluginDirectorySnapshot, relPosix: string): boolean {
+  return snapshotDigest(snapshot, relPosix) !== undefined;
+}
+
+/**
+ * A file as the snapshot found it, or `undefined` if it has none of that name. One that isn't in memory is read now, and
+ * must still be the same.
+ */
+export function readSnapshotFile(
+  snapshot: CapturedPluginDirectorySnapshot,
+  relPosix: string,
+  maxBytes: number = MAX_PLUGIN_BYTES,
+): Buffer | undefined {
+  const refuseSize = (size: number): void => {
+    if (size > maxBytes) throw fileTooLarge(relPosix, maxBytes);
+  };
+  const held = Object.hasOwn(snapshot.fileContents, relPosix) ? snapshot.fileContents[relPosix] : undefined;
+  if (held) {
+    refuseSize(held.byteLength);
+    return held;
+  }
+  const digest = snapshotDigest(snapshot, relPosix);
+  if (digest === undefined) return undefined;
+  const path = join(snapshot.rootRealpath, ...relPosix.split('/'));
+  let bytes: Buffer | undefined;
+  try {
+    refuseSize(lstatSync(path).size);
+    bytes = readRegularFileNoFollow(path, maxBytes);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+  }
+  if (!bytes || digest !== `sha256:${createHash('sha256').update(bytes).digest('hex')}`) {
+    throw new Error(`The plugin's file "${relPosix}" was changed while the plugin was being loaded.`);
+  }
+  return bytes;
 }
 
 /**

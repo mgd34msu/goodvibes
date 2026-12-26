@@ -12,6 +12,7 @@ import {
 } from './programs.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { MessagePartSchema } from './transcript.ts';
+import { COST_KINDS } from './usage.ts';
 
 // ---------------------------------------------------------------------------
 // Core Enumerations
@@ -176,7 +177,7 @@ export const AttachmentRecordSchema = z.object({
   /** `dataBase64` was too large to come along, see `STREAM_FILES_CHARS`. `session.file` has it. */
   dataLeftOut: z.boolean().optional(),
 });
-export type AttachmentRecord= z.infer<typeof AttachmentRecordSchema>;
+export type AttachmentRecord = z.infer<typeof AttachmentRecordSchema>;
 
 export const TurnUsageSchema = z.object({
   inputTokens: z.number().int().nonnegative(),
@@ -184,6 +185,7 @@ export const TurnUsageSchema = z.object({
   cacheReadTokens: z.number().int().nonnegative().optional(),
   cacheWriteTokens: z.number().int().nonnegative().optional(),
   costUsd: z.number().nonnegative().optional(),
+  costIs: z.enum(COST_KINDS).optional(),
   model: z.string().optional(),
 });
 export type TurnUsage = z.infer<typeof TurnUsageSchema>;
@@ -348,7 +350,7 @@ export const ToolActivitySummarySchema = z.object({
   /** The page its MCP server has for it; `mcp.apps.ofCall` says what to tell that page. */
   page: z.object({ server: z.string(), uri: z.string() }).optional(),
 });
-export type ToolActivitySummary= z.infer<typeof ToolActivitySummarySchema>;
+export type ToolActivitySummary = z.infer<typeof ToolActivitySummarySchema>;
 
 export const OwnTurnReasonSchema = z.object({
   isHeld: z.boolean(),
@@ -401,6 +403,7 @@ export const AgentRunRecordSchema = z.object({
   /** With those of the agents it started. */
   tools: z.number().int().nonnegative(),
   costUsd: z.number().nonnegative().optional(),
+  costIs: z.enum(COST_KINDS).optional(),
   startedAt: z.number().int(),
   finishedAt: z.number().int().optional(),
   /** Its work, when that was asked for. */

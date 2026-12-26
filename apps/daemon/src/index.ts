@@ -7,7 +7,8 @@ if (['--version', '-v', '-V', 'version'].includes(process.argv[2] ?? '')) {
   process.exit(0);
 }
 
+const { endProgram } = await import('@goodvibes/sandbox/program-end');
 const { cleanLogOutput } = await import('@goodvibes/redaction');
-cleanLogOutput();
+cleanLogOutput(endProgram);
 const { runDaemonCli } = await import('./daemon-cli.ts');
 await runDaemonCli();

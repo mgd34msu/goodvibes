@@ -257,7 +257,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
           stateLabel: 'populated+confirm+notice',
           build: (cols, rows) => buildMcpWorkspaceModal({
             mode: 'browse',
-            servers: Array.from({ length: 12 }, (_, i) => ({ id: `srv-日本語-${i}`, transport: 'stdio', scope: 'project', status: i % 2 === 0 ? 'connected' : 'error', toolCount: i * 3, target: `node srv-${i}.js` })),
+            servers: Array.from({ length: 12 }, (_, i) => ({ id: `srv-日本語-${i}`, transport: 'stdio', scope: 'project', status: i % 2 === 0 ? 'connected' : 'offline', toolCount: i * 3, target: `node srv-${i}.js` })),
             query: '日本語',
             selectedIndex: 0,
             confirmRemoveId: 'srv-日本語-0',

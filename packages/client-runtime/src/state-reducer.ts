@@ -133,6 +133,8 @@ export interface ClientRuntimeState {
   /** When a session last changed to another branch of its tree. What was loaded before that is not what it shows now. */
   readonly switchedAtCursorBySession?: Readonly<Record<string, number>> | undefined;
   readonly messageCursorById?: Readonly<Record<string, number>> | undefined;
+  /** Up to which event a session was loaded that was newer than the last one that had come. Those still to come change it no more. */
+  readonly loadedUpToBySession?: Readonly<Record<string, number>> | undefined;
   readonly needsResync?: boolean | undefined;
   readonly resyncSessionIds?: readonly string[] | undefined;
   /** Monotonic counter incremented whenever a snapshot replaces state after a gap. */
@@ -426,12 +428,14 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     rewindBySession: _prevRewind,
     deletedAtCursorBySession: _prevDeleted,
     messageCursorById: _prevMsgCursors,
+    loadedUpToBySession: prevLoadedUpTo,
     needsResync: _prevNeedsResync,
     resyncSessionIds: _prevResyncSessions,
     ...baseState
   } = state;
   return {
     ...baseState,
+    ...(prevLoadedUpTo && !clearDetailCaches ? { loadedUpToBySession: prevLoadedUpTo } : {}),
     cursor: nextCursor,
     resyncEpoch: nextResyncEpoch,
     serviceId: snap.serviceId,
@@ -660,7 +664,38 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     thinkingByMessage: thinkingByMessage ?? state.thinkingByMessage,
     lastUsageBySession,
     ...(nextMessageCursorById ? { messageCursorById: nextMessageCursorById } : {}),
+    ...(detail.cursor > state.cursor
+      ? { loadedUpToBySession: setOwnRecordEntry(state.loadedUpToBySession, sid, detail.cursor) }
+      : hasOwn(state.loadedUpToBySession, sid)
+        ? { loadedUpToBySession: deleteOwnRecordEntry(state.loadedUpToBySession!, sid) }
+        : {}),
     ...resyncPatch,
+  };
+}
+
+/** `next` with a session as it was loaded before: that is newer than the event that has led to `next`. */
+function withLoadedSession(next: ClientRuntimeState, loaded: ClientRuntimeState, sessionId: string): ClientRuntimeState {
+  const kept = <V>(now: Readonly<Record<string, V>> | undefined, before: Readonly<Record<string, V>> | undefined): Readonly<Record<string, V>> => {
+    if (now === before) return now ?? {};
+    const entry = getOwn(before, sessionId);
+    return entry === undefined ? deleteOwnRecordEntry(now ?? {}, sessionId) : setOwnRecordEntry(now, sessionId, entry);
+  };
+  const session = loaded.sessions.find(({ id }) => id === sessionId);
+  return {
+    ...next,
+    sessions: session ? putSession(next.sessions, session) : next.sessions,
+    messagesBySession: kept(next.messagesBySession, loaded.messagesBySession),
+    olderMessagesBySession: kept(next.olderMessagesBySession, loaded.olderMessagesBySession),
+    queuedBySession: kept(next.queuedBySession, loaded.queuedBySession),
+    checkpointsBySession: kept(next.checkpointsBySession, loaded.checkpointsBySession),
+    agentRunsBySession: kept(next.agentRunsBySession, loaded.agentRunsBySession),
+    notesBySession: kept(next.notesBySession, loaded.notesBySession),
+    suggestionBySession: kept(next.suggestionBySession, loaded.suggestionBySession),
+    activityBySession: kept(next.activityBySession, loaded.activityBySession),
+    lastUsageBySession: kept(next.lastUsageBySession, loaded.lastUsageBySession),
+    thinkingByMessage: loaded.thinkingByMessage,
+    needsResync: loaded.needsResync,
+    resyncSessionIds: loaded.resyncSessionIds,
   };
 }
 
@@ -881,7 +916,8 @@ export function applyEnvelope(
   }
   if (seq <= state.cursor) return state;
   const next = applySessionEvent(state, env.event, false, seq, eventTs, options);
-  return { ...next, cursor: seq };
+  const loadedUpTo = env.sessionId === undefined ? undefined : getOwn(state.loadedUpToBySession, env.sessionId);
+  return { ...(loadedUpTo !== undefined && seq <= loadedUpTo ? withLoadedSession(next, state, env.sessionId!) : next), cursor: seq };
 }
 
 export function applySessionEvent(

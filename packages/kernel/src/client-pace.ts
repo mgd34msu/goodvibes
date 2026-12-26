@@ -1,0 +1,114 @@
+/**
+ * Keeps the service from sending to a client faster than the client reads, so that little waits on its line and something
+ * small still gets there soon. It goes by what the client tells about how much it has read (`ReadReports`).
+ */
+
+/** What may be on its way is what the client reads in this time. */
+const UNREAD_SECONDS = 2;
+/** What is large goes in pieces that take the client about this long each: it sees that the line is alive, however slow it is. */
+const PIECE_SECONDS = 0.5;
+const LEAST_PIECE_BYTES = 4 * 1024;
+/** Until it is known how fast the client reads. */
+const FIRST_PIECE_BYTES = 8 * 1024;
+/** One report can come late or together with another one. */
+const MOST_GROWTH = 4;
+
+/**
+ * A client that has taken nothing at all for so long, while something waits for it, is gone without a word: its computer
+ * sleeps, or the network has ended. However slow a line is, something gets through in that time.
+ */
+export const GONE_AFTER_MS = 120_000;
+
+/** For a client that tells within a moment what it has read. */
+export const TOLD_SOON: UnreadBytes = {
+  /** About what a new connection carries at once anyway. The first report comes right after it. */
+  first: 16 * 1024,
+  least: 16 * 1024,
+  most: 4 * 1024 * 1024,
+};
+
+/** How many bytes may be on their way to a client at once. */
+export interface UnreadBytes {
+  /** Until it is known how fast it reads. */
+  readonly first: number;
+  readonly least: number;
+  readonly most: number;
+}
+
+interface FrameUnderWay {
+  /** The charges of all frames up to this one. */
+  readonly total: number;
+  readonly bytes: number;
+  readonly sentAtMs: number;
+}
+
+export class ClientPace {
+  private sentTotal = 0;
+  private readTotal = 0;
+  private readonly underWay: FrameUnderWay[] = [];
+  private lastReportAtMs = 0;
+  private piece = FIRST_PIECE_BYTES;
+  private maxUnread: number;
+  /** Whether something had to wait for the client since its last report. Otherwise a small pace only says that little was sent. */
+  private hadToWait = false;
+
+  constructor(private limits: UnreadBytes) {
+    this.maxUnread = limits.first;
+  }
+
+  /** Begins again with other limits. */
+  setLimits(limits: UnreadBytes): void {
+    this.limits = limits;
+    this.maxUnread = limits.first;
+  }
+
+  /** How many bytes go into one piece of what is larger. */
+  get pieceBytes(): number {
+    return Math.floor(this.piece);
+  }
+
+  /** How many bytes may be on their way. */
+  get unreadBytes(): number {
+    return this.maxUnread;
+  }
+
+  /** @param charge as how much the frame counts for the client; `isTimed` when the client will tell of it */
+  sent(bytes: number, charge = bytes, isTimed = true): void {
+    this.sentTotal += charge;
+    if (isTimed) this.underWay.push({ total: this.sentTotal, bytes, sentAtMs: performance.now() });
+  }
+
+  /** For how long the client has read nothing of what is on its way. Undefined when nothing is. */
+  get silentMs(): number | undefined {
+    const [first] = this.underWay;
+    return first && performance.now() - Math.max(this.lastReportAtMs, first.sentAtMs);
+  }
+
+  /** Whether the client has to read first. */
+  isFull(most = Infinity): boolean {
+    const isFull = this.sentTotal - this.readTotal >= Math.min(this.maxUnread, most);
+    if (isFull) this.hadToWait = true;
+    return isFull;
+  }
+
+  clientHasRead(total: number): void {
+    if (total <= this.readTotal || total > this.sentTotal) return;
+    const now = performance.now();
+    const seconds = Math.max(1, now - Math.max(this.lastReportAtMs, this.underWay[0]?.sentAtMs ?? now)) / 1000;
+    let bytes = 0;
+    let count = 0;
+    for (; count < this.underWay.length && this.underWay[count]!.total <= total; count += 1) bytes += this.underWay[count]!.bytes;
+    this.underWay.splice(0, count);
+    const adjusted = (known: number, amount: number, forSeconds: number, least: number, most: number): number => {
+      const grown = (bytes / seconds) * forSeconds;
+      if (grown > known) return Math.min(grown, most);
+      return this.hadToWait ? Math.max(Math.min((amount / seconds) * forSeconds, known), least) : known;
+    };
+    this.piece = adjusted(this.piece, bytes, PIECE_SECONDS, LEAST_PIECE_BYTES, this.piece * MOST_GROWTH);
+    // Small frames can count for more than they are, which says nothing about how fast the line is: so it doesn't grow by that
+    this.maxUnread = adjusted(this.maxUnread, total - this.readTotal, UNREAD_SECONDS, this.limits.least, this.limits.most);
+    this.readTotal = total;
+    this.lastReportAtMs = now;
+    this.hadToWait = false;
+  }
+}

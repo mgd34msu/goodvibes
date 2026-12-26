@@ -8,7 +8,7 @@ import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/
 import { acquireHomeSingleWriterLock, HomeLockBusyError, waitsForRoom, type HeldHomeLock } from '@goodvibes/kernel';
 import { isDiskFull, removeTree, removeTreeSync, SILENCE_MS, STUCK_AFTER_MS, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
 import { BootRollbackCoordinator, failedAgain, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
-import { holdUntil } from './hold-until.ts';
+import { holdUntil, REST_AFTER_TRY } from './hold-until.ts';
 import { whatIsKept } from './kept-database.ts';
 import {
   byHand,
@@ -38,8 +38,6 @@ const WEB_APP = join('apps', 'web', 'dist');
 /** Where Bun keeps each package, whole. */
 const PACKAGES = join('node_modules', '.bun');
 const LOCK_LOOK_MS = 100;
-/** After a try that found no room on the disk, the next one comes after so many times as long as that has taken. */
-const REST_AFTER_TRY = 10;
 
 function named(files: readonly string[]): string {
   const rest = files.length - MAX_NAMED_FILES;

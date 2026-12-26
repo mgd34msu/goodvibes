@@ -77,6 +77,17 @@ const MOD_WORKFLOWS_V3_PROJECT_CHECKSUM = `
   ${UNFINISHED_RUN_PROJECTS_SQL}
 `;
 
+/**
+ * Whether the call of a run is still open. Up to version 4.4.0 it was over as soon as the run waited for an answer, so
+ * nobody waits for those.
+ */
+const MOD_WORKFLOWS_V4_AWAITED_SQL = `
+  ALTER TABLE mod_workflow_runs ADD COLUMN awaited INTEGER NOT NULL DEFAULT 0;
+  UPDATE mod_workflow_runs SET awaited = 1
+  WHERE status IN ('running', 'interrupted') AND (parent_run_id IS NOT NULL OR caller_session_id IS NOT NULL);
+  CREATE INDEX IF NOT EXISTS idx_workflow_runs_awaited ON mod_workflow_runs(caller_session_id) WHERE awaited = 1;
+`;
+
 export const MOD_WORKFLOWS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -125,6 +136,14 @@ export const MOD_WORKFLOWS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       );
       if (known.has('projects')) db.exec(ONLY_PROJECT_SQL);
       if (known.has('sessions') && known.has('daemon_workflow_run_sessions')) db.exec(UNFINISHED_RUN_PROJECTS_SQL);
+    },
+  },
+  {
+    version: 4,
+    name: 'mod_workflows_v4_awaited',
+    checksumSource: MOD_WORKFLOWS_V4_AWAITED_SQL,
+    up(db: Database): void {
+      runStatements(db, MOD_WORKFLOWS_V4_AWAITED_SQL);
     },
   },
 ];

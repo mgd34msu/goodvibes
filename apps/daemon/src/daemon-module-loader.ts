@@ -885,7 +885,7 @@ export function populateOptInCatalog(deps: {
         }
       }
       if (live.peerLinksStore) {
-        for (const link of live.peerLinksStore.listLinks(500, { includeRevoked: false })) {
+        for (const link of live.peerLinksStore.listLinks({ includeRevoked: false })) {
           if (!link.enabled || link.revokedAt !== undefined) continue;
           if (seenUrls.has(link.url)) continue;
           seenUrls.add(link.url);

@@ -208,7 +208,7 @@ export class JobsElsewhere {
     const { daemon, leases } = this;
     leases.extendLeases(AFTER_AWAY_MS);
     for (const { context } of this.steps.values()) context.onWaiting?.(undefined);
-    for (const lease of [...leases.listLeases({ status: 'active', limit: 500 }), ...leases.listLeases({ status: 'paused', limit: 500 })]) {
+    for (const lease of [...leases.listLeases({ status: 'active' }), ...leases.listLeases({ status: 'paused' })]) {
       if (lease.ownerNodeId !== this.me || lease.sessionId.startsWith('workflow:') || this.agents.has(lease.jobId)) continue;
       const session = daemon.sink.getSession(lease.sessionId);
       if (!session || session.status === 'closed') {

@@ -3546,7 +3546,7 @@ export function createChannelsModule(
           target: z.string().trim().min(1).max(2_048).optional(),
           enabled: z.boolean().optional(),
           projectId: z.string().trim().max(128).nullable().optional(),
-          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).nullable().optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).nullable().optional(),
           quarantineNonOwner: z.boolean().optional(),
         }),
         handler: async (p) => {
@@ -3613,7 +3613,7 @@ export function createChannelsModule(
           channelId: z.string().min(1),
           sessionId: z.string().trim().min(1).optional(),
           quarantineNonOwner: z.boolean().optional(),
-          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).optional(),
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
@@ -3715,7 +3715,7 @@ export function createChannelsModule(
           sessionId: z.string().trim().min(1).optional(),
           intervalMs: z.number().int().min(1000).max(300000).optional(),
           quarantineNonOwner: z.boolean().optional(),
-          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).optional(),
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
@@ -3791,7 +3791,7 @@ export function createChannelsModule(
         inputSchema: z.object({
           channelId: z.string().min(1),
           sessionId: z.string().trim().min(1).optional(),
-          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).optional(),
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);
@@ -3816,7 +3816,7 @@ export function createChannelsModule(
         inputSchema: z.object({
           channelId: z.string().min(1),
           sessionId: z.string().trim().min(1).optional(),
-          allowedSenderIds: z.array(z.string().trim().min(1)).max(200).optional(),
+          allowedSenderIds: z.array(z.string().trim().min(1)).optional(),
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession(p.sessionId);

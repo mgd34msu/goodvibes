@@ -10,7 +10,6 @@ export const MAX_SHARE_LINK_TTL_MS = 30 * 24 * 60 * 60_000; // 30 days
 export const DEFAULT_SHARE_LINK_TTL_MS = 24 * 60 * 60_000; // 24 hours
 export const MIN_SHARE_LINK_TTL_MS = 60_000; // 1 minute
 export const MAX_SHARE_LINK_USES = 10_000;
-export const MAX_ACTIVE_SHARE_LINKS = 1_000;
 
 const SCRYPT_N = 16_384;
 const SCRYPT_R = 8;
@@ -253,13 +252,6 @@ export class ShareLinkStore {
         }
         passcodeHash = hashPasscodeScrypt(trimmedPasscode);
       }
-    }
-
-    const activeCount = this.db.query<{ count: number }, [number]>(
-      'SELECT COUNT(*) AS count FROM mod_share_links WHERE revoked_at IS NULL AND expires_at > ?',
-    ).get(now)?.count ?? 0;
-    if (activeCount >= MAX_ACTIVE_SHARE_LINKS) {
-      throw new Error(`There are ${MAX_ACTIVE_SHARE_LINKS.toLocaleString('en-US')} links already. End some you no longer need first.`);
     }
 
     const id = `share_${randomUUID().slice(0, 12)}`;

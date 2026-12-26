@@ -7,6 +7,7 @@ import {
   formatRouteTierBadge,
   HostNotPairedError,
   keyForAddress,
+  removedBy,
   saveTypedHost,
   takeBackPairing,
   typedHostOf,
@@ -38,6 +39,8 @@ export interface HostNote {
   readonly text: string;
   readonly host: SavedHost;
   readonly helps?: 'going' | 'pairing' | undefined;
+  /** It says why the window has come to where it is now. */
+  readonly isOfMove?: boolean | undefined;
 }
 
 export interface HostForm {
@@ -163,6 +166,21 @@ export async function removeHost(host: SavedHost): Promise<void> {
   takeHosts(await invokeTauri<StoredHosts>('remove_desktop_host', { hostId: host.id }));
   forgetSealed(nameOfKey(host));
   if (key) await takeBackPairing(host, key);
+}
+
+/**
+ * A host has removed this computer. The key to it goes, unless another window has paired with it again. The host stays in
+ * the list, to be paired with again.
+ * @param isLeft the window was on it and has gone to this computer
+ */
+export async function forgetRemovedHost(envId: string, token: string | undefined, isLeft: boolean): Promise<void> {
+  const host = view.hosts.find(({ id }) => id === hostOfEnvironment(envId));
+  if (!host) return;
+  if ((await readKey(host).catch(() => undefined))?.token === token) forgetSealed(nameOfKey(host));
+  // The form for a new code says it too
+  if (view.form) return;
+  const where = isLeft ? 'This window is on this computer now.' : whereWindowIs();
+  showHosts({ note: { text: `${removedBy(host)} ${where}`, host, helps: 'pairing', isOfMove: isLeft } });
 }
 
 export const accessOf = async (host: SavedHost) => accessWith(host, await readKey(host));

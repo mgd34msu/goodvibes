@@ -1,13 +1,12 @@
 /** What was typed into mails that are neither sent nor discarded yet, as the browser keeps it. */
 import type { UnsentMail } from '@goodvibes/client-runtime';
-import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
-
-const PREFIX = 'gv_unsent_mail:';
+import { MAILS } from './kept-names.ts';
+import { alsoForgotten, safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 
 /** For browsers that store nothing: what is typed then stays as long as the page. */
 const kept = new Map<string, UnsentMail>();
 
-const storageKey = (hostId: string, id: string): string => `${PREFIX}${hostId}:${id}`;
+const storageKey = (hostId: string, id: string): string => `${MAILS}${hostId}:${id}`;
 
 function parse(stored: string | null): UnsentMail | undefined {
   if (!stored) return undefined;
@@ -42,12 +41,6 @@ export function forgetUnsentMail(hostId: string, id: string): void {
   safeRemoveLocalStorage(key);
 }
 
-/** For a sign-out. */
-export function forgetAllUnsentMails(): void {
-  kept.clear();
-  try {
-    for (const key of Object.keys(window.localStorage)) if (key.startsWith(PREFIX)) safeRemoveLocalStorage(key);
-  } catch {
-    // No storage, so nothing is kept in it.
-  }
-}
+alsoForgotten((isForgotten) => {
+  for (const key of kept.keys()) if (isForgotten(key)) kept.delete(key);
+});

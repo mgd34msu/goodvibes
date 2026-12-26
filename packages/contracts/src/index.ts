@@ -45,6 +45,7 @@ export * from './changing-lists.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
+export * from './device-removed.ts';
 export * from './error-answers.ts';
 export * from './failed-modules.ts';
 export * from './forge-repositories.ts';

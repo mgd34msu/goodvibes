@@ -57,10 +57,11 @@ export function noteAnswers(records: readonly EnvironmentPoolRecord[]): void {
 
 export const hasAnswered = (environmentId: string): boolean => answerOf(environmentId) !== undefined;
 
-/** For a sign-out. */
-export function forgetAnswers(): void {
-  answered = {};
-  safeRemoveLocalStorage(SERVICES_KEY);
+/** Of one connection, whose computer has removed this device, or of all of them for a sign-out. */
+export function forgetAnswers(environmentId?: string): void {
+  answered = environmentId === undefined ? {} : Object.fromEntries(Object.entries(readAnswered()).filter(([id]) => id !== environmentId));
+  if (Object.keys(answered).length > 0) safeSetLocalStorage(SERVICES_KEY, JSON.stringify(answered));
+  else safeRemoveLocalStorage(SERVICES_KEY);
 }
 
 const isRelay = ({ routes }: EnvironmentPoolRecord): boolean => routes[0]?.kind === 'relay';

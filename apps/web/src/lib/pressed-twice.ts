@@ -9,7 +9,7 @@ import { controlOf } from './click-place.ts';
 import { changeNumber, isSecondClick, pressNumber } from './one-press.ts';
 
 /** Is told what GoodVibes refused of what a press asked for. */
-type OnRefused = (params: unknown, err: unknown) => void;
+type OnRefused = (client: object, params: unknown, err: unknown) => void;
 let noteEntry: (() => OnRefused | undefined) | undefined;
 /** Has `note` look at what is typed on the page at every press that asks GoodVibes for something. */
 export function watchEntries(note: () => OnRefused | undefined): void {
@@ -89,7 +89,7 @@ export function askOnce<T>(client: object, method: string, params: unknown, ask:
   const asked: Asked = { client, method, params, press, button, changes, onRefused, answer: ask(), next: [], isAnswered: false, isShared: false };
   asked.answer.then(() => { asked.isAnswered = true; }, (err: unknown) => {
     asked.isAnswered = true;
-    onRefused?.(params, err);
+    onRefused?.(client, params, err);
   });
   if (before) before.next.push(asked);
   else pressed = [...pressed.filter((one) => isUnderWay(one) || one.press === press), asked];

@@ -94,6 +94,7 @@ import {
   unwrapStepUpRawClient,
 } from '../lib/step-up-rpc.ts';
 import {
+  forgetComputer,
   TURN_FAILURES_STORAGE_KEY,
   performSignOutReset,
 } from './signout-reset.ts';
@@ -308,6 +309,9 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPoolEnvironments([]);
   }, []);
 
+  /** To be called when the computer of a connection has removed this device. */
+  const leaveRemovedRef = useRef<(record: EnvironmentPoolRecord) => Promise<void>>(() => Promise.resolve());
+
   const ensurePool = useCallback((): MultiEnvironmentConnectionPool => {
     if (!poolRef.current || poolRef.current.isDisposed) {
       poolUnsubRef.current?.();
@@ -325,10 +329,19 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         },
       });
       poolRef.current = pool;
+      const removed = new WeakSet<GoodVibesClient>();
       poolUnsubRef.current = pool.subscribe((records) => {
-        if (poolRef.current === pool) {
-          noteAnswers(records);
-          setPoolEnvironments((before) => keptRecords(before, records));
+        if (poolRef.current !== pool) return;
+        noteAnswers(records);
+        setPoolEnvironments((before) => keptRecords(before, records));
+        for (const record of records) {
+          const client = pool.getClient(record.environmentId);
+          if (!client) continue;
+          if (!record.isRemoved) removed.delete(client);
+          else if (!removed.has(client)) {
+            removed.add(client);
+            void leaveRemovedRef.current(record);
+          }
         }
       });
       setPoolEnvironments(pool.listEnvironments());
@@ -781,12 +794,18 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     };
   }, [clientRef, signedOut]);
 
-  // The service can have been updated while it was away. The page then offers to load its new version.
   const wasConnectedRef = useRef(false);
+  /**
+   * The client tries again by itself right after a refusal, so the connection is mostly `reconnecting` then. A service that
+   * refuses isn't away.
+   */
+  const isSessionRefused = (connection === 'disconnected' || connection === 'reconnecting')
+    && /\b401\b|unauthorized|authentication failed/i.test(lastError ?? '');
+  const isRemovedHere = poolEnvironments.find(({ environmentId }) => environmentId === activeEnvId)?.isRemoved === true;
   useEffect(() => {
-    noteServiceAway(!signedOut && wasConnectedRef.current && connection !== 'connected');
+    noteServiceAway(!signedOut && !isSessionRefused && !isRemovedHere && wasConnectedRef.current && connection !== 'connected');
     if (connection === 'connected') wasConnectedRef.current = true;
-  }, [connection, signedOut]);
+  }, [connection, isRemovedHere, isSessionRefused, signedOut]);
 
   /** The service on screen has another key or address now. Connects with them and leaves every screen as it is. */
   const goOnWith = useCallback((access: ClientAccess): void => {
@@ -798,9 +817,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   // If the local daemon restarts while a loopback browser tab is open, its in-memory session
   // cookie expires with 401; transparently re-establish a local same-origin session and reconnect.
   // Never override an explicit manual bearer-token login on loopback (M1).
-  // The client tries again by itself right after a refusal, so the connection is mostly `reconnecting` here.
-  const isSessionRefused = (connection === 'disconnected' || connection === 'reconnecting')
-    && /\b401\b|unauthorized|authentication failed/i.test(lastError ?? '');
   useEffect(() => {
     if (
       !isSessionRefused
@@ -1155,6 +1171,60 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPluginPromptQueue,
   ]);
 
+  /** Has every screen begin anew with this connection. */
+  const beginAnew = useCallback((envId: string, rawClient: GoodVibesClient, address: string | undefined) => {
+    initialBootstrapAbortRef.current?.abort();
+    signedOutRef.current = false;
+    recentlyCreatedSessionRef.current = null;
+    reconciledPushRef.current = false;
+    clearCachedStepUpWsTickets();
+    cancelAllGlobalStepUps();
+    phoneDispatchDetachRef.current?.();
+    phoneDispatchDetachRef.current = null;
+    clientStore.setClient(null);
+    const client = createStepUpAwareClientProxy(rawClient, requestGlobalStepUpAssertion);
+    const prevEnvId = activeEnvIdRef.current;
+    activeEnvIdRef.current = envId;
+    setActiveEnvId(envId);
+    hostEpochRef.current += 1;
+    setHostEpoch(hostEpochRef.current);
+    clearPluginUiState(prevEnvId);
+    onSwitchEnvironmentResetUi();
+    rawClientRef.current = rawClient;
+    clientRef.current = client;
+    activeConnectionTargetRef.current = {
+      envId,
+      wsUrl: rawClient.getActiveRoute()?.url?.trim() ?? address?.trim() ?? '',
+      token: rawClient.getAuthToken?.()?.trim() || undefined,
+    };
+    setActiveClientState(client);
+    setSignedOut(false);
+    initialPairPendingRef.current = false;
+    setPendingPair(null);
+    setBlockedExternalNotice(undefined);
+    setPluginPromptQueue([]);
+    setPluginStatuses([]);
+    setPluginWidgets([]);
+    safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
+    clientStore.setClient(rawClient);
+  }, [
+    activeEnvIdRef,
+    cancelAllGlobalStepUps,
+    clientRef,
+    hostEpochRef,
+    initialPairPendingRef,
+    onSwitchEnvironmentResetUi,
+    rawClientRef,
+    recentlyCreatedSessionRef,
+    requestGlobalStepUpAssertion,
+    setActiveClientState,
+    setActiveEnvId,
+    setBlockedExternalNotice,
+    setHostEpoch,
+    setPendingPair,
+    setPluginPromptQueue,
+  ]);
+
   const handleSwitchPoolEnvironment = useCallback((envId: string) => {
     const pool = poolRef.current;
     if (!pool || pool.isDisposed) return;
@@ -1208,61 +1278,11 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       }
     }
     rememberConnection(rawClient.getAuthToken() && !isOwnService(envId) ? envId : undefined);
-    initialBootstrapAbortRef.current?.abort();
-    signedOutRef.current = false;
-    recentlyCreatedSessionRef.current = null;
-    reconciledPushRef.current = false;
-    clearCachedStepUpWsTickets();
-    cancelAllGlobalStepUps();
-    phoneDispatchDetachRef.current?.();
-    phoneDispatchDetachRef.current = null;
-    clientStore.setClient(null);
-    const client = createStepUpAwareClientProxy(rawClient, requestGlobalStepUpAssertion);
-    const prevEnvId = activeEnvIdRef.current;
-    activeEnvIdRef.current = envId;
-    setActiveEnvId(envId);
-    hostEpochRef.current += 1;
-    setHostEpoch(hostEpochRef.current);
-    clearPluginUiState(prevEnvId);
-    onSwitchEnvironmentResetUi();
-    rawClientRef.current = rawClient;
-    clientRef.current = client;
-    activeConnectionTargetRef.current = {
-      envId,
-      wsUrl: rawClient.getActiveRoute()?.url?.trim() ?? record.routes[0]?.url?.trim() ?? '',
-      token: rawClient.getAuthToken?.()?.trim() || undefined,
-    };
-    setActiveClientState(client);
-    setSignedOut(false);
-    initialPairPendingRef.current = false;
-    setPendingPair(null);
-    setBlockedExternalNotice(undefined);
-    setPluginPromptQueue([]);
-    setPluginStatuses([]);
-    setPluginWidgets([]);
-    safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
-    clientStore.setClient(rawClient);
+    beginAnew(envId, rawClient, record.routes[0]?.url);
     if (rawClient.getState().connection === 'disconnected') dial(pool, envId, record.routes);
     setPoolEnvironments(pool.listEnvironments());
     notify(`Now on ${machine?.label ?? 'the other computer'}`, 'info');
-  }, [
-    activeEnvIdRef,
-    cancelAllGlobalStepUps,
-    clientRef,
-    hostEpochRef,
-    initialPairPendingRef,
-    notify,
-    onSwitchEnvironmentResetUi,
-    rawClientRef,
-    recentlyCreatedSessionRef,
-    requestGlobalStepUpAssertion,
-    setActiveClientState,
-    setActiveEnvId,
-    setBlockedExternalNotice,
-    setHostEpoch,
-    setPendingPair,
-    setPluginPromptQueue,
-  ]);
+  }, [activeEnvIdRef, beginAnew, notify]);
 
   const handleSwitchHost = useCallback(async (hostId: string): Promise<boolean> => {
     const goTo = (envId: string): true => {
@@ -1292,6 +1312,44 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     }
     return false;
   }, [activeEnvIdRef, ensurePool, handleReconnect, handleSwitchPoolEnvironment, notify, rawClientRef]);
+
+  // Its connection has ended by itself, and nothing of it is held on the screens any more. The rest is what the browser keeps.
+  leaveRemovedRef.current = async ({ environmentId: envId, serviceId }) => {
+    const pool = poolRef.current;
+    const token = pool?.getToken(envId);
+    const isOnScreen = (): boolean => activeEnvIdRef.current === envId;
+    // Another tab may have paired with it again meanwhile
+    const again = (await readPairings()).find((kept) => kept.environmentId === envId && kept.token !== token);
+    if (!pool || poolRef.current !== pool || pool.isDisposed) return;
+    if (again) {
+      if (isOnScreen()) connectClient(addressOf(again), again.token, { ...reachedBy(again), forceReset: true });
+      else pool.registerEnvironment({ ...reachedBy(again), token: again.token, powerState: 'online' });
+      return;
+    }
+    const records = pool.listEnvironments();
+    const machines = listMachines(records, activeEnvIdRef.current);
+    const label = machines.find(({ connections }) => connections.includes(envId))?.label;
+    const otherWay = serviceId ? records.find((one) => one.environmentId !== envId && one.connected && one.serviceId === serviceId) : undefined;
+    await forgetComputer(envId, otherWay ? undefined : serviceId, machines.length > 1);
+    if (envId.startsWith(HOST_ENV)) {
+      const isLeft = isOnScreen() && await handleSwitchHost('local');
+      const { forgetRemovedHost } = await loadPart(() => import('../lib/desktop-hosts.ts'));
+      await forgetRemovedHost(envId, token, isLeft);
+    } else {
+      forgetPairing(envId);
+      if (isOnScreen()) {
+        const client = pool.getClient(envId);
+        rememberConnection(undefined);
+        if (otherWay) handleSwitchPoolEnvironment(otherWay.environmentId);
+        else if (client) beginAnew(envId, client, undefined);
+        if (!otherWay) return;
+      }
+      notify(`${label ?? 'The other computer'} has removed this device. ${otherWay
+        ? 'This page is still connected to it another way.'
+        : 'What was kept here of your chats there is deleted.'}`, 'error');
+    }
+    if (!isOnScreen()) pool.removeEnvironment(envId);
+  };
 
   const handleDisconnectPoolEnvironment = useCallback((envId: string) => {
     const pool = poolRef.current;

@@ -891,8 +891,8 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
             if (authRes.cookieId) {
               const entry = auth.browserSessions.get(authRes.cookieId);
               if (!entry || clockNow() > entry.expiresAt || !auth.revalidateStoredPrincipal(entry)) {
-                if (entry) auth.browserSessions.delete(authRes.cookieId);
-                auth.revokeCookieConnections(authRes.cookieId);
+                if (entry) auth.endRefusedSession(authRes.cookieId, entry);
+                else auth.revokeCookieConnections(authRes.cookieId);
                 clientHandle.close();
                 return;
               }

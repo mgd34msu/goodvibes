@@ -72,6 +72,8 @@ export interface ClientRuntimeState {
   readonly cursor: number;
   /** Which service this is. Those before 4.5.0 don't say it. */
   readonly serviceId?: string | undefined;
+  /** This service has removed this device. Nothing of it is held here any more, and it isn't called again. */
+  readonly isRemoved?: true | undefined;
   readonly permissionMode: PermissionMode;
   readonly autonomyLevel: AutonomyLevel;
   readonly defaultDriver: DriverId;

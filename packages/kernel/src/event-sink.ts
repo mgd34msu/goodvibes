@@ -280,7 +280,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
   private endsAfter: string | undefined;
-  private readonly serviceId: string | undefined;
+  readonly serviceId: string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
   private eventsSincePrune = 0;

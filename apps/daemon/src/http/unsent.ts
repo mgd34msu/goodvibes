@@ -87,6 +87,35 @@ export class AnswerPortions {
   }
 }
 
+/** More often than the shortest limit of an idle connection strikes, also when Bun counts it a few seconds too short. */
+const LOOK_AT_ANSWER_MS = 3_000;
+
+/**
+ * A connection whose answer is still being read is not idle, however slowly that goes. Bun starts its limit only when the
+ * system takes more from it, which on a slow line happens once in minutes. `notIdle` starts it anew.
+ */
+export function keptWhileRead({ remoteAddress, remotePort }: Connection, notIdle: (seconds?: number) => void): void {
+  if (remotePort === undefined) return;
+  let unsent: (() => number | undefined) | undefined;
+  let left: number | undefined;
+  let lastReadMs = performance.now();
+  const lookLater = (): void => { unrefTimer(setTimeout(look, LOOK_AT_ANSWER_MS)); };
+  const look = (): void => {
+    unsent ??= unsentTo(remoteAddress, remotePort);
+    const bytes = unsent();
+    // Not every system says it. There the limit is as long as others get that take nothing at all.
+    if (bytes === undefined) return notIdle(GONE_AFTER_MS / 1_000);
+    // Nothing is left once it is all read, or for a moment when Bun has been busy and hands over the rest only now
+    if (bytes === 0 && left === 0) return;
+    if (bytes !== left) lastReadMs = performance.now();
+    left = bytes;
+    if (performance.now() - lastReadMs > GONE_AFTER_MS) return;
+    notIdle();
+    lookLater();
+  };
+  lookLater();
+}
+
 /** A large answer, made no faster than the client reads it. */
 export function heldForSlowClient(answer: Response, connection: Connection): Response {
   if (!answer.body) return answer;

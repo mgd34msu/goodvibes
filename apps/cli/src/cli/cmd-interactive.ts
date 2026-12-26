@@ -1,4 +1,6 @@
-import { approvalChoices, approvedText, scopeText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
+import {
+  approvalChoices, approvedText, scopeText, unofferedApprovalText, type ClientRuntimeState, type GoodVibesClient,
+} from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   firstChars,
@@ -26,6 +28,7 @@ import {
   CliMultiHostController,
   savedHostsProblem,
   type createSwitchableGoodVibesClient,
+  type RemovalByHost,
 } from '../cli-hosts.ts';
 import {
   buildSlashCommandMap,
@@ -164,6 +167,18 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   // The host where the chat should open may be among the saved ones.
   const problems = [parsed.sshTarget || parsed.standalone ? undefined : savedHostsProblem(dataDir), historyProblem(dataDir)];
   const startNotes = [input.startNote, ...problems.map((problem) => problem && sanitizeDisplayText(problem))].filter(Boolean);
+  let stopNotingRemovals = (): void => {};
+  /** For the window, once it is open. It may have happened before that. */
+  const onRemovedByHost = (listener: (removal: RemovalByHost) => void): void => {
+    hostController.onRemoved = listener;
+    let wasRemoved = false;
+    const look = ({ isRemoved = false }: ClientRuntimeState): void => {
+      if (isRemoved && !wasRemoved) void hostController.noteRemoval();
+      wasRemoved = isRemoved;
+    };
+    stopNotingRemovals = activeClient.subscribeState(look);
+    look(activeClient.getState());
+  };
   if (input.startOn) hostController.moveTo(input.startOn).previous.dispose();
   if (parsed.resumeSessionId || parsed.continueLast) {
     await activeClient.loadSessionDetail(state.activeSessionId).catch(() => {});
@@ -728,6 +743,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           state.activeSessionId = nextSid;
         }
       }),
+      onRemovedByHost,
       ...(parsed.sshTarget ? {} : { usageMachines: () => usageMachines.list() }),
     });
     if (noteAfterExit) out(noteAfterExit);
@@ -747,6 +763,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       isDumbTerm: process.env['TERM'] === 'dumb',
       state,
       hostController,
+      onRemovedByHost,
       switchInteractiveHost,
       getEffectiveTheme,
       executeSharedInteractiveLine,
@@ -765,6 +782,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       onOpen: followDefaultHost,
     });
   } finally {
+    stopNotingRemovals();
     if (leaving) await answerSoon(leaving.client, leaving.isOver);
     usageMachines.disconnect();
     hostController.dispose();

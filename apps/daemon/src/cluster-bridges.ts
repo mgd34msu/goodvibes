@@ -36,7 +36,7 @@ import type {
 import { redactKnownValues } from '@goodvibes/redaction';
 import { buildDefaultExportRedactionContext } from './auth-principals.ts';
 import { CiFailures, type CiRepair } from './cluster-ci-failures.ts';
-import { SharedMessages } from './cluster-messages.ts';
+import { SharedMessages, type ChatSharer } from './cluster-messages.ts';
 import { JobsElsewhere, newAgentMessageId, RESULT_TO_COME, tellMayStillFinish, type AgentElsewhere } from './cluster-jobs-elsewhere.ts';
 import { JobsHere } from './cluster-jobs-here.ts';
 import { FoundProjectSchema, ProjectSearch } from './cluster-project-search.ts';
@@ -183,6 +183,7 @@ export type ClusterBridgeDaemonPort = Pick<
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
   readonly pausedFleetSessions: ReadonlySet<string>;
   readonly cutOffWork: Pick<CutOffWork, 'hasStarted' | 'goOnWithJob'>;
+  readonly sharedChats?: ChatSharer | undefined;
 };
 
 function toClusterManagedPolicy(daemon: Pick<DaemonContext, 'managedPolicy'>): ClusterManagedPolicy | null {

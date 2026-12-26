@@ -13,6 +13,7 @@ import {
   projectAskedOrFrom,
   shortTitle,
   StartedFromSchema,
+  textPiece,
   unrefTimer,
   userTimeZone,
   waitsForAnswer,
@@ -549,6 +550,8 @@ export class WorkflowEngine {
   onRunStatus: ((run: Pick<WorkflowRunRecord, 'runId' | 'workflowId' | 'status'>) => void) | undefined;
   /** Called when a workflow was added, changed or deleted. */
   onListChanged: (() => void) | undefined;
+  /** A run or one of its steps is not where it was. */
+  onRunsChanged: (() => void) | undefined;
   /** What was last told of each run that is not over. */
   private readonly toldStatus = new Map<string, string>();
 
@@ -1042,11 +1045,7 @@ export class WorkflowEngine {
   /** `withOutput` false leaves out what the steps wrote, which can be long. */
   listRuns(workflowId?: string, limit = 50, offset = 0, withOutput = true): WorkflowRunRecord[] {
     if (this.disposed) return [];
-    const withWaits = (record: WorkflowRunRecord): WorkflowRunRecord => {
-      const run = this.withDeletedWorkflow(record);
-      const [waitsOn] = this.stepWaits.get(run.runId)?.values() ?? [];
-      return waitsOn && run.status !== 'waiting_approval' ? { ...run, waitsOn } : run;
-    };
+    const withWaits = (run: WorkflowRunRecord): WorkflowRunRecord => this.withWaits(this.withDeletedWorkflow(run));
     if (this.db) {
       const rows = workflowId
         ? this.db.query<RawWorkflowRunRow, [string, number, number]>(
@@ -1062,6 +1061,17 @@ export class WorkflowEngine {
       ? filtered
       : filtered.map((run) => ({ ...run, results: run.results.map(({ output: _output, ...result }) => result) }))
     ).map(withWaits);
+  }
+
+  private withWaits(run: WorkflowRunRecord): WorkflowRunRecord {
+    const [waitsOn] = this.stepWaits.get(run.runId)?.values() ?? [];
+    return waitsOn && run.status !== 'waiting_approval' ? { ...run, waitsOn } : run;
+  }
+
+  /** A run to show, with what it waits for. */
+  readRun(runId: string): WorkflowRunRecord | null {
+    const run = this.getRunDetail(runId);
+    return run && this.withWaits(run);
   }
 
   getRunDetail(runId: string): WorkflowRunRecord | null {
@@ -1208,7 +1218,7 @@ export class WorkflowEngine {
 
   /** Report a run once for all the steps that change at the same moment. */
   private reportSoon(runId: string, record: () => WorkflowRunRecord): void {
-    if (!this.onRunChanged && !this.onRunStatus) return;
+    if (!this.onRunChanged && !this.onRunStatus && !this.onRunsChanged) return;
     if (this.unreported.size === 0) {
       queueMicrotask(() => {
         for (const latest of [...this.unreported.values()]) this.report(latest());
@@ -1255,6 +1265,7 @@ export class WorkflowEngine {
       this.ends.delete(record.runId);
     }
     this.tellStatus(record, waits?.values().next().value);
+    this.onRunsChanged?.();
     // A tool that a restart cut off calls it again from another session.
     const callerSessionId = this.calls.get(record.runId)?.sessionId ?? record.callerSessionId;
     if (!this.onRunChanged || !callerSessionId) return;
@@ -1899,7 +1910,9 @@ export class WorkflowEngine {
         const skipCancelled = (): void => {
           finishStep({ stepId: step.id, status: 'skipped', attempts: attemptsRun, error: 'Workflow cancelled', startedAt: sStart, finishedAt: Date.now(), ...placementFields() });
         };
-        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        // A try that a restart cut off goes on, and those before it count.
+        const firstTry = Math.min(maxAttempts, Math.max(1, stepState.get(step.id)?.attempts ?? 0));
+        for (let attempt = firstTry; attempt <= maxAttempts; attempt += 1) {
           if (controller.signal.aborted) { skipCancelled(); return; }
           attemptsRun = attempt;
           finishStep({ stepId: step.id, status: 'running', attempts: attempt, startedAt: sStart, ...placementFields() });
@@ -1919,7 +1932,7 @@ export class WorkflowEngine {
               ...(inputs ? { inputs } : {}),
               signal: controller.signal,
               ...(effectiveStep.timeoutMs !== undefined ? { timeoutMs: effectiveStep.timeoutMs } : {}),
-              ...(attempt === 1 && sessionId !== undefined ? { continueIn: sessionId } : {}),
+              ...(attempt === firstTry && sessionId !== undefined ? { continueIn: sessionId } : {}),
               onSession: (id) => {
                 const sessions = this.stepSessions.get(runId) ?? new Map<string, string>();
                 this.stepSessions.set(runId, sessions.set(step.id, id));
@@ -1950,7 +1963,7 @@ export class WorkflowEngine {
               localExecute,
               remoteExecutor,
               initialMinFencingToken: lastFencingToken !== undefined ? lastFencingToken + 1 : 1,
-              ...(attempt === 1 && begunOn ? { begunOn } : {}),
+              ...(attempt === firstTry && begunOn ? { begunOn } : {}),
               onAssigned: (assigned) => {
                 lastNodeId = assigned.executedOnNodeId;
                 lastFencingToken = assigned.fencingToken;
@@ -1969,6 +1982,10 @@ export class WorkflowEngine {
             if (controller.signal.aborted) { skipCancelled(); return; }
             if (isStepLostError(err)) break;
             if (attempt < maxAttempts) {
+              // This try is over: after a restart the next one begins, instead of this one going on.
+              sessionId = undefined;
+              lastNodeId = undefined;
+              finishStep({ stepId: step.id, status: 'running', attempts: attempt + 1, startedAt: sStart, ...placementFields() });
               const delay = Math.min(maxBackoff, Math.round(baseBackoff * Math.pow(mult, attempt - 1)));
               try {
                 await sleepFn(delay, controller.signal);
@@ -2859,13 +2876,42 @@ const WAS_OVER = 'This is the run you had called before. It has ended in the mea
 
 /** Runs the agent gets at a time. */
 const AGENT_RUNS = 20;
-const MAX_FAILED_STEPS_CHARS = 16_000;
+/** So much the agent gets to read at a time of what the steps wrote. */
+const STEPS_CHARS = 16_000;
 
-/** What an agent that started a run is told of its failed steps. */
-function failedStepsText(run: WorkflowRunRecord, mostChars = MAX_FAILED_STEPS_CHARS): string {
+/** Why the steps of a run failed that did, for a list of runs. */
+function failedStepsText(run: WorkflowRunRecord, mostChars: number): string {
   const failed = run.results.flatMap((r) => (r.status === 'failed' && r.error ? [{ id: r.stepId, error: r.error }] : []));
   const each = Math.max(400, Math.floor(mostChars / failed.length));
   return failed.map((step) => `Step "${step.id}" failed: ${withoutMiddle(step.error, each)}`).join('\n');
+}
+
+/** How long each text may be when they get so many characters together, and what the short ones leave goes to the long ones. */
+function charsForEach(texts: readonly string[], mostChars: number): number {
+  let left = mostChars;
+  for (const [at, { length }] of texts.toSorted((a, b) => a.length - b.length).entries()) {
+    const each = left / (texts.length - at);
+    if (length > each) return Math.max(200, Math.floor(each));
+    left -= length;
+  }
+  return mostChars;
+}
+
+const wroteOf = ({ output, error }: WorkflowStepResult): string => [error, output].filter((part) => part?.trim()).join('\n\n');
+
+/** What the agent gets to read of the steps of a run: what each of them wrote, and how to read on where it is long. */
+function stepsText({ runId, results }: WorkflowRunRecord): string {
+  const texts = results.map(wroteOf);
+  const each = charsForEach(texts, STEPS_CHARS);
+  return results.map(({ stepId, status }, at) => {
+    const text = texts[at]!;
+    const rest = `workflows_list with run "${runId}" and step "${stepId}"`;
+    if (!text) return `Step "${stepId}": ${status}`;
+    // What went wrong stands at the end of a long text as often as at its beginning.
+    if (status === 'failed') return `Step "${stepId}" failed: ${withoutMiddle(text, each)}${text.length > each ? `\n[All of it: ${rest}.]` : ''}`;
+    if (status === 'skipped') return `Step "${stepId}" was skipped: ${text}`;
+    return `Step "${stepId}" ${status === 'done' ? 'wrote' : status}:\n${textPiece(text, 0, each, (next) => `Go on: ${rest}, offset ${next}.`)}`;
+  }).join('\n');
 }
 
 export function createWorkflowsModule(
@@ -2925,6 +2971,7 @@ export function createWorkflowsModule(
       eng.onRunChanged = (sessionId, run) => ctx.publishEvent?.({ type: 'workflow.updated', sessionId, run }, sessionId);
       eng.onRunStatus = (run) => publishWorkflowRunEvent(ctx, run);
       eng.onListChanged = () => ctx.listChanged?.('workflows');
+      eng.onRunsChanged = () => ctx.listChanged?.('workflowRuns');
       options?.onReady?.(eng);
       if (options?.autoResumeInterrupted) {
         void eng.resumeInterruptedRuns(defaultRunner, { toolRunner: options.toolRunner }, options.whenToolsReady).catch(() => {});
@@ -3054,7 +3101,7 @@ export function createWorkflowsModule(
         description: 'Inspect per-step attempts, timings, and outputs for a persisted workflow run',
         inputSchema: z.object({ runId: z.string().min(1) }),
         handler: async (p) => {
-          const detail = assertActive().getRunDetail(p.runId);
+          const detail = assertActive().readRun(p.runId);
           if (!detail) throw new Error(`Workflow run not found: ${p.runId}`);
           return detail;
         },
@@ -3132,7 +3179,7 @@ export function createWorkflowsModule(
       });
       ctx.registerTool?.({
         name: 'workflows_run',
-        description: 'Run a registered multi-step parallel DAG workflow by ID and wait until it is over, also while one of its steps waits for the user.',
+        description: 'Run a registered multi-step parallel DAG workflow by ID and wait until it is over, also while one of its steps waits for the user. Gives back what each step wrote.',
         riskClass: 'exec',
         isRepeatable: true,
         inputSchema: z.object({
@@ -3171,10 +3218,10 @@ export function createWorkflowsModule(
           const { run, isOpen, wasOver } = await (sessionId && options?.whileOthersWork ? options.whileOthersWork(sessionId, call) : call());
           assertActive();
           if (isOpen) return { output: CALL_AGAIN, detail: run.runId };
-          const why = failedStepsText(run);
-          if (why && toolCtx?.sessionId) options?.onRunRead?.(toolCtx.sessionId, run.runId, why);
+          const wrote = stepsText(run);
+          if (toolCtx?.sessionId) options?.onRunRead?.(toolCtx.sessionId, run.runId, wrote);
           return {
-            output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)${wasOver ? `\n${WAS_OVER}` : ''}${why ? `\n${why}` : ''}`,
+            output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)${wasOver ? `\n${WAS_OVER}` : ''}\n${wrote}`,
             detail: run.runId,
             isError: run.status === 'failed' || run.status === 'cancelled',
           };
@@ -3182,15 +3229,34 @@ export function createWorkflowsModule(
       });
       ctx.registerTool?.({
         name: 'workflows_list',
-        description: 'List the workflows that workflows_run can start. With runsOf (the id of one), its past runs instead, and why a step failed.',
+        description: 'List the workflows that workflows_run can start. With runsOf (the id of one), its past runs instead, and why a step failed. With run (the id of a run), what each of its steps wrote; with step too, all that this step wrote, from offset on.',
         riskClass: 'read',
-        inputSchema: z.object({ runsOf: z.string().optional(), offset: z.number().int().min(0).optional() }),
-        activityLabel: (i) => ((i as { runsOf?: string }).runsOf ? 'Reading the runs of a workflow' : 'Listing workflows'),
+        inputSchema: z.object({
+          runsOf: z.string().optional(),
+          run: z.string().optional(),
+          step: z.string().optional(),
+          offset: z.number().int().min(0).optional(),
+        }),
+        activityLabel: (i) => {
+          const { runsOf, run } = i as { runsOf?: string; run?: string };
+          return run ? 'Reading a workflow run' : runsOf ? 'Reading the runs of a workflow' : 'Listing workflows';
+        },
         execute: async (i, toolCtx) => {
           const active = assertActive();
           const from = chats.ofTool(toolCtx?.sessionId);
           if (from.refusal !== undefined) return { output: from.refusal, isError: true };
-          const { runsOf, offset = 0 } = i as { runsOf?: string; offset?: number };
+          const { runsOf, run: runId, step: stepId, offset = 0 } = i as { runsOf?: string; run?: string; step?: string; offset?: number };
+          if (runId?.trim()) {
+            const run = active.readRun(runId.trim());
+            if (!run) return { output: `No run "${runId}" is kept.`, isError: true };
+            const step = stepId?.trim() ? run.results.find((r) => r.stepId === stepId.trim()) : undefined;
+            if (stepId?.trim() && !step) {
+              return { output: `This run has no step "${stepId}". Its steps are ${run.results.map((r) => `"${r.stepId}"`).join(', ')}.`, isError: true };
+            }
+            const wrote = step ? textPiece(wroteOf(step), offset, STEPS_CHARS) || `Step "${step.stepId}" has written nothing. It is ${step.status}.` : stepsText(run);
+            if (from.sessionId) options?.onRunRead?.(from.sessionId, run.runId, wrote);
+            return { output: step ? wrote : `Workflow ${run.workflowId} ${run.waitsOn ?? run.status} (${run.results.length} steps)\n${wrote}`, detail: step?.stepId ?? run.workflowId };
+          }
           const id = runsOf?.trim();
           if (!id) {
             const defs = active.list();
@@ -3205,7 +3271,7 @@ export function createWorkflowsModule(
           const runs = active.listRuns(id, AGENT_RUNS, offset, false);
           const last = offset + runs.length;
           const lines = runs.map((run) => {
-            const why = failedStepsText(run, MAX_FAILED_STEPS_CHARS / runs.length);
+            const why = failedStepsText(run, STEPS_CHARS / runs.length);
             if (why && from.sessionId) options?.onRunRead?.(from.sessionId, run.runId, why);
             return `- ${new Date(clockTime(run.startedAt, zone)).toISOString().slice(0, 16)} ${run.runId} ${run.waitsOn ?? run.status}${why ? `\n${why}` : ''}`;
           });

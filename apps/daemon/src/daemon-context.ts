@@ -88,6 +88,7 @@ import type { ExternalProtocolsHandler } from './external-protocols.ts';
 import type { DaemonOidcAuthService } from './oidc-routes.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { CutOffWork } from './cut-off-work.ts';
+import type { DeviceNotices } from './device-notices.ts';
 import type { DeviceRequests } from './device-requests.ts';
 import type { FormerSummaries } from './former-summaries.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
@@ -577,6 +578,7 @@ export interface DaemonContext {
   readonly mcpPinStore: McpToolPinStore;
   readonly phoneCommandStore: PhoneCommandStore;
   readonly lentDevices: LentDevices;
+  readonly deviceNotices: DeviceNotices;
   readonly deviceRequests: DeviceRequests;
   readonly workflowCalls: WorkflowCalls;
   readonly sessionWaits: SessionWaits;

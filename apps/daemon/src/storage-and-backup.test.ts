@@ -109,6 +109,7 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         [16, 'daemon_channel_texts_tried_v16'],
         [17, 'daemon_unanswered_chats_v17'],
         [18, 'daemon_lent_devices_v18'],
+        [19, 'daemon_step_tool_begun_v19'],
       ]);
 
       const expectedTables = [

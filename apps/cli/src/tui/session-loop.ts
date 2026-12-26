@@ -1,8 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
 import {
-  approvalDetailLabel,
-  approvalKind,
-  approvalNetworkText,
   begunMention,
   DeviceRemovedError,
   isUnknownMethod,
@@ -59,7 +56,6 @@ import {
 import { hasCommand, hasMenuRow, hasScreen, hasSetting } from '../limited-rights.ts';
 import {
   formatPluginPromptLines,
-  formatQuestionLines,
   isBesidePluginPrompt,
   parsePluginPromptAnswer,
   pluginPromptAgain,
@@ -87,6 +83,7 @@ import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+import { approvalDetailLines } from './approval-details.ts';
 import {
   draftOfSent, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
 } from './composer.ts';
@@ -335,7 +332,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
     void Promise.all([read('display.showThinking'), read('display.showUsage')]).then(([thinking, usage]) => {
       if (tui.closed || tui.hostGen !== hostGen) return;
-      setReplyDetails(tui, deps.verbose || (thinking ?? tui.showThinking), !deps.quiet && (usage ?? tui.showUsage));
+      setReplyDetails(tui, deps.verbose ? tui.showThinking : thinking ?? tui.showThinking, deps.quiet ? tui.showUsage : usage ?? tui.showUsage);
       renderNow();
     });
   };
@@ -570,52 +567,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.modalResolve = null;
       prev(null);
     }
-    const pushSection = (target: string[], heading: string, raw: string): void => {
-      target.push(heading);
-      for (const line of raw.split(/\r\n?|\n/)) {
-        const safe = sanitizeDisplayText(line);
-        target.push(safe ? `  ${safe}` : '');
-      }
-    };
-    const networkText = approvalNetworkText(approval);
-    const bodyLines: string[] = [
-      ...(approval.askedBy ? [`Asked by:    ${sanitizeDisplayText(approval.askedBy)}`] : []),
-      `Tool:        ${sanitizeDisplayText(approval.toolName)}`,
-      `Kind:        ${sanitizeDisplayText(approvalKind(approval))}`,
-      ...(networkText ? [`Network:     ${sanitizeDisplayText(networkText)}`] : []),
-      `ID:          ${sanitizeDisplayText(approval.id)}`,
-      '',
-    ];
-    if (approval.questions?.length) {
-      const questions = approval.questions;
-      pushSection(bodyLines, 'Questions:', questions.flatMap((q, i) => formatQuestionLines(q, i, questions.length)).join('\n'));
-    } else {
-      pushSection(bodyLines, 'Summary:', approval.summary);
-    }
-    if (approval.detail && approval.detail.trim().length > 0) {
-      bodyLines.push('');
-      pushSection(bodyLines, `${approvalDetailLabel(approval.detailKind)}:`, approval.detail);
-    }
-    if (approval.folder) {
-      bodyLines.push('');
-      pushSection(bodyLines, 'Folder:', approval.folder);
-    }
-    if (approval.reason) {
-      bodyLines.push('');
-      pushSection(bodyLines, 'Reason:', approval.reason);
-    }
-    if (approval.covers) {
-      bodyLines.push('');
-      pushSection(bodyLines, 'Longer answers cover:', approval.covers);
-    }
-    bodyLines.push('', 'Esc or Enter goes back to the question.');
     tui.modal = {
       kind: 'surface',
       title: 'What You Are Asked',
       query: '',
       items: [],
       selectedIndex: 0,
-      bodyLines,
+      bodyLines: [...approvalDetailLines(approval), '', 'Esc or Enter goes back to the question.'],
     };
     renderNow();
   };
@@ -1412,7 +1370,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const usageOn = showUsageRes?.value !== undefined && showUsageRes?.value !== null
         ? Boolean(showUsageRes.value)
         : tui.showUsage;
-      setReplyDetails(tui, thinkingOn, usageOn);
+      setReplyDetails(tui, deps.verbose ? tui.showThinking : thinkingOn, deps.quiet ? tui.showUsage : usageOn);
       const cloudflareHost = typeof cloudflareRes?.value === 'string' && cloudflareRes.value.trim()
         ? cloudflareRes.value.trim()
         : 'none';
@@ -3545,6 +3503,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
     } else if (prompt) {
       sendInitialPrompt(prompt);
+    }
+    if (deps.initialScreen) {
+      void openWorkspaceModal(deps.initialScreen).catch((err: unknown) => setTransientStatus(whyNotDone('It could not be opened', err)));
     }
     if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
     deps.onOpen?.({

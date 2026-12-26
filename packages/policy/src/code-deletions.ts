@@ -11,7 +11,9 @@ export type CodeDeletion =
   /** What stands for the path in the code; empty when it shows nothing. */
   | { readonly unnamed: string }
   /** A shell command in the code. `asWritten` is there when `$x` stands for a part that isn't written out. */
-  | { readonly command: string; readonly asWritten?: string | undefined };
+  | { readonly command: string; readonly asWritten?: string | undefined }
+  /** From here on nothing was read: calls stand in calls so often that each part would be gone through again and again. */
+  | { readonly isTooMuch: true };
 
 export interface CodeDeletions {
   readonly found: readonly CodeDeletion[];
@@ -34,13 +36,17 @@ interface Source {
   /** The code with its texts and comments blanked out, every other character at its own place. */
   readonly bare: string;
   readonly texts: readonly Quoted[];
+  readonly brackets: Brackets;
+  /** How many characters may still be gone through, beside reading the code once from its start to its end. */
+  left: number;
 }
 
 const LANGUAGES: Readonly<Record<string, Language>> = {
   python: 'python', javascript: 'javascript', typescript: 'javascript', perl: 'perl', ruby: 'ruby', php: 'php',
 };
-const MAX_NAMES = 1_000;
-const MAX_CALL_LENGTH = 10_000;
+const MAX_CHARS_AGAIN = 20_000_000;
+/** Of a bracket that is never closed only this much is looked at. Such code doesn't run. */
+const MAX_UNCLOSED_LENGTH = 1_000;
 
 const NAMES: Readonly<Record<Language, string>> = {
   python: 'rmtree|removedirs|remove|unlink|rmdir',
@@ -64,13 +70,30 @@ const NO_PATH_RE = /^(?:\{|(?:true|false|null|undefined|True|False|None|nil)$|(?
 
 const RUNS_COMMANDS_RE = /(?<![\w$])(?:system|popen\w*|Popen|subprocess|exec\w*|spawn\w*|getoutput|getstatusoutput|shell_exec|passthru|proc_open|child_process|Open3|qx)(?!\w)|%x\W/;
 const DELETER_RE = /^(?:\S*\/)?(?:rm|rmdir|unlink|shred)$/;
-const DELETING_COMMAND_RE = /(?:^|[;&|(\n]|\b(?:sudo|xargs|exec)[ \t])[ \t]*(?:-\S+[ \t]+)*(?:\S*\/)?(?:rm|rmdir|unlink|shred|git[ \t]+(?:rm|clean))(?=\s|$)|\s-delete\b/;
+/** From the name backwards to where the command begins: from there on, a long text would be gone through again for each `;` in it. */
+const DELETING_COMMAND_RE = /(?:rm|rmdir|unlink|shred|clean)(?=\s|$)(?<=(?:^|[;&|(\n]|\b(?:sudo|xargs|exec)[ \t])[ \t]*(?:-\S+[ \t]+)*(?:\S*\/)?(?:rm|rmdir|unlink|shred|git[ \t]+(?:rm|clean)))|\s-delete\b/;
+
+/** Thrown when `left` is used up. */
+class TooMuch extends Error {}
 
 export function deletionsInCode(code: string, languageName: string): CodeDeletions {
   const language = LANGUAGES[languageName];
   if (!language) return { found: [] };
   const source = readSource(code, language);
-  return { found: [...calls(source), ...commands(source)], folder: folderOf(source) };
+  const found: CodeDeletion[] = [];
+  try {
+    findCalls(source, found);
+    findCommands(source, found);
+    return { found, folder: folderOf(source) };
+  } catch (err) {
+    if (!(err instanceof TooMuch)) throw err;
+    return { found: [...found, { isTooMuch: true }], folder: null };
+  }
+}
+
+function goThrough(source: Source, chars: number): void {
+  source.left -= chars;
+  if (source.left < 0) throw new TooMuch();
 }
 
 function readSource(code: string, language: Language): Source {
@@ -113,7 +136,7 @@ function readSource(code: string, language: Language): Source {
     }
   }
   bare += code.slice(kept);
-  return { language, code, bare, texts };
+  return { language, code, bare, texts, brackets: bracketsIn(bare), left: MAX_CHARS_AGAIN };
 }
 
 /** Where a JavaScript pattern such as `/['"]/g` ends, or the place after the slash when it is none. */
@@ -142,42 +165,66 @@ function textEnd(code: string, start: number, language: Language): number | unde
   return spansLines ? code.length : undefined;
 }
 
-const CLOSERS: Readonly<Record<string, string>> = { '(': ')', '[': ']', '{': '}' };
-
-function closingOf(bare: string, open: number): number {
-  const opener = bare[open]!;
-  const closer = CLOSERS[opener]!;
-  const last = Math.min(bare.length, open + MAX_CALL_LENGTH);
-  let depth = 0;
-  for (let at = open; at < last; at += 1) {
-    if (bare[at] === opener) depth += 1;
-    else if (bare[at] === closer && (depth -= 1) === 0) return at;
-  }
-  return last;
+interface Brackets {
+  /** Where each opening bracket is closed. Those that never are are missing. */
+  readonly closed: ReadonlyMap<number, number>;
+  /** The places of all brackets, and around what follows each of them the one that is open there, or -1. */
+  readonly places: readonly number[];
+  readonly around: readonly number[];
 }
 
-/** The bracket around the place `from`, or the one that closes just before it. */
-function openingBefore(bare: string, from: number): number | undefined {
-  let depth = 0;
-  for (let at = from - 1; at >= 0 && at > from - MAX_CALL_LENGTH; at -= 1) {
-    if (/[)\]}]/.test(bare[at]!)) depth += 1;
-    else if (/[([{]/.test(bare[at]!)) {
-      if (depth === 0) return at;
-      depth -= 1;
+const OPENERS: Readonly<Record<string, string>> = { ')': '(', ']': '[', '}': '{' };
+
+function bracketsIn(text: string): Brackets {
+  const closed = new Map<number, number>();
+  const places: number[] = [];
+  const around: number[] = [];
+  const open: number[] = [];
+  // A bracket of another kind that doesn't fit in must not end a call.
+  const openOfKind: Readonly<Record<string, number[]>> = { '(': [], '[': [], '{': [] };
+  for (const { 0: mark, index } of text.matchAll(/[()[\]{}]/g)) {
+    const opener = OPENERS[mark];
+    if (opener === undefined) {
+      open.push(index);
+      openOfKind[mark]!.push(index);
+    } else {
+      open.pop();
+      const start = openOfKind[opener]!.pop();
+      if (start !== undefined) closed.set(start, index);
     }
+    places.push(index);
+    around.push(open.at(-1) ?? -1);
   }
-  return undefined;
+  return { closed, places, around };
+}
+
+const closingOf = ({ closed }: Brackets, open: number, length: number): number =>
+  closed.get(open) ?? Math.min(length, open + MAX_UNCLOSED_LENGTH);
+
+/** The bracket around the place `from`, or the one that closes just before it. */
+function openingBefore({ places, around }: Brackets, from: number): number | undefined {
+  let low = 0;
+  let high = places.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (places[middle]! < from) low = middle + 1;
+    else high = middle;
+  }
+  const open = around[low - 1] ?? -1;
+  return open < 0 ? undefined : open;
 }
 
 /** What stands before the dot that ends at `end`: `pathlib.Path('x')`, `require('fs').promises`. */
-function receiverBefore({ bare, code }: Source, end: number): string {
+function receiverBefore(source: Source, end: number): string {
+  const { bare, code, brackets } = source;
   let at = end;
   while (at > 0 && /\s/.test(bare[at - 1]!)) at -= 1;
   const last = at;
   for (;;) {
     while (at > 0 && /[)\]]/.test(bare[at - 1]!)) {
-      const open = openingBefore(bare, at - 1);
+      const open = openingBefore(brackets, at - 1);
       if (open === undefined) return code.slice(at, last);
+      goThrough(source, at - open);
       at = open;
     }
     while (at > 0 && /[\w$@]/.test(bare[at - 1]!)) at -= 1;
@@ -188,23 +235,24 @@ function receiverBefore({ bare, code }: Source, end: number): string {
 }
 
 /** What a call is given, or undefined when the name is not called. Perl and Ruby also call without brackets. */
-function argumentsAt({ bare, code, language }: Source, from: number): string[] | undefined {
+function argumentsAt(source: Source, from: number): string[] | undefined {
+  const { bare, code, language, brackets } = source;
+  const split = (start: number, end: number): string[] => {
+    goThrough(source, end - start);
+    return splitTopLevelArgs(code.slice(start, end));
+  };
   const gap = /^\s*/.exec(bare.slice(from, from + 200))![0].length;
-  if (bare[from + gap] === '(') {
-    const open = from + gap;
-    return splitTopLevelArgs(code.slice(open + 1, closingOf(bare, open)));
-  }
+  if (bare[from + gap] === '(') return split(from + gap + 1, closingOf(brackets, from + gap, bare.length));
   if (language !== 'perl' && language !== 'ruby') return undefined;
-  let end = Math.min(bare.length, from + MAX_CALL_LENGTH);
-  let depth = 0;
-  for (const { 0: mark, index } of bare.slice(from, end).matchAll(/[;\n()[\]{}]|\|\||&&|\b(?:if|unless|or|and|for|foreach|while|until|end)\b/g)) {
-    if (/[([{]/.test(mark)) depth += 1;
-    else if (depth === 0) {
-      end = from + index;
-      break;
-    } else if (/[)\]}]/.test(mark)) depth -= 1;
+  const endRe = /[;\n()[\]{}]|\|\||&&|\b(?:if|unless|or|and|for|foreach|while|until|end)\b/g;
+  endRe.lastIndex = from;
+  for (let mark = endRe.exec(bare); mark; mark = endRe.exec(bare)) {
+    if (!/[([{]/.test(mark[0])) return split(from, mark.index);
+    const close = brackets.closed.get(mark.index);
+    if (close === undefined) return split(from, closingOf(brackets, mark.index, bare.length));
+    endRe.lastIndex = close + 1;
   }
-  return splitTopLevelArgs(code.slice(from, end));
+  return split(from, bare.length);
 }
 
 /** Whether the language puts something into a text while the code runs. */
@@ -264,17 +312,14 @@ function importsOf({ code, language }: Source): { readonly functions: ReadonlySe
   return { functions, modules, files };
 }
 
-function calls(source: Source): CodeDeletion[] {
+function findCalls(source: Source, found: CodeDeletion[]): void {
   const { bare, language } = source;
   const { functions, modules, files } = importsOf(source);
-  const found: CodeDeletion[] = [];
   const aliases = [...functions].map((name) => name.replaceAll('$', '\\$'));
   const nameRe = new RegExp(`(?<![\\w$@%&])(?:${[...aliases, NAMES[language]].join('|')})(?![\\w$])`, 'g');
   const includesFileUtils = language === 'ruby' && /\b(?:include|extend)\s+FileUtils\b/.test(bare);
 
-  let read = 0;
   for (const match of bare.matchAll(nameRe)) {
-    if ((read += 1) > MAX_NAMES) return [...found, { unnamed: '' }];
     const [name] = match;
     const before = bare.slice(Math.max(0, match.index - 200), match.index);
     if (/\b(?:def|function|sub)\s+(?:self\.)?$|(?:^|[\n;])\s*(?:from\s+\S+\s+)?(?:import|use)\b(?!\s*\()[^\n;]*$/.test(before)) continue;
@@ -324,16 +369,13 @@ function calls(source: Source): CodeDeletion[] {
     }
   }
   if (language === 'ruby' && /\b(?:File|Dir|FileUtils)\.method\s*\(\s*:(?:delete|unlink|rm|remove)/.test(bare)) found.push({ unnamed: '' });
-  return found;
 }
 
 /** Shell commands in the code that delete something. */
-function commands(source: Source): CodeDeletion[] {
+function findCommands(source: Source, found: CodeDeletion[]): void {
   const { bare, code, language, texts } = source;
   const runsCommands = RUNS_COMMANDS_RE.test(bare);
-  const found: CodeDeletion[] = [];
   for (const { start, end, quote } of texts) {
-    if (found.length >= MAX_NAMES) break;
     const isShellText = quote === '`' && (language === 'javascript' ? bare[start - 1] === '$' : language !== 'python');
     if (!runsCommands && !isShellText) continue;
     const raw = code.slice(start, end);
@@ -358,22 +400,27 @@ function commands(source: Source): CodeDeletion[] {
     if (command !== value) found.push({ command, asWritten: code.slice(start, end + /^[^\n;,)]*/.exec(after)![0].length).trim() });
     else if (isShellText || (language !== 'python' && language !== 'javascript')) found.push({ command });
   }
-  if (language === 'ruby' || language === 'perl') {
-    for (const { index, 0: head } of bare.matchAll(/(?:%x|\bqx)\s*[([{]/g)) {
-      const open = index + head.length - 1;
-      const raw = code.slice(open + 1, closingOf(code, open));
-      const command = raw.replace(/#\{[^{}]*\}/g, () => '$x');
-      found.push({ command, ...(command !== raw ? { asWritten: raw } : {}) });
-    }
+  if (language !== 'ruby' && language !== 'perl') return;
+  const shellTexts = [...bare.matchAll(/(?:%x|\bqx)\s*[([{]/g)];
+  // Between these brackets quotes and `#` belong to the command.
+  const asWritten = shellTexts.length > 0 ? bracketsIn(code) : undefined;
+  for (const { index, 0: head } of shellTexts) {
+    const open = index + head.length - 1;
+    const close = asWritten?.closed.get(open) ?? code.length;
+    goThrough(source, close - open);
+    const raw = code.slice(open + 1, close);
+    const command = raw.replace(/#\{[^{}]*\}/g, () => '$x');
+    found.push({ command, ...(command !== raw ? { asWritten: raw } : {}) });
   }
-  return found;
 }
 
 /** `['rm', '-rf', path]` and `spawn('rm', [path])`. */
-function fromArgumentList({ bare, code, language }: Source, deleterAt: number): CodeDeletion[] {
-  const open = openingBefore(bare, deleterAt);
+function fromArgumentList(source: Source, deleterAt: number): CodeDeletion[] {
+  const { bare, code, language, brackets } = source;
+  const open = openingBefore(brackets, deleterAt);
   if (open === undefined || bare[open] === '{') return [];
-  const close = closingOf(bare, open);
+  const close = closingOf(brackets, open, bare.length);
+  goThrough(source, close - deleterAt);
   if (/^\s*\+/.test(bare.slice(close + 1, close + 50))) return [{ unnamed: '' }];
   const items = splitTopLevelArgs(code.slice(deleterAt, close)).flatMap(itemsOf).filter((item) => !NO_PATH_RE.test(item));
   const written = items.map((item) => writtenPath(item, language));

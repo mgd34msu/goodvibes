@@ -1894,6 +1894,27 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /**
+   * Puts something among what failed for good that was tried elsewhere, so that the person finds it there and can have it
+   * tried again. It takes the place of an earlier one with the same reason and the same value in the field `sameIn`.
+   */
+  addDeadLetter({ kind, payload, error, attempts, sameIn }: {
+    readonly kind: string;
+    readonly payload: Readonly<Record<string, unknown>>;
+    readonly error: string;
+    readonly attempts: number;
+    readonly sameIn: string;
+  }, now = Date.now()): void {
+    if (this.closed) return;
+    const same = payload[sameIn];
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM outbox WHERE status = 'dead_letter' AND kind = ? AND last_error = ? AND json_extract(payload_json, ?) = ?")
+        .run(kind, error, `$.${sameIn}`, typeof same === 'string' ? same : null);
+      this.db.query(`INSERT INTO outbox (event_seq, kind, payload_json, status, attempts, max_attempts, last_error, dead_lettered_at, created_at)
+        VALUES (?, ?, ?, 'dead_letter', ?, ?, ?, ?, ?)`).run(this.getCurrentSeq(), kind, JSON.stringify(payload), attempts, attempts, error, now, now);
+    })();
+  }
+
+  /**
    * Schedule an exponential-backoff retry if attempts remain, otherwise transition
    * the outbox row cleanly to `dead_letter` for inspection/manual replay.
    */

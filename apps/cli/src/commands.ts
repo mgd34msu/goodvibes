@@ -77,7 +77,7 @@ import {
   type SavedHostProfile,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
-import { hasCommand, keepChoice } from './limited-rights.ts';
+import { hasCommand, keepOrSay } from './limited-rights.ts';
 import {
   acpAgentLines,
   changedLine,
@@ -1084,9 +1084,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         await ctx.client.call('session.update', { sessionId: ctx.sessionId, driverId: next });
-        await keepChoice(ctx.client, 'drivers.default', next).catch(() => {});
+        const notKept = await keepOrSay(ctx.client, 'drivers.default', next);
         ctx.refreshStatus?.();
-        ctx.write(`${nameOfProgram(next)} answers from now on.\n`);
+        ctx.write(`${nameOfProgram(next)} answers from now on.\n${notKept ? `${stripAllAnsi(notKept)}\n` : ''}`);
       },
     }),
     defineCommand({
@@ -2253,9 +2253,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         ctx.setTheme(next);
-        await keepChoice(ctx.client, 'display.theme', next).catch(() => {});
+        const notKept = await keepOrSay(ctx.client, 'display.theme', next);
         ctx.refreshStatus?.();
-        ctx.write(`Theme: ${sanitizeDisplayText(next)}.\n`);
+        ctx.write(`Theme: ${sanitizeDisplayText(next)}.\n${notKept ? `${stripAllAnsi(notKept)}\n` : ''}`);
       },
     }),
     defineCommand({

@@ -195,14 +195,40 @@ function contentOf(arriving: Arriving, headers: Headers): AsyncIterable<Uint8Arr
 const hostOf = (url: URL): string => url.hostname.replace(/^\[|\]$/g, '');
 const portOf = (url: URL): number => Number(url.port) || (url.protocol === 'https:' ? 443 : 80);
 
-function connectTo(url: URL, over?: Socket): Socket {
-  const host = hostOf(url);
-  const to = over ? { socket: over } : { host, port: portOf(url) };
-  if (url.protocol !== 'https:') return createConnection({ host, port: portOf(url) });
-  return connectTls({ ...to, rejectUnauthorized: !takesEveryCertificate(), ...(/^[\d.]+$|:/.test(host) ? {} : { servername: host }) });
+interface ConnectionInit {
+  /** Goes there first. Only for HTTPS. */
+  readonly proxy?: string | undefined;
+  /** One of the host's, looked up and checked already. A proxy looks the name up itself. */
+  readonly address?: string | undefined;
+  /** What the other side is offered to speak, HTTP/1.1 when it isn't said. */
+  readonly protocols?: readonly string[] | undefined;
 }
 
-async function openThrough(proxy: URL, url: URL, onOpen: (socket: Socket) => void): Promise<Socket> {
+function connectTo(url: URL, { address, protocols }: ConnectionInit = {}, over?: Socket): Socket {
+  const host = hostOf(url);
+  const there = { host: address ?? host, port: portOf(url) };
+  if (url.protocol !== 'https:') return createConnection(there);
+  return connectTls({
+    ...(over ? { socket: over } : there),
+    ...(protocols ? { ALPNProtocols: [...protocols] } : {}),
+    rejectUnauthorized: !takesEveryCertificate(),
+    ...(/^[\d.]+$|:/.test(host) ? {} : { servername: host }),
+  });
+}
+
+/** Begins to open a connection. `onOpen` hears of every one there is, as only the caller ends it. */
+export async function startConnection(url: URL, init: ConnectionInit, onOpen: (socket: Socket) => void): Promise<Socket> {
+  const proxy = url.protocol === 'https:' ? init.proxy : undefined;
+  const socket = proxy
+    ? await openThrough(new URL(proxy.includes('://') ? proxy : `http://${proxy}`), url, init, onOpen)
+    : connectTo(url, init);
+  onOpen(socket);
+  // Nobody else would notice that the other side has vanished without a word.
+  socket.setKeepAlive(true, LOOK_FOR_CONNECTION_MS);
+  return socket;
+}
+
+async function openThrough(proxy: URL, url: URL, init: ConnectionInit, onOpen: (socket: Socket) => void): Promise<Socket> {
   const socket = connectTo(proxy);
   onOpen(socket);
   const arriving = new Arriving(socket, proxy);
@@ -215,7 +241,7 @@ async function openThrough(proxy: URL, url: URL, onOpen: (socket: Socket) => voi
   const { status } = await readHead(arriving);
   if (status >= 300) throw new Error(`The proxy ${proxy.host} did not connect to ${to} (HTTP ${status}).`);
   arriving.letGo();
-  return connectTo(url, socket);
+  return connectTo(url, init, socket);
 }
 
 /** The proxy of the environment. `fetch` takes it by itself, web sockets and connections of one's own don't. */
@@ -244,13 +270,7 @@ export async function requestHeld(url: URL, init: HeldRequestInit): Promise<Resp
   };
   signal.addEventListener('abort', end, { once: true });
   try {
-    const proxy = url.protocol === 'https:' && init.proxy
-      ? new URL(init.proxy.includes('://') ? init.proxy : `http://${init.proxy}`)
-      : undefined;
-    const socket = proxy ? await openThrough(proxy, url, (first) => { sockets.push(first); }) : connectTo(url);
-    sockets.push(socket);
-    // Nobody else would notice that the other side has vanished without a word.
-    socket.setKeepAlive(true, LOOK_FOR_CONNECTION_MS);
+    const socket = await startConnection(url, { proxy: init.proxy }, (opened) => { sockets.push(opened); });
     const arriving = new Arriving(socket, url);
     await arriving.untilOpen();
     const { localAddress, remoteAddress, remotePort } = socket;

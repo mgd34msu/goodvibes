@@ -21,6 +21,16 @@ export function approvalNetworkText(
   return text && record.detectedDestinations?.length ? `${text} It names ${record.detectedDestinations.join(', ')}.` : text;
 }
 
+/** Every path that is deleted, one to a line, and what stands above them. Nothing when the summary names them all. */
+export function deletedPaths(record: Pick<ApprovalRecord, 'deletes'>): { readonly title: string; readonly lines: readonly string[] } | undefined {
+  if (!record.deletes?.length) return undefined;
+  return {
+    title: `All ${record.deletes.length} paths it deletes`,
+    // The name of a file can hold a line break, which must not make two paths of one.
+    lines: record.deletes.map((path) => path.replace(/[\r\n]/g, (mark) => (mark === '\n' ? '\\n' : '\\r'))),
+  };
+}
+
 /** A card without the list comes from an older daemon; once always works there. */
 export function approvalChoices(record: Pick<ApprovalRecord, 'scopes'>): readonly ApprovalScope[] {
   return record.scopes ?? ['once'];

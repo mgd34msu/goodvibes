@@ -3067,10 +3067,37 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     }
   };
 
-  /** Whether the tool of a step can have been at work when a restart cut it off in this session. Not while its card was open. */
-  const mayHaveCalled = (sessionId: string): boolean => {
-    if (!sink.getSession(sessionId)) return true;
-    return sink.listMessages(sessionId).some(({ tools: calls }) => calls?.length) && !sink.isLastApprovalDenied(sessionId);
+  /** Notes in the session of a step whether its tool has begun. That it has is on the disk before it does, so that a power cut can't undo it. */
+  const noteToolBegun = (sessionId: string, hasBegun: boolean): void => {
+    const note = (): void => {
+      sink.db.query('UPDATE daemon_workflow_run_sessions SET tool_begun = ? WHERE session_id = ?').run(hasBegun ? 1 : 0, sessionId);
+    };
+    if (!hasBegun) return note();
+    sink.db.exec('PRAGMA synchronous = FULL');
+    try {
+      note();
+    } finally {
+      sink.db.exec(`PRAGMA synchronous = ${sink.synchronousMode}`);
+    }
+  };
+
+  /**
+   * What is known of the tool of a step that the end of GoodVibes cut off in this session: what came of it when only the
+   * step had not ended yet, or nothing when it may have been at work. Undefined when it had not begun, or its card was open.
+   */
+  const cutOffTool = (sessionId: string): { readonly ok: boolean; readonly output: string; readonly error?: string | undefined } | 'unknown' | undefined => {
+    if (!sink.getSession(sessionId)) return 'unknown';
+    const message = sink.listMessages(sessionId).find(({ tools: calls }) => calls?.length);
+    const call = message?.tools?.[0];
+    if (!message || !call) return undefined;
+    if (call.status === 'done' || call.status === 'error') {
+      const [kept] = message.turnId ? sink.getToolOutputs(sessionId, message.turnId, [call.callId]) : [];
+      return { ok: call.status === 'done', output: kept?.text ?? '', error: call.error };
+    }
+    const noted = sink.db.query<{ tool_begun: number | null }, [string]>(
+      'SELECT tool_begun FROM daemon_workflow_run_sessions WHERE session_id = ?',
+    ).get(sessionId);
+    return noted?.tool_begun === 0 || sink.isLastApprovalDenied(sessionId) ? undefined : 'unknown';
   };
 
   const callToolOfStep: WorkflowToolRunner = async (step, context) => {
@@ -3098,8 +3125,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     if (tool.project !== undefined && tool.project !== project.path) {
       throw new Error(`Workflow tool step "${step.name}" uses "${toolName}", which is only for the project ${tool.project}`);
     }
-    if (context.continueIn !== undefined && tool.riskClass !== 'read' && !tool.isRepeatable && mayHaveCalled(context.continueIn)) {
-      throw new Error(MAY_HAVE_BEEN_DONE);
+    if (context.continueIn !== undefined && tool.riskClass !== 'read' && !tool.isRepeatable) {
+      const before = cutOffTool(context.continueIn);
+      if (before === 'unknown') throw new Error(MAY_HAVE_BEEN_DONE);
+      if (before) {
+        snapshotWorkflowRunExposure(context, context.continueIn);
+        if (!before.ok) throw new Error(toolFailureText(toolName, before));
+        return before.output;
+      }
     }
     const rawArgs = step.toolInput ?? {};
     const repaired = await tools.prepareArguments(tool.name, rawArgs, { judgmentPort: live.currentJudgmentPort, signal: combinedSignal });
@@ -3117,6 +3150,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     stepCallStorage.getStore()?.onSession?.(sess.id);
     markTriggerOrigin(sess.id);
     registerAndInheritWorkflowSession(context, sess.id, context.priorOutputs);
+    noteToolBegun(sess.id, false);
     if (isAnsweredStep(context)) engine.setSessionInteractiveOwner(sess.id, true);
     const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
     const desc = tool.describeActivity(parsed, { sessionId: sess.id, workspaceRoot: project.path, additionalWorkspaceRoots: wfWsCtx?.additionalWorkspaceRoots });
@@ -3199,7 +3233,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     };
     let result: Awaited<ReturnType<typeof tool.execute>>;
     try {
-      result = await tool.execute(gate.updatedInput ? readToolInput(tool.inputSchema, gate.updatedInput) : parsed, {
+      const input = gate.updatedInput ? readToolInput(tool.inputSchema, gate.updatedInput) : parsed;
+      noteToolBegun(sess.id, true);
+      result = await tool.execute(input, {
         sessionId: sess.id,
         workspaceRoot: project.path,
         ...(wfWsCtx && wfWsCtx.additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots: wfWsCtx.additionalWorkspaceRoots } : {}),

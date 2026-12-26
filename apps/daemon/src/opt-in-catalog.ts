@@ -46,7 +46,7 @@ import type {
   PowerManagerOptions,
   PowerSleepEdgeEvent,
 } from '@goodvibes/mod-power';
-import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
+import type { NoticeHooks, RemoteAccessService } from '@goodvibes/mod-remote-access';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
@@ -578,6 +578,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onSkillProposalsChanged?: (() => void) | undefined;
   readonly isIdle?: (() => boolean) | undefined;
   readonly onObserveReady?: ((svc: ObserveService | null) => void) | undefined;
+  readonly noticeHooks?: NoticeHooks | undefined;
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
   readonly onCloudflareReady?: ((svc: CloudflareService | null) => void) | undefined;
   readonly onChannelsReady?: ((mgr: ChannelManager | null) => void) | undefined;
@@ -1833,6 +1834,8 @@ export function createDefaultOptInCatalog(deps: {
           onRelayIdentityRotated: deps.onRelayIdentityRotated,
           resolveWebAuthnPolicy: deps.resolveWebAuthnPolicy,
           isStepUpRequired: deps.isStepUpRequired,
+          isStillSo: deps.noticeHooks?.isStillSo,
+          onUndelivered: deps.noticeHooks?.onUndelivered,
         },
       );
       return {

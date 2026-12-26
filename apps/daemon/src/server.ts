@@ -167,6 +167,7 @@ import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
+import { DeviceNotices } from './device-notices.ts';
 import { DeviceRequests } from './device-requests.ts';
 import { createAskDeviceTool } from './device-tool.ts';
 import { hasConversation } from './driver-reopen.ts';
@@ -805,6 +806,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       cleanupRefs.auth?.broadcastCustomEvent(event, { targetDeviceId: deviceId });
     });
     cleanupRefs.deviceRequests = deviceRequests;
+    const deviceNotices = new DeviceNotices(sink, live, phoneCommandStore, clockNow);
+    engine.registerOutboxHandler(deviceNotices.tryAgain.kind, deviceNotices.tryAgain.handler);
     const workflowCalls = new WorkflowCalls(live, sink);
     const sessionWaits = new SessionWaits(sink, (sessionId) => engine.isCutOffByPause(sessionId));
     const failedBootModules = new FailedModules(() => {
@@ -1690,6 +1693,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       mcpPinStore,
       phoneCommandStore,
       lentDevices,
+      deviceNotices,
       deviceRequests,
       workflowCalls,
       sessionWaits,

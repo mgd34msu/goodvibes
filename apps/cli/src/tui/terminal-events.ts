@@ -7,13 +7,14 @@ import {
 } from '@goodvibes/contracts';
 import { approvalChoices, approvedText, limitedLine, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
-import { keepChoice } from '../limited-rights.ts';
 import { programOf, setSessionModel } from '../program-models.ts';
 import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
+  typeInPanel,
 } from './modal-keys/plugins-panels.ts';
+import { chooseTheme } from './modal-keys/settings-modules.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -497,9 +498,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             if (target) {
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
                 actions.closeModal(null);
-                actions.setThemeId(target.id);
-                void keepChoice(tui.client, 'display.theme', target.id).catch(() => {});
-                actions.setTransientStatus(`Theme: ${target.name}`);
+                chooseTheme(tui, actions, target);
               } else {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 actions.setThemeId(target.id);
@@ -1001,6 +1000,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         typeInChannel(actions, wm, singleLinePaste);
       } else if (wm.kind === 'hosts') {
         typeInHosts(actions, wm, singleLinePaste);
+      } else if (wm.kind === 'plugins') {
+        if (wm.confirmAction) return;
+        wm.query += singleLinePaste;
+        wm.selectedIndex = 0;
+        actions.renderNow();
+      } else if (wm.kind === 'panels') {
+        typeInPanel(actions, wm, singleLinePaste);
       } else if (wm.kind === 'pages') {
         wm.type(stripAllAnsi(ev.text.replace(/\r\n?/g, '\n')));
       } else if (wm.kind === 'contract-change') {

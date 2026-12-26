@@ -1171,7 +1171,7 @@ describe('CodeIndexStore, Codemode, and MCP hardening', () => {
         const reloaded = await host.reload();
         const afterTamper = reloaded.find((s) => s.id === 'asset-heavy-plugin');
         expect(afterTamper?.state).toBe('quarantined');
-        expect(afterTamper?.reason).toBe('tampered_files');
+        expect(afterTamper?.reason).toStartWith('Its files have changed');
       } finally {
         await host.dispose();
       }

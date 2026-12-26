@@ -52,17 +52,12 @@ describe('Embedded QuickJS WASM asset & minRuntimeVersion enforcement', () => {
     expect(checkMinRuntimeVersion('4.2.0', '4.1.9').ok).toBe(true);
     expect(checkMinRuntimeVersion('4.2.0', '3.9.9').ok).toBe(true);
 
-    const tooNew = checkMinRuntimeVersion('4.2.0', '4.3.0');
-    expect(tooNew.ok).toBe(false);
-    expect(tooNew.reason).toContain('min_runtime_version_not_met');
-
-    const tooNewPatch = checkMinRuntimeVersion('4.2.0', '4.2.1');
-    expect(tooNewPatch.ok).toBe(false);
-    expect(tooNewPatch.reason).toContain('min_runtime_version_not_met');
-
-    const badSpec = checkMinRuntimeVersion('4.2.0', 'invalid');
-    expect(badSpec.ok).toBe(false);
-    expect(badSpec.reason).toContain('invalid_min_runtime_version');
+    expect(checkMinRuntimeVersion('4.2.0', '4.3.0')).toEqual({ ok: false, reason: 'It needs GoodVibes 4.3.0 or newer, and this is 4.2.0.' });
+    expect(checkMinRuntimeVersion('4.2.0', '4.2.1')).toEqual({ ok: false, reason: 'It needs GoodVibes 4.2.1 or newer, and this is 4.2.0.' });
+    expect(checkMinRuntimeVersion('4.2.0', 'invalid')).toEqual({
+      ok: false,
+      reason: 'Its manifest asks for GoodVibes "invalid", which is not a version number like 4.5.0.',
+    });
   });
 
   test('PluginRuntimeHost quarantines plugins whose minRuntimeVersion exceeds runtimeVersion and activates compatible ones', async () => {
@@ -127,9 +122,9 @@ describe('Embedded QuickJS WASM asset & minRuntimeVersion enforcement', () => {
       const byId = new Map(statuses.map((s) => [s.id, s]));
       expect(byId.get('compat-plugin')?.state).toBe('active');
       expect(byId.get('future-plugin')?.state).toBe('quarantined');
-      expect(byId.get('future-plugin')?.reason).toContain('min_runtime_version_not_met');
+      expect(byId.get('future-plugin')?.reason).toStartWith('It needs GoodVibes');
       expect(byId.get('badver-plugin')?.state).toBe('quarantined');
-      expect(byId.get('badver-plugin')?.reason).toContain('invalid_min_runtime_version');
+      expect(byId.get('badver-plugin')?.reason).toContain('is not a version number');
     } finally {
       await host.dispose();
     }
@@ -190,7 +185,7 @@ describe('Embedded QuickJS WASM asset & minRuntimeVersion enforcement', () => {
       const byId = new Map(statuses.map((s) => [s.id, s]));
       expect(byId.get('compat-skill')?.state).toBe('active');
       expect(byId.get('future-skill')?.state).toBe('quarantined');
-      expect(byId.get('future-skill')?.reason).toContain('min_runtime_version_not_met');
+      expect(byId.get('future-skill')?.reason).toStartWith('It needs GoodVibes');
     } finally {
       await loader.dispose();
     }
@@ -273,12 +268,12 @@ describe('Embedded QuickJS WASM asset & minRuntimeVersion enforcement', () => {
       const statuses = await host.reload();
       const byId = new Map(statuses.map((s) => [s.id, s]));
       expect(byId.get('manifest-only-future')?.state).toBe('quarantined');
-      expect(byId.get('manifest-only-future')?.reason).toContain('min_runtime_version_not_met');
+      expect(byId.get('manifest-only-future')?.reason).toStartWith('It needs GoodVibes');
       expect(byId.get('manifest-stricter')?.state).toBe('quarantined');
-      expect(byId.get('manifest-stricter')?.reason).toContain('min_runtime_version_not_met');
+      expect(byId.get('manifest-stricter')?.reason).toStartWith('It needs GoodVibes');
       expect(byId.get('manifest-compat')?.state).toBe('active');
       expect(byId.get('manifest-badver')?.state).toBe('quarantined');
-      expect(byId.get('manifest-badver')?.reason).toContain('invalid_min_runtime_version');
+      expect(byId.get('manifest-badver')?.reason).toContain('is not a version number');
     } finally {
       host.dispose();
     }

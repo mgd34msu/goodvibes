@@ -166,7 +166,7 @@ describe('Plugin trust confirmation & read-only exec confinement', () => {
           id: 'unsigned-net-shell',
           trustTier: 'untrusted',
           state: 'quarantined',
-          reason: 'tampered_files',
+          reason: expect.stringMatching(/^Its files have changed/),
         });
       } finally {
         host.dispose();

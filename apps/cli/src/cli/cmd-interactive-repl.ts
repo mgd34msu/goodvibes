@@ -1588,7 +1588,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeInline('\n');
         const picked = await invokePicker({
           title: 'Reverse History Search (Ctrl+R)',
-          items: liveHistory.slice(0, 100).map((h, i) => ({ id: String(i), label: h, category: 'History' })),
+          items: liveHistory.map((h, i) => ({ id: String(i), label: h, category: 'History' })),
           placeholder: 'Search previous prompts & commands...',
           theme: getEffectiveTheme(),
           out: writeInline,

@@ -2658,7 +2658,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const openHistorySearch = async (): Promise<void> => {
     const picked = await openModalPicker({
       title: 'Reverse History Search (Ctrl+R)',
-      items: tui.liveHistory.slice(0, 100).map((h, i) => ({ id: String(i), label: h, category: 'History' })),
+      items: tui.liveHistory.map((h, i) => ({ id: String(i), label: h, category: 'History' })),
       placeholder: 'Search previous prompts & commands...',
     });
     if (picked) {

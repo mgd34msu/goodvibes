@@ -35,6 +35,7 @@ export {
 } from './session-tree-and-durable.ts';
 export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
+export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
 export {
   addModelMessages,
   changeModelMessages,

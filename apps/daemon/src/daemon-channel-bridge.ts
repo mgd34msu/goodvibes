@@ -353,7 +353,7 @@ export function createDaemonChannelBridge(deps: {
       const machines = getClusterBridges();
       const ciWatch = capturedCiWatch && live.ciWatchService === capturedCiWatch ? capturedCiWatch : undefined;
       // One that waits for the end of a repair is only told now.
-      const mayRepair = Boolean(ciWatch && failingChecks && !target.failureWaits && !ciWatch.whyNoRepair(target.id, target.policyRevision));
+      const mayRepair = Boolean(ciWatch && failingChecks && !target.failureWaits && !target.isFromBackup && !ciWatch.whyNoRepair(target.id, target.policyRevision));
       if (!mayRepair) ciWatch?.holdFailure(target.id);
       const failure = ciWatch?.failureOf(target, checks);
       const isTold = mayRepair && failure !== undefined && ciWatch?.knownFailures.find(failure.runs).isTold === true;
@@ -366,7 +366,7 @@ export function createDaemonChannelBridge(deps: {
           return;
         }
       }
-      if (!isTold) push(summary);
+      if (!isTold) push(target.isFromBackup ? `It may be repaired where your backup comes from, so no repair begins here. ${summary}` : summary);
       if (!mayRepair || !project || !ciWatch || !failure || live.ciWatchService !== ciWatch) return;
       // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
       const contRes = ciWatch.beginContinuation({

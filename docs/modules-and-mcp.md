@@ -73,6 +73,8 @@ What you write while GoodVibes is off is answered when it starts again, each mes
 
 After you restore a backup, the same goes for what was written since the backup was made. But if GoodVibes went on after the backup and wrote in a Slack, Discord, or ntfy channel, your messages from before that are left out, because they may have been carried out already. The session of the channel says how many there were and from when to when. While the channel has no session yet, the channel says it in **Places** → **Channels**.
 
+A message that had arrived and had no answer yet when the backup was made is not answered by itself. It waits in **Places** → **Channels**, and on the channel's page in the terminal app, until you have it answered or remove it. A reply that was still to be sent is there too, among the messages that did not arrive.
+
 A Slack, Discord, or Telegram channel listens as soon as it is on and its tokens are saved, in whichever order you do that. While a token is missing, the channel says which one. When you replace a token, the channel goes on with the new one, and when you delete it, the channel stops listening. An ntfy channel listens once you press **Start**. A channel you stopped stays stopped until you start it again.
 
 A channel works in the project you choose for it, and with **Auto** in the one you used last. You can change it any time. When there is no project for a message, GoodVibes says so in the chat, and what to do.

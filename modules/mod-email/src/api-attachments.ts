@@ -10,7 +10,7 @@ import { placedAttachments, receivedAttachment, type AttachmentPlace, type Recei
  * Asks a mail service for one URL, with the authorization of the account it is for. The answer may take as long as it
  * needs; when nothing at all comes for a minute, it fails.
  */
-export type AccountRequest = (url: string, signal?: AbortSignal) => Promise<Response>;
+export type AccountRequest = (url: string, signal?: AbortSignal, method?: 'DELETE') => Promise<Response>;
 
 export interface MailApi {
   /** A short answer; undefined when there is nothing at this address. */

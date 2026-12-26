@@ -19,7 +19,7 @@ import {
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ListPage } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
-import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';

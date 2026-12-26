@@ -19,16 +19,9 @@ import {
 import { describeLeftAlone, elsewhereLine, fleetNodeStatus, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
-import {
-  closeDesktopPreviewWindow,
-  isDesktopShell,
-  isLoopbackHostName,
-  openDesktopPreviewWindow,
-  openExternalUrl,
-  parseSafeDaemonUrl,
-  revealInFileManager,
-} from '../lib/desktop-bridge.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
+import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
+import { isDesktopShell, isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { folderCommits } from '../lib/folder-commits.ts';
 import {

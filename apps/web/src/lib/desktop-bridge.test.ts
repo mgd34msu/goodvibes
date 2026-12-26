@@ -4,26 +4,28 @@ import { resolve } from 'node:path';
 import {
   captureDesktopScreenshot,
   closeDesktopPreviewWindow,
-  consumePairingFragment,
-  defaultSameOriginWsUrl,
-  getAppBasePath,
   getDaemonBootDiagnostics,
-  isDesktopShell,
-  matchesCurrentSwScope,
   openDesktopPreviewWindow,
   openWorkspaceFile,
-  parseSafeDaemonUrl,
-  resolveDaemonConnection,
   restartLocalDaemon,
   revealInFileManager,
   saveDesktopHost,
   subscribeDesktopDaemonEvents,
-  subscribeDesktopMenuEvents,
   transcribeDesktopSpeech,
-  validateDaemonWsUrl,
   waitForDesktopDaemon,
-  type DaemonBootErrorEvent,
   type DaemonReadyEvent,
+} from './desktop-actions.ts';
+import {
+  consumePairingFragment,
+  defaultSameOriginWsUrl,
+  getAppBasePath,
+  isDesktopShell,
+  matchesCurrentSwScope,
+  parseSafeDaemonUrl,
+  resolveDaemonConnection,
+  subscribeDesktopMenuEvents,
+  validateDaemonWsUrl,
+  type DaemonBootErrorEvent,
 } from './desktop-bridge.ts';
 import {
   assessPairingOrigin,
@@ -582,14 +584,14 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
       { cmd: 'open_workspace_file', args: { path: 'src/index.ts', workspaceRoot: '/home/dev/repo' } },
     ]);
 
-    // Verify 100% IPC sync & zero dead commands across lib.rs, build.rs, capabilities/default.json, and desktop-bridge.ts
+    // Verify 100% IPC sync & zero dead commands across lib.rs, build.rs, capabilities/default.json, desktop-bridge.ts, and desktop-actions.ts
     const tauriRoot = resolve(import.meta.dir, '../../../desktop/src-tauri');
     const libRs = readFileSync(resolve(tauriRoot, 'src/lib.rs'), 'utf8');
     const buildRs = readFileSync(resolve(tauriRoot, 'build.rs'), 'utf8');
     const capJson = JSON.parse(readFileSync(resolve(tauriRoot, 'capabilities/default.json'), 'utf8')) as {
       readonly permissions: readonly string[];
     };
-    const bridgeSrc = readFileSync(resolve(import.meta.dir, 'desktop-bridge.ts'), 'utf8');
+    const bridgeSrc = ['desktop-bridge.ts', 'desktop-actions.ts'].map((name) => readFileSync(resolve(import.meta.dir, name), 'utf8')).join('\n');
 
     expect(libRs).not.toContain('fn load_window_state(');
     expect(libRs).not.toContain('fn save_window_state(');

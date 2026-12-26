@@ -2,7 +2,7 @@ import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type Re
 import { Download, ExternalLink, Eye, Paperclip, X } from 'lucide-react';
 import { readMailFile, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, mailPieces, pictureType } from '@goodvibes/contracts';
-import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { detectDocumentKind } from '../lib/document-parsers.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';

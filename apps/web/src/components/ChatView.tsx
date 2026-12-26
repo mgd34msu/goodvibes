@@ -344,6 +344,7 @@ export function ChatView(props: {
   const autonomyLevel = stateProp ? stateProp.autonomyLevel : storeAutonomyLevel;
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
   const drivers = stateProp ? stateProp.drivers : storeDrivers.drivers;
+  const programAccounts = stateProp ? stateProp.programAccounts : storeAccounts;
   const approvals = stateProp ? stateProp.approvals : storeApprovals;
   const secretPrompts = (stateProp ? stateProp.pendingSecretPrompts : storeSecretPrompts)
     .filter((prompt) => secretPromptIn([prompt], activeSessionId));
@@ -1375,7 +1376,7 @@ export function ChatView(props: {
     ? acpAgents.find((agent) => agent.id === selectedAcpAgentId)?.displayName ?? selectedAcpAgentId
     : PROGRAM_NAMES[activeDriverId];
   /** Why the program of the conversation takes no message now. */
-  const programTrouble = activeSession && accountTrouble(stateProp ? stateProp.programAccounts : storeAccounts, program, activeSession.projectId);
+  const programTrouble = activeSession && accountTrouble(programAccounts, program, activeSession.projectId);
   const chooseModel = async (modelId: string | undefined): Promise<void> => {
     const sid = activeSessionId ?? await onEnsureSession();
     if (!sid || !client) return;
@@ -1431,7 +1432,8 @@ export function ChatView(props: {
     return () => {
       cancelled = true;
     };
-  }, [client, activeDriverId, activeSessionId]);
+    // The service sends the accounts anew when an agent was added or removed.
+  }, [client, activeDriverId, activeSessionId, programAccounts]);
 
   const signInToProgram = (): void => {
     if (activeDriverId === 'native') onOpenSettings('providers');

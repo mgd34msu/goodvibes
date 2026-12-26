@@ -168,6 +168,7 @@ export function registerProviderRpcs(
     drivers,
     nativeDriver,
     harnessProviderService,
+    driverStatuses,
     programAccounts,
     programSetups,
     pluginHost,
@@ -1955,9 +1956,7 @@ export function registerProviderRpcs(
       if (p?.refresh) {
         await Promise.all(drivers.list().map(({ id }) => harnessProviderService.refreshStatus(id, {})));
       }
-      const statuses = await drivers.probeAll();
-      sink.setDriverStatuses(statuses);
-      return { drivers: sanitizeDriverStatusesForPrincipal(statuses, requestPrincipalStorage.getStore()) };
+      return { drivers: sanitizeDriverStatusesForPrincipal(await driverStatuses.read(), requestPrincipalStorage.getStore()) };
     },
   });
 

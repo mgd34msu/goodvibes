@@ -350,6 +350,11 @@ export class ProgramAccounts {
     this.deps.changed();
   }
 
+  /** An ACP agent was added, or got another name. */
+  agentsAdded(): void {
+    this.deps.changed();
+  }
+
   private forget(program: ProgramRef, left?: StoredAccount): void {
     this.save(program, left, secretsIn(this.stored(program)).map((secret) => ({ ...secret, value: undefined })));
   }

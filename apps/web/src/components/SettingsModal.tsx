@@ -782,7 +782,7 @@ export function SettingsModal(props: {
                   })}
                 </div>
                 <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
-                  <DriversAndContextPanel client={client} connected={state.connection === 'connected'} onNotify={onNotify} />
+                  <DriversAndContextPanel client={client} connected={state.connection === 'connected'} accounts={state.programAccounts} onNotify={onNotify} />
                 </Suspense>
               </div>
             )}

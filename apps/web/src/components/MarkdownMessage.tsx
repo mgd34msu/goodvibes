@@ -30,7 +30,7 @@ export function classifyMarkdownImageSource(
   pageHref?: string,
 ): MarkdownImageDecision {
   const src = rawSrc?.trim() ?? '';
-  if (!src) return { kind: 'blocked', reason: 'empty image URL' };
+  if (!src) return { kind: 'blocked', reason: 'it has no address' };
 
   if (SAFE_RASTER_DATA_IMAGE_RE.test(src)) {
     return { kind: 'inline', url: src };
@@ -38,7 +38,7 @@ export function classifyMarkdownImageSource(
 
   // Reject any other data:, file:, blob:, javascript:, vbscript: schemes outright
   if (/^(?:data|file|blob|javascript|vbscript):/i.test(src)) {
-    return { kind: 'blocked', reason: 'disallowed image scheme' };
+    return { kind: 'blocked', reason: 'only pictures from web addresses are shown' };
   }
 
   const baseHref =
@@ -53,21 +53,21 @@ export function classifyMarkdownImageSource(
       resolved = new URL(src, baseHref);
     }
   } catch {
-    return { kind: 'blocked', reason: 'malformed image URL' };
+    return { kind: 'blocked', reason: 'its address is not valid' };
   }
 
   if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
-    return { kind: 'blocked', reason: `disallowed scheme (${resolved.protocol})` };
+    return { kind: 'blocked', reason: 'only pictures from web addresses are shown' };
   }
 
   if (resolved.username || resolved.password) {
-    return { kind: 'blocked', reason: 'embedded credentials in image URL' };
+    return { kind: 'blocked', reason: 'its address has a password in it' };
   }
 
   try {
     const pageUrl = new URL(baseHref);
     if (resolved.origin === pageUrl.origin) {
-      return { kind: 'blocked', reason: 'same-origin path' };
+      return { kind: 'blocked', reason: 'its address leads to GoodVibes itself' };
     }
   } catch {
     // Non-standard base href; fall through to remote click-to-load
@@ -124,7 +124,7 @@ export function MarkdownImage(props: { readonly src?: string | undefined; readon
     return (
       <span className="gv-img-guard">
         <ImageIcon size={13} />
-        <span>Blocked image ({decision.reason})</span>
+        <span>A picture is not shown: {decision.reason}</span>
       </span>
     );
   }
@@ -144,14 +144,14 @@ export function MarkdownImage(props: { readonly src?: string | undefined; readon
   return (
     <span className="gv-img-guard">
       <ImageIcon size={13} />
-      <span>Remote image blocked for privacy ({decision.hostLabel})</span>
+      <span>A picture from {decision.hostLabel}. Loading it tells that site that you read this.</span>
       <button
         type="button"
         className="gv-btn"
         style={{ padding: '2px 8px', fontSize: 11 }}
         onClick={() => setApprovedUrl(decision.url)}
       >
-        Load image
+        Load Picture
       </button>
     </span>
   );
@@ -273,7 +273,7 @@ const MARKDOWN_COMPONENTS: Components = {
     const safeHref = sanitizeMarkdownHref(href);
     if (!safeHref) {
       return (
-        <span className="gv-blocked-link" title="Blocked unsafe link">
+        <span className="gv-blocked-link" title="This link can't be opened: only web addresses can">
           {children}
         </span>
       );

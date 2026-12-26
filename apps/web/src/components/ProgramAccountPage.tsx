@@ -107,7 +107,7 @@ export function ProgramAccountPage(props: {
     });
     if (!isDone) return;
     onNotify(`${account.name} is back at its defaults.`, 'success');
-    setDraft(EMPTY_DRAFT);
+    setDraft((now) => (now === draft ? EMPTY_DRAFT : now));
   };
   const close = (): void => {
     if (change) setAsks('leave');

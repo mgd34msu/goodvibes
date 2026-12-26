@@ -15,6 +15,7 @@ import {
   type AuthPrincipal,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
+import { PASSKEY_NOT_CHECKED, PASSKEYS_ARE_OFF, RELAY_KEY_IS_NEW } from '../passkey-gate.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 import type { HttpRequestHelpers } from './shared.ts';
 
@@ -149,7 +150,7 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
           refusalCode: 'no-credentials-registered',
           nextAction: guidance.nextAction,
           next: guidance.next,
-          message: 'WebAuthn step-up is required for relayed backup export, but mod-remote-access is disabled.',
+          message: PASSKEYS_ARE_OFF,
         },
         428,
       );
@@ -185,7 +186,7 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
         return new Response('Service Unavailable', { status: 503 });
       }
       return jsonNoStore(
-        { ok: false, code: 'STEP_UP_REQUIRED', message: 'WebAuthn step-up verification failed.' },
+        { ok: false, code: 'STEP_UP_REQUIRED', message: PASSKEY_NOT_CHECKED },
         428,
       );
     }
@@ -215,7 +216,7 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
           refusalCode: 'binding-mismatch',
           nextAction: guidance.nextAction,
           next: guidance.next,
-          message: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+          message: RELAY_KEY_IS_NEW,
         },
         428,
       );

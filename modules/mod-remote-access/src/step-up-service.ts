@@ -225,6 +225,10 @@ const NEXT_ACTION_GUIDANCE: Readonly<Record<StepUpNextAction, string>> = {
   'register-locally': 'Register a passkey while connected directly to the daemon (same network), then retry.',
 };
 
+/** A paired device adds its own passkey only for a while after the owner has offered it. */
+export const PASSKEY_NOT_OFFERED = 'This device can\'t add a passkey now. Offer it one from the computer GoodVibes runs on, then try again.';
+export const PASSKEY_NOT_OVER_RELAY = 'A passkey can\'t be added over a relay. Add it on the computer GoodVibes runs on, or from its own network.';
+
 export function describeStepUpRefusal(code: StepUpRefusalCode): {
   readonly nextAction: StepUpNextAction;
   readonly next: readonly string[];
@@ -261,13 +265,13 @@ export class StepUpService {
       return {
         admitted: false,
         activeCredentials: 0,
-        reason: 'Refused enabling relay step-up requirement while 0 owner passkeys are registered (would lock out remote mutations). Register a passkey locally first.',
+        reason: 'Add a passkey first. Without one, nothing could be changed from elsewhere any more.',
       };
     }
     return {
       admitted: true,
       activeCredentials: activeOwnerCreds,
-      reason: enable ? `Step-up enabled with ${activeOwnerCreds} active owner passkey(s).` : 'Step-up disabled.',
+      reason: enable ? 'What is changed from elsewhere needs a passkey now.' : 'What is changed from elsewhere needs no passkey any more.',
     };
   }
 
@@ -317,12 +321,12 @@ export class StepUpService {
     readonly ttlMs?: number | undefined;
   }): StepUpRegistrationChallengeRecord {
     if (input.viaRelay) {
-      throw new Error('Refused passkey registration over relay tunnel — register passkeys on a direct local connection only.');
+      throw new Error(PASSKEY_NOT_OVER_RELAY);
     }
     const offeredTo = input.offeredTo?.trim();
     if (input.offeredTo !== undefined) {
       if (!offeredTo || !this.hasValidRegistrationOffer(offeredTo)) {
-        throw new Error(`No valid passkey registration offer for "${offeredTo || input.principalId}"`);
+        throw new Error(PASSKEY_NOT_OFFERED);
       }
     }
     const now = this.nowFn();
@@ -369,13 +373,13 @@ export class StepUpService {
     readonly requireUserVerification?: boolean | undefined;
   }): StepUpCredentialRecord {
     if (input.viaRelay) {
-      throw new Error('Refused passkey registration over relay tunnel — register passkeys on a direct local connection only.');
+      throw new Error(PASSKEY_NOT_OVER_RELAY);
     }
     const now = this.nowFn();
     const pending = this.registrationChallenges.get(input.challenge.trim());
     if (!pending || pending.expiresAt <= now) {
       this.registrationChallenges.delete(input.challenge.trim());
-      throw new Error('WebAuthn registration challenge not found, expired, or already used');
+      throw new Error('That took too long. Add the passkey once more.');
     }
     const callerPrincipal = input.callerPrincipalId?.trim() || undefined;
     if (pending.offeredTo !== undefined) {
@@ -384,7 +388,7 @@ export class StepUpService {
       }
       if (!this.hasValidRegistrationOffer(pending.offeredTo)) {
         this.registrationChallenges.delete(pending.challenge);
-        throw new Error(`Passkey registration offer for "${pending.offeredTo}" is missing or expired`);
+        throw new Error(PASSKEY_NOT_OFFERED);
       }
     } else {
       if (input.callerIsNonOwner) {
@@ -405,7 +409,7 @@ export class StepUpService {
       requireUserVerification: input.requireUserVerification,
     });
     if (!verified.ok || !verified.credentialId || !verified.publicKeyCoseBase64Url) {
-      throw new Error(`WebAuthn registration rejected (${verified.refusalCode ?? 'invalid'}): ${verified.reason ?? 'verification failed'}`);
+      throw new Error(`The passkey was not added: ${verified.reason ?? verified.refusalCode ?? 'it could not be checked'}`);
     }
     return this.registerCredential({
       credentialId: verified.credentialId,
@@ -430,7 +434,7 @@ export class StepUpService {
   }): StepUpCredentialRecord {
     // Hard security invariant: passkey registration is ALWAYS forbidden over relay
     if (input.viaRelay) {
-      throw new Error('Refused passkey registration over relay tunnel — register passkeys on a direct local connection only.');
+      throw new Error(PASSKEY_NOT_OVER_RELAY);
     }
     const decoded = decodeCosePublicKey(base64UrlDecode(input.publicKeyCoseBase64Url));
     if (!decoded.ok) {
@@ -450,7 +454,7 @@ export class StepUpService {
     return this.db.transaction(() => {
       if (input.offeredTo !== undefined) {
         if (!offeredTo || !this.consumeRegistrationOffer(offeredTo)) {
-          throw new Error(`No valid passkey registration offer for "${offeredTo || ''}"`);
+          throw new Error(PASSKEY_NOT_OFFERED);
         }
       }
       const existing = this.db.query<{ revoked_at: number | null }, [string]>(
@@ -459,8 +463,8 @@ export class StepUpService {
       if (existing) {
         throw new Error(
           existing.revoked_at !== null
-            ? `Refused re-registering revoked passkey credentialId "${credentialId}"`
-            : `Passkey credentialId "${credentialId}" is already registered`,
+            ? 'This passkey was removed from GoodVibes. Make a new one.'
+            : 'GoodVibes has this passkey already.',
         );
       }
       const now = this.nowFn();
@@ -581,7 +585,7 @@ export class StepUpService {
         ).get()?.c ?? 0;
         if (activeOwnerCount <= 1) {
           throw new Error(
-            'Refused removing the last active passkey while remote.requireStepUpForMutations is enabled. Disable remote.requireStepUpForMutations or register a replacement passkey first.',
+            'This is your last active passkey, and what is changed from elsewhere needs one. Add another, or switch that off first.',
           );
         }
       }

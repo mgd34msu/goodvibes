@@ -143,6 +143,7 @@ function mapBedrockExceptionToAnthropicErrorType(exceptionType?: string, errorCo
 export async function readBedrockEventStream(
   stream: ReadableStream<Uint8Array>,
   onData: (data: string) => void,
+  options?: Pick<NonNullable<Parameters<typeof readSseLines>[2]>, 'isWhole'>,
 ): Promise<void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -150,10 +151,13 @@ export async function readBedrockEventStream(
   let bufStart = 0;
   let bufEnd = 0;
   const pace = new Pace();
+  let isReading = false;
   let finished = false;
   try {
     while (true) {
+      isReading = true;
       const { value, done } = await reader.read();
+      isReading = false;
       if (done) finished = true;
       if (value && value.length > 0) {
         notePieceOfAnswer();
@@ -260,6 +264,7 @@ export async function readBedrockEventStream(
     if (!finished) {
       await reader.cancel().catch(() => {});
     }
+    if (isReading && options?.isWhole?.()) return;
     throw err;
   } finally {
     reader.releaseLock();
@@ -967,17 +972,19 @@ export async function callAnthropic(
         }
       };
 
+      const callsTools = (): boolean => toolCalls.length > 0 || [...activeBlocks.values()].some((block) => block.kind === 'tool_use');
+      const isWhole = (): boolean => finishReason !== undefined && !callsTools();
       const classified = await classifyResponseStream(resp);
       if (classified.kind === 'sse' && classified.stream) {
-        await readSseLines(classified.stream, handleAnthropicEvent, { isFinished: () => sawMessageStop });
-        const hasAnswer = text !== '' || toolCalls.length > 0 || [...activeBlocks.values()].some((block) => block.kind === 'tool_use');
+        await readSseLines(classified.stream, handleAnthropicEvent, { isFinished: () => sawMessageStop, isWhole });
+        const hasAnswer = text !== '' || callsTools();
         if (!sawMessageStop && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) {
           throw new ProviderHttpError(`${anthropicLabel} stream ended prematurely before completion`, { statusCode: 502 });
         }
         for (const remaining of activeBlocks.values()) finalizeBlock(remaining);
         activeBlocks.clear();
       } else if (classified.kind === 'bedrock-eventstream' && classified.stream) {
-        await readBedrockEventStream(classified.stream, handleAnthropicEvent);
+        await readBedrockEventStream(classified.stream, handleAnthropicEvent, { isWhole });
         if (!sawMessageStop && finishReason === undefined) {
           throw new ProviderHttpError(`${anthropicLabel} stream ended prematurely before completion`, { statusCode: 502 });
         }

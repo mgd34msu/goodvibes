@@ -11,7 +11,7 @@ import {
   type StoredConversationPage,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { Pace, TooLargeError } from '@goodvibes/sandbox';
+import { hasRoom, Pace, TooLargeError } from '@goodvibes/sandbox';
 import { CodexRefusalError, type CodexAppServer } from './app-server.ts';
 import { REPORT_BEGINNING } from './ended-work.ts';
 import { list, record, words, type Fields } from './fields.ts';
@@ -230,48 +230,46 @@ async function pictureIn(part: Fields, id: string): Promise<AttachmentRecord | u
 }
 
 const BLOCK_BYTES = 1024 * 1024;
-const SEARCHED_BLOCKS = 16;
+const LINE_BREAK = 10;
 const TURN_SETTINGS = '"turn_context"';
 
-/** The model of the newest turn, which only Codex' own record of the thread names. */
+/** The model of the newest turn, which only Codex' own record of the thread names. It is read from its end. */
 async function lastModelIn(path: string): Promise<string | undefined> {
   if (!path.endsWith('.jsonl')) return undefined;
   const file = await open(path, 'r');
+  const pace = new Pace();
   try {
-    let end = (await file.stat()).size;
-    let rest = Buffer.alloc(0);
-    for (let block = 0; block < SEARCHED_BLOCKS && end > 0; block += 1) {
+    /** The line whose beginning is still to be read. */
+    let line: readonly Buffer[] = [];
+    for (let end = (await file.stat()).size; end > 0;) {
       const start = Math.max(0, end - BLOCK_BYTES);
-      const read = Buffer.alloc(end - start);
-      await file.read(read, 0, read.length, start);
-      const text = Buffer.concat([read, rest]);
-      // The first line of a block can begin in the one before it.
-      const from = start === 0 ? 0 : text.indexOf(10) + 1;
-      if (from > 0 || start === 0) {
-        const model = lastModel(text.subarray(from).toString('utf8'));
+      let block = Buffer.alloc(end - start);
+      await file.read(block, 0, block.length, start);
+      for (let at = block.lastIndexOf(LINE_BREAK); at >= 0; at = block.lastIndexOf(LINE_BREAK)) {
+        const model = modelIn([block.subarray(at + 1), ...line]);
         if (model) return model;
-        rest = text.subarray(0, from);
-      } else {
-        rest = text;
+        line = [];
+        block = block.subarray(0, at);
       }
+      // One that is too long for the memory is a picture or what a command printed, and has no model.
+      line = hasRoom((line.length + 1) * BLOCK_BYTES) ? [block, ...line] : [];
       end = start;
+      if (pace.isDue()) await pace.rest();
     }
-    return undefined;
+    return modelIn(line);
   } finally {
     await file.close();
   }
 }
 
-function lastModel(lines: string): string | undefined {
-  for (const line of lines.split('\n').reverse()) {
-    if (!line.includes(TURN_SETTINGS)) continue;
-    try {
-      const entry = record(JSON.parse(line));
-      const model = entry?.['type'] === 'turn_context' ? words(record(entry['payload'])?.['model']) : undefined;
-      if (model) return model;
-    } catch {
-      // Being written.
-    }
+function modelIn(parts: readonly Buffer[]): string | undefined {
+  const line = parts.length === 1 ? parts[0]! : Buffer.concat(parts);
+  if (!line.includes(TURN_SETTINGS)) return undefined;
+  try {
+    const entry = record(JSON.parse(line.toString('utf8')));
+    return entry?.['type'] === 'turn_context' ? words(record(entry['payload'])?.['model']) : undefined;
+  } catch {
+    // Being written.
+    return undefined;
   }
-  return undefined;
 }

@@ -29,6 +29,11 @@ export interface ServiceStart {
   readonly isNoted: boolean;
   /** For the service, once it has the data folder itself. */
   handOver(): void;
+  /**
+   * For work that may have to wait for something outside of GoodVibes, such as a person, for any time. From `onWaiting` on until
+   * it is done, nothing counts against this version. The signal comes when the program is asked to end, which it does after it.
+   */
+  mayWait<T>(work: (signal: AbortSignal, onWaiting: () => void) => Promise<T>): Promise<T>;
   /** For when the service can be reached. From then on it may have nothing to do for a long time. */
   isUp(): void;
   /** For when the service has shown that it runs, or ends in order. */
@@ -82,15 +87,19 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
   }
   const file = lifecycleFile(dataDir);
   await goBackWhenDue(dataDir, readLifecycle(file, GOODVIBES_VERSION), lock);
-  const before = readLifecycle(file, GOODVIBES_VERSION);
-  let isNoted = false;
-  try {
-    writeLifecycle(file, withStart(before, GOODVIBES_VERSION, Date.now()));
-    isNoted = true;
-  } catch (err) {
-    problem('The start could not be noted', err);
-  }
-  let thread = isNoted && isOnTrial(dataDir, before) ? watch() : undefined;
+  let thread: Worker | undefined;
+  const begin = (): boolean => {
+    try {
+      const before = readLifecycle(file, GOODVIBES_VERSION);
+      writeLifecycle(file, withStart(before, GOODVIBES_VERSION, Date.now()));
+      if (isOnTrial(dataDir, before)) thread = watch();
+      return true;
+    } catch (err) {
+      problem('The start could not be noted', err);
+      return false;
+    }
+  };
+  const isNoted = begin();
   const isUp = (): void => {
     if (thread) void endThread(thread);
     thread = undefined;
@@ -125,5 +134,34 @@ export async function beginServiceStart(dataDir: string): Promise<ServiceStart |
     process.prependListener('uncaughtException', onError);
     process.prependListener('unhandledRejection', onError);
   }
-  return { isNoted, handOver: () => lock.release(), isUp, end };
+
+  const mayWait: ServiceStart['mayWait'] = async (work) => {
+    const ending = new AbortController();
+    let isWaiting = false;
+    const done = work(ending.signal, () => {
+      if (isWaiting || !isNoted) return;
+      isWaiting = true;
+      isUp();
+      drop();
+    });
+    // What it waits with, such as a program that shows a window, must not stay behind.
+    const endWithIt = (signal: NodeJS.Signals): void => {
+      ending.abort();
+      const endNow = (): void => {
+        for (const one of SIGNALS) process.off(one, endWithIt);
+        process.kill(process.pid, signal);
+      };
+      done.then(endNow, endNow);
+    };
+    for (const signal of SIGNALS) process.on(signal, endWithIt);
+    try {
+      return await done;
+    } finally {
+      if (!ending.signal.aborted) {
+        for (const signal of SIGNALS) process.off(signal, endWithIt);
+        if (isWaiting) begin();
+      }
+    }
+  };
+  return { isNoted, handOver: () => lock.release(), mayWait, isUp, end };
 }

@@ -23,6 +23,8 @@ export interface UnansweredMessage {
 export interface MessageHooks {
   /** From here on the message is sent as soon as those before it are. `onSent` or `onFailed` tells how that ends. */
   readonly onQueued?: (() => void) | undefined;
+  /** Asked when its turn has come. Then it does not go out, because one before it couldn't and both are being written again. */
+  readonly isTakenBack?: (() => boolean) | undefined;
   /** It goes out now. What is noted here is there also when the app ends before the answer. */
   readonly onBegun?: ((message: UnansweredMessage) => void) | undefined;
   readonly onSent?: ((messageId: string) => void) | undefined;
@@ -210,7 +212,9 @@ export async function sendMessage(
 ): Promise<boolean> {
   const outbox = outboxOf(client, message.sessionId);
   hooks?.onQueued?.();
-  const sending = outbox.last.then(() => send(client, method, message, outbox, hooks)).then((messageId) => {
+  const sending = outbox.last.then(async () => {
+    if (hooks?.isTakenBack?.()) return false;
+    const messageId = await send(client, method, message, outbox, hooks);
     hooks?.onSent?.(messageId);
     return true;
   });

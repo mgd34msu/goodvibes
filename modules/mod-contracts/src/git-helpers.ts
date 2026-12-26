@@ -8,6 +8,7 @@ import {
   readStreamBounded,
   runContained,
   spawnContainedProcess,
+  untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
   buildHardenedGitEnv,
@@ -158,6 +159,7 @@ async function runPreparedGit(
   const gitArgv = ['git', '--no-optional-locks', ...hardenedArgs];
 
   if (requireContainment) {
+    await untilSandboxIsKnown();
     const gitDirBinds = resolveWorktreeGitRoBinds(safeWorktreePath);
     const writableGitDirs = opts?.writableGitDirs || filters.active;
     const extraRoBinds = [...filters.programs, ...(writableGitDirs ? [] : gitDirBinds)];
@@ -501,10 +503,12 @@ export async function findSubmoduleCommitOnlyHere(
   for (const path of changedPaths) {
     const folder = join(safeWorktreePath, path);
     try {
-      if (!lstatSync(folder).isDirectory() || !existsSync(join(folder, '.git'))) continue;
+      if (!lstatSync(folder).isDirectory()) continue;
     } catch {
       continue; // Deleted
     }
+    // One without files, where Git would tell of the project around it.
+    if (discoverRepoLayout(folder).worktreeRoot !== realpathSync(folder)) continue;
     if (await countCommitsOnlyHere(folder, ['HEAD'], { requireOsContainment }) !== 0) return path;
   }
   return undefined;

@@ -293,11 +293,13 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
     const worker = startThread(workerSpecifier);
     let settled = false;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    /** Runs from when the script begins. */
+    let hardLimit: ScriptClock | undefined;
 
     const finish = (result: CodemodeExecutionResult): void => {
       if (settled) return;
       settled = true;
-      hardLimit.stop();
+      hardLimit?.stop();
       if (graceTimer !== undefined) {
         clearTimeout(graceTimer);
         graceTimer = undefined;
@@ -326,10 +328,6 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
       }, 150);
       if (typeof graceTimer.unref === 'function') graceTimer.unref();
     };
-
-    const hardLimit = new ScriptClock(timeoutMs + 250, () => {
-      forceStop(CODEMODE_INTERRUPT_TIMEOUT, `codemode execution timed out after ${timeoutMs}ms`, true, false);
-    });
 
     const onAbort = (): void => {
       forceStop(CODEMODE_INTERRUPT_ABORTED, 'codemode execution aborted', false, true);
@@ -367,9 +365,17 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
 
     worker.onmessage = (ev: MessageEvent) => {
       const msg = fromScriptValue(ev.data) as
+        | { type: 'begun' }
         | { type: 'done'; result: CodemodeExecutionResult }
         | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown> };
 
+      if (msg.type === 'begun') {
+        if (settled) return;
+        hardLimit = new ScriptClock(timeoutMs + 250, () => {
+          forceStop(CODEMODE_INTERRUPT_TIMEOUT, `codemode execution timed out after ${timeoutMs}ms`, true, false);
+        });
+        return;
+      }
       if (msg.type === 'done') {
         finish(msg.result);
         return;
@@ -396,7 +402,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
         }
         inFlightToolCalls += 1;
         totalWorkerToolCalls += 1;
-        hardLimit.callStarted(msg.name);
+        hardLimit?.callStarted(msg.name);
         void Promise.resolve()
           .then(() => effectiveCallTool(msg.name, msg.args))
           .then(
@@ -434,7 +440,7 @@ export async function runCodemodeSandbox(options: CodemodeOptions): Promise<Code
           )
           .finally(() => {
             inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
-            hardLimit.callEnded(msg.name);
+            hardLimit?.callEnded(msg.name);
           });
       }
     };

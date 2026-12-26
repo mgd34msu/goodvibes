@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   approvalChoices,
@@ -6,11 +6,14 @@ import {
   commitDoneLine,
   commitRunLine,
   foundText,
+  isUnknownMethod,
   lookForUpdate,
+  nameOfProgram,
   newIdempotencyKey,
   readWholeList,
   searchChats,
   sendToChannel,
+  stateWords,
   unofferedApprovalText,
   versionLine,
   type GoodVibesClient,
@@ -90,7 +93,7 @@ import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
-import { writeUpdate } from './tui/goodvibes-update.ts';
+import { writeUntoldEnd, writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import {
   CHANGES_OVER_SSH,
@@ -391,15 +394,12 @@ async function callWithAutoEnable<T>(
   params: Record<string, unknown>,
 ): Promise<T> {
   if (ctx.sshActive) {
-    throw new Error(
-      `Refused invoking opt-in module "${moduleId}" (${method}) while --ssh remote-only isolation is active.`,
-    );
+    throw new Error('With --ssh you work on the other computer only, and this would work on the one here.');
   }
   try {
     return await ctx.client.call<T>(method, params);
   } catch (err) {
-    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-    if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
+    if (isUnknownMethod(err)) {
       await ctx.client.call('modules.setEnabled', { moduleId, enabled: true });
       return ctx.client.call<T>(method, params);
     }
@@ -424,7 +424,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (filter === 'all') {
           const lines = commands.map((c) => `  /${c.name.padEnd(14)} ${c.summary} (${c.usage})`);
-          ctx.write(`All GoodVibes Actions (${commands.length} — also searchable via Ctrl+K / /menu):\n${lines.join('\n')}\n`);
+          ctx.write(`All commands (${commands.length}; Ctrl+K searches them too):\n${lines.join('\n')}\n`);
           return;
         }
         const list = filter
@@ -437,8 +437,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const lines = list.map((c) => `  /${c.name.padEnd(12)} ${c.summary}`);
         const footer = filter
           ? ''
-          : '\nShortcuts: Ctrl+K Palette/Modals · Ctrl+R History · Shift+Tab Mode · Ctrl+O Fleet · !cmd Shell (attached) · !!cmd Shell (local)\nRun `/help all` or press Ctrl+K to access sessions, auth, themes, modules, and personal ops.\n';
-        ctx.write(`GoodVibes Core Slash Commands (${list.length}):\n${lines.join('\n')}\n${footer}`);
+          : '\nKeys: Ctrl+K search and actions · Ctrl+R what you wrote · Shift+Tab autonomy · Ctrl+O fleet · !cmd runs in the shell and goes into the chat · !!cmd runs only for you\nCtrl+K also leads to the chats, sign-ins, themes, modules and settings. `/help all` lists every command.\n';
+        ctx.write(`${filter ? 'Commands found' : 'The most used commands'} (${list.length}):\n${lines.join('\n')}\n${footer}`);
       },
     }),
     defineCommand({
@@ -451,7 +451,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (ctx.openPalette) {
           await ctx.openPalette();
         } else {
-          ctx.write('Interactive palette requires a TTY. Run `/help all` to list all actions.\n');
+          ctx.write('The menu needs a terminal. `/help all` lists every command.\n');
         }
       },
     }),
@@ -471,7 +471,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         });
         ctx.setSessionId(created.id);
         ctx.refreshStatus?.();
-        ctx.write(`Created and switched to session ${sanitizeDisplayText(created.id)} ("${sanitizeDisplayText(created.title)}").\n`);
+        ctx.write(`You are in the new chat "${sanitizeDisplayText(created.title)}" (${sanitizeDisplayText(created.id)}).\n`);
       },
     }),
     defineCommand({
@@ -488,9 +488,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const sessions = ctx.client.getState().sessions;
         if (sessions.length === 0) { ctx.write('There are no chats yet.\n'); return; }
         const lines = sessions.map((s) =>
-          `  ${s.id === ctx.sessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(s.driverId)}]  ${sanitizeDisplayText(s.title)} (${sanitizeDisplayText(s.status)})`,
+          `  ${s.id === ctx.sessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(nameOfProgram(s.driverId))}]  ${sanitizeDisplayText(s.title)} (${sanitizeDisplayText(stateWords(s.status))})`,
         );
-        ctx.write(`Sessions:\n${lines.join('\n')}\n`);
+        ctx.write(`Chats:\n${lines.join('\n')}\n`);
       },
     }),
     defineCommand({
@@ -510,7 +510,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         ctx.setSessionId(id);
         ctx.refreshStatus?.();
-        ctx.write(`Switched to session ${sanitizeDisplayText(id)}.\n`);
+        ctx.write(`You are in ${targetSess ? `"${sanitizeDisplayText(targetSess.title)}"` : sanitizeDisplayText(id)} now.\n`);
       },
     }),
     defineCommand({
@@ -522,7 +522,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const title = args.join(' ').trim();
         if (!title) { ctx.write('Usage: /rename <new title>\n'); return; }
         await ctx.client.call('session.update', { sessionId: ctx.sessionId, title });
-        ctx.write(`Renamed session to "${sanitizeDisplayText(title)}".\n`);
+        ctx.write(`This chat is called "${sanitizeDisplayText(title)}" now.\n`);
       },
     }),
     defineCommand({
@@ -561,9 +561,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           });
           ctx.setSessionId(fresh.id);
           ctx.refreshStatus?.();
-          ctx.write(`Deleted session ${sanitizeDisplayText(targetId)} and switched to ${sanitizeDisplayText(fresh.id)}.\n`);
+          ctx.write('The chat is deleted, and you are in a new one.\n');
         } else {
-          ctx.write(`Deleted session ${sanitizeDisplayText(targetId)}.\n`);
+          ctx.write(`The chat ${sanitizeDisplayText(targetId)} is deleted.\n`);
         }
         if (delRes?.worktreePreserved) {
           const detail = delRes.warning
@@ -703,7 +703,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (leftAlone) ctx.write(leftAlone);
         // The prompt is no longer in the conversation, so /redo has to know it when it can't be sent.
         const isSent = await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt));
-        if (isSent) ctx.write(replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n');
+        if (isSent) ctx.write(replacement ? 'Sent the changed message.\n' : 'Sent it again.\n');
       },
     }),
     defineCommand({
@@ -714,7 +714,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const content = args.join(' ').trim();
         if (!content) { ctx.write('Usage: /steer <instruction>\n'); return; }
-        if (await sendFrom(ctx, 'turn.steer', content)) ctx.write('Steered active turn.\n');
+        if (await sendFrom(ctx, 'turn.steer', content)) ctx.write('Sent into the running reply.\n');
       },
     }),
     defineCommand({
@@ -726,16 +726,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'delete' && args[1]) {
           await ctx.client.call('queue.delete', { sessionId: ctx.sessionId, itemId: args[1] });
-          ctx.write(`Removed queued item ${sanitizeDisplayText(args[1])}.\n`);
+          ctx.write('This message will not be sent.\n');
           return;
         }
         if (args[0] === 'edit' && args[1] && args.length >= 3) {
           await ctx.client.call('queue.edit', { sessionId: ctx.sessionId, itemId: args[1], content: args.slice(2).join(' ') });
-          ctx.write(`Updated queued item ${sanitizeDisplayText(args[1])}.\n`);
+          ctx.write('The waiting message is changed.\n');
           return;
         }
         const items = ctx.client.getState().queuedBySession[ctx.sessionId] ?? [];
-        if (items.length === 0) { ctx.write('No queued follow-ups.\n'); return; }
+        if (items.length === 0) { ctx.write('No message waits to be sent.\n'); return; }
         for (const [idx, item] of items.entries()) {
           ctx.write(`  #${idx + 1} [${sanitizeDisplayText(item.id)}] ${sanitizeDisplayText(shownMessage(item))}\n`);
         }
@@ -836,7 +836,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         ctx.write('\x1b[2J\x1b[H');
       }
         ctx.refreshStatus?.();
-        ctx.write(`Started fresh session ${sanitizeDisplayText(fresh.id)}.\n`);
+        ctx.write('This is a new chat. The one before is under /sessions.\n');
       },
     }),
     defineCommand({
@@ -967,8 +967,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ...(targetNodeId ? { targetNodeId } : {}),
           ...(placement ? { placement } : {}),
         });
-        const nodeSuffix = res.hostNodeId ? ` on node ${sanitizeDisplayText(res.hostNodeId)}` : '';
-        ctx.write(`Spawned subagent session ${sanitizeDisplayText(res.sessionId)}${nodeSuffix} ("${sanitizeDisplayText(title)}").\n`);
+        const where = res.hostNodeId ? ` on the machine ${sanitizeDisplayText(res.hostNodeId)}` : '';
+        ctx.write(`Another agent works on "${sanitizeDisplayText(title)}"${where}, in the chat ${sanitizeDisplayText(res.sessionId)}.\n`);
       },
     }),
     defineCommand({
@@ -989,7 +989,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             title,
             goal,
           });
-          ctx.write(`Created work contract ${sanitizeDisplayText(created.id)} ("${sanitizeDisplayText(created.title)}").\n`);
+          ctx.write(`The work contract "${sanitizeDisplayText(created.title)}" is saved (${sanitizeDisplayText(created.id)}).\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1007,7 +1007,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           isNone &&= items.length === 0;
           for (const c of items) ctx.write(`  ${sanitizeDisplayText(c.id)}  [${sanitizeDisplayText(c.status)}]  ${sanitizeDisplayText(c.title)}\n`);
         }
-        if (isNone) ctx.write('No work contracts.\n');
+        if (isNone) ctx.write('There are no work contracts yet.\n');
       },
     }),
 
@@ -1039,7 +1039,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         await ctx.client.call('session.update', { sessionId: ctx.sessionId, driverId: next });
         await ctx.client.call('settings.set', { key: 'drivers.default', value: next }).catch(() => {});
         ctx.refreshStatus?.();
-        ctx.write(`Session driver switched to "${next}".\n`);
+        ctx.write(`${nameOfProgram(next)} answers from now on.\n`);
       },
     }),
     defineCommand({
@@ -1054,16 +1054,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean }> }>('drivers.status', {});
         for (const d of res.drivers) {
-          const authTag = d.authenticated ? ' [auth]' : '';
+          const authTag = d.authenticated ? ', signed in' : '';
           ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${authTag}\n`);
         }
         const acpRes = await ctx.client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
         const presets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();
         if (presets.length > 0) {
-          ctx.write('  ACP Presets:\n');
+          ctx.write('  Agents that speak ACP:\n');
           for (const preset of presets) {
             const cmd = [preset.binary, ...preset.args].join(' ');
-            ctx.write(`  ${preset.installed ? '✓' : '·'} ${sanitizeDisplayText(preset.id).padEnd(16)} ${sanitizeDisplayText(preset.displayName)} (${sanitizeDisplayText(cmd)}) [${preset.installed ? 'installed' : 'missing'}]\n`);
+            ctx.write(`  ${preset.installed ? '✓' : '·'} ${sanitizeDisplayText(preset.id).padEnd(16)} ${sanitizeDisplayText(preset.displayName)} (${sanitizeDisplayText(cmd)}) [${preset.installed ? 'installed' : 'not installed'}]\n`);
           }
         }
       },
@@ -1109,7 +1109,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         await setSessionEffort(ctx.client, session, eff);
-        ctx.write(`Reasoning effort set to "${sanitizeDisplayText(eff)}".\n`);
+        ctx.write(`Reasoning effort: ${sanitizeDisplayText(eff)}.\n`);
       },
     }),
     defineCommand({
@@ -1211,12 +1211,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           if (args[1] === 'add' && args.length >= 3) {
             const pattern = args.slice(2).join(' ').trim();
             await ctx.client.call('permissions.neverRun.add', { pattern });
-            ctx.write(`Added hard-deny never-run pattern "${sanitizeDisplayText(pattern)}".\n`);
+            ctx.write(`Commands with "${sanitizeDisplayText(pattern)}" never run from now on.\n`);
             return;
           }
           if (args[1] === 'remove' && args[2]) {
             await ctx.client.call('permissions.neverRun.remove', { id: args[2] });
-            ctx.write(`Removed never-run pattern ${sanitizeDisplayText(args[2])}.\n`);
+            ctx.write(`${sanitizeDisplayText(args[2])} is off the list of commands that never run.\n`);
             return;
           }
           if (ctx.openWorkspaceModal) {
@@ -1234,7 +1234,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const st = ctx.client.getState();
         const rules = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string }> }>('permissions.rules.list', {});
         const nr = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string }> }>('permissions.neverRun.list', {});
-        ctx.write(`Permission Mode: ${st.permissionMode} | Durable Rules: ${rules.rules.length} | Never-Run Patterns: ${nr.patterns.length}\n`);
+        ctx.write(`Permission mode: ${st.permissionMode}\nRules that allow or deny: ${rules.rules.length} (/rules)\nCommands that never run: ${nr.patterns.length} (/permissions never-run)\n`);
       },
     }),
     defineCommand({
@@ -1247,8 +1247,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if ((args[0] ?? '').toLowerCase() === 'clear') {
           const res = await ctx.client.call<{ cleared: boolean }>('exposure.clear', { sessionId: ctx.sessionId });
           ctx.write(res.cleared
-            ? `Cleared untrusted-content exposure for session ${ctx.sessionId}.\n`
-            : `Session ${ctx.sessionId} had no active untrusted-content exposure.\n`);
+            ? 'The list is empty: what this chat has read from outside counts no more.\n'
+            : 'This chat has read nothing from outside.\n');
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1261,14 +1261,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }>('exposure.list', { sessionId: ctx.sessionId });
         const exposures = res.exposures ?? [];
         if (exposures.length === 0) {
-          ctx.write(`Session ${ctx.sessionId} has no untrusted external-content exposure.\n`);
+          ctx.write('This chat has read nothing from outside.\n');
           return;
         }
-        ctx.write(`Session ${ctx.sessionId} is externally exposed (${exposures.length} origin${exposures.length === 1 ? '' : 's'}):\n`);
+        ctx.write(`This chat has read from outside (${exposures.length}):\n`);
         for (const e of exposures) {
           ctx.write(`  - [${sanitizeDisplayText(e.surface)}] ${sanitizeDisplayText(e.origin)} (${new Date(e.at).toISOString()})\n`);
         }
-        ctx.write('Run `/exposure clear` to explicitly reset exposure.\n');
+        ctx.write('`/exposure clear` empties the list.\n');
       },
     }),
     defineCommand({
@@ -1280,7 +1280,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'revoke' && args[1]) {
           await ctx.client.call('permissions.rules.revoke', { id: args[1] });
-          ctx.write(`Revoked permission rule ${sanitizeDisplayText(args[1])}.\n`);
+          ctx.write(`The rule ${sanitizeDisplayText(args[1])} is gone.\n`);
           return;
         }
         if (args[0] === 'add' && (args[1] === 'allow' || args[1] === 'deny') && args[2]) {
@@ -1291,7 +1291,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             toolName: args[2],
             ...(scope === 'workspace' ? { workspaceRoot: ctx.cwd } : {}),
           });
-          ctx.write(`Added ${args[1]} rule for "${sanitizeDisplayText(args[2])}" (${scope}).\n`);
+          ctx.write(`${sanitizeDisplayText(args[2])} is ${args[1] === 'allow' ? 'allowed' : 'denied'} ${scope === 'always' ? 'everywhere' : 'in this folder'} from now on.\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1299,7 +1299,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string; commandPrefix?: string; pathPrefix?: string; covers?: string }> }>('permissions.rules.list', {});
-        if (res.rules.length === 0) { ctx.write('No remembered permission rules.\n'); return; }
+        if (res.rules.length === 0) { ctx.write('There are no rules yet.\n'); return; }
         for (const r of res.rules) {
           const about = r.commandPrefix ?? r.pathPrefix ?? r.covers;
           ctx.write(`  ${sanitizeDisplayText(r.id)}  ${sanitizeDisplayText(r.action).padEnd(5)} ${sanitizeDisplayText(r.toolName)} (${sanitizeDisplayText(r.scope)})${about ? ` ${sanitizeDisplayText(about)}` : ''}\n`);
@@ -1351,7 +1351,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const rawPath = args.join(' ').trim();
         const targetPath = rawPath ? resolve(ctx.cwd, rawPath) : ctx.cwd;
         await ctx.client.call('workspace.trust.set', { path: targetPath, trusted: true });
-        ctx.write(`Trusted workspace: ${sanitizeDisplayText(targetPath)}\n`);
+        ctx.write(`GoodVibes trusts this folder now: ${sanitizeDisplayText(targetPath)}\n`);
       },
     }),
     defineCommand({
@@ -1363,7 +1363,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const rawPath = args.join(' ').trim();
         const targetPath = rawPath ? resolve(ctx.cwd, rawPath) : ctx.cwd;
         await ctx.client.call('workspace.trust.set', { path: targetPath, trusted: false });
-        ctx.write(`Untrusted workspace: ${sanitizeDisplayText(targetPath)}\n`);
+        ctx.write(`GoodVibes doesn't trust this folder any more: ${sanitizeDisplayText(targetPath)}\n`);
       },
     }),
 
@@ -1513,7 +1513,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           await ctx.client.call('modules.setEnabled', { moduleId: args[1], enabled: args[0] === 'enable' });
-          ctx.write(`Module "${sanitizeDisplayText(args[1])}" ${args[0]}d.\n`);
+          ctx.write(`${sanitizeDisplayText(args[1])} is switched ${args[0] === 'enable' ? 'on' : 'off'}.\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1568,7 +1568,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           await ctx.client.call('mcp.servers.remove', { id: args[1] });
-          ctx.write(`Disconnected MCP server "${sanitizeDisplayText(args[1])}".\n`);
+          ctx.write(`The MCP server "${sanitizeDisplayText(args[1])}" is removed.\n`);
           return;
         }
         if (args[0] === 'add' && args[1] && args[2]) {
@@ -1609,17 +1609,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'set' && args[1] && args[2]) {
           await ctx.client.call('secrets.set', { key: args[1], value: args.slice(2).join(' ') });
-          ctx.write(`Stored encrypted secret "${sanitizeDisplayText(args[1])}".\n`);
+          ctx.write(`"${sanitizeDisplayText(args[1])}" is stored encrypted.\n`);
           return;
         }
         if (args[0] === 'delete' && args[1]) {
           const res = await ctx.client.call<DeletedKey>('secrets.delete', { key: args[1] });
-          const said = [res.deleted ? `Deleted secret "${args[1]}".` : undefined, deletedKeyNote(args[1], res)].filter(Boolean).join(' ');
+          const said = [res.deleted ? `"${args[1]}" is deleted.` : undefined, deletedKeyNote(args[1], res)].filter(Boolean).join(' ');
           ctx.write(`${sanitizeDisplayText(said)}\n`);
           return;
         }
         const res = await ctx.client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
-        if (res.secrets.length === 0) { ctx.write('No stored secrets.\n'); return; }
+        if (res.secrets.length === 0) { ctx.write('No keys or passwords are stored yet.\n'); return; }
         for (const s of res.secrets) ctx.write(`  ${sanitizeDisplayText(s.key)} (${sanitizeDisplayText(s.scope)})\n`);
       },
     }),
@@ -1648,7 +1648,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return;
           }
           await ctx.client.call('settings.set', { key: args[1], value: val });
-          ctx.write(`Updated setting "${sanitizeDisplayText(args[1])}".\n`);
+          ctx.write(`${sanitizeDisplayText(args[1])} is changed.\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1738,7 +1738,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const project = projectFolder(ctx);
         if (args[0] === 'discover') {
           const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { projectRoot: project });
-          ctx.write(`Discovered ${res.skills.length} skill(s).\n`);
+          ctx.write(`Found ${res.skills.length} ${res.skills.length === 1 ? 'skill' : 'skills'}.\n`);
           return;
         }
         if (args[0] === 'read') {
@@ -1765,9 +1765,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             'skills.governance',
             { ...patch, project },
           );
-          const rev = sanitizeDisplayText(updated.reviewState ?? (act === 'approve' ? 'approved' : act === 'reject' ? 'rejected' : 'approved'));
-          const en = updated.enabled === false ? 'disabled' : 'enabled';
-          ctx.write(`Updated skill ${sanitizeDisplayText(updated.id ?? skillId)} [${rev}, ${en}].\n`);
+          const rev = sanitizeDisplayText(updated.reviewState ?? (act === 'reject' ? 'rejected' : 'approved'));
+          const en = updated.enabled === false ? 'off' : 'on';
+          ctx.write(`${sanitizeDisplayText(updated.id ?? skillId)}: ${rev}, switched ${en}.\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1781,10 +1781,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const res = await callWithAutoEnable<{
           skills: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
         }>(ctx, 'mod-skills', 'skills.list', { project });
-        if (res.skills.length === 0) { ctx.write('No skills discovered (run /skills discover).\n'); return; }
+        if (res.skills.length === 0) { ctx.write('There are no skills yet. `/skills discover` looks for them.\n'); return; }
         for (const s of res.skills) {
           const rev = sanitizeDisplayText(s.reviewState ?? 'approved');
-          const en = s.enabled === false ? 'disabled' : 'enabled';
+          const en = s.enabled === false ? 'off' : 'on';
           const where = s.project ? 'this project' : 'all projects';
           ctx.write(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
         }
@@ -1799,7 +1799,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'remove' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-hooks', 'hooks.remove', { id: args[1] });
-          ctx.write(`Removed hook ${sanitizeDisplayText(args[1])}.\n`);
+          ctx.write(`The hook ${sanitizeDisplayText(args[1])} is removed.\n`);
           return;
         }
         if (args[0] === 'add') {
@@ -1842,11 +1842,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             }
           }
           if (command && httpUrl) {
-            ctx.write('Error: specify either --command or --http, not both.\n');
+            ctx.write('A hook either runs a command or calls an address: give --command or --http, not both.\n');
             return;
           }
           if (timeout === undefined) {
-            ctx.write('Error: --timeout takes the seconds after which the hook is ended, such as --timeout 30.\n');
+            ctx.write('--timeout takes the seconds after which the hook is ended, such as --timeout 30.\n');
             return;
           }
           const runner: 'command' | 'http' | undefined = command ? 'command' : httpUrl ? 'http' : undefined;
@@ -1869,7 +1869,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ...(asyncBackground ? { asyncBackground: true } : {}),
             ...(timeout === null ? {} : { timeout }),
           });
-          ctx.write(`Registered ${runner ?? 'pattern'} hook ${sanitizeDisplayText(h.id)}.\n`);
+          ctx.write(`The hook is saved (${sanitizeDisplayText(h.id)}).${runner === 'command' ? ' It runs your command.' : runner === 'http' ? ' It calls your address.' : ''}\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1881,7 +1881,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           hooks?: Array<{ id: string; stage: string; toolPattern: string; action: string; runner?: string }>;
         }>(ctx, 'mod-hooks', 'hooks.list', {});
         const rules = res.rules ?? res.hooks ?? [];
-        if (rules.length === 0) { ctx.write('No lifecycle hooks registered.\n'); return; }
+        if (rules.length === 0) { ctx.write('There are no hooks yet.\n'); return; }
         for (const h of rules) {
           const runnerTag = h.runner && h.runner !== 'pattern' ? ` (${sanitizeDisplayText(h.runner)})` : '';
           ctx.write(`  ${sanitizeDisplayText(h.id)}  [${sanitizeDisplayText(h.stage)}]${runnerTag} ${sanitizeDisplayText(h.toolPattern)} -> ${sanitizeDisplayText(h.action)}\n`);
@@ -1910,11 +1910,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             { workflowId, from: { sessionId: ctx.sessionId } },
           );
           if (!wait) {
-            ctx.write(`Started workflow run ${sanitizeDisplayText(started.runId)} [${sanitizeDisplayText(started.status)}]\n`);
+            ctx.write(`The workflow has started (${sanitizeDisplayText(started.runId)}). /workflows runs shows how it goes.\n`);
             return;
           }
           const finalRun = await waitForWorkflowRunCompletion(ctx.client, started.runId, started);
-          ctx.write(`Workflow run ${sanitizeDisplayText(finalRun.runId)}: ${sanitizeDisplayText(finalRun.status)}\n`);
+          ctx.write(`The workflow's run ${sanitizeDisplayText(finalRun.runId)}: ${sanitizeDisplayText(stateWords(finalRun.status))}\n`);
           return;
         }
         if (args[0] === 'runs') {
@@ -1925,7 +1925,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             return { items: page.runs.map((r) => ({ ...r, id: r.runId })), total: page.total ?? page.runs.length };
           });
           if (runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
-          for (const r of runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
+          for (const r of runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(stateWords(r.status))}]\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1933,7 +1933,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{ workflows: Array<{ id: string; name: string; projectId?: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
-        if (res.workflows.length === 0) { ctx.write('No workflows defined.\n'); return; }
+        if (res.workflows.length === 0) { ctx.write('There are no workflows yet.\n'); return; }
         for (const w of res.workflows) ctx.write(`  ${sanitizeDisplayText(w.id)}  ${sanitizeDisplayText(w.name)}${inProject(ctx, w.projectId)}\n`);
       },
     }),
@@ -1946,12 +1946,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'toggle' && args[1] && args[2]) {
           await callWithAutoEnable(ctx, 'mod-schedules', 'schedules.toggle', { id: args[1], enabled: args[2] === 'on' });
-          ctx.write(`Schedule ${sanitizeDisplayText(args[1])} ${args[2] === 'on' ? 'enabled' : 'disabled'}.\n`);
+          ctx.write(`The schedule ${sanitizeDisplayText(args[1])} is switched ${args[2] === 'on' ? 'on' : 'off'}.\n`);
           return;
         }
         if (args[0] === 'delete' && args[1]) {
           await callWithAutoEnable(ctx, 'mod-schedules', 'schedules.delete', { id: args[1] });
-          ctx.write(`Deleted schedule ${sanitizeDisplayText(args[1])}.\n`);
+          ctx.write(`The schedule ${sanitizeDisplayText(args[1])} is deleted.\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1963,7 +1963,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           defaultTimeZone?: string;
           areOn?: boolean;
         }>(ctx, 'mod-schedules', 'schedules.list', {});
-        if (res.schedules.length === 0) { ctx.write('No schedules configured.\n'); return; }
+        if (res.schedules.length === 0) { ctx.write('There are no schedules yet.\n'); return; }
         if (res.areOn === false) ctx.write(`  ${SCHEDULES_AND_WATCHERS.whenOff}\n`);
         for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(s.id)}  ${sanitizeDisplayText(scheduleTimeText(s, res.defaultTimeZone))}  ${sanitizeDisplayText(s.name)}${inProject(ctx, s.projectId)}\n`);
       },
@@ -1977,7 +1977,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'send' && args[1] && args.length >= 3) {
           await sendToChannel((method, params) => callWithAutoEnable(ctx, 'mod-channels', method, params), args[1], args.slice(2).join(' '));
-          ctx.write(`Sent message to channel ${sanitizeDisplayText(args[1])}.\n`);
+          ctx.write(`Sent to ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1985,7 +1985,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{ profiles: Array<{ id: string; kind: string; label: string; enabled: boolean }> }>(ctx, 'mod-channels', 'channels.listProfiles', {});
-        if (res.profiles.length === 0) { ctx.write('No channels configured.\n'); return; }
+        if (res.profiles.length === 0) { ctx.write('There are no channels yet.\n'); return; }
         for (const c of res.profiles) ctx.write(`  [${c.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(c.id)} (${sanitizeDisplayText(c.kind)}) ${sanitizeDisplayText(c.label)}\n`);
       },
     }),
@@ -2040,10 +2040,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }>(ctx, 'mod-templates', 'templates.list', {
           ...(activeSessionProjectId ? { projectId: activeSessionProjectId } : {}),
         });
-        if (res.templates.length === 0) { ctx.write('No templates saved.\n'); return; }
+        if (res.templates.length === 0) { ctx.write('There are no templates yet.\n'); return; }
         for (const t of res.templates) {
           const scopeTag = t.scope === 'project' && t.projectId ? ` [project:${sanitizeDisplayText(t.projectId)}]` : '';
-          ctx.write(`  ${sanitizeDisplayText(t.id)}  ${sanitizeDisplayText(t.name)}${scopeTag} (${t.variables.map(sanitizeDisplayText).join(', ') || 'no vars'})\n`);
+          ctx.write(`  ${sanitizeDisplayText(t.id)}  ${sanitizeDisplayText(t.name)}${scopeTag} (${t.variables.map(sanitizeDisplayText).join(', ') || 'nothing to fill in'})\n`);
         }
       },
     }),
@@ -2170,7 +2170,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const lower = target.toLowerCase();
         if (args[1]) {
           await ctx.client.call('secrets.set', { key: target, value: args.slice(1).join(' ') });
-          ctx.write(`Stored encrypted credential "${sanitizeDisplayText(target)}".\n`);
+          ctx.write(`"${sanitizeDisplayText(target)}" is stored encrypted.\n`);
           return;
         }
         const subscription = SUBSCRIPTION_LOGINS[lower];
@@ -2204,10 +2204,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             const res = await ctx.client.call<Record<string, unknown>>('plugins.reload', {});
             plugins = ` ${reloadedPluginsLine(summarizePluginsReloadResponse(res))}`;
           } catch (err) {
-            const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-            if (!msg.includes('unknown rpc') && !msg.includes('unknown method') && !msg.includes('method not found')) {
-              throw err;
-            }
+            if (!isUnknownMethod(err)) throw err;
           }
         }
         await ctx.onPluginsReloaded?.();
@@ -2230,6 +2227,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           void writeUpdate(call, writeLine).catch((err) => writeLine(`The update failed: ${err instanceof Error ? err.message : String(err)}`));
           return;
         }
+        await writeUntoldEnd(call, writeLine);
         const found = await lookForUpdate(call, true);
         writeLine(`GoodVibes ${versionLine(found)}`);
         if (!found.installed.startsWith(CLI_VERSION)) writeLine(`This window runs ${CLI_VERSION}. Open it again to use the installed version.`);
@@ -2262,7 +2260,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         ctx.setTheme(next);
         await ctx.client.call('settings.set', { key: 'display.theme', value: next }).catch(() => {});
         ctx.refreshStatus?.();
-        ctx.write(`Terminal theme set to "${sanitizeDisplayText(next)}".\n`);
+        ctx.write(`Theme: ${sanitizeDisplayText(next)}.\n`);
       },
     }),
     defineCommand({
@@ -2291,7 +2289,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
         const est = msgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0);
-        ctx.write(`Context: ${msgs.length} messages (~${est} tokens).\n`);
+        ctx.write(`This chat has ${msgs.length} ${msgs.length === 1 ? 'message' : 'messages'}, about ${est.toLocaleString()} tokens.\n`);
       },
     }),
     defineCommand({
@@ -2380,7 +2378,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/status',
       run(_args, ctx) {
         const st = ctx.client.getState();
-        ctx.write(`Connection: ${st.connection} | Cursor: ${st.cursor} | Mode: ${st.permissionMode} | Default Driver: ${st.defaultDriver} | Sessions: ${st.sessions.length}\n`);
+        ctx.write(`Connection to the service: ${st.connection}\nPermission mode: ${st.permissionMode}\nProgram for new chats: ${nameOfProgram(st.defaultDriver)}\nChats: ${st.sessions.length}\n`);
       },
     }),
     defineCommand({
@@ -2423,7 +2421,9 @@ export interface WriteQuitStatusFile {
 function isInsideGitRepo(cwd: string): boolean {
   let cur = resolve(cwd);
   for (;;) {
-    if (existsSync(join(cur, '.git'))) return true;
+    const dotGit = join(cur, '.git');
+    // Git passes over an empty folder of this name, as Codex leaves one in /tmp. In a worktree it is a file
+    if (existsSync(join(dotGit, 'HEAD')) || statSync(dotGit, { throwIfNoEntry: false })?.isFile()) return true;
     const parent = dirname(cur);
     if (parent === cur) return false;
     cur = parent;
@@ -2529,7 +2529,7 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
     // The window shows how it goes on and can stop it.
     if (!hook && !lines) void ctx.openWorkspaceModal?.('changes');
     hook = run.hook;
-    ctx.write(`[wq] ${commitRunLine(run)}${lines ? ' Ctrl+C stops it.' : ''}\n`);
+    ctx.write(`${commitRunLine(run)}${lines ? ' Ctrl+C stops it.' : ''}\n`);
   });
   const made = (ctx.untilClosed ? Promise.race([commit, ctx.untilClosed.then(() => null)]) : commit).finally(() => { isOver = true; });
   let force = false;
@@ -2539,7 +2539,7 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
     });
     if (isOver) break;
     const answer: { readonly stopped: boolean } = await client.call('git.commit.stop', { cwd, force });
-    if (answer.stopped && !force) ctx.write('[wq] Stopping the hook. Ctrl+C again ends it at once.\n');
+    if (answer.stopped && !force) ctx.write('Stopping the hook. Ctrl+C again ends it at once.\n');
     force ||= answer.stopped;
   }
   return made;
@@ -2563,32 +2563,34 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
     const status = await ctx.client.call<{ files?: readonly WriteQuitStatusFile[]; dirty?: boolean }>('git.status', { cwd: ctx.cwd });
     const files = Array.isArray(status?.files) ? status.files : [];
     if (files.length === 0) {
-      ctx.write('[wq] Working tree clean. Exiting without creating a commit.\n');
+      ctx.write('Nothing has changed, so there is nothing to commit.\n');
       ctx.exit();
       return;
     }
-    if (files.some((f) => f.worktreeStatus !== ' ')) {
-      ctx.write(`[wq] Staging changes in ${sanitizeDisplayText(ctx.cwd)}...\n`);
-      await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: ['.'] });
-    }
+    if (files.some((f) => f.worktreeStatus !== ' ')) await ctx.client.call('git.stage', { cwd: ctx.cwd, paths: ['.'] });
     const changes = collectWriteQuitChanges(files);
     const message = buildWriteQuitCommitMessage(changes);
-    ctx.write(`[wq] Committing ${changes.length} change${changes.length === 1 ? '' : 's'}: ${sanitizeDisplayText(message)}\n`);
+    ctx.write(`Committing ${changes.length} ${changes.length === 1 ? 'file' : 'files'}: ${sanitizeDisplayText(message)}\n`);
     const result = await commitBeforeQuit(ctx, message);
     if (!result) {
-      const note = '[wq] The commit goes on. GoodVibes says how it ended when you open it again.\n';
+      const note = 'The commit goes on. GoodVibes says how it ended when you open it again.\n';
       ctx.write(note);
       ctx.exit(note);
       return;
     }
     const shortHash = typeof result?.sha === 'string' && result.sha.length > 0 ? result.sha.slice(0, 7) : 'unknown';
-    const done = `[wq] Commit complete: ${commitDoneLine(result, `${shortHash} ${sanitizeDisplayText(message)}`)}\n`;
+    const done = `${commitDoneLine(result, `Committed ${shortHash} ${sanitizeDisplayText(message)}`)}\n`;
     if (result.hookOutput) ctx.write(`${stripAllAnsi(result.hookOutput)}\n`);
     ctx.write(done);
     ctx.exit(result.afterwards || result.hooksLeftOut ? done : undefined);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    ctx.write(`[wq] Commit failed: ${stripAllAnsi(msg).trim()}\n`);
+    // Only Git knows it for a folder on another computer, and for one below a `.git` with nothing in it.
+    if (/not a git repository \(or any/i.test(msg)) {
+      ctx.exit();
+      return;
+    }
+    ctx.write(`Not committed: ${stripAllAnsi(msg).trim()}\n`);
   }
 }
 

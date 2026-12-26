@@ -20,6 +20,7 @@ import {
   holdsOnlyStarted,
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
+  RefusedError,
   sameValues,
   STREAM_FILES_CHARS,
   THINKING_OPTION,
@@ -726,7 +727,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const principal = requestPrincipalStorage.getStore();
       const detail = await sink.getSessionDetailAsync(p.sessionId);
-      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
       const forceExportRedaction = isRestrictedDevicePrincipal(principal) || principal?.kind === 'device' || p.redactForExport !== false;
       const exportCtx = buildExportRedactionContext();
       if ((p.format ?? 'markdown') === 'json') {
@@ -855,7 +856,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         p.sessionId,
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
       );
-      if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
+      if (!detail) throw new RefusedError('SESSION_NOT_FOUND', `Session not found: ${p.sessionId}`);
       const suggestion = nextMessages.after(p.sessionId, detail.messages.at(-1)?.id);
       const activity = programActivities.of(p.sessionId);
       return sanitizeSessionDetailForPrincipal(

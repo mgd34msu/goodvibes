@@ -298,7 +298,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
     ctrl!.feedInput('d');
     await flushMicrotasks();
     const initialText = gridText(ctrl!);
-    expect(initialText).toContain('Approval Details [exec]');
+    expect(initialText).toContain('What You Are Asked');
     expect(initialText).not.toContain('TAIL_PAYLOAD_SENTINEL');
     expect(initialText).toContain('↑↓ scroll');
 
@@ -510,8 +510,8 @@ describe('CLI & TUI surface hardening and isolation', () => {
     expect(rendered50).toContain('[y] once');
     expect(rendered50).toContain('[n] deny');
     expect(rendered50).toContain('[d] details');
-    expect(rendered50).toContain('[a] session');
-    expect(rendered50).toContain('[w] workspace');
+    expect(rendered50).toContain('[a] this chat');
+    expect(rendered50).toContain('[w] this project');
     const hitIds50 = new Set((frame50.modalHitTargets ?? []).map((h) => h.id));
     for (const k of ['y', 'a', 'w', 'n', 'd']) {
       expect(hitIds50.has(`approval:${k}:app-narrow-1`)).toBe(true);
@@ -622,7 +622,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
             stderr: (s: string) => { errOut += s; },
           });
           expect(code).toBe(2);
-          expect(errOut).toMatch(/Refused transient -c/);
+          expect(errOut).toContain('is refused here: it would change this setting for all chats');
         }
       } finally {
         await daemon.stop();

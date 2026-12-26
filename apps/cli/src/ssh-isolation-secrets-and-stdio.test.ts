@@ -243,7 +243,7 @@ describe('SSH isolation, secrets safeguards, bounded stdio, and CLI hardening', 
         standaloneDaemonOptions: { dataDir },
       });
       expect(setCode).toBe(0);
-      expect(setErr).toContain('exposes them in process listings');
+      expect(setErr).toContain('stays in the history of your shell');
       expect(JSON.parse(setOut)).toEqual({ ok: true, key: 'TEST_SECRET_KEY' });
 
       // 2. secrets set omitting <VALUE> on a TTY prompts hidden input via stdin

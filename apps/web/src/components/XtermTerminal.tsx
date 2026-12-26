@@ -69,7 +69,7 @@ export function XtermTerminal(props: {
       theme: readTerminalTheme(),
       preference: preferredBackend,
       onBlockedHyperlink: () => {
-        if (!disposed) onNotify('Blocked unsafe terminal hyperlink', 'error');
+        if (!disposed) onNotify("This link can't be opened: only web addresses can.", 'error');
       },
     }).then(({ backend }) => {
       if (disposed) {
@@ -211,7 +211,7 @@ export function XtermTerminal(props: {
 
   useEffect(() => {
     return () => {
-      cancelAll('Terminal switched before passkey step-up completed.');
+      cancelAll('Another terminal was opened before the passkey was used.');
     };
   }, [ptyId, cancelAll]);
 
@@ -249,7 +249,7 @@ export function XtermTerminal(props: {
           </button>
         ))}
         <span className="gv-pill gv-mono">
-          {dims.cols}×{dims.rows} · {activeBackendKind}{exitedCode !== null ? ` · exit ${exitedCode}` : ''}
+          {dims.cols}×{dims.rows}{exitedCode !== null ? ` · ended with code ${exitedCode}` : ''}
         </span>
         {onSendToChat && (
           <button
@@ -264,7 +264,7 @@ export function XtermTerminal(props: {
           </button>
         )}
         <button type="button" className="gv-btn gv-btn-danger" onClick={() => onKill(ptyId)}>
-          Kill
+          Close
         </button>
       </div>
       <div
@@ -272,7 +272,7 @@ export function XtermTerminal(props: {
         className="gv-xterm-host"
         data-terminal-surface="true"
         data-terminal-backend={activeBackendKind}
-        aria-label="Interactive VT100 terminal"
+        aria-label="Terminal"
       />
       <StepUpVerificationModal
         open={pendingPrompt !== null}

@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, lstatSync, readdirSync, readSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, lstatSync, readSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -67,11 +67,11 @@ import {
 import { diffOutput, diffText, firstChars, unrefTimer } from '@goodvibes/contracts';
 import { isNoAccessError } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
-import { IGNORE_DIRS } from './file-walk.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, throughLink, type SessionFiles } from './files-to-read.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel } from './long-answer.ts';
 import { writeNewFile } from './new-file.ts';
+import { createRepoMapTool } from './repo-map.ts';
 import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
@@ -158,6 +158,7 @@ export {
   McpToolsChangedError,
   McpUnauthorizedError,
   parseMcpReadResourceResult,
+  ResourceTooLargeError,
   validateMcpResourceUri,
   validateSseEndpointUrl,
   type McpReadResourceOptions,
@@ -517,8 +518,6 @@ export function stopAllBackgroundProcesses(): void {
   }
   activeBgProcessesGlobal.clear();
 }
-
-const SYMBOL_LINE_RE = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const\s+[A-Za-z_]\w*\s*=\s*(?:async\s+)?\(|pub\s+(?:fn|struct|enum|trait)|fn\s+|def\s+|func\s+)/;
 
 function stripHtmlTagsLinear(html: string): string {
   let out = '';
@@ -1904,71 +1903,6 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
-  const repoMapTool: CoreToolDefinition<{ dir?: string | undefined; maxFiles?: number | undefined }> = {
-    name: 'repo_map',
-    riskClass: 'read',
-    description: 'Generate a concise code map of workspace files and exported/top-level symbols (TS/JS/Rust/Python/Go).',
-    inputSchema: z.object({
-      dir: z.string().optional().describe('Subdirectory inside workspace'),
-      maxFiles: z.number().int().min(1).max(200).optional(),
-    }),
-    describeActivity(input) {
-      return {
-        label: `Mapping repository${input.dir ? ` (${input.dir})` : ''}`,
-        detail: input.dir ?? '.',
-        ...(input.dir ? { targetPaths: [input.dir] } : {}),
-      };
-    },
-    async execute(input, ctx) {
-      assertNoUnconsumedSecretRefs(input, 'repo_map tool input');
-      const wsRoots = resolveWorkspaceRoots(ctx);
-      const scanRoots: Array<{ readonly dir: string; readonly prefixFull: boolean }> = input.dir
-        ? [{ dir: assertWithinAnyWorkspace(wsRoots.allRoots, input.dir).resolvedPath, prefixFull: false }]
-        : wsRoots.allRoots.map((r, i) => ({
-            dir: assertSafeWorkspaceDir(r, 'workspace root'),
-            prefixFull: i > 0,
-          }));
-      const maxFiles = input.maxFiles ?? 80;
-      const entries: string[] = [];
-      const walk = (baseDir: string, dir: string, prefixFull: boolean): void => {
-        if (entries.length >= maxFiles) return;
-        let dirNames: string[];
-        try {
-          dirNames = readdirSync(dir).sort();
-        } catch {
-          return;
-        }
-        for (const name of dirNames) {
-          if (IGNORE_DIRS.has(name)) continue;
-          const full = join(dir, name);
-          let st: ReturnType<typeof lstatSync>;
-          try { st = lstatSync(full); } catch { continue; }
-          if (st.isSymbolicLink()) continue;
-          if (st.isDirectory()) walk(baseDir, full, prefixFull);
-          else if (st.isFile() && st.size <= 256 * 1024 && /\.(?:ts|tsx|js|jsx|rs|py|go)$/.test(name)) {
-            const rel = prefixFull ? full : relative(baseDir, full);
-            const fileRead = readRegularFileNoFollowBounded({ fullPath: full, realPath: full }, 256 * 1024, rel, 'map');
-            if (!fileRead.ok) continue;
-            const syms = fileRead.bytes
-              .toString('utf8')
-              .split('\n')
-              .map((line, i) => ({ line: line.trim(), num: i + 1 }))
-              .filter((l) => SYMBOL_LINE_RE.test(l.line))
-              .slice(0, 12)
-              .map((l) => `  L${l.num}: ${firstChars(l.line, 100)}`);
-            entries.push(syms.length > 0 ? `${rel}\n${syms.join('\n')}` : rel);
-            if (entries.length >= maxFiles) return;
-          }
-        }
-      };
-      for (const scan of scanRoots) {
-        walk(scan.dir, scan.dir, scan.prefixFull);
-        if (entries.length >= maxFiles) break;
-      }
-      return { ok: true, output: entries.join('\n') || '(no source files found)', summary: `${entries.length} files mapped` };
-    },
-  };
-
   const todoTool: CoreToolDefinition<{ action: 'list' | 'set'; items?: Array<{ id?: string | undefined; text: string; status: 'pending' | 'in_progress' | 'done' }> | undefined }> = {
     name: 'todo',
     riskClass: 'read',
@@ -2411,7 +2345,7 @@ export function createBuiltinCoreTools(options?: {
     createGrepTool(env) as CoreToolDefinition,
     fetchTool as CoreToolDefinition,
     webSearchTool as CoreToolDefinition,
-    repoMapTool as CoreToolDefinition,
+    createRepoMapTool() as CoreToolDefinition,
     todoTool as CoreToolDefinition,
     artifactsTool as CoreToolDefinition,
     bgExecTool as CoreToolDefinition,

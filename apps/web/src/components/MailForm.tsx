@@ -138,7 +138,7 @@ export function MailForm(props: {
         ref={toRef}
         className="gv-input"
         aria-label="To"
-        placeholder="To (recipient@example.com)"
+        placeholder="To, such as ann@example.com"
         disabled={isBusy}
         value={mail.to}
         onChange={(e) => onChange({ ...mail, to: e.target.value })}

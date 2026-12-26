@@ -7,6 +7,7 @@ import {
   defineModule,
   type GoodVibesModule,
   hasLineBreak,
+  KEEPS_NO_KEYS,
   type ListPage,
   nameRepository,
   notEncrypted,
@@ -14,6 +15,7 @@ import {
   readListPage,
   type RepositoryFinder,
   sayMorePages,
+  type SecretChanges,
   serviceMoved,
   ServiceRefusedError,
 } from '@goodvibes/contracts';
@@ -53,7 +55,7 @@ export interface BitbucketIssue {
 
 export interface BitbucketSecretStorePort {
   get?(key: string): string | undefined;
-  set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
+  setAll(changes: SecretChanges): void;
 }
 
 type BitbucketPullRequestState = 'OPEN' | 'MERGED' | 'DECLINED' | 'SUPERSEDED' | 'ALL';
@@ -164,29 +166,15 @@ export class BitbucketForgeService {
     readonly apiBase?: string | undefined;
   }): { readonly configuredToken: boolean; readonly configuredWebhookSecret: boolean; readonly apiBase?: string | undefined } {
     const secrets = this.options?.secretStore;
-    let configuredToken = false;
-    let configuredWebhookSecret = false;
-    if (input.token !== undefined) {
-      const cleanToken = assertResolvedToken(input.token, 'BITBUCKET_TOKEN');
-      if (!secrets) throw new Error('Vault secretStore is required to persist BITBUCKET_TOKEN');
-      secrets.set('BITBUCKET_TOKEN', cleanToken, 'daemon-needed');
-      configuredToken = true;
-    }
-    if (input.webhookSecret !== undefined) {
-      const cleanSecret = assertResolvedToken(input.webhookSecret, 'BITBUCKET_WEBHOOK_SECRET');
-      if (!secrets) throw new Error('Vault secretStore is required to persist BITBUCKET_WEBHOOK_SECRET');
-      secrets.set('BITBUCKET_WEBHOOK_SECRET', cleanSecret, 'daemon-needed');
-      configuredWebhookSecret = true;
-    }
-    if (input.apiBase !== undefined) {
-      const cleanApiBase = validateBitbucketBaseUrl(input.apiBase);
-      if (!secrets) throw new Error('Vault secretStore is required to persist BITBUCKET_API_BASE');
-      secrets.set('BITBUCKET_API_BASE', cleanApiBase, 'daemon-needed');
-      this.configuredApiBase = cleanApiBase;
-    }
+    if (!secrets) throw new Error(KEEPS_NO_KEYS);
+    const token = input.token === undefined ? undefined : assertResolvedToken(input.token, 'BITBUCKET_TOKEN');
+    const webhookSecret = input.webhookSecret === undefined ? undefined : assertResolvedToken(input.webhookSecret, 'BITBUCKET_WEBHOOK_SECRET');
+    const apiBase = input.apiBase === undefined ? undefined : validateBitbucketBaseUrl(input.apiBase);
+    secrets.setAll({ BITBUCKET_TOKEN: token, BITBUCKET_WEBHOOK_SECRET: webhookSecret, BITBUCKET_API_BASE: apiBase });
+    this.configuredApiBase = apiBase ?? this.configuredApiBase;
     return {
-      configuredToken,
-      configuredWebhookSecret,
+      configuredToken: token !== undefined,
+      configuredWebhookSecret: webhookSecret !== undefined,
       ...(this.configuredApiBase ? { apiBase: this.configuredApiBase } : {}),
     };
   }

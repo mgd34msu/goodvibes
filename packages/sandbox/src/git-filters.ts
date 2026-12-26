@@ -11,7 +11,7 @@ import { explainHookName } from './git-identity.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
 import { foldersOfPerson, temporaryPath } from './session-folder.ts';
-import { runContained } from './spawn.ts';
+import { runContained, untilSandboxIsKnown } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
 /**
@@ -308,6 +308,7 @@ export async function planGitFilters(input: GitFilterInput): Promise<GitFilterPl
   let files = 0;
   let ownFolder: PrivateFolder | undefined;
   let sessionFolder: string | undefined;
+  await untilSandboxIsKnown();
   const isolateNetwork = hasNetworkIsolationBackend();
   for (const def of await readFilterDefinitions(cwd, env, [])) {
     const usesLfs = /\blfs\b/.test(`${def.clean ?? ''} ${def.smudge ?? ''} ${def.process ?? ''}`);

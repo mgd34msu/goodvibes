@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
-import type { EventEnvelope, ModuleContext, ModuleToolRegistration } from '@goodvibes/contracts';
+import type { EventEnvelope, ModuleContext, ModuleToolRegistration, SecretChanges } from '@goodvibes/contracts';
 import {
   BitbucketForgeService,
   createBitbucketForgeModule,
@@ -39,9 +39,16 @@ function makeHarness() {
   };
 }
 
+const storeOf = (vault: Map<string, string>) => ({
+  get: (k: string) => vault.get(k),
+  setAll: (changes: SecretChanges) => {
+    for (const [k, v] of Object.entries(changes)) if (typeof v === 'string') vault.set(k, v);
+  },
+});
+
 describe('forge-bitbucket', () => {
   test('all registered RPCs and tools succeed with stubbed fetch and vault credentials', async () => {
-    const vault = new Map<string, { value: string; scope?: string | undefined }>();
+    const vault = new Map<string, string>();
     const calls: Array<{ url: string; method: string; auth: string | null }> = [];
     const fetchStub: BitbucketFetchLike = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -87,11 +94,8 @@ describe('forge-bitbucket', () => {
 
     const recordedExposure: Array<{ sid: string; surface: string; origin: string }> = [];
     const service = new BitbucketForgeService(fetchStub, {}, {
-      secretStore: {
-        get: (k) => vault.get(k)?.value,
-        set: (k, v, scope) => { vault.set(k, { value: v, scope }); },
-      },
-      vaultSecretResolver: (k) => vault.get(k)?.value,
+      secretStore: storeOf(vault),
+      vaultSecretResolver: (k) => vault.get(k),
       hasVaultKey: (k) => vault.has(k),
     });
     const mod = createBitbucketForgeModule(service, {
@@ -102,14 +106,14 @@ describe('forge-bitbucket', () => {
     const harness = makeHarness();
     await mod.setup(harness.ctx);
 
-    // bitbucket.configure writes vault keys with daemon-needed scope
+    // bitbucket.configure writes the vault keys
     const cfg = await harness.call('bitbucket.configure', {
       token: 'bb-synthetic-token-001',
       webhookSecret: 'bb-synthetic-webhook-secret-001',
     });
     expect(cfg).toEqual({ configuredToken: true, configuredWebhookSecret: true });
-    expect(vault.get('BITBUCKET_TOKEN')).toEqual({ value: 'bb-synthetic-token-001', scope: 'daemon-needed' });
-    expect(vault.get('BITBUCKET_WEBHOOK_SECRET')).toEqual({ value: 'bb-synthetic-webhook-secret-001', scope: 'daemon-needed' });
+    expect(vault.get('BITBUCKET_TOKEN')).toBe('bb-synthetic-token-001');
+    expect(vault.get('BITBUCKET_WEBHOOK_SECRET')).toBe('bb-synthetic-webhook-secret-001');
 
     // bitbucket.prs.list
     const prsRes = await harness.call('bitbucket.prs.list', {
@@ -191,13 +195,8 @@ describe('forge-bitbucket', () => {
   });
 
   test('persists BITBUCKET_API_BASE across restarts, fails closed on unresolvable vault apiBase, and never falls back to raw secretStore when vaultSecretResolver is provided', async () => {
-    const vault = new Map<string, { value: string; scope?: string | undefined }>();
-    const secretStore = {
-      get: (k: string) => vault.get(k)?.value,
-      set: (k: string, value: string, scope?: 'daemon-needed' | 'surface-local') => {
-        vault.set(k, { value, scope });
-      },
-    };
+    const vault = new Map<string, string>();
+    const secretStore = storeOf(vault);
     const hitUrls: string[] = [];
     const fetchStub = async (input: string | URL | Request): Promise<Response> => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -210,16 +209,13 @@ describe('forge-bitbucket', () => {
       token: 'bb-selfhosted-tok-001',
       apiBase: 'https://bb.internal.example/rest/2.0',
     });
-    expect(vault.get('BITBUCKET_API_BASE')).toEqual({
-      value: 'https://bb.internal.example/rest/2.0',
-      scope: 'daemon-needed',
-    });
+    expect(vault.get('BITBUCKET_API_BASE')).toBe('https://bb.internal.example/rest/2.0');
 
     // Fresh instance (simulating daemon restart) reads BITBUCKET_API_BASE from vault, NEVER api.bitbucket.org
     const svc2 = new BitbucketForgeService(fetchStub, {}, {
       secretStore,
       hasVaultKey: (k) => vault.has(k),
-      vaultSecretResolver: (k) => vault.get(k)?.value,
+      vaultSecretResolver: (k) => vault.get(k),
     });
     await svc2.listPullRequests('acme', 'app');
     expect(hitUrls).toHaveLength(1);
@@ -229,7 +225,7 @@ describe('forge-bitbucket', () => {
     const svcBrokenBase = new BitbucketForgeService(fetchStub, {}, {
       secretStore,
       hasVaultKey: (k) => vault.has(k),
-      vaultSecretResolver: (k) => (k === 'BITBUCKET_API_BASE' ? undefined : vault.get(k)?.value),
+      vaultSecretResolver: (k) => (k === 'BITBUCKET_API_BASE' ? undefined : vault.get(k)),
     });
     await expect(svcBrokenBase.listPullRequests('acme', 'app')).rejects.toThrow("can't be read from where it is kept (BITBUCKET_API_BASE)");
     expect(hitUrls).toHaveLength(1);
@@ -249,10 +245,7 @@ describe('forge-bitbucket', () => {
       async () => Response.json({ values: [] }),
       { token: 'bb-tok-guard' },
       {
-        secretStore: {
-          get: (k) => vault.get(k),
-          set: (k, v) => { vault.set(k, v); },
-        },
+        secretStore: storeOf(vault),
       },
     );
     const knownSessions = new Set<string>(['sess_clean', 'sess_peer']);

@@ -2,6 +2,7 @@ import type { ModuleContext } from '@goodvibes/contracts';
 import type { ChannelManager } from './index.ts';
 import { slackMessageId } from './missed-messages.ts';
 import { isDroppedInbound } from './own-accounts.ts';
+import { noneSaved } from './refusals.ts';
 import { verifySlackWebhookSignature } from './slack-socket.ts';
 import {
   parseWhatsAppWebhookMessages,
@@ -25,6 +26,9 @@ const SLACK_WEBHOOK_ALLOWED_SUBTYPES: ReadonlySet<string> = new Set(['file_share
 
 /** Slack and WhatsApp send a message again later, as long as they are not told that it has arrived. */
 const NOT_TAKEN_NOW = { status: 503, body: { ok: false, code: 'NOT_TAKEN', message: 'GoodVibes can not take messages at the moment' } };
+
+const notSetUp = (what: string, name: string): { status: number; body: unknown } =>
+  ({ status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: noneSaved(what, name) } });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -88,12 +92,7 @@ export function registerChannelsAbiHandlers(
       const signingSecret =
         (await opts.resolveSecretAsync?.('SLACK_SIGNING_SECRET'))
         ?? (await opts.resolveSecretAsync?.('slack.signingSecret'));
-      if (!signingSecret) {
-        return {
-          status: 503,
-          body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: 'SLACK_SIGNING_SECRET is not configured' },
-        };
-      }
+      if (!signingSecret) return notSetUp('signing secret for Slack', 'SLACK_SIGNING_SECRET');
       const ts = headerCI(req.headers, 'x-slack-request-timestamp');
       const sig = headerCI(req.headers, 'x-slack-signature');
       if (typeof req.rawBody !== 'string' || !ts || !sig || !verifySlackWebhookSignature({ signingSecret, timestampSec: ts, rawBody: req.rawBody, signatureHeader: sig })) {
@@ -161,12 +160,7 @@ export function registerChannelsAbiHandlers(
       const expectedVerifyToken =
         (await opts.resolveSecretAsync?.('WHATSAPP_VERIFY_TOKEN'))
         ?? (await opts.resolveSecretAsync?.('whatsapp.verifyToken'));
-      if (!expectedVerifyToken) {
-        return {
-          status: 503,
-          body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: 'WHATSAPP_VERIFY_TOKEN is not configured' },
-        };
-      }
+      if (!expectedVerifyToken) return notSetUp('verify token for WhatsApp', 'WHATSAPP_VERIFY_TOKEN');
       const challenge = verifyWhatsAppChallenge({
         mode: req.query?.['hub.mode'],
         token: req.query?.['hub.verify_token'],
@@ -189,15 +183,11 @@ export function registerChannelsAbiHandlers(
     auth: 'public',
     description: 'Verified WhatsApp Cloud API HMAC-SHA256 webhook receiver',
     handler: async (req) => {
-      const appSecret =
+      const appSecret = (
         (await opts.resolveSecretAsync?.('WHATSAPP_APP_SECRET'))
-        ?? (await opts.resolveSecretAsync?.('whatsapp.appSecret'));
-      if (!appSecret) {
-        return {
-          status: 503,
-          body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: 'WHATSAPP_APP_SECRET is not configured' },
-        };
-      }
+        ?? (await opts.resolveSecretAsync?.('whatsapp.appSecret'))
+      )?.trim();
+      if (!appSecret) return notSetUp('app secret for WhatsApp', 'WHATSAPP_APP_SECRET');
       const sig = headerCI(req.headers, 'x-hub-signature-256');
       if (typeof req.rawBody !== 'string' || !sig || !verifyWhatsAppWebhookSignature(appSecret, req.rawBody, sig)) {
         return {
@@ -206,11 +196,17 @@ export function registerChannelsAbiHandlers(
         };
       }
       const rawBody = req.rawBody;
+      let body: unknown;
+      try {
+        body = JSON.parse(rawBody);
+      } catch {
+        return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: 'Invalid WhatsApp webhook JSON payload' } };
+      }
       let accepted = 0;
       const activeChannels = opts.getActiveManager();
       if (!activeChannels) return NOT_TAKEN_NOW;
       const profiles = activeChannels.listProfiles().filter((p) => p.kind === 'whatsapp' && p.enabled);
-      if (profiles.length === 0) return { status: 200, body: { ok: true, accepted: parseWhatsAppWebhookMessages(req.body).length } };
+      if (profiles.length === 0) return { status: 200, body: { ok: true, accepted: parseWhatsAppWebhookMessages(body).length } };
       let hasFailed = false;
       for (const prof of profiles) {
         try {
@@ -222,17 +218,7 @@ export function registerChannelsAbiHandlers(
             { resolvedAppSecret: appSecret },
           );
           accepted += ingested.length;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/signature/i.test(msg)) {
-            return { status: 401, body: { ok: false, code: 'INVALID_SIGNATURE', message: msg } };
-          }
-          if (/json|payload/i.test(msg)) {
-            return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: msg } };
-          }
-          if (/not configured|password manager/i.test(msg)) {
-            return { status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: msg } };
-          }
+        } catch {
           // The channel may have been removed or turned off this moment. Otherwise the message is still wanted.
           hasFailed ||= activeChannels.getProfile(prof.id)?.enabled === true;
         }

@@ -1369,7 +1369,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
       sessionId: closedSess.id,
     });
     expect(closedInbound.ok).toBe(false);
-    expect(closedInbound.message).toMatch(/unknown or closed sessionId/i);
+    expect(closedInbound.message).toMatch(/closed or no longer exists/);
     expect(daemon.sink.listMessages(closedSess.id).length).toBe(0);
     expect(daemon.sink.listExposures().filter((e) => e.sessionId === closedSess.id).length).toBe(0);
 

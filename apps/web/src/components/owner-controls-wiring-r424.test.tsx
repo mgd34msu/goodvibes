@@ -572,6 +572,13 @@ function findByAriaLabel(root: MiniElement, label: string): MiniElement {
   return found;
 }
 
+/** The field that stands under a label. */
+function findField(root: MiniElement, tag: 'input' | 'textarea', label: string): MiniElement {
+  const found = root.querySelectorAll('label').find((one) => one.textContent.startsWith(label))?.querySelector(tag);
+  if (!found) throw new Error(`No ${tag} under the label "${label}".`);
+  return found;
+}
+
 function installMiniDom(): { readonly win: MiniWindow; readonly doc: MiniDocument; readonly rootEl: MiniElement } {
   const win = new MiniWindow();
   const doc = win.document;
@@ -707,8 +714,8 @@ describe('R424-B4 Owner Controls Wiring', () => {
 
       // Import ICS payload
       const icsSample = 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Imported Summit\r\nDTSTART:20260602T100000Z\r\nDTEND:20260602T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR';
-      const calIdInput = findByAriaLabel(doc.body, 'Calendar the events go to');
-      const icsTextarea = findByAriaLabel(doc.body, 'Text of a calendar file');
+      const calIdInput = findField(doc.body, 'input', 'Calendar the events go to');
+      const icsTextarea = findField(doc.body, 'textarea', 'Or paste the text of an .ics file');
       await act(async () => {
         fireChange(calIdInput, 'team-cal');
         fireChange(icsTextarea, icsSample);

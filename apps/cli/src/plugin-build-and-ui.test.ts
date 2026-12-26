@@ -761,7 +761,7 @@ describe('doctor hooks queries live daemon RPC first, SQLite fallback only when 
       });
       expect(liveCode).toBe(0);
       expect(liveErr).toBe('');
-      expect(liveOut).toContain('Lifecycle Hooks: 2 registered hook rule(s)');
+      expect(liveOut).toContain('Hooks: 2 (');
     } finally {
       await daemon.stop();
     }
@@ -785,7 +785,7 @@ describe('doctor hooks queries live daemon RPC first, SQLite fallback only when 
       errOut: () => {},
     });
     expect(offCode).toBe(0);
-    expect(offOut).toContain('Lifecycle Hooks: 1 registered hook rule(s)');
+    expect(offOut).toContain('Hooks: 1 (');
   });
 });
 

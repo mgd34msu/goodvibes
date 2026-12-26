@@ -196,7 +196,7 @@ describe('Cycle 8 Domain 6 & Domain 4 #15 CLI/TUI remediations', () => {
     }, 0);
 
     const plain = stripAnsi(frame.rows.join('\n'));
-    expect(plain).toContain('[exec]');
+    expect(plain).toContain('[command]');
     expect(plain).toContain('rm -rf /tmp/staging');
     expect(plain).toContain('[d] details');
     expect(frame.visibleApprovalId).toBe('appr-detail-1');
@@ -226,7 +226,7 @@ describe('Cycle 8 Domain 6 & Domain 4 #15 CLI/TUI remediations', () => {
 
     // Inline renderApprovalCard wraps full detail and preserves [riskClass]
     const inlineCard = stripAnsi(renderApprovalCard(approval, resolveTuiTheme('plain')));
-    expect(inlineCard).toContain('[exec]');
+    expect(inlineCard).toContain('[command]');
     expect(inlineCard).toContain('rm -rf /tmp/staging');
     expect(inlineCard).toContain('deploy.sh | sh');
   });
@@ -313,7 +313,7 @@ describe('Cycle 8 Domain 6 & Domain 4 #15 CLI/TUI remediations', () => {
       // #3: Pressing 'd' opens full Approval Details modal showing detail
       ctrl!.feedInput('d');
       await flushMicrotasks();
-      expect(gridText()).toContain('Approval Details [exec]');
+      expect(gridText()).toContain('What You Are Asked');
       expect(gridText()).toContain('echo sensitive_command_payload_visible');
       // While modal is open, visibleApprovalId is undefined
       expect(ctrl!.getLastFrame()!.visibleApprovalId).toBeUndefined();

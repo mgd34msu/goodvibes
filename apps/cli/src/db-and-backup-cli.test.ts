@@ -632,7 +632,7 @@ describe('CLI db salvage, backup export/import/transfer, doctor dbDiagnostics, r
           stderr: (s) => { err += s; },
         });
         expect(code).toBe(2);
-        expect(err).toContain('Refused transient -c "events.retention.maxEvents"');
+        expect(err).toContain('-c events.retention.maxEvents is refused here');
         expect(out).toBe('');
       } finally {
         if (prevHome === undefined) delete process.env['GOODVIBES_HOME'];

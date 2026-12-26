@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -293,17 +292,8 @@ export function createContractWorktreeTools(deps: {
         if (safeWorktreePath === safeProjectPath) {
           return { valid: false, reason: 'Worktree path cannot be the main repository root' };
         }
-        let expectedCommonGitDir: string | undefined;
-        try {
-          const dotGit = join(safeProjectPath, '.git');
-          const dotGitSt = lstatSync(dotGit);
-          if (!dotGitSt.isSymbolicLink() && dotGitSt.isDirectory()) {
-            expectedCommonGitDir = dotGit;
-          }
-        } catch {
-          // Fall back to `listWorktrees(safeProjectPath)` verification below when projectPath is a subdirectory/linked worktree
-        }
-        if (!isMarkedProductWorktree(safeWorktreePath, expectedCommonGitDir)) {
+        // Whether it is one of this project is seen in the list below.
+        if (!isMarkedProductWorktree(safeWorktreePath)) {
           return { valid: false, reason: 'Worktree is missing the GoodVibes ownership marker' };
         }
         const worktrees = await listWorktrees(safeProjectPath, {
@@ -562,6 +552,7 @@ export function populateOptInCatalog(deps: {
     secretPort: {
       get: (k) => secrets.get(k),
       set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
+      setAll: (changes) => { secrets.setAll(changes); },
       delete: (k) => secrets.delete(k),
       has: (k) => secrets.has(k),
     },

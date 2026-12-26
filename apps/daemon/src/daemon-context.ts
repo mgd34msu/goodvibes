@@ -592,7 +592,8 @@ export interface DaemonContext {
   readonly getBoundPort: () => number;
   readonly getBootTiming: () => DaemonBootTiming;
   readonly rpcBudgetMonitor: DaemonRpcBudgetMonitor;
-  readonly hasOsContainment: () => boolean;
+  /** A promise only while that is still being found out. */
+  readonly hasOsContainment: () => boolean | Promise<boolean>;
   /** Whether the user has switched the sandbox off for the commands of GoodVibes' own agent. */
   readonly isSandboxOff: () => boolean;
   readonly projectPlaces: ProjectPlaces;

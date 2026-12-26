@@ -384,6 +384,7 @@ describe('Contained REPL & QuickJS Codemode Worker', () => {
 describe('Semantic Code Index', () => {
   test('chunks TS/Python symbols, builds incrementally with .gitignore & binary skip, and searches cleanly', async () => {
     const ws = makeTmp('gv-codeidx-');
+    mkdirSync(join(ws, '.git'));
     mkdirSync(join(ws, 'src'), { recursive: true });
     mkdirSync(join(ws, 'ignored_dir'), { recursive: true });
     writeFileSync(join(ws, '.gitignore'), 'ignored_dir/\n*.secret\n');
@@ -1138,6 +1139,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
 
     // 5. P1 #6 + P2 #15a: CodeIndexStore refuses symlink-replaced file snippets & respects dirOnly gitignore
     const idxWs = makeTmp('gv-idx-sec-');
+    mkdirSync(join(idxWs, '.git'));
     writeFileSync(join(idxWs, '.gitignore'), 'build/\n');
     writeFileSync(join(idxWs, 'build'), 'export const regularBuildFile = 1;\n');
     writeFileSync(join(idxWs, 'victim.ts'), 'export function targetSym() { return 1; }\n');
@@ -1426,6 +1428,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
   test('round-2 P1/P2/P3 regressions: CodeIndex in-workspace symlink, MCP domain fetchImpl/camelCase/OAuth/body-cancel, edit-match TS types, auto-repair proto, GraphQL cap, git redirect (#3, #4, #6, #8-#10, #13-#16)', async () => {
     // Finding #3: CodeIndexStore in-workspace symlink to `.gitignore`d `.env` MUST NOT leak snippet or re-index
     const idxWs = makeTmp('gv-idx-inws-sym-');
+    mkdirSync(join(idxWs, '.git'));
     writeFileSync(join(idxWs, '.gitignore'), '.env\nsecret_dir/\n');
     writeFileSync(join(idxWs, '.env'), 'TOP_SECRET_LINE=hunter2_not_in_regex\n');
     mkdirSync(join(idxWs, 'secret_dir'), { recursive: true });
@@ -1885,6 +1888,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
   test('CodeIndex gitignore/canonical/O_NOFOLLOW, QuickJS DAG & OOM, MCP OAuth lock, SafeRegex edit, SQL REPL, MCP lifecycle, bundle channels, hygiene (#1-#4, #6-#8, #10)', async () => {
     // #1: CodeIndexStore.indexSingleFile canonicalization, ALWAYS_IGNORE_DIRS, nested .gitignore, and symlinked/oversized .gitignore
     const ws1 = makeTmp('gv-r3-codeidx-');
+    mkdirSync(join(ws1, '.git'));
     mkdirSync(join(ws1, 'src', 'sub'), { recursive: true });
     mkdirSync(join(ws1, 'node_modules', 'pkg'), { recursive: true });
     mkdirSync(join(ws1, 'ignored_dir'), { recursive: true });
@@ -1918,19 +1922,20 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
       store1.close();
     }
 
-    // Symlinked .gitignore and oversized (>256 KiB) .gitignore must be ignored cleanly by loadGitignoreRules
+    // A .gitignore that is a link doesn't count, as in Git. A large one does.
     const wsGi = makeTmp('gv-r3-gi-');
+    mkdirSync(join(wsGi, '.git'));
     const outsideGi = join(makeTmp('gv-r3-gi-out-'), 'evil.gitignore');
     writeFileSync(outsideGi, '*.ts\n');
     symlinkSync(outsideGi, join(wsGi, '.gitignore'));
     writeFileSync(join(wsGi, 'keep.ts'), 'export const kept = 1;\n');
     mkdirSync(join(wsGi, 'big'), { recursive: true });
     writeFileSync(join(wsGi, 'big', '.gitignore'), `${'#'.repeat(260 * 1024)}\n*.ts\n`);
-    writeFileSync(join(wsGi, 'big', 'also-keep.ts'), 'export const keptBig = 2;\n');
+    writeFileSync(join(wsGi, 'big', 'left-out.ts'), 'export const leftOut = 2;\n');
     const storeGi = new CodeIndexStore({ workspaceRoot: wsGi, dbPath: ':memory:' });
     try {
       expect(await storeGi.indexSingleFile('keep.ts')).toBe('indexed');
-      expect(await storeGi.indexSingleFile('big/also-keep.ts')).toBe('indexed');
+      expect(await storeGi.indexSingleFile('big/left-out.ts')).toBe('skipped');
     } finally {
       storeGi.close();
     }

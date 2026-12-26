@@ -5,9 +5,9 @@
  * deletions and the user's own rules always get the command as it is written.
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { pathMatchesSensitivePattern, resolveCandidateWorkingDirs } from './command-expansion.ts';
 import type { PolicyRequest } from './policy-types.ts';
 import { extractCommandCandidatesFromRawInput } from './product-reach-paths.ts';
@@ -207,7 +207,7 @@ function fill(raw: string, r: Reading, valueOf: (name: string) => string | undef
       const close = findDollarParenClose(raw, at + 1);
       if (close < 0) return raw;
       piece = raw.slice(at, close + 1);
-      value = knownOutput(raw.slice(at + 2, close), r.cwd);
+      value = knownOutput(raw.slice(at + 2, close), r);
     } else {
       const name = braced ?? bare;
       if (name === 'PWD') value = r.cwd !== undefined && PLAIN_VALUE_RE.test(r.cwd) ? r.cwd : undefined;
@@ -222,19 +222,37 @@ function fill(raw: string, r: Reading, valueOf: (name: string) => string | undef
 const DATE_RE = /^date(?: (?:-u|--utc|-d [\w-]+|-d '[\w -]+'|\+[\w%:-]+|'\+[\w%: -]+'|"\+[\w%: -]+"))*$/;
 const GIT_NAME_RE = /^git (?:branch --show-current|(?:rev-parse|symbolic-ref)(?: --(?:short|abbrev-ref|verify|quiet))* [\w@][\w@^~/.-]*|merge-base [\w@][\w@^~/.-]* [\w@][\w@^~/.-]*)$/;
 
+/** Words with which a command can give Git another project folder than the one that is found now. */
+const MOVES_REPOSITORY_RE = /\bGIT_|\bgit\s[^;&|\n]*\b(?:init|config)\b|(?:^|[\s'"=(])[\w./~-]*\.git(?![\w.-])/;
+
+/** The folder of the repository that `cwd` is in, or nothing when Git could take another one. */
+function repositoryTop(cwd: string): string | undefined {
+  try {
+    for (let folder = cwd; ; folder = dirname(folder)) {
+      const dotGit = join(folder, '.git');
+      const found = statSync(dotGit, { throwIfNoEntry: false });
+      if (found) {
+        const pointer = found.isFile() ? /^gitdir: (.+)$/m.exec(readFileSync(dotGit, 'utf8'))?.[1] : '.git';
+        const git = pointer === undefined ? undefined : resolve(folder, pointer);
+        if (git === undefined || !existsSync(join(git, 'HEAD'))) return undefined;
+        const config = existsSync(join(git, 'config')) ? readFileSync(join(git, 'config'), 'utf8') : '';
+        const top = /^\s*worktree\s*=\s*"?([^"\n]*?)"?\s*$/im.exec(config)?.[1];
+        return /^\s*\[include/im.test(config) || (top !== undefined && resolve(git, top) !== folder) ? undefined : folder;
+      }
+      if (dirname(folder) === folder) return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 /** What a `$(…)` prints, or `x` for a date or for the name git has for a branch or a commit. */
-function knownOutput(call: string, cwd: string | undefined): string | undefined {
+function knownOutput(call: string, { cwd, text }: Reading): string | undefined {
   const words = call.trim().replace(/\s+/g, ' ').replace(/ 2> ?\/dev\/null$/, '');
   if (DATE_RE.test(words) || GIT_NAME_RE.test(words)) return 'x';
   if (cwd === undefined || !PLAIN_VALUE_RE.test(cwd)) return undefined;
   if (/^pwd(?: -P)?$/.test(words)) return cwd;
-  if (words !== 'git rev-parse --show-toplevel') return undefined;
-  let folder = cwd;
-  while (!existsSync(join(folder, '.git'))) {
-    if (dirname(folder) === folder) return undefined;
-    folder = dirname(folder);
-  }
-  return folder;
+  return words === 'git rev-parse --show-toplevel' && !MOVES_REPOSITORY_RE.test(text) ? repositoryTop(cwd) : undefined;
 }
 
 const GIT_MESSAGE_RE = /^(?:commit|tag|merge|stash|notes|commit-tree)$/;

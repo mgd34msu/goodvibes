@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { lastChars, unrefTimer } from '@goodvibes/contracts';
-import { bytesMoved, processorTime, Progress, spawnContainedProcess, stopChildGracefully } from '@goodvibes/sandbox';
+import { bytesMoved, processorTime, Progress, spawnContainedProcess, stopChildGracefully, waitsForDisk } from '@goodvibes/sandbox';
 import { resolveSafeProbeCwd } from './env.ts';
 
 /** How long output may still arrive after the command has ended: something it started can hold it open. */
@@ -16,6 +16,8 @@ export interface CommandOptions {
   readonly timeoutMs?: number | undefined;
   /** Ends it when it has not got on for this long. A command that works may take any time. */
   readonly stuckAfterMs?: number | undefined;
+  /** Ends it when it has written nothing for this long. For one that waits for a server and says how far it is. */
+  readonly silentAfterMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly onLine?: ((line: string) => void) | undefined;
 }
@@ -36,9 +38,9 @@ function watchWork(pid: number, stuckAfterMs: number, onStuck: () => void): () =
   const progress = new Progress(stuckAfterMs);
   const timer = setInterval(() => {
     void processorTime(pid).catch(() => undefined).then((used = 0) => {
-      if (progress.isStuck(used, bytesMoved(pid))) onStuck();
+      if (progress.isStuck(used, bytesMoved(pid), () => waitsForDisk(pid))) onStuck();
     });
-  }, stuckAfterMs / 20);
+  }, progress.lookEveryMs);
   unrefTimer(timer);
   return () => clearInterval(timer);
 }
@@ -47,7 +49,10 @@ class Output {
   text = '';
   private line = '';
 
-  constructor(private readonly onLine: ((line: string) => void) | undefined) {}
+  constructor(
+    private readonly onLine: ((line: string) => void) | undefined,
+    private readonly onOutput: () => void,
+  ) {}
 
   async read(stream: ReadableStream<Uint8Array> | undefined): Promise<void> {
     if (!stream) return;
@@ -57,6 +62,7 @@ class Output {
       const { value, done } = await reader.read();
       this.add(done ? `${decoder.decode()}\n` : decoder.decode(value, { stream: true }));
       if (done) return;
+      this.onOutput();
     }
   }
 
@@ -97,8 +103,11 @@ export const runCommand: CommandRunner = async (argv, options) => {
   const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.timeoutMs);
   if (timer) unrefTimer(timer);
   const endWatch = options.stuckAfterMs === undefined ? undefined : watchWork(child.pid, options.stuckAfterMs, () => stop('timeout'));
-  const stdout = new Output(options.onLine);
-  const stderr = new Output(options.onLine);
+  const silence = options.silentAfterMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.silentAfterMs);
+  if (silence) unrefTimer(silence);
+  const listenOn = (): void => { silence?.refresh(); };
+  const stdout = new Output(options.onLine, listenOn);
+  const stderr = new Output(options.onLine, listenOn);
   const read = Promise.all([stdout.read(child.stdout), stderr.read(child.stderr)]).catch(() => {});
   let late: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -108,6 +117,7 @@ export const runCommand: CommandRunner = async (argv, options) => {
   } finally {
     clearTimeout(late);
     clearTimeout(timer);
+    clearTimeout(silence);
     endWatch?.();
     options.signal?.removeEventListener('abort', cancel);
   }

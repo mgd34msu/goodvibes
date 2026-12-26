@@ -423,6 +423,16 @@
   flex: 1 1 auto;
 }
 
+/* The project and the branch get shorter with the title, instead of running into the buttons. A phone doesn't show them. */
+@media (min-width: 901px) {
+  .gv-topbar-group:first-child > .gv-pill {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
 .gv-topbar-group:last-child {
   flex: 0 0 auto;
 }

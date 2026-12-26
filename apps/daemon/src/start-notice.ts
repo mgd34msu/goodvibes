@@ -1,6 +1,8 @@
 /** What the service writes down as `copying`, for whoever waits for it. */
 export const KEEPS_COPY = 'Keeping a copy of your data before the update…';
 
+export const IS_STARTING = 'GoodVibes is starting…';
+
 const escaped = (text: string): string => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;');
 
 /** Asks its own address until something else answers there. */

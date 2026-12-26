@@ -55,6 +55,7 @@ import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore, storedEvent } from './stored-events.ts';
 import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
 import { keepTextsWhole } from './whole-texts.ts';
+import { wordsOf, type NextWord } from './word-index.ts';
 import {
   AUTONOMY_LEVELS,
   foldedSearchTerms,
@@ -405,7 +406,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       if (!this.isToBeChecked) this.checkWorker?.close();
       return torn.length > 0;
     } catch (err) {
-      if (!this.closed) {
+      if (!this.closed && !(err instanceof SqliteReadWorkerClosedError)) {
         console.error(`[goodvibes:event-sink] The texts that were stored wrong could not be mended: ${err instanceof Error ? err.message : String(err)}`);
       }
       return false;
@@ -2063,8 +2064,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     `).all(needle, clamped);
 
     let msgRows: SearchMsgRow[] = [];
-    const ftsQuery = buildFts5MatchQuery(trimmed);
-    if (this.fts5Enabled && ftsQuery !== null) {
+    const ftsQuery = this.fts5Enabled ? buildFts5MatchQuery(trimmed, wordsOf(this.db, 'messages_fts')) : null;
+    if (ftsQuery !== null) {
       try {
         msgRows = this.db.query<SearchMsgRow, [string, number]>(`
           SELECT m.*, s.title AS session_title
@@ -2723,7 +2724,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   searchChats(search: ChatSearch, signal?: AbortSignal): Promise<FoundChats> {
     return this.findApart(
       (worker) => worker.searchChats(search, this.fts5Enabled, signal),
-      (all, onBroken) => findChats(all, search, this.fts5Enabled, onBroken),
+      (all, words, onBroken) => findChats(all, search, words, onBroken),
       signal,
     );
   }
@@ -2732,7 +2733,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   foundTexts(query: string, after: number, signal?: AbortSignal): Promise<FoundTexts> {
     return this.findApart(
       (worker) => worker.foundTexts(query, after, this.fts5Enabled, signal),
-      (all, onBroken) => foundTexts(all, query, after, this.fts5Enabled, onBroken),
+      (all, words, onBroken) => foundTexts(all, query, after, words, onBroken),
       signal,
     );
   }
@@ -2747,7 +2748,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** Searches in the thread for long jobs, or here when there is none. */
   private async findApart<T>(
     there: (worker: SqliteReadWorkerClient) => Promise<{ readonly result: T; readonly ftsCorrupt: boolean }>,
-    here: (all: <Row>(sql: string, params: readonly SQLQueryBindings[]) => Row[], onBroken: () => void) => T,
+    here: (all: <Row>(sql: string, params: readonly SQLQueryBindings[]) => Row[], words: NextWord | undefined, onBroken: () => void) => T,
     signal: AbortSignal | undefined,
   ): Promise<T> {
     if (this.closed) throw new Error('EventSink is closed');
@@ -2762,7 +2763,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         if (signal?.aborted || this.longWorker.isClosed()) throw err;
       }
     }
-    return here((sql, params) => this.db.query<never, SQLQueryBindings[]>(sql).all(...params), onBroken);
+    const words = this.fts5Enabled ? wordsOf(this.db, 'messages_fts') : undefined;
+    return here((sql, params) => this.db.query<never, SQLQueryBindings[]>(sql).all(...params), words, onBroken);
   }
 
   /**

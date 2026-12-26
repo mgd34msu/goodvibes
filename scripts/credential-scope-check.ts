@@ -228,6 +228,24 @@ for (const file of files) {
         }
       }
     }
+    // `secrets.setAll({ KEY: ... })` always writes for the daemon, so a computed name needs no scope of its own.
+    if (
+      ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'setAll'
+      && SECRET_RECEIVER_RE.test(unwrapReceiverExpression(node.expression.expression).getText(sf))
+    ) {
+      const changes = node.arguments[0];
+      for (const property of changes && ts.isObjectLiteralExpression(changes) ? changes.properties : []) {
+        const name = property.name && ts.isComputedPropertyName(property.name) ? property.name.expression : property.name;
+        const key = !name
+          ? undefined
+          : ts.isTemplateExpression(name) ? name.head.text : ts.isIdentifier(name) && name === property.name || ts.isStringLiteral(name) ? name.text : undefined;
+        if (!key) continue;
+        checkedWrites += 1;
+        if (classifyCredentialScope(key)?.scope === 'daemon-needed') continue;
+        console.error(`CREDENTIAL SCOPE VIOLATION ${relative(process.cwd(), file)}: secret key "${key}" is not declared as "daemon-needed" in packages/policy/src/credential-scope.ts`);
+        violations += 1;
+      }
+    }
     ts.forEachChild(node, visit);
   };
   visit(sf);
@@ -241,9 +259,9 @@ for (const decl of CREDENTIAL_SCOPE_DECLARATIONS) {
       violations += 1;
     }
   } else {
-    const backedBySecretWrite = secretWritePrefixes.some((k) => k.startsWith(decl.key));
-    if (!backedBySecretWrite) {
-      console.error(`CREDENTIAL SCOPE GHOST PREFIX packages/policy/src/credential-scope.ts: prefix "${decl.key}" has no matching secrets.set(...) usage in runtime source`);
+    // A template that begins with the prefix counts too: the names for `setAll` are often put together first.
+    if (!runtimeStringLiterals.has(decl.key) && !secretWritePrefixes.some((k) => k.startsWith(decl.key))) {
+      console.error(`CREDENTIAL SCOPE GHOST PREFIX packages/policy/src/credential-scope.ts: prefix "${decl.key}" is never used in runtime source`);
       violations += 1;
     }
   }

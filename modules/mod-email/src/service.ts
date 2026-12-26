@@ -731,6 +731,11 @@ export class EmailService {
         missesSomething ? 0 : null,
         input.replyTo ?? null,
       );
+      if (messageId && !input.threadId) {
+        // An older mail can come in after its answers, which then wait under its id.
+        this.db.query('UPDATE mod_emails SET thread_id = ? WHERE thread_id = ? AND account_id = ?')
+          .run(derivedThreadId, localThread(acctScope, messageId), acctScope);
+      }
       for (const att of input.attachments ?? []) this.storeAttachment(finalId, att);
       if (input.received !== undefined && input.received !== 'not known') keepReceivedAttachments(this.db, finalId, input.received);
     })();

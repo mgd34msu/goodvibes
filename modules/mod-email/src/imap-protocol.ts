@@ -123,24 +123,27 @@ export function parseImapSelectMetadata(lines: readonly string[]): ImapSelectMet
   };
 }
 
+/** The size in `{N}` or `{N+}` at `pos`, and where that ends; null when nothing like it stands there. */
+export function readImapLiteralSize(buf: Buffer, pos: number): { readonly size: number; readonly end: number } | null {
+  if (buf[pos] !== 0x7b) return null; // '{'
+  let i = pos + 1;
+  while (i < buf.length && buf[i]! >= 0x30 && buf[i]! <= 0x39) i += 1;
+  if (i === pos + 1) return null;
+  const size = Number.parseInt(buf.subarray(pos + 1, i).toString('ascii'), 10);
+  if (buf[i] === 0x2b) i += 1; // optional '+'
+  return buf[i] === 0x7d ? { size, end: i + 1 } : null; // '}'
+}
+
 /**
  * If `buf[pos]` begins an RFC 3501 / RFC 7888 IMAP literal (`{N}\r\n`, `{N}\n`, `{N+}\r\n`, `{N+}\n`),
  * return the byte offset immediately after the N literal bytes (or -1 if truncated beyond `buf.length`).
  * Returns `null` if `buf[pos]` is not a literal header.
  */
 function skipImapLiteralBytes(buf: Buffer, pos: number): number | null {
-  if (buf[pos] !== 0x7b) return null; // '{'
-  const close = buf.indexOf(0x7d, pos + 1); // '}'
-  if (close === -1) return null;
-  const endDigits = close > pos + 1 && buf[close - 1] === 0x2b ? close - 1 : close; // optional '+'
-  if (endDigits <= pos + 1) return null;
-  for (let k = pos + 1; k < endDigits; k += 1) {
-    const b = buf[k]!;
-    if (b < 0x30 || b > 0x39) return null;
-  }
-  const size = Number.parseInt(buf.subarray(pos + 1, endDigits).toString('ascii'), 10);
-  if (!Number.isSafeInteger(size) || size < 0) return null;
-  let litStart = close + 1;
+  const literal = readImapLiteralSize(buf, pos);
+  if (!literal || !Number.isSafeInteger(literal.size)) return null;
+  const { size, end } = literal;
+  let litStart = end;
   if (litStart + 1 < buf.length && buf[litStart] === 0x0d && buf[litStart + 1] === 0x0a) {
     litStart += 2;
   } else if (litStart < buf.length && buf[litStart] === 0x0a) {
@@ -158,16 +161,7 @@ function skipImapLiteralBytes(buf: Buffer, pos: number): number | null {
  * return the byte offset immediately after `}`.
  */
 function skipImapLiteralPlaceholder(buf: Buffer, pos: number): number | null {
-  if (buf[pos] !== 0x7b) return null; // '{'
-  const close = buf.indexOf(0x7d, pos + 1); // '}'
-  if (close === -1) return null;
-  const endDigits = close > pos + 1 && buf[close - 1] === 0x2b ? close - 1 : close;
-  if (endDigits <= pos + 1) return null;
-  for (let k = pos + 1; k < endDigits; k += 1) {
-    const b = buf[k]!;
-    if (b < 0x30 || b > 0x39) return null;
-  }
-  return close + 1;
+  return readImapLiteralSize(buf, pos)?.end ?? null;
 }
 
 function isImapWs(b: number): boolean {

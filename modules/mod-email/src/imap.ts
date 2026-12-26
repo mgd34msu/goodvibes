@@ -194,6 +194,8 @@ export async function appendDraftViaImap(config: {
   }
 }
 
+/** The end of a line behind which the headers of a mail come. The line can hold names of files that others chose. */
+const HEADER_FOLLOWS = /BODY\[HEADER[^[\]]*\]\s*(?:<\d+>)?\s*\{\d+\}$/i;
 /** The first piece of a text, fetched along with the headers: enough for most mails. */
 const FIRST_TEXT_BYTES = 16_384;
 /** Further pieces of a longer text; the reader takes at most 256 KiB at once. */
@@ -412,7 +414,7 @@ async function fetchViaImap(config: ImapMailbox & {
           }
           const joinSep = metaBuffer.length === 0 || prevEndedWithNonBodyLiteral ? '' : ' ';
           if (ch.literal !== undefined) {
-            if (/BODY(?:\.PEEK)?\[[^\]]*\]\s*(?:<\d+>)?\s*\{\d+\+?\}$/i.test(line)) {
+            if (/BODY(?:\.PEEK)?\[[^[\]]*\]\s*(?:<\d+>)?\s*\{\d+\+?\}$/i.test(line)) {
               metaBuffer += `${joinSep}${line}`;
               prevEndedWithNonBodyLiteral = false;
             } else {
@@ -587,7 +589,7 @@ async function fetchViaImap(config: ImapMailbox & {
                 }
                 const sep = metaBuffer.length === 0 || prevNonBodyLiteral ? '' : ' ';
                 if (c.literal !== undefined) {
-                  if (/BODY\[HEADER[^\]]*\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(c.line)) {
+                  if (HEADER_FOLLOWS.test(c.line)) {
                     hdrRaw = c.literalBytes ?? c.literal;
                     metaBuffer += `${sep}${c.line}`;
                     prevNonBodyLiteral = false;
@@ -769,7 +771,7 @@ async function fetchViaImap(config: ImapMailbox & {
       if (!current) continue;
       const joinSep = current.metaBuffer.length === 0 || current.prevEndedWithNonBodyLiteral ? '' : ' ';
       if (chunk.literal !== undefined) {
-        if (/BODY\[HEADER[^\]]*\]\s*(?:<\d+>)?\s*\{\d+\}$/i.test(line)) {
+        if (HEADER_FOLLOWS.test(line)) {
           current.headerRaw = chunk.literalBytes ?? chunk.literal;
           current.metaBuffer += `${joinSep}${line}`;
           current.prevEndedWithNonBodyLiteral = false;

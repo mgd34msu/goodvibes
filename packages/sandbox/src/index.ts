@@ -126,7 +126,7 @@ export {
   type LinuxCgroupWrapResult,
   type WrapWithLinuxCgroupOptions,
 } from './linux-cgroup.ts';
-export { discardFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder, temporaryFolderOf, temporaryPath } from './session-folder.ts';
+export { discardFolder, madeSessionFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder, temporaryFolderOf, temporaryPath } from './session-folder.ts';
 export {
   resolveShellCommandArgv,
   type ResolveShellCommandOptions,
@@ -174,7 +174,7 @@ export {
   type RoomFor,
   type TooLargeMessage,
 } from './messages.ts';
-export { LongOutput, newLinesIn, wholeCharacters, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { JoinedOutput, LongOutput, newLinesIn, wholeCharacters, type OutputPlace, type WholeOutput } from './long-output.ts';
 export {
   endCommand,
   launchDetachedCommand,

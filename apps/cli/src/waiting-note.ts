@@ -16,6 +16,24 @@ export function stopWaiting(client: WaitingClient): boolean {
   return waitingCalls.length > 0;
 }
 
+/** What `asked` gives, or undefined as soon as the connection is gone or GoodVibes takes long for something. */
+export async function answerSoon<T>(client: Pick<WaitingClient, 'getState' | 'subscribeState'>, asked: Promise<T>): Promise<T | undefined> {
+  let stopLooking = (): void => {};
+  const isLate = new Promise<undefined>((resolve) => {
+    const look = (): void => {
+      const { connection, waitingCalls } = client.getState();
+      if (connection !== 'connected' || waitingCalls) resolve(undefined);
+    };
+    stopLooking = client.subscribeState(look);
+    look();
+  });
+  try {
+    return await Promise.race([asked, isLate]);
+  } finally {
+    stopLooking();
+  }
+}
+
 /** Writes a line for everything GoodVibes works on for long. Gives a function that ends this. */
 export function noteWaiting(client: WaitingClient, write: (text: string) => void): () => void {
   let noted: readonly string[] = [];

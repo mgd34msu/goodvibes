@@ -27,7 +27,7 @@ export class ProjectSearch {
     /** Asks a machine that is not linked to this one; undefined when that can't be done. */
     private readonly askWithoutLink?: (nodeId: string, project: AskedProject, signal: AbortSignal) => Promise<string | undefined> | undefined,
   ) {
-    this.asker = new MeshAsker(svc, ASK_KIND, 'project.answer');
+    this.asker = new MeshAsker(svc.group, ASK_KIND, 'project.answer');
   }
 
   /** The id the project has on that machine; undefined when it has no such project or says nothing in time. */

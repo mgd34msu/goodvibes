@@ -522,6 +522,8 @@ export interface DriverTurnPoint {
   readonly messageId: string;
   /** What the program calls the turn, or the message it begins or ends with. Only its driver reads it. */
   readonly nativeId: string;
+  /** Messages of the turn that GoodVibes or the program itself wrote, where the program does not tell who did. */
+  readonly writtenIds?: readonly string[] | undefined;
 }
 
 export interface DriverUsageWindow {

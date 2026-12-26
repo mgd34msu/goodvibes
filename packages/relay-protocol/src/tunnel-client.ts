@@ -623,7 +623,8 @@ export class RelayTunnelSession {
       throw new Error(`${this.clientLabel} is not connected`);
     }
     const accept = Object.entries(headers).find(([k]) => k.toLowerCase() === 'accept')?.[1] ?? '';
-    const wantsStream = accept.toLowerCase().includes('text/event-stream') || path.startsWith('/api/events');
+    // A page of a dev server may be of any size, and stay open for as long as that one writes it.
+    const wantsStream = accept.toLowerCase().includes('text/event-stream') || path.startsWith('/api/events') || path.startsWith('/api/preview/http');
     const reqId = generateTunnelRequestId();
 
     if (!wantsStream) {

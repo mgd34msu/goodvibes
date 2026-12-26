@@ -8,6 +8,7 @@ import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
+import { keepStatements } from './kept-statements.ts';
 import {
   CORE_MIGRATIONS,
   runSchemaMigrations,
@@ -46,6 +47,7 @@ import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
 import { indexedText, UNINDEXED_ROWS } from './search-index.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore, storedEvent } from './stored-events.ts';
+import { keepTextsWhole } from './whole-texts.ts';
 import {
   AUTONOMY_LEVELS,
   foldedSearchTerms,
@@ -286,7 +288,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       this.filesystemType = null;
     }
 
-    this.db = new Database(dbPath);
+    this.db = keepStatements(keepTextsWhole(new Database(dbPath)));
     this.transcript = new TranscriptProjection(this.db);
     this.db.exec('PRAGMA busy_timeout = 5000;');
     if (!dbAlreadyExists) {

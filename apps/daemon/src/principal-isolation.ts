@@ -480,7 +480,7 @@ export function authorizePrincipalRpc(
   if (policy.access === 'owner-only') {
     return denyRpcAuth(
       'FORBIDDEN_OWNER_ONLY',
-      `Principal "${toPrincipalKey(principal)}" cannot invoke owner-only RPC "${method}"`,
+      `This can only be done on the computer GoodVibes runs on ("${method}" is owner-only).`,
     );
   }
 

@@ -4,14 +4,17 @@ import type { CheckpointRecord } from '@goodvibes/contracts';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
 import {
   createHiddenCheckpoint,
+  createSafetyCheckpoint,
   describeFailedRestore,
   execHardenedGit,
   listWorktrees,
   removeManagedWorktree,
   restoreHiddenCheckpoint,
+  SingleRepoRestoreRollbackError,
   type KeepSafetyCheckpoints,
   type RemoveManagedWorktreeResult,
   type RollbackSyncResult,
+  type StoredFiles,
   type VcsContainmentOptions,
 } from './index.ts';
 
@@ -56,6 +59,7 @@ export interface RestoreMultiRepoCheckpointGroupInput extends VcsContainmentOpti
     readonly checkpoint: CheckpointRecord;
     readonly cleanUntracked?: boolean | undefined;
     readonly skipSafetyCheckpoint?: boolean | undefined;
+    readonly now?: StoredFiles | undefined;
   } & VcsContainmentOptions) => Promise<RollbackSyncResult>) | undefined;
 }
 
@@ -72,6 +76,8 @@ export interface MultiRepoRestoreResult {
   readonly leftAlone?: readonly string[] | undefined;
   /** What stays in the folders since it can have been there at the checkpoint, which does not hold it (full paths). */
   readonly notRemoved?: readonly string[] | undefined;
+  /** What was left as it is since it can't be read (full paths). */
+  readonly unreadable?: readonly string[] | undefined;
 }
 
 export class MultiRepoRestoreRollbackError extends Error {
@@ -227,9 +233,9 @@ export async function restoreMultiRepoCheckpointGroup(
   // Phase 1b: Capture a pre-restore safety checkpoint across ALL repos BEFORE mutating any working tree.
   // The same group can be restored more than once: what is saved each time is a group of its own.
   const safetyGroupId = `safety_${randomUUID().slice(0, 12)}`;
-  const safetyByRepo: Array<{ readonly cwd: string; readonly safetyCheckpoint: CheckpointRecord }> = [];
+  const safetyByRepo: Array<{ readonly cwd: string; readonly safetyCheckpoint: CheckpointRecord; readonly files: StoredFiles }> = [];
   for (const item of validated) {
-    const safetyCheckpoint = await createHiddenCheckpoint({
+    const { checkpoint: safetyCheckpoint, files } = await createSafetyCheckpoint({
       cwd: item.cwd,
       sessionId: item.checkpoint.sessionId,
       turnNumber: 0,
@@ -245,6 +251,7 @@ export async function restoreMultiRepoCheckpointGroup(
         repoPath: item.cwd,
         ...(item.checkpoint.projectId ? { projectId: item.checkpoint.projectId } : {}),
       },
+      files,
     });
   }
 
@@ -297,6 +304,7 @@ export async function restoreMultiRepoCheckpointGroup(
         checkpoint: item.checkpoint,
         cleanUntracked: input.cleanUntracked,
         skipSafetyCheckpoint: true,
+        now: safety.files,
         ...containment,
       });
       mutated.push(safety);
@@ -306,13 +314,14 @@ export async function restoreMultiRepoCheckpointGroup(
         result,
       });
     } catch (err) {
-      const causeMessage = err instanceof Error ? err.message : String(err);
-      const { rolledBackRepos, rollbackErrors } = await rollbackRepos([safety, ...[...mutated].reverse()]);
+      // It has put its files back already, if it could.
+      const own = err instanceof SingleRepoRestoreRollbackError ? err : undefined;
+      const { rolledBackRepos, rollbackErrors } = await rollbackRepos([...(own?.rolledBack ? [] : [safety]), ...[...mutated].reverse()]);
       throw new MultiRepoRestoreRollbackError({
         groupId: input.groupId,
         failedRepoPath: item.cwd,
-        causeMessage,
-        rolledBackRepos,
+        causeMessage: own?.causeMessage ?? (err instanceof Error ? err.message : String(err)),
+        rolledBackRepos: own?.rolledBack ? [item.cwd, ...rolledBackRepos] : rolledBackRepos,
         rollbackErrors,
         safetyCheckpoints: allSafetyCheckpoints,
       });
@@ -322,9 +331,9 @@ export async function restoreMultiRepoCheckpointGroup(
   // A driver that cannot rewind its own conversation keeps the restored files.
   const driverRolledBack = input.rollbackDriver ? await input.rollbackDriver().catch(() => false) : false;
 
-  const inAll = (which: 'leftAlone' | 'notRemoved'): readonly string[] =>
+  const inAll = (which: 'leftAlone' | 'notRemoved' | 'unreadable'): readonly string[] =>
     restored.flatMap((r) => (r.result[which] ?? []).map((path) => join(r.cwd, path)));
-  const [leftAlone, notRemoved] = [inAll('leftAlone'), inAll('notRemoved')];
+  const [leftAlone, notRemoved, unreadable] = [inAll('leftAlone'), inAll('notRemoved'), inAll('unreadable')];
   return {
     groupId: input.groupId,
     driverRolledBack,
@@ -332,6 +341,7 @@ export async function restoreMultiRepoCheckpointGroup(
     safetyCheckpoints: allSafetyCheckpoints,
     ...(leftAlone.length > 0 ? { leftAlone } : {}),
     ...(notRemoved.length > 0 ? { notRemoved } : {}),
+    ...(unreadable.length > 0 ? { unreadable } : {}),
   };
 }
 

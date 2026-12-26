@@ -5,7 +5,7 @@ import { Pace, removeUnfinishedFiles, WrittenFolders } from '@goodvibes/sandbox'
 /** Where the terminal app, the commands and the threads of the service write, none of which note anything. */
 const WRITTEN_BY_OTHERS = [
   'archives', 'cache', join('cache', 'provider-models'), 'compaction-snapshots', 'ecosystem', join('ecosystem', 'installed'), 'saved-blocks',
-  'unsent-images', join('runtime', 'programs'),
+  'unsent-images', 'cli-history', join('runtime', 'programs'),
 ] as const;
 /** With a folder in it for each file. */
 const OPENED_FILES = 'opened-files';

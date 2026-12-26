@@ -1,11 +1,23 @@
-/** The mailboxes the mails come from, as pages of the terminal app: how it stands with each, connecting one, and signing in to one again. */
+/**
+ * The mailboxes the mails come from, as pages of the terminal app: how it stands with each, connecting one, and signing in to one
+ * again. And the mails the person waits for.
+ */
 import {
+  awaitedMailProblem,
+  awaitedMailText,
   connectMailbox,
   EMPTY_MAIL_ACCOUNT,
+  forgetAwaitedMail,
+  howAwaitedMailStands,
+  loadAwaitedMails,
   loadMailAccounts,
   MAIL_PROVIDERS,
   mailAccountAgain,
   mailAccountProblem,
+  NEW_AWAITED_MAIL,
+  waitForMail,
+  type AwaitedMail,
+  type AwaitedMailDraft,
   type MailAccount,
   type MailAccountDraft,
   type MailAccounts,
@@ -16,7 +28,8 @@ import { tokenRows } from './token-rows.ts';
 import type { TuiSessionState } from './tui-state.ts';
 
 type Page =
-  | { readonly at: 'list' | 'settings' | 'kind' }
+  | { readonly at: 'list' | 'settings' | 'kind' | 'wait-form' }
+  | { readonly at: 'awaited'; readonly mail: AwaitedMail }
   | { readonly at: 'account'; readonly account: MailAccount }
   /** With an account it is signed in to again. */
   | { readonly at: 'form'; readonly again?: MailAccount | undefined };
@@ -32,6 +45,9 @@ class MailboxesScreen extends PagesScreen<Page> {
   readonly name = 'Mail';
   private mailboxes: MailAccounts | undefined;
   private draft: MailAccountDraft = EMPTY_MAIL_ACCOUNT;
+  private awaited: readonly AwaitedMail[] = [];
+  /** What was filled in for a mail to wait for. It is kept until it is waited for. */
+  private toAwait: AwaitedMailDraft = NEW_AWAITED_MAIL;
 
   constructor(tui: TuiSessionState, renderNow: () => void, private readonly goBack: () => void) {
     super(tui, renderNow, { at: 'list' });
@@ -52,8 +68,11 @@ class MailboxesScreen extends PagesScreen<Page> {
 
   private async load(): Promise<void> {
     try {
-      this.mailboxes = await loadMailAccounts(this.client);
-      if (!this.isOver()) this.renderNow();
+      const [mailboxes, awaited] = await Promise.all([loadMailAccounts(this.client), loadAwaitedMails(this.client)]);
+      this.keepingRows(() => {
+        this.mailboxes = mailboxes;
+        this.awaited = awaited;
+      });
     } catch (err) {
       this.say(failure(err));
     }
@@ -96,9 +115,36 @@ class MailboxesScreen extends PagesScreen<Page> {
     });
   }
 
+  private wait(): void {
+    const { toAwait } = this;
+    const problem = awaitedMailProblem(toAwait);
+    if (problem !== undefined) {
+      this.say(failedNotice(problem));
+      return;
+    }
+    this.work('Saving', async () => {
+      await waitForMail(this.client, toAwait);
+      this.toAwait = { ...NEW_AWAITED_MAIL, hours: toAwait.hours };
+      await this.load();
+      if (this.page.at === 'wait-form') this.back();
+      return `GoodVibes waits for ${toAwait.label.trim()} now`;
+    });
+  }
+
+  private forget({ id, label }: AwaitedMail): void {
+    this.work('Removing', async () => {
+      await forgetAwaitedMail(this.client, id);
+      await this.load();
+      if (this.page.at === 'awaited') this.back();
+      return `Removed ${label}`;
+    });
+  }
+
   protected view(page: Page): View {
     switch (page.at) {
       case 'list': return this.listView();
+      case 'wait-form': return this.waitFormView();
+      case 'awaited': return this.awaitedView(this.awaited.find(({ id }) => id === page.mail.id) ?? page.mail);
       case 'settings': return this.settingsView();
       case 'account': return this.accountView(this.mailboxes?.accounts.find(({ id }) => id === page.account.id) ?? page.account);
       case 'form': return this.formView(page.again);
@@ -129,7 +175,43 @@ class MailboxesScreen extends PagesScreen<Page> {
           isDanger: account.problem !== undefined,
           run: () => this.open({ at: 'account', account }),
         })),
+        { id: 'wait', heading: 'Mail you wait for', label: 'Wait for a mail', run: () => this.open({ at: 'wait-form' }) },
+        ...this.awaited.map((mail): Row => ({
+          id: mail.id,
+          label: mail.label,
+          detail: awaitedMailText(mail),
+          right: howAwaitedMailStands(mail).text,
+          run: () => this.open({ at: 'awaited', mail }),
+        })),
       ],
+    };
+  }
+
+  private waitFormView(): View {
+    const { toAwait } = this;
+    const part = (name: keyof AwaitedMailDraft, label: string, help: string, whenEmpty?: string): Row => this.field(
+      { id: name, label, value: toAwait[name], help, whenEmpty },
+      (text) => { this.toAwait = { ...this.toAwait, [name]: text }; },
+    );
+    return {
+      title: 'Wait for a mail',
+      lines: [{ text: 'When it arrives, it says so here, and your devices with notifications switched on are told.' }],
+      rows: [
+        part('label', 'Name', 'Such as Receipt for the lamp.'),
+        part('sender', 'Sender', 'An address, or example.com.', 'any'),
+        part('subject', 'Words in the subject', 'Such as confirmation.', 'any'),
+        part('hours', 'Hours to wait', 'Such as 72.'),
+        { id: 'save', label: 'Wait for it', run: () => this.wait() },
+      ],
+    };
+  }
+
+  private awaitedView(mail: AwaitedMail): View {
+    const { hasArrived, text } = howAwaitedMailStands(mail);
+    return {
+      title: mail.label,
+      lines: [{ text: awaitedMailText(mail) }, { text }],
+      rows: [{ id: 'forget', label: hasArrived ? 'Remove it from the list' : 'Stop waiting for it', isDanger: !hasArrived, decides: true, run: () => this.forget(mail) }],
     };
   }
 

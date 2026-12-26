@@ -27,7 +27,7 @@ import {
   LOCAL_BOOTSTRAP_META_NAME,
   type HttpRequestContext,
 } from './http/loopback-uid.ts';
-import { createPreviewRouteHandlers } from './http/preview-proxy.ts';
+import { createPreviewRouteHandlers, PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
 import { createRpcSseWsHandlers } from './http/rpc-sse-ws.ts';
 import {
   createHttpRequestHelpers,
@@ -619,7 +619,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (url.pathname === '/api/preview/tunnel' && req.method === 'GET') {
       return previewRoutes.handlePreviewTunnelUpgrade(req, httpCtx, helpers);
     }
-    if (url.pathname === '/api/preview/http' && req.method === 'GET') {
+    if (url.pathname === PREVIEW_HTTP_PATH && req.method === 'GET') {
       return previewRoutes.handlePreviewHttpProxy(req, httpCtx, helpers);
     }
     if (url.pathname.startsWith('/api/plugins/panel-html/')) {
@@ -690,8 +690,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           }),
         });
         // The limit stays with the connection, which may be kept for further requests. A backup goes as fast as the other
-        // side can write it to its disk.
-        const mayBeSilent = response?.headers.get('content-type')?.startsWith('text/event-stream') || response?.headers.has(BACKUP_BYTES_HEADER);
+        // side can write it to its disk, a page of a dev server as fast as that one makes it.
+        const mayBeSilent = response?.headers.get('content-type')?.startsWith('text/event-stream') || response?.headers.has(BACKUP_BYTES_HEADER)
+          || req.url.includes(PREVIEW_HTTP_PATH);
         if (response) srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
         return response;
       },

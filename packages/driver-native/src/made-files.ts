@@ -1,10 +1,21 @@
 /** What is made of the files of a conversation for a model. Each is made once and kept as long as the file is in memory. */
+import { readFile } from 'node:fs/promises';
 import { cutPdf, drawPdf, readPdf, type PagePictures, type PdfPage } from '@goodvibes/documents/pdf';
 import { encodedPictures, type EncodedPicture, type PictureLimits } from '@goodvibes/documents/pictures';
+import { pagesBefore, pagesOfWhole, type PdfOrPart } from '@goodvibes/tools-core';
 
-interface FileData {
+/** A file with its content, or with where that lies. */
+export interface FileData extends PdfOrPart {
   readonly dataBase64?: string | undefined;
+  readonly storedAs?: string | undefined;
+  readonly path?: string | undefined;
 }
+
+/** Where the content of a file lies that does not come with it. */
+const placeOf = ({ dataBase64, storedAs, path }: FileData): string | undefined =>
+  (dataBase64 === undefined && storedAs !== undefined ? path : undefined);
+
+export const hasContent = (file: FileData): boolean => Boolean(file.dataBase64) || placeOf(file) !== undefined;
 
 export type Made<T> = T | { readonly problem: string };
 type Drawn = ReadonlyMap<number, EncodedPicture>;
@@ -15,7 +26,10 @@ interface Drawing {
   readonly pictures: Promise<Made<Drawn>>;
 }
 
-const bytesOf = (file: FileData): Buffer => Buffer.from(file.dataBase64 ?? '', 'base64');
+async function bytesOf(file: FileData): Promise<Buffer> {
+  const place = placeOf(file);
+  return place === undefined ? Buffer.from(file.dataBase64 ?? '', 'base64') : readFile(place);
+}
 
 /** The result of `making`, or why there is none. Only a stop is an error. */
 const madeOf = <T extends object>(making: Promise<T>, signal: AbortSignal): Promise<Made<T>> => making.catch((err: unknown) => {
@@ -40,15 +54,21 @@ export class MadeFiles {
   /** The pages of a PDF. */
   pages(file: FileData, signal: AbortSignal): Promise<Made<{ readonly pages: readonly PdfPage[] }>> {
     return this.once(file, 'pages', signal, async () => {
-      const pages = await readPdf(bytesOf(file), signal);
-      return pages.length > 0 ? { pages } : { problem: 'It is damaged.' };
+      const pages = await readPdf(await bytesOf(file), signal);
+      return pages.length > 0 ? { pages: pagesOfWhole(pages, file) } : { problem: 'It is damaged.' };
     });
   }
 
   /** A PDF with only the pages from `first` to `last`. */
   part(file: FileData, first: number, last: number, signal: AbortSignal): Promise<Made<{ readonly dataBase64: string }>> {
+    const before = pagesBefore(file);
     return this.once(file, `part ${first}-${last}`, signal, async () =>
-      ({ dataBase64: Buffer.from(await cutPdf(bytesOf(file), first, last, signal)).toString('base64') }));
+      ({ dataBase64: Buffer.from(await cutPdf(await bytesOf(file), first - before, last - before, signal)).toString('base64') }));
+  }
+
+  /** A PDF as it is. */
+  async whole(file: FileData): Promise<string> {
+    return file.dataBase64 ?? (await bytesOf(file)).toString('base64');
   }
 
   /** The picture as it can go out. */
@@ -68,8 +88,10 @@ export class MadeFiles {
   }
 
   private draw(file: FileData, toDraw: PagePictures['pages'], maxSize: number, signal: AbortSignal): Drawing {
-    const making = drawPdf(bytesOf(file), { pages: toDraw, maxBytes: maxSize * 0.75 }, signal).then((made): Drawn =>
-      new Map([...made].map(([number, { mimeType, bytes }]) => [number, { mimeType, dataBase64: Buffer.from(bytes).toString('base64') }])));
+    const before = pagesBefore(file);
+    const pages = toDraw.map(({ number, side }) => ({ number: number - before, side }));
+    const making = bytesOf(file).then((bytes) => drawPdf(bytes, { pages, maxBytes: maxSize * 0.75 }, signal)).then((made): Drawn =>
+      new Map([...made].map(([number, { mimeType, bytes }]) => [number + before, { mimeType, dataBase64: Buffer.from(bytes).toString('base64') }])));
     const drawing: Drawing = { pages: new Set(toDraw.map(({ number }) => number)), maxSize, pictures: madeOf(making, signal) };
     this.drawings.set(file, drawing);
     drawing.pictures.catch(() => {

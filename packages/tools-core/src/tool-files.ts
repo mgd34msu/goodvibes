@@ -2,7 +2,7 @@ import type { AttachmentRecord } from '@goodvibes/contracts';
 import { drawPdf, readPdf } from '@goodvibes/documents/pdf';
 import { encodedPictures, pictureTypeOf, type EncodedPicture } from '@goodvibes/documents/pictures';
 import type { ReadImage, ToolExecutionContext, ToolFile, ToolRunOutput } from './index.ts';
-import { choosePages, pagesToDraw, partsOfPages, readWithTool, tokensOfPage, type PagesOfFile } from './pdf-pages.ts';
+import { choosePages, pagesBefore, pagesOfWhole, pagesToDraw, partsOfPages, readWithTool, tokensOfPage, type PagesOfFile } from './pdf-pages.ts';
 
 const idPrefix = (callId: string): string => `${callId.slice(0, 240)}_file`;
 
@@ -44,14 +44,18 @@ type McpContent = Record<string, unknown>;
 const mcpPicture = ({ mimeType, dataBase64 }: EncodedPicture): McpContent => ({ type: 'image', data: dataBase64, mimeType });
 
 /** A PDF as the text and the pictures of its pages, as MCP has no form for the file itself that models get to see. */
-async function mcpPages({ dataBase64, path, pages: range }: ReadImage, howToRead: PagesOfFile['howToRead'], signal?: AbortSignal): Promise<McpContent[]> {
+async function mcpPages(file: ReadImage, howToRead: PagesOfFile['howToRead'], signal?: AbortSignal): Promise<McpContent[]> {
+  const { dataBase64, path, pages: range } = file;
   const bytes = Buffer.from(dataBase64, 'base64');
-  const pages = await readPdf(bytes, signal);
-  if (pages.length === 0) throw new Error('It is damaged.');
+  const read = await readPdf(bytes, signal);
+  if (read.length === 0) throw new Error('It is damaged.');
+  const pages = pagesOfWhole(read, file);
+  const before = pagesBefore(file);
   if (range && range.first > pages.length) throw new Error(`It has only ${pages.length} ${pages.length === 1 ? 'page' : 'pages'}.`);
   const choice = choosePages(pages, range, { maxTokens: MCP_FILE_TOKENS, maxPictures: Infinity, tokensOf: tokensOfPage });
-  const drawn = await drawPdf(bytes, { pages: pagesToDraw(choice), maxBytes: MCP_PICTURE_BYTES }, signal);
-  const pictures = new Map([...drawn].map(([number, picture]) => [number, { mimeType: picture.mimeType, dataBase64: Buffer.from(picture.bytes).toString('base64') }]));
+  const toDraw = pagesToDraw(choice).map(({ number, side }) => ({ number: number - before, side }));
+  const drawn = await drawPdf(bytes, { pages: toDraw, maxBytes: MCP_PICTURE_BYTES }, signal);
+  const pictures = new Map([...drawn].map(([number, picture]) => [number + before, { mimeType: picture.mimeType, dataBase64: Buffer.from(picture.bytes).toString('base64') }]));
   return partsOfPages({ name: path ?? 'document.pdf', choice, pictures, hasPictures: true, howToRead }).flatMap((part) => (
     part.type === 'text' ? [{ type: 'text', text: part.text }] : part.type === 'picture' ? [mcpPicture(part)] : []));
 }

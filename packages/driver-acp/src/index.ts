@@ -692,7 +692,7 @@ export class AcpAgentDriver implements AgentDriver {
             ...movedRoBinds,
             ...(sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : []),
           ],
-          extraRwBinds: optionRwBinds,
+          extraRwBinds: [...optionRwBinds, ...(sessionOpts.workingCopiesDir ? [sessionOpts.workingCopiesDir] : [])],
           stateDir: this.options.stateDir,
           spawnContainedImpl: this.options.spawnContainedImpl,
         }));
@@ -1201,7 +1201,11 @@ export class AcpAgentDriver implements AgentDriver {
         return;
       }
       if (method === 'fs/read_text_file' && traits?.readsFilesThroughUs) {
-        const roots = [sessionOpts.cwd, ...extraWorkspaceRoots, ...(sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : [])];
+        const roots = [
+          sessionOpts.cwd,
+          ...extraWorkspaceRoots,
+          ...[sessionOpts.attachmentsDir, sessionOpts.workingCopiesDir].filter((dir) => dir !== undefined),
+        ];
         const answer = await readClientFile(params, sessionOpts.cwd, roots).then(
           (result) => ({ result }),
           (err: unknown) => ({

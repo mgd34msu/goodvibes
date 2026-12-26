@@ -1,9 +1,10 @@
 /**
  * The pictures and PDFs that tools gave the model of GoodVibes' own agent, for when it opens the conversation again,
- * also when the file they came from has changed or is gone by then. Each content is there once: every conversation that
- * has it holds a link in its own folder, and what no conversation holds any more is removed.
+ * also when the file they came from has changed or is gone by then, and the attachments that are too large to stand in
+ * a message (`storedAs`). Each content is there once: every conversation that has it holds a link in its own folder, and
+ * what no conversation holds any more is removed.
  */
-import { linkSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { copyFile, link, readdir, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ReadImage } from '@goodvibes/tools-core';
@@ -53,6 +54,31 @@ function write(dataDir: string, own: string, hash: string, bytes: Uint8Array): v
   renameSync(unfinished, own);
   mkdirSync(contentsDir(dataDir), { recursive: true, mode: 0o700 });
   linked(own, shared);
+}
+
+/** Keeps a finished file of the conversation's own folder in the same way. */
+export function keepWholeFile(dataDir: string, sessionId: string, path: string, hash: string): void {
+  const own = ownPath(dataDir, sessionId, hash);
+  const shared = join(contentsDir(dataDir), hash);
+  if (isThere(own) || linked(shared, own)) {
+    unlinkSync(path);
+    return;
+  }
+  renameSync(path, own);
+  mkdirSync(contentsDir(dataDir), { recursive: true, mode: 0o700 });
+  linked(own, shared);
+}
+
+/** Where the conversation has the content, unless it is gone. */
+export function seenFilePath(dataDir: string, sessionId: string, hash: string): string | undefined {
+  const own = ownPath(dataDir, sessionId, hash);
+  return isThere(own) ? own : undefined;
+}
+
+/** The same for a file that another session has, for example the one it was started from. It then holds it too. */
+export function heldFilePath(dataDir: string, sessionId: string, hash: string): string | undefined {
+  const own = ownPath(dataDir, sessionId, hash);
+  return isThere(own) || linked(join(contentsDir(dataDir), hash), own) ? own : undefined;
 }
 
 /** The content in Base64, unless it is gone. */

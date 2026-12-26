@@ -128,10 +128,10 @@ export function storedConversation(sink: EventSink, dataDir: string, sessionId: 
   });
 }
 
-/** With the text of the files attached to messages that no turn has given to the model yet. */
-export async function withFileTexts(dataDir: string, sessionId: string, messages: readonly ConversationMessage[]): Promise<ConversationMessage[]> {
+/** With the text of the files attached to messages that no turn has given to the model yet. `window` is how much the model takes, in tokens. */
+export async function withFileTexts(dataDir: string, sessionId: string, messages: readonly ConversationMessage[], window?: number): Promise<ConversationMessage[]> {
   return Promise.all(messages.map(async (message) => {
-    const whole = await withAttachedTexts(dataDir, sessionId, message);
+    const whole = await withAttachedTexts(dataDir, sessionId, message, window);
     return whole === message ? message : { ...whole, written: message.written ?? message.content };
   }));
 }
@@ -327,6 +327,7 @@ const MovedMessageSchema = z.object({
     mimeType: z.string(),
     path: z.string().optional(),
     pages: z.object({ first: z.number(), last: z.number().optional() }).optional(),
+    partOf: z.number().optional(),
   })).optional(),
   hadImages: z.boolean().optional(),
 }) satisfies z.ZodType<KeptMessage>;
@@ -362,8 +363,10 @@ export function keepMovedConversation(
   sink: EventSink,
   dataDir: string,
   sessionId: string,
-  { conversation, files, messageIds }: {
+  { conversation, attached, files, messageIds }: {
     readonly conversation: MovedConversation;
+    /** The hashes of the attachments that are kept beside the messages. */
+    readonly attached: readonly string[];
     readonly files: z.infer<typeof MovedFilesSchema>;
     readonly messageIds: ReadonlyMap<string, string>;
   },
@@ -371,7 +374,7 @@ export function keepMovedConversation(
   for (const { turnId, summaryId, messages } of conversation) {
     addModelMessages(sink.db, sessionId, turnId, withMessageIds(messages, messageIds), { startsTurn: false, summaryId });
   }
-  for (const hash of filesToMove(conversation)) {
+  for (const hash of new Set([...filesToMove(conversation), ...attached])) {
     const dataBase64 = files[hash];
     if (dataBase64 !== undefined) keepSeenFile(dataDir, sessionId, { mimeType: '', dataBase64 });
   }

@@ -371,7 +371,17 @@ export interface ReadClipboardOptions {
 }
 
 const PASTE_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
-const CLIPBOARD_READ_TIMEOUT_MS = 5_000;
+/** The program that something was copied in hands it over, and one that hangs never does. A large picture takes it a while. */
+const CLIPBOARD_SILENCE_MS = 30_000;
+
+export class ClipboardSilentError extends Error {
+  override readonly name = 'ClipboardSilentError';
+
+  constructor() {
+    super('The program you copied it in does not answer');
+  }
+}
+
 /** Reads the Windows clipboard's picture as base64 PNG; prints nothing when it holds none. */
 const POWERSHELL_READ_IMAGE = [
   'Add-Type -AssemblyName System.Windows.Forms,System.Drawing;',
@@ -399,11 +409,21 @@ export async function readClipboard(options: ReadClipboardOptions): Promise<Clip
       stdout: 'pipe',
       stderr: 'ignore',
     });
-    const timer = setTimeout(() => child.kill('SIGKILL'), CLIPBOARD_READ_TIMEOUT_MS);
+    let isSilent = false;
+    const timer = setTimeout(() => {
+      isSilent = true;
+      child.kill('SIGKILL');
+    }, CLIPBOARD_SILENCE_MS);
     unrefTimer(timer);
     try {
-      const [bytes, code] = await Promise.all([new Response(child.stdout).bytes(), child.exited]);
-      return code === 0 ? bytes : undefined;
+      const pieces: Uint8Array[] = [];
+      for await (const piece of child.stdout) {
+        pieces.push(piece);
+        timer.refresh();
+      }
+      const code = await child.exited;
+      if (isSilent) throw new ClipboardSilentError();
+      return code === 0 ? Buffer.concat(pieces) : undefined;
     } finally {
       clearTimeout(timer);
     }

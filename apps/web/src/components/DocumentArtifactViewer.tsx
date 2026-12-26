@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, FileText } from 'lucide-react';
+import { fileSizeText } from '@goodvibes/contracts';
 import type { OfficeKind } from '@goodvibes/documents';
 import {
   decodeBase64Bytes,
@@ -9,7 +10,7 @@ import {
   type DocumentArtifactKind,
   type ParsedDocumentArtifact,
 } from '../lib/document-parsers.ts';
-import type { ShownPdf } from '../lib/shown-pdf.ts';
+import type { ShownPdf, StoredFile } from '../lib/shown-pdf.ts';
 import { SheetTable } from './SheetTable.tsx';
 
 const PdfViewer = lazy(() => import('./PdfViewer.tsx').then((m) => ({ default: m.PdfViewer })));
@@ -20,6 +21,8 @@ export interface DocumentArtifactViewerProps {
   readonly dataBase64OrUri?: string | undefined;
   /** The file itself, where it is not at hand as base64. */
   readonly file?: Uint8Array | undefined;
+  /** How to get it, when it is too large to stand in its message. */
+  readonly stored?: StoredFile | undefined;
   /** How to ask for the pages of a PDF, of which nothing else is needed. */
   readonly pdf?: ShownPdf | undefined;
   readonly preParsed?: ParsedDocumentArtifact | undefined;
@@ -59,10 +62,10 @@ export function DocumentArtifactViewer({ kind, title, pdf, onDownload, ...conten
   );
 }
 
-function OfficeDocument({ kind, dataBase64OrUri, file, preParsed }: { readonly kind: OfficeKind } & Pick<DocumentArtifactViewerProps, 'dataBase64OrUri' | 'file' | 'preParsed'>) {
+function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { readonly kind: OfficeKind } & Pick<DocumentArtifactViewerProps, 'dataBase64OrUri' | 'file' | 'stored' | 'preParsed'>) {
   const [parsed, setParsed] = useState<ParsedDocumentArtifact | null>(preParsed ?? null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(!preParsed && Boolean(dataBase64OrUri || file));
+  const [loading, setLoading] = useState(!preParsed && Boolean(dataBase64OrUri || file || stored));
   const [sheetIdx, setSheetIdx] = useState(0);
   const [slideIdx, setSlideIdx] = useState(0);
 
@@ -73,26 +76,29 @@ function OfficeDocument({ kind, dataBase64OrUri, file, preParsed }: { readonly k
       setLoading(false);
       return undefined;
     }
-    if (!dataBase64OrUri && !file) {
+    const problem = !dataBase64OrUri && !file && !stored
+      ? 'the file itself was not kept.'
+      : stored && stored.sizeBytes > MAX_DOCUMENT_BYTES
+        ? `it is larger than ${fileSizeText(MAX_DOCUMENT_BYTES)}. You can download it under Session Artifacts.`
+        : undefined;
+    if (problem !== undefined) {
       setParsed(null);
-      setError('the file itself was not kept.');
+      setError(problem);
       setLoading(false);
       return undefined;
     }
     let cancelled = false;
+    const leaving = new AbortController();
     setLoading(true);
     setError(null);
     setSheetIdx(0);
     setSlideIdx(0);
 
-    const bytes = file ?? decodeBase64Bytes(dataBase64OrUri ?? '');
-    if (!bytes || bytes.length > MAX_DOCUMENT_BYTES) {
-      setError('it is damaged or larger than 16 MB.');
-      setLoading(false);
-      return undefined;
-    }
-
-    void parseDocumentArtifact(kind, bytes)
+    void Promise.resolve(file ?? (stored ? stored.load(leaving.signal) : decodeBase64Bytes(dataBase64OrUri ?? '')))
+      .then((bytes) => {
+        if (!bytes || bytes.length > MAX_DOCUMENT_BYTES) throw new Error('it is damaged or larger than 16 MB.');
+        return parseDocumentArtifact(kind, bytes);
+      })
       .then((doc) => {
         if (!cancelled) {
           setParsed(doc);
@@ -108,8 +114,9 @@ function OfficeDocument({ kind, dataBase64OrUri, file, preParsed }: { readonly k
 
     return () => {
       cancelled = true;
+      leaving.abort();
     };
-  }, [dataBase64OrUri, file, kind, preParsed]);
+  }, [dataBase64OrUri, file, stored?.id, kind, preParsed]);
 
   return (
     <>

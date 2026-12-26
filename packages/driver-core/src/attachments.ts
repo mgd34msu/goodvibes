@@ -38,9 +38,9 @@ export function attachedText(dataBase64: string): string | undefined {
 export const whoAttached = (role?: string): string => (role === 'assistant' ? 'A tool gave' : 'The user attached');
 
 /** What the model reads about something attached: where it lies, and where what was made of it does. */
-function attachmentNote({ name, mimeType, path, textPath, originalPath }: AttachmentRecord, role?: string): string {
+function attachmentNote({ name, mimeType, path, textPath, originalPath, storedAs }: AttachmentRecord, role?: string): string {
   const what = `${whoAttached(role)} the ${mimeType.startsWith('image/') ? 'picture' : 'file'} "${name}"`;
-  if (!path) return `[${what}, but it could not be stored.]`;
+  if (!path) return `[${what}, but it ${storedAs ? 'is not here any more' : 'could not be stored'}.]`;
   if (originalPath) return `[${what}: ${originalPath} – to look at: ${path}]`;
   return `[${what}: ${path}${textPath ? ` – its text alone: ${textPath}` : ''}]`;
 }

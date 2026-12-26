@@ -17,7 +17,7 @@ import { importedHome, onceAfterImport, runSchemaMigrations } from '@goodvibes/k
 import { asItCounts, type FailedJobMeans, type RunOfCheck } from '@goodvibes/sandbox';
 import { MOD_CI_WATCH_MIGRATIONS } from './migrations.ts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
-import type { VcsContainmentOptions } from '@goodvibes/vcs-git';
+import type { ForgeAddresses, VcsContainmentOptions } from '@goodvibes/vcs-git';
 import {
   fillInPush,
   readCommand,
@@ -194,6 +194,8 @@ export interface CiWatchServiceOptions {
   readonly newestCommit?: ((target: CiWatchTarget) => Promise<string | undefined>) | undefined;
   readonly onFailure?: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => Promise<void> | void) | undefined;
   readonly sessions?: CiRepairSessions | undefined;
+  /** Where the forges are asked. Only what is pushed there is watched. */
+  readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
 }
 
 /** What is known where the repairing agents work. */
@@ -570,7 +572,7 @@ export class CiWatchService {
 
   readonly knownFailures: KnownCiFailures;
   /** Told of the commands that run, it watches what they push. */
-  readonly pushes = new PushWatch<AutoMintOptions>((push, folder, options) => this.autoMint(push, folder, options));
+  readonly pushes = new PushWatch<AutoMintOptions>((push, folder, options) => this.autoMint(push, folder, options), () => this.forgeAddresses());
   /** Takes the failures that have waited for the end of a repair. */
   onHeldFailure: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => void) | undefined;
   /** The repairs that count here as attempts and were made by other machines, by watch, since the start. */
@@ -607,6 +609,10 @@ export class CiWatchService {
     }
     this.knownFailures = new KnownCiFailures(this.db);
     void this.takeUpRepairs().catch(() => {});
+  }
+
+  private forgeAddresses(): ForgeAddresses {
+    return this.options?.forgeAddresses?.() ?? {};
   }
 
   /** `now` as it is reported; `before` is the last that was known of the watch. */
@@ -885,7 +891,7 @@ export class CiWatchService {
   /** Watches what the words of a command push, or the branch of the pull request that they make. The answer is about one of them. */
   async autoMintFromCommand(command: string, cwd: string, opts?: AutoMintOptions): Promise<AutoMintResult> {
     const results: AutoMintResult[] = [];
-    for (const push of readCommand(command, cwd).pushes) {
+    for (const push of readCommand(command, cwd, this.forgeAddresses()).pushes) {
       const meant = opts?.resolveTarget ? push : await fillInPush(cwd, push, opts);
       if (meant) results.push(await this.autoMint(meant, cwd, opts));
     }
@@ -907,7 +913,7 @@ export class CiWatchService {
     const gen = this.stateGeneration;
     const resolved = opts?.resolveTarget
       ? await opts.resolveTarget(cwd, detected)
-      : await resolveGitPushTarget(cwd, detected, opts);
+      : await resolveGitPushTarget(cwd, detected, opts, this.forgeAddresses());
     if (this.disposed || gen !== this.stateGeneration) {
       return { minted: false, reason: 'CiWatchService disposed or cleared during push resolution' };
     }

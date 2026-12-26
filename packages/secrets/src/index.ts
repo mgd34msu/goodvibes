@@ -2162,6 +2162,13 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     return this.entryOf(key) !== undefined;
   }
 
+  /** Undefined for one that isn't stored. What was written together has the same. */
+  savedAt(keyRaw: string): number | undefined {
+    const key = validateSecretKey(keyRaw);
+    this.syncFromDiskIfChanged();
+    return this.entryOf(key)?.updatedAt;
+  }
+
   /** List stored secret keys and scope metadata ONLY — never returns plaintext values. */
   list(): SecretMetadataRecord[] {
     this.syncFromDiskIfChanged();

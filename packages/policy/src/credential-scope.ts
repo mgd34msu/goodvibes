@@ -105,6 +105,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   // Forges & issue trackers
   { key: 'GITHUB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
   { key: 'GH_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
+  { key: 'GITHUB_API_BASE', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github sends the GitHub token only to this server.' },
   { key: 'GITHUB_WEBHOOK_SECRET', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures.' },
   { key: 'github.webhookSecret', match: 'exact', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon HTTP router verifies GitHub webhook HMAC signatures (dotted alias).' },
   { key: 'GITLAB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-gitlab creates/reads MRs.' },

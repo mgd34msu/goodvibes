@@ -1,5 +1,5 @@
 import type { GitPush } from '@goodvibes/sandbox';
-import { findNotedPushes, isPushNoted, type NotedPush, type VcsContainmentOptions } from '@goodvibes/vcs-git';
+import { findNotedPushes, type ForgeAddresses, isPushNoted, type NotedPush, type VcsContainmentOptions } from '@goodvibes/vcs-git';
 import { fillInPush, readCommand, readPushArguments, type DetectedCiPush } from './auto-watch.ts';
 
 /** A command that has ended. */
@@ -43,26 +43,30 @@ export class PushWatch<Options extends VcsContainmentOptions> {
   /** Looks for what still runs of the commands of a conversation, once its reply ends. */
   private readonly later = new Map<string, (() => Promise<void>)[]>();
 
-  constructor(private readonly watch: (push: DetectedCiPush, folder: string, options: Options) => Promise<unknown>) {}
+  constructor(
+    private readonly watch: (push: DetectedCiPush, folder: string, options: Options) => Promise<unknown>,
+    private readonly forgeAddresses: () => ForgeAddresses,
+  ) {}
 
   async after(
     { text, folder, startedAt, isDone, isBackground, pushes, session, otherFolders = [] }: RunCommand,
     options: Options,
   ): Promise<void> {
+    const setUp = this.forgeAddresses();
     if (pushes) {
-      const shown = text !== undefined && /\b(?:push|pr)\b/.test(text) ? readCommand(text, folder).pushes : [];
+      const shown = text !== undefined && /\b(?:push|pr)\b/.test(text) ? readCommand(text, folder, setUp).pushes : [];
       await this.look([
         // `began` is in whole seconds.
         ...pushes.map(({ worktree, began }) => ({ folder: worktree, since: Math.max(began * 1000, startedAt) })),
         // Such as `sudo git push`, whose Git reports nothing.
         ...shown.map(({ dir }) => ({ folder: dir ?? folder, since: startedAt })),
       ], [
-        ...pushes.flatMap(({ args, worktree, isDone: isPushed }) => (isPushed ? readPushArguments(args).map((push) => ({ ...push, dir: worktree })) : [])),
+        ...pushes.flatMap(({ args, worktree, isDone: isPushed }) => (isPushed ? readPushArguments(args, setUp).map((push) => ({ ...push, dir: worktree })) : [])),
         ...shown.filter(({ kind }) => isDone && kind === 'pr'),
       ], folder, options);
       return;
     }
-    const shown = readCommand(text ?? '', folder);
+    const shown = readCommand(text ?? '', folder, setUp);
     // Meanwhile the person can have pushed something. So a server in the background that was stopped after hours doesn't count.
     if (!shown.canPush || (isBackground && !isDone && !shown.isToPush)) return;
     const ofSession = new Set([folder, ...otherFolders]);

@@ -24,6 +24,8 @@ When a module that is switched on does not start, GoodVibes runs without it, and
 | `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans and metrics (tier-3 redacted). The [usage history](providers-and-models.md#usage-history) works without it |
 | `mod-ssh` | `@goodvibes/mod-ssh` | Remote SSH hosts, remote tool execution, and `--ssh` workspaces |
 
+GitHub needs no module. It can also be a GitHub Enterprise Server or a company's own address at `ghe.com`: enter the address as it stands in the browser, together with an access token made there. The token goes only to that address. Lists, checks, new pull requests, reviews and the watch on what you push then are of that server.
+
 ### Memory, Knowledge & Reuse (6)
 
 | Module | Package | Capabilities |

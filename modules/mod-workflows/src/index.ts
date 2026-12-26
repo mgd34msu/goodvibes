@@ -114,7 +114,8 @@ export interface WorkflowRunRecord {
   readonly parentRunId?: string | undefined;
   readonly status: WorkflowRunStatus;
   readonly startedAt: number;
-  readonly finishedAt: number;
+  /** Missing until the run has ended. */
+  readonly finishedAt?: number | undefined;
   readonly results: readonly WorkflowStepResult[];
   readonly inputs?: Readonly<Record<string, string>> | undefined;
   /** Set in a list of runs while a step of this one waits for something on another machine: an answer, or its Stop. */
@@ -868,7 +869,7 @@ export class WorkflowEngine {
       ...(r.parent_run_id !== null && r.parent_run_id !== '' ? { parentRunId: r.parent_run_id } : {}),
       status: r.status as WorkflowRunStatus,
       startedAt: r.started_at,
-      finishedAt: r.finished_at ?? r.started_at,
+      ...(r.finished_at !== null ? { finishedAt: r.finished_at } : {}),
       results,
       ...(inputs ? { inputs } : {}),
       ...(reconciled.length > 0 ? { pendingApprovals: reconciled } : {}),
@@ -1182,7 +1183,7 @@ export class WorkflowEngine {
         record.parentRunId ?? null,
         record.status,
         record.startedAt,
-        isActive ? null : record.finishedAt,
+        isActive ? null : record.finishedAt ?? null,
         JSON.stringify(record.results),
         JSON.stringify(record.inputs ?? {}),
         pendingJson,
@@ -1490,7 +1491,6 @@ export class WorkflowEngine {
       ...(frame.parentRunId !== undefined ? { parentRunId: frame.parentRunId } : {}),
       status: 'running',
       startedAt,
-      finishedAt: startedAt,
       results: ordered.map((s) => initialState.get(s.id)!),
       ...(opts?.inputs ? { inputs: { ...opts.inputs } } : {}),
     };
@@ -1615,7 +1615,6 @@ export class WorkflowEngine {
       ...(effectiveCallerSessionId !== undefined ? { callerSessionId: effectiveCallerSessionId } : {}),
       status: 'running',
       startedAt,
-      finishedAt: startedAt,
       results: ordered.map((s) => stepState.get(s.id)!),
     });
     const finishStep = (res: WorkflowStepResult, pendingApproval?: WorkflowPendingApproval): void => {
@@ -1834,7 +1833,6 @@ export class WorkflowEngine {
                   ...(effectiveParentRunId !== undefined ? { parentRunId: effectiveParentRunId } : {}),
                   status: 'running',
                   startedAt,
-                  finishedAt: startedAt,
                   results: ordered.map((s) => stepState.get(s.id)!),
                   ...(inputs ? { inputs } : {}),
                   pendingApprovals: [...pendingApprovals.values()],
@@ -1985,7 +1983,7 @@ export class WorkflowEngine {
       ...(effectiveParentRunId !== undefined ? { parentRunId: effectiveParentRunId } : {}),
       status: finalStatus,
       startedAt,
-      finishedAt: Date.now(),
+      ...(finalStatus === 'waiting_approval' ? {} : { finishedAt: Date.now() }),
       results: finalResults,
       ...(inputs ? { inputs } : {}),
       ...(waitingApprovals.length > 0 ? { pendingApprovals: waitingApprovals } : {}),
@@ -2185,7 +2183,6 @@ export class WorkflowEngine {
       ...(mergedOpts.parentRunId !== undefined ? { parentRunId: mergedOpts.parentRunId } : {}),
       status: 'running',
       startedAt: existing.startedAt,
-      finishedAt: existing.startedAt,
       results: ordered.map((s) => stepState.get(s.id)!),
       ...(mergedInputs ? { inputs: mergedInputs } : {}),
       ...(pendingApprovals.size > 0 ? { pendingApprovals: [...pendingApprovals.values()] } : {}),
@@ -2296,7 +2293,6 @@ export class WorkflowEngine {
       ...(mergedOpts.parentRunId !== undefined ? { parentRunId: mergedOpts.parentRunId } : {}),
       status: 'running',
       startedAt: existing.startedAt,
-      finishedAt: existing.startedAt,
       results: ordered.map((s) => stepState.get(s.id)!),
       ...(resumeInputs ? { inputs: resumeInputs } : {}),
       ...(pendingApprovals.size > 0 ? { pendingApprovals: [...pendingApprovals.values()] } : {}),

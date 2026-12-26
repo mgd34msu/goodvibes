@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, RefusedError, unrefTimer } from '@goodvibes/contracts';
+import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -13,13 +14,15 @@ import { registerChannelsAbiHandlers } from './abi-routes.ts';
 export { MOD_CHANNELS_OWNED_TABLES } from './abi-routes.ts';
 import { MOD_CHANNELS_PROFILES_MIGRATIONS } from './migrations.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
+import { albumSaid, ArrivedFileSchema, contentOf, FileLaterError, inWords, ntfySaid, slackSaid, type ArrivedFile, type FileAsking, type Said } from './arrived-files.ts';
+export type { ArrivedFile } from './arrived-files.ts';
 import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelHealthAnnouncement } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
 import { inOrder, isSameText, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './sharing.ts';
-import { telegramMessageId, TelegramNumbers, textOnTelegram, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
+import { saidOnTelegram, telegramMessageId, TelegramNumbers, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
 import { BESIDE_EARLIER_POLL_MS, HURRIED_POLL_MS, TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
 import { EarlierFetches, type FetchedUpdate, type TimeSpan } from './earlier-fetches.ts';
 import { HeardChannels } from './heard.ts';
@@ -29,7 +32,7 @@ import {
 } from './missed-messages.ts';
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
 import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
-import { errorText, lookedUp, movedText, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
+import { errorText, lookedUp, movedText, noAnswerOf, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
@@ -98,11 +101,10 @@ interface ProfileRow {
 
 const PROFILE_COLUMNS = 'id, kind, label, target, enabled, project_id, allowed_sender_ids_json, quarantine_non_owner, account_code, created_at';
 
-export interface ChannelInboundMessage {
+export interface ChannelInboundMessage extends Said {
   readonly id: string;
   readonly channelId: string;
   readonly sender: string;
-  readonly content: string;
   readonly sessionId?: string | undefined;
   /** Written by an account that is not added on Telegram, and let through from the review by the user. */
   readonly fromReview?: true | undefined;
@@ -180,6 +182,13 @@ const NumberedUpdateSchema = z.object({
     chat: z.object({ id: z.union([z.number(), z.string()]) }),
   }),
 });
+const AlbumUpdateSchema = z.object({ message: z.object({ media_group_id: z.string(), chat: z.object({ id: z.union([z.number(), z.string()]) }) }) });
+/** The pictures of an album are sent together, so each comes right after the one before. */
+const ALBUM_REST_MS = 700;
+/** So long after a file could not be got it is asked for once more. The last time is after about 40 seconds. */
+const FILE_AGAIN_MS = [2_000, 8_000, 30_000];
+/** A service that wants to be left alone for longer than this is not waited for. */
+const FILE_WAIT_MS = 5 * 60_000;
 const telegramId = (updateId: number): string => `tg_${updateId}`;
 /** Those that never came here get a number of their own, below the ones Telegram gives. */
 const BEFORE_ALL_UPDATES = 1_000_000_000_000;
@@ -200,7 +209,7 @@ interface WhichReviews {
 }
 
 const reviewOf = ({ id, record }: ReturnType<WaitingMessages['undecided']>[number]): DelegatedReviewRecord => ({
-  id, channelId: record.channelId, sender: record.sender, content: record.content, state: 'pending', createdAt: record.receivedAt, isFromBackup: true,
+  id, channelId: record.channelId, sender: record.sender, content: inWords(record), state: 'pending', createdAt: record.receivedAt, isFromBackup: true,
 });
 
 /** What else says whether a channel has the secrets it needs. */
@@ -298,6 +307,24 @@ function assertValidTelegramToken(token: string): string {
 
 function updateIdOf(update: unknown): number | undefined {
   return UpdateSchema.safeParse(update).data?.update_id;
+}
+
+/** The album a message belongs to; none for any other. */
+function albumOf(update: unknown): string | undefined {
+  const message = AlbumUpdateSchema.safeParse(update).data?.message;
+  return message && `${message.chat.id}:${message.media_group_id}`;
+}
+
+/** The messages one by one, and those of an album together. */
+function inAlbums(updates: readonly unknown[]): unknown[][] {
+  const albums: unknown[][] = [];
+  for (const update of updates) {
+    const last = albums.at(-1);
+    const album = albumOf(update);
+    if (last && album !== undefined && albumOf(last[0]) === album) last.push(update);
+    else albums.push([update]);
+  }
+  return albums;
 }
 
 function maskSingleChannelUrl(rawUrl: string): string {
@@ -1096,6 +1123,10 @@ export class ChannelManager implements MessageTaker {
     return true;
   }
 
+  readFiles(json: string): Said['files'] {
+    return z.array(ArrivedFileSchema).parse(JSON.parse(json));
+  }
+
   async claimAtService({ place, id, writtenAt }: ArrivedMessage, me: AnsweringMachine): Promise<boolean> {
     const profile = this.channelAt(place);
     switch (profile?.kind) {
@@ -1299,7 +1330,7 @@ export class ChannelManager implements MessageTaker {
     }
     if (channelId === undefined || this.disposed) return false;
     return this.receiveInbound({
-      channelId, sender: rest.sender, content: rest.content, sessionId: rest.sessionId, externalMessageId: id,
+      channelId, sender: rest.sender, content: rest.content, files: rest.files, sessionId: rest.sessionId, externalMessageId: id,
       messageId: id === undefined ? undefined : messageIdOf({ place, id }),
     });
   }
@@ -1312,6 +1343,7 @@ export class ChannelManager implements MessageTaker {
     readonly slackChannel: string;
     readonly sender: string;
     readonly content: string;
+    readonly files?: Said['files'];
     /** `message` when Slack brings everything that is written there. */
     readonly event: string;
     readonly id?: string | undefined;
@@ -1645,6 +1677,7 @@ export class ChannelManager implements MessageTaker {
     readonly channelId: string;
     readonly sender: string;
     readonly content: string;
+    readonly files?: Said['files'];
     readonly sessionId?: string | undefined;
     readonly externalMessageId?: string | undefined;
     /** The id it has in the sessions of every machine. */
@@ -1696,19 +1729,18 @@ export class ChannelManager implements MessageTaker {
     }
   }
 
-  private store(profile: ChannelProfile, input: {
+  private store(profile: ChannelProfile, input: Said & {
     readonly sender: string;
-    readonly content: string;
     readonly sessionId?: string | undefined;
     readonly fromReview?: true | undefined;
   }, id: string): ChannelInboundMessage {
     const normalizedSessionId = input.sessionId?.trim() || undefined;
     const sender = senderLine(input.sender, MAX_CHANNEL_SENDER_CHARS);
-    const { content } = input;
+    const { content, files } = input;
     const receivedAt = Date.now();
     this.db.query(
       'INSERT OR REPLACE INTO mod_channel_messages (id, channel_id, sender, content, session_id, received_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(id, profile.id, sender, content, normalizedSessionId ?? null, receivedAt);
+    ).run(id, profile.id, sender, inWords(input), normalizedSessionId ?? null, receivedAt);
     this.db.query(
       'DELETE FROM mod_channel_messages WHERE id NOT IN (SELECT id FROM mod_channel_messages ORDER BY received_at DESC LIMIT ?)',
     ).run(MAX_RETAINED_CHANNEL_MESSAGES);
@@ -1717,6 +1749,7 @@ export class ChannelManager implements MessageTaker {
       channelId: profile.id,
       sender,
       content,
+      ...(files ? { files } : {}),
       ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
       ...(input.fromReview ? { fromReview: true as const } : {}),
       receivedAt,
@@ -1768,7 +1801,7 @@ export class ChannelManager implements MessageTaker {
       ...(options?.quarantineNonOwner !== undefined ? { quarantineNonOwner: options.quarantineNonOwner } : {}),
     };
     const ingested: ChannelInboundMessage[] = [];
-    const take = (update: unknown): Promise<boolean> => this.takeTelegramUpdate(update, { botId, polled, sessionId, isCurrent, ingested });
+    const take = (album: readonly unknown[]): Promise<boolean> => this.takeTelegramUpdate(album, { botId, polled, sessionId, isCurrent, ingested });
     const takeKept = (): Promise<boolean> => this.takeKeptUpdates(botId, take);
     try {
       if (isBesideEarlier) {
@@ -1784,7 +1817,7 @@ export class ChannelManager implements MessageTaker {
       while (fetchesHere) {
         const askedAt = Date.now();
         const offset = this.offsets.getBotOffset(botId, channelId);
-        const updates = await this.askTelegram(token, offset, pollAc.signal, isCurrent);
+        const updates = await this.askForWhole(token, offset, pollAc.signal, isCurrent);
         // Telegram gives nobody any more what comes before the offset.
         if (!updates) break;
         if (isShared) {
@@ -1804,11 +1837,11 @@ export class ChannelManager implements MessageTaker {
         if (place === undefined) {
           let areTaken = true;
           try {
-            for (const update of updates) {
-              areTaken = await take(update);
+            for (const album of inAlbums(updates)) {
+              areTaken = await take(album);
               if (!areTaken) break;
               // Only now, so that it comes again when GoodVibes ends in the middle.
-              const id = updateIdOf(update);
+              const id = updateIdOf(album.at(-1));
               if (id !== undefined && id >= offset) this.offsets.saveBotOffset(botId, channelId, id + 1);
             }
           } catch (err) {
@@ -1962,12 +1995,12 @@ export class ChannelManager implements MessageTaker {
     }
   }
 
-  /** The text of a message that never came here. */
-  private async readMissed(channel: ChannelProfile, chatId: string, number: number): Promise<string | undefined> {
+  /** What a message says that never came here. */
+  private async readMissed(channel: ChannelProfile, chatId: string, number: number): Promise<Said | undefined> {
     const token = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
     if (!token) throw noTokenSaved('Telegram', 'TELEGRAM_BOT_TOKEN');
     const from = Date.now();
-    return textOnTelegram(chatId, number, this.askingTelegram(token), (copy) => {
+    return saidOnTelegram(chatId, number, this.askingTelegram(token), (copy) => {
       this.noteSent(channel, telegramMessageId(copy));
       this.numbersIn(chatId).sent(copy, { chatId, from, to: Date.now() });
     });
@@ -2001,13 +2034,16 @@ export class ChannelManager implements MessageTaker {
   }
 
   /** Goes through what was taken from Telegram, one after the other; false when it could not be finished. */
-  private takeKeptUpdates(botId: string, take: (update: unknown) => Promise<boolean>): Promise<boolean> {
+  private takeKeptUpdates(botId: string, take: (album: readonly unknown[]) => Promise<boolean>): Promise<boolean> {
     this.takingKept ??= (async () => {
       for (;;) {
-        const [kept] = this.keptUpdates(botId);
-        if (!kept) return true;
-        if (!await take(JSON.parse(kept.update_json))) return false;
-        this.db.query('DELETE FROM mod_channel_fetched_updates WHERE bot_id = ? AND update_id = ?').run(botId, kept.update_id);
+        const kept = this.keptUpdates(botId, TELEGRAM_PAGE);
+        const [album] = inAlbums(kept.map(({ update_json }) => JSON.parse(update_json) as unknown));
+        if (!album) return true;
+        if (!await take(album)) return false;
+        this.db.transaction(() => {
+          for (const { update_id } of kept.slice(0, album.length)) this.db.query('DELETE FROM mod_channel_fetched_updates WHERE bot_id = ? AND update_id = ?').run(botId, update_id);
+        })();
       }
     })().finally(() => { this.takingKept = undefined; });
     return this.takingKept;
@@ -2022,10 +2058,24 @@ export class ChannelManager implements MessageTaker {
   }
 
   /** What was taken from Telegram but not answered yet. */
-  private keptUpdates(botId: string): { readonly update_id: number; readonly update_json: string }[] {
-    return this.db.query<{ update_id: number; update_json: string }, [string]>(
-      'SELECT update_id, update_json FROM mod_channel_fetched_updates WHERE bot_id = ? ORDER BY update_id',
-    ).all(botId);
+  private keptUpdates(botId: string, limit = -1): { readonly update_id: number; readonly update_json: string }[] {
+    return this.db.query<{ update_id: number; update_json: string }, [string, number]>(
+      'SELECT update_id, update_json FROM mod_channel_fetched_updates WHERE bot_id = ? ORDER BY update_id LIMIT ?',
+    ).all(botId, limit);
+  }
+
+  /** The messages from this offset on. When the last one is of an album, the rest of that is waited for, so that it comes as one. */
+  private async askForWhole(token: string, offset: number, stopped: AbortSignal, isCurrent: () => boolean): Promise<readonly unknown[] | undefined> {
+    for (let before = 0; ;) {
+      const updates = await this.askTelegram(token, offset, stopped, isCurrent);
+      const albums = inAlbums(updates ?? []);
+      const last = albums.at(-1);
+      if (!updates || !last || albumOf(last[0]) === undefined || last.length === before) return updates;
+      // The rest of it comes with the next ones.
+      if (updates.length >= TELEGRAM_PAGE && albums.length > 1) return updates.slice(0, -last.length);
+      before = last.length;
+      await pause(ALBUM_REST_MS, [stopped]);
+    }
   }
 
   /** The messages from this offset on; undefined when the poll was stopped meanwhile. */
@@ -2072,8 +2122,11 @@ export class ChannelManager implements MessageTaker {
     return Array.isArray(body.result) ? body.result : [];
   }
 
-  /** Gives a message to the machine and channel it is for; false when the poll was stopped meanwhile. */
-  private async takeTelegramUpdate(updRaw: unknown, { botId, polled, sessionId, isCurrent, ingested }: {
+  /**
+   * Gives a message to the machine and channel it is for; false when the poll was stopped meanwhile. The others after the
+   * first one are the rest of its album.
+   */
+  private async takeTelegramUpdate([updRaw, ...rest]: readonly unknown[], { botId, polled, sessionId, isCurrent, ingested }: {
     readonly botId: string;
     readonly polled: ChannelProfile;
     readonly sessionId: string | undefined;
@@ -2094,7 +2147,6 @@ export class ChannelManager implements MessageTaker {
         message_id?: number;
         chat?: { id?: number | string; type?: string } | null;
         from?: { id?: number | string; is_bot?: boolean; username?: string; first_name?: string } | null;
-        text?: string;
       } | null;
     };
     const msg = (upd.message && typeof upd.message === 'object' && !Array.isArray(upd.message)) ? upd.message : undefined;
@@ -2103,7 +2155,11 @@ export class ChannelManager implements MessageTaker {
       ? String(rawFrom.id)
       : (typeof rawFrom?.id === 'string' && /^-?\d+$/.test(rawFrom.id.trim()) ? rawFrom.id.trim() : '');
     // Require an explicit non-bot sender with a valid immutable from.id (reject missing msg.from / msg.from.id).
-    if (!msg || (!msg.text && !upd.isMissed) || !rawFrom || rawFrom.is_bot === true || !fromId) return true;
+    if (!msg || !rawFrom || rawFrom.is_bot === true || !fromId) return true;
+    const seen = albumSaid([updRaw, ...rest].map((update) => (update as { readonly message?: unknown }).message));
+    // Somebody came into the group, or something else that nobody has written
+    const isEmpty = ({ content, files }: Said): boolean => !content && !files;
+    if (!upd.isMissed && isEmpty(seen)) return true;
     const { sharing } = this.options ?? {};
     const chatId = String(msg.chat?.id ?? '');
     const sender = `tg:${fromId}`;
@@ -2122,32 +2178,36 @@ export class ChannelManager implements MessageTaker {
     const { fetched } = upd;
     const read = upd.isMissed ? () => this.readMissed(target ?? polled, chatId, msg.message_id!) : undefined;
     const isAnswered = isShared && await sharing!.settle({
-      place, id: externalMessageId, sender, content: msg.text ?? '', read, isGroup: isGroupChat, isDirect: isPrivateOwnerDm, sessionId: listenerSessionId,
+      place, id: externalMessageId, sender, ...seen, read, isGroup: isGroupChat, isDirect: isPrivateOwnerDm, sessionId: listenerSessionId,
       ...(typeof msg.message_id === 'number' ? { writtenAt: String(msg.message_id) } : {}),
       ...(fetched ? { cameAt: { from: fetched.from, to: fetched.to, since: fetched.since, fetched: fetched.isUnsure ? 'maybe' : 'yes' } } : {}),
     });
     if (!isCurrent()) return false;
-    if (isAnswered) return true;
-    const content = read ? await read() : msg.text;
+    if (isAnswered) {
+      for (const id of rest.map(updateIdOf)) if (id !== undefined) this.noteTaken({ place, id: telegramId(id) });
+      return true;
+    }
+    const said = read ? await read() : seen;
     if (!isCurrent()) return false;
-    if (!content) return true;
+    if (!said || isEmpty(said)) return true;
+    const { content, files } = said;
 
     // Enforce sender allowlist when configured, AND require an explicit sender allowlist for group/supergroup chats.
     if (!target || !this.isTelegramSenderAllowed(target, fromId, isGroupChat)) {
       const holder = target ?? polled;
       if (holder.quarantineNonOwner) {
-        this.delegatedReviews.enqueue({ channelId: holder.id, sender, content });
+        this.delegatedReviews.enqueue({ channelId: holder.id, sender, ...said });
         this.onChanged?.();
       }
     } else if (upd.isFromBackup) {
-      this.keepFromBackup(target, { place, id: externalMessageId, sender, content });
+      this.keepFromBackup(target, { place, id: externalMessageId, sender, ...said });
       this.onChanged?.();
     } else if (!isShared) {
-      const takenByPayments = isPrivateOwnerDm && await this.offerReply(content, false);
+      const takenByPayments = isPrivateOwnerDm && !files && await this.offerReply(content, false);
       if (!isCurrent()) return false;
       if (!takenByPayments) {
         try {
-          ingested.push(this.receiveInbound({ channelId: target.id, sender, content, sessionId: listenerSessionId, externalMessageId }));
+          ingested.push(this.receiveInbound({ channelId: target.id, sender, ...said, sessionId: listenerSessionId, externalMessageId }));
         } catch (err) {
           if (!isDroppedInbound(err)) throw err;
         }
@@ -2271,7 +2331,7 @@ export class ChannelManager implements MessageTaker {
         this.options?.taintLedger?.recordRead(cleanSessionId, 'channel:telegram-delegated', source, `${r.sender}\n${r.content}`);
       }
     }
-    return [...fromBackup, ...reviews];
+    return [...fromBackup, ...reviews.map(({ files, ...review }) => ({ ...review, content: inWords({ content: review.content, files }) }))];
   }
 
   /** Resolve a quarantined delegated Telegram message; when approved, immediately dispatches it into `receiveInbound`. */
@@ -2298,6 +2358,7 @@ export class ChannelManager implements MessageTaker {
         channelId: review.channelId,
         sender: review.sender,
         content: review.content,
+        files: review.files,
         ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
         externalMessageId: `delegated_${review.id}`,
         fromReview: true,
@@ -2479,7 +2540,7 @@ export class ChannelManager implements MessageTaker {
         continue;
       }
       // Always record verified canonical m.from as sender — never let untrusted display names overwrite m.from.
-      out.push({ place: `whatsapp:${profile.target}`, id: `wa_${m.id}`, sender: m.from, content: m.text, sessionId: cleanSessionId });
+      out.push({ place: `whatsapp:${profile.target}`, id: `wa_${m.id}`, sender: m.from, content: m.text, files: m.files, sessionId: cleanSessionId });
     }
     return out;
   }
@@ -2501,9 +2562,9 @@ export class ChannelManager implements MessageTaker {
     if (!appSecret) throw noAppSecret();
     if (isUnresolvedSecretRef(appSecret)) throw notReadFromManager('WHATSAPP_APP_SECRET');
     const out: ChannelInboundMessage[] = [];
-    for (const { id, sender, content, sessionId: boundTo } of this.readWhatsAppPayload(profile, appSecret, rawBody, signatureHeader, sessionId)) {
+    for (const { id, sender, content, files, sessionId: boundTo } of this.readWhatsAppPayload(profile, appSecret, rawBody, signatureHeader, sessionId)) {
       try {
-        out.push(this.receiveInbound({ channelId, sender, content, sessionId: boundTo, externalMessageId: id }));
+        out.push(this.receiveInbound({ channelId, sender, content, files, sessionId: boundTo, externalMessageId: id }));
       } catch (err) {
         if (!isDroppedInbound(err)) throw err;
       }
@@ -2621,7 +2682,8 @@ export class ChannelManager implements MessageTaker {
         // Ignore bot/self messages and non-content message subtypes (message_changed, message_deleted, etc.)
         const subtype = typeof ev.raw['subtype'] === 'string' ? ev.raw['subtype'] : undefined;
         if (ev.raw['bot_id'] || (subtype !== undefined && !SLACK_ALLOWED_SUBTYPES.has(subtype))) return;
-        if (ev.channelId && ev.text && ev.sender) {
+        const said = slackSaid(ev.raw);
+        if (ev.channelId && ev.sender && (said.content || said.files)) {
           // Prioritize clientMsgId / (channelId, eventTs) BEFORE eventId so dual `app_mention` + `message`
           // deliveries for the same Slack message deduplicate cleanly.
           const stableExternalId = slackMessageId(ev.channelId, { clientMsgId: ev.clientMsgId, ts: ev.eventTs })
@@ -2631,7 +2693,7 @@ export class ChannelManager implements MessageTaker {
           this.receiveFromSlack({
             slackChannel: ev.channelId,
             sender: ev.sender,
-            content: ev.text,
+            ...said,
             event: ev.type,
             id: stableExternalId,
             writtenAt: ev.eventTs,
@@ -2719,7 +2781,7 @@ export class ChannelManager implements MessageTaker {
         else missed.begin();
       },
       onMessage: (msg) => {
-        if (msg.isBot || msg.isSystem || !msg.content.trim()) return;
+        if (msg.isBot || msg.isSystem) return;
         // Strict channel scoping: ignore messages from guild/DM channels other than profile.target
         if (msg.channelId !== profile.target) return;
         const cameAt = around(Date.now());
@@ -2728,6 +2790,7 @@ export class ChannelManager implements MessageTaker {
           id: discordMessageId(msg.id),
           sender: `discord:${msg.authorId}`,
           content: msg.content,
+          files: msg.files,
           cameAt,
           sessionId: sessionId || undefined,
         }, channelId)).catch(() => { /* a repeat, an account that is not added, or the one-time code */ });
@@ -2912,7 +2975,7 @@ export class ChannelManager implements MessageTaker {
       place,
       id: ntfyMessageId(ev.id),
       sender: ev.title ?? ev.topic,
-      content: ev.message,
+      ...ntfySaid(ev),
       writtenAt: String(Math.floor(ev.timeMs / 1000)),
       // It gives the second only.
       cameAt: cameAt ?? { from: ev.timeMs, to: ev.timeMs + 999 },
@@ -2995,22 +3058,63 @@ export class ChannelManager implements MessageTaker {
   /** A token goes out over https only. */
   private readonly callService: ServiceCall = (method, url, init = {}) => this.requestPublic(method, url, init, init.headers?.['authorization'] !== undefined);
 
-  private async requestPublic(method: string, rawUrl: string, { headers = {}, body, signal: stopped }: NonNullable<Parameters<ServiceCall>[2]>, requireHttps: boolean, service = 'The service'): Promise<Response> {
+  private async requestPublic(method: string, rawUrl: string, init: NonNullable<Parameters<ServiceCall>[2]>, requireHttps: boolean, service = 'The service'): Promise<Response> {
+    const resp = await this.answerOf(method, rawUrl, init, requireHttps, service);
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(movedText(service, resp.status));
+    }
+    return resp;
+  }
+
+  /** One that leads on to another address comes as it is, and is not followed. */
+  private async answerOf(method: string, rawUrl: string, { headers = {}, body, signal: stopped }: NonNullable<Parameters<ServiceCall>[2]>, requireHttps: boolean, service: string): Promise<Response> {
     const fetchImpl = this.options?.fetchImpl ?? fetch;
     const parsedUrl = requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
     const dest = fetchImpl === fetch || this.options?.dnsLookupFn
       ? await lookedUp(resolveSafePublicDestination(parsedUrl.toString(), this.options?.dnsLookupFn, { requireHttps, signal: stopped }), stopped)
       : { url: parsedUrl, addresses: [] as readonly string[] };
     const init = { method, headers: { ...headers }, ...(body !== undefined ? { body } : {}) };
-    const isPinned = fetchImpl === fetch && dest.addresses.length > 0;
-    const resp = await requestUntilSilent(service, (signal) => (isPinned
+    return requestUntilSilent(service, (signal) => (fetchImpl === fetch && dest.addresses.length > 0
       ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...init, signal })
-      : fetchImpl(dest.url.toString(), { ...init, signal, redirect: 'error' })), stopped);
-    if (isPinned && resp.status >= 300 && resp.status < 400) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(movedText(service, resp.status));
+      : fetchImpl(dest.url.toString(), { ...init, signal, redirect: 'manual' })), stopped);
+  }
+
+  /**
+   * Gets a file that came with a message, and gives its content to `write`. That begins anew when the content breaks off.
+   * The error says why it could not be had.
+   */
+  async fetchFile<T>(channelId: string, file: ArrivedFile, write: (content: AsyncIterable<Uint8Array>) => Promise<T>, signal: AbortSignal): Promise<T> {
+    const service = serviceName(file.at.service);
+    const secrets = new Set<string>();
+    const asking: FileAsking = {
+      signal,
+      ask: (address, headers = {}) =>
+        this.answerOf('GET', address, { headers: { 'user-agent': `GoodVibes/${GOODVIBES_VERSION}`, ...headers }, signal }, headers['authorization'] !== undefined, service),
+      token: async (key) => {
+        const token = await this.lookupSecretAsync(key);
+        if (!token) throw new Error(noneSaved('token', key));
+        secrets.add(token);
+        return token;
+      },
+      ntfy: async () => {
+        const topicUrl = this.getRawProfile(channelId)?.target;
+        if (topicUrl === undefined) throw new Error(CHANNEL_IS_GONE);
+        return { topicUrl, token: await this.resolvePinnedNtfyAccessTokenAsync(topicUrl) };
+      },
+    };
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await write(contentOf(file, asking));
+      } catch (err) {
+        signal.throwIfAborted();
+        const isPassing = err instanceof FileLaterError || noAnswerOf(service, err) !== undefined;
+        const wait = Math.max(FILE_AGAIN_MS[attempt] ?? Infinity, err instanceof FileLaterError ? err.waitMs ?? 0 : 0);
+        if (!isPassing || wait > FILE_WAIT_MS) throw new Error(maskChannelTarget(errorText(service, err), [...secrets]));
+        await pause(wait, [signal]);
+        signal.throwIfAborted();
+      }
     }
-    return resp;
   }
 
   /** Puts a text that is not sent by itself among those that did not arrive, where the user can send it again. */

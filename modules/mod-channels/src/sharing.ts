@@ -1,14 +1,14 @@
 /** Several of the user's machines may have the same chat set up. Only one of them answers what is written there. */
+import type { Said } from './arrived-files.ts';
 
-export interface ArrivedMessage {
+export interface ArrivedMessage extends Said {
   /** The chat it is written in; the same on every machine that has it set up. */
   readonly place: string;
   /** The id the chat service gave the message. */
   readonly id: string;
   readonly sender: string;
-  readonly content: string;
-  /** Gets the text of a message that this machine has only seen in the chat; undefined when it has none. */
-  readonly read?: (() => Promise<string | undefined>) | undefined;
+  /** Gets what a message says that this machine has only seen in the chat; undefined when there is nothing in it. */
+  readonly read?: (() => Promise<Said | undefined>) | undefined;
   /** Written in a Telegram group. */
   readonly isGroup?: boolean | undefined;
   /** The user wrote it to the bot alone, so it can be the answer to a question about a purchase. */
@@ -80,6 +80,8 @@ export interface MessageTaker {
    * could: the chat is told why, and the message is settled.
    */
   take(message: ArrivedMessage, isLast?: boolean): Promise<boolean>;
+  /** Reads what another machine sends about the files of a message, as JSON. */
+  readFiles?(json: string): Said['files'];
   /** Whether it has been answered before, here or on another machine. */
   isTaken(message: Pick<ArrivedMessage, 'place' | 'id'>): boolean;
   /** `isByEarlier`: a machine with an earlier version answers it. */

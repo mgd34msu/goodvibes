@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   cantBeRead,
   defineModule,
+  joinSpoken,
   notEntered,
   speechLanguage,
   speechRequests,
@@ -51,6 +52,7 @@ import {
   whisperLanguage,
 } from './providers/cloud-providers.ts';
 import { OPENAI_SPEECH_MODEL, synthesizeOpenAiSpeech, type SpeechSocketFactory } from './providers/openai-speech.ts';
+import { oggOpusParts } from './providers/opus.ts';
 import { piperVoiceFor, readPiperVoices, type PiperVoices } from './providers/piper-voices.ts';
 import { NoSpeechServiceError, NoVoiceError, serviceVoice, type ServiceVoice, type SpeechService } from './providers/voices.ts';
 import {
@@ -280,7 +282,7 @@ export class VoiceService {
 
   private assertNotDisposed(): void {
     if (this.disposed) {
-      throw new Error('VoiceService has been disposed');
+      throw new Error('The voice module is turned off');
     }
   }
 
@@ -751,7 +753,11 @@ export class VoiceService {
       }
     }
     if (audioBase64 === undefined) throw new Error('Give the sound, or the recording it is in');
-    return this.soundToText({ ...input, audioBase64 });
+    const parts = oggOpusParts(Buffer.from(audioBase64, 'base64'));
+    if (!parts) return this.soundToText({ ...input, audioBase64 });
+    const texts: string[] = [];
+    for (const part of parts) texts.push((await this.soundToText({ ...input, audioBase64: part.toString('base64') })).text);
+    return { text: joinSpoken(texts) };
   }
 
   /** `language` is the one of the browser the person speaks to. The one chosen in the settings goes first. */

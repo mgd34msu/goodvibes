@@ -10,16 +10,17 @@ import { z } from 'zod';
 import { unrefTimer } from '@goodvibes/contracts';
 import { MAX_LIST_PAGE_BYTES, readBoundedJsonStrict, readBoundedTextStream } from '@goodvibes/sandbox';
 import { isMarkedInDiscord, isMarkedInSlack, isSignature, markedOnNtfy, type ServiceCall } from './answer-marks.ts';
+import { slackSaid, type Said } from './arrived-files.ts';
 import { discordMessageOf } from './discord-gateway.ts';
 import { isDroppedInbound } from './own-accounts.ts';
-import { refusalOf, refusalSaid } from './refusals.ts';
+import { refusalOf, refusalSaid, SLACK_FOR_NOW } from './refusals.ts';
 import { MAX_NTFY_LINE_BUFFER_CHARS, NTFY_SELF_TAG } from './whatsapp-ntfy.ts';
 
 export interface WrittenMessage {
   /** Where it stands in its channel, as the service counts. */
   readonly position: string;
   /** Missing for one that is not for GoodVibes, as what a bot wrote, or that is marked as answered. */
-  readonly message?: { readonly id: string; readonly sender: string; readonly content: string } | undefined;
+  readonly message?: (Said & { readonly id: string; readonly sender: string }) | undefined;
 }
 
 interface Missed {
@@ -357,7 +358,6 @@ const SLACK_THREADS_BEFORE = 100;
 const SLACK_READING_PACE_MS = 1_500;
 /** The apps are told to ask for what is written in a channel, a private channel or a direct message with these. */
 const SLACK_SCOPES: Readonly<Record<string, string>> = { C: 'channels:history', G: 'groups:history', D: 'im:history' };
-const SLACK_FOR_NOW = /^(?:rate_?limited|internal_error|fatal_error|service_unavailable|request_timeout)$/;
 /** They mean the same next time. After anything else it is asked from the beginning once more. */
 const SLACK_FOR_GOOD = /^(?:missing_scope|not_in_channel|channel_not_found|no_permission|invalid_auth|not_authed|account_inactive|token_revoked|token_expired|access_denied|method_not_supported_for_channel_type|not_allowed_token_type|enterprise_is_restricted|team_access_not_granted|ekm_access_denied)$/;
 const SLACK_SUBTYPES: ReadonlySet<string> = new Set(['file_share', 'thread_broadcast']);
@@ -371,6 +371,8 @@ const SlackMessageSchema = z.object({
   client_msg_id: z.string().optional(),
   latest_reply: z.string().optional(),
   reactions: z.array(z.object({ name: z.string(), users: z.array(z.string()).optional() })).optional(),
+  files: z.unknown(),
+  attachments: z.unknown(),
 });
 type SlackMessage = z.infer<typeof SlackMessageSchema>;
 const SlackPageSchema = z.object({
@@ -459,8 +461,9 @@ export function slackHistory({ call, token, channel, own, hearsAll, read }: {
   };
   const written = async (m: SlackMessage, asking: Asking): Promise<WrittenMessage> => {
     const id = slackMessageId(channel, { clientMsgId: m.client_msg_id, ts: m.ts });
-    const isMessage = id !== undefined && isWrittenByPerson(m) && await isForGoodVibes(m, asking);
-    return { position: m.ts, message: isMessage ? { id, sender: m.user, content: await read(m.text) } : undefined };
+    const { content, ...files } = slackSaid(m);
+    const isMessage = id !== undefined && isWrittenByPerson(m) && (content !== '' || files.files) && await isForGoodVibes(m, asking);
+    return { position: m.ts, message: isMessage ? { id, sender: m.user, content: await read(content), ...files } : undefined };
   };
   return {
     end: async (asking) => slackMessages((await ask('conversations.history', { channel, limit: '1' }, asking)).messages)[0]?.ts ?? '0',
@@ -500,8 +503,8 @@ function slackMessages(listed: readonly unknown[] = []): SlackMessage[] {
   return listed.flatMap((m) => SlackMessageSchema.safeParse(m).data ?? []);
 }
 
-function isWrittenByPerson(m: SlackMessage): m is SlackMessage & { readonly user: string; readonly text: string } {
-  return !m.bot_id && (m.subtype === undefined || SLACK_SUBTYPES.has(m.subtype)) && Boolean(m.user && m.text?.trim());
+function isWrittenByPerson(m: SlackMessage): m is SlackMessage & { readonly user: string } {
+  return !m.bot_id && (m.subtype === undefined || SLACK_SUBTYPES.has(m.subtype)) && Boolean(m.user);
 }
 
 // --- Discord ---
@@ -569,7 +572,7 @@ export function discordHistory({ call, token, channel, own, ownId }: {
           const isForGoodVibes = m !== undefined && !m.isBot && !m.isSystem && !isMarkedInDiscord(raw);
           written.push({
             position: raw.id,
-            message: isForGoodVibes ? { id: discordMessageId(m.id), sender: `discord:${m.authorId}`, content: m.content } : undefined,
+            message: isForGoodVibes ? { id: discordMessageId(m.id), sender: `discord:${m.authorId}`, content: m.content, files: m.files } : undefined,
           });
         }
         const last = inOrder.at(-1);

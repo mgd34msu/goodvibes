@@ -3,11 +3,12 @@
  * which stand in the message itself or at an address. Nothing of it is left out without an error.
  */
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { lastChars, shortTitle, type AttachmentRecord } from '@goodvibes/contracts';
 import { fetchPublicFile } from '@goodvibes/sandbox';
 import { storedFiles, writeLoose, type LooseFile } from './arriving-files.ts';
-import { keepWholeFile } from './seen-files.ts';
+import { heldFilePath, keepWholeFile } from './seen-files.ts';
 
 type Kind = 'picture' | 'sound' | 'file';
 
@@ -140,9 +141,9 @@ function nameAt(address: string): string | undefined {
 }
 
 /** A name as it can stand in a message and in a folder. */
-const plainName = (name: string): string => lastChars(name.replace(/[\p{Cc}/\\[\]]+/gu, '_'), 200);
+export const plainName = (name: string): string => lastChars(name.replace(/[\p{Cc}/\\[\]]+/gu, '_'), 200);
 
-const plainType = (type = ''): string | undefined => /^[\w.+-]{1,100}\/[\w.+-]{1,100}$/.exec(type.trim().toLowerCase())?.[0];
+export const plainType = (type = ''): string | undefined => /^[\w.+-]{1,100}\/[\w.+-]{1,100}$/.exec(type.trim().toLowerCase())?.[0];
 
 /** An address as it can stand in a sentence. */
 const shortened = (address: string): string => shortTitle(address, 200);
@@ -183,7 +184,7 @@ async function contentOf({ kind, source, mimeType = '' }: SentFile, stop: AbortS
   return contentOfBase64(source, mimeType);
 }
 
-interface ReadyFile extends LooseFile {
+export interface ReadyFile extends LooseFile {
   readonly name: string;
   readonly mimeType: string;
 }
@@ -236,10 +237,11 @@ export async function readyMessage(dataDir: string, messages: readonly SentMessa
   return { prompt: lines.join('\n') || (files.length > 0 ? `Attached ${files.map(({ name }) => name).join(', ')}` : ''), files };
 }
 
-/** Gives the files to the conversation the message is for. */
+/** Gives the files to the conversation the message is for. When that one was closed just then, another one can still get them. */
 export async function attachFiles(dataDir: string, sessionId: string, files: readonly ReadyFile[]): Promise<readonly AttachmentRecord[]> {
   const attachments = files.map(({ path, storedAs, name, mimeType }): AttachmentRecord => {
-    keepWholeFile(dataDir, sessionId, path, storedAs);
+    if (existsSync(path)) keepWholeFile(dataDir, sessionId, path, storedAs);
+    else heldFilePath(dataDir, sessionId, storedAs);
     return { id: randomUUID(), name, mimeType, sizeBytes: 0, storedAs };
   });
   return await storedFiles(dataDir, sessionId, attachments, false) ?? [];

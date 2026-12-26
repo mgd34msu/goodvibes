@@ -346,7 +346,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     powerManager: null,
     activeBrowserHandle: null,
     activePaymentsHandle: null,
-    recordings: null,
+    voice: null,
     mailFiles: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
@@ -1562,6 +1562,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     let clearCoreToolSessionRef: (sessionId: string) => void = () => {};
 
     const channelBridge = createDaemonChannelBridge({
+      dataDir,
       sink,
       engine,
       channelReplies,

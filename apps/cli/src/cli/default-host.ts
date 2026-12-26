@@ -119,7 +119,7 @@ const nameOf = ({ label }: SavedHostProfile): string => `“${sanitizeDisplayTex
 /** What to add when a command that doesn't go to the default host, such as `goodvibes run`, doesn't find a chat: it may be there. */
 export function onlyLookedHere(dataDir: string, wsUrl: string): string {
   const host = findDefaultHost(dataDir);
-  return host && !sameEndpointUrl(host.url, wsUrl) ?`. This command looks only on this computer, not on ${nameOf(host)}.` : '';
+  return host && !sameEndpointUrl(host.url, wsUrl) ? `. This command looks only on this computer, not on ${nameOf(host)}.` : '';
 }
 
 /** Calls the default host from the start on, and brings the window there. */

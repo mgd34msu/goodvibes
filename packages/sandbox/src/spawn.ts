@@ -736,7 +736,11 @@ export function spawnContainedProcess(
     };
     liveContainedProcessCheck.set(handle, isProcExited);
     const { sandboxedWithBwrap, processesAbove } = wrapped;
-    endersOfLeftGroups.set(handle, (graceIsOver) => endLeftGroup({ proc, sandboxedWithBwrap, processesAbove, mark }, graceIsOver));
+    endersOfLeftGroups.set(handle, (graceIsOver, withGroup) => {
+      const command = { proc, sandboxedWithBwrap, processesAbove, mark };
+      if (withGroup) void graceIsOver.then(() => signalCommand(proc, 'SIGKILL', sandboxedWithBwrap));
+      return endLeftGroup(command, graceIsOver);
+    });
     return handle;
   } catch (err) {
     release?.();
@@ -749,7 +753,7 @@ export function spawnContainedProcess(
 
 const exitedContainedProcesses = new WeakSet<object>();
 const liveContainedProcessCheck = new WeakMap<object, () => boolean>();
-const endersOfLeftGroups = new WeakMap<object, (graceIsOver: Promise<unknown>) => Promise<void>>();
+const endersOfLeftGroups = new WeakMap<object, (graceIsOver: Promise<unknown>, withGroup: boolean) => Promise<void>>();
 
 function hasSyncChildExitStatus(child: object): boolean {
   const rec = child as { readonly exitCode?: unknown; readonly signalCode?: unknown };
@@ -764,6 +768,8 @@ export interface StopChildOptions {
   readonly cancel?: (() => Promise<void> | void) | undefined;
   readonly graceMs?: number | undefined;
   readonly forcedExitMs?: number | undefined;
+  /** What is left of its process group after `graceMs` is ended by force, also when the child itself has ended by then. */
+  readonly withGroup?: boolean | undefined;
 }
 
 /**
@@ -861,7 +867,7 @@ export async function stopChildGracefully(
   };
 
   const graceIsOver = new Promise<void>((resolve) => { unrefTimer(setTimeout(resolve, graceMs)); });
-  void endersOfLeftGroups.get(child)?.(graceIsOver).catch(() => {});
+  void endersOfLeftGroups.get(child)?.(graceIsOver, options?.withGroup === true).catch(() => {});
   signalChild('SIGTERM');
   if (await waitWithTimer(graceMs)) return;
 

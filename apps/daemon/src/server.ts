@@ -1309,7 +1309,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     const assertSessionTurnDriverAllowed = async (session: SessionRecord, prompt: string): Promise<void> => {
       assertDriverAllowedByManagedPolicy(session.driverId);
-      let answering: DriverId | undefined;
+      let answering: DriverId;
       try {
         const { driver } = await resolveTurnDriver({ sink, drivers, pluginHost }, {
           sessionDriverId: session.driverId,
@@ -1318,15 +1318,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           sessionId: session.id,
           cwd: resolveSessionCwd(session.id) ?? dataDir,
         });
-        assertDriverAllowedByManagedPolicy(driver.id);
         answering = driver.id;
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith('Managed policy (')) {
-          throw err;
-        }
+      } catch {
         // If no custom driver is registered for an otherwise valid ID, let the turn executor surface driver availability.
+        return;
       }
-      if (answering === undefined || answering === 'native') return;
+      assertDriverAllowedByManagedPolicy(answering);
+      if (answering === 'native') return;
       const program = { driverId: answering, acpAgentId: modelChoices.programOf(session).acpAgentId };
       // A running reply, and a program whose settings were not changed since, go on as they began.
       const running = activeDriverSessions.get(session.id);

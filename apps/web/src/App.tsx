@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
@@ -957,7 +957,7 @@ export function App() {
         setFreshSessionId((prev) => (prev === targetSid ? undefined : prev));
       }).catch((err) => {
         if (hostEpochRef.current !== reqEpoch) return;
-        if (/not found|unknown session|does not exist/i.test(errMsg(err))) {
+        if (isRefused(err, 'SESSION_NOT_FOUND')) {
           setActiveSessionId((prev) => (prev === targetSid ? undefined : prev));
         } else if (!cancelled) {
           setChatLoadError(errMsg(err));

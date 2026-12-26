@@ -8,6 +8,7 @@ import {
   type ClientRoute,
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
+import { RefusedError } from '@goodvibes/contracts';
 import { EcosystemOpsPanel } from './EcosystemOpsPanel.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
 import {
@@ -684,7 +685,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
         contents: [{ uri: 'ui://demo/app', mimeType: 'text/html', text: '<p>App</p>' }],
       }),
       'mcp.apps.callTool': (params?: Record<string, unknown>) => {
-        if (params?.['approved'] !== true) throw new Error('Explicit user approval (approved: true) is required');
+        if (params?.['approved'] !== true) throw new RefusedError('APPROVAL_NEEDED', '"demo" runs only once you allow it.');
         return { ok: true, output: 'done' };
       },
     });

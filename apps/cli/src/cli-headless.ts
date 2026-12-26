@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { approvalChoices, isNotReached, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
@@ -850,9 +850,7 @@ export async function executeHeadlessRun(
       }).catch((err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
         // The card stays open when an answer does not fit it: another line may answer it.
-        const wanted = message.includes('offers only a lasting approval')
-          ? '"scope": "session"'
-          : message.includes('Answer every question') ? '"answers"' : undefined;
+        const wanted = isRefused(err, 'ONLY_LASTING') ? '"scope": "session"' : isRefused(err, 'ANSWERS_WRONG') ? '"answers"' : undefined;
         if (!wanted) return;
         errOut(`Warning: ${sanitizeDisplayText(message)} Answer approval ${sanitizeDisplayText(approvalId)} with ${wanted} or "approved": false.\n`);
         if (stdinClosed) {

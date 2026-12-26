@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { approvalDetailLabel, loadConnections, loadDecisionModel, whyNotLoaded } from '@goodvibes/client-runtime';
+import { approvalDetailLabel, isUnknownMethod, loadConnections, loadDecisionModel, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
@@ -772,8 +772,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       })
       .catch(async (err) => {
         if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
-        const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-        if (msg.includes('unknown') || msg.includes('not found')) {
+        if (isUnknownMethod(err)) {
           const fallback = await discoverModelsViaLegacyRpcs();
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
           if (fallback.models.length > 0) {
@@ -1053,12 +1052,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ) {
           return;
         }
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.toLowerCase().includes('unknown') || msg.toLowerCase().includes('not found')) {
-          wm.statusNotice = failedNotice(OLDER_SERVICE);
-        } else {
-          wm.statusNotice = failedNotice(`The sign-in did not begin: ${msg}`);
-        }
+        wm.statusNotice = failedNotice(isUnknownMethod(err) ? OLDER_SERVICE : `The sign-in did not begin: ${err instanceof Error ? err.message : String(err)}`);
         renderNow();
       });
   };

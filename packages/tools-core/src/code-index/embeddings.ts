@@ -133,15 +133,18 @@ export interface HttpEmbeddingProviderConfig {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }
 
+/** An answer that would be the same if it was asked for again. */
+class EmbeddingAnswerError extends Error {}
+
 function assertFiniteNumberVector(raw: unknown, label: string): number[] {
   if (!Array.isArray(raw) || raw.length === 0) {
-    throw new Error(`Embedding response invalid: ${label} must be a non-empty numeric array`);
+    throw new EmbeddingAnswerError(`Embedding response invalid: ${label} must be a non-empty numeric array`);
   }
   const out = new Array<number>(raw.length);
   for (let i = 0; i < raw.length; i += 1) {
     const v = raw[i];
     if (typeof v !== 'number' || !Number.isFinite(v)) {
-      throw new Error(`Embedding response invalid: ${label}[${i}] is not a finite number`);
+      throw new EmbeddingAnswerError(`Embedding response invalid: ${label}[${i}] is not a finite number`);
     }
     out[i] = v;
   }
@@ -238,7 +241,7 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
             : await fetcher(dest.url.toString(), { method: 'POST', headers, body, signal: ac.signal, redirect: 'error' });
           if (res.status >= 300 && res.status < 400) {
             await res.body?.cancel().catch(() => {});
-            throw new Error(`Embedding HTTP ${res.status}: refused redirect`);
+            throw new EmbeddingAnswerError(`Embedding HTTP ${res.status}: refused redirect`);
           }
           if ((res.status === 429 || res.status >= 500) && attempt + 1 < RATE_LIMIT_ATTEMPTS) {
             await res.body?.cancel().catch(() => {});
@@ -252,35 +255,35 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
               return { text: '', truncated: false };
             });
             const safeErr = firstChars(redactLocalText(errBody.text, cfg.apiKey ? [cfg.apiKey] : undefined), 240);
-            throw new Error(`Embedding HTTP ${res.status}: ${safeErr}`);
+            throw new EmbeddingAnswerError(`Embedding HTTP ${res.status}: ${safeErr}`);
           } else {
             const parsed = await readBoundedJsonStrict(res, 16 * 1024 * 1024, 'Embedding response');
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-              throw new Error('Embedding response invalid: top-level JSON value must be an object');
+              throw new EmbeddingAnswerError('Embedding response invalid: top-level JSON value must be an object');
             }
             const json = parsed as Record<string, unknown>;
             let rawVectors: number[][] = [];
             if (cfg.id === 'ollama') {
               if (!Array.isArray(json['embeddings'])) {
-                throw new Error('Embedding response invalid: missing Ollama embeddings array');
+                throw new EmbeddingAnswerError('Embedding response invalid: missing Ollama embeddings array');
               }
               rawVectors = json['embeddings'].map((entry, idx) =>
                 assertFiniteNumberVector(entry, `embeddings[${idx}]`),
               );
             } else if (cfg.id === 'gemini') {
               if (!Array.isArray(json['embeddings'])) {
-                throw new Error('Embedding response invalid: missing Gemini embeddings array');
+                throw new EmbeddingAnswerError('Embedding response invalid: missing Gemini embeddings array');
               }
               rawVectors = json['embeddings'].map((entry, idx) => {
                 if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-                  throw new Error(`Embedding response invalid: embeddings[${idx}] must be an object`);
+                  throw new EmbeddingAnswerError(`Embedding response invalid: embeddings[${idx}] must be an object`);
                 }
                 return assertFiniteNumberVector((entry as Record<string, unknown>)['values'], `embeddings[${idx}].values`);
               });
             } else if (Array.isArray(json['data'])) {
               const indexed = json['data'].map((entry, idx) => {
                 if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-                  throw new Error(`Embedding response invalid: data[${idx}] must be an object`);
+                  throw new EmbeddingAnswerError(`Embedding response invalid: data[${idx}] must be an object`);
                 }
                 const obj = entry as Record<string, unknown>;
                 const rawIndex = obj['index'];
@@ -290,25 +293,17 @@ export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): E
               indexed.sort((a, b) => a.order - b.order);
               rawVectors = indexed.map((item) => item.embedding);
             } else {
-              throw new Error('Embedding response invalid: missing data/embeddings array');
+              throw new EmbeddingAnswerError('Embedding response invalid: missing data/embeddings array');
             }
             if (rawVectors.length !== texts.length) {
-              throw new Error(`Embedding response count mismatch: expected ${texts.length}, got ${rawVectors.length}`);
+              throw new EmbeddingAnswerError(`Embedding response count mismatch: expected ${texts.length}, got ${rawVectors.length}`);
             }
             return rawVectors.map((v) => projectToDimensions(v, dims));
           }
         } catch (err) {
           const error = err instanceof Error ? err : new Error(String(err));
           lastErr = error;
-          // Do not retry deterministic HTTP 4xx or response-shape errors
-          if (
-            error.message.startsWith('Embedding HTTP ')
-            || error.message.startsWith('Embedding response count mismatch')
-            || error.message.startsWith('Embedding response invalid:')
-            || signal?.aborted
-          ) {
-            throw error;
-          }
+          if (error instanceof EmbeddingAnswerError || signal?.aborted) throw error;
           retryable = attempt + 1 < RATE_LIMIT_ATTEMPTS;
           retryAfterMs = Math.min(2_000, 100 * 2 ** attempt);
         } finally {

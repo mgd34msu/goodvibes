@@ -106,11 +106,8 @@ function renderMcpOAuthCallbackHtml(input: {
 
 function classifyStaticPathError(err: unknown): 400 | 403 | 'enoent' | null {
   const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
-  const msg = err instanceof Error ? err.message : String(err);
   if (code === 'ENAMETOOLONG') return 400;
-  if (code === 'ELOOP' || code === 'EACCES' || code === 'EPERM' || msg.includes('Too many symlink hops')) {
-    return 403;
-  }
+  if (code === 'ELOOP' || code === 'EACCES' || code === 'EPERM') return 403;
   if (code === 'ENOENT' || code === 'ENOTDIR') return 'enoent';
   return null;
 }

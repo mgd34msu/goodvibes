@@ -4,7 +4,8 @@ import {
   type UsageAnswer, type UsageConversation, type UsageFigures, type UsageHistory, type UsageOwner,
   type UsageProgramState, type UsageProject, type UsageReadingProgress, type UsageRequest, type UsageRow, type UsageSpeed,
 } from '@goodvibes/contracts/usage';
-import { isUnknownMethod, type UsageClient, type UsageMachine } from './usage-machines.ts';
+import { isUnknownMethod } from './rpc-error.ts';
+import type { UsageClient, UsageMachine } from './usage-machines.ts';
 import { usageAmount, type UsageMeasure } from './usage-words.ts';
 
 export type { UsageClient, UsageMachine } from './usage-machines.ts';

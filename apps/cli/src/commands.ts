@@ -6,6 +6,7 @@ import {
   commitDoneLine,
   commitRunLine,
   foundText,
+  isUnknownMethod,
   lookForUpdate,
   newIdempotencyKey,
   readWholeList,
@@ -398,8 +399,7 @@ async function callWithAutoEnable<T>(
   try {
     return await ctx.client.call<T>(method, params);
   } catch (err) {
-    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-    if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
+    if (isUnknownMethod(err)) {
       await ctx.client.call('modules.setEnabled', { moduleId, enabled: true });
       return ctx.client.call<T>(method, params);
     }
@@ -2204,10 +2204,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             const res = await ctx.client.call<Record<string, unknown>>('plugins.reload', {});
             plugins = ` ${reloadedPluginsLine(summarizePluginsReloadResponse(res))}`;
           } catch (err) {
-            const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-            if (!msg.includes('unknown rpc') && !msg.includes('unknown method') && !msg.includes('method not found')) {
-              throw err;
-            }
+            if (!isUnknownMethod(err)) throw err;
           }
         }
         await ctx.onPluginsReloaded?.();

@@ -5,6 +5,7 @@ export {
   assertSafePublicHttpsUrlResolved,
   assertSafeServiceBaseUrl,
   assertSafeServiceBaseUrlResolved,
+  BlockedAddressError,
   fetchSafePublicText,
   isCloudMetadataHost,
   isRestrictedHost,
@@ -108,6 +109,7 @@ export {
   matchesForbiddenSystemPath,
   resolvePathThroughSymlinks,
   startIn,
+  tooManyLinks,
 } from './paths.ts';
 export { stopCommand } from './stop-command.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';

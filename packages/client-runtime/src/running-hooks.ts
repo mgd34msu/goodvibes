@@ -2,7 +2,7 @@
 import { HOOKS_RUNNING, type HooksThatCannotRun, type RunningHook, type RunningHooksAnswer } from '@goodvibes/contracts/hook-runs';
 import type { GoodVibesClient } from './client.ts';
 import type { ProgramRpcCall } from './program-models.ts';
-import { isUnknownMethod } from './usage-machines.ts';
+import { isUnknownMethod } from './rpc-error.ts';
 
 export interface RunningHooksReader {
   readonly onHooks: (hooks: readonly RunningHook[]) => void;

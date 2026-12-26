@@ -38,7 +38,7 @@ test('a decision model gets the key that was given for its address and never the
     live,
     secretValuesProvider: () => [],
     getCalibrationRecords: () => [],
-    isNeeded: () => false,
+    runningSince: () => undefined,
     onAnswering: () => {},
   });
   const ask = async (): Promise<void> => {

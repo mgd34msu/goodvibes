@@ -194,7 +194,7 @@ export function buildHostsModal(input: {
         const lines: InsetLine[] = [
           { text: `The address begins with https:// or wss://. ${HOW_TO_GET_ADDRESS}`, style: { fg: tokens.textMuted } },
           { text: '' },
-          { text: 'It is kept in hosts.json, which only you can read. Keys and passwords do not belong into the address.', style: { fg: tokens.textMuted } },
+          { text: 'It is kept in hosts.json, which only you can read. Keep keys and passwords out of the address.', style: { fg: tokens.textMuted } },
           { text: '' },
           { text: 'GoodVibes opens on the default host as long as it can be reached.', style: { fg: tokens.textMuted } },
           { text: '' },

@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { existsSync, rmSync, statSync, watch } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
@@ -505,7 +505,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
-    const sink = new EventSink(dbPath, { dataDir, serviceId });
+    // macOS adds `.local` to the name.
+    const sink = new EventSink(dbPath, { dataDir, serviceId, computerName: hostname().replace(/\.local$/i, '') });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
     sink.subscribe(({ event }) => {

@@ -128,6 +128,13 @@ export interface HostAccess {
 export const isOverRelayOnly = ({ url, relayUrl }: Pick<SavedHost, 'url' | 'relayUrl'>): boolean =>
   relayUrl !== undefined && sameEndpointUrl(url, relayUrl);
 
+/**
+ * The host as it is to be stored once it has told what its computer is called. Nothing when it has a name of its own
+ * already, and isn't called after the relay that leads to it.
+ */
+export const withOwnName = <Host extends SavedHost>(host: Host, computerName: string | undefined): Host | undefined =>
+  computerName && isOverRelayOnly(host) && host.label === new URL(host.url).hostname ? { ...host, label: computerName } : undefined;
+
 export async function accessWith(host: SavedHost, key: HostKey | undefined): Promise<HostAccess> {
   const address = isOverRelayOnly(host) ? null : normalizeDaemonWsUrl(host.url);
   const relay = key?.relay ? await parseRelayPairingPayload(key.relay) : undefined;
@@ -324,8 +331,8 @@ const isOnThisComputer = (url: string): boolean => isLoopbackHostName(new URL(ur
 /** Saves a host, and pairs this computer with it when there is a code. Nothing is changed unless all of it works. */
 export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Host>, typed: TypedHost, signal?: AbortSignal): Promise<Host> {
   const saved = await store.list();
-  const label = typed.label.trim();
-  const before = typed.id === undefined ? findHostByName(saved, label) : saved.find((host) => host.id === typed.id);
+  const typedLabel = typed.label.trim();
+  const before = typed.id === undefined ? findHostByName(saved, typedLabel) : saved.find((host) => host.id === typed.id);
   const inAddress = readPairingCode(typed.url);
   const inCode = readPairingCode(typed.pairingCode);
   const code = inCode.code || (inAddress.address ? inAddress.code : '');
@@ -336,7 +343,10 @@ export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Hos
     throw new Error(`For a relay it needs the text from the other computer that begins with "${RELAY_TEXT}".`);
   }
   if (isNewRelay && !code) throw new Error('A relay needs a pairing code too. "goodvibes pair" on the other computer shows one.');
-  const relayUrl = isNewRelay ? normalizeDaemonWsUrl((await parseRelayPairingPayload(relayText)).relayUrl)?.httpBaseUrl : relayText;
+  const newRelay = isNewRelay ? await parseRelayPairingPayload(relayText) : undefined;
+  const relayUrl = newRelay ? normalizeDaemonWsUrl(newRelay.relayUrl)?.httpBaseUrl : relayText;
+  // The text for a relay tells what the computer is called
+  const label = typedLabel || newRelay?.label?.trim() || '';
 
   const inLink = inCode.address && !isOnThisComputer(inCode.address) ? inCode.address : undefined;
   const ownAddress = inAddress.address ?? (typed.url.trim() || inLink);

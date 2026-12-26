@@ -72,7 +72,7 @@ import {
   type SavedHostProfile,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
-import { mcpImportText, mcpServerListText, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
+import { mcpImportText, mcpRemovalText, mcpServerListText, type ListedMcpServer, type McpImport, type McpRemoval } from './mcp-server-lines.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import {
   reloadedPluginsLine,
@@ -1567,8 +1567,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write(`${MCP_OVER_SSH}\n`);
             return;
           }
-          await ctx.client.call('mcp.servers.remove', { id: args[1] });
-          ctx.write(`The MCP server "${sanitizeDisplayText(args[1])}" is removed.\n`);
+          ctx.write(mcpRemovalText(args[1], await ctx.client.call<McpRemoval>('mcp.servers.remove', { id: args[1] })));
           return;
         }
         if (args[0] === 'add' && args[1] && args[2]) {
@@ -2310,7 +2309,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       aliases: ['plugin'],
       category: 'modules',
       summary: 'Plugins: install, start, stop or remove one',
-      usage: '/plugins [status|reload|unload <id>]',
+      usage: '/plugins [status|reload [<id>]|unload <id>]',
       complete: (a) => (a.length <= 1 ? ['status', 'reload', 'unload'] : []),
       run: (args, ctx) => runPluginsSlashCommand(args, ctx),
     }),

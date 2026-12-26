@@ -192,6 +192,12 @@ export function wrapLines(text: string, width: number): string[] {
   return out.length > 0 ? out : [''];
 }
 
+/** As much of a text as `count` lines hold; the last one says when it goes on. */
+export function firstLines(text: string, width: number, count: number): string[] {
+  const lines = wrapLines(text, width);
+  return lines.length <= count ? lines : lines.slice(0, count).map((line, at) => (at === count - 1 ? `${clipText(line, width - 1)}…` : line));
+}
+
 export function scrollCountText(above: number, below: number): string {
   if (above > 0 && below > 0) return `${above} ↑ · ${below} ↓`;
   if (below > 0) return `${below} more ↓`;

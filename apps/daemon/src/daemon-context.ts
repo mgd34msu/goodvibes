@@ -3,6 +3,7 @@ import type {
   AutonomyLevel,
   DriverId,
   GoodVibesModule,
+  McpNotKept,
   McpServerSignIn,
   ModuleManifest,
   OptionValue,
@@ -379,8 +380,6 @@ export interface McpConnectConfig {
   readonly stop?: AbortSignal | undefined;
 }
 
-export type McpNotKept = 'headers' | 'variables' | 'sign-in';
-
 export interface McpConnectResult {
   readonly id: string;
   readonly toolNames: string[];
@@ -692,8 +691,9 @@ export interface DaemonContext {
     work: (client: McpClientEntry['client']) => Promise<T>,
     options?: { readonly signal?: AbortSignal | undefined },
   ) => Promise<T>;
-  /** Stops a connection that is not used any more, once its calls have ended. */
-  stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;
+  hasCallsAt:(client: McpClientEntry['client']) => boolean;
+  /** Stops a connection that is not used any more, once its calls have ended, and does `then` after that. It doesn't wait for the calls. */
+  stopMcpClient: (client: McpClientEntry['client'], then?: () => void) => Promise<void>;
   /** Why a program of the server is still there after it was stopped; nothing when none is. */
   whyMcpProgramIsLeft: (id: string) => string | undefined;
   cancelMcpReconnect: (id: string) => void;

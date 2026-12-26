@@ -1,7 +1,9 @@
 /** What an MCP server gets to let the user in: a key for an address, variables for a local program. */
 import { useState, type FormEvent } from 'react';
 import { X } from 'lucide-react';
+import { splitCommandLine } from '@goodvibes/contracts';
 import {
+  hiddenPartLine,
   NEW_VARIABLE,
   variableChanges,
   variableDrafts,
@@ -129,22 +131,32 @@ export function McpVariableFields(props: {
   );
 }
 
-type ServerWithKey = SignInOfServer & {
+type ServerToChange = SignInOfServer & {
   readonly id: string;
   readonly transport: string;
+  /** Its address or its command, without the secrets in it. */
+  readonly target?: string | undefined;
   readonly variables?: readonly McpServerVariable[] | undefined;
 };
 
-/** Changes the key or the variables of a server in the list. `onClose` is missing where the field is there because the server wants a key. */
-export function McpServerKey(props: {
-  readonly server: ServerWithKey;
+/**
+ * Changes the address or the command of a server in the list, and its key or its variables. `onClose` is missing where the
+ * fields are there because the server wants a key.
+ */
+export function McpServerForm(props: {
+  readonly server: ServerToChange;
+  /** False for one that the user has signed in to: a key would take the place of that. */
+  readonly takesKey: boolean;
   /** Saves the change; whether that worked. */
   readonly save: (change: Readonly<Record<string, unknown>>) => Promise<boolean>;
   readonly onProblem: (problem: string) => void;
   readonly onClose?: (() => void) | undefined;
 }) {
-  const { server, save, onProblem, onClose } = props;
+  const { server, takesKey, save, onProblem, onClose } = props;
   const isProgram = server.transport === 'stdio';
+  const saved = server.target ?? '';
+  const hidden = hiddenPartLine(saved, isProgram);
+  const [target, setTarget] = useState(hidden ? '' : saved);
   const [value, setValue] = useState('');
   const [header, setHeader] = useState(server.key?.header ?? '');
   const [drafts, setDrafts] = useState<readonly McpVariableDraft[]>(() => [...variableDrafts(server.variables), ...(server.variables?.length ? [] : [NEW_VARIABLE])]);
@@ -161,23 +173,42 @@ export function McpServerKey(props: {
       setSaving(false);
     }
   };
+  const isMoved = target.trim() !== '' && target.trim() !== saved;
   const submit = (event: FormEvent): void => {
     event.preventDefault();
-    if (!isProgram) {
-      if (value.trim()) void send({ key: { value: value.trim(), ...(header.trim() ? { header: header.trim() } : {}) } });
+    const wanted = isProgram ? variableChanges(drafts) : { changes: {} };
+    if ('problem' in wanted) {
+      onProblem(wanted.problem);
       return;
     }
-    const wanted = variableChanges(drafts);
-    if ('problem' in wanted) onProblem(wanted.problem);
-    else if (Object.keys(wanted.changes).length > 0) void send({ variables: wanted.changes });
+    const stillHidden = isMoved ? hiddenPartLine(target, isProgram) : undefined;
+    if (stillHidden) {
+      onProblem(stillHidden);
+      return;
+    }
+    const change = {
+      ...(!isMoved ? {} : isProgram ? { command: splitCommandLine(target) } : { url: target.trim() }),
+      ...(Object.keys(wanted.changes).length > 0 ? { variables: wanted.changes } : {}),
+      ...(value.trim() ? { key: { value: value.trim(), ...(header.trim() ? { header: header.trim() } : {}) } } : {}),
+    };
+    if (Object.keys(change).length > 0) void send(change);
     else onClose?.();
   };
 
   return (
     <form style={COLUMN} onSubmit={submit}>
+      <input
+        {...AS_TYPED}
+        className="gv-input"
+        autoComplete="off"
+        aria-label={isProgram ? 'Command' : 'Address'}
+        placeholder={hidden ?? (isProgram ? 'Command' : 'https://…')}
+        value={target}
+        onChange={(e) => setTarget(e.target.value)}
+      />
       {isProgram
         ? <McpVariableFields drafts={drafts} onChange={setDrafts} />
-        : (
+        : takesKey && (
           <McpKeyFields
             value={value}
             header={header}
@@ -187,10 +218,10 @@ export function McpServerKey(props: {
           />
         )}
       <div className="gv-row-wrap">
-        <button type="submit" className="gv-btn gv-btn-accent" disabled={isSaving || (!isProgram && !value.trim())}>
-          {isSaving ? 'Connecting…' : isProgram ? 'Save variables' : 'Save key'}
+        <button type="submit" className="gv-btn gv-btn-accent" disabled={isSaving || (!isProgram && !value.trim() && !isMoved)}>
+          {isSaving ? 'Saving…' : 'Save'}
         </button>
-        {!isProgram && server.key && (
+        {!isProgram && takesKey && server.key && (
           <button type="button" className="gv-btn" disabled={isSaving} onClick={() => void send({ key: null })}>Remove key</button>
         )}
         {onClose && <button type="button" className="gv-btn" disabled={isSaving} onClick={onClose}>Cancel</button>}

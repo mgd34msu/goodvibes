@@ -1,5 +1,5 @@
 /** What a mail says, in the order in which it says it: its texts as one, and where its files stand between them. */
-import { readHtmlMail, stripHtmlToText, TextWithoutMarks, type PageText, type ShownPicture } from './html-text.ts';
+import { readHtmlMail, stripHtmlToText, TextWithoutMarks, type PageText, type ShownPicture } from '@goodvibes/documents/html-text';
 import { MAX_TEXT_BYTES, noteMissing, type MissingText } from './mail-text.ts';
 
 /** A part of a mail. Each mail service adds what is needed to fetch it there. */

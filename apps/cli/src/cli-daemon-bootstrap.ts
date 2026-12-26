@@ -13,7 +13,6 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import {
-  completeSearchPath,
   isDaemonSupervised,
   isStartCheck,
   KEEPS_COPY,
@@ -21,6 +20,7 @@ import {
   ownCheckout,
   relaunchDaemonDetached,
   relaunchWhenUnwatched,
+  setUpAsInTerminal,
   START_AGAIN,
   startArgs,
   startDaemon,
@@ -843,7 +843,7 @@ export async function handleDaemonOrWebCommand(input: {
       return 0;
     }
   }
-  completeSearchPath();
+  setUpAsInTerminal();
   const explicitWebDist = standaloneDaemonOptions?.webDistDir;
   const resolvedWebDistDir = explicitWebDist !== undefined
     ? (existsSync(join(explicitWebDist, 'index.html')) ? explicitWebDist : undefined)

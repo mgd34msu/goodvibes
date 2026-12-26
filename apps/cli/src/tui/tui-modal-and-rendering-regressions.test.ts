@@ -666,7 +666,7 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
       servers: [],
       query: '',
       selectedIndex: 0,
-      statusNotice: 'Target contains redacted display text — enter the full command/URL before saving',
+      statusNotice: 'A secret in the address is hidden here. To change the address, type all of it.',
       form: {
         name: 'my-mcp',
         scope: 'project',
@@ -678,7 +678,7 @@ describe('TUI modal, input, and rendering regressions (H2, H3, M4-M11, L4-L10)',
       rows: 24,
     });
     const text = layerText(layer);
-    expect(text).toContain('Target contains redacted display text');
+    expect(text).toContain('A secret in the address is hidden here');
     expect(text).toContain('Command / URL');
     expect(text).toContain('tail-end▏');
   });

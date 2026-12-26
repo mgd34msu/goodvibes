@@ -241,7 +241,7 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
         redirectUri: 'http://127.0.0.1:4878/api/mcp/oauth/callback',
       },
     });
-    expect(out).toContain('Started MCP OAuth flow for "github"');
+    expect(out).toContain('Sign in to "github" in your browser');
     expect(out).toContain('https://auth.example.com/authorize?state=st_123');
     expect(out).toContain('st_123');
     expect(err).toBe('');
@@ -383,9 +383,9 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
       errOut: (s) => { err += s; },
       callDaemonRpc,
     })).toBe(0);
-    expect(out).toContain('ok-plug@1.0.0 [active] tier=limited');
-    expect(out).toContain('bad-plug@0.1.0 [quarantined] tier=untrusted (hash mismatch)');
-    expect(out).toContain('err-plug@0.2.0 [error] tier=limited (syntax error)');
+    expect(out).toContain('ok-plug@1.0.0 [runs] tier=limited');
+    expect(out).toContain('bad-plug@0.1.0 [held back] tier=untrusted (hash mismatch)');
+    expect(out).toContain("err-plug@0.2.0 [didn't start] tier=limited (syntax error)");
     expect(err).toBe('');
 
     out = '';

@@ -22,6 +22,7 @@ import {
   listenForPushes,
   markForCommand,
   openFolder,
+  openSafePublic,
   OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
@@ -66,12 +67,14 @@ import { openToChange, putFile, readToChange } from './files-to-change.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, type SessionFiles } from './files-to-read.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
 import { answerForModel, LongAnswer } from './long-answer.ts';
+import { paceProgress } from './mcp/progress.ts';
 import { writeNewFile } from './new-file.ts';
 import { createRepoMapTool } from './repo-map.ts';
 import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
 import type { UndoEntry } from './undo-change.ts';
+import { WebPages } from './web-page.ts';
 
 export {
   assertSafeWorkspaceRoots,
@@ -1186,14 +1189,17 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
-  const fetchTool: CoreToolDefinition<{ url: string; timeoutMs?: number | undefined }> = {
+  const webPages = new WebPages();
+  const fetchTool: CoreToolDefinition<{ url: string; offset?: number | undefined; raw?: boolean | undefined; timeoutMs?: number | undefined }> = {
     name: 'fetch',
     riskClass: 'network',
-    description: 'Fetch text content from a public HTTP/HTTPS URL (SSRF-protected, bounded read, marks session exposed).',
+    description: 'Fetch the text of a page or another text from a public HTTP/HTTPS URL. Long ones come in pieces (SSRF-protected, marks session exposed).',
     inputSchema: z.object({
       url: z.string().url().describe('Public HTTP or HTTPS URL'),
+      offset: z.number().int().nonnegative().optional().describe('Leave out this many characters of the text, to go on with a long one'),
+      raw: z.boolean().optional().describe('Give the HTML of a page as it is, not its text'),
       timeoutMs: z.number().int().positive().max(2_147_483_647).optional()
-        .describe('Give up after this many milliseconds. Without it the request waits for as long as the connection stands or until the user stops it'),
+        .describe('Stop after this many milliseconds with what has come. Without it the request waits for as long as the connection stands or until the user stops it'),
     }),
     describeActivity(input) {
       return { label: `Fetching ${input.url}`, detail: input.url };
@@ -1202,21 +1208,25 @@ export function createBuiltinCoreTools(options?: {
       assertNoUnconsumedSecretRefs(input, 'fetch tool input');
       const limit = input.timeoutMs === undefined ? undefined : AbortSignal.timeout(input.timeoutMs);
       const signal = limit ? AbortSignal.any([ctx.signal, limit]) : ctx.signal;
-      let res: Awaited<ReturnType<typeof fetchSafePublicText>>;
+      const progress = ctx.onProgress && paceProgress(ctx.onProgress);
       try {
-        res = await fetchSafePublicText(input.url, { signal, maxBytes: 128 * 1024, fetchImpl, dnsLookupFn, isOpenEnded: true });
+        return await webPages.show(input, ctx.sessionId, {
+          get: () => openSafePublic(input.url, { signal, fetchImpl, dnsLookupFn, isOpenEnded: true, isPacked: true }),
+          limit,
+          stop: ctx.signal,
+          progress,
+          onRead: (url, text) => {
+            const { origin } = new URL(url);
+            ctx.exposure?.record(ctx.sessionId, 'web', origin);
+            ctx.taintLedger?.recordRead(ctx.sessionId, 'web', origin, text);
+          },
+        });
       } catch (err) {
-        if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No full answer from ${new URL(input.url).origin} within ${(input.timeoutMs ?? 0) / 1000} s.` };
+        if (limit?.aborted && !ctx.signal.aborted) return { ok: false, output: '', error: `No answer from ${new URL(input.url).origin} within ${(input.timeoutMs ?? 0) / 1000} s.` };
         throw err;
+      } finally {
+        progress?.end();
       }
-      const origin = new URL(res.finalUrl).origin;
-      ctx.exposure?.record(ctx.sessionId, 'web', origin);
-      ctx.taintLedger?.recordRead(ctx.sessionId, 'web', origin, res.text);
-      const output = res.truncated ? `${res.text}\n[Response truncated at 128 KB.]` : res.text;
-      if (!res.ok) {
-        return { ok: false, output, error: `HTTP ${res.status}` };
-      }
-      return { ok: true, output, summary: `HTTP ${res.status} (${res.text.length} chars${res.truncated ? ', truncated' : ''})` };
     },
   };
 

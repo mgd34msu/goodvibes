@@ -107,6 +107,7 @@ describe('Daemon storage, migrations, async reads, SSE replay, and online backup
         [14, 'daemon_shared_chats_v14'],
         [15, 'daemon_one_owner_again_v15'],
         [16, 'daemon_channel_texts_tried_v16'],
+        [17, 'daemon_leaving_mcp_servers_v17'],
       ]);
 
       const expectedTables = [

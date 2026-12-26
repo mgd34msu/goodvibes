@@ -342,6 +342,12 @@ const DARWIN_SHORTBSDINFO_COMM_SIZE = 16;
 /** `struct proc_pidcoalitioninfo`: the numbers of the two groups in which launchd starts each job, then three that are not used. */
 const DARWIN_PROC_PIDCOALITIONINFO = 20;
 const DARWIN_COALITIONINFO_SIZE = 40;
+/** For `proc_listpids`: the processes that this one has started. */
+const DARWIN_PROC_PPID_ONLY = 6;
+/** `struct proc_taskinfo` */
+const DARWIN_PROC_PIDTASKINFO = 4;
+const DARWIN_TASKINFO_SIZE = 96;
+const DARWIN_TASKINFO_CSW_OFFSET = 80;
 
 export const DARWIN_SOCKET_FDINFO_SIZE = 792;
 export const DARWIN_SOI_FAMILY_OFFSET = 184;
@@ -488,6 +494,15 @@ export function darwinProcess(pid: number): { readonly name: string; readonly pa
     ...(hasJob ? { job: new DataView(job.buffer).getBigUint64(0, true) } : {}),
   };
 }
+
+/** How often macOS has given a process the processor so far. */
+export function darwinTurns(pid: number): number | undefined {
+  const facts = new Uint8Array(DARWIN_TASKINFO_SIZE);
+  if (loadDarwinLibProc()?.proc_pidinfo(pid, DARWIN_PROC_PIDTASKINFO, 0n, facts, facts.byteLength) !== facts.byteLength) return undefined;
+  return new DataView(facts.buffer).getInt32(DARWIN_TASKINFO_CSW_OFFSET, true);
+}
+
+export const hasStartedOnDarwin = (pid: number): boolean => (loadDarwinLibProc()?.proc_listpids(DARWIN_PROC_PPID_ONLY, pid, new Uint8Array(64), 64) ?? 0) > 0;
 
 /** Goes through what programs of this user have open, of one type. `take` reads each with `flavor` into `info` first. Says whether macOS let it. */
 function eachDarwinFile(currentUid: number, type: number, flavor: number, info: Uint8Array, take: (pid: number, size: number) => void): boolean {

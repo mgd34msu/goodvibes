@@ -1,3 +1,4 @@
+import { cantBeRead } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   pinnedHttpRequestAnyAddress,
@@ -151,11 +152,10 @@ export function whisperLanguage(tag: string | undefined): string | undefined {
   return WHISPER_LANGUAGES.has(language) ? language : undefined;
 }
 
-function assertResolvedCloudApiKey(apiKey: string, label: string): string {
+/** `key` is the name the value is kept under. */
+function assertResolvedCloudApiKey(apiKey: string, key: string): string {
   const trimmed = apiKey.trim();
-  if (!trimmed || /[\r\n\0]/.test(trimmed) || UNRESOLVED_CLOUD_SECRET_REF_RE.test(trimmed)) {
-    throw new Error(`${label} is missing, malformed, or contains an unresolved secret reference`);
-  }
+  if (!trimmed || /[\r\n\0]/.test(trimmed) || UNRESOLVED_CLOUD_SECRET_REF_RE.test(trimmed)) throw new Error(cantBeRead(key));
   return trimmed;
 }
 
@@ -261,7 +261,7 @@ export async function synthesizeElevenLabs(params: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<SpokenSound> {
-  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'ElevenLabs API key');
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'ELEVENLABS_API_KEY');
   const rawVoiceId = params.voiceId?.trim() || '21m00Tcm4TlvDq8ikWAM';
   if (!ELEVENLABS_VOICE_ID_RE.test(rawVoiceId)) {
     throw new Error('Invalid ElevenLabs voiceId: must contain only alphanumeric characters, underscores, or hyphens');
@@ -293,7 +293,7 @@ export async function transcribeDeepgram(params: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly text: string }> {
-  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Deepgram API key');
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'DEEPGRAM_API_KEY');
   const model = encodeURIComponent(params.model ?? 'nova-2');
   const tag = params.language ?? 'en-US';
   const language = twoLetterLanguage(tag);
@@ -330,7 +330,7 @@ export async function synthesizeGoogleCloud(params: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<SpokenSound> {
-  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google Cloud TTS API key');
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'GOOGLE_CLOUD_SPEECH_API_KEY');
   const trimmedVoiceName = params.voiceName?.trim();
   const explicitLanguageCode = params.languageCode?.trim();
   const derivedLanguageCode = trimmedVoiceName
@@ -377,7 +377,7 @@ export async function synthesizeGemini(params: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<SpokenSound> {
-  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google API key');
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'GOOGLE_API_KEY');
   const sound = await askService(GEMINI, apiKey, params, {
     url: 'https://generativelanguage.googleapis.com/v1beta/interactions',
     headers: { 'x-goog-api-key': apiKey, 'content-type': 'application/json' },
@@ -408,7 +408,7 @@ export async function transcribeGoogleCloud(params: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly text: string }> {
-  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Google Cloud STT API key');
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'GOOGLE_CLOUD_SPEECH_API_KEY');
   const cleanB64 = validateStrictBase64Audio(params.audioBase64, 'Google Cloud STT');
   const safeMimeType = params.mimeType !== undefined ? sanitizeVoiceAudioMimeType(params.mimeType) : undefined;
   if (isMp4(safeMimeType)) throw unreadable(GOOGLE, safeMimeType);
@@ -451,7 +451,7 @@ export async function synthesizeAzureSpeech(params: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<SpokenSound> {
-  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Azure Speech API key');
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'AZURE_SPEECH_KEY');
   const region = params.region.trim().toLowerCase();
   if (!/^[a-z0-9-]{2,32}$/.test(region)) throw new Error('Invalid Azure Speech region');
   const voice = params.voiceName?.trim() || 'en-US-JennyNeural';
@@ -482,7 +482,7 @@ export async function transcribeAzureSpeech(params: {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly text: string }> {
-  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'Azure Speech API key');
+  const apiKey = assertResolvedCloudApiKey(params.apiKey, 'AZURE_SPEECH_KEY');
   const region = params.region.trim().toLowerCase();
   if (!/^[a-z0-9-]{2,32}$/.test(region)) throw new Error('Invalid Azure Speech region');
   const lang = encodeURIComponent(params.language ?? 'en-US');

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { folderOfGitFolder } from '@goodvibes/sandbox';
+import { folderOfGitFolder, isGitDir } from '@goodvibes/sandbox';
 import { listAllGit, nameText, textName } from './file-names.ts';
 import type { VcsContainmentOptions } from './index.ts';
 import { gitDirsBelow } from './submodules.ts';
@@ -29,7 +29,7 @@ function repositoryAt(folder: string): Repository | undefined {
     const pointer = join(top, '.git');
     try {
       const gitDir = statSync(pointer).isDirectory() ? pointer : resolve(top, /^gitdir: (.+)$/m.exec(readFileSync(pointer, 'utf8'))?.[1] ?? '');
-      if (existsSync(join(gitDir, 'HEAD'))) {
+      if (isGitDir(gitDir)) {
         const common = join(gitDir, 'commondir');
         return { folder: top, gitDir, commonDir: existsSync(common) ? resolve(gitDir, readFileSync(common, 'utf8').trim()) : gitDir };
       }

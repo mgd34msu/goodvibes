@@ -265,13 +265,13 @@ export class StepUpService {
       return {
         admitted: false,
         activeCredentials: 0,
-        reason: 'Add a passkey first. Without one, nothing could be changed from elsewhere any more.',
+        reason: 'Add a passkey first. Without one, nothing could be changed from your other devices any more.',
       };
     }
     return {
       admitted: true,
       activeCredentials: activeOwnerCreds,
-      reason: enable ? 'What is changed from elsewhere needs a passkey now.' : 'What is changed from elsewhere needs no passkey any more.',
+      reason: enable ? 'What you change from your other devices needs a passkey now.' : 'What you change from your other devices needs no passkey any more.',
     };
   }
 
@@ -585,7 +585,7 @@ export class StepUpService {
         ).get()?.c ?? 0;
         if (activeOwnerCount <= 1) {
           throw new Error(
-            'This is your last active passkey, and what is changed from elsewhere needs one. Add another, or switch that off first.',
+            'This is your last active passkey, and what you change from your other devices needs one. Add another, or switch that off first.',
           );
         }
       }

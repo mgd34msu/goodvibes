@@ -432,10 +432,9 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         const hit = clickedOn(frame, ev);
         if (hit) {
           if (hit.id === 'escape') {
-            if (tui.activeWorkspaceModal?.kind === 'theme') {
-              actions.setThemeId(tui.activeWorkspaceModal.originalThemeId);
-            }
-            actions.closeModal(null);
+            // One step back, as the key does: a form asks before it drops what was typed.
+            if (tui.activeWorkspaceModal) handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'escape' }, 'back');
+            else actions.closeModal(null);
           } else if (hit.id.startsWith('picker:') && tui.modal.kind === 'picker') {
             const idx = Number.parseInt(hit.id.slice('picker:'.length), 10);
             const filtered = filterPickerItems(tui.modal.items, tui.modal.query);

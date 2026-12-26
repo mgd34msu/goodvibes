@@ -52,6 +52,7 @@ export { bytesMoved, Progress, STUCK_AFTER_MS } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { freeSpaceIn, isDiskFull, liesInMemory, sizeText } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
+export { fillMessageIndex, giveMessageIndexUp, keepMessageIndex, renewMessageIndex, UNINDEXED_ROWS } from './message-index.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,

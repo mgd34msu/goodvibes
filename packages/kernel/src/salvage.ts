@@ -19,6 +19,8 @@ import { join, resolve } from 'node:path';
 import {
   chmodPrivateFile,
   ensurePrivateDir,
+  giveMessageIndexUp,
+  renewMessageIndex,
   runStatements,
   syncDirectoryBestEffort,
   verifyHomeCustody,
@@ -726,64 +728,13 @@ function enforceGoodVibesDurabilityInvariants(
   const rebuiltFtsTables: string[] = [];
   if (tableExists(targetDb, 'messages')) {
     try {
-      ensureFts5VirtualTable(
-        targetDb,
-        'messages_fts',
-        "content, session_id UNINDEXED, message_id UNINDEXED, tokenize='unicode61'",
-        sourceFtsDdlByName,
-      );
-      runStatements(targetDb, `
-        DROP TRIGGER IF EXISTS trg_messages_fts_ai;
-        DROP TRIGGER IF EXISTS trg_messages_fts_au;
-        DROP TRIGGER IF EXISTS trg_messages_fts_au_reset;
-        DROP TRIGGER IF EXISTS trg_messages_fts_ad;
-        CREATE TRIGGER trg_messages_fts_ai
-        AFTER INSERT ON messages
-        WHEN new.delivery_state != 'streaming'
-        BEGIN
-          INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
-          VALUES (new.rowid, new.content, new.session_id, new.id);
-        END;
-        CREATE TRIGGER trg_messages_fts_au
-        AFTER UPDATE OF content, delivery_state ON messages
-        WHEN new.delivery_state != 'streaming'
-        BEGIN
-          DELETE FROM messages_fts WHERE rowid = old.rowid;
-          INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
-          VALUES (new.rowid, new.content, new.session_id, new.id);
-        END;
-        CREATE TRIGGER trg_messages_fts_au_reset
-        AFTER UPDATE OF delivery_state ON messages
-        WHEN old.delivery_state != 'streaming' AND new.delivery_state = 'streaming'
-        BEGIN
-          DELETE FROM messages_fts WHERE rowid = old.rowid;
-        END;
-        CREATE TRIGGER trg_messages_fts_ad AFTER DELETE ON messages BEGIN
-          DELETE FROM messages_fts WHERE rowid = old.rowid;
-        END;
-        DELETE FROM messages_fts;
-        INSERT INTO messages_fts(rowid, content, session_id, message_id)
-        SELECT rowid, content, session_id, id
-        FROM messages
-        WHERE delivery_state != 'streaming';
-      `);
-      if (tableExists(targetDb, 'runtime_meta')) {
-        targetDb.query(`
-          INSERT INTO runtime_meta (key, value_int, updated_at)
-          VALUES ('messages_fts_backfilled', 1, ?)
-          ON CONFLICT(key) DO UPDATE SET
-            value_int = 1,
-            updated_at = excluded.updated_at
-        `).run(now);
-      }
+      renewMessageIndex(targetDb);
       rebuiltFtsTables.push('messages_fts');
     } catch (err) {
-      if (tableExists(targetDb, 'runtime_meta')) {
-        try {
-          targetDb.query("DELETE FROM runtime_meta WHERE key = 'messages_fts_backfilled'").run();
-        } catch {
-          // ignore secondary cleanup error
-        }
+      try {
+        giveMessageIndexUp(targetDb);
+      } catch {
+        // ignore secondary cleanup error
       }
       warnings.push(`Failed to rebuild messages_fts (${err instanceof Error ? err.message : String(err)}).`);
     }

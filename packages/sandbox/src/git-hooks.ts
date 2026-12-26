@@ -152,7 +152,7 @@ function commandInSandbox(
 }
 
 /** What the safety flags and the environment of Git runs would otherwise hand down to the Git runs of a hook. */
-const NOT_FOR_HOOKS = 'GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_NOSYSTEM GIT_ALLOW_PROTOCOL GIT_NO_LAZY_FETCH GIT_ASKPASS GIT_PAGER LANGUAGE';
+const NOT_FOR_HOOKS = 'GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_NOSYSTEM GIT_ALLOW_PROTOCOL GIT_NO_LAZY_FETCH GIT_ASKPASS GIT_PAGER GIT_COMMITTER_DATE LANGUAGE';
 
 /** Of a longer output the end is shown, where a program says what went wrong. */
 const MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -177,10 +177,116 @@ export interface CommitHookEnd {
 }
 
 /**
+ * The hooks around a commit that is being made. How they go on stands in the files of their folder, so it can also be
+ * followed when the service that began the commit has ended.
+ */
+export class HooksUnderWay {
+  protected isOver = false;
+
+  constructor(
+    /** Git looks for the hooks in here. */
+    public folder: string,
+    private readonly programs: readonly CommitHookProgram[],
+    /** Git, or the sandbox around it. */
+    protected pid?: number | undefined,
+  ) {}
+
+  /** Never through a link: what runs in the sandbox may be able to put one there. */
+  private write(entry: string, text: string): void {
+    try {
+      writeFileSync(join(this.folder, entry), text, { flag: 'wx' });
+    } catch {
+      // It is there already.
+    }
+  }
+
+  private note(entry: string): string | null {
+    try {
+      return readTextFileNoFollowSync(join(this.folder, entry), { maxBytes: 256 }).trim();
+    } catch {
+      return null;
+    }
+  }
+
+  /** The hook that runs at the moment. */
+  running(): CommitHookProgram | null {
+    return this.programs[Number(this.note('running')?.split(' ')[2])] ?? null;
+  }
+
+  /** The hooks that ran, with their exit codes. */
+  ended(): CommitHookEnd[] {
+    return this.programs.flatMap((program, i) => {
+      const code = this.note(`${i}.code`);
+      return code ? [{ program, code: Number(code), output: this.output(i) }] : [];
+    });
+  }
+
+  private output(i: number): string {
+    let fd: number | undefined;
+    try {
+      fd = openSync(join(this.folder, `${i}.out`), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const file = fstatSync(fd);
+      if (!file.isFile()) return '';
+      const from = Math.max(0, file.size - MAX_OUTPUT_BYTES);
+      const bytes = Buffer.alloc(file.size - from);
+      const raw = bytes.toString('utf8', 0, readSync(fd, bytes, 0, bytes.length, from));
+      // Without colours, and of a line that was written over and over only the last state.
+      const text = Bun.stripANSI(raw).replace(/\r+\n/g, '\n').replace(/^.*\r/gm, '').trimEnd();
+      return from > 0 ? `(The first ${Math.ceil(from / 1024)} KB are left out.)\n${text.slice(text.indexOf('\n') + 1)}` : text;
+    } catch {
+      return '';
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+
+  /**
+   * Ends the hook the way Ctrl+C does, so that it can put back what it has moved aside, or at once with `force`. Git goes
+   * on and finds that the hook has failed. No further hook starts.
+   */
+  stop(force: boolean): void {
+    if (this.isOver) return;
+    this.write('stop', '');
+    if (this.pid === undefined) return;
+    const all = listProcesses();
+    const below = (some: readonly SeenProcess[]): SeenProcess[] => some.flatMap((one) => all.filter((other) => other.parent === one.pid));
+    /** The nearest ones that fit, from the process the commit was started with on down. */
+    const nearest = (fits: (one: SeenProcess) => boolean): SeenProcess[] => {
+      let level = all.filter((one) => one.pid === this.pid);
+      while (level.length > 0 && !level.some(fits)) level = below(level);
+      return level.filter(fits);
+    };
+    const [script, name] = this.note('running')?.split(' ') ?? [];
+    if (!name) {
+      // No further hook starts. If Git itself takes its time, it can still be ended, and removes its locks then.
+      if (force) signal(nearest((one) => one.name === 'git'), 'SIGTERM');
+      return;
+    }
+    // In a sandbox the script knows itself by another number. The system names it after its file, cut to 15 letters.
+    let level = nearest((one) => one.pid === Number(script) || one.name === name.slice(0, 15));
+    const hook: SeenProcess[] = [];
+    while (level.length > 0) {
+      level = below(level);
+      hook.push(...level);
+    }
+    // The sandbox itself would take everything in it along at once.
+    const meant = force ? hook : hook.filter((one) => one.name !== 'bwrap');
+    if (meant.length > 0) signal(meant, force ? 'SIGKILL' : 'SIGINT');
+    // It is about to start, or has just ended.
+    else unrefTimer(setTimeout(() => this.stop(force), 50));
+  }
+
+  /** Once Git has ended. */
+  finish(): void {
+    this.isOver = true;
+  }
+}
+
+/**
  * Lets Git run the hooks around one commit, each of them in the sandbox like a command of an agent. For that Git gets a
  * folder with a script for every hook, which runs the commands from the settings and then the file, as Git does.
  */
-export class CommitHookRun {
+export class CommitHookRun extends HooksUnderWay {
   /** For Git, behind the safety flags. */
   readonly flags: readonly string[];
   /** What the sandbox has to show when Git as a whole runs in it. */
@@ -188,12 +294,8 @@ export class CommitHookRun {
   readonly readable: readonly string[];
   /** What the hooks of this commit see as `/tmp`, as for a session. With it they see all that an agent's commands see. */
   readonly sessionFolder: string;
-  private readonly programs: readonly CommitHookProgram[];
-  private readonly folder: string;
   private readonly releases: NonNullable<WrappedCommand['release']>[] = [];
   private readonly keepFor: NonNullable<WrappedCommand['keepFor']>[] = [];
-  private pid: number | undefined;
-  private isOver = false;
 
   static async prepare(input: CommitHookInput): Promise<CommitHookRun> {
     return new CommitHookRun(input, await PrivateFolder.make('commit-hooks'));
@@ -201,8 +303,7 @@ export class CommitHookRun {
 
   private constructor(input: CommitHookInput, private readonly ownFolder: PrivateFolder) {
     const { hooks, worktree, gitDir, gitFolder, contained } = input;
-    this.programs = hooks.programs;
-    this.folder = ownFolder.path;
+    super(ownFolder.path, hooks.programs);
     try {
       if (contained) this.folder = ownFolder.makeElsewhere(join(gitDir, `gv-hooks-${randomUUID()}`));
       this.sessionFolder = ownFolder.makeSessionFolder();
@@ -301,94 +402,8 @@ rm -f ${at('running')}
     for (const keepFor of this.keepFor) keepFor(pid);
   }
 
-  /** Never through a link: what runs in the sandbox may be able to put one there. */
-  private write(entry: string, text: string): void {
-    try {
-      writeFileSync(join(this.folder, entry), text, { flag: 'wx' });
-    } catch {
-      // It is there already.
-    }
-  }
-
-  private note(entry: string): string | null {
-    try {
-      return readTextFileNoFollowSync(join(this.folder, entry), { maxBytes: 256 }).trim();
-    } catch {
-      return null;
-    }
-  }
-
-  /** The hook that runs at the moment. */
-  running(): CommitHookProgram | null {
-    return this.programs[Number(this.note('running')?.split(' ')[2])] ?? null;
-  }
-
-  /** The hooks that ran, with their exit codes. */
-  ended(): CommitHookEnd[] {
-    return this.programs.flatMap((program, i) => {
-      const code = this.note(`${i}.code`);
-      return code ? [{ program, code: Number(code), output: this.output(i) }] : [];
-    });
-  }
-
-  private output(i: number): string {
-    let fd: number | undefined;
-    try {
-      fd = openSync(join(this.folder, `${i}.out`), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const file = fstatSync(fd);
-      if (!file.isFile()) return '';
-      const from = Math.max(0, file.size - MAX_OUTPUT_BYTES);
-      const bytes = Buffer.alloc(file.size - from);
-      const raw = bytes.toString('utf8', 0, readSync(fd, bytes, 0, bytes.length, from));
-      // Without colours, and of a line that was written over and over only the last state.
-      const text = Bun.stripANSI(raw).replace(/\r+\n/g, '\n').replace(/^.*\r/gm, '').trimEnd();
-      return from > 0 ? `(The first ${Math.ceil(from / 1024)} KB are left out.)\n${text.slice(text.indexOf('\n') + 1)}` : text;
-    } catch {
-      return '';
-    } finally {
-      if (fd !== undefined) closeSync(fd);
-    }
-  }
-
-  /**
-   * Ends the hook the way Ctrl+C does, so that it can put back what it has moved aside, or at once with `force`. Git goes
-   * on and finds that the hook has failed. No further hook starts.
-   */
-  stop(force: boolean): void {
-    if (this.isOver) return;
-    this.write('stop', '');
-    if (this.pid === undefined) return;
-    const all = listProcesses();
-    const below = (some: readonly SeenProcess[]): SeenProcess[] => some.flatMap((one) => all.filter((other) => other.parent === one.pid));
-    /** The nearest ones that fit, from the process the commit was started with on down. */
-    const nearest = (fits: (one: SeenProcess) => boolean): SeenProcess[] => {
-      let level = all.filter((one) => one.pid === this.pid);
-      while (level.length > 0 && !level.some(fits)) level = below(level);
-      return level.filter(fits);
-    };
-    const [script, name] = this.note('running')?.split(' ') ?? [];
-    if (!name) {
-      // No further hook starts. If Git itself takes its time, it can still be ended, and removes its locks then.
-      if (force) signal(nearest((one) => one.name === 'git'), 'SIGTERM');
-      return;
-    }
-    // In a sandbox the script knows itself by another number. The system names it after its file, cut to 15 letters.
-    let level = nearest((one) => one.pid === Number(script) || one.name === name.slice(0, 15));
-    const hook: SeenProcess[] = [];
-    while (level.length > 0) {
-      level = below(level);
-      hook.push(...level);
-    }
-    // The sandbox itself would take everything in it along at once.
-    const meant = force ? hook : hook.filter((one) => one.name !== 'bwrap');
-    if (meant.length > 0) signal(meant, force ? 'SIGKILL' : 'SIGINT');
-    // It is about to start, or has just ended.
-    else unrefTimer(setTimeout(() => this.stop(force), 50));
-  }
-
-  /** Once Git has ended. */
-  finish(): void {
-    this.isOver = true;
+  override finish(): void {
+    super.finish();
     for (const note of this.releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
     this.ownFolder.remove();
   }

@@ -53,6 +53,8 @@ export interface GoodVibesRpcCallOptions {
    * breaks before the answer is in, the call goes out again by itself as soon as there is a connection.
    */
   readonly idempotencyKey?: string | undefined;
+  /** The same for a call that needs no key, because making it twice changes nothing. */
+  readonly isRepeatable?: boolean | undefined;
   /** Ends the call after this time. Without it a call lasts as long as the service works on it. */
   readonly timeoutMs?: number | undefined;
   readonly stepUpAssertion?: unknown;

@@ -1,30 +1,21 @@
 import { Database } from 'bun:sqlite';
 import { closeSync, constants, copyFileSync, existsSync, fsyncSync, linkSync, openSync, readdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import {
-  CLAUDE_COST_MIGRATIONS,
-  CLAUDE_COST_MIGRATIONS_NAMESPACE,
-  CORE_MIGRATIONS,
-  getSchemaVersion,
-  onSchemaMigrated,
-  runSchemaMigrations,
-  type RunSchemaMigrationsOptions,
-  type SchemaMigrated,
-  type SchemaMigrationSpec,
-} from '@goodvibes/kernel';
+import { onSchemaMigrated, runSchemaMigrations, type SchemaMigrated } from '@goodvibes/kernel';
 import { syncDirectoryBestEffort } from '@goodvibes/sandbox';
-import { DAEMON_MIGRATIONS, DAEMON_MIGRATIONS_NAMESPACE } from './daemon-migrations.ts';
+import { NOT_TAKEN_OVER_TABLE } from '@goodvibes/secrets';
+import type { KnownDatabase } from './known-databases.ts';
 
 /*
- * What happens to the database when a newer version of GoodVibes has changed it and the version before comes back.
+ * What happens to a database when a newer version of GoodVibes has changed it and the version before comes back.
  * The database from before the update is put in place again, with everything in it that was done since, as far as it
  * has a place for it. When that is not all, the database of the newer version is kept beside it, with a list of what
  * is still only there. Every later start takes over from it what has got a place by then, and removes the file once
- * nothing is left.
+ * nothing is left. Where there is no database from before the update, an empty one takes its place.
  */
 
 /** In the kept database: what is only there. One entry for each row. */
-const LEFT = 'goodvibes_not_taken_over';
+const LEFT = NOT_TAKEN_OVER_TABLE;
 /**
  * `new`: the whole row, of a table the older version does not have. `added`: the whole row, which the older version did
  * not take. `changed`: these columns of it. `gone`: the updates of the newer version make this row, and it was deleted
@@ -38,8 +29,11 @@ const SIDECARS = ['-wal', '-shm', '-journal'] as const;
 const UNFINISHED = '.going-back';
 /** A copy that is not whole yet. */
 const UNFINISHED_COPY = `${UNFINISHED}-copy`;
+/** An empty one, where there is none from before the update. */
+const UNFINISHED_NEW = `${UNFINISHED}-new`;
 
 export interface PutBack {
+  readonly path: string;
   /** Not when the version before can read the one in place. */
   readonly isPutBack: boolean;
   /** The database of the newer version, when it holds something that the older one has no place for. */
@@ -52,6 +46,8 @@ interface Table {
   /** Each column, and in SQL what it holds in a row that says nothing about it. */
   readonly columns: ReadonlyMap<string, string>;
   readonly key: readonly string[];
+  /** The columns of the key that can hold bytes, which JSON cannot. */
+  readonly bytes: ReadonlySet<string>;
   /** SQLite numbers the rows itself: the same number can stand for something else in another database. */
   readonly isNumbered: boolean;
   readonly order: string;
@@ -63,9 +59,13 @@ const column = (row: string, raw: string): string => `${row}.${name(raw)}`;
 const list = (row: string, columns: readonly string[]): string => columns.map((c) => column(row, c)).join(', ');
 const same = (a: string, b: string, columns: readonly string[]): string =>
   columns.map((c) => `${column(a, c)} IS ${column(b, c)}`).join(' AND ') || '1';
-const keyOf = (row: string, key: readonly string[]): string => `json_array(${list(row, key)})`;
-const hasKey = (row: string, key: readonly string[], json: string): string =>
-  key.map((c, i) => `${column(row, c)} IS json_extract(${json}, '$[${i}]')`).join(' AND ');
+const keyOf = (row: string, { key, bytes }: Table): string => `json_array(${key.map((c) => {
+  const value = column(row, c);
+  return bytes.has(c) ? `CASE typeof(${value}) WHEN 'blob' THEN 'blob:' || hex(${value}) ELSE ${value} END` : value;
+}).join(', ')})`;
+const hasKey = (row: string, table: Table, json: string): string => table.bytes.size > 0
+  ? `${json} = ${keyOf(row, table)}`
+  : table.key.map((c, i) => `${column(row, c)} IS json_extract(${json}, '$[${i}]')`).join(' AND ');
 /** The names of the columns for which a condition holds, as JSON. */
 const those = (conditions: readonly (readonly [string, string])[]): string => conditions.length === 0
   ? "'[]'"
@@ -105,6 +105,7 @@ function tablesOf(db: Database, schema: string): Map<string, Table> {
         ...columns.map((c) => [c.name, c.dflt_value === null ? 'NULL' : `(${c.dflt_value})`] as const),
       ]),
       key: key.length === 0 ? ['rowid'] : key.map((c) => c.name),
+      bytes: new Set(key.filter(({ type }) => type === '' || /blob/i.test(type)).map((c) => c.name)),
       isNumbered,
       order: wr === 0 ? 'rowid' : key[0]!.name,
     });
@@ -148,10 +149,10 @@ function takeOverTable(db: Database, table: string, from: Table, to: Table | und
 
   if (!hasPlace) {
     const values = [...from.columns.keys()].filter((c) => !key.includes(c));
-    change(db, `INSERT INTO ${listed} SELECT ${text(table)}, ${keyOf('n', from.key)}, CASE WHEN ${isAdded} THEN '${to ? 'added' : 'new'}' ELSE 'changed' END,
+    change(db, `INSERT INTO ${listed} SELECT ${text(table)}, ${keyOf('n', from)}, CASE WHEN ${isAdded} THEN '${to ? 'added' : 'new'}' ELSE 'changed' END,
       CASE WHEN ${isAdded} THEN '[]' ELSE ${those(values.map((c) => [c, isChanged(c)]))} END FROM ${joined} WHERE ${addedOrChanged(values)}`);
     if (before && !to) {
-      change(db, `INSERT INTO ${listed} SELECT ${text(table)}, ${keyOf('b', from.key)}, 'gone', '[]' FROM ${base} AS b
+      change(db, `INSERT INTO ${listed} SELECT ${text(table)}, ${keyOf('b', from)}, 'gone', '[]' FROM ${base} AS b
         WHERE NOT EXISTS (SELECT 1 FROM ${newer} AS n WHERE ${same('n', 'b', key)})`);
     }
     return;
@@ -172,16 +173,19 @@ function takeOverTable(db: Database, table: string, from: Table, to: Table | und
   // What the older structure does not take, and the columns it does not have.
   const more = [...from.columns].filter(([c]) => !to.columns.has(c));
   const holdsMore = more.map(([c, unsaid]): readonly [string, string] => {
-    const isSaid = `${column('n', c)} IS NOT ${unsaid}`;
-    return [c, before?.columns.has(c) ? `CASE WHEN ${isAdded} THEN ${isSaid} ELSE ${column('n', c)} IS NOT ${column('b', c)} END` : isSaid];
+    if (!before?.columns.has(c)) return [c, '1'];
+    // Where the update filled in the rows that were there, it would do that to a new one as well the next time.
+    const isLeftEmpty = rowsOf(db, `SELECT 1 FROM ${base} LIMIT 1`).length > 0
+      && rowsOf(db, `SELECT 1 FROM ${base} AS b WHERE ${column('b', c)} IS NOT ${unsaid} LIMIT 1`).length === 0;
+    return [c, `CASE WHEN ${isAdded} THEN ${isLeftEmpty ? `${column('n', c)} IS NOT ${unsaid}` : '1'} ELSE ${column('n', c)} IS NOT ${column('b', c)} END`];
   });
   const isTaken = [`${same('t', 'n', key)}`, ...values.map((c) => `(NOT ${isChanged(c)} OR ${column('t', c)} IS ${column('n', c)})`)].join(' AND ');
-  change(db, `INSERT INTO ${listed} SELECT ${text(table)}, ${keyOf('n', from.key)}, CASE WHEN ${isHere} THEN 'changed' ELSE 'added' END,
+  change(db, `INSERT INTO ${listed} SELECT ${text(table)}, ${keyOf('n', from)}, CASE WHEN ${isHere} THEN 'changed' ELSE 'added' END,
     CASE WHEN ${isHere} THEN ${those([...values.map((c) => [c, isChanged(c)] as const), ...holdsMore])} ELSE '[]' END
     FROM ${joined} WHERE ${addedOrChanged(values)} AND NOT EXISTS (SELECT 1 FROM ${main} AS t WHERE ${isTaken})`);
   if (more.length > 0) {
     change(db, `INSERT OR IGNORE INTO ${listed} SELECT ${text(table)}, key, 'changed', columns
-      FROM (SELECT ${keyOf('n', from.key)} AS key, ${those(holdsMore)} AS columns FROM ${joined}) WHERE columns <> '[]'`);
+      FROM (SELECT ${keyOf('n', from)} AS key, ${those(holdsMore)} AS columns FROM ${joined}) WHERE columns <> '[]'`);
   }
 }
 
@@ -198,7 +202,7 @@ function removeOrphans(db: Database, main: ReadonlyMap<string, Table>, base: Rea
       const isOne = `${refers('t', reference)} AND NOT EXISTS (SELECT 1 FROM main.${parent} AS p WHERE ${refersTo('t', reference, 'p')}) AND NOT (${wasOne})`;
       const from = newer.get(table);
       if (from && key.every((c) => from.columns.has(c))) {
-        change(db, `INSERT OR REPLACE INTO newer.${LEFT} SELECT ${text(table)}, ${keyOf('n', from.key)}, 'added', '[]'
+        change(db, `INSERT OR REPLACE INTO newer.${LEFT} SELECT ${text(table)}, ${keyOf('n', from)}, 'added', '[]'
           FROM main.${name(table)} AS t JOIN newer.${name(table)} AS n ON ${same('n', 't', key)} WHERE ${isOne}`);
       }
       found += change(db, `DELETE FROM main.${name(table)} AS t WHERE ${isOne}`);
@@ -237,27 +241,11 @@ function takeOverChanges(olderPath: string, basePath: string, newerPath: string)
   }
 }
 
-/** The updates that GoodVibes itself makes to a database. The modules make theirs when they start. */
-const OWN_UPDATES = [
-  [CORE_MIGRATIONS, 'core', undefined],
-  [CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE, undefined],
-  [DAEMON_MIGRATIONS, DAEMON_MIGRATIONS_NAMESPACE, { allowBaselineChecksumAdoption: true }],
-] as const;
-
-function hasOwnUpdates(path: string): boolean {
+/** Whether the one at `path` is laid out as this version does it. */
+function compareStructure({ structureOf }: KnownDatabase, path: string): ReturnType<KnownDatabase['structureOf']> {
   const db = new Database(path);
   try {
-    return OWN_UPDATES.every(([updates, namespace]) => getSchemaVersion(db, namespace) === updates.at(-1)?.version);
-  } finally {
-    db.close();
-  }
-}
-
-function update(path: string, updates: readonly SchemaMigrationSpec[], namespace: string, options: RunSchemaMigrationsOptions | undefined): void {
-  const db = new Database(path);
-  try {
-    db.exec('PRAGMA foreign_keys = ON;');
-    runSchemaMigrations(db, namespace, updates, options);
+    return structureOf(db);
   } finally {
     db.close();
   }
@@ -267,20 +255,20 @@ function update(path: string, updates: readonly SchemaMigrationSpec[], namespace
  * The older database with the updates of this version is what the newer one is compared with, so that nothing the
  * updates did is taken for something that was done since.
  */
-function copyWithUpdates(backupPath: string, copyPath: string): void {
+function copyWithUpdates({ open }: KnownDatabase, backupPath: string, copyPath: string): void {
   copyFileSync(backupPath, copyPath, constants.COPYFILE_FICLONE);
-  for (const [updates, namespace, options] of OWN_UPDATES) update(copyPath, updates, namespace, options);
+  open(copyPath).close();
 }
 
 /** That copy, when a module has updated its part too. It goes when the backup goes. */
 const withUpdatesOfModules = (backupPath: string): string => `${backupPath}.updated`;
 
-function toCompareWith(backupPath: string, copyPath: string): string {
+function toCompareWith(database: KnownDatabase, backupPath: string, copyPath: string): string {
   const updated = withUpdatesOfModules(backupPath);
   if (existsSync(updated)) return updated;
   try {
-    if (hasOwnUpdates(backupPath)) return backupPath;
-    copyWithUpdates(backupPath, copyPath);
+    if (compareStructure(database, backupPath) === 'same') return backupPath;
+    copyWithUpdates(database, backupPath, copyPath);
     return copyPath;
   } catch {
     // They did not run on the one in place either, then.
@@ -323,11 +311,14 @@ function flush(path: string): void {
 /** `4.5.0 (1a2b3c4)` becomes `goodvibes.db.from-4.5.0-1a2b3c4`. */
 const keptName = (dbPath: string, version: string): string => `${dbPath}.from-${version.match(/[\w.-]+/g)?.join('-') ?? ''}`;
 
-/** The newest update each part of GoodVibes has made to a database; `undefined` when it cannot be read. */
+/** The updates a database has had, by its own number or by its list of them; `undefined` when that cannot be read. */
 function structureOf(path: string): string | undefined {
   const db = new Database(path);
   try {
-    return JSON.stringify(db.query('SELECT namespace, MAX(version) FROM schema_migrations GROUP BY namespace ORDER BY namespace').values());
+    const number = rowsOf<{ user_version: number }>(db, 'PRAGMA user_version')[0]!.user_version;
+    const hasList = rowsOf(db, "SELECT 1 FROM sqlite_schema WHERE name = 'schema_migrations'").length > 0;
+    const updates = hasList ? rowsOf(db, 'SELECT namespace, MAX(version) FROM schema_migrations GROUP BY namespace ORDER BY namespace') : [];
+    return hasList || number > 0 ? JSON.stringify([number, updates]) : undefined;
   } catch {
     return undefined;
   } finally {
@@ -340,24 +331,58 @@ function structureOf(path: string): string | undefined {
  * Nothing may have it open. A power cut at any moment leaves the one or the other in place, whole, and the backup: it
  * can be done again from the beginning.
  */
-export function putDatabaseBack(dbPath: string, backupPath: string, version: string, since: number): PutBack {
-  cleanUpCutOff(dbPath);
+export function putDatabaseBack(database: KnownDatabase, backupPath: string, version: string, since: number): PutBack {
+  const { path } = database;
+  cleanUpCutOff(path);
   const structure = structureOf(backupPath);
-  if (structure !== undefined && structure === structureOf(dbPath)) {
+  if (structure !== undefined && structure === structureOf(path)) {
     // The version before can read the one in place, or it has been put back already.
-    return { isPutBack: false, keptFile: keptDatabaseSince(dbPath, version, since) };
+    return { path, isPutBack: false, keptFile: keptDatabaseSince(path, version, since) };
   }
+  return exchange(database, backupPath, version);
+}
+
+/**
+ * For a database that a later version has left and this one cannot read, before it is opened: an empty one takes its
+ * place, and gets what it has a place for. What is kept from versions that were undone is taken over then as well.
+ */
+export function makeReadable(database: KnownDatabase, laterVersion: string): PutBack | undefined {
+  const { path } = database;
+  cleanUpCutOff(path);
+  if (!existsSync(path)) return undefined;
+  let done: PutBack | undefined;
+  if (compareStructure(database, path) === 'newer') {
+    const empty = `${path}${UNFINISHED_NEW}`;
+    database.open(empty).close();
+    intoOneFile(empty);
+    done = exchange(database, empty, laterVersion);
+  }
+  const kept = new KeptDatabases(database);
+  if (kept.hasAny()) {
+    const db = database.open(path);
+    try {
+      kept.takeOver(db);
+    } finally {
+      db.close();
+    }
+  }
+  return done;
+}
+
+/** Puts a copy of `basePath` in place of the database, with what the one in place has more than that. */
+function exchange(database: KnownDatabase, basePath: string, version: string): PutBack {
+  const { path: dbPath } = database;
   const [older, copy] = [`${dbPath}${UNFINISHED}`, `${dbPath}${UNFINISHED_COPY}`];
   let problem: string | undefined;
   let isSomethingLeft = true;
   try {
     intoOneFile(dbPath);
-    copyFileSync(backupPath, older, constants.COPYFILE_FICLONE);
-    isSomethingLeft = takeOverChanges(older, toCompareWith(backupPath, copy), dbPath);
+    copyFileSync(basePath, older, constants.COPYFILE_FICLONE);
+    isSomethingLeft = takeOverChanges(older, toCompareWith(database, basePath, copy), dbPath);
   } catch (err) {
     problem = err instanceof Error ? err.message : String(err);
     remove(older);
-    copyFileSync(backupPath, older, constants.COPYFILE_FICLONE);
+    copyFileSync(basePath, older, constants.COPYFILE_FICLONE);
   }
   removeUnfinished(dbPath, older);
   flush(older);
@@ -383,7 +408,7 @@ export function putDatabaseBack(dbPath: string, backupPath: string, version: str
   syncDirectoryBestEffort(dirname(dbPath));
   renameSync(older, dbPath);
   syncDirectoryBestEffort(dirname(dbPath));
-  return { isPutBack: true, keptFile, problem };
+  return { path: dbPath, isPutBack: true, keptFile, problem };
 }
 
 function filesThatBeginWith(path: string): string[] {
@@ -418,11 +443,15 @@ export function keptDatabaseSince(dbPath: string, version: string, since: number
 }
 
 /** For the message that the version before is back. */
-export function whatIsKept({ keptFile, problem }: PutBack, version: string): string {
-  if (problem) return `What was done since the update could not be taken over (${problem}). All of it is in ${keptFile}.`;
-  return keptFile
-    ? `What was done since the update is still there, except for what ${version} has no place for: that is in ${keptFile}, and the next version that works takes it over.`
-    : 'What was done since the update is still there.';
+export function whatIsKept(databases: readonly PutBack[], version: string): string {
+  const failed = databases.filter(({ problem }) => problem !== undefined)
+    .map(({ path, keptFile, problem }) => `What ${basename(path)} got since the update could not be taken over (${problem}). All of it is in ${keptFile}.`);
+  const files = databases.flatMap(({ keptFile, problem }) => (keptFile && problem === undefined ? [keptFile] : []));
+  if (files.length === 0) return failed.join(' ') || 'What was done since the update is still there.';
+  const kept = `${files.length === 1 ? files[0] : `${files.slice(0, -1).join(', ')} and ${files.at(-1)}`}, and the next version that works takes it over.`;
+  return failed.length > 0
+    ? `${failed.join(' ')} What ${version} has no place for is in ${kept}`
+    : `What was done since the update is still there, except for what ${version} has no place for: that is in ${kept}`;
 }
 
 /** The databases of versions that were undone, and what is still only there. */
@@ -432,9 +461,13 @@ export class KeptDatabases {
   private readonly seen = new Set<string>();
 
   /** Before the database is opened. */
-  constructor(private readonly dbPath: string) {
-    cleanUpCutOff(dbPath);
-    this.files = new Set(keptFiles(dbPath));
+  constructor(private readonly database: KnownDatabase) {
+    cleanUpCutOff(database.path);
+    this.files = new Set(keptFiles(database.path));
+  }
+
+  hasAny(): boolean {
+    return this.files.size > 0;
   }
 
   /**
@@ -456,13 +489,19 @@ export class KeptDatabases {
     const copy = withUpdatesOfModules(backupPath);
     try {
       if (!existsSync(copy)) {
-        const unfinished = `${this.dbPath}${UNFINISHED_COPY}`;
+        const unfinished = `${this.database.path}${UNFINISHED_COPY}`;
         remove(unfinished);
-        copyWithUpdates(backupPath, unfinished);
+        copyWithUpdates(this.database, backupPath, unfinished);
         flush(unfinished);
         renameSync(unfinished, copy);
       }
-      update(copy, migrations, namespace, options);
+      const db = new Database(copy);
+      try {
+        db.exec('PRAGMA foreign_keys = ON;');
+        runSchemaMigrations(db, namespace, migrations, options);
+      } finally {
+        db.close();
+      }
     } catch (err) {
       console.warn(`[goodvibes-daemon] The update of ${namespace} could not be written down: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -533,11 +572,15 @@ export class KeptDatabases {
 function takeOverRows(db: Database, table: string, to: Table, from: Table, there: ReadonlyMap<string, Table>): void {
   const [main, kept] = [`main.${name(table)}`, `kept.${name(table)}`];
   const isOf = (...kinds: readonly Kind[]): string => `l.table_name = ${text(table)} AND l.kind IN (${kinds.map(text).join(', ')})`;
-  const entries = (...kinds: readonly Kind[]): string => `kept.${LEFT} AS l CROSS JOIN ${kept} AS k ON ${hasKey('k', from.key, 'l.key')} AND ${isOf(...kinds)}`;
+  // The second one is looked up: a row by its key, or an entry by what the key of the row is in JSON.
+  const tables = from.bytes.size > 0 ? `${kept} AS k CROSS JOIN kept.${LEFT} AS l` : `kept.${LEFT} AS l CROSS JOIN ${kept} AS k`;
+  const entries = (...kinds: readonly Kind[]): string => `${tables} ON ${hasKey('k', from, 'l.key')} AND ${isOf(...kinds)}`;
   const inKind = (kind: Kind): string => `FROM kept.${LEFT} AS l WHERE ${isOf(kind)}`;
 
   if (from.key.every((c) => to.columns.has(c))) {
-    change(db, `DELETE FROM ${main} WHERE (${from.key.map(name).join(', ')}) IN (SELECT ${from.key.map((_, i) => `json_extract(l.key, '$[${i}]')`).join(', ')} ${inKind('gone')})`);
+    change(db, from.bytes.size > 0
+      ? `DELETE FROM ${main} AS t WHERE EXISTS (SELECT 1 ${inKind('gone')} AND ${hasKey('t', from, 'l.key')})`
+      : `DELETE FROM ${main} WHERE (${from.key.map(name).join(', ')}) IN (SELECT ${from.key.map((_, i) => `json_extract(l.key, '$[${i}]')`).join(', ')} ${inKind('gone')})`);
     change(db, `INSERT INTO temp.taken SELECT l.table_name, l.key, '[]' ${inKind('gone')}`);
   }
 
@@ -563,7 +606,7 @@ function takeOverRows(db: Database, table: string, to: Table, from: Table, there
     change(db, `UPDATE OR IGNORE ${main} AS t SET ${values.map((c) => `${name(c)} = ${column('k', c)}`).join(', ')} FROM ${entries('new')} WHERE ${same('t', 'k', to.key)}`);
   }
   change(db, insert(common, `NOT ${isHere}`));
-  const holdsMore = those([...from.columns].filter(([c]) => !to.columns.has(c)).map(([c, unsaid]) => [c, `${column('k', c)} IS NOT ${unsaid}`]));
+  const holdsMore = `json(${text(JSON.stringify([...from.columns.keys()].filter((c) => !to.columns.has(c))))})`;
   change(db, `INSERT INTO temp.taken SELECT l.table_name, l.key, ${holdsMore} FROM ${entries(...WHOLE_ROWS)} WHERE EXISTS (SELECT 1 FROM ${main} AS t WHERE ${same('t', 'k', common)})`);
   if (to.isNumbered && values.length > 0 && ![...there.keys()].some((other) => referencesOf(db, 'kept', other, there).some(({ parent }) => parent === table))) {
     // Its number has gone to another row since. It gets the next one, unless it did so before a power cut.
@@ -589,19 +632,19 @@ function removeRowsWithoutParent(
         const parent = there.get(reference.parent);
         const wasTaken = parent && reference.pairs.every(([, c]) => parent.columns.has(c))
           ? `EXISTS (SELECT 1 FROM kept.${name(reference.parent)} AS p WHERE ${refersTo('t', reference, 'p')}
-              AND NOT EXISTS (SELECT 1 FROM kept.${LEFT} AS o WHERE o.table_name = ${text(reference.parent)} AND ${isWhole('o.kind')} AND o.key = ${keyOf('p', parent.key)}))`
+              AND NOT EXISTS (SELECT 1 FROM kept.${LEFT} AS o WHERE o.table_name = ${text(reference.parent)} AND ${isWhole('o.kind')} AND o.key = ${keyOf('p', parent)}))`
           : '0';
         const own = reference.pairs.map(([c]) => c);
-        const orphans = rowsOf<{ key: string; hereKey: string; isNew: number; isGone: number }>(db, `SELECT x.key, ${keyOf('t', to.key)} AS hereKey, ${isWhole('l.kind')} AS isNew, ${wasTaken} AS isGone
+        const orphans = rowsOf<{ key: string; hereKey: string; isNew: number; isGone: number }>(db, `SELECT x.key, ${keyOf('t', to)} AS hereKey, ${isWhole('l.kind')} AS isNew, ${wasTaken} AS isGone
           FROM temp.taken AS x JOIN kept.${LEFT} AS l ON l.table_name = x.table_name AND l.key = x.key
-          CROSS JOIN kept.${name(table)} AS k ON x.table_name = ${text(table)} AND ${hasKey('k', from.key, 'x.key')}
+          CROSS JOIN kept.${name(table)} AS k ON x.table_name = ${text(table)} AND ${hasKey('k', from, 'x.key')}
           JOIN main.${name(table)} AS t ON ${same('t', 'k', to.key)}
           WHERE ${refers('t', reference)} AND NOT EXISTS (SELECT 1 FROM main.${name(reference.parent)} AS p WHERE ${refersTo('t', reference, 'p')})
             AND (${isWhole('l.kind')} OR EXISTS (SELECT 1 FROM json_each(l.columns) WHERE value IN (${own.map(text).join(', ')})))`);
         for (const { key, hereKey, isNew, isGone } of orphans) {
           found = true;
           const row = `main.${name(table)} AS t`;
-          const isIt = hasKey('t', to.key, text(hereKey));
+          const isIt = hasKey('t', to, text(hereKey));
           change(db, isNew ? `DELETE FROM ${row} WHERE ${isIt}` : `UPDATE ${row} SET ${own.map((c) => `${name(c)} = NULL`).join(', ')} WHERE ${isIt}`);
           const entry = `WHERE table_name = ${text(table)} AND key = ${text(key)}`;
           if (!isGone) change(db, `DELETE FROM temp.taken ${entry}`);

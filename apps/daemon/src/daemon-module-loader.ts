@@ -84,6 +84,7 @@ import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
 import { registerConnectionRpcs } from './rpc-connections.ts';
+import { registerDecisionModelRpcs } from './rpc-decision-model.ts';
 import { registerConversationRpcs } from './rpc-conversations.ts';
 import { registerProgramAccountRpcs } from './rpc-program-accounts.ts';
 import { registerProgramSignInRpcs } from './rpc-program-sign-ins.ts';
@@ -582,10 +583,12 @@ export function populateOptInCatalog(deps: {
       sink,
       live,
       channelReplies,
+      cutOffWork: daemonCtx.cutOffWork,
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
+      changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }); },
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
@@ -727,13 +730,16 @@ export function populateOptInCatalog(deps: {
     },
     onChannelsReady: (mgr) => {
       live.channelManager = mgr;
-      if (mgr) mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }); };
+      if (!mgr) return;
+      mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }); };
+      channelReplies.sendWaiting();
     },
     onWatchersReady: (reg) => { live.watchersRegistry = reg; },
     onHooksReady: (eng) => { live.hooksEngine = eng; },
     onHookWarning: (sessionId, warning) => {
       if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
     },
+    onHookRun: daemonCtx.runningHooks.watch,
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);
@@ -1043,6 +1049,9 @@ export function populateOptInCatalog(deps: {
       return mailNotices.arrived(notice);
     },
     onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    onMailsChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
+    },
     messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;
@@ -1109,7 +1118,12 @@ export function populateOptInCatalog(deps: {
         });
       }
     },
-    onChannelInbound: (msg, mayGoElsewhere) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true, mayGoElsewhere }),
+    onChannelInbound: async (msg, mayGoElsewhere) => {
+      // What had arrived before the last end comes while the modules still begin.
+      await daemonCtx.whenToolsReady([]);
+      return channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true, mayGoElsewhere });
+    },
+    onChannelMessagesLeftOut: (channelId, text) => channelBridge.noteInChannelSession(channelId, text),
     isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
     runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
       && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),
@@ -1193,6 +1207,7 @@ export async function registerCoreAndBuiltinModules(deps: {
       registerSessionRpcs(monitoredCtx, daemonCtx);
       registerProviderRpcs(monitoredCtx, daemonCtx);
       registerConnectionRpcs(monitoredCtx, daemonCtx.connections);
+      registerDecisionModelRpcs(monitoredCtx, daemonCtx);
       registerConversationRpcs(monitoredCtx, daemonCtx);
       registerProgramSignInRpcs(monitoredCtx, daemonCtx);
       registerProgramAccountRpcs(monitoredCtx, daemonCtx);
@@ -1361,6 +1376,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                         safetyCheckpointId: safetyCheckpoint?.id,
                         safetyCheckpoint,
                         leftAlone: group.leftAlone,
+                        notRemoved: group.notRemoved,
                       };
                     };
                     const innerHandler = reg.handler as (args: unknown) => Promise<RollbackSyncResult>;

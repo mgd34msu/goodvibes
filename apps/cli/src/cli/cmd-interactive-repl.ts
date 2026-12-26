@@ -1033,6 +1033,20 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     };
 
+    const runLine = async (line: string): Promise<void> => {
+      const messageHooks = messageHooksFor(line);
+      await executeSharedInteractiveLine(line, {
+        out: writeInline,
+        errOut: writeInlineErr,
+        messageHooks,
+        getSessionId: () => state.activeSessionId,
+        buildContext: () => ({ ...buildCmdContext(), messageHooks }),
+        getApprovalShownAt: (id) => approvalShownAtById.get(id),
+        markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
+        onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
+      });
+    };
+
     const buildCmdContext = (): SlashCommandContext => ({
       client: activeClient,
       sessionId: state.activeSessionId,
@@ -1473,15 +1487,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         await pickedAction.cmd.run([], buildCmdContext());
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'execLine') {
-        await executeSharedInteractiveLine(pickedAction.line, {
-          out: writeInline,
-          errOut: writeInlineErr,
-          getSessionId: () => state.activeSessionId,
-          getApprovalShownAt: (id) => approvalShownAtById.get(id),
-          markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
-          onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
-          buildContext: buildCmdContext,
-        });
+        await runLine(pickedAction.line);
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
         putInLine(pickedAction.text);
@@ -1513,15 +1519,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return { kind: 'prefill', line: cleanLine };
       });
       if (pickedAction?.kind === 'execLine') {
-        await executeSharedInteractiveLine(pickedAction.line, {
-          out: writeInline,
-          errOut: writeInlineErr,
-          getSessionId: () => state.activeSessionId,
-          getApprovalShownAt: (id) => approvalShownAtById.get(id),
-          markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
-          onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
-          buildContext: buildCmdContext,
-        });
+        await runLine(pickedAction.line);
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
         // Load into prompt buffer for inspection/editing before pressing Enter
@@ -1828,17 +1826,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return;
       }
       try {
-        const messageHooks = messageHooksFor(line);
-        await executeSharedInteractiveLine(line, {
-          out: writeInline,
-          errOut: writeInlineErr,
-          messageHooks,
-          getSessionId: () => state.activeSessionId,
-          buildContext: () => ({ ...buildCmdContext(), messageHooks }),
-          getApprovalShownAt: (id) => approvalShownAtById.get(id),
-          markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
-          onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
-        });
+        await runLine(line);
       } catch (err) {
         writeInlineErr(`${failureText(err)}\n`);
       }

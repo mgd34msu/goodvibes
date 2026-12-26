@@ -30,6 +30,8 @@ export interface CreateMultiRepoCheckpointGroupInput extends VcsContainmentOptio
   readonly label?: string | undefined;
   readonly groupId?: string | undefined;
   readonly repos: readonly MultiRepoCheckpointTarget[];
+  /** Hears of a folder that no checkpoint can be made of. The others get theirs. Without it, that is an error. */
+  readonly onFailed?: ((cwd: string, error: unknown) => void) | undefined;
 }
 
 export interface MultiRepoCheckpointGroupResult {
@@ -68,6 +70,8 @@ export interface MultiRepoRestoreResult {
   readonly safetyCheckpoints: readonly CheckpointRecord[];
   /** What the restore left alone because it is, or belongs to, another repository inside the folders (full paths). */
   readonly leftAlone?: readonly string[] | undefined;
+  /** What stays in the folders since it can have been there at the checkpoint, which does not hold it (full paths). */
+  readonly notRemoved?: readonly string[] | undefined;
 }
 
 export class MultiRepoRestoreRollbackError extends Error {
@@ -168,20 +172,25 @@ export async function createMultiRepoCheckpointGroup(
 
   const checkpoints: CheckpointRecord[] = [];
   for (const repo of uniqueRepos) {
-    const base = await createHiddenCheckpoint({
-      cwd: repo.cwd,
-      sessionId: input.sessionId,
-      turnNumber: input.turnNumber,
-      ...(input.turnId ? { turnId: input.turnId } : {}),
-      ...(input.label ? { label: input.label } : {}),
-      ...containment,
-    });
-    checkpoints.push({
-      ...base,
-      groupId,
-      repoPath: repo.cwd,
-      ...(repo.projectId ? { projectId: repo.projectId } : {}),
-    });
+    try {
+      const base = await createHiddenCheckpoint({
+        cwd: repo.cwd,
+        sessionId: input.sessionId,
+        turnNumber: input.turnNumber,
+        ...(input.turnId ? { turnId: input.turnId } : {}),
+        ...(input.label ? { label: input.label } : {}),
+        ...containment,
+      });
+      checkpoints.push({
+        ...base,
+        groupId,
+        repoPath: repo.cwd,
+        ...(repo.projectId ? { projectId: repo.projectId } : {}),
+      });
+    } catch (err) {
+      if (!input.onFailed || input.signal?.aborted) throw err;
+      input.onFailed(repo.cwd, err);
+    }
   }
 
   return { groupId, checkpoints };
@@ -313,13 +322,16 @@ export async function restoreMultiRepoCheckpointGroup(
   // A driver that cannot rewind its own conversation keeps the restored files.
   const driverRolledBack = input.rollbackDriver ? await input.rollbackDriver().catch(() => false) : false;
 
-  const leftAlone = restored.flatMap((r) => (r.result.leftAlone ?? []).map((path) => join(r.cwd, path)));
+  const inAll = (which: 'leftAlone' | 'notRemoved'): readonly string[] =>
+    restored.flatMap((r) => (r.result[which] ?? []).map((path) => join(r.cwd, path)));
+  const [leftAlone, notRemoved] = [inAll('leftAlone'), inAll('notRemoved')];
   return {
     groupId: input.groupId,
     driverRolledBack,
     restored,
     safetyCheckpoints: allSafetyCheckpoints,
     ...(leftAlone.length > 0 ? { leftAlone } : {}),
+    ...(notRemoved.length > 0 ? { notRemoved } : {}),
   };
 }
 

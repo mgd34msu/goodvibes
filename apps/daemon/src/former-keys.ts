@@ -23,6 +23,8 @@ interface FormerKey {
 interface Choice {
   readonly providerId: string;
   readonly slotId: string | null;
+  /** The name its key is stored under. That of a connection says which address it is for, which may change later. */
+  readonly target?: string | undefined;
 }
 
 interface FormerKeysFile {
@@ -36,7 +38,15 @@ const SIGN_INS: ReadonlySet<string> = new Set(['openai-codex', 'github-copilot']
 
 const nameOf = (providerId: string, slotId: string): string => `provider.pool.${providerId}.${slotId}`;
 
-/** With the name its key is stored under. */
+/** A backup made by 4.4 or an older version has the keys without the file that lists them. */
+function listedBy(names: ReadonlySet<string>): FormerKeysFile | undefined {
+  const slots = [...names].flatMap((name) => {
+    const [, providerId, slotId] = /^provider\.pool\.(.+)\.([^.]+)$/.exec(name) ?? [];
+    return providerId && slotId ? [{ providerId, slotId }] : [];
+  });
+  return slots.length > 0 ? { slots, choices: [] } : undefined;
+}
+
 type ChosenKey = Choice & { readonly target: string };
 
 export class FormerKeys {
@@ -50,8 +60,8 @@ export class FormerKeys {
   /** Call before a provider is asked. The keys of a provider that isn't there now stay where they are until it is. */
   useOneEach(): void {
     const { dataDir, secrets, sink } = this.context;
-    const file = this.read();
-    const stored = new Set(file && secrets.list().map(({ key }) => key));
+    const stored = new Set(secrets.list().map(({ key }) => key));
+    const file = existsSync(this.path) ? this.read() : listedBy(stored);
     // 4.4 used none of the keys either when it couldn't read the file. The vault may be locked now and open later.
     if (!file || stored.size === 0) return;
     const now = Date.now();
@@ -76,7 +86,7 @@ export class FormerKeys {
       if (!target || keys.length === 0) continue;
       const before = file.choices.find(({ providerId }) => providerId === id);
       if (before && (before.slotId === null || stored.has(nameOf(id, before.slotId)))) {
-        this.chosen.set(id, { ...before, target });
+        this.chosen.set(id, { ...before, target: before.target ?? target });
         continue;
       }
       const hasOwn = [keySecret, apiKeyEnv, altApiKeyEnv].some((name) => name !== undefined
@@ -145,7 +155,8 @@ export class FormerKeys {
       return {
         slots: slots.filter((slot): slot is FormerKey => typeof slot?.providerId === 'string' && typeof slot.slotId === 'string'),
         choices: (choices ?? []).filter((choice): choice is Choice =>
-          typeof choice?.providerId === 'string' && (typeof choice.slotId === 'string' || choice.slotId === null)),
+          typeof choice?.providerId === 'string' && (typeof choice.slotId === 'string' || choice.slotId === null)
+          && (choice.target === undefined || typeof choice.target === 'string')),
       };
     } catch {
       return undefined;
@@ -157,7 +168,7 @@ export class FormerKeys {
       slots,
       choices: [
         ...choices.filter(({ providerId }) => !this.chosen.has(providerId)),
-        ...[...this.chosen.values()].map(({ providerId, slotId }) => ({ providerId, slotId })),
+        ...this.chosen.values(),
       ],
     });
   }

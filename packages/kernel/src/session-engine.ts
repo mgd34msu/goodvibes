@@ -35,6 +35,7 @@ import {
   type TurnUsage,
   unrefTimer,
   answerProblem,
+  isWaitRow,
   modelFailureNoteId,
   ruleNoteId,
 } from '@goodvibes/contracts';
@@ -148,7 +149,8 @@ export interface PostHookOutcome {
 export type CutOffFor = 'pause' | 'message';
 
 export interface SessionLifecycleHooks {
-  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
+  /** `signal` is aborted when the turn is stopped. */
+  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string; readonly signal: AbortSignal }) => Promise<PreHookOutcome> | PreHookOutcome) | undefined;
   readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string; readonly cutOffFor?: CutOffFor | undefined }) => Promise<void> | void) | undefined;
   /** What a pause had cut off does not go on any more. `onPostTurn` came at the pause. */
   readonly onPausedTurnDropped?: ((ctx: { readonly sessionId: string }) => void) | undefined;
@@ -165,6 +167,8 @@ export interface SessionLifecycleHooks {
     readonly callDetail?: string;
     readonly rawCommand?: string;
     readonly toolCwd?: string;
+    /** What the tool was called with, as far as it is known. */
+    readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
     readonly startedAt?: number;
   }) => Promise<PostHookOutcome | void> | PostHookOutcome | void) | undefined;
 }
@@ -275,6 +279,7 @@ export class SessionEngine {
     readonly turnId: string;
     readonly controller: AbortController;
     readonly explicitOwnerTurn: boolean;
+    readonly startedAt: number;
   }>();
   private readonly stops = new Map<string, number>();
   /** Turns being stopped for a message that was steered into them. */
@@ -295,6 +300,7 @@ export class SessionEngine {
       readonly callDetail?: string | undefined;
       readonly rawCommand?: string | undefined;
       readonly toolCwd?: string | undefined;
+      readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
       readonly startedAt: number;
       /** The call as last shown, and the full paths it deletes. */
       readonly shown?: ToolActivitySummary | undefined;
@@ -372,8 +378,10 @@ export class SessionEngine {
     return this.activeAbortControllers.has(sessionId);
   }
 
-  hasRunningTurns(): boolean {
-    return this.activeAbortControllers.size > 0;
+  /** When the longest running turn began, by `performance.now()`; undefined while none runs. */
+  runningSince(): number | undefined {
+    const [longest] = this.activeAbortControllers.values();
+    return longest?.startedAt;
   }
 
   /** The decision model stopped answering, or answers again. Every session at work shows it once, whatever it asked for. */
@@ -860,6 +868,8 @@ export class SessionEngine {
     options?: {
       readonly explicitOwnerTurn?: boolean | undefined;
       readonly attachments?: readonly AttachmentRecord[] | undefined;
+      /** Its id, where whoever sends it has to find it again. */
+      readonly messageId?: string | undefined;
     },
   ): {
     readonly queued: boolean;
@@ -876,7 +886,7 @@ export class SessionEngine {
     if (session.status === 'running' || session.status === 'waiting_approval' || session.status === 'suspended' || this.isSessionPaused?.(sessionId)) {
       const existingQueue = this.sink.listQueued(sessionId);
       const item: QueuedMessageRecord = {
-        id: randomUUID(),
+        id: options?.messageId ?? randomUUID(),
         sessionId,
         content: trimmed,
         ...(options?.attachments && options.attachments.length > 0 ? { attachments: [...options.attachments] } : {}),
@@ -894,6 +904,9 @@ export class SessionEngine {
       undefined,
       options?.explicitOwnerTurn ?? true,
       options?.attachments,
+      undefined,
+      undefined,
+      options?.messageId,
     );
     return { queued: false, messageId: userMessageId, turnId };
   }
@@ -1079,11 +1092,11 @@ export class SessionEngine {
   private startTurnInternal(
     session: SessionRecord, content: string, dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined, attachments?: readonly AttachmentRecord[],
-    continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>,
+    continuation?: TurnContinuation, ownTurn?: Omit<OwnTurnRequest, 'content'>, messageId?: string,
   ): { readonly userMessageId: string; readonly assistantMessageId: string; readonly turnId: string } {
     const now = Date.now();
     const turnId = randomUUID();
-    const userMessageId = dequeuedItemId ?? ownTurn?.messageId ?? randomUUID();
+    const userMessageId = dequeuedItemId ?? ownTurn?.messageId ?? messageId ?? randomUUID();
     const driverId = ownTurn?.driverId ?? session.driverId;
     const assistantMessageId = randomUUID();
     const resolvedAttachments = attachments ?? (dequeuedItemId ? this.sink.getQueuedAttachments(dequeuedItemId) : undefined);
@@ -1240,7 +1253,7 @@ export class SessionEngine {
   }
 
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
-    this.markTurnExecutedTool(sessionId, turnId);
+    if (!isWaitRow(tool)) this.markTurnExecutedTool(sessionId, turnId);
     const metaKey = SessionEngine.toolMetaKey(sessionId, turnId, tool.callId);
     const prev = this.activeToolMeta.get(metaKey);
     this.activeToolMeta.set(metaKey, {
@@ -1249,6 +1262,7 @@ export class SessionEngine {
       callDetail: tool.detail ?? prev?.callDetail,
       ...(prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
       ...(prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
+      rawInput: prev?.rawInput,
       startedAt: tool.startedAt ?? prev?.startedAt ?? Date.now(),
       shown: tool,
       ...(prev?.deletes !== undefined ? { deletes: prev.deletes } : {}),
@@ -1332,6 +1346,7 @@ export class SessionEngine {
         ...(meta?.callDetail !== undefined ? { callDetail: meta.callDetail } : {}),
         ...(meta?.rawCommand !== undefined ? { rawCommand: meta.rawCommand } : {}),
         ...(meta?.toolCwd !== undefined ? { toolCwd: meta.toolCwd } : {}),
+        rawInput: meta.rawInput,
         ...(meta?.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
       });
       return outcome && typeof outcome === 'object' && typeof outcome.additionalContext === 'string' && outcome.additionalContext.trim()
@@ -1711,6 +1726,7 @@ export class SessionEngine {
         ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
         ...(rawCmd !== undefined ? { rawCommand: rawCmd } : prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
         ...(rawCwd !== undefined ? { toolCwd: rawCwd } : prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
+        rawInput: effectiveRawInput ?? prev?.rawInput,
         startedAt: prev?.startedAt ?? Date.now(),
         ...(prev?.shown !== undefined ? { shown: prev.shown } : {}),
       });
@@ -2013,6 +2029,7 @@ export class SessionEngine {
       ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
       ...(rawCommand !== undefined ? { rawCommand } : {}),
       ...(toolCwd !== undefined ? { toolCwd } : {}),
+      rawInput: prev?.rawInput,
       startedAt: prev?.startedAt ?? Date.now(),
     });
     if (this.activeToolMeta.size > 1_000) {
@@ -2595,7 +2612,7 @@ export class SessionEngine {
     // Register AbortController BEFORE awaiting async onPreTurn so cancelTurn/deleteSession always signals cleanly
     const controller = new AbortController();
     const turnKey = SessionEngine.turnKey(sessionId, turnId);
-    this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn });
+    this.activeAbortControllers.set(sessionId, { turnId, controller, explicitOwnerTurn, startedAt: performance.now() });
     this.activeTurnEffectIds.set(turnKey, row.id);
     if (this.isModelSilent) this.showModelFailure(sessionId, 'targets-slow');
     try {
@@ -2609,6 +2626,7 @@ export class SessionEngine {
             turnId,
             prompt,
             cwd: session.worktreePath ?? project?.path ?? '',
+            signal: controller.signal,
           });
           if (this.disposed || this.sink.isClosed()) return;
           const liveAfterHook = this.sink.getSession(sessionId);
@@ -2698,7 +2716,7 @@ export class SessionEngine {
       // because repeating the turn would duplicate non-idempotent tool side effects.
       const hasExecutedTools =
         this.turnsWithExecutedTools.has(SessionEngine.turnKey(sessionId, turnId))
-        || ((this.sink.getMessage(assistantMessageId)?.tools?.length ?? 0) > 0);
+        || (this.sink.getMessage(assistantMessageId)?.tools?.some((tool) => !isWaitRow(tool)) ?? false);
       const isRetryable = isTransientEffectError(error) && !hasExecutedTools && !ownTurn?.isHeld;
       if (isRetryable) {
         const outcome = this.sink.retryOrDeadLetterOutbox(
@@ -2736,7 +2754,7 @@ export class SessionEngine {
 
 function isTransientEffectError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
-  if ('retryable' in error && (error as { retryable?: unknown }).retryable === true) return true;
+  if ('retryable' in error && typeof error.retryable === 'boolean') return error.retryable;
   const code = 'code' in error && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : '';
   return code === 'SQLITE_BUSY' || code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EAGAIN';
 }

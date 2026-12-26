@@ -1,11 +1,13 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
-import { BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
+import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
 import { usePagedList, useStableCallback, type PagedList } from '../lib/use-paged-list.ts';
 import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
+import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 import { KnowledgeMap } from './KnowledgeMap.tsx';
 import { KnowledgePacketPanel } from './KnowledgePacketPanel.tsx';
 import {
@@ -20,6 +22,7 @@ import {
 } from './LibraryLists.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+import { SkillHistory } from './SkillHistory.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -40,20 +43,6 @@ interface SkillItem {
 }
 /** A project can have a skill with the id of one for all projects. */
 const skillKey = (skill: SkillItem): string => `${skill.project ?? ''}:${skill.id}`;
-interface SkillLedgerItem {
-  readonly entryId: string;
-  readonly seq: number;
-  readonly skillId: string;
-  readonly action: string;
-  readonly prevSha256: string | null;
-  readonly nextSha256: string | null;
-  readonly sourceTier?: string | null | undefined;
-  readonly sourcePath?: string | null | undefined;
-  readonly actor: string;
-  readonly reason?: string | undefined;
-  readonly rollbackOfEntryId?: string | undefined;
-  readonly createdAt: number;
-}
 interface TemplateItem {
   readonly id: string;
   readonly name: string;
@@ -97,6 +86,15 @@ export function LibraryView(props: {
   const [knowledgeNonce, setKnowledgeNonce] = useState(0);
   const [nodeTitle, setNodeTitle] = useState('');
   const [nodeBody, setNodeBody] = useState('');
+  /** The entry open in the place of the list, after those it was reached through. */
+  const [openedEntries, setOpenedEntries] = useState<readonly string[]>([]);
+  const openedEntry = openedEntries.at(-1);
+  const entriesRef = useRef<HTMLDivElement | null>(null);
+  const { columnRef, backRef, comeFrom } = useInPlaceOfList(openedEntry, (id) => buttonOfRow(entriesRef.current, id));
+  const openEntry = useStableCallback((id: string) => {
+    comeFrom(id);
+    setOpenedEntries([id]);
+  });
   const [linkFromId, setLinkFromId] = useState('');
   const [linkToId, setLinkToId] = useState('');
   const [linkRelation, setLinkRelation] = useState('relates_to');
@@ -104,8 +102,6 @@ export function LibraryView(props: {
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [skillPreview, setSkillPreview] = useState<{ id: string; name: string; content: string } | null>(null);
   const [historySkillId, setHistorySkillId] = useState<string | null>(null);
-  const [skillLedgerEntries, setSkillLedgerEntries] = useState<SkillLedgerItem[]>([]);
-  const [skillLedgerLoading, setSkillLedgerLoading] = useState(false);
 
   const [templates, setTemplates] = useState<TemplateItem[]>([]);
   const [tplName, setTplName] = useState('');
@@ -142,7 +138,6 @@ export function LibraryView(props: {
   });
   const loadGenRef = useRef(0);
   const skillReadGenRef = useRef(0);
-  const skillLedgerGenRef = useRef(0);
   const renderModalGenRef = useRef(0);
   const renderingTplRef = useRef(false);
   const mountedRef = useRef(true);
@@ -182,7 +177,6 @@ export function LibraryView(props: {
       hostGenRef.current += 1;
       loadGenRef.current += 1;
       skillReadGenRef.current += 1;
-      skillLedgerGenRef.current += 1;
       renderModalGenRef.current += 1;
       renderingTplRef.current = false;
     };
@@ -210,7 +204,6 @@ export function LibraryView(props: {
       hostGenRef.current += 1;
       loadGenRef.current += 1;
       skillReadGenRef.current += 1;
-      skillLedgerGenRef.current += 1;
       renderModalGenRef.current += 1;
       renderingTplRef.current = false;
       setRenderingTpl(false);
@@ -218,11 +211,10 @@ export function LibraryView(props: {
       setDisabledMod(null);
       setReadyTab(null);
       setNodeTitles([]);
+      setOpenedEntries([]);
       setSkills([]);
       setSkillPreview(null);
       setHistorySkillId(null);
-      setSkillLedgerEntries([]);
-      setSkillLedgerLoading(false);
       setTemplates([]);
       setRenderModalTpl(null);
       setRenderVars({});
@@ -287,36 +279,12 @@ export function LibraryView(props: {
   useEffect(() => {
     setConfirmAction(null);
     skillReadGenRef.current += 1;
-    skillLedgerGenRef.current += 1;
-    if (tab !== 'skills') {
-      setHistorySkillId(null);
-      setSkillLedgerEntries([]);
-      setSkillLedgerLoading(false);
-    }
+    if (tab !== 'skills') setHistorySkillId(null);
     if (state.connection === 'connected') void loadActive();
     return () => {
       loadGenRef.current += 1;
     };
   }, [tab, state.connection, activeCwd, client]);
-
-  const loadSkillLedger = async (skill: SkillItem): Promise<void> => {
-    const reqClient = client;
-    if (!reqClient) return;
-    const reqHostGen = hostGenRef.current;
-    const reqGen = ++skillLedgerGenRef.current;
-    setSkillLedgerLoading(true);
-    try {
-      const res = await reqClient.call<{ entries?: SkillLedgerItem[] }>('skills.ledger', { skillId: skill.id, project: skill.project ?? '', limit: 20 });
-      if (reqGen !== skillLedgerGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== 'skills') return;
-      setSkillLedgerEntries(Array.isArray(res?.entries) ? res.entries : []);
-    } catch (err) {
-      if (reqGen === skillLedgerGenRef.current && isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-    } finally {
-      if (reqGen === skillLedgerGenRef.current && isCurrentHost(reqClient, reqHostGen) && activeTabRef.current === 'skills') {
-        setSkillLedgerLoading(false);
-      }
-    }
-  };
 
   // Escape dismissal for render modal is routed centrally via `useModalFocusTrap({ onEscape: closeRenderModal })`
 
@@ -345,9 +313,9 @@ export function LibraryView(props: {
     ),
   }));
   const confirmDeleteNode = useStableCallback((n: KnowledgeNode) => setConfirmAction({
-    title: 'Delete Knowledge Node?',
-    message: `Permanently delete knowledge node "${n.title}" and all linked graph edges?`,
-    confirmLabel: 'Delete Node',
+    title: 'Delete Entry?',
+    message: `Permanently delete "${n.title}" and its links?`,
+    confirmLabel: 'Delete Entry',
     danger: true,
     run: () => runGuardedMutation(
       (c) => c.call('knowledge.deleteNode', { id: n.id }),
@@ -448,9 +416,10 @@ export function LibraryView(props: {
           {tab === 'knowledge' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Upsert Knowledge Node</strong>
-                <input className="gv-input" placeholder="Node title" value={nodeTitle} onChange={(e) => setNodeTitle(e.target.value)} />
-                <textarea className="gv-input" rows={4} placeholder="Markdown knowledge content..." value={nodeBody} onChange={(e) => setNodeBody(e.target.value)} />
+                <strong>Write an Entry</strong>
+                <div className="gv-muted" style={{ fontSize: 12 }}>The agent finds it when it needs it. With the title of an entry you have, this replaces its text.</div>
+                <input className="gv-input" placeholder="Title" aria-label="Title" value={nodeTitle} onChange={(e) => setNodeTitle(e.target.value)} />
+                <textarea className="gv-input" rows={4} placeholder="Text" aria-label="Text" value={nodeBody} onChange={(e) => setNodeBody(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -463,23 +432,23 @@ export function LibraryView(props: {
                       nodeList.setQuery('');
                       setKnowledgeNonce((n) => n + 1);
                       await loadActive();
-                      onNotify('Saved knowledge node', 'success');
+                      onNotify('Saved the entry', 'success');
                     },
                   )}
                 >
-                  Save Node
+                  Save Entry
                 </button>
 
                 {nodeTitles.length >= 2 && (
                   <>
-                    <div className="gv-section-label">Link Knowledge Nodes</div>
-                    <select className="gv-select" value={linkFromId} onChange={(e) => setLinkFromId(e.target.value)}>
-                      <option value="">From node...</option>
+                    <div className="gv-section-label">Link Two Entries</div>
+                    <select className="gv-select" aria-label="Link from" value={linkFromId} onChange={(e) => setLinkFromId(e.target.value)}>
+                      <option value="">From…</option>
                       <KnowledgeNodeOptions titles={nodeTitles} />
                     </select>
-                    <input className="gv-input" placeholder="Relation (e.g. depends_on, relates_to)" value={linkRelation} onChange={(e) => setLinkRelation(e.target.value)} />
-                    <select className="gv-select" value={linkToId} onChange={(e) => setLinkToId(e.target.value)}>
-                      <option value="">To node...</option>
+                    <input className="gv-input" placeholder="How they belong together, such as depends_on" aria-label="How they belong together" value={linkRelation} onChange={(e) => setLinkRelation(e.target.value)} />
+                    <select className="gv-select" aria-label="Link to" value={linkToId} onChange={(e) => setLinkToId(e.target.value)}>
+                      <option value="">To…</option>
                       <KnowledgeNodeOptions titles={nodeTitles} />
                     </select>
                     <button
@@ -490,48 +459,60 @@ export function LibraryView(props: {
                         (c) => c.call('knowledge.link', { fromId: linkFromId, toId: linkToId, relation: linkRelation.trim() }),
                         () => {
                           setKnowledgeNonce((n) => n + 1);
-                          onNotify('Linked knowledge nodes', 'success');
+                          onNotify('Linked the entries', 'success');
                         },
                       )}
                     >
-                      <Link2 size={13} /> Link Nodes
+                      <Link2 size={13} /> Link Entries
                     </button>
                   </>
                 )}
               </div>
-              <div className="gv-card">
-                <div className="gv-row-between">
-                  <strong>Knowledge Nodes ({nodeList.total}{nodeList.shownQuery && ' found'})</strong>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    onClick={() => void runGuardedMutation(
-                      (c) => c.call<{ merged: number; tooLong?: number }>('knowledge.consolidate', {}),
-                      async (res) => {
-                        setKnowledgeNonce((n) => n + 1);
-                        await loadActive();
-                        const tooLong = res.tooLong ?? 0;
-                        onNotify([
-                          ...(res.merged > 0 ? [`Consolidated ${res.merged} duplicate node(s)`] : []),
-                          ...(tooLong > 0 ? [`${tooLong} left as they are: too long to combine into one node`] : []),
-                        ].join('. ') || 'No duplicate knowledge nodes found', 'info');
-                      },
-                    )}
-                  >
-                    Consolidate Duplicates
-                  </button>
-                </div>
-                <input
-                  className="gv-input"
-                  placeholder="Search knowledge nodes..."
-                  aria-label="Search knowledge nodes"
-                  value={nodeList.query}
-                  onChange={(e) => nodeList.setQuery(e.target.value)}
-                />
-                <div className="gv-long-list">
-                  <EmptyList list={nodeList} isRead={readyTab === 'knowledge'} of="knowledge nodes" />
-                  <KnowledgeNodeRows nodes={nodeList.items} onDelete={confirmDeleteNode} />
-                  <ListEnd shown={nodeList.items.length} hasMore={nodeList.hasMore} onMore={nodeList.loadMore} />
+              <div ref={columnRef} className="gv-card">
+                {openedEntry !== undefined && (
+                  <>
+                    <div className="gv-row">
+                      <button ref={backRef} type="button" className="gv-btn" onClick={() => setOpenedEntries((ids) => ids.slice(0, -1))}>
+                        <ArrowLeft size={13} /> Back
+                      </button>
+                    </div>
+                    <KnowledgeEntry client={client} id={openedEntry} changes={knowledgeNonce} onOpen={(id) => setOpenedEntries((ids) => [...ids, id])} />
+                  </>
+                )}
+                <div className="gv-dest-stack" style={openedEntry === undefined ? undefined : HIDDEN}>
+                  <div className="gv-row-between">
+                    <strong>Knowledge ({nodeList.total}{nodeList.shownQuery && ' found'})</strong>
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={() => void runGuardedMutation(
+                        (c) => c.call<{ merged: number; tooLong?: number }>('knowledge.consolidate', {}),
+                        async (res) => {
+                          setKnowledgeNonce((n) => n + 1);
+                          await loadActive();
+                          const tooLong = res.tooLong ?? 0;
+                          onNotify([
+                            ...(res.merged > 0 ? [`Merged ${res.merged} duplicate${res.merged === 1 ? '' : 's'}`] : []),
+                            ...(tooLong > 0 ? [`${tooLong} left as they are: too long to merge into one entry`] : []),
+                          ].join('. ') || 'No duplicates found', 'info');
+                        },
+                      )}
+                    >
+                      Merge Duplicates
+                    </button>
+                  </div>
+                  <input
+                    className="gv-input"
+                    placeholder="Search these entries"
+                    aria-label="Search these entries"
+                    value={nodeList.query}
+                    onChange={(e) => nodeList.setQuery(e.target.value)}
+                  />
+                  <div ref={entriesRef} className="gv-long-list">
+                    <EmptyList list={nodeList} isRead={readyTab === 'knowledge'} of="entries" />
+                    <KnowledgeNodeRows nodes={nodeList.items} onOpen={openEntry} onDelete={confirmDeleteNode} />
+                    <ListEnd shown={nodeList.items.length} hasMore={nodeList.hasMore} onMore={nodeList.loadMore} />
+                  </div>
                 </div>
               </div>
               {readyTab === 'knowledge' && (
@@ -623,18 +604,8 @@ export function LibraryView(props: {
                               type="button"
                               className={`gv-btn ${isHistoryOpen ? 'gv-btn-accent' : ''}`}
                               aria-label={`History for skill ${s.name}`}
-                              onClick={() => {
-                                if (isHistoryOpen) {
-                                  skillLedgerGenRef.current += 1;
-                                  setHistorySkillId(null);
-                                  setSkillLedgerEntries([]);
-                                  setSkillLedgerLoading(false);
-                                } else {
-                                  setHistorySkillId(key);
-                                  setSkillLedgerEntries([]);
-                                  void loadSkillLedger(s);
-                                }
-                              }}
+                              aria-expanded={isHistoryOpen}
+                              onClick={() => setHistorySkillId(isHistoryOpen ? null : key)}
                             >
                               History
                             </button>
@@ -698,11 +669,7 @@ export function LibraryView(props: {
                                     (c) => c.call('skills.delete', { id: s.id, project }),
                                     async () => {
                                       setSkillPreview((prev) => (prev?.id === key ? null : prev));
-                                      if (historySkillId === key) {
-                                        skillLedgerGenRef.current += 1;
-                                        setHistorySkillId(null);
-                                        setSkillLedgerEntries([]);
-                                      }
+                                      if (historySkillId === key) setHistorySkillId(null);
                                       await loadActive('skills');
                                       onNotify(`Deleted skill ${s.name}`, 'info');
                                     },
@@ -715,57 +682,15 @@ export function LibraryView(props: {
                           </div>
                         </div>
                         {isHistoryOpen && (
-                          <div className="gv-dest-stack" style={{ gap: 6, marginTop: 8 }} data-testid={`skill-ledger-panel-${s.id}`}>
-                            <div className="gv-row-between">
-                              <span className="gv-section-label">Skill Audit Ledger ({skillLedgerEntries.length})</span>
-                              <button type="button" className="gv-btn" onClick={() => void loadSkillLedger(s)}>Refresh</button>
-                            </div>
-                            {skillLedgerLoading ? (
-                              <div className="gv-muted" style={{ fontSize: 12 }}>Loading ledger…</div>
-                            ) : skillLedgerEntries.length === 0 ? (
-                              <div className="gv-muted" style={{ fontSize: 12 }}>No ledger entries recorded for this skill.</div>
-                            ) : (
-                              skillLedgerEntries.map((entry) => {
-                                const canRollback = (isDbBacked || entry.sourceTier === 'db') && entry.action !== 'pre-rollback';
-                                return (
-                                  <div key={entry.entryId} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
-                                    <div style={{ minWidth: 0 }}>
-                                      <span className="gv-pill">#{entry.seq}</span>{' '}
-                                      <strong>{entry.action}</strong>{' '}
-                                      <span className="gv-muted">by {entry.actor} · {new Date(entry.createdAt).toLocaleString()}</span>
-                                      {entry.reason ? <div className="gv-muted" style={{ fontSize: 11 }}>{entry.reason}</div> : null}
-                                      <div className="gv-muted gv-mono" style={{ fontSize: 10 }}>
-                                        {entry.entryId} · {entry.prevSha256 ? entry.prevSha256.slice(0, 8) : '∅'} → {entry.nextSha256 ? entry.nextSha256.slice(0, 8) : '∅'}
-                                      </div>
-                                    </div>
-                                    {canRollback && (
-                                      <button
-                                        type="button"
-                                        className="gv-btn"
-                                        aria-label={`Rollback skill ${s.name} to entry ${entry.entryId}`}
-                                        onClick={() => setConfirmAction({
-                                          title: 'Rollback Skill?',
-                                          message: `Rollback "${s.name}" to the state prior to ledger entry #${entry.seq} (${entry.action}, ${entry.entryId})? Restored skills return in draft review state.`,
-                                          confirmLabel: 'Rollback',
-                                          danger: true,
-                                          run: () => runGuardedMutation(
-                                            (c) => c.call('skills.rollback', { entryId: entry.entryId, actor: 'webui' }),
-                                            async () => {
-                                              await loadActive('skills');
-                                              await loadSkillLedger(s);
-                                              onNotify(`Rolled back skill ${s.name} (${entry.entryId})`, 'success');
-                                            },
-                                          ),
-                                        })}
-                                      >
-                                        Rollback
-                                      </button>
-                                    )}
-                                  </div>
-                                );
-                              })
-                            )}
-                          </div>
+                          <SkillHistory
+                            client={client}
+                            skillId={s.id}
+                            project={project}
+                            name={s.name}
+                            isDbBacked={isDbBacked}
+                            onRolledBack={() => loadActive('skills')}
+                            onNotify={onNotify}
+                          />
                         )}
                       </div>
                     );

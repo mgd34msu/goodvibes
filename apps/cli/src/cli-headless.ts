@@ -23,6 +23,7 @@ import {
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 
 function validateHeadlessSchemaOutput(
   finalContent: string,
@@ -653,6 +654,7 @@ function isConfirmedPreStartRpcRefusal(
   if (
     /^RPC\s+"[^"]+"\s+timed out\b/i.test(msg)
     || /\b(WebSocket disconnected|GoodVibes client is not connected|Client disconnected|Client logged out|WebSocket failed to connect|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|network error|fetch failed)\b/i.test(msg)
+    || saysNoAnswer(msg)
   ) {
     return false;
   }

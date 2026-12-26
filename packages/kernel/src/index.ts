@@ -38,6 +38,7 @@ export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
 export {
   addModelMessages,
+  changeModelMessages,
   copyModelConversation,
   dropSummaries,
   listContextEdits,
@@ -144,6 +145,7 @@ export {
   type RpcLatencyTrackerOptions,
   type RpcMethodLatencyStats,
 } from './rpc-latency.ts';
+export { rowsWithWord, searchedWords, type IndexedTexts } from './word-index.ts';
 export {
   encodeWebSocketMessage,
   sweepStaleWebSocketOutboxes,

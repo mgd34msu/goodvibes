@@ -39,10 +39,13 @@ import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './command-line.ts';
 export * from './connections.ts';
+export * from './decision-model.ts';
+export * from './hook-runs.ts';
 export * from './key-hold.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
 export * from './schedules.ts';
+export * from './server-address.ts';
 export * from './program-conversations.ts';
 export * from './updates.ts';
 export * from './purchases.ts';
@@ -60,10 +63,12 @@ export * from './own-turn.ts';
 export * from './search-text.ts';
 export * from './speech-language.ts';
 export * from './spoken-text.ts';
+export * from './stored-keys.ts';
 export * from './text-piece.ts';
 export * from './character-sets.ts';
 export * from './file-text.ts';
 export * from './mail-pieces.ts';
+export type * from './mcp-pages.ts';
 export * from './time-zone.ts';
 export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';
@@ -322,6 +327,10 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('contract.updated'), contractId: z.string() }),
   /** A messaging channel changed, or has begun or stopped to listen. A screen that shows the channels loads them again. Not stored. */
   z.object({ type: z.literal('channels.updated') }),
+  /** A purchase was opened, or something about one changed. A screen that shows the purchases loads them again. Not stored. */
+  z.object({ type: z.literal('purchases.updated') }),
+  /** Mails came in, were changed or went. A screen that lists them reads its list again. Not stored. */
+  z.object({ type: z.literal('mail.updated') }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -459,6 +468,8 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'project.deleted':
     case 'contract.updated':
     case 'channels.updated':
+    case 'purchases.updated':
+    case 'mail.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':

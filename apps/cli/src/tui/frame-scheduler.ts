@@ -28,6 +28,8 @@ export interface FrameScheduler {
    * When `maxPriority` is `'frame'`, the post-batch flush is capped at `'frame'` priority.
    */
   readonly batch: <T>(fn: () => T, maxPriority?: RenderPriority) => T;
+  /** Whether it is inside of `batch`. */
+  readonly isBatching: () => boolean;
   /** Flush any pending dirty frame immediately (no-op if not dirty or disposed). */
   readonly flushNow: () => void;
   /** Cancel any pending frame timer and prevent future paints. */
@@ -83,8 +85,9 @@ export function createFrameScheduler(
     if (disposed) return;
     cancelTimer();
     dirty = false;
-    lastRenderAt = now();
     renderFn();
+    // From its end on: a frame that took longer than the interval would otherwise be followed by the next one at once.
+    lastRenderAt = now();
   };
 
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => {
@@ -155,6 +158,7 @@ export function createFrameScheduler(
   return {
     scheduleRender,
     batch,
+    isBatching: () => batchDepth > 0,
     flushNow,
     dispose,
     isDirty: () => dirty,

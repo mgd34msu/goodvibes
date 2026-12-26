@@ -231,6 +231,8 @@ export interface DriverTurnCallbacks {
         error?: string,
         output?: ToolOutput,
       ) => string | undefined | Promise<string | undefined | void>);
+  /** What an MCP tool is called with and what came back, for the page the tool may have. Said before the row shows the same. */
+  readonly onMcpCall?: ((callId: string, call: DriverMcpCall) => void) | undefined;
   readonly onApproval: (req: DriverApprovalRequest, signal?: AbortSignal) => Promise<boolean>;
   readonly onApprovalDetailed?: ((req: DriverApprovalRequest, signal?: AbortSignal) => Promise<DriverApprovalOutcome>) | undefined;
   readonly onUsage?: ((usage: DriverTurnUsage) => void) | undefined;
@@ -280,6 +282,14 @@ export interface DriverTurnCallbacks {
   readonly onServerNeedsSignIn?: ((name: string) => void) | undefined;
 }
 
+export interface DriverMcpCall {
+  /** `mcp:<server>:<tool>`, or the name the program gives that tool. */
+  readonly toolName: string;
+  readonly arguments?: unknown;
+  /** As much of the answer as the program passes on, as it came from the server where that is possible. */
+  readonly result?: unknown;
+}
+
 export interface DriverRetry {
   readonly attempt?: number | undefined;
   readonly maxAttempts?: number | undefined;
@@ -300,8 +310,10 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly cwd: string;
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
-  /** Where the user's attachments to this session are kept as files. */
+  /** Where the user's attachments to this session are kept as files. Up to version 4.4.0 messages named these. */
   readonly attachmentsDir?: string | undefined;
+  /** Where the copies of them are that the agent can work with, outside of GoodVibes' own data. */
+  readonly workingCopiesDir?: string | undefined;
   readonly acpAgentId?: string | undefined;
   readonly model?: string | undefined;
   readonly permissionMode?: PermissionMode | undefined;

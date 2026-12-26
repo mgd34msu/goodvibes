@@ -59,7 +59,8 @@ interface JobHere {
   hasSeveralTurns: boolean;
   /** How often the agent has gone on after a restart. */
   restarts: number;
-  isPaused: boolean;
+  /** When the other machine asked for the last Pause or Resume that was followed here, by its clock. */
+  followed?: number | undefined;
   isStopped: boolean;
   /** The other machine was away and has missed something. */
   isBehind: boolean;
@@ -163,7 +164,6 @@ export class JobsHere {
       else if (goesOnAfterRestart(message)) job.restarts += 1;
     }
     job.hasSeveralTurns = job.written.size > 1;
-    job.isPaused = this.daemon.pausedFleetSessions.has(sessionId);
     this.followAgent(job, sessionId);
   }
 
@@ -193,7 +193,7 @@ export class JobsHere {
   private goOnIn(job: JobHere, session: SessionRecord, otherwise: string): void {
     const { engine, sink, cutOffWork } = this.daemon;
     const { stillToCome, lastReply } = leftOff(engine, session);
-    if (job.isPaused || stillToCome) return;
+    if (this.isPaused(job) || stillToCome) return;
     if (lastReply?.deliveryState === 'sent') {
       this.replied(job, session.id, lastReply.id, lastReply.content);
       return;
@@ -221,7 +221,6 @@ export class JobsHere {
       sentDeltas: 0,
       hasSeveralTurns: false,
       restarts: 0,
-      isPaused: false,
       isStopped: false,
       isBehind: false,
       isCutOff: false,
@@ -253,9 +252,13 @@ export class JobsHere {
       // The agent begins, or goes on, first.
       job.waitingControls.push(frame);
     } else if (job.agentSessionId) {
+      if (frame.action === 'steer') {
+        if (frame.steerMessage) void this.steer(job, job.agentSessionId, frame.steerMessage);
+        return;
+      }
+      job.followed = frame.issuedAt;
       if (frame.action === 'pause') this.pause(job, job.agentSessionId);
-      else if (frame.action === 'resume') this.resume(job, job.agentSessionId);
-      else if (frame.steerMessage) void this.steer(job, job.agentSessionId, frame.steerMessage);
+      else this.resume(job, job.agentSessionId);
     }
   }
 
@@ -273,7 +276,7 @@ export class JobsHere {
     if (job.isOver || this.isClosing()) return;
     if (refusal !== undefined && !job.isStopped) this.sendDelta(job, 'status', '', { notTaken: refusal });
     // The reply it was meant for ended meanwhile.
-    if (job.isPaused || this.isReplying(job)) return;
+    if (this.isPaused(job) || this.isReplying(job)) return;
     const session = this.daemon.sink.getSession(sessionId);
     const lastReply = session && leftOff(this.daemon.engine, session).lastReply;
     if (lastReply?.deliveryState === 'sent') this.replied(job, sessionId, lastReply.id, lastReply.content);
@@ -473,9 +476,11 @@ export class JobsHere {
             job.hasSeveralTurns = true;
           }
           if (job.written.size > 1) this.sendText(job);
-          if (event.goesOnFrom) job.hasSeveralTurns = true;
-          // Somebody goes on with it here.
-          if (job.isPaused) this.showPaused(job, false);
+          if (event.goesOnFrom) {
+            job.hasSeveralTurns = true;
+            // It may have been resumed here.
+            this.beat(job);
+          }
           return;
         case 'turn.completed':
           if (event.sessionId === sessionId) this.replied(job, sessionId, event.assistantMessageId, event.content);
@@ -487,7 +492,8 @@ export class JobsHere {
           if (event.sessionId !== sessionId) return;
           job.written.set(event.assistantMessageId, event.partialContent);
           this.sendText(job);
-          if (event.isPaused) this.showPaused(job, true);
+          // It may have been resumed before the pause had ended the reply.
+          if (event.isPaused) this.beat(job);
           else this.cutOff(job, sessionId);
           return;
         case 'session.deleted':
@@ -561,7 +567,6 @@ export class JobsHere {
 
   private stopWork(job: JobHere, action: 'kill' | 'interrupt'): void {
     job.isStopped = true;
-    job.isPaused = false;
     job.abort.abort();
     if (!job.agentSessionId) return;
     const nodeId = `session:${job.agentSessionId}`;
@@ -573,34 +578,35 @@ export class JobsHere {
     }
   }
 
-  private showPaused(job: JobHere, isPaused: boolean): void {
-    job.isPaused = isPaused;
-    this.beat(job);
+  /** Whether the agent is paused, from the machine that sent it or here. */
+  private isPaused(job: JobHere): boolean {
+    return job.agentSessionId !== undefined && this.daemon.pausedFleetSessions.has(job.agentSessionId);
   }
 
   private pause(job: JobHere, sessionId: string): void {
-    if (!job.isPaused) {
-      job.isPaused = true;
+    if (!this.isPaused(job)) {
       try {
         this.daemon.fleet.pauseNode(`session:${sessionId}`);
       } catch {
-        // It is paused here already.
+        // Its reply has just ended.
       }
     }
     this.beat(job);
   }
 
   private resume(job: JobHere, sessionId: string): void {
-    if (job.isPaused) {
-      job.isPaused = false;
+    if (this.isPaused(job)) {
       try {
         this.daemon.fleet.resumeNode(`session:${sessionId}`);
       } catch {
-        // It is resumed here already.
+        // What becomes of the job then is said below.
       }
-      const failed = 'It could not go on there after the pause.';
-      if (this.daemon.engine.isCutOffByPause(sessionId)) this.finish(job, false, undefined, failed);
-      else if (!this.isReplying(job)) void this.goOnWith(job, failed);
+      // The reply the pause cuts off may still be ending; the agent goes on right after that.
+      if (!this.isReplying(job)) {
+        const failed = 'It could not go on there after the pause.';
+        if (this.daemon.engine.isCutOffByPause(sessionId)) this.finish(job, false, undefined, failed);
+        else void this.goOnWith(job, failed);
+      }
     }
     this.beat(job);
   }
@@ -651,7 +657,8 @@ export class JobsHere {
       fencingEpoch: frame.fencingEpoch,
       leaseTtlMs: frame.leaseTtlMs,
       ...(job.openQuestions.size > 0 ? { waitingForUser: true as const } : {}),
-      ...(job.isPaused ? { paused: true as const } : {}),
+      ...(this.isPaused(job) ? { paused: true as const } : {}),
+      ...(job.followed !== undefined ? { followed: job.followed } : {}),
       sentAt: this.daemon.clockNow(),
     });
     if (!isSent) job.isBehind = true;

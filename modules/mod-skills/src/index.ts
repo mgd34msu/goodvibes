@@ -848,8 +848,17 @@ export class SkillLedger {
     return this.memEntries.find((e) => e.entryId === trimmed) ?? null;
   }
 
-  list(opts?: { readonly skillId?: string | undefined; readonly limit?: number | undefined }): SkillLedgerEntry[] {
-    const limit = Math.max(1, Math.min(Math.floor(opts?.limit ?? 100), 1000));
+  count(skillId?: string): number {
+    if (!this.db) return skillId ? this.memEntries.filter((e) => e.skillId === skillId).length : this.memEntries.length;
+    const row = skillId
+      ? this.db.query<{ total: number }, [string]>('SELECT COUNT(*) AS total FROM mod_skill_ledger WHERE skill_id = ?').get(skillId)
+      : this.db.query<{ total: number }, []>('SELECT COUNT(*) AS total FROM mod_skill_ledger').get();
+    return row?.total ?? 0;
+  }
+
+  /** The newest first. A limit of -1 gives all of them. */
+  list(opts?: { readonly skillId?: string | undefined; readonly limit?: number | undefined; readonly offset?: number | undefined }): SkillLedgerEntry[] {
+    const { limit = 100, offset = 0 } = opts ?? {};
     const skillId = opts?.skillId?.trim();
     if (this.db) {
       const rows = skillId
@@ -860,8 +869,8 @@ export class SkillLedger {
               source_tier: string | null; source_path: string | null;
               actor: string; reason: string | null; rollback_of_entry_id: string | null; created_at: number;
             },
-            [string, number]
-          >('SELECT * FROM mod_skill_ledger WHERE skill_id = ? ORDER BY seq DESC LIMIT ?').all(skillId, limit)
+            [string, number, number]
+          >('SELECT * FROM mod_skill_ledger WHERE skill_id = ? ORDER BY seq DESC LIMIT ? OFFSET ?').all(skillId, limit, offset)
         : this.db.query<
             {
               entry_id: string; seq: number; skill_id: string; action: string;
@@ -869,12 +878,12 @@ export class SkillLedger {
               source_tier: string | null; source_path: string | null;
               actor: string; reason: string | null; rollback_of_entry_id: string | null; created_at: number;
             },
-            [number]
-          >('SELECT * FROM mod_skill_ledger ORDER BY seq DESC LIMIT ?').all(limit);
+            [number, number]
+          >('SELECT * FROM mod_skill_ledger ORDER BY seq DESC LIMIT ? OFFSET ?').all(limit, offset);
       return rows.map((r) => this.rowToEntry(r));
     }
-    const filtered = skillId ? this.memEntries.filter((e) => e.skillId === skillId) : this.memEntries;
-    return filtered.slice(-limit).reverse();
+    const newest = (skillId ? this.memEntries.filter((e) => e.skillId === skillId) : this.memEntries).toReversed();
+    return limit < 0 ? newest : newest.slice(offset, offset + limit);
   }
 
   exportJsonl(opts?: { readonly skillId?: string | undefined }): string {
@@ -1840,21 +1849,26 @@ export class SkillRegistry {
     return matchTriggeredSkills(prompt, this.list({ onlyEnabled: includeUnapproved !== true, project }), opts);
   }
 
-  /** With a project, without the entries of other projects' skills of that name. */
-  listLedger(opts?: {
+  listLedger(opts?: Parameters<SkillRegistry['ledgerPage']>[0]): readonly SkillLedgerEntry[] {
+    return this.ledgerPage(opts).entries;
+  }
+
+  /** The newest entries, page by page, and how many there are. With a project, without those of other projects' skills of that name. */
+  ledgerPage(opts?: {
     readonly skillId?: string | undefined;
     readonly project?: string | undefined;
     readonly limit?: number | undefined;
-  }): SkillLedgerEntry[] {
+    readonly offset?: number | undefined;
+  }): { readonly entries: readonly SkillLedgerEntry[]; readonly total: number } {
     const { project, ...wanted } = opts ?? {};
     const id = wanted.skillId?.trim();
-    if (project === undefined || !id) return this.ledger.list(wanted);
+    if (project === undefined || !id) return { entries: this.ledger.list(wanted), total: this.ledger.count(id) };
     this.loadFromDb();
     const skill = this.find(id, project);
     const wantedProject = skill ? skill.project ?? '' : project;
     const roots = this.getProjectRoots();
     const projectOfFile = new Map<string, string>();
-    return this.ledger.list({ skillId: id, limit: 1000 })
+    const entries = this.ledger.list({ skillId: id, limit: -1 })
       .filter(({ sourcePath, sourceTier }) => {
         if (sourceTier !== 'workspace' || !sourcePath) return wantedProject === '';
         let owner = projectOfFile.get(sourcePath);
@@ -1865,8 +1879,9 @@ export class SkillRegistry {
           projectOfFile.set(sourcePath, owner);
         }
         return owner === wantedProject;
-      })
-      .slice(0, wanted.limit ?? 100);
+      });
+    const { limit = 100, offset = 0 } = wanted;
+    return { entries: entries.slice(offset, offset + limit), total: entries.length };
   }
 
   /** The project's own skill before the one for every project. Without a project, the only one there is. */
@@ -2619,14 +2634,12 @@ export function createSkillsModule(
           skillId: z.string().min(1).optional(),
           project: SkillProjectSchema,
           limit: z.number().int().min(1).max(1000).optional(),
+          offset: z.number().int().min(0).optional(),
           format: z.enum(['json', 'jsonl']).optional(),
         }).optional(),
         handler: async (p) => {
-          const entries = reg.listLedger({ skillId: p?.skillId, project: projectFor(p?.project), limit: p?.limit });
-          if (p?.format === 'jsonl') {
-            return { entries, jsonl: reg.ledger.exportJsonl({ skillId: p?.skillId }) };
-          }
-          return { entries };
+          const page = reg.ledgerPage({ skillId: p?.skillId, project: projectFor(p?.project), limit: p?.limit, offset: p?.offset });
+          return p?.format === 'jsonl' ? { ...page, jsonl: reg.ledger.exportJsonl({ skillId: p.skillId }) } : page;
         },
       });
       ctx.registerRpc({

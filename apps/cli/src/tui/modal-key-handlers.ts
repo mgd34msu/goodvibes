@@ -51,6 +51,7 @@ import { handleConnectionKey, leaveConnection } from './connections.ts';
 import { closeLog, followSelectedLog } from './plugin-log.ts';
 import { handleProgramAccountsKey, leaveProgramAccounts } from './program-accounts.ts';
 import { cancelShownSignIn, handleProgramServerKey } from './program-sign-in.ts';
+import { handlePurchaseKey, leavePurchases } from './purchase-screen.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 import { handleUsageKey, leaveUsagePart } from './usage-screen.ts';
 
@@ -157,6 +158,14 @@ export function handleWorkspaceModalKey(
     }
     if (wm.kind === 'channel' && !(ev.ctrl && ev.name === 'c')) {
       leaveChannel(tui, actions, wm);
+      return;
+    }
+    if (wm.kind === 'purchases' && !(ev.ctrl && ev.name === 'c')) {
+      leavePurchases(tui, actions, wm);
+      return;
+    }
+    if (wm.kind === 'pages' && !(ev.ctrl && ev.name === 'c')) {
+      wm.escape();
       return;
     }
     if (wm.kind === 'contract-change' && !(ev.ctrl && ev.name === 'c')) {
@@ -288,6 +297,12 @@ export function handleWorkspaceModalKey(
       return;
     case 'channel':
       handleChannelKey(tui, actions, wm, ev, nav);
+      return;
+    case 'purchases':
+      handlePurchaseKey(tui, actions, wm, ev, nav);
+      return;
+    case 'pages':
+      wm.press(ev, nav);
       return;
     case 'contract-change':
       handleContractChangeKey(tui, actions, wm, ev, nav);

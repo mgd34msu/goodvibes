@@ -877,7 +877,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
           }
           if (method === 'exposure.list') return { sessionId: 'sess-1', exposures: [...exposures] };
           if (method === 'exposure.clear') { exposures = []; return { cleared: true }; }
-          if (method === 'schedules.list') return { schedules: [{ id: 'sch-1', name: 'Nightly Check', cron: '0 2 * * *', enabled: scheduleEnabled }] };
+          if (method === 'schedules.list') return { schedules: [{ id: 'sch-1', name: 'Nightly Check', cron: '0 2 * * *', prompt: 'Check it', enabled: scheduleEnabled }] };
           if (method === 'schedules.toggle') { scheduleEnabled = Boolean(params['enabled']); return { ok: true }; }
           if (method === 'skills.list') return { skills: [{ id: 'sk-1', name: 'Deploy Helper', description: 'Safe deploy checklist' }] };
           if (method === 'skills.read') return { content: '# Deploy Helper\nRun bun run validate first.' };
@@ -1085,9 +1085,12 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(gridText(ctrl!)).toContain('Schedules');
       expect(gridText(ctrl!)).toContain('Nightly Check');
       expect(gridText(ctrl!)).not.toContain('more lines');
-      ctrl!.feedInput('\r'); // toggle off
+      ctrl!.feedInput('\r'); // open it
+      await flushMicrotasks();
+      ctrl!.feedInput('\r'); // turn it off
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'schedules.toggle' && c.params['id'] === 'sch-1' && c.params['enabled'] === false)).toBe(true);
+      ctrl!.feedInput('\x1b'); // back to the list
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
 

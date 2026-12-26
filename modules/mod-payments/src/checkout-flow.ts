@@ -10,7 +10,7 @@ import { hasCardData, hasCardNumber, hideCardData } from './card-data.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
 import { extractCanonicalHostname, registrableDomain, type ApprovedCheckoutDecision } from './fill-card.ts';
 import { formatMinorUnits, minorUnitsToUsd, normalizeCurrencyCode, stripInvisibleFormatChars, type MinorUnits } from './money.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { unrefTimer, type ListPage } from '@goodvibes/contracts';
 
 export type PaymentEntryTransport = 'local-cli' | 'local-webui' | 'paired-channel' | 'remote-unpaired' | 'agent-tool';
 
@@ -78,10 +78,22 @@ interface PurchaseWindowRow {
 export const WAITS_FOR_CONFIRMATION_MS = 15 * 60_000;
 const GOOD_AFTER_APPROVAL_MS = 30 * 60_000;
 
-// Kept with a purchase as what became of it. The agent reads it as well.
+// Kept with a purchase as what became of it, for the agent and, in `forTheUser`, for the list of purchases. How it came
+// about is in the journal.
 export const CONFIRMED = 'The user confirmed it.';
 export const DECLINED = 'The user declined it.';
 export const NOT_CONFIRMED_IN_TIME = 'The user did not confirm it in time.';
+const STOPPED_AT_BANK = 'The user stopped it when the bank asked.';
+const NOT_ORDERED_IN_TIME = 'It was not ordered in time.';
+export const FILLING_IN = 'The card is being filled in.';
+export const NOT_FILLED_IN = 'The card could not be filled in. The agent can try again.';
+export const ORDER_SENT = 'The order was sent. The shop has not answered yet.';
+export const ORDER_CUT_OFF = 'The order was sent, but GoodVibes ended before the shop answered.';
+
+/** What became of a purchase, said to the user. */
+export const forTheUser = (note: string): string => note
+  .replace(/\bThe user's\b/g, 'Your').replace(/\bthe user's\b/g, 'your')
+  .replace(/\bThe user\b/g, 'You').replace(/\bthe user\b/g, 'you');
 
 export interface CheckoutJournalEntry {
   readonly id: string;
@@ -121,13 +133,30 @@ const ALLOWED_WINDOW_TRANSITIONS: Readonly<Record<PurchaseWindowState, ReadonlyS
   approved: new Set<PurchaseWindowState>(['filling', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
   filling: new Set<PurchaseWindowState>(['approved', 'filled', 'submitted', 'awaiting_security_code', 'denied', 'cancelled']),
   filled: new Set<PurchaseWindowState>(['filling', 'submitted', 'awaiting_security_code', 'denied', 'cancelled', 'expired']),
-  submitted: new Set<PurchaseWindowState>(['confirmed', 'approved', 'awaiting_security_code', 'cancelled', 'aborted_on_boot']),
+  submitted: new Set<PurchaseWindowState>(['confirmed', 'approved', 'awaiting_security_code', 'cancelled']),
   confirmed: new Set<PurchaseWindowState>(),
   denied: new Set<PurchaseWindowState>(),
   cancelled: new Set<PurchaseWindowState>(),
   expired: new Set<PurchaseWindowState>(),
   aborted_on_boot: new Set<PurchaseWindowState>(),
 };
+
+const WHERE_IT_STANDS: Readonly<Record<PurchaseWindowState, string>> = {
+  pending_approval: 'still waits for an answer',
+  awaiting_security_code: 'waits for the bank or the security code',
+  approved: 'is approved already',
+  filling: 'is having the card filled in right now',
+  filled: 'has the card filled in already',
+  submitted: 'was sent to the shop already',
+  confirmed: 'is bought already',
+  denied: 'was declined already',
+  cancelled: 'was cancelled already',
+  expired: 'has run out of time',
+  aborted_on_boot: 'was sent to the shop already',
+};
+
+/** Another app, the agent or the time was faster. */
+const notChanged = (state: PurchaseWindowState): Error => new Error(`Nothing was changed: this purchase ${WHERE_IT_STANDS[state]}.`);
 
 const CANCELLABLE_WINDOW_STATES: readonly PurchaseWindowState[] = [
   'pending_approval',
@@ -193,6 +222,8 @@ export class PurchaseWindowManager {
     private readonly listener?: {
       /** The state of a purchase changed. */
       readonly onTransition: (win: PurchaseWindowRecord) => void;
+      /** A purchase was opened, or anything about one changed. */
+      readonly onChanged: () => void;
       /** The user answered, but neither confirmed nor declined. */
       readonly onUnclearAnswer: (windowId: string) => void;
     },
@@ -358,6 +389,7 @@ export class PurchaseWindowManager {
     );
 
     this.recordJournal(id, input.sessionId, 'opened', `Opened for ${merchantName} (${formatMinorUnits(input.totalMinor, currency)})`);
+    this.listener?.onChanged();
     return this.getWindow(id)!;
   }
 
@@ -366,13 +398,42 @@ export class PurchaseWindowManager {
     return row ? this.mapWindow(row) : null;
   }
 
-  listWindows(sessionId?: string): PurchaseWindowRecord[] {
-    const rows = sessionId
-      ? this.db.query<PurchaseWindowRow, [string]>(
-          'SELECT * FROM mod_payment_windows WHERE session_id = ? ORDER BY created_at DESC LIMIT 50',
-        ).all(sessionId)
-      : this.db.query<PurchaseWindowRow, []>('SELECT * FROM mod_payment_windows ORDER BY created_at DESC LIMIT 50').all();
-    return rows.map((r) => this.mapWindow(r));
+  /** The newest first, or the ones before the one that `cursor` names. */
+  pageOfWindows({ sessionId, cursor, limit }: { readonly sessionId?: string | undefined; readonly cursor?: string | undefined; readonly limit: number }): ListPage<PurchaseWindowRecord> {
+    const before = cursor === undefined ? undefined : this.placeOf(cursor);
+    if (cursor !== undefined && !before) throw new Error(`There is no purchase "${cursor}" to go on from.`);
+    const rows = this.db.query<PurchaseWindowRow, [string | null, number | null, number | null, number]>(
+      `SELECT * FROM mod_payment_windows
+       WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR (created_at, rowid) < (?2, ?3))
+       ORDER BY created_at DESC, rowid DESC LIMIT ?4`,
+    ).all(sessionId ?? null, before?.createdAt ?? null, before?.rowid ?? null, limit + 1);
+    const items = rows.slice(0, limit).map((r) => this.mapWindow(r));
+    return { items, nextCursor: rows.length > limit ? items.at(-1)?.id : undefined };
+  }
+
+  /** How many there are from the newest to this one; none when there is no such purchase. */
+  countDownTo(windowId: string, sessionId?: string): number {
+    const last = this.placeOf(windowId);
+    if (!last) return 0;
+    return this.db.query<{ count: number }, [string | null, number, number]>(
+      'SELECT count(*) AS count FROM mod_payment_windows WHERE (?1 IS NULL OR session_id = ?1) AND (created_at, rowid) >= (?2, ?3)',
+    ).get(sessionId ?? null, last.createdAt, last.rowid)?.count ?? 0;
+  }
+
+  /** The ones that need something from the user, however old they are: an answer, or whether the shop has the order. */
+  windowsForTheUser(sessionId?: string): PurchaseWindowRecord[] {
+    return this.db.query<PurchaseWindowRow, [string | null]>(
+      `SELECT * FROM mod_payment_windows
+       WHERE (?1 IS NULL OR session_id = ?1)
+         AND (state IN ('pending_approval', 'awaiting_security_code') OR id IN (SELECT window_id FROM mod_payment_ledger WHERE unconfirmed = 1))
+       ORDER BY created_at DESC, rowid DESC`,
+    ).all(sessionId ?? null).map((r) => this.mapWindow(r));
+  }
+
+  private placeOf(windowId: string): { readonly createdAt: number; readonly rowid: number } | null {
+    return this.db.query<{ createdAt: number; rowid: number }, [string]>(
+      'SELECT created_at AS createdAt, rowid AS rowid FROM mod_payment_windows WHERE id = ?',
+    ).get(windowId);
   }
 
   /** The purchases the agent asked about that are not decided. */
@@ -386,12 +447,14 @@ export class PurchaseWindowManager {
   setWait(windowId: string, wait: { readonly buysAt?: number | undefined; readonly expiresAt: number }): PurchaseWindowRecord {
     this.db.query("UPDATE mod_payment_windows SET buys_at = ?, expires_at = ? WHERE id = ? AND state = 'pending_approval'")
       .run(wait.buysAt ?? null, wait.expiresAt, windowId);
+    this.listener?.onChanged();
     return this.getWindow(windowId)!;
   }
 
   /** From here on only the user's confirmation counts. */
   private needsConfirmation(windowId: string): void {
     this.db.query("UPDATE mod_payment_windows SET buys_at = NULL WHERE id = ? AND state = 'pending_approval'").run(windowId);
+    this.listener?.onChanged();
   }
 
   /**
@@ -424,25 +487,20 @@ export class PurchaseWindowManager {
     if (res.changes === 0) {
       const current = this.getWindow(windowId);
       if (!current) throw new Error(`Unknown purchase window: ${windowId}`);
-      throw new Error(
-        `Purchase window "${windowId}" cannot transition from state "${current.state}" to "${toState}"`,
-      );
+      throw notChanged(current.state);
     }
     const updated = this.getWindow(windowId)!;
     if (toState === 'denied') this.dropUnconfirmedOrder(windowId);
     this.recordJournal(windowId, updated.sessionId, `state:${toState}`, safeNote ?? `Transitioned to ${toState}`);
     this.listener?.onTransition(updated);
+    this.listener?.onChanged();
     return updated;
   }
 
   transitionWindow(windowId: string, state: PurchaseWindowState, note?: string): PurchaseWindowRecord {
     const existing = this.getWindow(windowId);
     if (!existing) throw new Error(`Unknown purchase window: ${windowId}`);
-    if (!ALLOWED_WINDOW_TRANSITIONS[existing.state].has(state)) {
-      throw new Error(
-        `Purchase window "${windowId}" cannot transition from state "${existing.state}" to "${state}"`,
-      );
-    }
+    if (!ALLOWED_WINDOW_TRANSITIONS[existing.state].has(state)) throw notChanged(existing.state);
     return this.claimTransition(windowId, [existing.state], state, note);
   }
 
@@ -481,6 +539,9 @@ export class PurchaseWindowManager {
     const existing = this.getWindow(windowId);
     this.assertSafeWindowNote(windowId, note, existing);
     if (!existing) throw new Error(`Unknown purchase window: ${windowId}`);
+    if (existing.state === 'awaiting_security_code' && this.isOrderSent(windowId)) {
+      throw new Error('The order was sent already. After the bank\'s check the shop\'s page shows whether it went through.');
+    }
     if (existing.expiresAt <= Date.now()) {
       if (existing.state === 'pending_approval' || existing.state === 'awaiting_security_code') {
         this.claimTransition(windowId, ['pending_approval', 'awaiting_security_code'], 'expired', NOT_CONFIRMED_IN_TIME);
@@ -491,7 +552,6 @@ export class PurchaseWindowManager {
       throw new Error(`Purchase window "${windowId}" cannot be approved from state "${existing.state}"`);
     }
     if (existing.state === 'pending_approval') return this.confirmWindow(windowId, note);
-    if (this.isOrderSent(windowId)) throw new Error('The order was sent already. After the bank\'s check the shop\'s page shows whether it went through.');
     return this.claimTransition(windowId, ['awaiting_security_code'], 'approved', note);
   }
 
@@ -500,7 +560,7 @@ export class PurchaseWindowManager {
     return this.claimTransition(windowId, CANCELLABLE_WINDOW_STATES, 'denied', note);
   }
 
-  cancelWindow(windowId: string, note = 'Cancelled'): PurchaseWindowRecord {
+  cancelWindow(windowId: string, note = 'It was cancelled.'): PurchaseWindowRecord {
     this.assertSafeWindowNote(windowId, note);
     const updated = this.claimTransition(windowId, CANCELLABLE_WINDOW_STATES, 'cancelled', note);
     this.dropUnconfirmedOrder(windowId);
@@ -542,7 +602,7 @@ export class PurchaseWindowManager {
           row.id,
           ['pending_approval', 'awaiting_security_code', 'approved', 'filled'],
           'cancelled',
-          'Session deleted',
+          'The session it belonged to was deleted.',
         );
         cancelledWindows += 1;
       } catch {
@@ -575,7 +635,7 @@ export class PurchaseWindowManager {
           row.id,
           ['pending_approval', 'awaiting_security_code', 'approved', 'filled'],
           'cancelled',
-          'Payment profile deleted',
+          'The card was deleted.',
         );
         cancelledWindows += 1;
       } catch {
@@ -706,7 +766,7 @@ export class PurchaseWindowManager {
           throw new Error('Refused security code reply: isolated card store is not configured.');
         }
         this.cardStore.setSecurityCode(active.profileId, codeMatch[0]);
-        this.claimTransition(active.id, ['awaiting_security_code'], 'approved', 'The user gave the CVV; it is stored with the card');
+        this.claimTransition(active.id, ['awaiting_security_code'], 'approved', 'The user gave the CVV.');
         return {
           handled: true,
           windowId: active.id,
@@ -727,14 +787,14 @@ export class PurchaseWindowManager {
       // Run deterministic owner abort BEFORE calling System One so "no"/"cancel"/"stop"/"abort"
       // always cancels cleanly even when System One is unavailable or times out.
       if (/^(no|cancel|stop|abort)\b/i.test(cleanedTrimmed)) {
-        this.claimTransition(active.id, ['awaiting_security_code'], 'denied', 'Owner aborted verification');
+        this.claimTransition(active.id, ['awaiting_security_code'], 'denied', STOPPED_AT_BANK);
         return { handled: true, windowId: active.id, action: 'aborted', evaluatedBy: 'deterministic', reason: 'Owner aborted purchase verification.' };
       }
       const port = this.judgmentPort?.();
       if (port) {
         const scrubbedReply = scrubReplyForJudgment(cleanedTrimmed, active.sessionId);
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(new Error('Security code reply classification timed out')), 15_000);
+        const timer = setTimeout(() => controller.abort(new DOMException('Security code reply classification timed out', 'TimeoutError')), 15_000);
         unrefTimer(timer);
         let run: Awaited<ReturnType<typeof securityCodeReplyBattery.run>> | null = null;
         try {
@@ -750,7 +810,7 @@ export class PurchaseWindowManager {
         }
         if (run && run.readings.action.outcome === 'act') {
           if (run.readings.action.choice === 'abort') {
-            this.claimTransition(active.id, ['awaiting_security_code'], 'denied', 'Owner aborted during verification');
+            this.claimTransition(active.id, ['awaiting_security_code'], 'denied', STOPPED_AT_BANK);
             return { handled: true, windowId: active.id, action: 'aborted', evaluatedBy: 'system-one', reason: 'Owner aborted purchase verification.' };
           }
           // Once the order is sent, only the shop's page says whether it went through.
@@ -762,10 +822,10 @@ export class PurchaseWindowManager {
               );
             }
             if (fresh.expiresAt <= Date.now()) {
-              this.claimTransition(active.id, ['awaiting_security_code'], 'expired', 'Purchase window expired');
+              this.claimTransition(active.id, ['awaiting_security_code'], 'expired', NOT_CONFIRMED_IN_TIME);
               throw new Error('Purchase window has expired.');
             }
-            this.claimTransition(active.id, ['awaiting_security_code'], 'approved', 'Owner confirmed external bank/3DS challenge');
+            this.claimTransition(active.id, ['awaiting_security_code'], 'approved', 'The user confirmed it with the bank.');
             return { handled: true, windowId: active.id, action: 'approved', evaluatedBy: 'system-one', reason: 'Owner confirmed verification challenge.' };
           }
         }
@@ -805,7 +865,7 @@ export class PurchaseWindowManager {
       const rawSummary = `${active.merchantName} ${formatMinorUnits(active.totalMinor, active.currency)} — ${active.summary}`;
       const scrubbedSummary = this.withoutCards(rawSummary, active.sessionId);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new Error('Payment reply classification timed out')), 15_000);
+      const timer = setTimeout(() => controller.abort(new DOMException('Payment reply classification timed out', 'TimeoutError')), 15_000);
       unrefTimer(timer);
       let run: Awaited<ReturnType<typeof paymentReplyBattery.run>> | null = null;
       try {
@@ -835,19 +895,19 @@ export class PurchaseWindowManager {
   }
 
   /**
-   * Boot crash-recovery sweep lifted from v3 `platform/payments/checkout-recovery.ts`:
-   * - Marks any in-flight `submitted` checkouts left behind by a daemon crash as `aborted_on_boot`
-   *   so the operator knows to check merchant receipt/email before retrying (prevents double-charging).
-   * - One that was only being filled in is approved as before: the page is gone with its card, and nothing was ordered.
-   * - Marks any past-expiry `pending_approval` / `awaiting_security_code` / `approved` windows as `expired`,
-   *   except the ones the agent waits for: the user is asked about those again.
+   * Settles what the last end of GoodVibes left behind:
+   * - An order that was sent before the shop answered stays sent, and counts, until somebody has looked in the shop.
+   * - A purchase whose card was only being filled in is approved as before: the page is gone with its card, and nothing
+   *   was ordered.
+   * - One whose time ran out before the order was sent is over, except the ones the agent waits for: the user is asked
+   *   about those again.
    */
   runRecoverySweep(
     nowMs = Date.now(),
     options?: { readonly excludeWindowIds?: ReadonlySet<string> | undefined },
   ): {
     readonly expiredCount: number;
-    readonly abortedInFlightIds: readonly string[];
+    readonly cutOffOrders: readonly PurchaseWindowRecord[];
   } {
     const excluded = options?.excludeWindowIds;
     const filling = this.db.query<{ id: string }, []>("SELECT id FROM mod_payment_windows WHERE state = 'filling'").all();
@@ -859,46 +919,55 @@ export class PurchaseWindowManager {
         // Transitioned meanwhile.
       }
     }
-    const expiredRows = this.db.query<{ id: string; session_id: string }, [number]>(
-      `SELECT id, session_id FROM mod_payment_windows
+    const expiredRows = this.db.query<{ id: string; state: PurchaseWindowState }, [number]>(
+      `SELECT id, state FROM mod_payment_windows
        WHERE state IN ('pending_approval', 'awaiting_security_code', 'approved', 'filled') AND expires_at <= ?
-         AND NOT (agent_waits = 1 AND state = 'pending_approval')`,
+         AND NOT (agent_waits = 1 AND state = 'pending_approval')
+         AND NOT EXISTS (SELECT 1 FROM mod_payment_ledger WHERE window_id = mod_payment_windows.id)`,
     ).all(nowMs);
     let expiredCount = 0;
-    for (const r of expiredRows) {
-      if (excluded?.has(r.id)) continue;
+    for (const { id, state } of expiredRows) {
+      if (excluded?.has(id)) continue;
       try {
-        this.claimTransition(
-          r.id,
-          ['pending_approval', 'awaiting_security_code', 'approved', 'filled'],
-          'expired',
-          'Expired during boot recovery sweep',
-        );
+        this.claimTransition(id, [state], 'expired', state === 'pending_approval' ? NOT_CONFIRMED_IN_TIME : NOT_ORDERED_IN_TIME);
         expiredCount += 1;
       } catch {
-        // Concurrently transitioned out of pre-fill state
+        // Transitioned meanwhile.
       }
     }
 
-    const inFlightRows = this.db.query<{ id: string; session_id: string }, []>(
-      `SELECT id, session_id FROM mod_payment_windows WHERE state = 'submitted'`,
-    ).all();
-    const abortedIds: string[] = [];
-    for (const r of inFlightRows) {
-      if (excluded?.has(r.id)) continue;
-      try {
-        this.claimTransition(
-          r.id,
-          ['submitted'],
-          'aborted_on_boot',
-          'Daemon restarted while checkout was in progress; verify merchant confirmation before retrying to avoid duplicate charge.',
-        );
-        abortedIds.push(r.id);
-      } catch {
-        // Concurrently transitioned out of in-flight state
-      }
+    // Once the shop has answered, the journal says so after the order.
+    const cutOff = this.db.query<{ id: string; session_id: string }, []>(
+      `SELECT id, session_id FROM mod_payment_windows AS w
+       WHERE state = 'submitted' AND NOT EXISTS (
+         SELECT 1 FROM mod_payment_checkout_journal AS j WHERE j.window_id = w.id AND j.rowid > (
+           SELECT MAX(rowid) FROM mod_payment_checkout_journal WHERE window_id = w.id AND phase = 'state:submitted'))`,
+    ).all().filter(({ id }) => !excluded?.has(id));
+    for (const { id, session_id } of cutOff) {
+      this.noteOutcome(id, ORDER_CUT_OFF);
+      this.recordJournal(id, session_id, 'submit:cut-off', ORDER_CUT_OFF);
     }
+    return { expiredCount, cutOffOrders: cutOff.map(({ id }) => this.getWindow(id)!) };
+  }
 
-    return { expiredCount, abortedInFlightIds: abortedIds };
+  /** What is known by now about an order whose state stays as it is. */
+  noteOutcome(windowId: string, note: string): void {
+    this.db.query('UPDATE mod_payment_windows SET resolution_note = ? WHERE id = ?').run(note, windowId);
+    this.listener?.onChanged();
+  }
+
+  /** The orders sent to a shop, from any session, as long as nobody knows whether it took them. */
+  openOrdersAt(merchantDomain: string): PurchaseWindowRecord[] {
+    const shop = registrableDomain(merchantDomain);
+    return this.db.query<PurchaseWindowRow, []>(
+      `SELECT w.* FROM mod_payment_windows AS w JOIN mod_payment_ledger AS l ON l.window_id = w.id
+       WHERE l.unconfirmed = 1 ORDER BY w.created_at DESC`,
+    ).all().map((row) => this.mapWindow(row)).filter((win) => registrableDomain(win.merchantDomain) === shop);
+  }
+
+  /** An open order at this shop for the same thing or the same total. */
+  findOpenOrder(purchase: Pick<PurchaseWindowRecord, 'merchantDomain' | 'totalMinor' | 'currency' | 'summary'>): PurchaseWindowRecord | undefined {
+    return this.openOrdersAt(purchase.merchantDomain).find((win) =>
+      win.summary === purchase.summary || (win.totalMinor === purchase.totalMinor && win.currency === purchase.currency));
   }
 }

@@ -3,10 +3,11 @@
  * sign-in only in the home folder, so it gets a home of its own with a copy of the profile's.
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DriverUsageLimits, DriverUsageWindow } from '@goodvibes/driver-core';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import type { AcpSubprocessLike } from '@goodvibes/driver-acp';
 import { ANTIGRAVITY_SIGN_IN_FIRST, usesGoogleAccount, type AntigravityAuthMethod } from './auth.ts';
 import { environmentForLimits } from './environment.ts';
@@ -228,7 +229,7 @@ export class AntigravityUsage {
       throw new Error(`it ${endedWith(exitCode)}. ${errors.trim().split('\n').at(-1)?.slice(0, 300) ?? ''}`);
     } finally {
       late.removeEventListener('abort', end);
-      rmSync(home, { recursive: true, force: true });
+      removeTreeSync(home);
     }
   }
 

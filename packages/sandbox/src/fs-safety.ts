@@ -9,15 +9,18 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   readSync,
   realpathSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeSync,
   type Stats,
 } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /** Write all bytes of `buf` to file descriptor `fd`, looping to prevent POSIX short-write truncation. */
@@ -296,6 +299,67 @@ export function writeFileAtomic(
     }
     throw err;
   }
+}
+
+/** How often a deletion begins anew while another program is at work in the folder. */
+const DELETION_ROUNDS = 1000;
+
+/** The first thing in what is left of a folder that has nothing in it. */
+function firstLeftIn(path: string): string {
+  try {
+    const [name] = lstatSync(path).isDirectory() ? readdirSync(path) : [];
+    return name === undefined ? path : firstLeftIn(join(path, name));
+  } catch {
+    return path;
+  }
+}
+
+const isUnnamed = (err: unknown): boolean => (err as NodeJS.ErrnoException | undefined)?.code === 'EFAULT';
+
+const isLeft = (path: string | Buffer): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+
+const notDeleted = (path: string | Buffer, cause: unknown): Error => new Error(`"${firstLeftIn(path.toString())}" could not be deleted`, { cause });
+
+/**
+ * Deletes a file, or a folder with all that is in it, also while another program deletes or makes something there. If
+ * something is left, that is an error.
+ *
+ * Bun's `rmSync` with `force` ends as if all had gone well when an entry of a folder disappears before its turn, with the
+ * rest still there. And what it has no name for is `EFAULT` there, whatever the system has said.
+ */
+export function removeTreeSync(path: string | Buffer): void {
+  let failed: unknown;
+  for (let round = 0; round < DELETION_ROUNDS; round++) {
+    const failedBefore = failed;
+    failed = undefined;
+    try {
+      rmSync(path, { recursive: true, force: true });
+    } catch (err) {
+      if (!isUnnamed(err)) throw err;
+      failed = err;
+    }
+    if (!isLeft(path)) return;
+    if (failed && failedBefore) break;
+  }
+  throw notDeleted(path, failed);
+}
+
+/** As `removeTreeSync`, while everything else goes on. */
+export async function removeTree(path: string): Promise<void> {
+  let failed: unknown;
+  for (let round = 0; round < DELETION_ROUNDS; round++) {
+    const failedBefore = failed;
+    failed = undefined;
+    try {
+      await rm(path, { recursive: true, force: true });
+    } catch (err) {
+      if (!isUnnamed(err)) throw err;
+      failed = err;
+    }
+    if (!isLeft(path)) return;
+    if (failed && failedBefore) break;
+  }
+  throw notDeleted(path, failed);
 }
 
 export function ancestorChain(targetPath: string, dirnameFn: (p: string) => string = dirname): string[] {

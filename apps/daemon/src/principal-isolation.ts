@@ -101,6 +101,7 @@ export const GUEST_COMMENT_RPC_METHODS = new Set<string>([
 
 export const GUEST_PARTICIPATE_RPC_METHODS = new Set<string>([
   ...GUEST_COMMENT_RPC_METHODS,
+  'session.addFile',
   'turn.send',
   'turn.cancel',
 ]);
@@ -562,6 +563,7 @@ export function authorizePrincipalRpc(
       principal.role === 'participant'
       && (
         method === 'turn.send'
+        || method === 'session.addFile'
         || method === 'turn.cancel'
         || method === 'rooms.postMessage'
         || method === 'rooms.join'

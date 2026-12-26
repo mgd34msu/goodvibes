@@ -75,6 +75,7 @@ import type { BootRollbackCoordinator, RollbackTargetFile } from './boot-rollbac
 import type { CheckoutPlace } from './checkout-update.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
+import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -94,6 +95,7 @@ import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import type { RunningHooks } from './running-hooks.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
@@ -201,6 +203,9 @@ export interface ActiveSubscriptionFlow {
   readonly codeVerifier?: string | undefined;
   readonly deviceCode?: string | undefined;
   readonly domain?: string | undefined;
+  /** How long the provider wants to be left alone between two questions. */
+  askEverySec?: number | undefined;
+  askAgainAt?: number | undefined;
   callbackServers?: Array<{ stop: (closeActive?: boolean) => void }> | undefined;
   callbackStopTimer?: ReturnType<typeof setTimeout> | undefined;
   timeoutTimer?: ReturnType<typeof setTimeout> | undefined;
@@ -291,6 +296,8 @@ export interface McpServerConnectionState {
   readonly lastAttemptAt: number;
   readonly nextRetryAt?: number | undefined;
   readonly attemptCount: number;
+  /** A saved server that has not been connected since the start, nor has it failed to be. */
+  readonly isFirstTry?: true | undefined;
   /** New and changed tools of the server; they are not used before the user says so. */
   readonly changedTools?: readonly string[] | undefined;
   /** The server refuses requests until the user signs in to it. */
@@ -495,7 +502,10 @@ export interface DaemonContext {
   readonly usageHistory: DaemonUsageHistory;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
+  readonly runningHooks: RunningHooks;
   readonly exposure: ExposureTracker;
+  /** What the pages of MCP tools want the agent to know. */
+  readonly pageContexts: PageContexts;
   readonly bootRollback: BootRollbackCoordinator;
   readonly autoUpdater: DaemonAutoUpdater;
   readonly updates: Updates;
@@ -638,9 +648,14 @@ export interface DaemonContext {
   /** Stops a connection that is not used any more, once its calls have ended. */
   stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;
   cancelMcpReconnect: (id: string) => void;
-  /** Settles once the daemon has started and no server of these tools is still being connected, or the limit is reached. */
+  /** Settles once the daemon has started and what has these tools is there, a plugin or a server, or the limit is reached. */
   whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;
-  disposeMcpReconnectTimers: () => void;
+  /** The saved servers that are being connected for the first time since the start: all, those a session gets, or that of a tool. */
+  mcpServersInFirstTry: (of?: { readonly sessionId: string } | { readonly toolName: string }) => string[];
+  /** Settles once the first try of these servers is over, whatever came of it, or the limit is reached. */
+  whenFirstTriesAreOver: (ids: readonly string[], limit?: AbortSignal) => Promise<void>;
+  /** Nothing is connected any more by itself; settles once what was being connected has ended. */
+  disposeMcpReconnectTimers: () => Promise<void>;
   evictExternalDriverSessionsForMcpChange: () => Promise<void>;
   collectDriverMcpSpecs: (driverId?: DriverId, sessionId?: string) => DriverMcpServerSpec[];
   narrowSessionCeiling: (

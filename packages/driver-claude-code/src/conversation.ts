@@ -98,7 +98,7 @@ import { claudeServerSignIn } from './server-sign-in.ts';
 import { claudeSettingsVariables } from './claude-settings.ts';
 import { SteerMoves } from './steer-moves.ts';
 import { isClaudeTaskTool, noteTaskCall, storedClaudeTasks, type ClaudeTasks } from './task-list.ts';
-import { claudeToolLabel, claudeToolOutput } from './tool-display.ts';
+import { claudeMcpResult, claudeToolLabel, claudeToolOutput } from './tool-display.ts';
 
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 /** How long Claude has to end a stopped reply before its program is closed anyway. */
@@ -256,6 +256,8 @@ interface Turn extends TokenCounts {
   readonly toolCallStarts: Map<string, number>;
   /** Calls that change Claude's task list, until they have ended. */
   readonly taskCalls: Map<string, { readonly name: string; readonly input: unknown }>;
+  /** The names of the MCP tools that are still called. */
+  readonly mcpCalls: Map<string, string>;
   readonly moves: SteerMoves;
   /** What Claude Code has said besides the reply. */
   readonly notices: Set<string>;
@@ -692,7 +694,7 @@ export class ClaudeConversation implements DriverSession {
       supportedDialogKinds: ['resume_return'],
       hooks: { Stop: [{ hooks: [onStop] }] },
       // Claude Code would ask before it reads what the user attached.
-      additionalDirectories: [session.cwd, ...extraRoots, ...(session.attachmentsDir ? [session.attachmentsDir] : [])],
+      additionalDirectories: [session.cwd, ...extraRoots, ...[session.attachmentsDir, session.workingCopiesDir].filter((dir) => dir !== undefined)],
     };
   }
 
@@ -1575,6 +1577,11 @@ export class ClaudeConversation implements DriverSession {
         }
         continue;
       }
+      const mcpTool = turn.mcpCalls.get(callId);
+      if (mcpTool !== undefined) {
+        turn.mcpCalls.delete(callId);
+        isolated(() => { turn.callbacks.onMcpCall?.(callId, { toolName: mcpTool, result: claudeMcpResult(block['content'], isError) }); });
+      }
       const detail = said?.slice(0, 200);
       const output = claudeToolOutput(structured, said, this.setup.session.cwd);
       isolated(() => {
@@ -1602,6 +1609,10 @@ export class ClaudeConversation implements DriverSession {
         // A helper's own list is not the conversation's.
         if (name === 'TodoWrite' && isRoot) this.showTasks(turn, asPlainRecord(input)?.['todos']);
         continue;
+      }
+      if (name.startsWith('mcp__')) {
+        turn.mcpCalls.set(callId, name);
+        isolated(() => { turn.callbacks.onMcpCall?.(callId, { toolName: name, arguments: input }); });
       }
       const label = claudeToolLabel(name, input, this.setup.session.cwd);
       // The stream only names a call as it starts; what it was asked to do comes with this message.
@@ -1835,6 +1846,7 @@ export class ClaudeConversation implements DriverSession {
         segmentHasText: false,
         toolCallStarts: new Map(),
         taskCalls: new Map(),
+        mcpCalls: new Map(),
         moves: new SteerMoves(
           (callId) => turn.running?.claude?.query.backgroundTasks(callId) ?? Promise.resolve(false),
           () => {

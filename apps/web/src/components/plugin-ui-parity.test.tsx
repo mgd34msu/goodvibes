@@ -725,8 +725,9 @@ describe('PluginPanelRenderer declarative widgets, opaque-origin iframe & XSS sa
       root.render(
         <PluginPanelRenderer
           panel={panel}
-          onInvokeAction={(panelId, actionId, payload) => {
+          onInvokeAction={async (panelId, actionId, payload) => {
             invoked.push({ panelId, actionId, payload });
+            return true;
           }}
         />,
       );

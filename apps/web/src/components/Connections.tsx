@@ -1,5 +1,5 @@
 /** The proxies and model servers a person added: their list in the settings, and the form for one of them. */
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Pencil, PlugZap, Plus, Trash2 } from 'lucide-react';
 import {
   checkConnection,
@@ -15,6 +15,7 @@ import {
   connectionCheckLine,
   connectionKeyLine,
   connectionNameOf,
+  hasKeyFor,
   MAX_CONNECTION_NAME_CHARS,
   typedModels,
   type Connection,
@@ -23,16 +24,14 @@ import {
   type ConnectionList,
   type ConnectionTest,
 } from '@goodvibes/contracts/connections';
+import { isAtServerOf, keyIsForLine } from '@goodvibes/contracts/server-address';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { AS_TYPED, COLUMN, Field, KeyField, WARNING } from './FormField.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { programCallOf, SignInDialogFrame } from './ProgramSignIn.tsx';
 
 type Notify = (message: string, tone?: 'info' | 'success' | 'error') => void;
-
-const AS_TYPED = { autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false } as const;
-const COLUMN = { display: 'flex', flexDirection: 'column', gap: 4 } as const;
-const WARNING = { color: 'var(--warn)', fontSize: 12 } as const;
 
 interface Draft {
   readonly name: string;
@@ -58,14 +57,18 @@ function draftOf(connection: Connection | undefined): Draft {
   };
 }
 
-function Field(props: { readonly label: string; readonly help?: string | undefined; readonly children: ReactNode }) {
-  return (
-    <label style={COLUMN}>
-      <span>{props.label}</span>
-      {props.children}
-      {props.help && <span className="gv-muted" style={{ fontSize: 12 }}>{props.help}</span>}
-    </label>
-  );
+/** What was stored, with the fields that no longer hold what was sent as they are now. */
+function typedSince(now: Draft, sent: Draft, stored: Draft): Draft {
+  const { address, key, isKeyRemoved, format, isFormatChosen } = now;
+  return {
+    ...stored,
+    ...(now.name !== sent.name ? { name: now.name } : {}),
+    // A key belongs to its address: with another one it is still to be saved.
+    ...(address !== sent.address ? { address, key, isKeyRemoved } : {}),
+    ...(key !== sent.key || isKeyRemoved !== sent.isKeyRemoved ? { key, isKeyRemoved } : {}),
+    ...(format !== sent.format ? { format, isFormatChosen } : {}),
+    ...(now.models !== sent.models ? { models: now.models } : {}),
+  };
 }
 
 function ConnectionForm(props: {
@@ -80,18 +83,31 @@ function ConnectionForm(props: {
   const call = programCallOf(client);
   const [connection, setConnection] = useState(props.connection);
   const [draft, setDraft] = useState(() => draftOf(props.connection));
+  const newest = useRef(draft);
+  newest.current = draft;
   const [check, setCheck] = useState<ConnectionCheck>();
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState<'check' | 'save'>();
   const [isLeaving, setLeaving] = useState(false);
   const isTyped = JSON.stringify(draft) !== JSON.stringify(draftOf(connection));
   const models = typedModels(draft.models);
-  const hasKey = connection?.key === 'stored' || connection?.key === 'variable';
+  /** Where its server sent on to: the key goes there too. */
+  const [movedTo, setMovedTo] = useState<string>();
+  const hasKey = connection !== undefined && (hasKeyFor(connection, draft.address) || isAtServerOf(draft.address, movedTo));
+  const keyHelp = connection && !hasKey && !draft.key.trim() && draft.address.trim() && hasKeyFor(connection, connection.address)
+    ? keyIsForLine(connection.address)
+    : hasKey ? connection.key === 'variable' ? `Now from ${connection.keyName}. A key you type is used instead.` : undefined
+    : 'Leave it empty if none is needed.';
 
+  /** Another one with every address, key or format: what comes of the one before is no longer of use. */
+  const asked = useRef(0);
   const change = (next: Partial<Draft>): void => {
     setDraft((now) => ({ ...now, ...next }));
     setSaved(false);
-    if (next.name === undefined && next.models === undefined) setCheck(undefined);
+    if (next.name !== undefined || next.models !== undefined) return;
+    asked.current += 1;
+    setCheck(undefined);
+    setBusy((now) => (now === 'check' ? undefined : now));
   };
   const question = {
     ...(connection ? { id: connection.id } : {}),
@@ -99,46 +115,60 @@ function ConnectionForm(props: {
     ...(draft.format ? { format: draft.format } : {}),
     ...(draft.isKeyRemoved ? { key: null } : draft.key.trim() ? { key: draft.key.trim() } : {}),
   };
-  const attempt = async (what: 'check' | 'save', work: () => Promise<void>): Promise<void> => {
-    setBusy(what);
+  const say = (err: unknown): void => {
+    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  };
+  const read = async (): Promise<void> => {
+    const turn = asked.current;
+    setBusy('check');
     try {
-      await work();
+      const found = await checkConnection(call, question);
+      if (asked.current !== turn) return;
+      setCheck(found);
+      if (hasKey && !isAtServerOf(found.address, draft.address)) setMovedTo(found.address);
+      setDraft((now) => ({ ...now, address: found.address, format: found.format }));
+      setBusy(undefined);
     } catch (err) {
-      if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
-    } finally {
+      if (asked.current !== turn) return;
+      say(err);
       setBusy(undefined);
     }
   };
-  const read = (): Promise<void> => attempt('check', async () => {
-    const found = await checkConnection(call, question);
-    setCheck(found);
-    setDraft((now) => ({ ...now, address: found.address, format: found.format }));
-  });
-  const save = (event: FormEvent): void => {
+  const save = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
-    void attempt('save', async () => {
+    const turn = asked.current;
+    setBusy('save');
+    try {
       const { connection: kept, check: found } = await saveConnection(call, {
         ...question,
         name: draft.name.trim() || connectionNameOf(draft.address),
         models,
       });
       onSaved();
+      const isTypedOn = newest.current !== draft;
       if (found.problem === undefined || models.length > 0) {
         onNotify(`${kept.name} is saved. ${connectionCheckLine(found, models)}`, found.problem === undefined ? 'success' : 'info');
-        onClose();
-        return;
+        if (!isTypedOn) {
+          onClose();
+          return;
+        }
       }
       setConnection(kept);
-      setDraft(draftOf(kept));
-      setCheck(found);
-      setSaved(true);
-    });
+      // What was typed while it was saved stays, to be saved as well.
+      setDraft((now) => typedSince(now, draft, draftOf(kept)));
+      if (asked.current === turn) setCheck(found);
+      setSaved(!isTypedOn);
+    } catch (err) {
+      say(err);
+    } finally {
+      setBusy(undefined);
+    }
   };
   const leave = (): void => { if (isTyped) setLeaving(true); else onClose(); };
 
   return (
     <SignInDialogFrame title={props.connection ? `Edit ${props.connection.name}` : 'Add a connection'} onClose={leave}>
-      <form style={{ display: 'flex', flexDirection: 'column', gap: 10 }} onSubmit={save}>
+      <form style={{ display: 'flex', flexDirection: 'column', gap: 10 }} onSubmit={(event) => void save(event)}>
         <Field label="Address" help="Where the proxy or model server is. On this computer, in your network or on the internet.">
           <span className="gv-row">
             <input
@@ -156,26 +186,14 @@ function ConnectionForm(props: {
             </button>
           </span>
         </Field>
-        <Field label="Key" help={connection?.key === 'variable' ? `Now from ${connection.keyName}. A key you type is used instead.` : hasKey ? undefined : 'Leave it empty if none is needed.'}>
-          <span className="gv-row">
-            <input
-              {...AS_TYPED}
-              className="gv-input gv-mono"
-              style={{ flex: 1, minWidth: 0 }}
-              type="password"
-              autoComplete="new-password"
-              placeholder={draft.isKeyRemoved ? 'Removed when you save' : hasKey ? 'Stored. Type a new one to replace it.' : ''}
-              disabled={draft.isKeyRemoved}
-              value={draft.key}
-              onChange={(event) => change({ key: event.target.value })}
-            />
-            {hasKey && (
-              <button type="button" className="gv-btn" onClick={() => change({ key: '', isKeyRemoved: !draft.isKeyRemoved })}>
-                {draft.isKeyRemoved ? 'Keep it' : 'Remove'}
-              </button>
-            )}
-          </span>
-        </Field>
+        <KeyField
+          typed={draft.key}
+          isRemoved={draft.isKeyRemoved}
+          hasKey={hasKey}
+          isRemovable={hasKey}
+          help={keyHelp}
+          onChange={(key, isKeyRemoved) => change({ key, isKeyRemoved })}
+        />
         <Field label="Format">
           <select
             className="gv-select"

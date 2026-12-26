@@ -982,7 +982,7 @@ export class GoodVibesClient {
       ? { ...idempotencyKeyOrOptions, timeoutMs: idempotencyKeyOrOptions.timeoutMs ?? timeoutMs }
       : { idempotencyKey: idempotencyKeyOrOptions, timeoutMs };
     if (this.options.showsFiles) this.lateFiles.keep(params);
-    return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.idempotencyKey !== undefined);
+    return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.isRepeatable ?? callOptions.idempotencyKey !== undefined);
   }
 
   /** Stops a call that takes long (`state.waitingCalls`), or the waiting for it when the service can't stop it. */

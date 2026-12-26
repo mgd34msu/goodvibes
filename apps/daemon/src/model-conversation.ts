@@ -3,10 +3,11 @@
  * again from what is stored whenever the agent opens the session anew.
  */
 import { z } from 'zod';
-import { partsOf, partTexts, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
+import { isWaitRow, partsOf, partTexts, type AttachmentRecord, type MessagePart, type MessageRecord, type ToolActivitySummary } from '@goodvibes/contracts';
 import { boundToolImages, type ContextEditEntry, type ConversationMessage } from '@goodvibes/driver-native';
 import {
   addModelMessages,
+  changeModelMessages,
   listContextEdits,
   listModelMessageParts,
   readModelMessages,
@@ -87,6 +88,16 @@ export function keepConversation(
   }), options);
 }
 
+/** What became of a call that failed is only known now: the model reads this as its result, whatever was kept of it. */
+export function changeFailedResult(sink: EventSink, turn: Turn, callId: string, content: string): void {
+  for (const part of listModelMessageParts(sink.db, turn.sessionId).get(turn.turnId) ?? []) {
+    const messages = readPart(sink, turn, part);
+    if (!messages.some((m) => m.toolCallId === callId)) continue;
+    changeModelMessages(sink.db, turn.sessionId, turn.turnId, part.seq,
+      messages.map((m) => (m.toolCallId === callId ? { ...m, content, isError: true } : m)));
+  }
+}
+
 /** What the model has of a session's conversation, without the instructions and without the turn `exceptTurnId`. */
 export function storedConversation(sink: EventSink, dataDir: string, sessionId: string, exceptTurnId?: string): ConversationMessage[] {
   const contents = new Map<string, string | undefined>();
@@ -117,10 +128,10 @@ export function storedConversation(sink: EventSink, dataDir: string, sessionId: 
   });
 }
 
-/** With the text of the files attached to messages that no turn has given to the model yet. */
-export async function withFileTexts(dataDir: string, sessionId: string, messages: readonly ConversationMessage[]): Promise<ConversationMessage[]> {
+/** With the text of the files attached to messages that no turn has given to the model yet. `window` is how much the model takes, in tokens. */
+export async function withFileTexts(dataDir: string, sessionId: string, messages: readonly ConversationMessage[], window?: number): Promise<ConversationMessage[]> {
   return Promise.all(messages.map(async (message) => {
-    const whole = await withAttachedTexts(dataDir, sessionId, message);
+    const whole = await withAttachedTexts(dataDir, sessionId, message, window);
     return whole === message ? message : { ...whole, written: message.written ?? message.content };
   }));
 }
@@ -233,7 +244,7 @@ function fromReply(sink: EventSink, reply: MessageRecord, keptCalls: ReadonlySet
   const all: readonly MessagePart[] = partsOf({ ...reply, content });
   const texts = partTexts(all, content);
   const parts = all.slice(all.findLastIndex((p) => p.kind === 'tool' && keptCalls.has(p.callId)) + 1);
-  const calls = new Map((reply.tools ?? []).map((t) => [t.callId, t]));
+  const calls = new Map((reply.tools ?? []).filter((t) => !isWaitRow(t)).map((t) => [t.callId, t]));
   const said: ConversationMessage[] = [];
   let text = '';
   let round: ToolActivitySummary[] = [];
@@ -316,6 +327,7 @@ const MovedMessageSchema = z.object({
     mimeType: z.string(),
     path: z.string().optional(),
     pages: z.object({ first: z.number(), last: z.number().optional() }).optional(),
+    partOf: z.number().optional(),
   })).optional(),
   hadImages: z.boolean().optional(),
 }) satisfies z.ZodType<KeptMessage>;
@@ -351,8 +363,10 @@ export function keepMovedConversation(
   sink: EventSink,
   dataDir: string,
   sessionId: string,
-  { conversation, files, messageIds }: {
+  { conversation, attached, files, messageIds }: {
     readonly conversation: MovedConversation;
+    /** The hashes of the attachments that are kept beside the messages. */
+    readonly attached: readonly string[];
     readonly files: z.infer<typeof MovedFilesSchema>;
     readonly messageIds: ReadonlyMap<string, string>;
   },
@@ -360,7 +374,7 @@ export function keepMovedConversation(
   for (const { turnId, summaryId, messages } of conversation) {
     addModelMessages(sink.db, sessionId, turnId, withMessageIds(messages, messageIds), { startsTurn: false, summaryId });
   }
-  for (const hash of filesToMove(conversation)) {
+  for (const hash of new Set([...filesToMove(conversation), ...attached])) {
     const dataBase64 = files[hash];
     if (dataBase64 !== undefined) keepSeenFile(dataDir, sessionId, { mimeType: '', dataBase64 });
   }

@@ -25,6 +25,7 @@ import {
 } from './confinement.ts';
 import {
   emitPluginEvent,
+  endHookCommands,
   releasePluginEventReservations,
   reservePluginEventEmit,
   type PluginHostDispatchContext,
@@ -125,6 +126,10 @@ export interface PluginHostLifecycleContext extends PluginHostDispatchContext, H
   readonly runtimeVersion?: string | undefined;
   readonly fallbackPluginKv: Map<string, Map<string, { readonly json: string; readonly bytes: number }>>;
   readonly statuses: Map<string, PluginRuntimeStatus>;
+  /** Unloaded before they had come up. */
+  readonly unwanted: Set<string>;
+  /** Ends the loading of the plugin that is being loaded now. */
+  readonly beingLoaded: Map<string, AbortController>;
   resolveRawWorkspaceRoot(): string;
   getStatus(): readonly PluginRuntimeStatus[];
   handlePluginQuarantined(pluginId: string, unloadState: { unloaded: boolean }, reason: string): void;
@@ -137,6 +142,7 @@ export function unregisterActiveSynchronously(
 ): void {
   active.unloadState.unloaded = true;
   releasePluginEventReservations(ctx, active.id);
+  endHookCommands(ctx, `plugin:${active.id}`);
   try { ctx.callbacks.onPluginUnloaded?.(active.id, reason); } catch { /* best-effort */ }
   for (const tool of active.tools) {
     try { ctx.callbacks.unregisterTool?.(tool.name, active.id); } catch { /* best-effort */ }
@@ -434,8 +440,18 @@ export async function performPluginReload(
     );
   };
 
-  for (const receipt of installed) {
+  ctx.unwanted.clear();
+  const oneAfterTheOther = function* (): Generator<InstalledBundleReceipt> {
+    for (const receipt of installed) {
+      const wasLoading = ctx.statuses.get(receipt.id)?.state === 'loading';
+      yield receipt;
+      if (wasLoading) ctx.callbacks.onPluginSettled?.(receipt.id);
+    }
+  };
+
+  for (const receipt of oneAfterTheOther()) {
     if (ctx.isDisposed()) break;
+    if (ctx.unwanted.has(receipt.id)) continue;
 
     if (!isBundleAllowedByPolicy(receipt.id, 'plugin', ctx.allowedPluginsSet)) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
@@ -613,6 +629,20 @@ export async function performPluginReload(
     const seenChannelWebhookPaths = new Set<string>();
     const seenPanelIds = new Set<string>();
 
+    if (!ctx.activePlugins.has(manifest.id)) {
+      ctx.statuses.set(
+        manifest.id,
+        buildInactivePluginStatus({
+          id: manifest.id,
+          displayName: manifest.name,
+          version: manifest.version,
+          trustTier: effectiveTier,
+          state: 'loading',
+        }),
+      );
+    }
+    const end = new AbortController();
+    ctx.beingLoaded.set(manifest.id, end);
     let newInstance: SandboxedPluginInstance | undefined;
     try {
       const bridgedToolMap = new WeakMap<BridgedPluginTool, PluginRuntimeToolRegistration>();
@@ -649,6 +679,7 @@ export async function performPluginReload(
         ...(ctx.uiPromptWaitTimeoutMs !== undefined ? { uiPromptWaitTimeoutMs: ctx.uiPromptWaitTimeoutMs } : {}),
         ...(ctx.memoryBytes !== undefined ? { memoryBytes: ctx.memoryBytes } : {}),
         ...(ctx.useWorker !== undefined ? { useWorker: ctx.useWorker } : {}),
+        signal: end.signal,
         host: {
           log: (level, msg) => ctx.callbacks.log?.(manifest.id, level, msg),
           getConfig: (key) => {
@@ -1742,6 +1773,7 @@ export async function performPluginReload(
         releasePluginEventReservations(ctx, manifest.id);
       }
       if (ctx.isDisposed()) break;
+      if (ctx.unwanted.has(manifest.id)) continue;
       const errMsg = err instanceof Error ? err.message : String(err);
       if (prior && !downgraded && ctx.activePlugins.has(manifest.id)) {
         ctx.statuses.set(
@@ -1764,6 +1796,8 @@ export async function performPluginReload(
           }),
         );
       }
+    } finally {
+      ctx.beingLoaded.delete(manifest.id);
     }
   }
 

@@ -29,6 +29,7 @@ import {
   type NextMessageSuggestion,
   type PermissionMode,
   type ProgramServerRef,
+  type RunningHook,
   type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -50,7 +51,7 @@ import { LineQueue } from '../line-queue.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
-import { arrivedMessages, rememberUnanswered, unansweredMessage, type MessageHooks } from '../send-message.ts';
+import { arrivedMessages, rememberUnanswered, unansweredMessage, type FilesOnTheWay, type MessageHooks } from '../send-message.ts';
 import { folderOfSession, folderOfSessionHere } from '../session-folder.ts';
 import { attachedFilesNotice, readSentPrompt } from '../tui-helpers.ts';
 import { sanitizeDisplayText, sanitizeStyledAnsi, stripDangerousAnsi } from './ansi-sanitize.ts';
@@ -102,7 +103,8 @@ import type {
 } from './modals.ts';
 import type { ConnectionScreen } from './connections.ts';
 import type { ImportScreen } from './modals/import-conversations.ts';
-import type { MailScreen } from './modals/mail.ts';
+import type { Mail, MailScreen } from './modals/mail.ts';
+import type { PagedRows } from './paged-rows.ts';
 import type { PluginLogView } from './modals/plugin-log.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
@@ -113,7 +115,9 @@ import {
 } from './palette-probe.ts';
 import type { ChannelScreen } from './channel-screen.ts';
 import type { ContractChangeScreen } from './contract-change.ts';
+import type { PagesModal } from './pages.ts';
 import type { ProgramAccountsScreen } from './program-accounts.ts';
+import type { PurchaseScreen } from './purchase-screen.ts';
 import type { MarkdownRow } from './markdown-table.ts';
 import { renderMarkdownRows, StreamingMarkdownRenderer } from './renderer.ts';
 import { BookmarkStore, SelectionManager, type ClipboardContent, type CopyOutcome } from './selection-clipboard.ts';
@@ -143,6 +147,8 @@ export type ActiveWorkspaceModal =
   | ProgramAccountsScreen
   | ConnectionScreen
   | ChannelScreen
+  | PurchaseScreen
+  | PagesModal
   | ContractChangeScreen
   | {
       readonly kind: 'context';
@@ -271,6 +277,8 @@ export type ActiveWorkspaceModal =
       primaryHint?: string | undefined;
       deleteHint?: string | undefined;
       items: ResourceInspectorItem[];
+      /** In the list of hooks. */
+      runningHooks?: readonly RunningHook[] | undefined;
       query: string;
       /** What the daemon found for a query, best match first, as far as it is read. */
       found?: { readonly query: string; readonly items: readonly ResourceInspectorItem[]; readonly total: number } | undefined;
@@ -380,6 +388,7 @@ export type ActiveWorkspaceModal =
     }
   | (MailScreen & {
       readonly kind: 'mail';
+      mails: PagedRows<Mail>;
       /** Goes up when something on it changes, which draws it again. */
       change: number;
       /** New mail is being fetched from the accounts. */
@@ -597,6 +606,8 @@ export interface TuiSessionState {
   showThinking: boolean;
   showUsage: boolean;
   statusMessage: string | undefined;
+  /** The large files that go before a message of a session. */
+  sentFiles: { readonly sessionId: string; readonly files: FilesOnTheWay } | undefined;
   statusClearTimer: ReturnType<typeof setTimeout> | null;
   escapeFlushTimer: ReturnType<typeof setTimeout> | null;
   pasteTimeoutTimer: ReturnType<typeof setTimeout> | null;
@@ -715,6 +726,7 @@ export interface TuiSessionActions {
   readonly closeModal: (picked: PickerItem | null) => void;
   readonly openWorkspaceModal: (kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void>;
   readonly refreshPluginCommands?: (() => Promise<void>) | undefined;
+  readonly refreshOpenModelList?: (() => Promise<void>) | undefined;
   readonly openShortcutsModal: () => void;
   readonly openApprovalDetailModal: (approval: ApprovalRecord) => void;
   readonly applyAutonomyLevel: (nextLvl: AutonomyLevel) => Promise<void>;
@@ -929,6 +941,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     showThinking: deps.verbose,
     showUsage: !deps.quiet,
     statusMessage: undefined,
+    sentFiles: undefined,
     statusClearTimer: null,
     escapeFlushTimer: null,
     pasteTimeoutTimer: null,
@@ -1048,6 +1061,11 @@ export function isAnswering(s: TuiSessionState): boolean {
   return s.pendingPluginPrompts.length > 0 || openQuestionCard(s) !== undefined;
 }
 
+/** The large files that go before the message just sent in the session on screen. */
+export function shownFilesOnTheWay(s: TuiSessionState): FilesOnTheWay | undefined {
+  return s.sentFiles?.sessionId === s.activeSessionId ? s.sentFiles.files : undefined;
+}
+
 /** What the session's program goes on with after its reply, as one line. */
 export function shownBackgroundWork(s: TuiSessionState): string | undefined {
   return isTurnRunning(s) ? undefined : backgroundWorkLine(s.client.getState(), s.activeSessionId);
@@ -1064,7 +1082,7 @@ export function shownWaiting(s: TuiSessionState): { readonly text: string; reado
   const st = s.client.getState();
   const [first, ...more] = waitingWork(st.waitingCalls);
   if (!first) return undefined;
-  const isEscFree = s.openedFrom.length === 0 && !isTurnRunning(s) && shownBackgroundWork(s) === undefined;
+  const isEscFree = s.openedFrom.length === 0 && !isTurnRunning(s) && shownBackgroundWork(s) === undefined && shownFilesOnTheWay(s) === undefined;
   return {
     text: `${waitingLine(first, st.connection)}${more.length > 0 ? ` · and ${more.length} more` : ''}`,
     ...(isEscFree ? { stops: first } : {}),

@@ -5,18 +5,23 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import type { ConnectionFormat } from '@goodvibes/contracts/connections';
+import { serverKeyPart } from '@goodvibes/policy';
 import { assertSafeServiceBaseUrl, isCloudMetadataHost, writeFileAtomic } from '@goodvibes/sandbox';
 import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catalog.ts';
 import { asRecord } from './wire-shared.ts';
 
-/** What follows `provider.connection.` in the name the key of a connection is stored under. */
-export function connectionKeyPart(id: string): string {
+/**
+ * What follows `provider.connection.` in the name of a stored key: the connection, and with an address the server
+ * there. A connection that has had more than one address may have a key for each.
+ */
+export function connectionKeyPart(id: string, address?: string): string {
   // An id written by hand may have characters or a length that no stored name can have.
-  return /^[a-z0-9._-]{1,100}$/.test(id) ? id : createHash('sha256').update(id).digest('hex');
+  const part = /^[a-z0-9._-]{1,64}$/.test(id) ? id : createHash('sha256').update(id).digest('hex');
+  return `${part}:${address === undefined ? '' : serverKeyPart(address)}`;
 }
 
-export function connectionKeyName(id: string): string {
-  return `provider.connection.${connectionKeyPart(id)}`;
+export function connectionKeyName(id: string, address?: string): string {
+  return `provider.connection.${connectionKeyPart(id, address)}`;
 }
 
 /** One entry of the file. */
@@ -125,7 +130,7 @@ function readEntries(list: readonly unknown[]): readonly ConnectionEntry[] {
         defaultModels: models.map((model) => `${id}/${model}`),
         localOnly: entry['localOnly'] === true,
         isConnection: true,
-        keySecret: connectionKeyName(id),
+        keySecret: connectionKeyName(id, address),
       },
     };
   });

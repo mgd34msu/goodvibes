@@ -26,6 +26,23 @@ export const pdfOfMessage = (client: Client, sessionId: string, messageId: strin
   ask: askAbout(client, 'session.attachedPdf', { sessionId, messageId, attachmentId: file.id }),
 });
 
+/** An attached file that is too large to stand in its message. */
+export interface StoredFile {
+  readonly id: string;
+  readonly sizeBytes: number;
+  readonly load: (signal: AbortSignal) => Promise<Uint8Array>;
+}
+
+export const storedFileOf = (client: Client, sessionId: string, messageId: string, file: AttachmentRecord): StoredFile | undefined =>
+  client && file.storedAs !== undefined ? {
+    id: file.storedAs,
+    sizeBytes: file.sizeBytes,
+    load: async (signal) => {
+      const { getLargeFile } = await import('./large-files.ts');
+      return new Uint8Array(await (await getLargeFile(client, { sessionId, messageId, fileId: file.id }, { signal })).arrayBuffer());
+    },
+  } : undefined;
+
 export const pdfOfMail = (client: Client, file: { readonly id: string; readonly filename: string }): ShownPdf => ({
   id: file.id,
   name: file.filename,

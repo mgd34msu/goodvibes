@@ -539,12 +539,8 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
   });
 
   test('D4 M-25: handleChannelInbound queues follow-up messages on already-hardened running channel sessions without killing active driver, and leaves the user\'s own program running', async () => {
-    const isolatedEnvKeys = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
-    const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
-    for (const k of isolatedEnvKeys) {
-      savedEnv[k] = process.env[k];
-      delete process.env[k];
-    }
+    const savedDecisionUrl = process.env['TYPESAFE_BASE_URL'];
+    delete process.env['TYPESAFE_BASE_URL'];
     const dataDir = makeTempDir('gv-d4m25-data-');
     const wsDir = makeTempDir('gv-d4m25-ws-');
 
@@ -728,10 +724,7 @@ describe('Daemon session, channel, turn, and RPC security hardening', () => {
       await daemon.stop().catch(() => {});
       rmSync(dataDir, { recursive: true, force: true });
       rmSync(wsDir, { recursive: true, force: true });
-      for (const k of isolatedEnvKeys) {
-        if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
-        else delete process.env[k];
-      }
+      if (savedDecisionUrl !== undefined) process.env['TYPESAFE_BASE_URL'] = savedDecisionUrl;
     }
   });
 });

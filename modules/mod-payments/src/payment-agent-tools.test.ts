@@ -160,7 +160,10 @@ function makeHost(levels: Record<string, AutonomyLevel>, waitMs: number) {
     },
     goOn: (sessionId, text) => goneOn.put({ sessionId, text }),
     tellUser: () => {},
+    tellCutOffOrders: () => {},
+    changed: () => {},
     started: async () => {},
+    isEnding: () => false,
   };
   return {
     host,

@@ -1,3 +1,4 @@
+import { NoAnswerError } from '@goodvibes/sandbox';
 import { APIConnectionError, APIError, APITimeoutError } from './wire-types.ts';
 import { JudgmentError } from './errors.ts';
 
@@ -38,6 +39,8 @@ export function retryable(error: unknown): boolean {
 export function connectionRefused(error: unknown): boolean {
   if (!(error instanceof APIConnectionError)) return false;
   const cause: unknown = (error as { readonly cause?: unknown }).cause;
+  // A name server that refuses says nothing about the endpoint.
+  if (cause instanceof NoAnswerError && cause.isLookup) return false;
   const code = typeof cause === 'object' && cause !== null ? (cause as { readonly code?: unknown }).code : undefined;
   return code === 'ConnectionRefused' || code === 'ECONNREFUSED';
 }

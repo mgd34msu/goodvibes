@@ -162,16 +162,15 @@ describe('Persisted offline MCP servers: visibility, background backoff reconnec
         mcpReconnectMaxDelayMs: 200,
       });
       try {
-        // (a) Server is NOT silently dropped: appears in mcp.servers.list as reconnecting with lastError & redacted target.
-        const listedOffline = await callRpc<{ servers: McpServerListItem[] }>(
-          d2.url,
-          d2.token,
-          'mcp.servers.list',
-        );
-        expect(listedOffline.ok).toBe(true);
-        const offlineEntry = listedOffline.result?.servers.find((s) => s.id === 'bg-srv');
-        expect(offlineEntry).toBeDefined();
-        expect(offlineEntry?.status).toBe('reconnecting');
+        // (a) Server is NOT silently dropped: appears in mcp.servers.list as reconnecting, with lastError after the first try,
+        // & redacted target.
+        let offlineEntry: McpServerListItem | undefined;
+        await waitUntil(async () => {
+          const res = await callRpc<{ servers: McpServerListItem[] }>(d2.url, d2.token, 'mcp.servers.list');
+          offlineEntry = res.result?.servers.find((s) => s.id === 'bg-srv');
+          expect(offlineEntry?.status).toBe('reconnecting');
+          return offlineEntry?.lastError !== undefined;
+        });
         expect(offlineEntry?.toolCount).toBe(0);
         expect(offlineEntry?.tools).toEqual([]);
         expect(offlineEntry?.lastError).toBeTruthy();

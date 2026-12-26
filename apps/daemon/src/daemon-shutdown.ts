@@ -15,6 +15,7 @@ import {
 } from '@goodvibes/tools-core';
 import type { DaemonAuthManager, WsData } from './auth-principals.ts';
 import type { DaemonAutoUpdater } from './auto-updater.ts';
+import type { ChannelReplies } from './channel-replies.ts';
 import type { SubscriptionFlowTracker } from './daemon-boot.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -46,7 +47,7 @@ export interface DaemonCleanupRefs {
   calibrationWatcher: FSWatcher | null;
   server: ReturnType<typeof Bun.serve<WsData>> | null;
   mcpClients: Map<string, McpClientEntry> | null;
-  disposeMcpReconnectTimers: (() => void) | null;
+  disposeMcpReconnectTimers: (() => Promise<void>) | null;
   universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler> | null;
   drivers: DriverRegistry | null;
   auth: DaemonAuthManager | null;
@@ -117,11 +118,12 @@ export function createDaemonStopper(deps: {
   readonly engine: SessionEngine;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;
+  readonly channelReplies: Pick<ChannelReplies, 'allSent'>;
   readonly nativeDriver: NativeAgentDriver | undefined;
   readonly claudeDriver: ClaudeCodeAgentDriver | undefined;
   readonly drivers: DriverRegistry;
   readonly mcpClients: Map<string, McpClientEntry>;
-  readonly disposeMcpReconnectTimers: () => void;
+  readonly disposeMcpReconnectTimers: () => Promise<void>;
   readonly codeIndexSchedulers: Map<string, CodeIndexReindexScheduler>;
   readonly codeIndexStores: Map<string, CodeIndexStore>;
   readonly universalHttpMcp: ReturnType<typeof createUniversalHttpMcpHandler>;
@@ -153,6 +155,7 @@ export function createDaemonStopper(deps: {
     engine,
     activeDriverSessions,
     idleDriverSessions,
+    channelReplies,
     nativeDriver,
     claudeDriver,
     drivers,
@@ -269,6 +272,7 @@ export function createDaemonStopper(deps: {
       await runBoundedPhase([
         // Programs closed before now, and starts that were stopped.
         idleDriverSessions.allEnded(),
+        channelReplies.allSent(),
         ...activeDriverEntries.map((ds) =>
           Promise.resolve()
             .then(() => ds.session.stop())
@@ -289,16 +293,16 @@ export function createDaemonStopper(deps: {
         try { d.dispose?.(); } catch { /* ignore */ }
       }
       await runBoundedPhase([remainsEnded()]);
-      try { disposeMcpReconnectTimers(); } catch { /* ignore */ }
       const mcpClientEntries = [...mcpClients.values()];
       mcpClients.clear();
-      await runBoundedPhase(
-        mcpClientEntries.map((entry) =>
+      await runBoundedPhase([
+        disposeMcpReconnectTimers(),
+        ...mcpClientEntries.map((entry) =>
           Promise.resolve()
             .then(() => entry.client.stop())
             .catch(() => {}),
         ),
-      );
+      ]);
       for (const sched of [...codeIndexSchedulers.values()]) {
         try { sched.dispose(); } catch { /* ignore */ }
       }

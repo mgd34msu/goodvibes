@@ -29,6 +29,15 @@ export const STREAM_FILES_CHARS = 256 * 1024;
 /** The same over a WebSocket. */
 export const SOCKET_FILES_CHARS = 4 * 1024 * 1024;
 
+/**
+ * Whether a new file stands in its message, where it is at hand at once. A larger one, and one beside files that are
+ * large together, goes to the service in pieces (`session.addFile`).
+ */
+export function standsInMessage(sizeBytes: number, others: readonly { readonly sizeBytes: number; readonly dataBase64?: string | undefined }[]): boolean {
+  const together = others.reduce((sum, file) => sum + (file.dataBase64 === undefined ? 0 : file.sizeBytes), sizeBytes);
+  return sizeBytes <= 8 * 1024 * 1024 && together <= 10 * 1024 * 1024;
+}
+
 export type RpcOutcome =
   | { readonly ok: true; readonly result: unknown }
   | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number };

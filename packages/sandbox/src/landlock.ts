@@ -1,7 +1,8 @@
 import { existsSync, lstatSync, readdirSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { ContainmentUnavailableError } from './backends.ts';
+import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper } from './landlock-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
@@ -153,7 +154,7 @@ const LANDLOCK_BUN_LAUNCHER = [
   'const ofUse = (process.env.PATH || "").split(":").filter(isOfUse).join(":");',
   'if (process.env.PATH && ofUse !== process.env.PATH) { process.env.PATH = ofUse; libc.setenv(Buffer.from("PATH\\0"), Buffer.from(ofUse + "\\0"), 1); }',
   'if (cfg.first) libc.setenv(Buffer.from("PATH\\0"), Buffer.from(cfg.first + ":" + (process.env.PATH || "") + "\\0"), 1);',
-  'for (const [k, v] of Object.entries(cfg.env || {})) libc.setenv(Buffer.from(k + "\\0"), Buffer.from(v + "\\0"), 1);',
+  'for (const [k, v] of Object.entries(cfg.env || {})) libc.setenv(Buffer.from(k + "\\0"), Buffer.from(v + "\\0"), k.startsWith("GIT_TRACE2") ? 0 : 1);',
   'libc.unsetenv(Buffer.from("BUN_BE_BUN\\0"));',
   'const argvBufs = cmd.map((s) => Buffer.from(String(s) + "\\0"));',
   'const argvPtrs = new BigUint64Array(argvBufs.length + 1);',
@@ -202,6 +203,11 @@ export function buildLandlockWrappedCommand(
     readonly helper?: LandlockHelper | null | undefined;
     /** Only with `helper`: Git folders that are open although they lie in a closed one, except for what is fixed in them. */
     readonly gitFoldersInFixed?: readonly { readonly path: string; readonly fixed: readonly string[] }[] | undefined;
+    /**
+     * Only with `helper`: the folders with the worktrees of a repository, and which one in each is the command's own. The
+     * others are changed through the helper alone.
+     */
+    readonly worktrees?: ReadonlyMap<string, string> | undefined;
     /** Only with `helper`: what the commands of a session have in `/tmp`. */
     readonly shared?: SharedTmp | undefined;
   },
@@ -330,6 +336,7 @@ export function buildLandlockWrappedCommand(
   ]) {
     addRoIfExists(sysRo);
   }
+  for (const path of databaseSockets()) roSet.add(path);
   if (!options.isolateNetwork && existsSync('/etc/resolv.conf')) {
     try {
       const resolvSt = lstatSync('/etc/resolv.conf');
@@ -451,6 +458,9 @@ export function buildLandlockWrappedCommand(
   const hasStrictExclusionInside = (rootDir: string): boolean => readOnly.hasOneIn(rootDir) || writeDenied.hasOneIn(rootDir);
   /** Folders with something closed in them, and which names in each: `never`, or `later` for a folder that is missing. */
   const held = new Map<string, Map<string, 'never' | 'later'>>();
+  const worktrees = options.worktrees ?? new Map<string, string>();
+  /** Whether this is the folder of a worktree that isn't the command's own. */
+  const isOtherWorktree = (path: string): boolean => worktrees.has(dirname(path)) && worktrees.get(dirname(path)) !== basename(path);
   const hold = (folder: string, closed: readonly string[]): void => {
     if (held.has(folder)) return;
     const names = new Map<string, 'never' | 'later'>();
@@ -467,6 +477,11 @@ export function buildLandlockWrappedCommand(
       }
     }
     for (const [child, paths] of inMissing) if (names.get(relative(folder, child)) === 'later') hold(child, paths);
+    const inThis = join(folder, 'worktrees');
+    if (!worktrees.has(inThis)) return;
+    const isThere = lstatSync(inThis, { throwIfNoEntry: false }) !== undefined;
+    names.set('worktrees', isThere ? 'never' : 'later');
+    if (!isThere) hold(inThis, []);
   };
   /** What lies in a folder, except for links that lead out of it or back to it: these must not get any rights. */
   const entriesOf = remembered((folder: string): readonly { readonly child: string; readonly childReal: string; readonly entry: Dirent }[] => {
@@ -496,7 +511,7 @@ export function buildLandlockWrappedCommand(
     if (isAtOrInsideAnyExclusion(rootDir, isV4Wt)) {
       return;
     }
-    if (!hasStrictExclusionInside(rootDir)) {
+    if (!hasStrictExclusionInside(rootDir) && !worktrees.has(rootDir)) {
       rwSet.add(rootDir);
       return;
     }
@@ -509,8 +524,8 @@ export function buildLandlockWrappedCommand(
     // contains a sensitive path or nested read-only root, grant RW only to non-excluded sibling
     // subtrees (recursing down intermediate directories containing excluded descendants).
     for (const { child, childReal, entry } of entriesOf(rootDir)) {
-      if (isAtOrInsideAnyExclusion(child, isV4Wt) || (childReal !== child && isAtOrInsideAnyExclusion(childReal, isV4Wt))) continue;
-      if (hasStrictExclusionInside(child) || (childReal !== child && hasStrictExclusionInside(childReal))) {
+      if (isAtOrInsideAnyExclusion(child, isV4Wt) || (childReal !== child && isAtOrInsideAnyExclusion(childReal, isV4Wt)) || isOtherWorktree(child)) continue;
+      if (hasStrictExclusionInside(child) || (childReal !== child && hasStrictExclusionInside(childReal)) || worktrees.has(childReal)) {
         if (!entry.isDirectory()) continue;
         grantRwExcludingSubtrees(childReal, isV4Wt, depthRemaining - 1);
       } else {
@@ -521,8 +536,9 @@ export function buildLandlockWrappedCommand(
 
   /** Everything in a Git folder except for what is fixed. The folders on the way to that are looked after. */
   const grantGitFolder = (folder: string, fixed: readonly string[]): void => {
+    if (isOtherWorktree(folder)) return;
     const inside = fixed.filter((path) => isPathStrictlyInside(path, folder));
-    if (inside.length === 0) {
+    if (inside.length === 0 && !worktrees.has(folder)) {
       rwSet.add(folder);
       return;
     }
@@ -586,7 +602,7 @@ export function buildLandlockWrappedCommand(
   if (options.ownHome) rwSet.add(options.ownHome);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   for (const path of options.gitCommand?.readable ?? []) roSet.add(path);
-  for (const path of options.gitCommand?.writable ?? []) rwSet.add(path);
+  for (const path of [...(options.gitCommand?.writable ?? []), ...(options.gitCommand?.socket ? [options.gitCommand.socket] : [])]) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
   const globalGitSettings = options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null';
   const config = (): string => JSON.stringify({
@@ -595,7 +611,7 @@ export function buildLandlockWrappedCommand(
     abi: options.abiVersion,
     filter: callsForLandlock(options.abiVersion)?.unanswered ?? '',
     tmpdir: tmpTarget,
-    env: { GIT_CONFIG_GLOBAL: globalGitSettings },
+    env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...options.gitCommand?.env },
     ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
   });
   const withoutOwnFolders = options.helper ? '' : config();
@@ -631,6 +647,7 @@ export function buildLandlockWrappedCommand(
     };
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
+      ['databases', DATABASE_SOCKETS],
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
       ...[...roSet].map((path) => [path === '/proc' ? 'read' : 'ro', path] as const),
@@ -639,6 +656,7 @@ export function buildLandlockWrappedCommand(
         ['held', folder] as const,
         ...(isInOneOf(folder, roSet) ? [] : [['unread', ''] as const]),
         ...(options.gitSettings?.has(folder) ? [['settings', options.gitSettings.get(folder) ?? ''] as const] : []),
+        ...(worktrees.has(folder) ? [['trees', worktrees.get(folder) ?? ''] as const] : []),
         ...[...names].map(([name, kind]) => [kind, name] as const),
       ]),
       ...(options.shared

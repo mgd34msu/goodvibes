@@ -29,7 +29,6 @@ import {
   type MessageRecord,
   type ModuleContext,
   type PermissionMode,
-  type QueuedMessageRecord,
   type SessionEvent,
   type SessionRecord,
   type ToolActivitySummary,
@@ -94,6 +93,7 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
+import { addPiece, readPiece, storedFiles } from './arriving-files.ts';
 import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
@@ -162,6 +162,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     }
     assertPrincipalCanAccessSession(caller, sink.getSession(sessionId));
   };
+
+  /** How much a model of GoodVibes' own agent takes, in tokens. */
+  const windowOf = (model: string | undefined): number | undefined => nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
 
   const evictCachedDriver = async (sessionId: string): Promise<void> => {
     await idleDriverSessions.closeOf(sessionId);
@@ -627,7 +630,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.title !== undefined ? { title: p.title } : {}),
         ...(p.upToMessageId !== undefined ? { upToMessageId: p.upToMessageId } : {}),
       });
-      await linkSeenFiles(dataDir, p.sessionId, forked.id);
+      // At once, before anything can happen in the copy.
       exposure.inherit(p.sessionId, forked.id);
       policy.taintLedger.inherit(p.sessionId, forked.id);
       if (isTriggerOrigin(p.sessionId)) {
@@ -635,6 +638,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const caller = requestPrincipalStorage.getStore();
       daemon.narrowSessionCeiling(forked.id, p.sessionId, linkSessionLimit(live.peerLinksStore, caller));
+      await linkSeenFiles(dataDir, p.sessionId, forked.id);
       tellWarnings(forked.id);
       return sanitizeSessionRecordForPrincipal(forked, caller, buildExportRedactionContext());
     }),
@@ -680,15 +684,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         firstRemovedTurnId = removedSlice.find((m) => m.turnId)?.turnId;
         expectedRemovedCount = removedSlice.length;
       }
-      let workspaceRestored = false;
-      let leftAlone: readonly string[] = [];
-      if (p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId) {
-        const restored = await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId });
-        if (restored) {
-          workspaceRestored = restored.workspaceRestored;
-          leftAlone = restored.leftAlone ?? [];
-        }
-      }
+      const restored = p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId
+        ? await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId })
+        : undefined;
       if (live.daemonStopped || sink.isClosed()) {
         throw new Error('Daemon is shutting down');
       }
@@ -708,8 +706,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       return {
         ok: true,
         removedMessages: removed,
-        workspaceRestored,
-        ...(leftAlone.length > 0 ? { leftAlone } : {}),
+        workspaceRestored: false,
+        ...restored,
       };
     }),
   });
@@ -886,13 +884,39 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       sessionId: z.string().min(1),
       messageId: z.string().min(1),
       fileId: z.string().min(1),
+      /** Where to go on, as `nextOffset` said, in a file that comes in pieces (`storedAs`). */
+      offset: z.number().int().nonnegative().optional(),
     }),
-    handler: (p) => {
+    handler: async (p) => {
       assertSessionScope(p.sessionId);
       const message = sink.getMessage(p.messageId);
       const file = message?.sessionId === p.sessionId ? message.attachments?.find((a) => a.id === p.fileId) : undefined;
-      if (file?.dataBase64 === undefined) throw new Error(`This message has no such file: ${p.fileId}`);
-      return cleanRpcOutputForPrincipal({ dataBase64: file.dataBase64 }, requestPrincipalStorage.getStore(), buildExportRedactionContext());
+      if (file === undefined || (file.dataBase64 === undefined && file.storedAs === undefined)) throw new Error(`This message has no such file: ${p.fileId}`);
+      const piece = file.dataBase64 === undefined ? await readPiece(dataDir, p.sessionId, file, p.offset ?? 0) : { dataBase64: file.dataBase64 };
+      return cleanRpcOutputForPrincipal(piece, requestPrincipalStorage.getStore(), buildExportRedactionContext());
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.addFile',
+    riskClass: 'write',
+    description: 'Send one piece of a file that is too large to stand in a message; the answer to the last one names it for `attachments`',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      /** The same for all pieces of the file. */
+      fileId: z.string().min(1).max(256),
+      name: z.string().min(1).max(512),
+      sizeBytes: z.number().int().nonnegative(),
+      offset: z.number().int().nonnegative(),
+      /** Left out, what came of the file is removed: it is not to be sent after all. */
+      dataBase64: z.string().optional(),
+    }),
+    handler: async ({ sessionId, ...piece }) => {
+      assertSessionScope(sessionId);
+      const session = sink.getSession(sessionId);
+      if (!session) throw new Error(`Session not found: ${sessionId}`);
+      if (session.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+      return addPiece(dataDir, sessionId, piece);
     },
   });
 
@@ -964,7 +988,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   const attachmentOf = (p: z.infer<typeof attachmentInput>): AttachmentRecord => {
     const message = sink.getMessage(p.messageId);
     const file = message?.sessionId === p.sessionId ? message.attachments?.find(({ id }) => id === p.attachmentId) : undefined;
-    if (!file?.dataBase64) throw new Error('This file is no longer attached to the message.');
+    if (!file?.dataBase64 && !file?.storedAs) throw new Error('This file is no longer attached to the message.');
     return file;
   };
 
@@ -1023,6 +1047,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     },
   });
 
+  /** The files of a new message. One sent again in a branch can have files that only the session it came from has. */
+  const filesOf = (p: { readonly sessionId: string; readonly attachments?: readonly AttachmentRecord[] | undefined }): Promise<AttachmentRecord[] | undefined> => {
+    const caller = requestPrincipalStorage.getStore();
+    return storedFiles(dataDir, p.sessionId, p.attachments, !isRestrictedDevicePrincipal(caller) && caller?.sessionId === undefined);
+  };
+
   ctx.registerRpc({
     method: 'turn.send',
     riskClass: 'write',
@@ -1041,6 +1071,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
       if (!p.content.trim()) throw new Error('Message content cannot be empty');
       await assertSessionTurnDriverAllowed(targetSession, p.content);
+      const attachments = await filesOf(p);
       const caller = requestPrincipalStorage.getStore();
       const isPeerCaller = isPeerPrincipal(caller);
       const isNonAdminCaller = isRestrictedDevicePrincipal(caller);
@@ -1114,7 +1145,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const paused = pausedFleetSessions.has(p.sessionId);
       if (!paused) fleet.clearSessionTerminated(p.sessionId);
       const sent = nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
-        attachments: p.attachments,
+        attachments,
         explicitOwnerTurn: true,
       }));
       return paused ? { ...sent, paused } : sent;
@@ -1160,6 +1191,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       if (!p.content.trim()) throw new Error('Steer content cannot be empty');
       await assertSessionTurnDriverAllowed(session, p.content);
+      const attachments = await filesOf(p);
       assertNotStopped();
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const ds = activeDriverSessions.get(p.sessionId);
@@ -1169,7 +1201,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (typed && session.status !== 'idle' && ds?.session.commands?.()?.some(({ name }) => name === typed.name)) {
         const { messageId } = nextMessages.typedBy(engine.sendMessage(p.sessionId, p.content, {
           ...steerOpts,
-          ...(p.attachments ? { attachments: p.attachments } : {}),
+          ...(attachments ? { attachments } : {}),
         }));
         return { steeredInPlace: false, steered: false, messageId };
       }
@@ -1180,11 +1212,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           cwd: resolveSessionCwd(p.sessionId),
           prompt: p.content,
         });
+        assertNotStopped();
         if (!preSteerHook.allowed) {
           throw new Error(preSteerHook.reason ?? 'Steer blocked by pre-turn hook');
         }
         const hookedContent = preSteerHook.prompt;
-        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, p.attachments ?? []);
+        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments ?? []);
         assertNotStopped();
         const liveSessAfterHook = sink.getSession(p.sessionId);
         if (!liveSessAfterHook) {
@@ -1226,7 +1259,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
             role: 'user',
             content: hookedContent,
-            ...(p.attachments?.length ? { attachments: p.attachments } : {}),
+            ...(attachments?.length ? { attachments } : {}),
             driverId: freshSess.driverId,
             deliveryState: 'sent',
             createdAt: now,
@@ -1252,11 +1285,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         // when dispatching the event-sourced turn (avoids double hook execution on `hookedContent`).
         assertNotStopped();
         fleet.clearSessionTerminated(p.sessionId);
-        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, p.attachments, steerOpts));
+        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, attachments, steerOpts));
         return { steeredInPlace: false, ...res };
       }
       fleet.clearSessionTerminated(p.sessionId);
-      const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, p.attachments, steerOpts));
+      const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, attachments, steerOpts));
       return { steeredInPlace: false, ...res };
      });
      // After it, because it may have ended the reply that waited for the answer.
@@ -1483,6 +1516,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           })),
           safetyCheckpoints: multiRes.safetyCheckpoints,
           leftAlone: multiRes.leftAlone,
+          notRemoved: multiRes.notRemoved,
         };
       } else {
         const result = await restoreHiddenCheckpoint({
@@ -1630,13 +1664,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         strategy: 'manual',
         trigger: 'manual',
         messageCount: stored.length,
-      });
+      }, daemon.daemonShutdownAbort.signal);
       if (!pluginPreCompact.allowed) {
         throw new Error(
           `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
         );
       }
-      const sourceMsgs = await withFileTexts(dataDir, p.sessionId, storedConversation(sink, dataDir, p.sessionId));
+      const sourceMsgs = await withFileTexts(dataDir, p.sessionId, storedConversation(sink, dataDir, p.sessionId), windowOf(sessionOrDefaultModel(sink, sess)));
       const maxChars = p.maxChars ?? 16_000;
       const now = Date.now();
       // An edit that names its message by position counts the messages on screen, and can be about one still to come.
@@ -1816,7 +1850,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           messagesBefore: sourceMsgs.length,
           messagesAfter: compacted.length,
           ...(snapshotId ? { snapshotId } : {}),
-        }).catch(() => {});
+        }, daemon.daemonShutdownAbort.signal).catch(() => {});
       }
       return {
         ok: true,
@@ -1839,9 +1873,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const session = sink.getSession(p.sessionId);
       if (!session) throw new Error(`Session "${p.sessionId}" not found`);
       if (!nativeDriver || session.driverId !== 'native') return {};
+      const model = sessionOrDefaultModel(sink, session);
       return nativeDriver.contextUse(
-        { id: session.id, model: sessionOrDefaultModel(sink, session) },
-        () => withFileTexts(dataDir, session.id, storedConversation(sink, dataDir, session.id)),
+        { id: session.id, model },
+        () => withFileTexts(dataDir, session.id, storedConversation(sink, dataDir, session.id), windowOf(model)),
       );
     },
   });

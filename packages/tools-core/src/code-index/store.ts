@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { z } from 'zod';
@@ -434,8 +434,16 @@ export class CodeIndexStore {
     if (this.dbPath !== ':memory:') {
       mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 });
     }
-    const db = new Database(this.dbPath, { create: true });
+    let db = new Database(this.dbPath, { create: true });
+    let isBuiltAgain = false;
     try {
+      if (db.query<{ user_version: number }, []>('PRAGMA user_version').get()!.user_version > CODE_INDEX_SCHEMA_VERSION) {
+        // From a later version. Everything in it can be read from the files again.
+        isBuiltAgain = this.wasBuilt(db);
+        db.close();
+        for (const file of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) rmSync(file, { force: true });
+        db = new Database(this.dbPath, { create: true });
+      }
       db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
       this.vectorBackend = loadSqliteVecOrFallback(db);
 
@@ -493,6 +501,16 @@ export class CodeIndexStore {
     } catch (err) {
       try { db.close(); } catch { /* ignore */ }
       throw err;
+    }
+    if (isBuiltAgain) void this.buildFull().catch(() => {});
+  }
+
+  /** For an index of a later version, which may keep this somewhere else: then it counts as built. */
+  private wasBuilt(db: Database): boolean {
+    try {
+      return this.readMeta(db, 'built_at') !== null;
+    } catch {
+      return true;
     }
   }
 

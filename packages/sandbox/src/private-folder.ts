@@ -19,15 +19,20 @@ const serviceName = (): string => (ownName ??= processName(process.pid) ?? `${pr
 const inUse = new Set<string>();
 const removals = new Map<string, Promise<void>>();
 
+/** A path in the folder where GoodVibes keeps its own data. */
+export function inDataFolder(name: string): string {
+  const place = listStandInRoots(process.env['HOME']?.trim() || homedir())[0];
+  if (!place) throw new Error('the folder of GoodVibes was not found');
+  return join(dirname(place), name);
+}
+
 /** A folder for one run of Git. It is covered in every sandbox: what lies in it may run outside, so nothing in there may write to it. */
 export class PrivateFolder {
   readonly path: string;
 
   /** Folders that were left behind are deleted from here on. */
   static async make(kind: 'commit-hooks' | 'git-filters'): Promise<PrivateFolder> {
-    const place = listStandInRoots(process.env['HOME']?.trim() || homedir())[0];
-    if (!place) throw new Error('the folder of GoodVibes was not found');
-    const root = join(dirname(place), kind);
+    const root = inDataFolder(kind);
     mkdirSync(root, { recursive: true, mode: 0o700 });
     for (const entry of readdirSync(root)) if (isAbandoned(root, entry)) remove(join(root, entry));
     // Without Bubblewrap programs see the real `/tmp`: what the ones of an earlier run have there goes first.

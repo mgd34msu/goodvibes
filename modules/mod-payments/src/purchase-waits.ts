@@ -37,8 +37,24 @@ export interface PurchaseHost {
   readonly goOn: (sessionId: string, text: string) => void;
   /** Say something to the user in the chat. */
   readonly tellUser: (sessionId: string, text: string) => void;
+  /**
+   * The service ended after these orders were sent and before the shop answered. Call it while the service starts, so
+   * that the agent has it as the result of its call when it goes on. The user is told once the service has started.
+   */
+  readonly tellCutOffOrders: (orders: readonly CutOffOrder[]) => void;
+  /** A purchase was opened or changed: the screens that show the purchases read them again. */
+  readonly changed: () => void;
   /** Resolves when the service has started up. */
   readonly started: () => Promise<void>;
+  /** The service is being ended. */
+  readonly isEnding: () => boolean;
+}
+
+export interface CutOffOrder {
+  readonly sessionId: string;
+  readonly windowId: string;
+  readonly forAgent: string;
+  readonly forUser: string;
 }
 
 export interface PurchaseQuestion {

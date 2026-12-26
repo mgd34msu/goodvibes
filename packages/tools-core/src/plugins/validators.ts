@@ -654,6 +654,11 @@ export interface BridgedPluginHook {
   unregister(): void;
 }
 
+/** When a plugin wants the command of its hook to be ended. A timer can't wait longer than 24 days. */
+export function hookTimeout(raw: unknown): { readonly timeoutMs?: number } {
+  return typeof raw === 'number' && raw > 0 ? { timeoutMs: Math.min(2 ** 31 - 1, Math.ceil(raw)) } : {};
+}
+
 export interface PluginPanelRenderedOutput {
   readonly content: string;
   readonly structured?: PluginStructuredPanelContent | undefined;
@@ -1013,6 +1018,8 @@ export interface LoadLimitedPluginOptions {
   readonly interruptBuf?: SharedArrayBuffer | undefined;
   /** Execute QuickJS-WASM inside an isolated Bun Worker thread (defaults to `true` in `loadLimitedPluginInWorker`). */
   readonly useWorker?: boolean | undefined;
+  /** Aborted when the plugin is not wanted any more before it has come up. */
+  readonly signal?: AbortSignal | undefined;
   readonly host?: BridgedPluginHostCallbacks | undefined;
 }
 

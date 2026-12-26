@@ -453,11 +453,18 @@ describe('regressions', () => {
       writeFileSync(stdioOfflineFlagPath, 'offline', 'utf8');
       observedAuthHeaders.length = 0;
       observedCustomHeaders.length = 0;
+      // The service is up before the first try of each server is over.
+      const listOnceTried = async (daemon: { readonly url: string; readonly token: string }) => {
+        for (;;) {
+          const listed = await callRpc<{
+            servers: Array<{ id: string; status: string; toolCount: number; lastError?: string }>;
+          }>(daemon.url, daemon.token, 'mcp.servers.list');
+          if (!listed.result?.servers.some((s) => !s.lastError)) return listed;
+        }
+      };
       const d2 = await startDaemon({ host: '127.0.0.1', port: 0, dataDir, dbPath });
       try {
-        const listedBefore = await callRpc<{
-          servers: Array<{ id: string; status: string; toolCount: number; lastError?: string }>;
-        }>(d2.url, d2.token, 'mcp.servers.list');
+        const listedBefore = await listOnceTried(d2);
         const offlineHttpBefore = listedBefore.result?.servers.find((s) => s.id === 'offline-http');
         const offlineStdioBefore = listedBefore.result?.servers.find((s) => s.id === 'offline-stdio');
         expect(offlineHttpBefore?.status).toBe('reconnecting');
@@ -505,6 +512,7 @@ describe('regressions', () => {
       const d3 = await startDaemon({ host: '127.0.0.1', port: 0, dataDir, dbPath });
       const d3Secrets = new EncryptedSecretsStore(dataDir);
       try {
+        await listOnceTried(d3);
         mcpHttpOnline = true;
         rmSync(stdioOfflineFlagPath, { force: true });
         // Explicit headers: {} MUST clear saved headers and NOT send stale ones

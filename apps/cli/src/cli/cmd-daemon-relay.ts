@@ -1,4 +1,3 @@
-import { rmSync } from 'node:fs';
 import { GoodVibesClient, type ClientAccess } from '@goodvibes/client-runtime';
 import type {
   AutonomyLevel,
@@ -7,6 +6,7 @@ import type {
   ShellSnapshot,
 } from '@goodvibes/contracts';
 import type { RunningDaemon } from '@goodvibes/daemon';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
 import {
   bootstrapDaemonConnection,
@@ -335,6 +335,6 @@ export async function cleanupCliDaemonSession(
   try {
     if (embeddedDaemon) await embeddedDaemon.stop();
   } finally {
-    if (ephemeralStandaloneDir) rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
+    if (ephemeralStandaloneDir) removeTreeSync(ephemeralStandaloneDir);
   }
 }

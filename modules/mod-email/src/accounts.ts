@@ -3,20 +3,15 @@ import { randomUUID } from 'node:crypto';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
-  resolveSafePublicDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { mailApi, outlookAttachments, outlookContent, showsPictures, type AccountRequest, type OutlookPart } from './api-attachments.ts';
-import { fetchGmailMail, gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
-import { addressHeader, parseRecipients, replyAddresses, type EmailFolder } from './headers-and-attachments.ts';
-import type { WrittenText } from './mail-content.ts';
-import { cutText, MAIL_FETCH_MS, MailTextError, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
+import type { AccountRequest } from './api-attachments.ts';
+import { connectFormer, isSameMailbox, keepFormer, type Mailbox } from './former-accounts.ts';
+import { parseRecipients } from './headers-and-attachments.ts';
+import { dropWalks, MAIL_WALKS_DDL, openGap } from './mail-walks.ts';
 import { sanitizeMimeContentType, sanitizeMimeFilename, type MimeAttachmentSpec } from './mime.ts';
-import type { FoundMail } from './old-mails.ts';
-import { buildContainedUrl, isSafeRemotePathSegment } from './pinned-transport.ts';
-import type { MailAttachments } from './received-attachments.ts';
+import { buildContainedUrl, pinnedEmailHttpsFetch } from './pinned-transport.ts';
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
 
@@ -52,71 +47,6 @@ export interface EmailAccountCredentials {
   readonly expiresAt?: number | undefined;
 }
 
-export interface GmailDeltaSyncResult {
-  readonly messages: ReadonlyArray<{
-    readonly externalId: string;
-    readonly threadId?: string | undefined;
-    readonly messageId?: string | undefined;
-    readonly inReplyTo?: string | undefined;
-    readonly references?: string | undefined;
-    readonly fromAddr: string;
-    readonly toAddr: string;
-    readonly replyTo?: string | undefined;
-    readonly subject: string;
-    readonly body: string;
-    readonly receivedAt: number;
-    /** Where Gmail has the mail, and the labels that say so. */
-    readonly folder?: EmailFolder | undefined;
-    readonly flags?: readonly string[] | undefined;
-    readonly received: MailAttachments;
-  }>;
-  /** Moves and removals of mails in Gmail, oldest first. */
-  readonly changes?: readonly GmailMailChange[] | undefined;
-  readonly nextHistoryId?: string | undefined;
-  readonly historyReset?: boolean | undefined;
-}
-
-interface GraphInboxMessage {
-  readonly id?: string;
-  /** False too when the only attachments are pictures in the text. */
-  readonly hasAttachments?: boolean;
-  readonly conversationId?: string;
-  readonly internetMessageId?: string;
-  readonly subject?: string;
-  readonly body?: { readonly contentType?: string; readonly content?: string };
-  readonly bodyPreview?: string;
-  readonly receivedDateTime?: string;
-  readonly from?: GraphPerson;
-  readonly toRecipients?: readonly GraphPerson[];
-  readonly replyTo?: readonly GraphPerson[];
-}
-
-interface GraphPerson {
-  readonly emailAddress?: { readonly name?: string; readonly address?: string };
-}
-
-/** Who sent a mail and who got it, and where its answers go when that is not its sender. */
-function graphPeople(m: GraphInboxMessage): { readonly from: string; readonly to: string; readonly replyTo?: string | undefined } {
-  const header = (people: readonly GraphPerson[] = []): string => addressHeader(people.map((p) => p.emailAddress ?? {}));
-  const replyTo = replyAddresses(header(m.replyTo), m.from?.emailAddress?.address ?? '');
-  return { from: header(m.from ? [m.from] : []), to: header(m.toRecipients), ...(replyTo ? { replyTo } : {}) };
-}
-
-/** When a mail came in, in milliseconds; 0 when Graph does not say. */
-function graphReceivedAt(m: GraphInboxMessage): number {
-  return m.receivedDateTime ? Date.parse(m.receivedDateTime) || 0 : 0;
-}
-
-/**
- * Time after which a sync fetches no further mail; the next one goes on. With the time one mail may take it lies below
- * the deadline of the sync, so what was fetched is always kept.
- */
-const GRAPH_SYNC_BUDGET_MS = 35_000;
-/** Less than for Graph: when a text cannot be read, Gmail is asked once more for the rest of the mail. */
-const GMAIL_SYNC_BUDGET_MS = 20_000;
-/** What `MAX_TEXT_BYTES` of text can take up in JSON, where one character can become six. */
-const MAX_JSON_TEXT_BYTES = 6 * MAX_TEXT_BYTES + 1024;
-
 const DEFAULT_GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const SAFE_TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_GRAPH_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -136,14 +66,6 @@ function assertSafeTenantId(raw: string): string {
     throw new Error('Invalid Microsoft OAuth tenantId: must be a safe path segment (no ".", "..", slashes, or control chars)');
   }
   return trimmed;
-}
-
-function combineAbortSignals(timeoutMs: number, ...signals: Array<AbortSignal | undefined>): AbortSignal {
-  const active: AbortSignal[] = [AbortSignal.timeout(timeoutMs)];
-  for (const s of signals) {
-    if (s) active.push(s);
-  }
-  return active.length === 1 ? active[0]! : AbortSignal.any(active);
 }
 
 export function validateMailHost(raw: string, label: string): string {
@@ -265,6 +187,31 @@ export function runSingleFlight<T>(
   });
 }
 
+/** `mod_email_former_accounts`: see former-accounts.ts. */
+export const EMAIL_ACCOUNTS_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_email_accounts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    email_address TEXT NOT NULL,
+    imap_host TEXT,
+    imap_port INTEGER,
+    smtp_host TEXT,
+    smtp_port INTEGER,
+    token_endpoint TEXT,
+    tenant_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_email_former_accounts (
+    id TEXT PRIMARY KEY,
+    provider TEXT,
+    email_address TEXT,
+    imap_host TEXT,
+    account_id TEXT
+  );
+`;
+
 export class EmailAccountRegistry {
   private readonly inflightRefresh = new Map<string, SingleFlightEntry<string>>();
   private readonly accountGen = new Map<string, number>();
@@ -277,22 +224,8 @@ export class EmailAccountRegistry {
     private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
     private readonly disposeSignal?: AbortSignal | undefined,
   ) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_email_accounts (
-        id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        provider TEXT NOT NULL,
-        email_address TEXT NOT NULL,
-        imap_host TEXT,
-        imap_port INTEGER,
-        smtp_host TEXT,
-        smtp_port INTEGER,
-        token_endpoint TEXT,
-        tenant_id TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-    `);
+    this.db.exec(EMAIL_ACCOUNTS_DDL);
+    this.db.exec(MAIL_WALKS_DDL);
   }
 
   private mapRow(r: {
@@ -316,7 +249,7 @@ export class EmailAccountRegistry {
     };
   }
 
-  registerAccount(input: {
+  registerAccount(given: {
     readonly id?: string | undefined;
     readonly label: string;
     readonly provider: EmailAccountProvider;
@@ -329,6 +262,17 @@ export class EmailAccountRegistry {
     readonly tenantId?: string | undefined;
     readonly credentials?: EmailAccountCredentials | undefined;
   }): EmailAccountRecord {
+    // Connecting a mailbox again, with a new password for instance, makes no second account. What is left out stays.
+    const connected = given.id?.trim() ? undefined : this.accountOf(given);
+    const input = connected === undefined ? given : {
+      ...given,
+      id: connected.id,
+      imapPort: given.imapPort ?? connected.imapPort,
+      smtpHost: given.smtpHost ?? connected.smtpHost,
+      smtpPort: given.smtpPort ?? connected.smtpPort,
+      tokenEndpoint: given.tokenEndpoint ?? connected.tokenEndpoint,
+      tenantId: given.tenantId ?? connected.tenantId,
+    };
     const id = input.id?.trim() || `eacc_${randomUUID().slice(0, 10)}`;
     if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id)) {
       throw new Error('Invalid email account identifier');
@@ -423,9 +367,10 @@ export class EmailAccountRegistry {
           || (existing.tenantId?.trim() || null) !== normalizedTenantId
         ),
       );
-      if (retargeted) {
-        this.purgeAccountCursors(id);
-      }
+      const mailbox: Mailbox = { provider: input.provider, emailAddress, imapHost: validatedImapHost };
+      if (existing && !isSameMailbox(existing, mailbox)) dropWalks(this.db, id);
+      if (existing && retargeted) this.forgetPosition(id, isSameMailbox(existing, mailbox) ? existing.provider : undefined);
+      if (!existing) connectFormer(this.db, { id, ...mailbox });
 
       // Persist new credentials INSIDE the SQLite savepoint so any secretStore failure rolls back
       // the SQLite host/endpoint/cursor changes and never retargets old credentials to a new host.
@@ -450,7 +395,7 @@ export class EmailAccountRegistry {
     for (const [key, entry] of this.inflightRefresh.entries()) {
       if (key.startsWith(prefix)) {
         this.inflightRefresh.delete(key);
-        try { entry.controller.abort(new Error(`Account "${accountId}" was removed or rotated`)); } catch { /* ignore */ }
+        try { entry.controller.abort(new Error(`Account "${accountId}" was removed or rotated during OAuth token refresh`)); } catch { /* ignore */ }
       }
     }
   }
@@ -459,12 +404,20 @@ export class EmailAccountRegistry {
     return this.accountGen.get(id) ?? 0;
   }
 
-  private purgeAccountCursors(accountId: string): void {
+  /**
+   * The next sync begins anew. What is fetched from Outlook then goes back to where this one ended; the others look for
+   * themselves what is missing.
+   */
+  private forgetPosition(accountId: string, provider: EmailAccountProvider | undefined): void {
     const tableExists = this.db.query<{ name: string }, []>(
       "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_email_cursors'",
     ).get();
     if (!tableExists) return;
-    this.db.query('DELETE FROM mod_email_cursors WHERE account_id = ?').run(accountId);
+    const cursors = this.db.query<{ historyId: string | null }, [string]>(
+      'DELETE FROM mod_email_cursors WHERE account_id = ? RETURNING history_id AS historyId',
+    ).all(accountId);
+    const syncedUntil = provider === 'msgraph-oauth' ? Date.parse(cursors[0]?.historyId ?? '') : Number.NaN;
+    if (syncedUntil >= 0) openGap(this.db, accountId, syncedUntil);
   }
 
   getAccount(id: string): EmailAccountRecord | null {
@@ -494,8 +447,19 @@ export class EmailAccountRegistry {
     this.accountGen.set(id, (this.accountGen.get(id) ?? 0) + 1);
     this.evictInflightRefreshes(id);
     this.secretStore?.delete(`email.account.${id}`);
-    this.purgeAccountCursors(id);
-    return this.db.query('DELETE FROM mod_email_accounts WHERE id = ?').run(id).changes > 0;
+    const account = this.getAccount(id);
+    this.forgetPosition(id, account?.provider);
+    if (!account) return false;
+    this.db.transaction(() => {
+      this.db.query('DELETE FROM mod_email_accounts WHERE id = ?').run(id);
+      keepFormer(this.db, account, this.accountOf(account)?.id);
+    })();
+    return true;
+  }
+
+  /** The account a mailbox is connected as. */
+  private accountOf(mailbox: Mailbox): EmailAccountRecord | undefined {
+    return this.listAccounts().find((account) => isSameMailbox(account, mailbox));
   }
 
   private static readonly UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -732,7 +696,7 @@ export class EmailAccountRegistry {
     );
   }
 
-  private async publicHttpsRequest(
+  private publicHttpsRequest(
     rawUrl: string,
     init: {
       readonly method?: string | undefined;
@@ -741,25 +705,10 @@ export class EmailAccountRegistry {
       readonly signal?: AbortSignal | undefined;
     },
   ): Promise<Response> {
-    const parsed = assertSafePublicHttpsUrl(rawUrl);
-    const shouldResolve = this.fetchImpl === fetch || this.dnsLookupFn !== undefined;
-    const dest = shouldResolve
-      ? await resolveSafePublicDestination(parsed.toString(), this.dnsLookupFn, { requireHttps: true })
-      : { url: parsed, addresses: [] as readonly string[] };
-    if (this.fetchImpl === fetch && dest.addresses.length > 0) {
-      const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, init);
-      if (resp.status >= 300 && resp.status < 400) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
-      }
-      return resp;
-    }
-    return this.fetchImpl(dest.url.toString(), {
-      ...(init.method ? { method: init.method } : {}),
-      redirect: 'error',
-      ...(init.headers ? { headers: init.headers } : {}),
-      ...(init.body !== undefined ? { body: init.body } : {}),
-      ...(init.signal ? { signal: init.signal } : {}),
+    const signals = [this.disposeSignal, init.signal].filter((s) => s !== undefined);
+    return pinnedEmailHttpsFetch(rawUrl, this.fetchImpl, this.dnsLookupFn, {
+      ...init,
+      signal: signals.length > 1 ? AbortSignal.any(signals) : signals[0],
     });
   }
 
@@ -823,7 +772,7 @@ export class EmailAccountRegistry {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: form.toString(),
-      signal: combineAbortSignals(15_000, this.disposeSignal, signal),
+      signal,
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
@@ -900,481 +849,10 @@ export class EmailAccountRegistry {
     return updated.accessToken!;
   }
 
-  /** Asks a mail service in the name of an account, for as long as the signal of each question allows. */
+  /** Asks a mail service in the name of an account. */
   async accountRequest(accountId: string, provider: 'gmail-oauth' | 'msgraph-oauth', signal?: AbortSignal): Promise<AccountRequest> {
-    return this.requestWith(await this.resolveFreshAccessToken(accountId, Date.now(), provider, signal));
-  }
-
-  private requestWith(token: string): AccountRequest {
+    const token = await this.resolveFreshAccessToken(accountId, Date.now(), provider, signal);
     return (url, within) => this.publicHttpsRequest(url, { headers: { authorization: `Bearer ${token}` }, signal: within });
-  }
-
-  /** Asks Gmail in the name of an account. */
-  async gmailRequest(accountId: string, signal?: AbortSignal): Promise<GmailRequest> {
-    const request = await this.accountRequest(accountId, 'gmail-oauth', signal);
-    return (url, maxMs = 15_000) => request(url, combineAbortSignals(maxMs, this.disposeSignal, signal));
-  }
-
-  /**
-   * Incremental Gmail delta sync via `users.history.list` (falls back to full list on 404/first sync).
-   * Every mail comes with the folder Gmail has it in; spam and trash are left out.
-   *
-   * When `options.isAlreadyIngested` is provided, message IDs already persisted locally are
-   * credited toward contiguous watermark advancement without re-fetching them or consuming
-   * the per-sync `limit` budget, eliminating livelock when a single Gmail `history` record
-   * contains more than `limit` added messages.
-   */
-  async syncGmailDelta(
-    accountId: string,
-    startHistoryId?: string,
-    limit = 20,
-    options?: {
-      readonly isAlreadyIngested?: ((gmailMessageId: string) => boolean) | undefined;
-      readonly signal?: AbortSignal | undefined;
-    },
-  ): Promise<GmailDeltaSyncResult> {
-    const MAX_HISTORY_PAGES = 20;
-    const deadlineAt = Date.now() + GMAIL_SYNC_BUDGET_MS;
-    const request = await this.gmailRequest(accountId, options?.signal);
-    const orderedMessageIds: string[] = [];
-    const seenMessageIds = new Set<string>();
-    const pendingMessageIds: string[] = [];
-    const fetchedOk = new Set<string>();
-    const changes: GmailMailChange[] = [];
-    const deletedIds = new Set<string>();
-    const historyRecords: Array<{ readonly id?: string | undefined; readonly messageIds: readonly string[] }> = [];
-    let nextHistoryId: string | undefined = startHistoryId;
-    let candidateHistoryId: string | undefined = startHistoryId;
-    let usedHistoryApi = false;
-    let historyReset = false;
-    let truncated = false;
-    let failedFetches = 0;
-
-    const maxHistoryId = (a: string | undefined, b: string | undefined): string | undefined => {
-      if (!b) return a;
-      if (!a) return b;
-      if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
-        return BigInt(b) > BigInt(a) ? b : a;
-      }
-      return b;
-    };
-
-    const enqueueCandidateId = (id: string): void => {
-      if (seenMessageIds.has(id)) return;
-      seenMessageIds.add(id);
-      orderedMessageIds.push(id);
-      if (!isSafeRemotePathSegment(id)) {
-        // Poison / path-traversal remote ID: skip without wedging watermark advancement
-        fetchedOk.add(id);
-        return;
-      }
-      if (options?.isAlreadyIngested?.(id)) {
-        fetchedOk.add(id);
-      } else {
-        pendingMessageIds.push(id);
-      }
-    };
-
-    if (startHistoryId) {
-      let pageToken: string | undefined;
-      const seenPageTokens = new Set<string>();
-      for (let page = 0; page < MAX_HISTORY_PAGES; page += 1) {
-        const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '';
-        const histResp = await request(
-          `https://gmail.googleapis.com/gmail/v1/users/me/history?startHistoryId=${encodeURIComponent(startHistoryId)}&historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved&maxResults=${Math.min(100, Math.max(50, limit))}${pageParam}`,
-        );
-        if (histResp.ok) {
-          usedHistoryApi = true;
-          type HistoryMessage = { message?: { id?: string; labelIds?: string[] }; labelIds?: string[] };
-          const data = (await readBoundedJsonStrict(histResp, 1024 * 1024, 'Gmail history')) as {
-            historyId?: string;
-            nextPageToken?: string;
-            history?: Array<{
-              id?: string;
-              messagesAdded?: HistoryMessage[];
-              messagesDeleted?: HistoryMessage[];
-              labelsAdded?: HistoryMessage[];
-              labelsRemoved?: HistoryMessage[];
-            }>;
-          };
-          if (data.historyId) candidateHistoryId = maxHistoryId(candidateHistoryId, data.historyId);
-          for (const h of data.history ?? []) {
-            const recIds: string[] = [];
-            for (const added of h.messagesAdded ?? []) {
-              const id = added.message?.id;
-              const labels = added.message?.labelIds ?? [];
-              if (id && !labels.includes('SPAM') && !labels.includes('TRASH')) {
-                recIds.push(id);
-                enqueueCandidateId(id);
-              }
-            }
-            for (const [entries, isAdded] of [[h.labelsRemoved, false], [h.labelsAdded, true]] as const) {
-              for (const entry of entries ?? []) {
-                const id = entry.message?.id;
-                const labels = gmailFolderLabels(entry.labelIds);
-                if (!id || labels.length === 0) continue;
-                changes.push({ id, added: isAdded ? labels : [], removed: isAdded ? [] : labels });
-                // Taken out of spam, or put back into the inbox, before it was ever fetched
-                if (isAdded && labels.includes('INBOX')) {
-                  recIds.push(id);
-                  enqueueCandidateId(id);
-                }
-              }
-            }
-            for (const gone of h.messagesDeleted ?? []) {
-              const id = gone.message?.id;
-              if (!id) continue;
-              changes.push({ id, added: [], removed: [], deleted: true });
-              deletedIds.add(id);
-            }
-            historyRecords.push({ id: h.id, messageIds: recIds });
-          }
-          if (data.nextPageToken) {
-            if (
-              pendingMessageIds.length >= limit
-              || page === MAX_HISTORY_PAGES - 1
-              || seenPageTokens.has(data.nextPageToken)
-            ) {
-              truncated = true;
-              break;
-            }
-            seenPageTokens.add(data.nextPageToken);
-            pageToken = data.nextPageToken;
-          } else {
-            break;
-          }
-        } else if (histResp.status !== 404 || page > 0) {
-          await histResp.body?.cancel().catch(() => {});
-          throw new Error(`Gmail history sync failed: HTTP ${histResp.status}`);
-        } else {
-          await histResp.body?.cancel().catch(() => {});
-          // History expired (404): clear stale cursor and fall through to recent message list
-          startHistoryId = undefined;
-          nextHistoryId = undefined;
-          candidateHistoryId = undefined;
-          historyReset = true;
-          break;
-        }
-      }
-      // A draft gets a new id each time Gmail saves it; versions that are gone again need no fetching.
-      for (let i = pendingMessageIds.length - 1; i >= 0; i -= 1) {
-        const id = pendingMessageIds[i]!;
-        if (!deletedIds.has(id)) continue;
-        fetchedOk.add(id);
-        pendingMessageIds.splice(i, 1);
-      }
-      if (pendingMessageIds.length > limit) truncated = true;
-    }
-
-    if (!startHistoryId) {
-      const listResp = await request(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(25, Math.max(1, limit))}`,
-      );
-      if (!listResp.ok) {
-        await listResp.body?.cancel().catch(() => {});
-        throw new Error(`Gmail message list failed: HTTP ${listResp.status}`);
-      }
-      const listData = (await readBoundedJsonStrict(listResp, 256 * 1024, 'Gmail list')) as { messages?: Array<{ id?: string }> };
-      for (const m of listData.messages ?? []) {
-        if (m.id) enqueueCandidateId(m.id);
-      }
-    }
-
-    const out: Array<{
-      externalId: string;
-      threadId?: string | undefined;
-      messageId?: string | undefined;
-      inReplyTo?: string | undefined;
-      references?: string | undefined;
-      fromAddr: string;
-      toAddr: string;
-      replyTo?: string | undefined;
-      subject: string;
-      body: string;
-      receivedAt: number;
-      folder: EmailFolder;
-      flags: readonly string[];
-      received: MailAttachments;
-    }> = [];
-
-    const isAborted = (): boolean => Boolean(this.disposeSignal?.aborted || options?.signal?.aborted);
-    let abortedMidLoop = false;
-
-    for (const id of pendingMessageIds.slice(0, limit)) {
-      const isOutOfTime = out.length > 0 && Date.now() > deadlineAt;
-      const mail = isAborted() || isOutOfTime ? undefined : await fetchGmailMail(request, id, { mayWait: out.length > 0 });
-      if (isAborted()) abortedMidLoop = true;
-      if (!mail || abortedMidLoop) {
-        truncated = true;
-        break;
-      }
-      if (mail === 'failed') {
-        // The watermark stays before this mail, so the next sync tries it again
-        failedFetches += 1;
-        continue;
-      }
-      fetchedOk.add(id);
-      if (mail === 'gone') continue;
-      if (
-        mail.historyId
-        && /^\d+$/.test(mail.historyId)
-        && (!candidateHistoryId || !/^\d+$/.test(candidateHistoryId) || BigInt(mail.historyId) > BigInt(candidateHistoryId))
-      ) {
-        candidateHistoryId = mail.historyId;
-      }
-      const from = mail.header('from');
-      const to = mail.header('to');
-      const messageId = mail.header('message-id');
-      const inReplyTo = mail.header('in-reply-to');
-      const references = mail.header('references');
-      const folder = gmailFolder(mail.labels, { from: from ?? '', to: to ?? '' });
-      if (!folder) continue;
-      const isOwn = folder === 'sent' || folder === 'drafts';
-      out.push({
-        externalId: `gmail:${accountId}:${id}`,
-        ...(mail.threadId ? { threadId: mail.threadId } : {}),
-        ...(messageId ? { messageId } : {}),
-        ...(inReplyTo ? { inReplyTo } : {}),
-        ...(references ? { references } : {}),
-        fromAddr: from ?? 'unknown@gmail.com',
-        toAddr: to ?? (isOwn ? '' : 'me@gmail.com'),
-        replyTo: replyAddresses(mail.header('reply-to'), from ?? ''),
-        subject: mail.header('subject') || '(no subject)',
-        body: mail.text,
-        receivedAt: mail.receivedAt ?? Date.now(),
-        folder,
-        flags: mail.labels,
-        received: mail.attachments ?? 'not known',
-      });
-    }
-
-    if (!abortedMidLoop && !isAborted()) {
-      // If initial sync or 404 history reset yielded no newly fetched messages with a historyId
-      // (e.g., all listed messages were already ingested or mailbox is empty), re-seed the
-      // watermark via Gmail users/me/profile so history_id is not stuck at NULL across polls.
-      if (!startHistoryId && !candidateHistoryId && !truncated && failedFetches === 0) {
-        try {
-          const profResp = await request('https://gmail.googleapis.com/gmail/v1/users/me/profile');
-          if (profResp.ok) {
-            const profData = (await readBoundedJsonStrict(profResp, 64 * 1024, 'Gmail profile')) as { historyId?: unknown };
-            if (typeof profData.historyId === 'string' && /^\d+$/.test(profData.historyId)) {
-              candidateHistoryId = maxHistoryId(candidateHistoryId, profData.historyId);
-            }
-          } else {
-            await profResp.body?.cancel().catch(() => {});
-          }
-        } catch {
-          // Best-effort watermark seed; leave cursor unset if profile call is unavailable
-        }
-      }
-      if (!truncated && failedFetches === 0 && candidateHistoryId) {
-        nextHistoryId = candidateHistoryId;
-      } else if (usedHistoryApi) {
-        // Advance safely to the highest contiguous history record ID whose messages (and all
-        // preceding messages) succeeded, avoiding livelock on pagination/limit truncation while
-        // never skipping failed or unfetched messages.
-        let safeWatermark: string | undefined;
-        for (const rec of historyRecords) {
-          if (rec.messageIds.some((mid) => !fetchedOk.has(mid))) {
-            break;
-          }
-          if (rec.id) {
-            safeWatermark = maxHistoryId(safeWatermark, rec.id);
-          }
-        }
-        if (safeWatermark) {
-          nextHistoryId = maxHistoryId(nextHistoryId, safeWatermark);
-        }
-      }
-    }
-
-    return {
-      messages: out,
-      ...(changes.length > 0 ? { changes } : {}),
-      ...(nextHistoryId ? { nextHistoryId } : {}),
-      ...(historyReset ? { historyReset: true } : {}),
-    };
-  }
-
-  private async listGraphInbox(
-    url: string,
-    token: string,
-    signal?: AbortSignal,
-  ): Promise<{ readonly messages: readonly GraphInboxMessage[]; readonly nextLink?: string | undefined }> {
-    const resp = await this.publicHttpsRequest(
-      url,
-      { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(15_000, this.disposeSignal, signal) },
-    );
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(`Microsoft Graph inbox sync failed: HTTP ${resp.status}`);
-    }
-    const data = (await readBoundedJsonStrict(resp, 2 * 1024 * 1024, 'Microsoft Graph inbox')) as {
-      value?: GraphInboxMessage[];
-      '@odata.nextLink'?: unknown;
-    };
-    const next = data['@odata.nextLink'];
-    // Oldest first, so that a sync that stops early has everything up to where it stopped.
-    const messages = [...(data.value ?? [])].sort((a, b) => graphReceivedAt(a) - graphReceivedAt(b));
-    return {
-      messages,
-      ...(typeof next === 'string' && next.startsWith('https://graph.microsoft.com/v1.0/') ? { nextLink: next } : {}),
-    };
-  }
-
-  /**
-   * The text of one mail as Outlook has it, and with `item` its addresses when it was asked for. `retry` tells that only
-   * a passing fault kept it from being read; the preview stands in.
-   */
-  private async readGraphBody(
-    m: GraphInboxMessage,
-    token: string,
-    signal?: AbortSignal,
-  ): Promise<WrittenText & { readonly isHtml: boolean; readonly retry: boolean; readonly item?: GraphInboxMessage | undefined }> {
-    let rawBody = m.body?.content ?? '';
-    let contentType = m.body?.contentType?.toLowerCase() ?? '';
-    let item: GraphInboxMessage | undefined;
-    let retry = false;
-    let missing: MissingText | undefined;
-    if (!rawBody) {
-      try {
-        const itemUrl = buildContainedUrl(
-          'https://graph.microsoft.com/v1.0/me/messages/',
-          m.id!,
-          '?$select=subject,body,from,toRecipients,replyTo',
-          'Microsoft Graph messageId',
-        );
-        const itemResp = await this.publicHttpsRequest(
-          itemUrl,
-          { headers: { authorization: `Bearer ${token}` }, signal: combineAbortSignals(MAIL_FETCH_MS, this.disposeSignal, signal) },
-        );
-        if (itemResp.ok) {
-          item = (await readLongTextJson(itemResp, MAX_JSON_TEXT_BYTES)) as GraphInboxMessage;
-          rawBody = item.body?.content ?? '';
-          contentType = item.body?.contentType?.toLowerCase() ?? '';
-        } else {
-          await itemResp.body?.cancel().catch(() => {});
-          retry = itemResp.status === 429 || itemResp.status >= 500;
-          missing = 'refused';
-        }
-      } catch (err) {
-        const fault = err instanceof MailTextError ? err : undefined;
-        retry = fault?.mayPass ?? true;
-        missing = fault?.missing ?? 'refused';
-      }
-    }
-    if (!rawBody) return { text: m.bodyPreview ?? '', ...(missing ? { missing } : {}), isHtml: false, retry, item };
-    return { ...cutText(rawBody), isHtml: contentType === 'html', retry: false, item };
-  }
-
-  /** A mail in Outlook as it is there now; undefined when it is gone. */
-  async readOutlookMail(accountId: string, outlookId: string, signal: AbortSignal): Promise<FoundMail | undefined> {
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth', signal);
-    const files = await outlookAttachments(mailApi('Outlook', this.requestWith(token), signal), outlookId);
-    if (!files) return undefined;
-    const body = await this.readGraphBody({ id: outlookId }, token, signal);
-    if (body.retry) throw new Error('Outlook did not send the mail');
-    const { text, attachments } = await outlookContent(body, files);
-    const isUnread = body.missing !== undefined && body.missing !== 'too-long';
-    return { ...(text && !isUnread ? { text } : {}), isUnread, attachments, ...(body.item ? { ...graphPeople(body.item), subject: body.item.subject } : {}) };
-  }
-
-  /**
-   * Sync the inbox from Microsoft Graph `/v1.0/me/mailFolders/inbox/messages`.
-   * The newest mails are looked at every time. When more came in since the last sync than that, all of them are
-   * fetched page by page, oldest first. `syncedUntil` is the time up to which nothing is missing; the next sync
-   * goes on from there.
-   */
-  async syncMicrosoftGraph(
-    accountId: string,
-    limit = 20,
-    options?: {
-      readonly syncedUntil?: string | undefined;
-      readonly isAlreadyIngested?: ((graphMessageId: string) => boolean) | undefined;
-      readonly signal?: AbortSignal | undefined;
-    },
-  ): Promise<{ readonly messages: GmailDeltaSyncResult['messages']; readonly syncedUntil?: string | undefined }> {
-    const deadlineAt = Date.now() + GRAPH_SYNC_BUDGET_MS;
-    const token = await this.resolveFreshAccessToken(accountId, Date.now(), 'msgraph-oauth', options?.signal);
-    const inboxUrl = 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages';
-    const select = '$select=id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,replyTo,receivedDateTime,hasAttachments';
-    const results: Array<GmailDeltaSyncResult['messages'][number]> = [];
-    const taken = new Set<string>();
-    const isAborted = (): boolean => Boolean(this.disposeSignal?.aborted || options?.signal?.aborted);
-
-    /** Takes one mail in. False: it has to wait for the next sync, and so has everything after it. */
-    const take = async (m: GraphInboxMessage): Promise<boolean> => {
-      if (isAborted()) return false;
-      if (!m.id || !isSafeRemotePathSegment(m.id) || taken.has(m.id) || options?.isAlreadyIngested?.(m.id)) return true;
-      if (results.length > 0 && Date.now() > deadlineAt) return false;
-      const within = combineAbortSignals(MAIL_FETCH_MS, this.disposeSignal, options?.signal);
-      const readFiles = async (): Promise<readonly OutlookPart[] | undefined> => {
-        try {
-          return await outlookAttachments(mailApi('Outlook', this.requestWith(token), within), m.id!);
-        } catch {
-          return undefined;
-        }
-      };
-      const listed = m.hasAttachments ? readFiles() : undefined;
-      const body = await this.readGraphBody(m, token, options?.signal);
-      if (isAborted() || (body.retry && results.length > 0)) return false;
-      const files = await (listed ?? (showsPictures(body) ? readFiles() : []));
-      if (isAborted()) return false;
-      const { text, attachments } = await outlookContent(body, files ?? []);
-      const { from, to, replyTo } = graphPeople(m);
-      taken.add(m.id);
-      results.push({
-        externalId: `msgraph:${accountId}:${m.id}`,
-        ...(m.conversationId ? { threadId: m.conversationId } : {}),
-        ...(m.internetMessageId ? { messageId: m.internetMessageId } : {}),
-        fromAddr: from || 'unknown@outlook.com',
-        toAddr: to || 'me@outlook.com',
-        ...(replyTo ? { replyTo } : {}),
-        subject: m.subject || '(no subject)',
-        body: text,
-        receivedAt: graphReceivedAt(m) || Date.now(),
-        received: files ? attachments : 'not known',
-      });
-      return true;
-    };
-
-    const top = Math.min(25, Math.max(1, limit));
-    const newest = await this.listGraphInbox(`${inboxUrl}?$top=${top}&${select}`, token, options?.signal);
-    const since = options?.syncedUntil ? Date.parse(options.syncedUntil) || 0 : undefined;
-    const oldestListed = newest.messages.map(graphReceivedAt).find((at) => at > 0);
-    const moreCameIn = since !== undefined
-      && oldestListed !== undefined
-      && oldestListed >= since
-      && (newest.nextLink !== undefined || newest.messages.length >= top);
-
-    let until = since;
-    if (until === undefined && newest.messages.length === 0) until = 0;
-    for (const m of newest.messages) {
-      if (!(await take(m))) break;
-      if (!moreCameIn) until = Math.max(until ?? 0, graphReceivedAt(m));
-    }
-
-    if (moreCameIn) {
-      const from = `${new Date(since).toISOString().slice(0, 19)}Z`;
-      let link: string | undefined = `${inboxUrl}?$filter=receivedDateTime%20ge%20${from}&$orderby=receivedDateTime%20asc&$top=50&${select}`;
-      const seenLinks = new Set<string>();
-      paging: while (link !== undefined && !seenLinks.has(link) && !isAborted() && Date.now() <= deadlineAt) {
-        seenLinks.add(link);
-        let page: Awaited<ReturnType<EmailAccountRegistry['listGraphInbox']>>;
-        try {
-          page = await this.listGraphInbox(link, token, options?.signal);
-        } catch (err) {
-          if (results.length === 0) throw err;
-          break;
-        }
-        for (const m of page.messages) {
-          if (!(await take(m))) break paging;
-          until = Math.max(until ?? 0, graphReceivedAt(m));
-        }
-        link = page.nextLink;
-      }
-    }
-    return { messages: results, ...(until !== undefined ? { syncedUntil: new Date(until).toISOString() } : {}) };
   }
 
   /** Send a message via Microsoft Graph `/v1.0/me/sendMail` using a registered `msgraph-oauth` account. */
@@ -1456,7 +934,7 @@ export class EmailAccountRegistry {
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
       },
-      signal: combineAbortSignals(15_000, this.disposeSignal, params.signal),
+      signal: params.signal,
       body: JSON.stringify({
         message: {
           subject: safeSubject,

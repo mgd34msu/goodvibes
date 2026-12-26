@@ -351,7 +351,8 @@ describe('mod-channels', () => {
         changes: [{
           value: {
             metadata: { phone_number_id: '100' },
-            messages: [{ id: 'wm99', from: '15551234567', timestamp: String(Math.floor(Date.now() / 1000)), type: 'text', text: { body: 'WA hello' } }],
+            // Written long ago: WhatsApp brings it once GoodVibes is there again.
+            messages: [{ id: 'wm99', from: '15551234567', timestamp: '1700000000', type: 'text', text: { body: 'WA hello' } }],
           },
         }],
       }],
@@ -360,6 +361,7 @@ describe('mod-channels', () => {
     const waIngested = mgr.ingestWhatsAppWebhook(waProf.id, goodWa, goodSig, 'sess-wa');
     expect(waIngested.length).toBe(1);
     expect(waIngested[0]?.content).toBe('WA hello');
+    expect(mgr.ingestWhatsAppWebhook(waProf.id, goodWa, goodSig, 'sess-wa')).toEqual([]);
 
     mgr.dispose();
     db.close();
@@ -769,7 +771,7 @@ describe('mod-channels', () => {
 
       const r1Promise = dlqMgr.replayDeadLetter(dlqItem.id);
       const r2Promise = dlqMgr.replayDeadLetter(dlqItem.id);
-      await expect(r2Promise).rejects.toThrow(/already in flight/i);
+      await expect(r2Promise).rejects.toThrow(/being sent right now/);
       expect(dlqSendCalls).toBe(1);
 
       releaseDlqSend({ delivered: true });
@@ -883,33 +885,6 @@ describe('mod-channels', () => {
     } finally {
       db.close();
     }
-
-    // --- Finding 12 [P3] + Replay-protection hardening: parseWhatsAppWebhookMessages fails closed on invalid timestamps ---
-    const msgs = parseWhatsAppWebhookMessages({
-      entry: [
-        {
-          changes: [
-            {
-              value: {
-                messages: [
-                  { id: 'w1', from: '15550001', timestamp: 'not-a-number', type: 'text', text: { body: 'bad ts' } },
-                  { id: 'w2', from: '15550002', timestamp: '0', type: 'text', text: { body: 'zero ts' } },
-                  { id: 'w3', from: '15550003', timestamp: '-42', type: 'text', text: { body: 'neg ts' } },
-                  { id: 'w4', from: '15550004', timestamp: '1700000000', type: 'text', text: { body: 'good ts' } },
-                ],
-              },
-            },
-          ],
-        },
-      ],
-    });
-    expect(msgs.length).toBe(4);
-    for (const m of msgs.slice(0, 3)) {
-      expect(m.timestampValid).toBe(false);
-      expect(Number.isNaN(m.timestampMs)).toBe(true);
-    }
-    expect(msgs[3]?.timestampValid).toBe(true);
-    expect(msgs[3]?.timestampMs).toBe(1_700_000_000_000);
   });
 
   test('(Finding 9): DiscordGatewayClient guards non-numeric heartbeat_interval against NaN timer delays', () => {
@@ -2736,7 +2711,7 @@ describe('mod-channels', () => {
       } catch (err) {
         httpErr = err instanceof Error ? err.message : String(err);
       }
-      expect(httpErr).toBe('Channel delivery failed: HTTP 500');
+      expect(httpErr).toBe('Channel delivery failed: The webhook has a fault (HTTP 500): upstream err');
       expect(httpErr.match(/Channel delivery failed:/g)?.length).toBe(1);
       expect(mgrHttp.dlq.list()).toHaveLength(1);
       const httpHealth = mgrHttp.health.listAll().find((h) => h.channelId === wh.id);

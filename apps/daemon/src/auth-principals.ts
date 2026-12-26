@@ -174,6 +174,8 @@ export function bindDualStackLoopbackCallbackServer(
       const srv = Bun.serve({
         hostname: bindHost,
         port: resolvedPort,
+        // The page waits until the provider has answered.
+        idleTimeout: 255,
         fetch: fetchHandler,
       });
       if (resolvedPort === 0 && typeof srv.port === 'number' && srv.port > 0) {
@@ -484,6 +486,7 @@ export const PEER_ALLOWED_WRITE_METHODS = new Set([
   'session.fork',
   'session.rewind',
   'session.delete',
+  'session.addFile',
   'turn.send',
   'turn.cancel',
   'turn.steer',
@@ -625,6 +628,7 @@ function findForeignSessionIdInParams(
 }
 
 const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
+  'session.addFile',
   'session.agentRuns',
   'session.attachedPdf',
   'session.attachedPicture',
@@ -633,6 +637,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.tree',
   'session.branch.switch',
   'session.branch.summarize',
+  'mcp.apps.ofCall',
   'mcp.apps.updateModelContext',
   'session.detail',
   'session.file',

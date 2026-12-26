@@ -123,7 +123,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.4.0',
     kind: 'tool-pack',
     description: 'Pre/post tool and turn hook rules supporting effect/event-path matchers, rich JSON decisions, bounded trace logs, and async post-hooks',
-    capabilities: ['hooks.register', 'hooks.list', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
+    capabilities: ['hooks.register', 'hooks.list', 'hooks.update', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
   },
   'mod-email': {
     id: 'mod-email',
@@ -145,7 +145,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Multi-account calendar (Google OAuth / Graph / CalDAV), DST-accurate TZID RRULE recurrences, attendee RSVP, ICS subscriptions, and read-time exposure tainting',
     capabilities: [
-      'calendar.upsert', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
+      'calendar.upsert', 'calendar.change', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
       'calendar.syncCalDav', 'calendar.caldav.discover', 'calendar.syncGoogle', 'calendar.syncMicrosoftGraph',
       'calendar.accounts.register', 'calendar.accounts.list', 'calendar.accounts.remove',
       'calendar.subscriptions.add', 'calendar.subscriptions.list', 'calendar.subscriptions.sync',
@@ -173,7 +173,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     description: 'Payment cards with their CVV, stored encrypted, and purchases by the agent in the browser within the limit set per card',
     capabilities: [
       'payments.registerProfile', 'payments.listProfiles', 'payments.checkSpendCap', 'payments.recordPurchase',
-      'payments.budgetStatus', 'payments.removePurchase', 'payments.addresses.add', 'payments.addresses.list', 'payments.standing.add',
+      'payments.budgetStatus', 'payments.removePurchase', 'payments.confirmPurchase', 'payments.addresses.add', 'payments.addresses.list', 'payments.standing.add',
       'payments.standing.list', 'payments.deleteProfile', 'payments.card.set',
       'payments.card.status', 'payments.card.delete', 'payments.card.setSecurityCode', 'payments.checkout.extract',
       'payments.checkout.reprice', 'payments.checkout.fillCard', 'payments.checkout.submit',

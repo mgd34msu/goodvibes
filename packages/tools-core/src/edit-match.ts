@@ -1226,6 +1226,45 @@ function substituteAstGrepTemplate(content: string, node: AstGrepNodeLike, repla
   });
 }
 
+/** On its own, CSS only knows a declaration with its semicolon. */
+function cssDeclarations(root: AstGrepNodeLike, find: string): AstGrepNodeLike[] {
+  try {
+    return root.findAll({ rule: { pattern: { context: `a { ${find} }`, selector: 'declaration' } } });
+  } catch {
+    // The pattern is something else.
+    return [];
+  }
+}
+
+/** The semicolon of the match and a comment before it, where the pattern names neither. */
+function unnamedEnding(content: string, node: AstGrepNodeLike, find: string): string {
+  const pattern = find.trimEnd();
+  if (pattern.endsWith(';')) return '';
+  const end = node.range().end.index;
+  const isCaptured = [...find.matchAll(/\$\$\$([A-Z0-9_]+)|\$([A-Z0-9_]+)/g)].some(([, many, one]) => {
+    const last = many === undefined ? node.getMatch(one ?? '') : node.getMultipleMatches(many).at(-1);
+    return last?.range().end.index === end;
+  });
+  if (isCaptured) return '';
+  let parts = node.children();
+  while (parts.length > 0 && parts.at(-1)?.kind() !== ';') parts = parts.at(-1)?.children() ?? [];
+  const before = parts.slice(0, -1).findLast((part) => part.kind() !== 'comment' || pattern.endsWith(part.text()));
+  return before ? content.slice(before.range().end.index, end) : '';
+}
+
+/** Puts the ending at what stands there now, unless that takes no semicolon, such as a block. */
+function withEnding(text: string, ending: string, parse: (source: string) => AstGrepNodeLike): string {
+  if (!ending) return text;
+  let end = 0;
+  let last: AstGrepNodeLike | undefined = parse(text);
+  while ((last = last.children().findLast((part) => part.kind() !== 'comment'))) end = last.range().end.index;
+  if (end === 0) return text;
+  const body = text.slice(0, end).replace(/\s*;$/, '');
+  const ended = parse(`${body};`).children().at(-1);
+  const takesSemicolon = ended?.kind() !== 'empty_statement' && ended?.text() !== ';';
+  return `${body}${takesSemicolon ? ending : ending.slice(0, -1).trimEnd()}${text.slice(end)}`;
+}
+
 function substituteRegexCaptures(match: readonly (string | undefined)[], replaceTemplate: string): string {
   return replaceTemplate.replace(/\$(\$|\d+)/g, (_m, token: string) => {
     if (token === '$') return '$';
@@ -1251,10 +1290,12 @@ async function computeAstPatternEdit(
     warnings.push(`ast_pattern unavailable for "${filePath ?? '(unknown)'}"; falling back to exact match.`);
     return null;
   }
+  const parse = (source: string): AstGrepNodeLike => astGrep.parse(astGrep.Lang[langKey], source).root();
   let nodes: AstGrepNodeLike[];
   try {
-    const root = astGrep.parse(astGrep.Lang[langKey], content).root();
+    const root = parse(content);
     nodes = root.findAll(find);
+    if (nodes.length === 0 && langKey === 'Css') nodes = cssDeclarations(root, find);
   } catch (err) {
     warnings.push(`ast_pattern parse failed (${err instanceof Error ? err.message : String(err)}); falling back to exact match.`);
     return null;
@@ -1266,7 +1307,7 @@ async function computeAstPatternEdit(
       start: r.start.index,
       end: r.end.index,
       text: n.text(),
-      replacement: substituteAstGrepTemplate(content, n, replace),
+      replacement: withEnding(substituteAstGrepTemplate(content, n, replace), unnamedEnding(content, n, find), parse),
     };
   });
   const hinted = applyEditHints(content, rawSpans, hints, scopes);

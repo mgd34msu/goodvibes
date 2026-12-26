@@ -17,6 +17,8 @@ import {
   filesHiddenFromStatus,
   GitHardeningError,
   inspectSubmodules,
+  listMarkedFiles,
+  nameText,
   type PreparedGit,
   withPreparedGit,
 } from '@goodvibes/vcs-git';
@@ -49,7 +51,6 @@ export function isValidGitCommitSha(sha: string | undefined): sha is string {
 }
 
 const MAX_WORKTREE_GITFILE_BYTES = 8 * 1024;
-const MAX_FILE_LISTING_BYTES = 64 * 1024 * 1024;
 
 export function resolveRequireOsContainment(opt: boolean | (() => boolean) | undefined): boolean {
   return typeof opt === 'function' ? Boolean(opt()) : Boolean(opt);
@@ -657,35 +658,37 @@ export async function verifyGitHeadArtifacts(
 }
 
 /** Of its submodules, Git compares only the commits: it would run what the settings of a submodule say to look at its files. */
-const STATUS_ARGS = ['-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty', '-z'] as const;
-const LISTING_ARGS = ['-c', 'core.quotepath=false', 'ls-files', '-v', '--stage', '-z'] as const;
+const STATUS_ARGS = ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=dirty', '-z'] as const;
 const HIDDEN_FROM_STATUS = 'Worktree git index contains skip-worktree or assume-unchanged entries; clear index flags and commit cleanly';
 
 /**
- * Why the files of an attempt can't be taken for what its commit says, or undefined. `listing` is that of `top`.
- * An attempt may leave out what the project's own sparse checkout leaves out. With more than that, its checks would
- * pass without files that the project has.
+ * Why the files of an attempt can't be taken for what its commit says, or undefined. `marked` is what `listMarkedFiles`
+ * says of `top`. An attempt may leave out what the project's own sparse checkout leaves out. With more than that, its
+ * checks would pass without files that the project has.
  */
-async function findHiddenFiles(top: string, listing: string, projectPath: string | undefined, requireOsContainment: boolean | undefined): Promise<string | undefined> {
-  const { leftOut, mayHaveChanged } = filesHiddenFromStatus(top, listing);
+async function findHiddenFiles(top: string, marked: readonly string[], projectPath: string | undefined, requireOsContainment: boolean | undefined): Promise<string | undefined> {
+  const { leftOut, mayHaveChanged } = filesHiddenFromStatus(top, marked);
   if (mayHaveChanged.length > 0) return HIDDEN_FROM_STATUS;
   // A submodule that is left out is the same as one that is not checked out.
   const files = [...leftOut].flatMap(([path, content]) => (content.startsWith('160000 ') ? [] : [path]));
   if (files.length === 0) return undefined;
   const project = projectPath === undefined ? undefined : discoverRepoLayout(projectPath).worktreeRoot;
   if (project === undefined) return HIDDEN_FROM_STATUS;
-  const res = await runHardenedGit(project, LISTING_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment });
-  if (!res.ok || res.truncated) return `The files that the project leaves out can't be listed: ${res.truncated ? 'there are too many' : res.stderr.trim()}`;
-  const alsoThere = filesHiddenFromStatus(project, res.stdout).leftOut;
+  let alsoThere: ReadonlyMap<string, string>;
+  try {
+    alsoThere = filesHiddenFromStatus(project, await listMarkedFiles(project, { requireOsContainment })).leftOut;
+  } catch (err) {
+    return `The files that the project leaves out can't be listed: ${err instanceof Error ? err.message : String(err)}`;
+  }
   const missing = files.find((path) => !alsoThere.has(path));
   return missing === undefined
     ? undefined
-    : `The worktree leaves out files that the project has, for example "${missing}". Bring them back with "git sparse-checkout reapply" or "git sparse-checkout disable"`;
+    : `The worktree leaves out files that the project has, for example "${nameText(missing)}". Bring them back with "git sparse-checkout reapply" or "git sparse-checkout disable"`;
 }
 
-/** What is not in a commit in one of the submodules, also in one inside another, or undefined. `listing` is that of `top`. */
-async function findChangeInSubmodules(top: string, listing: string, requireOsContainment: boolean | undefined): Promise<string | undefined> {
-  const submodules = await inspectSubmodules(top, listing, { requireOsContainment });
+/** What is not in a commit in one of the submodules, also in one inside another, or undefined. `marked` is as above. */
+async function findChangeInSubmodules(top: string, marked: readonly string[], requireOsContainment: boolean | undefined): Promise<string | undefined> {
+  const submodules = await inspectSubmodules(top, marked, { requireOsContainment });
   const changed = submodules.find((submodule) => submodule.problem !== undefined || submodule.files > 0 || submodule.hidesChanges);
   if (changed === undefined) return undefined;
   if (changed.problem !== undefined) return changed.problem;
@@ -737,13 +740,13 @@ export async function inspectGitWorktreeState(
   let headRes;
   let statusRes;
   let branchRes;
-  let lsFilesRes;
+  let marked;
   try {
-    [headRes, statusRes, branchRes, lsFilesRes] = await Promise.all([
+    [headRes, statusRes, branchRes, marked] = await Promise.all([
       runHardenedGit(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], { requireOsContainment }),
-      runHardenedGit(safeWorktreePath, STATUS_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment }),
+      runHardenedGit(safeWorktreePath, STATUS_ARGS, { requireOsContainment }),
       runHardenedGit(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { requireOsContainment }),
-      runHardenedGit(safeWorktreePath, LISTING_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment }),
+      listMarkedFiles(safeWorktreePath, { requireOsContainment }),
     ]);
   } catch (err) {
     const detail = err instanceof GitHardeningError
@@ -763,24 +766,12 @@ export async function inspectGitWorktreeState(
       reason: `Failed to resolve committed HEAD SHA in worktree: ${(headRes.stderr || headRes.stdout || 'no HEAD commit').trim()}`,
     };
   }
-  if (!statusRes.ok || statusRes.truncated) {
-    return {
-      isGitRepo: true,
-      clean: false,
-      headSha,
-      reason: `Failed to verify clean worktree status${statusRes.truncated ? ' (status output truncated)' : ''}`,
-    };
+  if (!statusRes.ok) {
+    return { isGitRepo: true, clean: false, headSha, reason: `Failed to verify clean worktree status: ${statusRes.stderr.trim()}` };
   }
-  if (!lsFilesRes.ok || lsFilesRes.truncated) {
-    return {
-      isGitRepo: true,
-      clean: false,
-      headSha,
-      reason: `Failed to inspect git index flags${lsFilesRes.truncated ? ' (index listing truncated)' : ''}`,
-    };
-  }
-  const hidden = await findHiddenFiles(safeWorktreePath, lsFilesRes.stdout, projectPath, requireOsContainment);
+  const hidden = await findHiddenFiles(safeWorktreePath, marked, projectPath, requireOsContainment);
   if (hidden !== undefined) return { isGitRepo: true, clean: false, headSha, reason: hidden };
+  // Of many changes only the first are in there, which is enough to know that there are some.
   const clean = statusRes.stdout.length === 0;
   const branch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined;
   if (!clean) {
@@ -794,7 +785,7 @@ export async function inspectGitWorktreeState(
   }
   let changeInSubmodule: string | undefined;
   try {
-    changeInSubmodule = await findChangeInSubmodules(safeWorktreePath, lsFilesRes.stdout, requireOsContainment);
+    changeInSubmodule = await findChangeInSubmodules(safeWorktreePath, marked, requireOsContainment);
   } catch (err) {
     changeInSubmodule = `The submodules can't be checked: ${err instanceof Error ? err.message : String(err)}`;
   }
@@ -831,14 +822,14 @@ export async function autoCommitContractWorktree(
   let headRes;
   let statusRes;
   let branchRes;
-  let lsFilesRes;
+  let marked;
   let unmergedRes;
   try {
-    [headRes, statusRes, branchRes, lsFilesRes, unmergedRes] = await Promise.all([
+    [headRes, statusRes, branchRes, marked, unmergedRes] = await Promise.all([
       runHardenedGit(safeWorktreePath, ['rev-parse', '--verify', 'HEAD'], { requireOsContainment }),
-      runHardenedGit(safeWorktreePath, STATUS_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment }),
+      runHardenedGit(safeWorktreePath, STATUS_ARGS, { requireOsContainment }),
       runHardenedGit(safeWorktreePath, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { requireOsContainment }),
-      runHardenedGit(safeWorktreePath, LISTING_ARGS, { maxOutputBytes: MAX_FILE_LISTING_BYTES, requireOsContainment }),
+      listMarkedFiles(safeWorktreePath, { requireOsContainment }),
       runHardenedGit(
         safeWorktreePath,
         ['-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U', '-z'],
@@ -858,19 +849,10 @@ export async function autoCommitContractWorktree(
       reason: `Failed to resolve committed HEAD SHA in worktree: ${(headRes.stderr || headRes.stdout || 'no HEAD commit').trim()}`,
     };
   }
-  if (!statusRes.ok || statusRes.truncated) {
-    return {
-      ok: false,
-      reason: `Failed to inspect worktree status before auto-commit${statusRes.truncated ? ' (status output truncated)' : ''}`,
-    };
+  if (!statusRes.ok) {
+    return { ok: false, reason: `Failed to inspect worktree status before auto-commit: ${statusRes.stderr.trim()}` };
   }
-  if (!lsFilesRes.ok || lsFilesRes.truncated) {
-    return {
-      ok: false,
-      reason: `Failed to inspect git index flags before auto-commit${lsFilesRes.truncated ? ' (index listing truncated)' : ''}`,
-    };
-  }
-  const hidden = await findHiddenFiles(safeWorktreePath, lsFilesRes.stdout, projectPath, requireOsContainment);
+  const hidden = await findHiddenFiles(safeWorktreePath, marked, projectPath, requireOsContainment);
   if (hidden !== undefined) return { ok: false, reason: hidden };
   const branch = branchRes.ok ? branchRes.stdout.trim() || undefined : undefined;
   if (!branch) {

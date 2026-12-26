@@ -54,6 +54,8 @@ With `mod-payments` and a stored card, the agent buys in the browser by itself, 
 - The agent goes on once you have answered or the time is up, also when GoodVibes was restarted in between. A restart starts the time anew.
 - Runs nobody is watching ask you in the same way and wait.
 - When your bank wants to check the payment, you have to confirm it there. The agent tells you in the chat.
+- When an order was sent and it isn't known whether the shop took it, for example because GoodVibes ended before the shop answered, you are told in the chat, and the order counts toward the limit. The agent looks in the shop before it does anything else about it: an order the shop has is recorded as bought, and one it doesn't have no longer counts.
+- The web app lists all purchases under **Personal → Payments**, the terminal app under **Purchases** in the menu (`Ctrl+K`). You confirm, decline or cancel a purchase there, and say yourself whether an open order was placed.
 
 ### Deletions name the actual path
 
@@ -87,7 +89,11 @@ The table above is for GoodVibes' own agent. Another program gets its own mode f
 
 ## System One / Jev Decision Engine (`@goodvibes/judgment` & `@goodvibes/policy`)
 
-GoodVibes does not lock governance to a single vendor. You can point System One at hosted Jev or any self-hosted OpenAI-compatible decision model (`decision.baseUrl`, `decision.model`, `decision.lowStakesBaseUrl`, `decision.fallbacks`).
+GoodVibes does not lock governance to a single vendor. You can point System One at hosted Jev or any self-hosted OpenAI-compatible decision model (`decision.baseUrl`, `decision.model`, `decision.lowStakesBaseUrl`, `decision.fallbacks`). In the web app you set its address, model, format and key under **Settings → Permissions → Decision model**, and the same for each fallback. The format says how the server is asked: as a decision model, as Laya, or as a chat model in the OpenAI format whose server says how sure it is of each word. **Test** asks it once as it is typed and says what came of it, before you save.
+
+A key belongs to the server it was given for and is sent to no other. With another address you give another key, or none if that server needs none. When you change back, the earlier key is used again.
+
+The other computers of your group take over the decision model and its fallbacks, but not their keys: give each computer its own. A server that is on one computer alone, such as `localhost`, stays set on that computer only.
 
 ### Decision Batteries (22 Core Security / 84 Platform Batteries)
 

@@ -4,6 +4,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { programKey } from '@goodvibes/contracts/programs';
 import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { emptied } from '../lib/typed-text.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
@@ -397,11 +398,11 @@ export function AcpAgentsPanel(props: AcpAgentsPanelProps) {
                   : `Installed ACP agent "${trimmedId}"`,
               );
               if (res !== undefined && hostGuard.isCurrent(req)) {
-                setAcpId('');
-                setAcpName('');
-                setAcpCommand('');
-                setAcpArgs('');
-                setAcpSourceUrl('');
+                setAcpId(emptied(acpId));
+                setAcpName(emptied(acpName));
+                setAcpCommand(emptied(acpCommand));
+                setAcpArgs(emptied(acpArgs));
+                setAcpSourceUrl(emptied(acpSourceUrl));
               }
             }}
           >

@@ -5,6 +5,7 @@ import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runt
 import { lazy } from '../lib/lazy-part.ts';
 import { usePlaceState } from '../lib/page-place.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
+import { mayDoEverything } from '../lib/rights.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { resolveTabDeepLink, type TabDeepLinkRequest } from '../lib/work-deeplink.ts';
@@ -47,7 +48,10 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
   readonly onNotify: Notify;
 }) {
   const { tab: wanted, seq } = resolveTabDeepLink(initialTab);
-  const [tab, setTab] = usePlaceState<PlacesTab>('places', wanted ?? 'mcp');
+  const [wantedTab, setTab] = usePlaceState<PlacesTab>('places', wanted ?? 'mcp');
+  const isEverythingHere = mayDoEverything(state.rights);
+  // The only page here that is about the device itself, not about what GoodVibes is connected to
+  const tab = isEverythingHere ? wantedTab : 'phone';
   const [areSchedulesOff, setSchedulesOff] = useState(false);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const { tellError } = useClientCalls(client, onNotify, () => setSchedulesOff(false));
@@ -62,15 +66,19 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
       <div className="gv-dest-header">
         <div>
           <h2><Globe size={18} /> Places</h2>
-          <div className="gv-muted">What GoodVibes is connected to, and from where you reach it.</div>
+          <div className="gv-muted">
+            {isEverythingHere ? 'What GoodVibes is connected to, and from where you reach it.' : 'The device you reach GoodVibes from.'}
+          </div>
         </div>
-        <div className="gv-row-wrap">
-          {TABS.map(([id, label, Icon]) => (
-            <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} aria-pressed={tab === id} onClick={() => setTab(id)}>
-              <Icon size={13} /> {label}
-            </button>
-          ))}
-        </div>
+        {isEverythingHere && (
+          <div className="gv-row-wrap">
+            {TABS.map(([id, label, Icon]) => (
+              <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} aria-pressed={tab === id} onClick={() => setTab(id)}>
+                <Icon size={13} /> {label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
       <Tab id="mcp" shown={tab}><McpServers {...part} projects={projects} activeCwd={activeCwd} /></Tab>
       <Tab id="secrets" shown={tab}><SavedKeys {...part} /></Tab>

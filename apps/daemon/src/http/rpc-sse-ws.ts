@@ -475,6 +475,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
         sandboxed: await hasOsContainment(),
         temporaryFolders: req.temporaryFolders,
         rawInput: argsRec,
+        ownsItsInput: tools.get(req.toolName)?.ownsItsInput,
         ...(mcpTaintSpec && Object.keys(mcpTaintSpec.outgoingFields).length > 0 ? { outgoingFields: mcpTaintSpec.outgoingFields } : {}),
         ...(mcpTaintSpec && mcpTaintSpec.exactMatchFields.length > 0 ? { exactMatchFields: mcpTaintSpec.exactMatchFields } : {}),
         ...(mcpTaintSpec && mcpTaintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: mcpTaintSpec.stripQuotedFields } : {}),
@@ -759,6 +760,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
               undefined,
               (sid) => sink.getSession(sid)?.projectId,
               isRoomAllowedForSsePrincipal,
+              (sid) => sink.getSession(sid),
             );
             if (!sanitizedEnv) return;
             const envelopes = isRestrictedDevicePrincipal(liveSsePrincipal)

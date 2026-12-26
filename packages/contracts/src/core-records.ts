@@ -279,6 +279,10 @@ export const SessionRecordSchema = z.object({
   projectId: z.string().min(1),
   parentSessionId: z.string().min(1).optional(),
   title: z.string().min(1),
+  /** It stands above the others in the list of chats. */
+  pinned: z.literal(true).optional(),
+  /** It is only in the list of archived chats. */
+  archived: z.literal(true).optional(),
   driverId: DriverIdSchema,
   model: z.string().optional(),
   /** What the user has set for the model of an outside program, such as its thinking level. */
@@ -502,6 +506,8 @@ export const ApprovalRecordSchema = z.object({
   networkIsolated: z.boolean().optional(),
   networkIsolationUnavailable: z.boolean().optional(),
   detectedDestinations: z.array(z.string()).optional(),
+  /** Every path it deletes, when they are too many for the summary. */
+  deletes: z.array(z.string()).optional(),
   /** What an answer for the session, the workspace or always covers, in a few words. */
   covers: z.string().optional(),
   /** The program that asks, and its subagent if known. */

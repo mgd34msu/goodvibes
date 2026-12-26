@@ -6,7 +6,7 @@ import { draftsLeftBehind } from './unsent-drafts.ts';
 /** Where the terminal app, the commands and the threads of the service write, none of which note anything. */
 const WRITTEN_BY_OTHERS = [
   'archives', 'cache', join('cache', 'provider-models'), 'compaction-snapshots', 'ecosystem', join('ecosystem', 'installed'), 'saved-blocks',
-  'unsent-images', 'cli-history', join('runtime', 'programs'),
+  'unsent-images', 'unsent-mails', 'cli-history', join('runtime', 'programs'),
 ] as const;
 /** With a folder in it for each file. */
 const OPENED_FILES = 'opened-files';

@@ -23,6 +23,8 @@ export interface RowGroupOptions {
   readonly cols: number;
   /** How many rows it takes, as well as that can be told without drawing it. */
   readonly estimate: number;
+  /** It takes just as many: it stood there row by row before. */
+  readonly isExact?: boolean | undefined;
   readonly draw: () => readonly DrawnRow[];
   /** Its text, for the search. */
   readonly text: () => string;
@@ -100,7 +102,8 @@ export class RowGroup {
   private lowerText: string | undefined;
 
   constructor(protected readonly options: RowGroupOptions) {
-    const { folds, key } = options;
+    const { folds, key, isExact, cols, estimate } = options;
+    if (isExact) this.measured = { cols, rows: estimate };
     this.known = folds ? [{ group: this, at: 0, name: `${key}:0`, code: folds }] : NO_LINKS;
   }
 
@@ -110,6 +113,16 @@ export class RowGroup {
 
   get ownerId(): string | undefined {
     return this.options.ownerId;
+  }
+
+  /** Whether it stands for all of a reply, which has rows of its own at other times. */
+  get isWholeReply(): boolean {
+    return false;
+  }
+
+  /** Whether `countLinesWith` knows its text. */
+  isSearched(): boolean {
+    return true;
   }
 
   /** The screen columns it was made for. */

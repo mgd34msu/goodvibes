@@ -2,7 +2,6 @@ import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { parseJsonExactly } from '@goodvibes/redaction';
 import {
   chmodPrivateFile,
   ensurePrivateDir,
@@ -13,6 +12,7 @@ import {
   withReason,
 } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
+import { ChatChanges, deleteUnlessAdded, isAside } from './chat-changes.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
@@ -53,6 +53,7 @@ import {
 import * as treeDurable from './session-tree-and-durable.ts';
 import { newestMessageId, TranscriptProjection } from './transcript-projection.ts';
 import { listNotes, readAgentRuns, withTranscript } from './transcript.ts';
+import { PluginValues } from './plugin-values.ts';
 import { StepwiseWrites } from './stepwise-writes.ts';
 import { bringsVeryLongText, eventToStore } from './stored-events.ts';
 import { hasTextsToMend, mendTexts, tornTexts } from './torn-texts.ts';
@@ -312,6 +313,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly deltaCoalescer = new StreamingDeltaCoalescer();
   private readonly transcript: TranscriptProjection;
   private readonly stepwise: StepwiseWrites;
+  /** Takes many messages into a chat or out of it. */
+  readonly chatChanges: ChatChanges;
+  readonly pluginValues: PluginValues;
   private closed = false;
 
   constructor(dbPath: string, options?: EventSinkOptions) {
@@ -394,6 +398,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       syncLog: () => this.inTurn(longWorker, (worker) => worker.syncLog()),
       checkpoint: () => this.inTurn(longWorker, (worker) => worker.checkpoint()),
     });
+    this.chatChanges = new ChatChanges(this.db, this.stepwise, (message) => this.applyProjection({ type: 'message.upserted', message }, message.updatedAt));
+    this.pluginValues = new PluginValues(this.db, this.stepwise, dbPath === ':memory:' ? undefined : dirname(dbPath), () => this.closed);
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
       chmodPrivateFile(`${dbPath}-wal`);
@@ -667,7 +673,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     // With those of an earlier end, when GoodVibes ended again before they went on. Kept before the turns end below.
     const cutOffTurns = [
       ...this.keptCutOffTurns().filter(({ sessionId, assistantMessageId }) =>
-        sessionById.get(sessionId)?.status === 'idle' && this.listMessages(sessionId).at(-1)?.id === assistantMessageId),
+        sessionById.get(sessionId)?.status === 'idle' && this.lastMessage(sessionId)?.id === assistantMessageId),
       ...cutOffNow,
     ];
     this.keepCutOffTurns(cutOffTurns);
@@ -1208,11 +1214,12 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /**
    * Atomically enqueue a queued message (including optional attachments persisted in `queued_messages.attachments_json`)
-   * in a single SQLite transaction.
+   * in a single SQLite transaction, together with what comes `before` it.
    */
   enqueueQueuedMessage(
     item: QueuedMessageRecord,
     attachments?: readonly AttachmentRecord[] | undefined,
+    before: readonly CommitEntry[] = [],
   ): EventEnvelope[] {
     if (this.closed) {
       throw new Error('EventSink is closed');
@@ -1225,7 +1232,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       ? { ...item, attachments: effectiveAttachments }
       : item;
     return this.commitRaw(
-      [{ event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }],
+      [...before, { event: { type: 'queue.enqueued', item: enrichedItem }, sessionId: item.sessionId }],
       [],
       undefined,
       effectiveAttachments
@@ -1280,6 +1287,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       this.eventsSincePrune += plan.events.length;
     });
     this.runTransaction(tx);
+    this.chatChanges.settleLater();
     if (committed.length === 0) return committed;
     for (const env of committed) {
       if (env.event.type === 'session.deleted' || env.event.type === 'session.rewound') {
@@ -1388,6 +1396,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
     if (entries.some(({ event }) => bringsVeryLongText(event))) this.stepwise.runLarge(() => this.runTransaction(tx));
     else this.runTransaction(tx);
+    this.chatChanges.settleLater();
     onAfterTx?.();
 
     // Chunked event-log retention runs off the hot commit transaction so active turns and writes stay fast.
@@ -1411,7 +1420,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.db.query('DELETE FROM sessions WHERE id = ?').run(sessionId);
     this.db.query('INSERT OR IGNORE INTO deleted_sessions (id) VALUES (?)').run(sessionId);
     this.db.query('UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?').run(sessionId);
-    this.db.query('DELETE FROM messages WHERE session_id = ?').run(sessionId);
+    this.chatChanges.takeOut(sessionId);
     this.db.query('DELETE FROM queued_messages WHERE session_id = ?').run(sessionId);
     this.db.query('DELETE FROM approvals WHERE session_id = ?').run(sessionId);
     this.db.query('DELETE FROM checkpoints WHERE session_id = ?').run(sessionId);
@@ -1469,8 +1478,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
           this.transcript.agentStarted(s.parentSessionId, s.id, now);
         }
         this.db.query(`
-          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, options_json, worktree_path, branch_name, active_leaf_id, origin_node_id, lease_fencing_token, status, active_turn_id, last_usage_json, created_at, updated_at, pinned, archived)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
             title = excluded.title,
@@ -1485,12 +1494,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
             status = excluded.status,
             active_turn_id = excluded.active_turn_id,
             last_usage_json = COALESCE(excluded.last_usage_json, sessions.last_usage_json),
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            pinned = excluded.pinned,
+            archived = excluded.archived
         `).run(
           s.id, s.projectId, s.parentSessionId ?? null, s.title, s.driverId, s.model ?? null,
           s.options ? JSON.stringify(s.options) : null, s.worktreePath ?? null, s.branchName ?? null,
           s.activeLeafId ?? null, s.originNodeId ?? null, s.leaseFencingToken ?? null, s.status,
           s.activeTurnId, s.lastUsage !== undefined ? JSON.stringify(s.lastUsage) : null, s.createdAt, s.updatedAt,
+          s.pinned ? 1 : null, s.archived ? 1 : null,
         );
         if (isNewAgent) this.db.query('UPDATE sessions SET is_agent = 1 WHERE id = ?').run(s.id);
         if (s.workspaceRoots !== undefined) {
@@ -1502,7 +1514,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         this.deleteSessionProjections(event.sessionId);
         break;
       case 'session.rewound':
-        treeDurable.applySessionRewoundInDb(this.db, event.sessionId, event, now);
+        treeDurable.applySessionRewoundInDb(this.db, event.sessionId, event, now, (messageIds) => this.chatChanges.takeOut(event.sessionId, messageIds));
         this.transcript.forget();
         break;
       case 'session.noted':
@@ -1514,6 +1526,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'message.upserted': {
         const m = event.message;
         this.transcript.restarted(m.id);
+        this.chatChanges.makeWayFor(m.id);
         this.db.query(`
           INSERT INTO messages (id, session_id, turn_id, parent_id, branch_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, parts_json, usage_json, model, error, is_steered, own_turn_json, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1881,6 +1894,27 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 
   /**
+   * Puts something among what failed for good that was tried elsewhere, so that the person finds it there and can have it
+   * tried again. It takes the place of an earlier one with the same reason and the same value in the field `sameIn`.
+   */
+  addDeadLetter({ kind, payload, error, attempts, sameIn }: {
+    readonly kind: string;
+    readonly payload: Readonly<Record<string, unknown>>;
+    readonly error: string;
+    readonly attempts: number;
+    readonly sameIn: string;
+  }, now = Date.now()): void {
+    if (this.closed) return;
+    const same = payload[sameIn];
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM outbox WHERE status = 'dead_letter' AND kind = ? AND last_error = ? AND json_extract(payload_json, ?) = ?")
+        .run(kind, error, `$.${sameIn}`, typeof same === 'string' ? same : null);
+      this.db.query(`INSERT INTO outbox (event_seq, kind, payload_json, status, attempts, max_attempts, last_error, dead_lettered_at, created_at)
+        VALUES (?, ?, ?, 'dead_letter', ?, ?, ?, ?, ?)`).run(this.getCurrentSeq(), kind, JSON.stringify(payload), attempts, attempts, error, now, now);
+    })();
+  }
+
+  /**
    * Schedule an exponential-backoff retry if attempts remain, otherwise transition
    * the outbox row cleanly to `dead_letter` for inspection/manual replay.
    */
@@ -2226,6 +2260,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return treeDurable.rewindSessionMessagesWithBridge(this.treeDurableBridge, sessionId, upToMessageId);
   }
 
+  /** The same as part of a commit that does more in the one step. */
+  rewindEntry(sessionId: string, upToMessageId: string | null): CommitEntry {
+    return treeDurable.rewindEntryWithBridge(this.treeDurableBridge, sessionId, upToMessageId);
+  }
+
   // -------------------------------------------------------------------------
   // Settings
   // -------------------------------------------------------------------------
@@ -2315,6 +2354,24 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   listMessages(sessionId: string): MessageRecord[] {
     this.flushStreamingDeltas([sessionId]);
     return treeDurable.listMessagesTreeAwareInDb(this.db, sessionId);
+  }
+
+  /** The newest messages a session shows, oldest first, back to the first one that `isEnough`, or else all of them. */
+  newestMessages(sessionId: string, isEnough: (message: MessageRecord) => boolean): MessageRecord[] {
+    this.flushStreamingDeltas([sessionId]);
+    const messages: MessageRecord[] = [];
+    for (const message of treeDurable.newestMessagesInDb(this.db, sessionId)) {
+      messages.push(message);
+      if (isEnough(message)) break;
+    }
+    return messages.reverse();
+  }
+
+  /** The newest message a session shows, or the newest of those that `isIt`. */
+  lastMessage(sessionId: string, isIt: (message: MessageRecord) => boolean = () => true): MessageRecord | undefined {
+    this.flushStreamingDeltas([sessionId]);
+    for (const message of treeDurable.newestMessagesInDb(this.db, sessionId)) if (isIt(message)) return message;
+    return undefined;
   }
 
   /** The user's newest messages in a session, oldest first, up to `maxChars` together. */
@@ -2466,22 +2523,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   /** Takes away what was stored ahead for a session that was never added. */
   async clearImport(sessionId: string): Promise<void> {
-    const tables = ['messages', 'tool_outputs', 'conversation_parts', 'session_notes', 'branch_summaries', 'context_edits'] as const;
-    const removals = tables.map((table) => this.db.query(
-      `DELETE FROM ${table} WHERE rowid = (SELECT rowid FROM ${table} WHERE session_id = ?1 LIMIT 1) AND ?1 NOT IN (SELECT id FROM sessions)`,
-    ));
-    await this.stepwise.run((function* () {
-      for (const removeOne of removals) while (removeOne.run(sessionId).changes > 0) yield;
-    })());
-  }
-
-  /** Give a session's copy the tool outputs of the turns it was copied with. */
-  copyToolOutputs(fromSessionId: string, toSessionId: string): void {
-    this.db.query(`
-      INSERT OR IGNORE INTO tool_outputs (session_id, turn_id, call_id, body)
-      SELECT ?, turn_id, call_id, body FROM tool_outputs
-      WHERE session_id = ? AND turn_id IN (SELECT turn_id FROM messages WHERE session_id = ?)
-    `).run(toSessionId, fromSessionId, toSessionId);
+    await this.stepwise.run(deleteUnlessAdded(this.db, sessionId));
   }
 
   /** Direct message lookup by ID across all branches (never filtered by `active_leaf_id`). */
@@ -2493,7 +2535,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     const row = this.db.query<treeDurable.RawMessageRowWithTree, [string]>(
       'SELECT * FROM messages WHERE id = ?',
     ).get(messageId);
-    return row ? treeDurable.rowToMessageWithTree(row) : undefined;
+    return row && !isAside(row.session_id) ? treeDurable.rowToMessageWithTree(row) : undefined;
   }
 
   /** A reply as far as it is written, also what is not stored yet. Unlike `getMessage` it stores nothing, so a piece on its way can ask for what came before it. */
@@ -2831,15 +2873,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return kept;
   }
 
-  /** Give a session's copy the notes shown after the messages it was copied with. */
-  copyNotes(fromSessionId: string, toSessionId: string, messageIds: ReadonlyMap<string, string>): void {
-    for (const note of listNotes(this.db, fromSessionId)) {
-      const afterMessageId = note.afterMessageId ? messageIds.get(note.afterMessageId) : undefined;
-      if (note.afterMessageId && !afterMessageId) continue;
-      this.transcript.addNote({ ...note, sessionId: toSessionId, afterMessageId });
-    }
-  }
-
   /**
    * Off-main-thread WAL async search (falls back cleanly to sync on `:memory:` or non-WAL mounts).
    * Always flushes buffered streaming deltas BEFORE dispatching to the read worker.
@@ -3038,112 +3071,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     ).run(endedBefore).changes;
   }
 
-  /**
-   * Plugin-scoped persistent key-value storage (`plugin_kv_storage`) with strict
-   * per-plugin namespace isolation and key/byte quotas.
-   */
-  getPluginKv(pluginId: string, key: string): unknown {
-    if (this.closed) return undefined;
-    const pid = validatePluginKvId(pluginId);
-    const k = validatePluginKvKey(key);
-    const row = this.db.query<{ value_json: string }, [string, string]>(
-      'SELECT value_json FROM plugin_kv_storage WHERE plugin_id = ? AND key = ?',
-    ).get(pid, k);
-    if (!row) return undefined;
-    try {
-      return parseJsonExactly(row.value_json);
-    } catch {
-      return undefined;
-    }
-  }
-
-  setPluginKv(pluginId: string, key: string, value: unknown, now = Date.now()): void {
-    if (this.closed) throw new Error('EventSink is closed');
-    const pid = validatePluginKvId(pluginId);
-    const k = validatePluginKvKey(key);
-    if (value === undefined) {
-      throw new Error('Plugin storage value cannot be undefined (use delete() to remove a key)');
-    }
-    let serialized: string;
-    try {
-      const json = JSON.stringify(value);
-      if (typeof json !== 'string') {
-        throw new Error('Plugin storage value must be JSON-serializable');
-      }
-      serialized = json;
-    } catch (err) {
-      throw new Error(`Plugin storage value must be JSON-serializable: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    const sizeBytes = Buffer.byteLength(serialized, 'utf8');
-    if (sizeBytes > MAX_PLUGIN_KV_VALUE_BYTES) {
-      throw new Error(`Plugin storage value for "${k}" exceeds ${MAX_PLUGIN_KV_VALUE_BYTES} byte limit`);
-    }
-    this.db.transaction(() => {
-      const existing = this.db.query<{ size_bytes: number }, [string, string]>(
-        'SELECT size_bytes FROM plugin_kv_storage WHERE plugin_id = ? AND key = ?',
-      ).get(pid, k);
-      const stats = this.db.query<{ cnt: number; total_bytes: number | null }, [string]>(
-        'SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM plugin_kv_storage WHERE plugin_id = ?',
-      ).get(pid);
-      const currentCount = stats?.cnt ?? 0;
-      const currentTotal = stats?.total_bytes ?? 0;
-      const prevBytes = existing?.size_bytes ?? 0;
-      if (!existing && currentCount >= MAX_PLUGIN_KV_KEYS_PER_PLUGIN) {
-        throw new Error(
-          `Plugin "${pid}" exceeded maximum storage key limit (${MAX_PLUGIN_KV_KEYS_PER_PLUGIN} keys)`,
-        );
-      }
-      const nextTotal = currentTotal - prevBytes + sizeBytes;
-      if (nextTotal > MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN) {
-        throw new Error(
-          `Plugin "${pid}" exceeded maximum total storage quota (${MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN} bytes)`,
-        );
-      }
-      this.db.query(
-        `INSERT INTO plugin_kv_storage (plugin_id, key, value_json, size_bytes, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(plugin_id, key) DO UPDATE SET
-           value_json = excluded.value_json,
-           size_bytes = excluded.size_bytes,
-           updated_at = excluded.updated_at`,
-      ).run(pid, k, serialized, sizeBytes, Math.floor(now));
-    })();
-  }
-
-  deletePluginKv(pluginId: string, key: string): boolean {
-    if (this.closed) return false;
-    const pid = validatePluginKvId(pluginId);
-    const k = validatePluginKvKey(key);
-    const res = this.db.query(
-      'DELETE FROM plugin_kv_storage WHERE plugin_id = ? AND key = ?',
-    ).run(pid, k);
-    return res.changes > 0;
-  }
-
-  listPluginKvKeys(pluginId: string, prefix?: string): string[] {
-    if (this.closed) return [];
-    const pid = validatePluginKvId(pluginId);
-    if (prefix !== undefined) {
-      if (typeof prefix !== 'string' || prefix.includes('\0') || prefix.length > MAX_PLUGIN_KV_KEY_CHARS) {
-        throw new Error(`Plugin storage key prefix must be a string <= ${MAX_PLUGIN_KV_KEY_CHARS} chars without NUL bytes`);
-      }
-    }
-    const rows = this.db.query<{ key: string }, [string]>(
-      'SELECT key FROM plugin_kv_storage WHERE plugin_id = ? ORDER BY key ASC',
-    ).all(pid);
-    if (prefix && prefix.length > 0) {
-      return rows.map((r) => r.key).filter((k) => k.startsWith(prefix));
-    }
-    return rows.map((r) => r.key);
-  }
-
-  clearPluginKv(pluginId: string): number {
-    if (this.closed) return 0;
-    const pid = validatePluginKvId(pluginId);
-    const res = this.db.query('DELETE FROM plugin_kv_storage WHERE plugin_id = ?').run(pid);
-    return res.changes;
-  }
-
   getWorkspaceTrust(rawPath: string): 'trusted' | 'untrusted' | 'unknown' {
     if (this.closed) return 'unknown';
     const target = normalizeWorkspaceTrustPath(rawPath);
@@ -3232,34 +3159,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   }
 }
 
-export const MAX_PLUGIN_KV_KEY_CHARS = 256;
-export const MAX_PLUGIN_KV_VALUE_BYTES = 64 * 1024;
-export const MAX_PLUGIN_KV_KEYS_PER_PLUGIN = 500;
-export const MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN = 2 * 1024 * 1024;
-
-export interface PluginKvStore {
-  get(pluginId: string, key: string): unknown;
-  set(pluginId: string, key: string, value: unknown): void;
-  delete(pluginId: string, key: string): boolean;
-  list(pluginId: string, prefix?: string): string[];
-  clear(pluginId: string): number;
-}
-
-function validatePluginKvId(pluginId: string): string {
-  const trimmed = typeof pluginId === 'string' ? pluginId.trim() : '';
-  if (!trimmed || trimmed.length > 128 || /[\0\r\n]/.test(trimmed)) {
-    throw new Error('Plugin storage requires a valid non-empty pluginId (<= 128 chars)');
-  }
-  return trimmed;
-}
-
-function validatePluginKvKey(key: string): string {
-  if (typeof key !== 'string' || key.length === 0 || key.length > MAX_PLUGIN_KV_KEY_CHARS || key.includes('\0')) {
-    throw new Error(`Plugin storage key must be a non-empty string <= ${MAX_PLUGIN_KV_KEY_CHARS} chars without NUL bytes`);
-  }
-  return key;
-}
-
 export type ExternalProtocolRunKind = 'run' | 'a2a';
 
 export type ExternalProtocolRunStatus =
@@ -3342,6 +3241,8 @@ interface RawSessionRow {
   last_usage_json?: string | null;
   created_at: number;
   updated_at: number;
+  pinned: number | null;
+  archived: number | null;
 }
 
 function rowToSession(
@@ -3357,6 +3258,8 @@ function rowToSession(
     projectId: r.project_id,
     ...(r.parent_session_id ? { parentSessionId: r.parent_session_id } : {}),
     title: r.title,
+    ...(r.pinned ? { pinned: true } : {}),
+    ...(r.archived ? { archived: true } : {}),
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),

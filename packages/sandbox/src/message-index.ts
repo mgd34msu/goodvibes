@@ -12,13 +12,24 @@ const LONG_MESSAGE = 'char(57344, 63743, 57344)';
 /** In `runtime_meta`: the index holds all messages. */
 const FILLED = "'messages_fts_backfilled'";
 
+/** In `runtime_meta`, with the id of a chat behind it: its messages with a higher rowid than this are not in the index yet. */
+const LEFT_OUT = 'unindexed_chat:';
+/** What the session id of a message begins with that no chat shows, so it is not searched for either. */
+export const NO_CHAT = '~';
+
 /** SQL for what goes into the index for the text in `column`. */
 const indexedText = (column: string): string =>
   `CASE WHEN LENGTH(${column}) > ${MAX_INDEXED_CHARS} THEN ${LONG_MESSAGE} ELSE ${column} END`;
 
-/** SQL for the messages whose words the index doesn't hold, newest first: those being written now, and very long ones. */
-export const UNINDEXED_ROWS = "SELECT rowid AS row FROM messages WHERE delivery_state = 'streaming' UNION "
-  + `SELECT rowid FROM messages_fts WHERE messages_fts MATCH ${LONG_MESSAGE} ORDER BY row DESC`;
+/** SQL that says of a new or changed message whether its words go into the index at once. */
+const IS_FOR_INDEX = `new.delivery_state != 'streaming' AND substr(new.session_id, 1, 1) != '${NO_CHAT}'
+    AND NOT EXISTS (SELECT 1 FROM runtime_meta WHERE key = '${LEFT_OUT}' || new.session_id AND value_int < new.rowid)`;
+
+/** SQL for the messages whose words the index doesn't hold, newest first: those being written now, those left out for now, and very long ones. */
+export const UNINDEXED_ROWS = `SELECT rowid AS row FROM messages WHERE delivery_state = 'streaming' UNION
+  SELECT m.rowid FROM runtime_meta AS n CROSS JOIN messages AS m ON m.session_id = substr(n.key, ${LEFT_OUT.length + 1}) AND m.rowid > n.value_int
+    WHERE n.key GLOB '${LEFT_OUT}*' UNION
+  SELECT rowid FROM messages_fts WHERE messages_fts MATCH ${LONG_MESSAGE} ORDER BY row DESC`;
 
 const WITHOUT_TRIGGERS = `
   DROP TRIGGER IF EXISTS trg_messages_fts_ai;
@@ -37,14 +48,14 @@ const INDEX_AND_TRIGGERS = `
   ${WITHOUT_TRIGGERS}
   CREATE TRIGGER trg_messages_fts_ai
   AFTER INSERT ON messages
-  WHEN new.delivery_state != 'streaming'
+  WHEN ${IS_FOR_INDEX}
   BEGIN
     INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
     VALUES (new.rowid, ${indexedText('new.content')}, new.session_id, new.id);
   END;
   CREATE TRIGGER trg_messages_fts_au
   AFTER UPDATE OF content, delivery_state ON messages
-  WHEN new.delivery_state != 'streaming'
+  WHEN ${IS_FOR_INDEX}
   BEGIN
     DELETE FROM messages_fts WHERE rowid = old.rowid;
     INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
@@ -63,7 +74,7 @@ const INDEX_AND_TRIGGERS = `
 
 const ADD_MESSAGES = `
   INSERT OR REPLACE INTO messages_fts(rowid, content, session_id, message_id)
-  SELECT rowid, ${indexedText('content')}, session_id, id FROM messages WHERE delivery_state != 'streaming'
+  SELECT rowid, ${indexedText('content')}, session_id, id FROM messages WHERE delivery_state != 'streaming' AND substr(session_id, 1, 1) != '${NO_CHAT}'
 `;
 
 const hasTable = (db: Database, name: string): boolean => db.query('SELECT 1 FROM sqlite_master WHERE name = ?').get(name) !== null;
@@ -76,7 +87,36 @@ function beginAnew(db: Database): void {
 
 function noteFilled(db: Database): void {
   if (!hasTable(db, 'runtime_meta')) return;
+  db.query('DELETE FROM runtime_meta WHERE key GLOB ?').run(`${LEFT_OUT}*`);
   db.query(`INSERT OR REPLACE INTO runtime_meta (key, value_int, updated_at) VALUES (${FILLED}, 1, ?)`).run(Date.now());
+}
+
+/** Leaves the messages out of the index that a chat gets from now on. That is what takes the time when it gets many. */
+export function leaveOutOfIndex(db: Database, sessionId: string): void {
+  db.query('INSERT OR IGNORE INTO runtime_meta (key, value_int, updated_at) SELECT ?, COALESCE(MAX(rowid), 0), ? FROM messages')
+    .run(`${LEFT_OUT}${sessionId}`, Date.now());
+}
+
+export const leftOutOfIndex = (db: Database): string[] =>
+  db.query<{ key: string }, [string]>('SELECT key FROM runtime_meta WHERE key GLOB ?').all(`${LEFT_OUT}*`).map(({ key }) => key.slice(LEFT_OUT.length));
+
+/** Takes in the messages of a chat that were left out, one at each step. */
+export function* takeIntoIndex(db: Database, sessionId: string): Generator<void> {
+  const key = `${LEFT_OUT}${sessionId}`;
+  const left = db.query<{ row: number }, [string, string]>(
+    'SELECT rowid AS row FROM messages WHERE session_id = ? AND rowid > (SELECT value_int FROM runtime_meta WHERE key = ?) ORDER BY row',
+  );
+  const add = db.query<unknown, [number, string]>(`${ADD_MESSAGES} AND rowid = ? AND session_id = ?`);
+  const noteUpTo = db.query('UPDATE runtime_meta SET value_int = ? WHERE key = ?');
+  // The chat may get more in the meantime.
+  for (let rows = left.all(sessionId, key); rows.length > 0; rows = left.all(sessionId, key)) {
+    for (const { row } of rows) {
+      add.run(row, sessionId);
+      noteUpTo.run(row, key);
+      yield;
+    }
+  }
+  db.query('DELETE FROM runtime_meta WHERE key = ?').run(key);
 }
 
 /** Makes the index anew at once, with every message there is. */

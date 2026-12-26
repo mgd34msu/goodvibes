@@ -19,7 +19,7 @@ export class WorkflowCalls {
   tellCutOff(sessionId: string): string | undefined {
     const forAgent = this.live.workflowsEngine?.openCalls(sessionId)[0]?.forAgent;
     // A step that only calls the tool has no agent that could read it.
-    if (forAgent === undefined || !this.sink.listMessages(sessionId).some(({ role }) => role === 'user')) return undefined;
+    if (forAgent === undefined || !this.sink.lastMessage(sessionId, ({ role }) => role === 'user')) return undefined;
     answerCutOffCalls(this.sink, sessionId, ({ toolName, status }) => toolName === RUN_WORKFLOW && (status === 'running' || status === 'cancelled'), forAgent);
     return this.sink.getSession(sessionId)?.driverId === 'native' ? undefined : forAgent;
   }

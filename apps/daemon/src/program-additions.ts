@@ -151,9 +151,8 @@ export class ProgramAdditions {
     const turns: AddedTurn[] = [];
     const turnEnds: Record<string, string> = {};
     const requestsAfter = (messageId: string): readonly string[] => {
-      const shown = sink.listMessages(sessionId);
-      const from = shown.findIndex(({ id }) => id === messageId) + 1;
-      return from === 0 ? [] : shown.slice(from).flatMap(({ id, role }) => (role === 'user' ? id : []));
+      const [first, ...after] = sink.newestMessages(sessionId, ({ id }) => id === messageId);
+      return first?.id === messageId ? after.flatMap(({ id, role }) => (role === 'user' ? id : [])) : [];
     };
     let current: { readonly nativeId: string; readonly messageId: string; readonly turnId: string; readonly isShown: boolean } | undefined;
     for (const said of added.messages) {

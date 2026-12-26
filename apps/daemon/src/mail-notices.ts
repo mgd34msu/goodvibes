@@ -4,7 +4,7 @@ import { firstChars } from '@goodvibes/contracts';
 import type { ArrivedMessage, MessageSharing, MessageTaker } from '@goodvibes/mod-channels';
 import type { EmailAccountRecord, InboundTriageNotice } from '@goodvibes/mod-email';
 import type { DaemonContext } from './daemon-context.ts';
-import type { DaemonChannelBridge } from './daemon-channel-bridge.ts';
+import type { DaemonChannelBridge, DeviceNews } from './daemon-channel-bridge.ts';
 
 const TOLD_SETTING = 'email.toldNotices';
 const MAX_TOLD = 200;
@@ -20,7 +20,7 @@ export class MailNotices implements MessageTaker {
 
   constructor(
     private readonly sink: DaemonContext['sink'],
-    private readonly push: DaemonChannelBridge['dispatchScopedPush'],
+    private readonly devices: Pick<DaemonChannelBridge, 'dispatchScopedPush' | 'tellDevicesOnce'>,
     private readonly getSharing: () => MessageSharing | undefined,
   ) {}
 
@@ -38,7 +38,7 @@ export class MailNotices implements MessageTaker {
       notice,
     };
     const sharing = this.getSharing();
-    await (sharing?.isShared(mail.place) ? sharing.settle(mail) : this.take(mail));
+    await (sharing?.isShared(mail.place) ? sharing.settle(mail) : this.take(mail, true));
   }
 
   places(): readonly string[] {
@@ -49,14 +49,16 @@ export class MailNotices implements MessageTaker {
     return true;
   }
 
-  /** False when no device can be told from here. */
-  async take(mail: ExpectedMail): Promise<boolean> {
-    const isTold = await this.push({
+  /** False when no device can be told from here. With `isLast`, no other machine can either, and it is tried for longer. */
+  async take(mail: ExpectedMail, isLast = false): Promise<boolean> {
+    const news: DeviceNews = {
       title: `Expected email arrived: ${mail.content}`,
       body: `From ${mail.sender}`,
       data: { kind: 'email-triage', ...(mail.notice ? { emailId: mail.notice.emailId, accountId: mail.notice.accountId } : {}) },
+      about: `mail:${mail.id}`,
       requiredAnyScopes: ['admin'],
-    }) > 0;
+    };
+    const isTold = (isLast ? this.devices.dispatchScopedPush(news) : await this.devices.tellDevicesOnce(news)) > 0;
     if (isTold) this.noteTaken(mail);
     return isTold;
   }

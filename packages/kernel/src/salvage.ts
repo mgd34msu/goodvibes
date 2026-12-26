@@ -26,6 +26,7 @@ import {
   verifyHomeCustody,
   writeAllSync,
 } from '@goodvibes/sandbox';
+import { deleteAside } from './chat-changes.ts';
 import { acquireHomeSingleWriterLock, type HeldHomeLock } from './home-lock.ts';
 import { CORE_MIGRATIONS, runSchemaMigrations } from './migrations.ts';
 
@@ -671,6 +672,8 @@ function enforceGoodVibesDurabilityInvariants(
 
   let settledMessages = 0;
   if (tableExists(targetDb, 'messages')) {
+    // The notes that lead to them may be among what is lost.
+    deleteAside(targetDb, 'main');
     const msgCols = tableColumnSet(targetDb, 'messages');
     if (msgCols.has('delivery_state')) {
       const setClauses = ["delivery_state = 'cancelled'"];

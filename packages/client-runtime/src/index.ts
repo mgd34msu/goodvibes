@@ -35,6 +35,7 @@ export * from './contract-change.ts';
 export * from './line-diff.ts';
 export * from './conversation-list.ts';
 export * from './chat-search.ts';
+export * from './chat-place.ts';
 export * from './deleted-chats.ts';
 export { DeviceRemovedError } from './device-removed.ts';
 export * from './approval-choices.ts';
@@ -61,6 +62,7 @@ export {
   applySessionDetail,
   applySessionEvent,
   applyShellSnapshot,
+  askedElsewhereLine,
   backgroundWorkLine,
   createInitialClientState,
   elsewhereLine,
@@ -77,6 +79,7 @@ export {
   type SessionSignalSummary,
   type SessionSuspensionSummary,
 } from './state-reducer.ts';
+export { limitedLine, whenLoaded } from './limited-rights.ts';
 
 export {
   GoodVibesRpcError,

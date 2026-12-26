@@ -2,12 +2,13 @@ import { homedir } from 'node:os';
 import { isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  hasHarnessWritePayload as hasRawInputWritePayload,
   hasRawInputCommandPayload,
   parsePatchTargetPaths,
   resolvePathPreservingSymlinksBeforeDotDot,
 } from '@goodvibes/driver-core';
 import { isPathAtOrInside } from '@goodvibes/sandbox';
-export { hasRawInputCommandPayload };
+export { hasRawInputCommandPayload, hasRawInputWritePayload };
 
 /**
  * Deterministic ACP Runner Ceiling lifted from `main@0793f5bee:platform/acp/runner-ceiling.ts`:
@@ -90,19 +91,10 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-const ACP_WRITE_PAYLOAD_KEYS = ['edits', 'file_ops', 'notebook_operations', 'file_changes', 'fileChanges'] as const;
-const ACP_GRANT_ROOT_KEYS = ['grantRoot', 'grant_root'] as const;
-const ACP_PATCH_PAYLOAD_KEYS = ['patch', 'patches', 'patchText', 'patch_text', 'unifiedDiff', 'unified_diff', 'diff'] as const;
-const ACP_PATCH_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(ACP_PATCH_PAYLOAD_KEYS);
+const ACP_PATCH_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set([
+  'patch', 'patches', 'patchText', 'patch_text', 'unifiedDiff', 'unified_diff', 'diff',
+]);
 const ACP_FS_PERM_KEYS = ['fileSystem', 'filesystem', 'file_system'] as const;
-
-function hasAcpPatchPayload(val: unknown): boolean {
-  if (val === null || val === undefined) return false;
-  if (Array.isArray(val)) return val.length > 0;
-  if (isPlainObject(val)) return true;
-  if (typeof val === 'string') return val.trim().length > 0;
-  return true;
-}
 
 const NESTED_PATCH_TEXT_KEYS = [
   'diff',
@@ -138,66 +130,6 @@ function extractPatchTargetPaths(
     return { ok: false, reason: 'unverifiable patch payload lacking recognizable target file headers' };
   }
   return { ok: true, paths: parsed.paths };
-}
-
-/**
- * Detect whether an ACP `toolCall.rawInput` carries write-granting or file-mutating payloads
- * (`permissions.fileSystem.write`, `permissions.filesystem.write`, `permissions.file_system.write`,
- * `edits`, `file_ops`, `notebook_operations`, `file_changes`, `fileChanges`, patch payloads,
- * deeply nested containers beyond depth 4, or malformed `permissions` containers) so read/think/
- * search/fetch/execute tool calls can NEVER smuggle filesystem writes past `tools`, `writeScope`,
- * `plan` mode, or the non-owner read-only boundary.
- */
-export function hasRawInputWritePayload(rawInput: unknown): boolean {
-  if (!isPlainObject(rawInput)) return false;
-  const checkNode = (node: unknown, depth: number): boolean => {
-    if (node === null || node === undefined) return false;
-    if (depth > 4) {
-      return isPlainObject(node) || Array.isArray(node);
-    }
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        if (checkNode(item, depth + 1)) return true;
-      }
-      return false;
-    }
-    if (!isPlainObject(node)) return false;
-    if (Object.hasOwn(node, 'permissions') && node['permissions'] !== undefined && node['permissions'] !== null) {
-      const perms = node['permissions'];
-      if (!isPlainObject(perms)) return true;
-      for (const fsKey of ACP_FS_PERM_KEYS) {
-        if (!Object.hasOwn(perms, fsKey) || perms[fsKey] === undefined || perms[fsKey] === null) continue;
-        const fsPerm = perms[fsKey];
-        if (!isPlainObject(fsPerm)) return true;
-        if (Object.hasOwn(fsPerm, 'write') && fsPerm['write'] !== undefined && fsPerm['write'] !== null) {
-          const writeVal = fsPerm['write'];
-          if (!Array.isArray(writeVal) || writeVal.length > 0) return true;
-        }
-      }
-    }
-    for (const wk of ACP_WRITE_PAYLOAD_KEYS) {
-      if (Object.hasOwn(node, wk) && node[wk] !== undefined && node[wk] !== null) {
-        const v = node[wk];
-        if (!Array.isArray(v) || v.length > 0) return true;
-      }
-    }
-    for (const gk of ACP_GRANT_ROOT_KEYS) {
-      if (Object.hasOwn(node, gk) && node[gk] !== undefined && node[gk] !== null) {
-        const v = node[gk];
-        if (typeof v !== 'string' || v.trim().length > 0) return true;
-      }
-    }
-    for (const pk of ACP_PATCH_PAYLOAD_KEYS) {
-      if (Object.hasOwn(node, pk) && hasAcpPatchPayload(node[pk])) return true;
-    }
-    for (const val of Object.values(node)) {
-      if ((isPlainObject(val) || Array.isArray(val)) && checkNode(val, depth + 1)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  return checkNode(rawInput, 0);
 }
 
 function joinRawPath(base: string, tail: string): string {

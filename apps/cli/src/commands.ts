@@ -63,7 +63,6 @@ import {
   type WorktreeLoss,
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
-import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
 import { isGitDir } from '@goodvibes/sandbox';
 import { commitAndKeep } from './begun-commits.ts';
 import { CLI_VERSION } from './cli/version.ts';
@@ -78,7 +77,9 @@ import {
   type SavedHostProfile,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
+import { hasCommand, keepOrSay } from './limited-rights.ts';
 import {
+  acpAgentLines,
   askedRunLines,
   changedLine,
   changedSkillLine,
@@ -101,6 +102,7 @@ import {
   withProject,
   workflowLines,
   workflowRunLines,
+  type AcpAgentsAnswer,
   type ChangedSkill,
   type ListedChannel,
   type ListedMachine,
@@ -302,6 +304,8 @@ export interface SlashCommandContext extends TypedLine {
   /** Where the terminal has no screens. */
   readonly lines?: LineTerminal | undefined;
   readonly clearScreen?: (() => void) | undefined;
+  /** For a command that says itself which messages the chat shows from now on: it isn't said a second time while `change` runs. */
+  readonly sayingItself?: (<T>(change: () => Promise<T>) => Promise<T>) | undefined;
   /** What `/undo` took out of the chats, for `/redo`. */
   readonly takenBack?: TakenBackMessages | undefined;
   /** Keeps a message of this chat where messages are written until it has arrived. */
@@ -481,14 +485,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('help');
           return;
         }
+        const { rights } = ctx.client.getState();
+        const usable = commands.filter((c) => hasCommand(rights, c.name));
         if (filter === 'all') {
-          const lines = commands.map((c) => `  /${c.name.padEnd(14)} ${c.summary} (${c.usage})`);
-          ctx.write(`All commands (${commands.length}; Ctrl+K searches them too):\n${lines.join('\n')}\n`);
+          const lines = usable.map((c) => `  /${c.name.padEnd(14)} ${c.summary} (${c.usage})`);
+          ctx.write(`All commands (${usable.length}; Ctrl+K searches them too):\n${lines.join('\n')}\n`);
           return;
         }
         const list = filter
-          ? commands.filter((c) => c.name === filter || c.aliases?.includes(filter))
-          : commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name));
+          ? usable.filter((c) => c.name === filter || c.aliases?.includes(filter))
+          : usable.filter((c) => CORE_SLASH_COMMANDS.has(c.name));
         if (list.length === 0) {
           ctx.write(`No command matching "${sanitizeDisplayText(filter ?? '')}". Press Ctrl+K (or /menu) to search all actions.\n`);
           return;
@@ -655,7 +661,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/compact [focus instructions]',
       async run(args, ctx) {
         const focus = typedAfter(ctx, args);
-        const res = await ctx.client.call<{
+        const shorten = () => ctx.client.call<{
           readonly ok?: boolean | undefined;
           readonly messagesBefore: number;
           readonly messagesAfter: number;
@@ -665,6 +671,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           ...(focus ? { focus } : {}),
         });
+        const res = await (ctx.sayingItself?.(shorten) ?? shorten());
         await ctx.client.loadSessionDetail(ctx.sessionId);
         ctx.refreshStatus?.();
         // An outside program shortens its own conversation as a turn, which says itself how it went.
@@ -1078,9 +1085,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         await ctx.client.call('session.update', { sessionId: ctx.sessionId, driverId: next });
-        await ctx.client.call('settings.set', { key: 'drivers.default', value: next }).catch(() => {});
+        const notKept = await keepOrSay(ctx.client, 'drivers.default', next);
         ctx.refreshStatus?.();
-        ctx.write(`${nameOfProgram(next)} answers from now on.\n`);
+        ctx.write(`${nameOfProgram(next)} answers from now on.\n${notKept ? `${stripAllAnsi(notKept)}\n` : ''}`);
       },
     }),
     defineCommand({
@@ -1098,15 +1105,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const authTag = d.authenticated ? ', signed in' : '';
           ctx.write(`  ${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(d.displayName ?? d.id)}${authTag}\n`);
         }
-        const acpRes = await ctx.client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
-        const presets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();
-        if (presets.length > 0) {
-          ctx.write('  Agents that speak ACP:\n');
-          for (const preset of presets) {
-            const cmd = [preset.binary, ...preset.args].join(' ');
-            ctx.write(`  ${preset.installed ? '✓' : '·'} ${sanitizeDisplayText(preset.id).padEnd(16)} ${sanitizeDisplayText(preset.displayName)} (${sanitizeDisplayText(cmd)}) [${preset.installed ? 'installed' : 'not installed'}]\n`);
-          }
-        }
+        const acpLines = acpAgentLines(await ctx.client.call<AcpAgentsAnswer>('acp.agents.list', {}).catch(() => null));
+        if (acpLines.length > 0) ctx.write(`  Agents that speak ACP:\n${acpLines.map((line) => `  ${line}\n`).join('')}`);
       },
     }),
     defineCommand({
@@ -2256,9 +2256,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         ctx.setTheme(next);
-        await ctx.client.call('settings.set', { key: 'display.theme', value: next }).catch(() => {});
+        const notKept = await keepOrSay(ctx.client, 'display.theme', next);
         ctx.refreshStatus?.();
-        ctx.write(`Theme: ${sanitizeDisplayText(next)}.\n`);
+        ctx.write(`Theme: ${sanitizeDisplayText(next)}.\n${notKept ? `${stripAllAnsi(notKept)}\n` : ''}`);
       },
     }),
     defineCommand({

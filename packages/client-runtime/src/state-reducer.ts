@@ -10,6 +10,7 @@ import type {
   EventEnvelope,
   FailedModule,
   FleetNodeRecord,
+  LimitedRights,
   MessagePart,
   MessageRecord,
   NextMessageSuggestion,
@@ -76,6 +77,10 @@ export interface ClientRuntimeState {
   readonly computerName?: string | undefined;
   /** This service has removed this device. Nothing of it is held here any more, and it isn't called again. */
   readonly isRemoved?: true | undefined;
+  /** What this device may do; missing while it may do everything. The apps show what it can use. */
+  readonly rights?: LimitedRights | undefined;
+  /** False until the service has sent its state for the first time, which is a moment after the connection is there. */
+  readonly isLoaded?: boolean | undefined;
   readonly permissionMode: PermissionMode;
   readonly autonomyLevel: AutonomyLevel;
   readonly defaultDriver: DriverId;
@@ -311,6 +316,7 @@ export function secretPromptIn(
 export function createInitialClientState(): ClientRuntimeState {
   return {
     connection: 'disconnected',
+    isLoaded: false,
     cursor: 0,
     permissionMode: 'jev-decides',
     autonomyLevel: 'medium',
@@ -451,6 +457,8 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     resyncEpoch: nextResyncEpoch,
     serviceId: snap.serviceId,
     computerName: snap.computerName,
+    rights: snap.rights,
+    isLoaded: true,
     permissionMode: snap.permissionMode,
     autonomyLevel: snap.autonomyLevel ?? permissionModeToAutonomyLevel(snap.permissionMode),
     defaultDriver: snap.defaultDriver,
@@ -794,6 +802,12 @@ export function fleetNodeStatus(state: ClientRuntimeState, { sessionId, status, 
   if (hostNodeId) return elsewhereLine(state, sessionId) ? 'paused' : status;
   const session = state.sessions.find(({ id }) => id === sessionId);
   return session?.status === 'idle' || session?.status === 'running' ? 'paused' : status;
+}
+
+/** On a connection that isn't given the questions of the agent: that a chat waits for the answer to one. */
+export function askedElsewhereLine(rights: LimitedRights | undefined, session: Pick<SessionRecord, 'status'> | undefined): string | undefined {
+  if (rights !== 'chats' || session?.status !== 'waiting_approval') return undefined;
+  return 'The agent waits for your answer on the computer GoodVibes runs on, or on a device with full rights.';
 }
 
 /** What a Stop or Pause of the session's agent has come to on the machine it works on. */

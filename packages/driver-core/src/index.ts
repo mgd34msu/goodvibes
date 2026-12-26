@@ -181,6 +181,8 @@ export interface DriverApprovalRequest {
   readonly kind?: 'command' | 'file-change' | 'permissions' | 'tool' | undefined;
   readonly acpKind?: string | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+  /** The tool is one of a plugin, so what its input means is up to that. */
+  readonly ownsItsInput?: boolean | undefined;
   readonly unverifiableReason?: string | undefined;
   readonly signal?: AbortSignal | undefined;
   /** What an external program's card shows, and which answers it takes. */

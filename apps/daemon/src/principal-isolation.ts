@@ -4,10 +4,14 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   getEventDomain,
   type AgentRunRecord,
+  type ApprovalRecord,
+  type DriverStatusRecord,
   type EventDomain,
   type EventEnvelope,
   type GuestAccessRole,
+  type LimitedRights,
   type PermissionMode,
+  type ProjectRecord,
   type RpcAuthPolicy,
   type SessionDetailSnapshot,
   type SessionEvent,
@@ -625,11 +629,11 @@ export function authorizePrincipalRpc(
   }
   const scopes = new Set(principal.scopes);
   if (scopes.has('admin')) return { ok: true };
-  if (policy.access === 'admin') {
-    return denyRpcAuth(
-      'FORBIDDEN_ADMIN_REQUIRED',
-      `This device was paired without full rights: it lacks "admin" scope required for "${method}". Do it on the computer GoodVibes runs on, or pair the device again and allow admin actions.`,
-    );
+  const lacks = (scope: string): string =>
+    `This device was paired without full rights: it lacks "${scope}" scope required for "${method}". Do it on the computer GoodVibes runs on, or pair the device again and allow admin actions.`;
+  // Of a linked computer only what it may use comes this far, and its own scopes decide about that
+  if (policy.access === 'admin' && principal.peerCeiling === undefined) {
+    return denyRpcAuth('FORBIDDEN_ADMIN_REQUIRED', lacks('admin'));
   }
   const requiredScopes = policy.requiredScopes ?? [];
   if (requiredScopes.length === 0) {
@@ -637,14 +641,53 @@ export function authorizePrincipalRpc(
   }
   for (const required of requiredScopes) {
     if (!scopes.has(required) && !(scopes.has('*') && (required === 'session:read' || required === 'session:write'))) {
-      return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', `Paired device "${principal.deviceId}" lacks "${required}" scope required for "${method}"`);
+      return denyRpcAuth('FORBIDDEN_MISSING_SCOPE', lacks(required));
     }
   }
   return { ok: true };
 }
 
-function stripSessionHostPaths(session: SessionRecord): SessionRecord {
-  const { worktreePath: _wt, workspaceRoots, ...rest } = session;
+/** For the apps, as `authorizePrincipalRpc` decides about one that may not do everything. */
+const limitedRightsOf = (principal: AuthPrincipal | undefined): LimitedRights =>
+  principal?.kind === 'user' && principal.role === 'admin' ? 'projects' : 'chats';
+
+/** The folder of a project, or the worktree of a chat. */
+export interface FolderInUse {
+  readonly id: string;
+  readonly path: string;
+}
+
+/**
+ * A folder as it is shown to a connection that may not do everything: a device sees it without the name of the user, a
+ * sign-in only its last part, behind the project or the chat it belongs to.
+ */
+function shownFolder(principal: AuthPrincipal, { id, path }: FolderInUse): string {
+  if (principal.kind === 'user') return `[workspace]/${id}/${basename(path) || id}`;
+  return cleanValue(path, getPrincipalRedactionContext(principal));
+}
+
+/** The real folder of one that such a connection was shown and gives back, or undefined if none or more than one looks like it. */
+export function folderMeant(principal: AuthPrincipal, given: string, folders: Iterable<FolderInUse>): string | undefined {
+  let length = 0;
+  let meant = new Set<string>();
+  for (const folder of folders) {
+    const shown = shownFolder(principal, folder);
+    if (shown.length < length || (given !== shown && !given.startsWith(`${shown}/`))) continue;
+    if (shown.length > length) meant = new Set();
+    length = shown.length;
+    meant.add(folder.path + given.slice(shown.length));
+  }
+  return meant.size === 1 ? [...meant][0] : undefined;
+}
+
+const strippedProjectPath = ({ id, path, name }: ProjectRecord, principal: AuthPrincipal | undefined): string =>
+  principal?.kind === 'user' ? shownFolder(principal, { id, path }) : `[workspace]/${basename(path) || name}`;
+
+function stripSessionHostPaths(session: SessionRecord, principal: AuthPrincipal | undefined): SessionRecord {
+  const { worktreePath, workspaceRoots, ...others } = session;
+  const rest = principal?.kind === 'user' && worktreePath !== undefined
+    ? { ...others, worktreePath: shownFolder(principal, { id: session.id, path: worktreePath }) }
+    : others;
   if (!workspaceRoots || workspaceRoots.length === 0) {
     return rest;
   }
@@ -685,21 +728,15 @@ export async function sanitizeSnapshotForPrincipal(
   };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
+  if (isRestricted) out = { ...out, rights: limitedRightsOf(principal), drivers: [...programsFor(principal, out.drivers)] };
 
   if (stripPaths) {
     out = {
       ...out,
       previews: [],
       approvals: [],
-      projects: out.projects.map((p) => ({
-        ...p,
-        path: `[workspace]/${basename(p.path) || p.name}`,
-      })),
-      sessions: out.sessions.map((s) => stripSessionHostPaths(s)),
-      drivers: out.drivers.map((d) => {
-        const { binaryPath: _bp, ...rest } = d;
-        return rest;
-      }),
+      projects: out.projects.map((p) => ({ ...p, path: strippedProjectPath(p, principal) })),
+      sessions: out.sessions.map((s) => stripSessionHostPaths(s, principal)),
       fleet: out.fleet.filter(
         (f) =>
           Boolean(f.sessionId)
@@ -739,9 +776,7 @@ export async function sanitizeSnapshotForPrincipal(
       ...out,
       projects: out.projects.filter((p) => allowedProjectIds.has(p.id)),
       sessions: scopedSessions,
-      approvals: principal.role === 'admin'
-        ? snap.approvals.filter((a) => allowedSessionIds.has(a.sessionId))
-        : [],
+      approvals: isAnswering(principal) ? snap.approvals.filter((a) => allowedSessionIds.has(a.sessionId)).map(withOwnScopes) : [],
       fleet: out.fleet.filter((f) => Boolean(f.sessionId && allowedSessionIds.has(f.sessionId))),
       previews: [],
     };
@@ -762,19 +797,39 @@ export async function sanitizeSnapshotForPrincipal(
   return cleanRpcOutputForPrincipal(out, principal, redactionContext);
 }
 
+/** A sign-in for some projects answers what the agent asks there, once or for the chat: `approval.resolve` refuses it the rest. */
+const isAnswering = (principal: AuthPrincipal | undefined): boolean => limitedRightsOf(principal) === 'projects';
+
+const withOwnScopes = (approval: ApprovalRecord): ApprovalRecord =>
+  approval.scopes ? { ...approval, scopes: approval.scopes.filter((scope) => scope === 'once' || scope === 'session') } : approval;
+
+/** The level, the program for new chats and which programs are ready are in the state of every connection, and change with it. */
+const isShownInChats = ({ type }: SessionEvent): boolean => type === 'settings.updated' || type === 'settings.driver_statuses';
+
 export function sanitizeEventEnvelopeForPrincipal(
   envelope: EventEnvelope,
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
   resolveSessionProjectId?: (sessionId: string) => string | undefined,
   isRoomAllowedForPrincipal?: (roomId: string, principal: AuthPrincipal) => boolean,
+  sessionNow?: (sessionId: string) => SessionRecord | undefined,
 ): EventEnvelope | null {
   const domain = getEventDomain(envelope.event);
   const isPeer = isPeerPrincipal(principal);
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
 
-  if ((isPeer || isRestricted) && RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(domain)) {
+  if (isRestricted && !isPeer && (envelope.event.type === 'approval.requested' || envelope.event.type === 'approval.resolved')) {
+    if (!isAnswering(principal)) {
+      // The question isn't for it, but that the chat waits, and that it goes on
+      const session = sessionNow?.(envelope.event.approval.sessionId);
+      return session
+        ? sanitizeEventEnvelopeForPrincipal(
+          { ...envelope, event: { type: 'session.updated', session } }, principal, redactionContext, resolveSessionProjectId, isRoomAllowedForPrincipal,
+        )
+        : null;
+    }
+  } else if ((isPeer || isRestricted) && RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS.has(domain) && (isPeer || !isShownInChats(envelope.event))) {
     return null;
   }
 
@@ -833,7 +888,7 @@ export function sanitizeEventEnvelopeForPrincipal(
     } else if (envelope.sessionId) {
       const projId = resolveSessionProjectId?.(envelope.sessionId);
       if (!projId || !principal.workspaceIds.includes(projId)) return null;
-    } else {
+    } else if (!isShownInChats(envelope.event)) {
       return null;
     }
   }
@@ -880,13 +935,16 @@ export function sanitizeEventEnvelopeForPrincipal(
       return { ...envelope, event: { ...sanitizedEvent, item: cleanWithFiles(sanitizedEvent.item, effectiveCtx) } };
     case 'approval.requested':
     case 'approval.resolved':
+      sanitizedEvent = { ...sanitizedEvent, approval: withOwnScopes(sanitizedEvent.approval) };
+      break;
+    case 'settings.driver_statuses':
+      sanitizedEvent = { ...sanitizedEvent, drivers: [...programsFor(principal, sanitizedEvent.drivers)] };
+      break;
     case 'pty.output':
     case 'pty.exited':
     case 'preview.updated':
-    case 'settings.updated':
     case 'settings.program_servers':
     case 'settings.program_accounts':
-    case 'settings.driver_statuses':
     case 'settings.failed_modules':
     case 'service.ending':
       return null;
@@ -921,10 +979,7 @@ export function sanitizeEventEnvelopeForPrincipal(
       if (stripPaths) {
         sanitizedEvent = {
           ...sanitizedEvent,
-          project: {
-            ...sanitizedEvent.project,
-            path: `[workspace]/${basename(sanitizedEvent.project.path) || sanitizedEvent.project.name}`,
-          },
+          project: { ...sanitizedEvent.project, path: strippedProjectPath(sanitizedEvent.project, principal) },
         };
       }
       break;
@@ -932,7 +987,7 @@ export function sanitizeEventEnvelopeForPrincipal(
     case 'session.created':
     case 'session.updated': {
       if (stripPaths) {
-        const strippedSession = stripSessionHostPaths(sanitizedEvent.session);
+        const strippedSession = stripSessionHostPaths(sanitizedEvent.session, principal);
         sanitizedEvent = {
           ...sanitizedEvent,
           session: stripOptionalRecordKeys(strippedSession, ['binaryPath']),
@@ -1000,7 +1055,7 @@ export function sanitizeSessionRecordForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): SessionRecord {
-  const stripped = shouldStripHostPathsForPrincipal(principal) ? stripSessionHostPaths(session) : session;
+  const stripped = shouldStripHostPathsForPrincipal(principal) ? stripSessionHostPaths(session, principal) : session;
   return isRestrictedDevicePrincipal(principal) ? cleanValue(stripped, getPrincipalRedactionContext(principal, redactionContext)) : stripped;
 }
 
@@ -1036,7 +1091,7 @@ export function* sanitizeSessionDetailForPrincipal(
     ...rest,
     ...(suggestion ? { suggestion: cleanValue(suggestion, ctx) } : {}),
     ...(activity ? { activity: cleanValue(activity, ctx) } : {}),
-    session: cleanValue(stripPaths ? stripSessionHostPaths(session) : session, ctx),
+    session: cleanValue(stripPaths ? stripSessionHostPaths(session, principal) : session, ctx),
     messages: cleaned.messages,
     queued: cleaned.queued,
     checkpoints: checkpoints.map((cp) => {
@@ -1070,15 +1125,17 @@ export async function sanitizeAgentRunsForPrincipal(
   return cleaned;
 }
 
-export function sanitizeDriverStatusesForPrincipal<T extends { readonly binaryPath?: string | undefined }>(
-  statuses: readonly T[],
+/** Where a program lies on this computer is for who may set it up. */
+function programsFor(principal: AuthPrincipal | undefined, statuses: readonly DriverStatusRecord[]): readonly DriverStatusRecord[] {
+  return isRestrictedDevicePrincipal(principal) ? statuses.map(({ binaryPath: _path, ...rest }) => rest) : statuses;
+}
+
+export function sanitizeDriverStatusesForPrincipal(
+  statuses: readonly DriverStatusRecord[],
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
-): Promise<readonly T[]> {
-  const out = shouldStripHostPathsForPrincipal(principal)
-    ? statuses.map(({ binaryPath: _bp, ...rest }) => rest as T)
-    : statuses;
-  return cleanRpcOutputForPrincipal(out, principal, redactionContext);
+): Promise<readonly DriverStatusRecord[]> {
+  return cleanRpcOutputForPrincipal(programsFor(principal, statuses), principal, redactionContext);
 }
 
 /** For a device with limited rights, an answer without this machine's paths and the owner's details. */

@@ -80,7 +80,7 @@ export interface ParseShellResult {
 export interface ParseShellFailure {
   readonly ok: false;
   readonly reason: 'too-deep' | 'node-limit' | 'truncated';
-  /** With `readsWhatRuns`: the commands a shell carries out before it comes to what can't be read. */
+  /** With `readsWhatRuns` or `readsUnclosed`: the commands a shell carries out before it comes to what can't be read. */
   readonly runs?: ShellNode | undefined;
 }
 
@@ -93,21 +93,25 @@ interface ParseOptions {
   readonly maxDepth?: number | undefined;
   readonly maxNodes?: number | undefined;
   readonly readsWhatRuns?: boolean | undefined;
+  /** With it `runs` is also what stands in the line of a quote that is never closed: as if there were no quote. */
+  readonly readsUnclosed?: boolean | undefined;
 }
 
 export function parseCommandASTBounded(input: string, options?: ParseOptions): ParseShellResult | ParseShellFailure {
-  const question = `tree ${options?.maxDepth ?? ''} ${options?.maxNodes ?? ''} ${options?.readsWhatRuns === true}`;
+  const question = `tree ${options?.maxDepth ?? ''} ${options?.maxNodes ?? ''} ${options?.readsWhatRuns === true} ${options?.readsUnclosed === true}`;
   return remembered(question, input, () => parse(input, options));
 }
 
 function parse(input: string, options: ParseOptions | undefined): ParseShellResult | ParseShellFailure {
   const maxDepth = Math.max(4, options?.maxDepth ?? MAX_SHELL_AST_DEPTH);
   const maxNodes = Math.max(32, options?.maxNodes ?? MAX_SHELL_AST_NODES);
-  const { tokens: allTokens, truncated, readable, text } = tokenizeShell(input, maxNodes * 4);
-  if (truncated && options?.readsWhatRuns !== true) {
+  const readsUnclosed = options?.readsUnclosed === true;
+  const tellsWhatRuns = readsUnclosed || options?.readsWhatRuns === true;
+  const { tokens: allTokens, truncated, readable, isTooDeep, text } = tokenizeShell(input, maxNodes * 4);
+  if (truncated && !tellsWhatRuns) {
     return { ok: false, reason: 'truncated' };
   }
-  const tokens = truncated ? allTokens.slice(0, readable) : allTokens;
+  const tokens = truncated && !readsUnclosed ? allTokens.slice(0, readable) : allTokens;
   /** The list that isn't part of anything, and how many of its commands end with their line. A shell carries those out before it reads on. */
   let topItems: readonly ListItem[] = [];
   let enteredItems = 0;
@@ -758,11 +762,13 @@ function parse(input: string, options: ParseOptions | undefined): ParseShellResu
   const ast = parseList(0, new Set());
   if (truncated || failReason) {
     const [first, ...others] = topItems.slice(0, enteredItems);
-    const runs: ShellNode | undefined = first && others.length > 0 ? { kind: 'list', items: [first, ...others] } : first?.node;
+    const entered: ShellNode | undefined = first && others.length > 0 ? { kind: 'list', items: [first, ...others] } : first?.node;
+    const runs = readsUnclosed && !failReason ? ast ?? undefined : entered;
+    const cutBy: ParseShellFailure['reason'] = tellsWhatRuns && isTooDeep ? 'too-deep' : 'truncated';
     return {
       ok: false,
-      reason: truncated ? 'truncated' : failReason ?? 'truncated',
-      ...(options?.readsWhatRuns === true && runs ? { runs } : {}),
+      reason: truncated && !(readsUnclosed && failReason) ? cutBy : failReason ?? 'truncated',
+      ...(tellsWhatRuns && runs ? { runs } : {}),
     };
   }
   return { ok: true, ast, truncated: false, text };

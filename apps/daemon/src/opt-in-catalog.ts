@@ -9,7 +9,6 @@ import {
   SPEECH_LANGUAGE_SETTING,
   type GoodVibesModule,
   type HookRunWatcher,
-  type KeptRecording,
   type KeyPlaces,
   type ModuleContext,
   type ModuleManifest,
@@ -47,7 +46,7 @@ import type {
   PowerManagerOptions,
   PowerSleepEdgeEvent,
 } from '@goodvibes/mod-power';
-import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
+import type { NoticeHooks, RemoteAccessService } from '@goodvibes/mod-remote-access';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
 import type { SkillRegistry } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
@@ -565,8 +564,8 @@ export function createDefaultOptInCatalog(deps: {
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
   readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
   readonly onHookRun?: HookRunWatcher | undefined;
-  /** What was dictated and is kept, each time that changes. */
-  readonly onRecordings?: ((recordings: readonly KeptRecording[]) => void) | undefined;
+  /** Each time what was dictated and is kept has changed. */
+  readonly onRecordings?: (() => void) | undefined;
   readonly onVoiceReady?: ((voice: VoiceService) => void) | undefined;
   /** Each time a command on an SSH host begins, ends or goes from their list. */
   readonly onSshRuns?: ((areRunning: boolean) => void) | undefined;
@@ -579,6 +578,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onSkillProposalsChanged?: (() => void) | undefined;
   readonly isIdle?: (() => boolean) | undefined;
   readonly onObserveReady?: ((svc: ObserveService | null) => void) | undefined;
+  readonly noticeHooks?: NoticeHooks | undefined;
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
   readonly onCloudflareReady?: ((svc: CloudflareService | null) => void) | undefined;
   readonly onChannelsReady?: ((mgr: ChannelManager | null) => void) | undefined;
@@ -1367,6 +1367,7 @@ export function createDefaultOptInCatalog(deps: {
             dir: deps.dataDir === undefined ? undefined : join(deps.dataDir, 'voice-recordings'),
             onChange: deps.onRecordings,
             device: () => passkeyHolder(requestPrincipalStorage.getStore()),
+            hasOnlyItsOwn: () => isRestrictedDevicePrincipal(requestPrincipalStorage.getStore()),
           },
           deps.serverOfToken,
         );
@@ -1833,6 +1834,8 @@ export function createDefaultOptInCatalog(deps: {
           onRelayIdentityRotated: deps.onRelayIdentityRotated,
           resolveWebAuthnPolicy: deps.resolveWebAuthnPolicy,
           isStepUpRequired: deps.isStepUpRequired,
+          isStillSo: deps.noticeHooks?.isStillSo,
+          onUndelivered: deps.noticeHooks?.onUndelivered,
         },
       );
       return {

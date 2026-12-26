@@ -328,6 +328,8 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly inputSchema: z.ZodType<TInput>;
   /** Optional explicit JSON Schema (e.g. from MCP servers) overriding Zod conversion. */
   readonly rawJsonSchema?: JsonSchemaObject | undefined;
+  /** The tool is one of a plugin: what it calls `command`, `args` or `patch` needn't be one, and is judged as what it is. */
+  readonly ownsItsInput?: boolean | undefined;
   /**
    * Exposure mode for provider tool declarations:
    * - `'direct'` (default): safe for direct LLM provider tool declarations and codemode.

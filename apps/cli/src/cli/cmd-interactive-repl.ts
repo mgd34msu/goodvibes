@@ -4,6 +4,7 @@ import {
   approvalChoices,
   approvedText,
   isUnknownMethod,
+  limitedLine,
   nameOfProgram,
   scopeText,
   SECRET_WANTED,
@@ -57,6 +58,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
+import { hasMenuRow, hasScreen, keepChoice } from '../limited-rights.ts';
 import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
 import { moduleMark, moduleText, noteFailedModules, type ListedModule } from '../module-list.ts';
 import {
@@ -98,6 +100,7 @@ import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import type { TakenBackMessages } from '../taken-back.ts';
+import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts';
@@ -109,6 +112,7 @@ import { runInteractivePicker, type PickerItem } from '../tui/palette.ts';
 import {
   renderAgentCockpitPane,
   renderApprovalCard,
+  renderApprovalDetails,
   renderMarkdownAnsi,
   renderQueuedTray,
   renderStatusBar,
@@ -427,6 +431,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     }
   };
   let repaintPromptFn: (() => void) | null = null;
+  /** So many commands are changing which messages the chat shows, and say it themselves. */
+  let sayingItself = 0;
   /** What is said about a message that is not in the conversation at once. */
   const messageHooksFor = (typed: string): MessageHooks => {
     const sessionId = state.activeSessionId;
@@ -521,7 +527,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const asked = activeClient.getState().messagesBySession[state.activeSessionId]?.findLast((m) => m.id === userMessageId);
       if (asked?.ownTurn) writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(shownMessage(asked)))}\n`);
     } else if (env.event.type === 'session.updated' && env.event.branchSwitched) {
-      writeInline(`\n${ansiWrap(theme.muted, 'This is another branch of the chat now.')}\n`);
+      if (sayingItself > 0) return;
+      writeInline(`\n${ansiWrap(theme.muted, `${otherMessagesText(env.event.isShortened)}.`)}\n`);
       repaintPromptFn?.();
     } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
       writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);
@@ -694,6 +701,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       commands,
       slashMap,
       getApprovals: () => activeClient.getState().approvals,
+      getRights: () => activeClient.getState().rights,
     });
 
     const isTyped = !options.stdin && process.stdin.isTTY;
@@ -1028,7 +1036,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       });
       const picked = await invokePicker({
         title: `${programTitle(program)}: models of your account`,
-        items: programModelItems(program, answered, list, isStarting, loadError),
+        items: programModelItems(program, answered, list, isStarting, activeClient.getState().rights, loadError),
         placeholder: 'Search the models',
         theme: getEffectiveTheme(),
         out: writeInline,
@@ -1071,6 +1079,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       kind: WorkspaceModalKind,
       opts?: WorkspaceModalOptions,
     ): Promise<void> => {
+      const { rights } = activeClient.getState();
+      // The settings are changed by their keys here, and there are none of those to change on such a connection.
+      if (rights && (!hasScreen(rights, kind) || kind === 'settings')) {
+        writeInline(`${limitedLine(rights)}\n`);
+        return;
+      }
       if (kind === 'context') {
         const known = activeClient.getState().messagesBySession[state.activeSessionId];
         const msgs = known ?? (await activeClient.loadSessionDetail(state.activeSessionId)).messages;
@@ -1247,6 +1261,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
 
     const runLine = async (line: string): Promise<void> => {
+      const waiting = line.trim() === 'd' && activeClient.getState().approvals.find((a) => a.sessionId === state.activeSessionId);
+      if (waiting && !waiting.questions?.length) {
+        writeInline(renderApprovalDetails(waiting, getEffectiveTheme()));
+        return;
+      }
       const messageHooks = messageHooksFor(line);
       await executeSharedInteractiveLine(line, {
         out: writeInline,
@@ -1359,6 +1378,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         inlineViewport.clearInline();
         if (!inlineAccessible) out('\x1b[2J\x1b[H');
       },
+      sayingItself: async (change) => {
+        sayingItself += 1;
+        try {
+          return await change();
+        } finally {
+          sayingItself -= 1;
+        }
+      },
       takenBack,
       refreshStatus: printStatus,
       untilClosed,
@@ -1421,7 +1448,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             category: c.category,
             detail: c.summary,
           })),
-        ];
+        ].filter(({ id }) => hasMenuRow(activeClient.getState().rights, id, activeSession().driverId === 'native'));
         writeInline('\n');
         const picked = await invokePicker({
           title: 'Search and Actions',
@@ -1438,7 +1465,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (picked.id === '__modal:mcp') { await openInlineWorkspaceSummary('mcp'); return null; }
         if (picked.id === '__modal:setup') { await openInlineWorkspaceSummary('setup'); return null; }
         if (picked.id === '__modal:shortcuts') {
-          writeInline('Keys: Ctrl+K this menu · Ctrl+R search what you wrote before · Shift+Tab autonomy · Ctrl+O or F2 fleet · y/a/w/A/n answer when you are asked\n');
+          writeInline('Keys: Ctrl+K this menu · Ctrl+R search what you wrote before · Shift+Tab autonomy · Ctrl+O or F2 fleet · y/a/w/A/n answer when you are asked · d shows all of the question\n');
           return null;
         }
         if (picked.id === '__modal:autonomy') {
@@ -1523,7 +1550,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           if (dPicked) {
             await activeClient.call('session.update', { sessionId: state.activeSessionId, driverId: dPicked.id as DriverId });
             let notKept = '';
-            await activeClient.call('settings.set', { key: 'drivers.default', value: dPicked.id }).catch((err: unknown) => {
+            await keepChoice(activeClient, 'drivers.default', dPicked.id).catch((err: unknown) => {
               notKept = failedLine('Only in this chat: it could not be saved for new ones', err);
             });
             printStatus();
@@ -1648,7 +1675,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           if (tPicked) {
             state.themeId = tPicked.id;
             let notKept = '';
-            await activeClient.call('settings.set', { key: 'display.theme', value: tPicked.id }).catch((err: unknown) => {
+            await keepChoice(activeClient, 'display.theme', tPicked.id).catch((err: unknown) => {
               notKept = failedLine('Only until you close this window: it could not be saved', err);
             });
             printStatus();
@@ -1763,6 +1790,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const onePress = new OnePress();
     /** Shift+Tab: the next level of autonomy. */
     const cycleAutonomy = (): void => {
+      const { rights } = activeClient.getState();
+      if (rights) {
+        writeInline(`\n${limitedLine(rights)}\n`);
+        safePrompt();
+        return;
+      }
       const curIdx = AUTONOMY_LEVELS.indexOf(getInlineAutonomyLevel());
       const nextLevel = AUTONOMY_LEVELS[(curIdx + 1) % AUTONOMY_LEVELS.length]!;
       if (nextLevel === 'yolo' && Date.now() > pendingYoloConfirmUntil) {
@@ -1801,7 +1834,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           safePrompt();
         });
     };
-    // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
+    // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, d for all it says, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
     const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
       if (rlClosed || modalActive || lineAsked || pastes?.isComing || !key) return;
       inlineKeypressSeq += 1;
@@ -1820,7 +1853,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (asked && rl.line === '') asked.wasWriting = false;
       /** Several of them can have come at once from a key that is held down. */
       const isOnlyThisLetter = (): boolean => rl.line === exactCh.repeat(rl.line.length);
-      const isLetterAlone = /^[yawAn]$/.test(exactCh) && !key.ctrl && !key.meta && (!key.shift || exactCh === 'A')
+      const isLetterAlone = /^[yawAnd]$/.test(exactCh) && !key.ctrl && !key.meta && (!key.shift || exactCh === 'A')
         && (rl.line.length < 2 || onePress.isSpent(exactCh)) && isOnlyThisLetter();
       /** Whether the letter answers the approval that waits. */
       const answer = (isLater = false): boolean => {
@@ -1837,7 +1870,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           || (exactCh === 'A' && !approvalChoices(pendingApproval).includes('always'))
         ) return false;
         // Defer resolution to a microtask so synchronous multi-character paste chunks starting with
-        // `y`/`a`/`w`/`A`/`n` advance `inlineKeypressSeq` / `rl.line` / `inlineKeyPasteGuard` and cancel it.
+        // `y`/`a`/`w`/`A`/`n`/`d` advance `inlineKeypressSeq` / `rl.line` / `inlineKeyPasteGuard` and cancel it.
         const candidateApproval = pendingApproval;
         queueMicrotask(() => {
           if (
@@ -1849,6 +1882,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             || resolvingApprovalIds.has(candidateApproval.id)
             || activeClient.getState().approvals.every((a) => a.id !== candidateApproval.id || a.sessionId !== state.activeSessionId)
           ) {
+            return;
+          }
+          if (exactCh === 'd') {
+            pendingInlineScopeConfirm = null;
+            onePress.spend();
+            rl.write(null, { ctrl: true, name: 'u' });
+            writeInline(renderApprovalDetails(candidateApproval, getEffectiveTheme()));
+            safePrompt();
             return;
           }
           const wanted = exactCh === 'y' ? 'once' : exactCh === 'a' ? 'session' : exactCh === 'w' ? 'workspace' : exactCh === 'A' ? 'always' : undefined;

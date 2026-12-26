@@ -1,10 +1,12 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
+import { isClosedInOtherHome } from './account-homes.ts';
 import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
+import { sandboxNameOf } from './mac-families.ts';
 import {
   assertNotForbiddenSystemCwd,
   browsersToCome,
@@ -232,6 +234,8 @@ export function buildSeatbeltRules(
     readonly isSessionTmp?: boolean | undefined;
     readonly readOnlyCwd?: boolean | undefined;
     readonly ownExecPathOverride?: string | undefined;
+    /** What the command is known by (see "mac-families.ts"). */
+    readonly id?: string | undefined;
   },
 ): SeatbeltRules {
   const realCwd = assertNotForbiddenSystemCwd(cwd, 'Seatbelt working directory', true);
@@ -288,13 +292,6 @@ export function buildSeatbeltRules(
       || norm.startsWith('/applications/')
     );
   };
-  const isOtherUserHome = (candidate: string): boolean => {
-    const norm = normalizePathForCompare(candidate, true);
-    if (norm.startsWith('/home/') || norm.startsWith('/users/')) {
-      return !realHome || !isPathAtOrInside(candidate, realHome, true);
-    }
-    return false;
-  };
   const isForbiddenSystemTarget = (candidate: string, allowSystemRo: boolean): boolean => {
     const norm = normalizePathForCompare(candidate, true);
     if (
@@ -307,7 +304,7 @@ export function buildSeatbeltRules(
       || norm.startsWith('/private/var/tmp/')
       || norm === '/dev/shm'
       || norm.startsWith('/dev/shm/')
-      || isOtherUserHome(norm)
+      || isClosedInOtherHome(candidate, realHome, true)
     ) {
       return true;
     }
@@ -672,6 +669,7 @@ export function buildSeatbeltRules(
           'com.apple.mDNSResponder',
         ]
       : []),
+    ...(extra?.id ? [sandboxNameOf(extra.id)] : []),
   ];
   const machLookupExpr = machLookupAllowNames.map((n) => `(global-name "${n}")`).join(' ');
 

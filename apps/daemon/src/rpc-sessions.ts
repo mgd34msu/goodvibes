@@ -57,7 +57,7 @@ import {
   type NativeDriverSession,
 } from '@goodvibes/driver-native';
 import { redactExportInSteps } from '@goodvibes/redaction';
-import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination, rest } from '@goodvibes/sandbox';
 import {
   inspectWorktreeSafety,
   resolveCheckpointFolders,
@@ -95,7 +95,7 @@ import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { cleanValue } from './clean-messages.ts';
-import { NOT_KEPT, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
+import { NOT_KEPT, stateOf, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
@@ -498,10 +498,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.update',
     riskClass: 'write',
-    description: 'Update session title, driver, model with its options, or worktree',
+    description: 'Update session title, place in the list (pinned, archived), driver, model with its options, or worktree',
     inputSchema: z.object({
       sessionId: z.string().min(1),
       title: z.string().optional(),
+      pinned: z.boolean().optional(),
+      archived: z.boolean().optional(),
       driverId: DriverIdSchema.optional(),
       model: z.string().nullable().optional(),
       /** What changes for the model, by the ids `drivers.models` gives; `null` leaves it to the program. */
@@ -513,14 +515,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       worktreePath: z.string().optional(),
       branchName: z.string().optional(),
     }),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async ({ pinned, archived, ...p }) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      if (pinned !== undefined || archived !== undefined) {
+        const placed = engine.placeSession(p.sessionId, { pinned, archived });
+        if (Object.values(p).filter((value) => value !== undefined).length === 1) {
+          return sanitizeSessionRecordForPrincipal(placed, caller, buildExportRedactionContext());
+        }
+      }
       const existing = sink.getSession(p.sessionId);
       if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
       if (existing.status === 'closed') {
         throw new Error(`Session "${p.sessionId}" is closed and cannot be updated`);
       }
-      const caller = requestPrincipalStorage.getStore();
       if (p.worktreePath !== undefined && caller?.sessionId !== undefined) {
         throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot mutate session worktreePath`);
       }
@@ -642,6 +650,29 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     },
   });
 
+  /** Copies a session up to a message, with null none of them. */
+  const forkSession = async (source: SessionRecord, copy: { readonly title?: string | undefined; readonly upToMessageId?: string | null | undefined }): Promise<SessionRecord> => {
+    const tellWarnings = await runPreSessionHooks({
+      projectId: source.projectId,
+      title: copy.title ?? `${source.title} (fork)`,
+      cwd: resolveSessionCwd(source.id),
+      driverId: source.driverId,
+      ...(source.model !== undefined ? { model: source.model } : {}),
+      source: 'fork',
+    });
+    const forked = await engine.forkSession(source.id, copy);
+    // At once, before anything can happen in the copy.
+    exposure.inherit(source.id, forked.id);
+    policy.taintLedger.inherit(source.id, forked.id);
+    if (isTriggerOrigin(source.id)) {
+      markTriggerOrigin(forked.id, source.id);
+    }
+    daemon.narrowSessionCeiling(forked.id, source.id, linkSessionLimit(live.peerLinksStore, requestPrincipalStorage.getStore()));
+    await linkSeenFiles(dataDir, source.id, forked.id);
+    tellWarnings(forked.id);
+    return forked;
+  };
+
   ctx.registerRpc({
     method: 'session.fork',
     riskClass: 'write',
@@ -655,31 +686,52 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       assertSessionScope(p.sessionId);
       const source = sink.getSession(p.sessionId);
       if (!source) throw new Error(`Session not found: ${p.sessionId}`);
-      const tellWarnings = await runPreSessionHooks({
-        projectId: source.projectId,
-        title: p.title ?? `${source.title} (fork)`,
-        cwd: resolveSessionCwd(p.sessionId),
-        driverId: source.driverId,
-        ...(source.model !== undefined ? { model: source.model } : {}),
-        source: 'fork',
-      });
-      const forked = engine.forkSession(p.sessionId, {
-        ...(p.title !== undefined ? { title: p.title } : {}),
-        ...(p.upToMessageId !== undefined ? { upToMessageId: p.upToMessageId } : {}),
-      });
-      // At once, before anything can happen in the copy.
-      exposure.inherit(p.sessionId, forked.id);
-      policy.taintLedger.inherit(p.sessionId, forked.id);
-      if (isTriggerOrigin(p.sessionId)) {
-        markTriggerOrigin(forked.id, p.sessionId);
-      }
-      const caller = requestPrincipalStorage.getStore();
-      daemon.narrowSessionCeiling(forked.id, p.sessionId, linkSessionLimit(live.peerLinksStore, caller));
-      await linkSeenFiles(dataDir, p.sessionId, forked.id);
-      tellWarnings(forked.id);
-      return sanitizeSessionRecordForPrincipal(forked, caller, buildExportRedactionContext());
+      const forked = await forkSession(source, p);
+      return sanitizeSessionRecordForPrincipal(forked, requestPrincipalStorage.getStore(), buildExportRedactionContext());
     }),
   });
+
+  /**
+   * Makes a session ready to lose everything after a message, with null all of it, which the caller then does without a wait.
+   * Gives what became of the files that were to be restored.
+   */
+  const readyToRewind = async (
+    { sessionId, upToMessageId, restoreWorkspace }: { readonly sessionId: string; readonly upToMessageId: string | null; readonly restoreWorkspace?: boolean | undefined },
+  ) => {
+    const caller = requestPrincipalStorage.getStore();
+    if (restoreWorkspace === true && caller && !isAdminPrincipal(caller)) {
+      throw new Error('Forbidden: restoring workspace checkpoints with a rewind requires owner or admin authorization');
+    }
+    const targetSession = sink.getSession(sessionId);
+    if (!targetSession) throw new Error(`Session not found: ${sessionId}`);
+    if (targetSession.status !== 'idle' || targetSession.activeTurnId) {
+      throw new Error(`Cannot rewind session while status is "${targetSession.status}"`);
+    }
+    const priorMsgs = sink.listMessages(sessionId);
+    const anchorIdx = upToMessageId === null ? -1 : priorMsgs.findIndex((m) => m.id === upToMessageId);
+    if (upToMessageId !== null && anchorIdx < 0) {
+      throw new Error(`Message not found in session ${sessionId}: ${upToMessageId}`);
+    }
+    // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
+    const firstRemovedTurnId = priorMsgs.slice(anchorIdx + 1).find((m) => m.turnId)?.turnId;
+    const restored = restoreWorkspace && firstRemovedTurnId
+      ? await daemon.execution?.restoreTurnCheckpoints({ sessionId, firstRemovedTurnId })
+      : undefined;
+    // What a program or the agent still has of the conversation is not what stands there from now on
+    await daemon.execution?.onSessionRewind(sessionId);
+    await evictCachedDriver(sessionId);
+    if (live.daemonStopped || sink.isClosed()) {
+      throw new Error('Daemon is shutting down');
+    }
+    const liveSess = sink.getSession(sessionId);
+    if (!liveSess) {
+      throw new Error(`Session "${sessionId}" was deleted during rewind`);
+    }
+    if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
+      throw new Error(`Cannot commit rewind for session "${sessionId}": status changed to "${liveSess.status}"`);
+    }
+    return restored;
+  };
 
   ctx.registerRpc({
     method: 'session.rewind',
@@ -696,56 +748,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     ),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
-      const caller = requestPrincipalStorage.getStore();
-      if (p.restoreWorkspace === true && caller && !isAdminPrincipal(caller)) {
-        throw new Error('Forbidden: restoring workspace checkpoints via session.rewind requires owner or admin authorization');
-      }
-      const targetSession = sink.getSession(p.sessionId);
-      if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
-      if (targetSession.status !== 'idle' || targetSession.activeTurnId) {
-        throw new Error(`Cannot rewind session while status is "${targetSession.status}"`);
-      }
-      const priorMsgs = sink.listMessages(p.sessionId);
-      let firstRemovedTurnId: string | undefined;
-      let expectedRemovedCount = 0;
-      if (p.clearAll === true) {
-        firstRemovedTurnId = priorMsgs.find((m) => m.turnId)?.turnId;
-        expectedRemovedCount = priorMsgs.length;
-      } else {
-        const anchorIdx = priorMsgs.findIndex((m) => m.id === p.upToMessageId);
-        if (anchorIdx < 0) {
-          throw new Error(`Message not found in session ${p.sessionId}: ${p.upToMessageId}`);
-        }
-        // Auto-checkpoints capture workspace state BEFORE each turn starts; only restore the first REMOVED turn's pre-turn checkpoint
-        const removedSlice = priorMsgs.slice(anchorIdx + 1);
-        firstRemovedTurnId = removedSlice.find((m) => m.turnId)?.turnId;
-        expectedRemovedCount = removedSlice.length;
-      }
-      const restored = p.restoreWorkspace && expectedRemovedCount > 0 && firstRemovedTurnId
-        ? await daemon.execution?.restoreTurnCheckpoints({ sessionId: p.sessionId, firstRemovedTurnId })
-        : undefined;
-      if (live.daemonStopped || sink.isClosed()) {
-        throw new Error('Daemon is shutting down');
-      }
-      const liveSess = sink.getSession(p.sessionId);
-      if (!liveSess) {
-        throw new Error(`Session "${p.sessionId}" was deleted during rewind`);
-      }
-      if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
-        throw new Error(`Cannot commit rewind for session "${p.sessionId}": status changed to "${liveSess.status}"`);
-      }
-      const removed = sink.rewindSessionMessages(
-        p.sessionId,
-        p.clearAll === true ? null : p.upToMessageId!,
-      );
-      await daemon.execution?.onSessionRewind(p.sessionId);
-      await evictCachedDriver(p.sessionId);
-      return {
-        ok: true,
-        removedMessages: removed,
-        workspaceRestored: false,
-        ...restored,
-      };
+      const { sessionId, upToMessageId = null, restoreWorkspace } = p;
+      const restored = await readyToRewind({ sessionId, upToMessageId, restoreWorkspace });
+      return { ok: true, removedMessages: sink.rewindSessionMessages(sessionId, upToMessageId), workspaceRestored: false, ...restored };
     }),
   });
 
@@ -789,8 +794,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
-      if (p.worktreePath && caller && !isAdminPrincipal(caller)) {
-        throw new Error(`Forbidden: principal "${toPrincipalKey(caller)}" requires admin scope to force-discard a preserved worktree path`);
+      if ((p.worktreePath || p.forceDeleteWorktree) && caller && !isAdminPrincipal(caller)) {
+        throw new Error('Forbidden: a worktree with unmerged work is only thrown away on a connection with full rights (admin scope). Do it on the computer GoodVibes runs on.');
       }
       const existingBeforeDelete = sink.getSession(p.sessionId);
       if (p.forceDeleteWorktree === true && !existingBeforeDelete && !p.worktreePath) {
@@ -1112,6 +1117,31 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     return storedFiles(dataDir, p.sessionId, p.attachments, !isRestrictedDevicePrincipal(caller) && caller?.sessionId === undefined);
   };
 
+  /**
+   * Refuses a message that can't be sent, and makes the others ready. What it gives then sends it without a wait: there or in a
+   * copy of the session, and with `after` in the place of all that comes after that message.
+   */
+  const readyToSend = async (
+    session: SessionRecord,
+    message: { readonly content: string; readonly attachments?: readonly AttachmentRecord[] | undefined },
+  ) => {
+    if (!message.content.trim()) throw new Error('Message content cannot be empty');
+    await assertSessionTurnDriverAllowed(session, message.content);
+    const files = await filesOf({ sessionId: session.id, attachments: message.attachments });
+    reclampSessionCeilingForLiveGlobal(sink, engine, policy, session.id);
+    const { content, attachments } = await withFilesNamed(session, message.content, files);
+    // For who sends it without seeing the message afterwards, as `goodvibes run` does.
+    const filesNotWhole = sentParts(content).files
+      .flatMap(({ name, isCut, missing }) => (isCut || missing !== undefined ? [{ name, isCut, missing }] : []));
+    return (sessionId: string, after?: string | null) => {
+      offerToPurchase(sessionId, message.content);
+      const paused = pausedFleetSessions.has(sessionId);
+      if (!paused) fleet.clearSessionTerminated(sessionId);
+      const sent = nextMessages.typedBy(engine.sendMessage(sessionId, content, { attachments, explicitOwnerTurn: true, after }));
+      return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
+    };
+  };
+
   ctx.registerRpc({
     method: 'turn.send',
     riskClass: 'write',
@@ -1128,22 +1158,44 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const targetSession = sink.getSession(p.sessionId);
       if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
       if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
-      if (!p.content.trim()) throw new Error('Message content cannot be empty');
-      await assertSessionTurnDriverAllowed(targetSession, p.content);
-      const files = await filesOf(p);
-      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
-      const { content, attachments } = await withFilesNamed(targetSession, p.content, files);
-      offerToPurchase(p.sessionId, p.content);
-      const paused = pausedFleetSessions.has(p.sessionId);
-      if (!paused) fleet.clearSessionTerminated(p.sessionId);
-      const sent = nextMessages.typedBy(engine.sendMessage(p.sessionId, content, {
-        attachments,
-        explicitOwnerTurn: true,
-      }));
-      // For who sends it without seeing the message afterwards, as `goodvibes run` does.
-      const filesNotWhole = sentParts(content).files
-        .flatMap(({ name, isCut, missing }) => (isCut || missing !== undefined ? [{ name, isCut, missing }] : []));
-      return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
+      return (await readyToSend(targetSession, p))(p.sessionId);
+    }),
+  });
+
+  ctx.registerRpc({
+    method: 'turn.resend',
+    riskClass: 'write',
+    description: 'Send a message in the place of an earlier one, in one step: that one and all after it are taken out of the session, '
+      + 'or with inCopy they stay and the message goes out in a copy of the session that ends before it. Without attachments it takes the files of the earlier one along',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      messageId: z.string().min(1),
+      content: z.string().min(1),
+      attachments: z.array(AttachmentRecordSchema).optional(),
+      inCopy: z.boolean().optional(),
+    }),
+    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+      assertSessionScope(p.sessionId);
+      const caller = requestPrincipalStorage.getStore();
+      if (p.inCopy && caller?.sessionId !== undefined) {
+        throw new Error(`Forbidden: continuation token scoped to session "${caller.sessionId}" cannot copy it`);
+      }
+      const session = sink.getSession(p.sessionId);
+      if (!session) throw new Error(`Session not found: ${p.sessionId}`);
+      const messages = sink.listMessages(p.sessionId);
+      const at = messages.findIndex(({ id }) => id === p.messageId);
+      const earlier = messages[at];
+      if (!earlier) throw new Error('That message is not in this chat any more');
+      const hasBranches = session.activeLeafId !== undefined || messages.some(({ branchId }) => branchId !== undefined);
+      const before = (hasBranches ? messages.find(({ id }) => id === earlier.parentId) : undefined) ?? messages[at - 1];
+      const upToMessageId = before?.id ?? null;
+      const send = await readyToSend(session, { content: p.content, attachments: p.attachments ?? earlier.attachments });
+      if (p.inCopy) {
+        const copy = await forkSession(session, { title: `${session.title} (branch)`, upToMessageId });
+        return { ...send(copy.id), session: sanitizeSessionRecordForPrincipal(copy, caller, buildExportRedactionContext()) };
+      }
+      await readyToRewind({ sessionId: p.sessionId, upToMessageId });
+      return send(p.sessionId, upToMessageId);
     }),
   });
 
@@ -1553,7 +1605,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (takenBack) {
         sink.rewindSessionMessages(p.sessionId, takenBack.keepUpTo);
         if (driverRolledBack && liveDs) {
-          liveDs.seenThrough = sink.listMessages(p.sessionId).at(-1)?.id;
+          liveDs.seenThrough = sink.lastMessage(p.sessionId)?.id;
           idleDriverSessions.remember(p.sessionId, liveDs);
         }
       }
@@ -1649,6 +1701,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       sink.flushStreamingDeltas();
       const stored = sink.listMessages(p.sessionId);
+      const stateBefore = stateOf(sink, p.sessionId);
       const cwd = resolveSessionCwd(p.sessionId);
       if (live.hooksEngine) {
         const preRes = await live.hooksEngine.dispatchAsync('pre-compact', 'manual', {
@@ -1680,9 +1733,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       const effectiveModel = sessionOrDefaultModel(sink, sess) ?? (sess.driverId === 'native' ? await nativeDriver?.automaticModel() : undefined);
       const sourceMsgs = withoutStopped(
-        await withFileTexts(dataDir, p.sessionId, storedConversation(sink, dataDir, p.sessionId), windowOf(effectiveModel)),
+        await withFileTexts(dataDir, p.sessionId, await storedConversation(sink, dataDir, p.sessionId), windowOf(effectiveModel)),
         effectiveModel ?? '',
       );
+      await rest();
       const maxChars = p.maxChars ?? 16_000;
       // An edit that names its message by position counts the messages on screen, and can be about one still to come.
       const counted = stored.filter((m) => m.role !== 'system' && (m.content.trim() || m.tools?.length || m.attachments?.length));
@@ -1807,23 +1861,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           throw new Error('Daemon is shutting down');
         }
         call?.signal.throwIfAborted();
-        // Re-check session existence, idle state, and transcript version before committing to SQLite
-        // so async compaction never resurrects deleted sessions or wipes concurrent active turns.
-        const liveSess = sink.getSession(p.sessionId);
-        if (!liveSess) {
-          throw new Error(`Cannot commit compaction: session "${p.sessionId}" was deleted concurrently`);
-        }
-        if (liveSess.status !== 'idle' || liveSess.activeTurnId) {
-          throw new Error(`Cannot commit compaction: session "${p.sessionId}" is no longer idle (status: ${liveSess.status})`);
-        }
-        const currentStored = sink.listMessages(p.sessionId);
-        if (
-          currentStored.length !== stored.length
-          || currentStored.some((m, i) => m.id !== stored[i]?.id || m.updatedAt !== stored[i]?.updatedAt)
-        ) {
-          throw new Error(`Cannot commit compaction: session "${p.sessionId}" transcript changed concurrently`);
-        }
-        storeSummary(sink, dataDir, made, stored, compacted);
+        await storeSummary(sink, dataDir, made, stored, stateBefore, compacted, call?.signal);
         await evictCachedDriver(p.sessionId);
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
@@ -1876,7 +1914,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const model = sessionOrDefaultModel(sink, session);
       return nativeDriver.contextUse(
         { id: session.id, model },
-        () => withFileTexts(dataDir, session.id, storedConversation(sink, dataDir, session.id), windowOf(model)),
+        async () => withFileTexts(dataDir, session.id, await storedConversation(sink, dataDir, session.id), windowOf(model)),
       );
     },
   });
@@ -1922,7 +1960,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           liveNative?.removeContextEdit?.(removed.editId);
           pendingContextEdits.set(p.sessionId, edits);
         }
-        const isInSummary = removed !== undefined && isEditInSummary(sink, dataDir, p.sessionId, removed);
+        const isInSummary = removed !== undefined && await isEditInSummary(sink, dataDir, p.sessionId, removed);
         return cleanRpcOutputForPrincipal({ ok: true, sessionId: p.sessionId, removed, isInSummary, edits }, caller, buildExportRedactionContext());
       }
       if (!p.operation) {
@@ -2005,7 +2043,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = pendingContextEdits.get(p.sessionId) ?? [];
       existing.push(pendingEntry);
       pendingContextEdits.set(p.sessionId, existing);
-      const isInSummary = isEditInSummary(sink, dataDir, p.sessionId, pendingEntry);
+      const isInSummary = await isEditInSummary(sink, dataDir, p.sessionId, pendingEntry);
       const addPayload = { ok: true, sessionId: p.sessionId, edit: pendingEntry, isInSummary, edits: existing };
       return cleanRpcOutputForPrincipal(addPayload, caller, buildExportRedactionContext());
     }),
@@ -2374,7 +2412,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const snap = summaryCalled(p.snapshotRef, all);
       if (!snap) throw new Error(daemon.formerSummaries.whyNotAll() ?? NOT_KEPT);
       sink.flushStreamingDeltas();
-      const restoredMessages = undoSummaries(sink, dataDir, p.sessionId, all.slice(all.indexOf(snap)));
+      const restoredMessages = await undoSummaries(sink, dataDir, p.sessionId, all.slice(all.indexOf(snap)));
       await evictCachedDriver(p.sessionId);
       return { ok: true, snapshotId: snap.snapshotId, restoredMessages };
     }),

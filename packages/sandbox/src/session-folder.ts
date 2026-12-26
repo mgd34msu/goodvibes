@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, type Dirent } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { isPlaceInHomes } from './account-homes.ts';
 import { openFolder } from './held-folder.ts';
 import type { Mount } from './mounts.ts';
 import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots } from './paths.ts';
@@ -339,16 +340,24 @@ function entriesOf(folder: string): Dirent[] {
   }
 }
 
-/** The home folder and the other places for a person's files, such as `/mnt`, `/srv` and `/data`. */
+/** The home folder and the other places for a person's files, such as `/mnt`, `/srv`, `/data` and `/home/data`. */
 export function foldersOfPerson(home: string): readonly string[] {
   // On a Mac, the top folders are the computer's.
   const others = process.platform === 'darwin'
     ? ['/Volumes', '/Users/Shared']
     : [...entriesOf('/').flatMap((entry) => (entry.isDirectory() && isOfPerson(entry.name) ? [`/${entry.name}`] : [])), '/run/media'];
+  // A place that holds the home folder would show it as it is.
+  const isApart = (path: string): boolean => !(home && isPathAtOrInside(home, path));
+  // A drive can be there too, between the home folders.
+  const homes = process.platform === 'darwin' ? '/Users' : '/home';
+  const inHomes = entriesOf(homes).flatMap((entry) => {
+    const path = `${homes}/${entry.name}`;
+    return entry.isDirectory() && !entry.name.startsWith('.') && !others.includes(path) && isApart(path) && isPlaceInHomes(path) ? [path] : [];
+  });
   return [
     ...(home && !isProtectedCoverRoot(home) ? [home] : []),
-    // A place that holds the home folder would show it as it is.
-    ...[...others, '/var/tmp'].filter((path) => !(home && isPathAtOrInside(home, path)) && existsSync(path)),
+    ...[...others, '/var/tmp'].filter((path) => isApart(path) && existsSync(path)),
+    ...inHomes,
   ];
 }
 

@@ -66,7 +66,7 @@ pub use window_state::{
 };
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -202,8 +202,13 @@ fn open_external_url(url: String) -> Result<(), String> {
     spawn_and_reap(cmd).map_err(|e| format!("Failed to open URL: {e}"))
 }
 
+/// Every window tells of the same thing with the same `tag`, and the first one is shown.
 #[tauri::command]
-fn send_notification(title: String, body: String) -> Result<(), String> {
+fn send_notification(title: String, body: String, tag: String) -> Result<(), String> {
+    static SHOWN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if !SHOWN.lock().map_err(|e| e.to_string())?.insert(tag) {
+        return Ok(());
+    }
     let safe_title = sanitize_notification_text(&title, 120);
     let safe_body = sanitize_notification_text(&body, 300);
     if safe_title.is_empty() && safe_body.is_empty() {

@@ -119,6 +119,12 @@ export function formatUndoSummary(res: UndoRewindResult, sshActive: boolean): st
 
 export const messageCount = (count: number): string => (count === 1 ? '1 message' : `${count} messages`);
 
+/** What is said when a chat shows other messages from now on, by the event that tells of it. */
+export function otherMessagesText(isShortened: boolean | undefined): string {
+  if (isShortened === undefined) return 'This is another branch of the chat now';
+  return isShortened ? 'This chat was shortened' : 'The messages from before the chat was shortened are back';
+}
+
 /** The line that names what a restore left alone, or nothing. */
 export function formatLeftAlone(res: RestoreAnswer | undefined): string {
   const text = describeLeftAlone(res);
@@ -212,10 +218,11 @@ export async function runTreeSlashCommand(args: readonly string[], ctx: SlashCom
       ctx.write('Usage: /tree switch <targetLeafId>\n');
       return;
     }
-    const res = await ctx.client.call<{ activeLeafId?: string; branchId?: string }>('session.branch.switch', {
+    const change = () => ctx.client.call<{ activeLeafId?: string; branchId?: string }>('session.branch.switch', {
       sessionId: ctx.sessionId,
       targetLeafId,
     });
+    const res = await (ctx.sayingItself?.(change) ?? change());
     await ctx.client.loadSessionDetail(ctx.sessionId);
     const activeLeaf = res?.activeLeafId ?? targetLeafId;
     const branchSuffix = res?.branchId ? ` in the branch ${sanitizeDisplayText(res.branchId)}` : '';

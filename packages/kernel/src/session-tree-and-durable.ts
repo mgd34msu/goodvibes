@@ -25,7 +25,7 @@ import {
   type TurnUsage,
 } from '@goodvibes/contracts';
 import { deleteChatSummaries } from './chat-summaries.ts';
-import { deleteModelConversation, deleteOrphanModelConversation } from './model-conversation.ts';
+import { deleteContextEdits, deleteOrphanContextEdits } from './model-conversation.ts';
 import { deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
 
 // ---------------------------------------------------------------------------
@@ -677,6 +677,38 @@ export function listMessagesTreeAwareInDb(db: Database, sessionId: string): Mess
   return shownMessageRows(db, sessionId).map(rowToMessageWithTree);
 }
 
+/** So many messages are read at once from the newest backwards. */
+const NEWEST_AT_ONCE = 20;
+
+/** The messages on the branch a session shows, newest first. No more are read than are asked for, also in a very long chat. */
+export function* newestMessagesInDb(db: Database, sessionId: string): Generator<MessageRecord> {
+  type Row = RawMessageRowWithTree & { readonly rid: number };
+  const row = db.query<Row, [string, string]>('SELECT *, rowid AS rid FROM messages WHERE id = ? AND session_id = ?');
+  const leafId = db.query<{ active_leaf_id: string | null }, [string]>('SELECT active_leaf_id FROM sessions WHERE id = ?').get(sessionId)?.active_leaf_id;
+  let last = leafId ? row.get(leafId, sessionId) : null;
+  if (!last) {
+    const before = db.query<Row, [string, number, number, number]>(`
+      SELECT *, rowid AS rid FROM messages WHERE session_id = ? AND (created_at, rowid) < (?, ?) ORDER BY created_at DESC, rowid DESC LIMIT ?
+    `);
+    const newest = db.query<Row, [string, number]>('SELECT *, rowid AS rid FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?');
+    let rows = newest.all(sessionId, NEWEST_AT_ONCE);
+    for (let oldest = rows.at(-1); oldest; oldest = rows.at(-1)) {
+      for (const each of rows) yield rowToMessageWithTree(each);
+      rows = rows.length < NEWEST_AT_ONCE ? [] : before.all(sessionId, oldest.created_at, oldest.rid, NEWEST_AT_ONCE);
+    }
+    return;
+  }
+  const seen = new Set<string>();
+  for (let next: Row | null = last; next && !seen.has(next.id); next = next.parent_id ? row.get(next.parent_id, sessionId) : null) {
+    last = next;
+    seen.add(next.id);
+    yield rowToMessageWithTree(next);
+  }
+  if (last.parent_id || last.branch_id) return;
+  // The branch can start from messages that were stored before sessions had any.
+  for (const each of shownMessageRows(db, sessionId).reverse()) if (!seen.has(each.id)) yield rowToMessageWithTree(each);
+}
+
 /** The newest messages of a session, or the newest of those before one of them, up to about `maxChars` together. */
 export interface SessionPart {
   readonly maxChars: number;
@@ -1003,8 +1035,7 @@ export function deleteDurableSessionRowsInDb(db: Database, sessionId: string): v
   ).run(sessionId);
   db.query('DELETE FROM codemode_runs WHERE session_id = ?').run(sessionId);
   db.query('DELETE FROM branch_summaries WHERE session_id = ?').run(sessionId);
-  db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
-  deleteModelConversation(db, sessionId);
+  deleteContextEdits(db, sessionId);
   deleteNotes(db, sessionId);
   deleteChatSummaries(db, sessionId);
 }
@@ -1081,17 +1112,27 @@ export function computeRewindTargetIdsInDb(
   return { found: true, idsToDelete: [...toDelete], hasTreeState: true };
 }
 
+/** Drop the notes, the edits and the summaries of branches whose message has left the session. */
+export function deleteWithoutMessage(db: Database, sessionId: string): void {
+  deleteOrphanNotes(db, sessionId);
+  deleteOrphanContextEdits(db, sessionId);
+  db.query(
+    'DELETE FROM branch_summaries WHERE session_id = ? AND leaf_message_id NOT IN (SELECT id FROM messages WHERE session_id = ?)',
+  ).run(sessionId, sessionId);
+}
+
+/** `takeOut` takes the messages of these ids out of the session, or all of them, with what belongs to their turns. */
 export function applySessionRewoundInDb(
   db: Database,
   sessionId: string,
   opts: { readonly upToMessageId?: string | undefined; readonly clearAll?: boolean | undefined },
   now: number,
+  takeOut: (messageIds?: readonly string[]) => void,
 ): void {
   if (opts.clearAll) {
-    db.query('DELETE FROM messages WHERE session_id = ?').run(sessionId);
+    takeOut();
     db.query('DELETE FROM branch_summaries WHERE session_id = ?').run(sessionId);
-    db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
-    deleteModelConversation(db, sessionId);
+    deleteContextEdits(db, sessionId);
     deleteNotes(db, sessionId);
     db.query('UPDATE sessions SET active_leaf_id = NULL, updated_at = ? WHERE id = ?').run(now, sessionId);
     return;
@@ -1099,18 +1140,8 @@ export function applySessionRewoundInDb(
   if (opts.upToMessageId) {
     const { found, idsToDelete, hasTreeState } = computeRewindTargetIdsInDb(db, sessionId, opts.upToMessageId);
     if (found) {
-      const delStmt = db.query('DELETE FROM messages WHERE session_id = ? AND id = ?');
-      for (const id of idsToDelete) {
-        delStmt.run(sessionId, id);
-      }
-      deleteOrphanNotes(db, sessionId);
-      db.query(
-        'DELETE FROM tool_outputs WHERE session_id = ? AND turn_id NOT IN (SELECT turn_id FROM messages WHERE session_id = ? AND turn_id IS NOT NULL)',
-      ).run(sessionId, sessionId);
-      deleteOrphanModelConversation(db, sessionId);
-      db.query(
-        'DELETE FROM branch_summaries WHERE session_id = ? AND leaf_message_id NOT IN (SELECT id FROM messages WHERE session_id = ?)',
-      ).run(sessionId, sessionId);
+      takeOut(idsToDelete);
+      deleteWithoutMessage(db, sessionId);
       if (hasTreeState) {
         db.query('UPDATE sessions SET active_leaf_id = ?, updated_at = ? WHERE id = ?')
           .run(opts.upToMessageId, now, sessionId);
@@ -1134,42 +1165,52 @@ export interface SessionTreeAndDurableBridge {
   ) => void;
 }
 
+/** What takes everything after a message out of a session once it is committed, with null all of it. */
+export function rewindEntryWithBridge(
+  bridge: SessionTreeAndDurableBridge,
+  sessionId: string,
+  upToMessageId: string | null,
+): { readonly sessionId: string; readonly event: Extract<SessionEvent, { readonly type: 'session.rewound' }> } {
+  bridge.flushStreamingDeltas();
+  const sess = bridge.getSession(sessionId);
+  if (!sess) throw new Error(`Session not found: ${sessionId}`);
+  if (sess.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
+  if (sess.status === 'suspended') throw new Error(`Session "${sessionId}" is suspended`);
+  let removedCount: number;
+  let activeLeafId: string | undefined;
+  if (upToMessageId !== null) {
+    const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
+    if (!target.found) throw new Error(`Message not found in session: ${upToMessageId}`);
+    removedCount = target.idsToDelete.length;
+    if (target.hasTreeState) activeLeafId = upToMessageId;
+  } else {
+    removedCount = bridge.db.query<{ c: number }, [string]>(
+      'SELECT COUNT(*) AS c FROM messages WHERE session_id = ?',
+    ).get(sessionId)?.c ?? 0;
+  }
+  bridge.purgeSessionDeltaTracking(sessionId);
+  return {
+    sessionId,
+    event: {
+      type: 'session.rewound',
+      sessionId,
+      ...(upToMessageId !== null ? { upToMessageId } : { clearAll: true }),
+      removedCount,
+      ...(activeLeafId ? { activeLeafId } : {}),
+    },
+  };
+}
+
 export function rewindSessionMessagesWithBridge(
   bridge: SessionTreeAndDurableBridge,
   sessionId: string,
   upToMessageId: string | null,
 ): number {
-  bridge.flushStreamingDeltas();
   let removedCount = 0;
   bridge.commitAtomic(() => {
-    const sess = bridge.getSession(sessionId);
-    if (!sess) throw new Error(`Session not found: ${sessionId}`);
-    if (sess.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
-    if (sess.status === 'suspended') throw new Error(`Session "${sessionId}" is suspended`);
-    let activeLeafId: string | undefined;
-    if (upToMessageId !== null) {
-      const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
-      if (!target.found) throw new Error(`Message not found in session: ${upToMessageId}`);
-      removedCount = target.idsToDelete.length;
-      if (target.hasTreeState) activeLeafId = upToMessageId;
-    } else {
-      removedCount = bridge.db.query<{ c: number }, [string]>(
-        'SELECT COUNT(*) AS c FROM messages WHERE session_id = ?',
-      ).get(sessionId)?.c ?? 0;
-    }
-    bridge.purgeSessionDeltaTracking(sessionId);
-    return {
-      events: [{
-        sessionId,
-        event: {
-          type: 'session.rewound',
-          sessionId,
-          ...(upToMessageId !== null ? { upToMessageId } : { clearAll: true }),
-          removedCount,
-          ...(activeLeafId ? { activeLeafId } : {}),
-        },
-      }],
-    };
+    const entry = rewindEntryWithBridge(bridge, sessionId, upToMessageId);
+    ({ removedCount } = entry.event);
+    return { events: [entry] };
   });
   return removedCount;
 }
@@ -1328,7 +1369,7 @@ export function appendMessageWithBridge(
     const now = Date.now();
     const sess = bridge.getSession(input.sessionId);
     if (sess?.status === 'closed') throw new Error(`Session "${input.sessionId}" is closed`);
-    const fallbackParentId = sess?.activeLeafId ?? listMessagesTreeAwareInDb(bridge.db, input.sessionId).at(-1)?.id;
+    const fallbackParentId = sess?.activeLeafId ?? newestMessagesInDb(bridge.db, input.sessionId).next().value?.id;
     const parentId = input.parentId ?? fallbackParentId;
     message = {
       ...input,

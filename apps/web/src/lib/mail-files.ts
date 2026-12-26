@@ -1,7 +1,7 @@
 /** The files that are added to the mails that are written in this browser. */
 import { useSyncExternalStore } from 'react';
 import { FilesOfMails, type MailFilesNow, type MailInWork } from '@goodvibes/client-runtime/mail-files';
-import { keepUnsentMail, unsentMail } from './unsent-mail.ts';
+import { forgetUnsentMail, keepUnsentMail, unsentMail } from './unsent-mail.ts';
 
 const listeners = new Set<() => void>();
 
@@ -18,8 +18,10 @@ function subscribe(listener: () => void): () => void {
 /** `id` is what the mail is kept as in `unsent-mail.ts`. */
 export const mailInWork = (hostId: string, id: string): MailInWork => ({
   key: `${hostId}:${id}`,
+  id,
   read: () => unsentMail(hostId, id),
   keep: (mail) => keepUnsentMail(hostId, id, mail),
+  forget: () => forgetUnsentMail(hostId, id),
 });
 
 /** Gives another object after each change of the files of the mail, those included that it is kept with. */

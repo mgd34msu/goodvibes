@@ -83,8 +83,12 @@ async function uninstallWithoutService(dataDir: string, id: string, trustStore: 
     if (gone?.kind === 'plugin' && existsSync(dbPath)) {
       const db = new Database(dbPath);
       try {
-        const hasStorage = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_kv_storage'").get();
-        if (hasStorage) db.query('DELETE FROM plugin_kv_storage WHERE plugin_id = ?').run(gone.id);
+        const has = (table: string): boolean => db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table) !== null;
+        // An earlier version has made neither, or only the first one.
+        if (has('plugin_kv_pieces')) {
+          db.query('DELETE FROM plugin_kv_pieces WHERE value_id IN (SELECT value_id FROM plugin_kv_storage WHERE plugin_id = ? AND value_id IS NOT NULL)').run(gone.id);
+        }
+        if (has('plugin_kv_storage')) db.query('DELETE FROM plugin_kv_storage WHERE plugin_id = ?').run(gone.id);
       } finally {
         db.close();
       }

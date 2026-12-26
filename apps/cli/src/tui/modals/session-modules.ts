@@ -8,6 +8,7 @@ import {
   beginModal,
   clipText,
   drawList,
+  drawTabs,
   finishModal,
   fitModalPresetHeight,
   inset,
@@ -16,6 +17,7 @@ import {
   scrollCountText,
   searchRow,
   type InsetLine,
+  type KitHint,
   type KitRow,
 } from '../surface-kit.ts';
 import type { TuiThemeTokens } from '../themes.ts';
@@ -134,6 +136,8 @@ export interface SessionModalEntry {
   readonly model?: string | undefined;
   readonly status: string;
   readonly branchName?: string | undefined;
+  readonly pinned?: boolean | undefined;
+  readonly archived?: boolean | undefined;
   readonly messageCount?: number | undefined;
   readonly updatedAt?: number | undefined;
   /** How often its messages hold the words of the search, and the text around the best place. */
@@ -176,6 +180,9 @@ export function buildSessionPickerModal(input: {
   readonly sessions: readonly SessionModalEntry[];
   /** The row that leads to moving, saving and taking in chats stands above them, and is the first one to select. */
   readonly hasHandoverRow?: boolean | undefined;
+  /** How many archived ones there are, when they can be shown instead of the others. */
+  readonly archivedCount?: number | undefined;
+  readonly isArchive?: boolean | undefined;
   /** How many there are, or how the search is doing. */
   readonly count: string;
   readonly isSearching?: boolean | undefined;
@@ -199,27 +206,41 @@ export function buildSessionPickerModal(input: {
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Chats',
-    hints: [['↑↓', 'move'], ['⏎', isHandover ? 'choose' : 'switch'], ['ctrl+n', 'new chat'], ['ctrl+o', 'import conversations'], ['esc', 'close']],
+    hints: [
+      ['↑↓', 'move'],
+      ['⏎', isHandover ? 'choose' : 'switch'],
+      ...(focused ? [['ctrl+p', focused.pinned ? 'unpin' : 'pin'], ['ctrl+a', focused.archived ? 'unarchive' : 'archive']] satisfies KitHint[] : []),
+      ...(input.archivedCount === undefined ? [] : [['tab', input.isArchive ? 'chats' : 'archived']] satisfies KitHint[]),
+      ['ctrl+n', 'new chat'],
+      ['ctrl+o', 'import'],
+      ['esc', 'close'],
+    ],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
   });
   searchRow(frame, frame.top, input.query, 'Search by title, model or message', input.count);
+  if (input.archivedCount !== undefined) {
+    drawTabs(frame.canvas, frame.l, frame.top + 1, [
+      { id: 'chats', label: 'Chats', active: !input.isArchive },
+      { id: 'archived', label: `Archived (${input.archivedCount})`, active: input.isArchive === true },
+    ], frame.r);
+  }
 
   const handoverRow: readonly KitRow[] = input.hasHandoverRow ? [{ label: 'Move, save or take in a chat…', selected: isHandover, hitId: 'session:0', of: 'handover' }] : [];
   // It stays in sight however far the chats are scrolled, except in a window with hardly any room for them.
   const isAbove = handoverRow.length > 0 && frame.bottom - frame.top >= LEAST_ROWS_BELOW_SEARCH;
   const bodyTop = frame.top + 2 + (isAbove ? 1 : 0);
   const chats: readonly KitRow[] = filtered.length === 0
-    ? [{ label: input.isSearching ? 'Searching…' : 'There is no such chat. Ctrl+N begins a new one.', muted: true }]
+    ? [{ label: input.isSearching ? 'Searching…' : input.isArchive ? 'There are no archived chats.' : 'There is no such chat. Ctrl+N begins a new one.', muted: true }]
     : filtered.map((s, idx) => ({
-        mark: s.id === input.activeSessionId ? '●' : undefined,
-        markFg: tokens.success,
+        mark: s.id === input.activeSessionId ? '●' : s.pinned ? '▴' : undefined,
+        markFg: s.id === input.activeSessionId ? tokens.success : tokens.brand,
         label: s.title,
         ...(waitsForSecret(s)
           ? { right: SECRET_WANTED, rightFg: tokens.warning }
-          : { right: s.matches ?? s.model ?? nameOfProgram(s.driverId) }),
+          : { right: [s.archived && !input.isArchive ? 'archived' : undefined, s.matches ?? s.model ?? nameOfProgram(s.driverId)].filter(Boolean).join(' · ') }),
         selected: idx + firstChat === clamped,
         current: s.id === input.activeSessionId,
         hitId: `session:${idx + firstChat}`,
@@ -244,6 +265,9 @@ export function buildSessionPickerModal(input: {
           ...(focused.branchName ? [{ text: `Branch: ${focused.branchName}`, style: { fg: tokens.textMuted } }] : []),
           ...(typeof focused.messageCount === 'number' ? [{ text: `Messages: ${focused.messageCount}`, style: { fg: tokens.textMuted } }] : []),
           { text: `Status: ${stateWords(focused.status)}`, style: { fg: focused.status === 'running' ? tokens.success : tokens.textMuted } },
+          ...(focused.pinned || focused.archived
+            ? [{ text: [focused.pinned ? 'Pinned' : '', focused.archived ? 'Archived' : ''].filter(Boolean).join(', '), style: { fg: tokens.textMuted } }]
+            : []),
           ...(waitsForSecret(focused) ? [{ text: SECRET_WANTED, style: { fg: tokens.warning } }] : []),
           ...(focused.updatedAt ? [{ text: `Updated: ${new Date(focused.updatedAt).toLocaleString()}`, style: { fg: tokens.textFaint } }] : []),
           ...(focused.matches ? [{ text: '' }, { text: `${focused.matches} in messages`, style: { fg: tokens.brand } }] : []),

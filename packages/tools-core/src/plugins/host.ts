@@ -68,6 +68,7 @@ import {
   type PluginCapability,
   type PluginTrustTier,
 } from './trust.ts';
+import { ValuesInMemory } from './values-in-memory.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 
 const pluginIdOf = (key: string): string | undefined => (key.startsWith('plugin:') ? key.slice('plugin:'.length) : undefined);
@@ -98,8 +99,9 @@ export class PluginRuntimeHost {
   /** Unloaded by the owner, as `kind:id`. They stay so until they are loaded again. */
   private readonly unwanted = new Set<string>();
   private readonly beingLoaded = new Map<string, AbortController>();
+  private readonly replacing = new Map<string, readonly string[]>();
   private readonly saving = new Map<ActivePluginRecord, Promise<void>>();
-  private readonly fallbackPluginKv = new Map<string, Map<string, { readonly json: string; readonly bytes: number }>>();
+  private readonly valuesInMemory = new ValuesInMemory();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
   private hotReloadWatcher: DevPluginHotReloadWatcher | null = null;
@@ -158,13 +160,14 @@ export class PluginRuntimeHost {
       ...(this.memoryBytes !== undefined ? { memoryBytes: this.memoryBytes } : {}),
       ...(this.useWorker !== undefined ? { useWorker: this.useWorker } : {}),
       ...(this.runtimeVersion !== undefined ? { runtimeVersion: this.runtimeVersion } : {}),
-      fallbackPluginKv: this.fallbackPluginKv,
+      valuesInMemory: this.valuesInMemory,
       callbacks: this.callbacks,
       bundleLoader: this.bundleLoader,
       activePlugins: this.activePlugins,
       statuses: this.statuses,
       unwanted: this.unwanted,
       beingLoaded: this.beingLoaded,
+      replacing: this.replacing,
       saving: this.saving,
       hostEventListeners: this.hostEventListeners,
       hookRuns: new Map(),
@@ -335,6 +338,11 @@ export class PluginRuntimeHost {
       this.statuses.get(id)?.state === 'loading' && own.some((capability) => capabilities.includes(capability)));
   }
 
+  /** Whether a plugin with one of these capabilities, or any, is gone only until its new version has begun. */
+  isReplacingAnyWith(capabilities?: readonly PluginCapability[]): boolean {
+    return [...this.replacing.values()].some((own) => !capabilities || capabilities.some((capability) => own.includes(capability)));
+  }
+
   /**
    * Load all eligible installed plugin and non-plugin bundles.
    */
@@ -377,15 +385,22 @@ export class PluginRuntimeHost {
    * Atomically reload installed plugin bundles and non-plugin bundles (`skill`, `hook-pack`, `policy-pack`):
    * - Unloads removed, revoked, or tampered bundles immediately.
    * - Loads new or changed trusted/limited plugins in fresh QuickJS sandboxes.
-   * - Preserves prior working instances if a reloaded bundle fails to parse or evaluate.
-   * Of those that were unloaded, all come back or the `wanted` ones. With `only` nothing else is looked at.
+   * - Ends the version that runs once the new one's script has been read, and lets the new one begin when the other has saved
+   *   what it wants to keep. If the new one fails then, the other starts again.
+   * Of those that were unloaded, all come back or the `wanted` ones. With `only` nothing else is looked at. A new version that
+   * did not start before is tried again when it is `askedFor`.
    */
-  async reload(wanted: 'all' | readonly string[] = 'all', only?: string): Promise<readonly PluginRuntimeStatus[]> {
+  async reload(
+    wanted: 'all' | readonly string[] = 'all',
+    only?: string,
+    askedFor: 'all' | readonly string[] = wanted,
+  ): Promise<readonly PluginRuntimeStatus[]> {
     this.want(wanted);
     const isMeant = (key: string): boolean => only === undefined || isNamed(key, only);
+    const isAskedFor = (key: string): boolean => askedFor === 'all' || askedFor.some((id) => isNamed(key, id));
     const run = this.pendingOp.then(async () => {
       const ran = [...this.activePlugins.keys()];
-      const statuses = await performPluginReload(this.internalCtx, isMeant);
+      const statuses = await performPluginReload(this.internalCtx, isMeant, isAskedFor);
       this.tellEnded(ran);
       this.hotReloadWatcher?.syncWatches();
       return statuses;

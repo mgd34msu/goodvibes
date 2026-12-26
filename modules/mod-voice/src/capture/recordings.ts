@@ -131,9 +131,11 @@ export class Recordings {
   constructor(
     private readonly dir: string | undefined,
     private readonly writeDown: (part: SpeechPart) => Promise<string>,
-    private readonly onChange: (recordings: readonly KeptRecording[]) => void = () => {},
+    private readonly onChange: () => void = () => {},
     /** The device whose call is being worked on. */
     private readonly device: () => string = () => 'owner',
+    /** Whether that device has only its own recordings here, not those of the others. */
+    private readonly hasOnlyItsOwn: () => boolean = () => false,
   ) {}
 
   private root(): string {
@@ -171,7 +173,7 @@ export class Recordings {
   private find(id: string): Recording {
     this.read();
     const recording = this.all.get(id);
-    if (!recording) throw new Error('This recording is not here any more');
+    if (!recording || !this.isForCaller(id)) throw new Error('This recording is not here any more');
     return recording;
   }
 
@@ -182,12 +184,24 @@ export class Recordings {
 
   /** Whether a recording is one of this device, or there is none of that name. */
   isFree(id: string, device: string): boolean {
-    return !this.has(id) || this.find(id).of?.includes(device) === true;
+    return !this.has(id) || this.all.get(id)?.of?.includes(device) === true;
   }
 
+  /** Whether the calling device may do something with a recording of that name. */
+  isForCaller(id: string): boolean {
+    return !this.hasOnlyItsOwn() || this.isFree(id, this.device());
+  }
+
+  /** What the calling device has here. */
   list(): KeptRecording[] {
+    return this.listOf(this.hasOnlyItsOwn() ? this.device() : undefined);
+  }
+
+  /** The recordings of one device, or all of them. */
+  listOf(device: string | undefined): KeptRecording[] {
     this.read();
-    return [...this.all.values()].map(({ id, startedAt, isOver, parts, problem, writing }) => {
+    const wanted = [...this.all.values()].filter(({ of }) => device === undefined || of?.includes(device));
+    return wanted.map(({ id, startedAt, isOver, parts, problem, writing }) => {
       const durationMs = parts.reduce((sum, part) => sum + part.durationMs, 0);
       const left = parts.reduce((sum, part) => sum + (part.text === undefined ? part.durationMs : 0), 0);
       return {
@@ -202,7 +216,7 @@ export class Recordings {
   }
 
   private tell(): void {
-    this.onChange(this.list());
+    this.onChange();
   }
 
   private store({ writing: _writing, stopper: _stopper, gone: _gone, isLeft: _isLeft, ...recording }: Recording): void {

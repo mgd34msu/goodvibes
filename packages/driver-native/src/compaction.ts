@@ -10,6 +10,8 @@ import {
 import { firstChars, lastChars, sentParts } from '@goodvibes/contracts';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import { PICTURE_TOKENS } from '@goodvibes/tools-core';
+import { tokensOfOutput } from './kept-output.ts';
+import type { ThinkingBlockRecord } from './wire-shared.ts';
 import {
   COMPACTION_HANDOFF_HEADER,
   isSummary,
@@ -572,6 +574,8 @@ export function estimateMessageTokens(msg: CompactableMessage): number {
       } else if (typeof tbRec['data'] === 'string' && tbRec['data'].length > 0) {
         total += estimateTextTokens(tbRec['data']);
       }
+      const { output } = tb as ThinkingBlockRecord;
+      if (output) total += tokensOfOutput(output);
     }
   }
   if (msg.toolCalls && msg.toolCalls.length > 0) {
@@ -701,7 +705,7 @@ export class CompactionQualityError extends Error {
   readonly code = 'COMPACTION_LOW_QUALITY';
   readonly outcome = 'kept-original' as const;
   constructor(readonly score: number, message?: string) {
-    super(message ?? `Compaction quality score ${score.toFixed(2)} fell below floor ${LOW_QUALITY_THRESHOLD}; kept original conversation.`);
+    super(message ?? 'The chat was not shortened, as the summary left out too much of what counts. Nothing was changed.');
     this.name = 'CompactionQualityError';
   }
 }

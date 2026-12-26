@@ -167,6 +167,7 @@ import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
+import { DeviceNotices } from './device-notices.ts';
 import { DeviceRequests } from './device-requests.ts';
 import { createAskDeviceTool } from './device-tool.ts';
 import { hasConversation } from './driver-reopen.ts';
@@ -805,6 +806,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       cleanupRefs.auth?.broadcastCustomEvent(event, { targetDeviceId: deviceId });
     });
     cleanupRefs.deviceRequests = deviceRequests;
+    const deviceNotices = new DeviceNotices(sink, live, phoneCommandStore, clockNow);
+    engine.registerOutboxHandler(deviceNotices.tryAgain.kind, deviceNotices.tryAgain.handler);
     const workflowCalls = new WorkflowCalls(live, sink);
     const sessionWaits = new SessionWaits(sink, (sessionId) => engine.isCutOffByPause(sessionId));
     const failedBootModules = new FailedModules(() => {
@@ -1031,13 +1034,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       secretResolver: (k) => secrets.resolveRef(k),
       secretValuesProvider,
       readSetting: (key) => sink.getSetting<unknown>(key, undefined),
-      storage: {
-        get: (pluginId, key) => sink.getPluginKv(pluginId, key),
-        set: (pluginId, key, value) => sink.setPluginKv(pluginId, key, value, clockNow()),
-        delete: (pluginId, key) => sink.deletePluginKv(pluginId, key),
-        list: (pluginId, prefix) => sink.listPluginKvKeys(pluginId, prefix),
-        clear: (pluginId) => sink.clearPluginKv(pluginId),
-      },
+      storage: sink.pluginValues,
       devHotReload: sink.getSetting<boolean>('plugins.devHotReload', false) === true,
       onHotReloaded: (changedPluginIds) => {
         auth.broadcastCustomEvent({
@@ -1696,6 +1693,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       mcpPinStore,
       phoneCommandStore,
       lentDevices,
+      deviceNotices,
       deviceRequests,
       workflowCalls,
       sessionWaits,
@@ -2075,6 +2073,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (hasMended) hub.startAllOver();
       });
       void sink.fillSearchIndex();
+      sink.chatChanges.settleAll().catch((err: unknown) => {
+        logProblem('What is left to delete of chats, and to put into the index of the search, is done after the next start', err, dataDir);
+      });
       void formerSummaries.takeOver();
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {

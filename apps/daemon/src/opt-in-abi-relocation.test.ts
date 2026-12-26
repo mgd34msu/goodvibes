@@ -34,6 +34,7 @@ const EXPECTED_GROUP_B_TABLES: Readonly<Record<string, readonly string[]>> = {
     'mod_pairing_codes',
     'mod_paired_devices',
     'mod_push_subscriptions',
+    'mod_waiting_pushes',
     'mod_vapid_keys',
     'mod_pairing_authority_meta',
     'mod_pairing_revocations',

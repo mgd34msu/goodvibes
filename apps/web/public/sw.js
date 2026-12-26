@@ -146,14 +146,17 @@ function isHtmlResponse(resp) {
   return type.includes('text/html');
 }
 
-function offlineDocument() {
+/**
+ * In the place of the page, which is asked for again until it is there, or of what is shown in a frame of it. A `refresh`
+ * would only jump to the part of the address behind its `#`.
+ */
+function offlineDocument(isPage = true) {
   return new Response(
-    '<!doctype html><meta charset="utf-8"><title>GoodVibes — Offline</title>' +
+    `<!doctype html><meta charset="utf-8">${isPage ? '<script>setTimeout(()=>location.reload(),3000)</script>' : ''}<title>GoodVibes — Offline</title>` +
       '<body style="font-family:system-ui,sans-serif;background:#0e1015;color:#e8edf5;' +
       'display:grid;place-items:center;height:100dvh;margin:0;text-align:center">' +
       '<div><h1 style="font-size:1.1rem">Offline</h1>' +
-      '<p style="opacity:.75;max-width:34ch">GoodVibes can\'t be reached. ' +
-      'Open this page once while it can, and after that it opens without a connection too.</p></div>',
+      `<p style="opacity:.75;max-width:34ch">GoodVibes can't be reached.${isPage ? ' This page opens by itself as soon as it can.' : ''}</p></div>`,
     { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
   );
 }
@@ -262,7 +265,7 @@ function framePage(url) {
     .catch(() => undefined);
   const response = (async () => {
     const page = (await (await cachePromise).match(pageUrl)) || (await background.then(() => fresh));
-    if (!page || !page.ok) return page || offlineDocument();
+    if (!page || !page.ok) return page || offlineDocument(false);
     const headers = new Headers(page.headers);
     headers.append(
       'content-security-policy',
@@ -504,14 +507,7 @@ function linkForNotification(data, action) {
     typeof safeData.approvalId === 'string' &&
     safeData.approvalId.length > 0
   ) {
-    if (action === 'approve' || action === 'deny') {
-      return (
-        '#/work?approvalAction=' +
-        encodeURIComponent(action) +
-        '&approvalId=' +
-        encodeURIComponent(safeData.approvalId)
-      );
-    }
+    if (action === 'deny') return '#/work?approvalAction=deny&approvalId=' + encodeURIComponent(safeData.approvalId);
     return '#/work?approvalId=' + encodeURIComponent(safeData.approvalId);
   }
   if (safeData.kind === 'approval') return '#/work';
@@ -601,6 +597,8 @@ self.addEventListener('push', (event) => {
               : hasSession && data.kind === 'needs-input'
                 ? `needs-input-${data.sessionId}`
                 : undefined;
+  // One that comes twice, because no answer reached GoodVibes the first time, stands there once.
+  const shownTag = tag ?? (typeof payload.id === 'string' && payload.id ? payload.id : undefined);
   const escalated = data.escalated === true && tag !== undefined;
 
   const basePath = getScopeBasePath();
@@ -623,12 +621,12 @@ self.addEventListener('push', (event) => {
     data: scopedData,
     icon: iconUrl,
     badge: iconUrl,
-    ...(tag !== undefined ? { tag } : {}),
+    ...(shownTag !== undefined ? { tag: shownTag } : {}),
     ...(escalated ? { renotify: true, requireInteraction: true } : {}),
     ...(isApproval
       ? {
           actions: [
-            { action: 'approve', title: 'Allow' },
+            { action: 'look', title: 'Look at It' },
             { action: 'deny', title: 'Deny' },
           ],
         }
@@ -883,6 +881,23 @@ self.addEventListener('pushsubscriptionchange', (event) => {
   event.waitUntil(handlePushSubscriptionChange(event));
 });
 
+/**
+ * The window that shows the chat, otherwise the last used one on that computer, otherwise the last used one, which says so.
+ * What each shows is in the name of a lock it holds (src/lib/shown-here.ts).
+ */
+async function windowFor(clients, sessionId, hostScope) {
+  const locks = self.navigator && self.navigator.locks;
+  const { held } = locks ? await locks.query().catch(() => ({ held: [] })) : { held: [] };
+  const shownIn = new Map(held
+    .filter(({ name }) => name.startsWith('gv_window:'))
+    .map(({ name, clientId }) => [clientId, JSON.parse(name.slice('gv_window:'.length))]));
+  // A push without it is from the computer this browser gets its pushes from
+  const scope = hostScope || ((await readPushMeta()) || {}).hostScope;
+  return clients.find(({ id }) => sessionId && shownIn.has(id) && shownIn.get(id).sessionId === sessionId)
+    || clients.find(({ id }) => scope && shownIn.has(id) && shownIn.get(id).scope === scope)
+    || clients[0];
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = (event.notification && event.notification.data) || {};
@@ -898,33 +913,34 @@ self.addEventListener('notificationclick', (event) => {
   const isApprovalNotification = Boolean(
     data && data.kind === 'approval' && typeof data.approvalId === 'string' && data.approvalId.length > 0,
   );
+  // One a window has shown by itself for another computer than the pushes come from
+  const originatingPush = data.fromPage !== true;
   let coldTarget = target;
   if (isApprovalNotification) {
     const sep = coldTarget.includes('?') ? '&' : '?';
-    const extras = ['originatingPush=1'];
+    const extras = originatingPush ? ['originatingPush=1'] : [];
     if (hostScope) {
       extras.push('hostScope=' + encodeURIComponent(hostScope));
     }
-    coldTarget = `${coldTarget}${sep}${extras.join('&')}`;
+    if (extras.length > 0) coldTarget = `${coldTarget}${sep}${extras.join('&')}`;
   }
   const openTarget = `${basePath}/${coldTarget}`;
 
   event.waitUntil(
     getScopedWindowClients().then(async (clients) => {
-      for (const client of clients) {
-        if ('focus' in client) {
-          client.postMessage({
-            type: 'goodvibes-navigate',
-            route: target,
-            action,
-            data,
-            originatingPush: true,
-            swScope: `${basePath}/`,
-            ...(hostScope ? { hostScope } : {}),
-          });
-          await Promise.resolve(client.focus()).catch(() => undefined);
-          return undefined;
-        }
+      const client = await windowFor(clients.filter((one) => 'focus' in one), data.sessionId, hostScope);
+      if (client) {
+        client.postMessage({
+          type: 'goodvibes-navigate',
+          route: target,
+          action,
+          data,
+          originatingPush,
+          swScope: `${basePath}/`,
+          ...(hostScope ? { hostScope } : {}),
+        });
+        await Promise.resolve(client.focus()).catch(() => undefined);
+        return undefined;
       }
       if (self.clients.openWindow) {
         return self.clients.openWindow(openTarget);

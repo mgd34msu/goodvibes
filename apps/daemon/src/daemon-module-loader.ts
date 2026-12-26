@@ -82,6 +82,7 @@ import { createRepositoryFinder, forgeAddresses, serverOfToken } from './forge-a
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
+import { passkeyHolder } from './passkey-gate.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { folderInWorktree } from './project-places.ts';
 import { createPurchaseHost } from './purchase-host.ts';
@@ -522,7 +523,7 @@ export function populateOptInCatalog(deps: {
   };
 
   const messageSharing = daemonCtx.clusterBridges?.messages;
-  const mailNotices = new MailNotices(sink, channelBridge.dispatchScopedPush, () => messageSharing);
+  const mailNotices = new MailNotices(sink, channelBridge, () => messageSharing);
   messageSharing?.addTaker(() => live.channelManager);
   messageSharing?.addTaker(() => mailNotices);
 
@@ -598,7 +599,7 @@ export function populateOptInCatalog(deps: {
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
-      changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }); },
+      changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }, { adminOnly: true }); },
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
@@ -682,12 +683,12 @@ export function populateOptInCatalog(deps: {
     onContractsReady: (eng) => {
       live.contractsEngine = eng;
       if (!eng) return;
-      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }, { adminOnly: true }); };
       eng.onRefused = ({ sessionId, note }) => {
         if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
       };
     },
-    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }); },
+    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }, { adminOnly: true }); },
     onSkillProposalsChanged: () => { auth.broadcastCustomEvent({ type: 'skill-proposals.updated' }, { adminOnly: true }); },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
@@ -745,7 +746,7 @@ export function populateOptInCatalog(deps: {
     onChannelsReady: (mgr) => {
       live.channelManager = mgr;
       if (!mgr) return;
-      mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }); };
+      mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }, { adminOnly: true }); };
       channelReplies.sendWaiting();
     },
     onWatchersReady: (reg) => { live.watchersRegistry = reg; },
@@ -754,9 +755,13 @@ export function populateOptInCatalog(deps: {
       if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
     },
     onHookRun: daemonCtx.runningHooks.watch,
-    onRecordings: (recordings) => {
-      // Also for a device that may only chat: it dictates, and reads this list
-      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings });
+    onRecordings: () => {
+      if (live.daemonStopped) return;
+      // A device that may only chat dictates too, and gets what is its own
+      auth.broadcastCustomEvent((principal) => ({
+        type: RECORDINGS_CHANGED,
+        recordings: live.voice?.recordings.listOf(isRestrictedDevicePrincipal(principal) ? passkeyHolder(principal) : undefined) ?? [],
+      }));
     },
     onVoiceReady: (voice) => { live.voice = voice; },
     onSshRuns: (areRunning) => {
@@ -774,6 +779,7 @@ export function populateOptInCatalog(deps: {
     },
     isIdle: isDaemonIdle,
     onObserveReady: (svc) => { live.observeService = svc; },
+    noticeHooks: daemonCtx.deviceNotices,
     onRemoteAccessReady: (svc) => {
       live.remoteAccessService = svc;
       if (live.relayReachabilityController) {
@@ -786,6 +792,8 @@ export function populateOptInCatalog(deps: {
         auth.disconnectSseDevice(undefined, 'device');
         auth.severRevokedRelayPipes('module-disabled');
       } else {
+        // Only then it can be said whether what a notification tells about is still so.
+        void daemonCtx.whenToolsReady([]).then(() => svc.resumeNotices()).catch(() => {});
         setRelayReachabilityController(createRelayReachabilityForService(svc));
         authoritySync.applyClusterStateToLocal();
         authoritySync.syncClusterDevices();
@@ -1054,6 +1062,7 @@ export function populateOptInCatalog(deps: {
       channelBridge.dispatchScopedPush({
         title: 'Memories put in order',
         body: formatted,
+        about: 'memories',
         requiredAnyScopes: ['admin'],
       });
     },
@@ -1092,6 +1101,7 @@ export function populateOptInCatalog(deps: {
         title: due.length === 1 ? 'A date is coming up' : `${due.length} dates are coming up`,
         body: lines.join(' '),
         data: { kind: 'occasion-due' },
+        about: `dates:${due.map(({ id }) => id).join(',')}`,
         requiredAnyScopes: ['admin'],
       });
     },
@@ -1114,24 +1124,28 @@ export function populateOptInCatalog(deps: {
         channelBridge.dispatchScopedPush({
           title: 'The decision model is asked more often than you set',
           body: alert.breaches.map((b) => `${b.budget}: ${b.actual} instead of at most ${b.maximum}`).join('; '),
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       } else if (alert.kind === 'incomplete-window') {
         channelBridge.dispatchScopedPush({
           title: 'Not all decisions could be counted',
           body: `There were more than ${alert.limit}, so it can't be said whether they are more than you set.`,
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       } else if (alert.kind === 'unavailable') {
         channelBridge.dispatchScopedPush({
           title: 'The decisions could not be counted',
           body: `The record of them can't be read (${alert.reason}).`,
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       } else {
         channelBridge.dispatchScopedPush({
           title: 'The decision model is asked less again',
           body: 'It is back within what you set.',
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       }
@@ -1418,7 +1432,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                     if (takenBack) {
                       sink.rewindSessionMessages(sessionId, takenBack.keepUpTo);
                       if (res?.driverRolledBack && liveDs) {
-                        liveDs.seenThrough = sink.listMessages(sessionId).at(-1)?.id;
+                        liveDs.seenThrough = sink.lastMessage(sessionId)?.id;
                         deps.daemonCtx.idleDriverSessions.remember(sessionId, liveDs);
                       }
                     }

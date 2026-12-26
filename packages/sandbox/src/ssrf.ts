@@ -599,7 +599,7 @@ export class NoAnswerError extends Error {
 }
 
 /** An error of the connection in words. One without a code of its own, as when the request was stopped, stays as it is. */
-function inWords(err: unknown, address: URL, isLookup = false): unknown {
+export function inWords(err: unknown, address: URL, isLookup = false): unknown {
   const code = err instanceof Error && 'code' in err ? err.code : undefined;
   return typeof code === 'string' && !(err instanceof NoAnswerError) ? new NoAnswerError(address, code, err, isLookup) : err;
 }
@@ -845,6 +845,31 @@ export function wasConnectionLost(err: unknown): boolean {
 /** This computer has no way to an address, as to those of IPv6 in a network without it. */
 const NO_WAY_THERE: ReadonlySet<string> = new Set(['ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'FailedToOpenSocket']);
 
+/** Tries the addresses of a host in order, on to the next one while the error allows it. */
+export async function overAnyAddress<T>(
+  targetUrl: URL,
+  addresses: readonly string[],
+  signal: AbortSignal | undefined,
+  mayGoOn: (err: unknown) => boolean,
+  work: (address: string) => Promise<T>,
+): Promise<T> {
+  if (addresses.length === 0) {
+    throw new Error(`No validated IP addresses available for "${targetUrl.hostname}"`);
+  }
+  let lastErr: unknown;
+  for (const addr of addresses) {
+    if (signal?.aborted) throw abortReason(signal);
+    try {
+      return await work(addr);
+    } catch (err) {
+      // What came from an address that could be reached says more.
+      if (lastErr === undefined || !(err instanceof NoAnswerError && NO_WAY_THERE.has(err.code))) lastErr = err;
+      if (signal?.aborted || !mayGoOn(err)) throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(`All resolved addresses failed for "${targetUrl.hostname}"`);
+}
+
 /**
  * Tries the addresses of a host in order. What could do something twice only goes on to the next one while
  * nothing of it can have arrived; reading does so after any failure.
@@ -854,22 +879,8 @@ export async function pinnedHttpRequestAnyAddress(
   addresses: readonly string[],
   init?: PinnedRequestInit,
 ): Promise<Response> {
-  if (addresses.length === 0) {
-    throw new Error(`No validated IP addresses available for "${targetUrl.hostname}"`);
-  }
   const onlyReads = ['GET', 'HEAD'].includes((init?.method ?? 'GET').toUpperCase());
-  let lastErr: unknown;
-  for (const addr of addresses) {
-    if (init?.signal?.aborted) throw abortReason(init.signal);
-    try {
-      return await pinnedHttpRequest(targetUrl, addr, init);
-    } catch (err) {
-      // What came from an address that could be reached says more.
-      if (lastErr === undefined || !(err instanceof NoAnswerError && NO_WAY_THERE.has(err.code))) lastErr = err;
-      if (init?.signal?.aborted || !(onlyReads || wasNeverSent(err))) throw err;
-    }
-  }
-  throw lastErr instanceof Error ? lastErr : new Error(`All resolved addresses failed for "${targetUrl.hostname}"`);
+  return overAnyAddress(targetUrl, addresses, init?.signal, (err) => onlyReads || wasNeverSent(err), (addr) => pinnedHttpRequest(targetUrl, addr, init));
 }
 
 interface SafePublicOptions {

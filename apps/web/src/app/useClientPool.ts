@@ -13,6 +13,7 @@ import {
   MultiEnvironmentConnectionPool,
   createInitialClientState,
   isWithCookie,
+  whenLoaded,
   type ClientAccess,
   type ClientRelayOptions,
   type ClientRoute,
@@ -78,6 +79,7 @@ import {
   type DirectPairing,
   type Pairing,
 } from '../lib/relay-pairings.ts';
+import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import {
   safeGetSessionStorage,
@@ -139,7 +141,6 @@ export interface UseClientPoolParams {
   readonly setActiveEnvId: Dispatch<SetStateAction<string>>;
   readonly setHostEpoch: Dispatch<SetStateAction<number>>;
   readonly recentlyCreatedSessionRef: RefObject<{ readonly id: string; readonly hostEpoch: number } | null>;
-  readonly prevApprovalsRef: RefObject<number>;
   readonly initialPairPendingRef: RefObject<boolean>;
   readonly pendingPair: PendingPairInfo | null;
   readonly setPendingPair: Dispatch<SetStateAction<PendingPairInfo | null>>;
@@ -182,7 +183,8 @@ export interface UseClientPoolResult {
       readonly label?: string | undefined;
     },
   ) => void;
-  readonly handleSwitchPoolEnvironment: (envId: string) => void;
+  /** False when the page stays where it is, which is said on the screen then. */
+  readonly handleSwitchPoolEnvironment: (envId: string) => boolean;
   readonly ensurePool: () => MultiEnvironmentConnectionPool;
   /** Goes to a host by its id or name. False when the window stays where it is, which is said on the screen then. */
   readonly handleSwitchHost: (hostId: string) => Promise<boolean>;
@@ -249,7 +251,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setActiveEnvId,
     setHostEpoch,
     recentlyCreatedSessionRef,
-    prevApprovalsRef,
     initialPairPendingRef,
     pendingPair,
     setPendingPair,
@@ -703,8 +704,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     /** Known once the service has told its cluster. */
     let isAlone = false;
     const knowsOtherServices = (): boolean => !isAlone || listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current).length > 1;
-    const refreshClusterMembership = (): Promise<void> =>
-      loadPart(() => import('../lib/cluster-routes.ts'))
+    const refreshClusterMembership = async (): Promise<void> => {
+      const { rights } = await whenLoaded(activeClient);
+      if (cancelled || !mayDoEverything(rights)) return;
+      await loadPart(() => import('../lib/cluster-routes.ts'))
         .then(({ fetchClusterNodeRoutes }) => fetchClusterNodeRoutes(unwrapStepUpRawClient(activeClient)))
         .then((res) => {
           isAlone = new Set(res.routes.map(({ nodeId }) => nodeId)).size <= 1;
@@ -713,6 +716,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           }
         })
         .catch(() => {});
+    };
     void refreshClusterMembership()
       .then(() => loadPart(() => import('../lib/drafts.ts')))
       .then(({ forgetDeletedDrafts }) => (cancelled ? undefined : forgetDeletedDrafts(activeClient, knowsOtherServices())));
@@ -1226,27 +1230,27 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     setPluginPromptQueue,
   ]);
 
-  const handleSwitchPoolEnvironment = useCallback((envId: string) => {
+  const handleSwitchPoolEnvironment = useCallback((envId: string): boolean => {
     const pool = poolRef.current;
-    if (!pool || pool.isDisposed) return;
+    if (!pool || pool.isDisposed) return false;
     const rawClient = pool.getClient(envId);
     const records = pool.listEnvironments();
     const record = records.find((e) => e.environmentId === envId);
     const machine = listMachines(records, envId).find(({ environmentId }) => environmentId === envId);
     if (!rawClient || !record) {
       notify('This connection is not in the list any more. Connect to the computer again.', 'error');
-      return;
+      return false;
     }
     if (record.powerState === 'sleeping' || record.powerState === 'offline') {
       notify(`${machine?.label ?? 'That computer'} is ${record.powerState === 'sleeping' ? 'asleep' : 'not reachable'} at the moment.`, 'error');
-      return;
+      return false;
     }
     const primaryRoute = record.activeRoute ?? record.routes[0] ?? null;
     if (primaryRoute) {
       const validatedPrimary = validateDaemonWsUrl(primaryRoute.url);
       if (!validatedPrimary.ok) {
         notify(validatedPrimary.error, 'error');
-        return;
+        return false;
       }
       // Keep manualRemoteOverrideRef active for ANY secondary host (envId !== 'default') or
       // any non-default loopback port/URL, only clearing when returning to the default local daemon.
@@ -1283,13 +1287,12 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     if (rawClient.getState().connection === 'disconnected') dial(pool, envId, record.routes);
     setPoolEnvironments(pool.listEnvironments());
     notify(`Now on ${machine?.label ?? 'the other computer'}`, 'info');
+    return true;
   }, [activeEnvIdRef, beginAnew, notify]);
 
   const handleSwitchHost = useCallback(async (hostId: string): Promise<boolean> => {
-    const goTo = (envId: string): true => {
-      if (rawClientRef.current === null || rawClientRef.current !== poolRef.current?.getClient(envId)) handleSwitchPoolEnvironment(envId);
-      return true;
-    };
+    const goTo = (envId: string): boolean =>
+      (rawClientRef.current !== null && rawClientRef.current === poolRef.current?.getClient(envId)) || handleSwitchPoolEnvironment(envId);
     try {
       if (isTauriDesktop()) {
         const { openChosenHost, readHosts } = await loadPart(() => import('../lib/desktop-hosts.ts'));
@@ -1381,7 +1384,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         clientRef.current = null;
         activeConnectionTargetRef.current = null;
         setActiveClientState(null);
-        prevApprovalsRef.current = 0;
         reconciledPushRef.current = false;
         return prevClient;
       },
@@ -1440,7 +1442,6 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     initialPairPendingRef,
     notify,
     onSignOutResetUi,
-    prevApprovalsRef,
     rawClientRef,
     recentlyCreatedSessionRef,
     setActiveClientState,

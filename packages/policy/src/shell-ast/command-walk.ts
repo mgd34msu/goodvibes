@@ -37,17 +37,15 @@ import {
   findAssignmentEquals,
   flushPendingConditionalFns,
   hasInputRedirect,
+  limitsToItsEnd,
   markDynamicVarMutation,
   markOpaqueControlFlow,
-  MAX_FUNCTION_INVOCATIONS,
   MAX_SCRIPT_BYTES,
   MAX_TRACKED_VAR_VALUE_CHARS,
   MAX_TRACKED_VARS,
-  MAX_WALK_DEPTH,
-  MAX_WALK_PROGRAMS,
-  MAX_WALK_STEPS,
   mergeConservativeBranchFlags,
   mergeFilesystemWrites,
+  ORDINARY_LIMITS,
   POSIX_SPECIAL_BUILTINS,
   recordPendingConditionalFns,
   SAFE_SHELL_BUILTINS_FOR_PATH,
@@ -109,9 +107,9 @@ export function walkShellCommand(
   options: CommandWalkOptions,
   visitor?: CommandWalkVisitor,
 ): CommandWalkSummary {
-  const { cwd, env, maxDepth } = options;
+  const { cwd, env, maxDepth, isToItsEnd } = options;
   // The same command is asked about again and again while it is judged.
-  const question = JSON.stringify(['walk', cwd, env?.['HOME'], Boolean(env?.['CDPATH']), maxDepth]);
+  const question = JSON.stringify(['walk', cwd, env?.['HOME'], Boolean(env?.['CDPATH']), maxDepth, isToItsEnd]);
   const walks = remembered<Walk[]>(question, command, () => []);
   let walk = walks.find(({ isAboutScripts, options: { readScripts, knownFolders, maxScriptBytes } }) => !isAboutScripts
     || (readScripts === options.readScripts && knownFolders === options.knownFolders && maxScriptBytes === options.maxScriptBytes));
@@ -141,7 +139,8 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     onScriptTooLarge: (path, bytes) => { told.push((to) => to.onScriptTooLarge?.(path, bytes)); },
     onTooDeep: (reason) => { told.push((to) => to.onTooDeep?.(reason)); },
   };
-  const maxDepth = Math.max(2, options.maxDepth ?? MAX_WALK_DEPTH);
+  const limits = options.isToItsEnd ? limitsToItsEnd(command.length) : ORDINARY_LIMITS;
+  const maxDepth = Math.max(2, options.maxDepth ?? limits.depth);
   const maxScriptBytes = Math.max(1_024, options.maxScriptBytes ?? MAX_SCRIPT_BYTES);
   const readScripts = options.readScripts !== false;
   const homeDir = options.env?.['HOME']?.trim() || homedir();
@@ -154,6 +153,16 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   const visitedScripts: WalkContext['visitedScripts'] = new Map();
   const activeScripts = new Set<string>();
 
+  const openFunctions = new Map<StoredFunction, number>();
+  /** Goes into a function. One that calls itself was read by the third time, unless that has to count as too deep. */
+  const walkFunction = (fn: StoredFunction, state: WalkState, depth: number, pipedStdin: boolean): void => {
+    const times = openFunctions.get(fn) ?? 0;
+    if (options.isToItsEnd && times === 2) return;
+    openFunctions.set(fn, times + 1);
+    for (const child of fn.body) walkNode(child, state, depth + 1, pipedStdin);
+    openFunctions.set(fn, times);
+  };
+
   const noteUnread = (reason: string): void => {
     unreadReasons.push(reason);
     visitor?.onUnread?.(reason);
@@ -162,10 +171,10 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     ctx.tooDeep = true;
     visitor?.onTooDeep?.(reason);
   };
-  const consumeWalkStep = (reason = `Shell AST walk work budget (${MAX_WALK_STEPS}) exceeded`): boolean => {
+  const consumeWalkStep = (reason = `Shell AST walk work budget (${limits.steps}) exceeded`): boolean => {
     if (ctx.budgetExhausted) return false;
     ctx.totalWalkSteps += 1;
-    if (ctx.totalWalkSteps > MAX_WALK_STEPS || programs.length >= MAX_WALK_PROGRAMS) {
+    if (ctx.totalWalkSteps > limits.steps || programs.length >= limits.programs) {
       ctx.budgetExhausted = true;
       noteTooDeep(reason);
       return false;
@@ -176,6 +185,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
   const ctx: WalkContext = {
     options,
     visitor,
+    limits,
     maxDepth,
     maxScriptBytes,
     readScripts,
@@ -194,6 +204,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     totalParallelJobs: 0,
     budgetExhausted: false,
     tooDeep: false,
+    isCutShort: false,
     scriptTooLarge: false,
     isAboutScripts: false,
     noteUnread,
@@ -237,15 +248,16 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       noteTooDeep(`Shell nesting depth exceeded ${maxDepth}`);
       return;
     }
-    const parsed = parseCommandASTBounded(text);
+    const parsed = parseCommandASTBounded(text, {
+      maxNodes: limits.nodes, maxDepth: limits.nodeDepth, readsUnclosed: options.isToItsEnd,
+    });
     if (!parsed.ok) {
       if (parsed.reason === 'too-deep') noteTooDeep(`Shell AST depth exceeded while parsing: ${firstChars(text, 80)}`);
       else noteUnread(`Shell AST parser refused command (${parsed.reason})`);
-      return;
+      ctx.isCutShort = true;
     }
-    if (parsed.ast) {
-      walkNode(parsed.ast, state, depth, pipedStdin);
-    }
+    const node = parsed.ok ? parsed.ast : parsed.runs;
+    if (node) walkNode(node, state, depth, pipedStdin);
   };
 
   /** Whether a `cd` just walked surely worked: it names a folder that is there, and nothing before it in this command could have taken it away. */
@@ -1229,9 +1241,9 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
     const altFns = !bypassFunctions && !head.built ? state.functionAlternatives.get(rawProgram) : undefined;
     if (definedFn && !isOpaqueFn && !(altFns && altFns.length > 0)) {
       ctx.totalFunctionCalls += 1;
-      if (ctx.totalFunctionCalls > MAX_FUNCTION_INVOCATIONS) {
+      if (ctx.totalFunctionCalls > limits.functionCalls) {
         ctx.budgetExhausted = true;
-        noteTooDeep(`Shell function invocation budget (${MAX_FUNCTION_INVOCATIONS}) exceeded`);
+        noteTooDeep(`Shell function invocation budget (${limits.functionCalls}) exceeded`);
         return;
       }
       const walkedFn: WalkedProgram = {
@@ -1305,9 +1317,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
         optionsWalk?.pipedStdin === true
         || hasInputRedirect(redirects)
         || hasInputRedirect(definedFn.redirects);
-      for (const child of definedFn.body) {
-        walkNode(child, state, depth + 1, fnPipedStdin);
-      }
+      walkFunction(definedFn, state, depth, fnPipedStdin);
       state.exitedEarly = prevExited;
       // Only roll back a prefix-scoped override if the prefix actually touched it
       // (never erase mutations made by the function body itself under an unrelated prefix like `FOO=1 f`!).
@@ -1351,9 +1361,9 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       }
       for (const fnDef of candidateBodies) {
         ctx.totalFunctionCalls += 1;
-        if (ctx.totalFunctionCalls > MAX_FUNCTION_INVOCATIONS) {
+        if (ctx.totalFunctionCalls > limits.functionCalls) {
           ctx.budgetExhausted = true;
-          noteTooDeep(`Shell function invocation budget (${MAX_FUNCTION_INVOCATIONS}) exceeded`);
+          noteTooDeep(`Shell function invocation budget (${limits.functionCalls}) exceeded`);
           return;
         }
         const fnBranchState = cloneWalkState(state);
@@ -1370,9 +1380,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
           optionsWalk?.pipedStdin === true
           || hasInputRedirect(redirects)
           || hasInputRedirect(fnDef.redirects);
-        for (const child of fnDef.body) {
-          walkNode(child, fnBranchState, depth + 1, fnPipedStdin);
-        }
+        walkFunction(fnDef, fnBranchState, depth, fnPipedStdin);
         if (fnBranchState.exitedEarly) state.exitedEarly = true;
         mergeConservativeBranchFlags(state, fnBranchState);
         if (didStateChange(state, fnBranchState)) {
@@ -1790,6 +1798,7 @@ function walkOnce(command: string, options: CommandWalkOptions): Walk {
       programs,
       unreadReasons,
       tooDeep: ctx.tooDeep,
+      isCutShort: ctx.isCutShort || ctx.tooDeep,
       scriptTooLarge: ctx.scriptTooLarge,
       reconstructedCommands: [...new Set(reconstructedCommands)],
       assignments: [...new Set(allAssignments)],

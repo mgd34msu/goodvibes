@@ -1,7 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
+import { foldSearchText, unrefTimer } from '@goodvibes/contracts';
 import { runStatements } from '@goodvibes/kernel';
+import { sameForAddress } from './mail-address.ts';
 
 /**
  * Inbound daemon email triage & expectation supervisor lifted from v3 `platform/email/inbound-supervisor.ts`:
@@ -48,8 +49,6 @@ export interface InboundMailSupervisorOptions {
   readonly warmSecrets?: (() => Promise<void>) | undefined;
 }
 
-const MAX_EMAIL_EXPECTATIONS = 1_000;
-const MAX_EXPECTATION_TEXT_CHARS = 256;
 const UNRESOLVED_SUPERVISOR_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const DISALLOWED_SUPERVISOR_INTERNAL_REF_RE = /(?:^|[\s=,;:'"])(?:(?:secret|goodvibes):\/\/|(?:env|file):)/i;
 /** The first dot of the host with something in front is found without going back, for others write these headers. */
@@ -127,24 +126,20 @@ export function extractCanonicalEmailAddress(rawFrom: string): string {
   return CANONICAL_ADDR_SPEC_RE.test(bare) ? bare : '';
 }
 
-function matchesFromPattern(canonicalAddr: string, pattern: string): boolean {
-  if (!canonicalAddr) return false;
-  const normalizedPattern = pattern.trim().toLowerCase();
-  if (!normalizedPattern) return false;
-  if (normalizedPattern.startsWith('@')) {
-    const targetDomain = normalizedPattern.slice(1);
-    if (!targetDomain) return false;
-    const atIdx = canonicalAddr.lastIndexOf('@');
-    const addrDomain = atIdx !== -1 ? canonicalAddr.slice(atIdx + 1) : '';
-    return addrDomain === targetDomain;
-  }
-  if (normalizedPattern.includes('@')) {
-    return canonicalAddr === normalizedPattern;
-  }
-  const atIdx = canonicalAddr.lastIndexOf('@');
-  const addrDomain = atIdx !== -1 ? canonicalAddr.slice(atIdx + 1) : '';
-  return addrDomain === normalizedPattern || addrDomain.endsWith(`.${normalizedPattern}`);
+const comparableAddress = (text: string): string => sameForAddress(text.trim().normalize('NFC'));
+
+/** `wanted` is an address, `@` and a host, or only a host, which stands for those below it too. */
+function isFrom(canonicalAddr: string, wanted: string): boolean {
+  const address = comparableAddress(canonicalAddr);
+  const pattern = comparableAddress(wanted);
+  if (!address || !pattern) return false;
+  const host = address.slice(address.lastIndexOf('@') + 1);
+  if (pattern.startsWith('@')) return host === pattern.slice(1);
+  if (pattern.includes('@')) return address === pattern;
+  return host === pattern || host.endsWith(`.${pattern}`);
 }
+
+const comparableSubject = (text: string): string => foldSearchText(text).replace(/\s+/g, ' ').trim();
 
 export class InboundMailSupervisor {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -278,13 +273,16 @@ export class InboundMailSupervisor {
     const ttl = typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs)
       ? input.ttlMs
       : 7 * 24 * 3600_000;
-    const expiresAt = now + Math.max(60_000, Math.min(ttl, 30 * 24 * 3600_000));
-    const label = firstChars(input.label.trim(), MAX_EXPECTATION_TEXT_CHARS);
+    const expiresAt = now + Math.max(60_000, ttl);
+    if (Number.isNaN(new Date(expiresAt).getTime())) {
+      throw new Error('There is no date that far away. Give a shorter time to wait');
+    }
+    const label = input.label.trim();
     if (!label) {
       throw new Error('Email expectation label cannot be empty');
     }
-    const fromPattern = firstChars(input.fromPattern?.trim().toLowerCase() ?? '', MAX_EXPECTATION_TEXT_CHARS) || null;
-    const subjectPattern = firstChars(input.subjectPattern?.trim().toLowerCase() ?? '', MAX_EXPECTATION_TEXT_CHARS) || null;
+    const fromPattern = input.fromPattern?.trim() || null;
+    const subjectPattern = input.subjectPattern?.trim() || null;
     if (!fromPattern && !subjectPattern) {
       throw new Error('Email expectation requires at least one of fromPattern or subjectPattern (wildcard expectations are disallowed)');
     }
@@ -292,7 +290,6 @@ export class InboundMailSupervisor {
       `INSERT INTO mod_email_expectations (id, label, from_pattern, subject_pattern, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
     ).run(id, label, fromPattern, subjectPattern, expiresAt, now);
-    this.keepNewestExpectations(now);
     return {
       id,
       label,
@@ -308,20 +305,7 @@ export class InboundMailSupervisor {
     return this.db.query('DELETE FROM mod_email_expectations WHERE id = ?').run(id).changes > 0;
   }
 
-  /** Those that are over stay until the owner takes them off the list, or there are too many. */
-  private keepNewestExpectations(now: number): void {
-    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_email_expectations').get()?.c ?? 0;
-    if (total <= MAX_EMAIL_EXPECTATIONS) return;
-    this.db.query(
-      `DELETE FROM mod_email_expectations WHERE id IN (
-         SELECT id FROM mod_email_expectations
-         ORDER BY (matched_email_id IS NULL AND expires_at > ?), created_at, rowid
-         LIMIT ?
-       )`,
-    ).run(now, total - MAX_EMAIL_EXPECTATIONS);
-  }
-
-  /** What is still waited for; with `isWithPast` also what arrived or did not come in time, after it. */
+  /** What is still waited for; with `isWithPast` also what arrived or did not come in time, after it, until the owner takes it off the list. */
   listExpectations(isWithPast = false): EmailExpectation[] {
     const rows = this.db.query<
       { id: string; label: string; from_pattern: string | null; subject_pattern: string | null; expires_at: number; matched_email_id: string | null; matched_at: number | null; created_at: number },
@@ -361,7 +345,7 @@ export class InboundMailSupervisor {
     const now = Date.now();
     const active = this.listExpectations();
     const canonicalFrom = extractCanonicalEmailAddress(msg.rawFromAddr ?? msg.fromAddr);
-    const subjLower = msg.subject.toLowerCase();
+    const subject = active.length > 0 ? comparableSubject(msg.subject) : '';
     const matchedIds: string[] = [];
 
     for (const exp of active) {
@@ -369,8 +353,8 @@ export class InboundMailSupervisor {
       if (!exp.fromPattern && !exp.subjectPattern) continue;
       // Mail servers tell the time in whole seconds.
       if (arrivedAt < Math.floor(exp.createdAt / 1000) * 1000) continue;
-      const fromOk = !exp.fromPattern || matchesFromPattern(canonicalFrom, exp.fromPattern);
-      const subjOk = !exp.subjectPattern || subjLower.includes(exp.subjectPattern);
+      const fromOk = !exp.fromPattern || isFrom(canonicalFrom, exp.fromPattern);
+      const subjOk = !exp.subjectPattern || subject.includes(comparableSubject(exp.subjectPattern));
       if (fromOk && subjOk) {
         const res = this.db.query(
           'UPDATE mod_email_expectations SET matched_email_id = ?, matched_at = ? WHERE id = ? AND matched_email_id IS NULL',

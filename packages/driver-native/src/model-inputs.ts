@@ -1,5 +1,9 @@
-/** What models read beside text, as far as the lists of their providers say it or an earlier answer has shown it. */
+/**
+ * What models read beside text and at which address of their server they answer, as far as the lists of their providers
+ * say it or an earlier answer has shown it.
+ */
 import { existsSync, readFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import type { DnsLookupFn } from '@goodvibes/sandbox';
 import { ProviderHttpError } from './retry.ts';
 import { atomicWriteJson } from './saved-json.ts';
@@ -11,6 +15,12 @@ export interface ModelInputs {
   readonly pdfs?: boolean | undefined;
 }
 
+/** What is missing is not known. */
+export interface ListedAbout extends ModelInputs {
+  /** Where a model answers, such as `/chat/completions` and `/responses`. */
+  readonly endpoints?: readonly string[] | undefined;
+}
+
 const words = (value: unknown): string[] =>
   (Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string').map((v) => v.toLowerCase()) : []);
 
@@ -19,8 +29,15 @@ export function inputsOfKinds(kinds: readonly string[]): ModelInputs {
   return { pictures: kinds.includes('image'), pdfs: kinds.includes('pdf') || kinds.includes('file') };
 }
 
-/** What an entry of a provider's own list of models says. That it does not name PDFs only means that it does not say. */
-export function inputsOfEntry(entry: Record<string, unknown>): ModelInputs {
+/** What an entry of a provider's own list of models says, or `undefined` when that is nothing. */
+export function aboutEntry(entry: Record<string, unknown>): ListedAbout | undefined {
+  const endpoints = words(entry['supported_endpoints']);
+  const about: ListedAbout = { ...inputsOfEntry(entry), ...(endpoints.length > 0 ? { endpoints } : {}) };
+  return Object.values(about).some((said) => said !== undefined) ? about : undefined;
+}
+
+/** What it says of pictures and PDFs. That it does not name PDFs only means that it does not say. */
+function inputsOfEntry(entry: Record<string, unknown>): ModelInputs {
   const kinds = [asRecord(entry['architecture'])?.['input_modalities'], entry['input_modalities'], asRecord(entry['modalities'])?.['input']]
     .map(words).find((list) => list.length > 0);
   if (kinds) {
@@ -77,16 +94,17 @@ export async function askLocalServer(
 interface SavedInputs {
   readonly version: 1;
   /** By `provider/model`. */
-  readonly listed: Readonly<Record<string, ModelInputs>>;
+  readonly listed: Readonly<Record<string, ListedAbout>>;
   /** Models nothing is said about which have taken a picture. */
   readonly tookPictures: readonly string[];
 }
 
+const NOTHING: ListedAbout = { pictures: undefined, pdfs: undefined, endpoints: undefined };
 const keyOf = (model: string): string => model.trim().toLowerCase();
 
 /** What the providers' own lists say of their models, and what was found out by using them. */
 export class KnownInputs {
-  private listed = new Map<string, ModelInputs>();
+  private listed = new Map<string, ListedAbout>();
   private tookPictures = new Set<string>();
   /** What local servers answered since the start. */
   private readonly asked = new Map<string, ModelInputs>();
@@ -94,25 +112,33 @@ export class KnownInputs {
 
   constructor(private readonly path: string | undefined) {}
 
-  of(model: string): ModelInputs {
+  of(model: string): ListedAbout {
     this.read();
     const key = keyOf(model);
-    const said = this.listed.get(key) ?? this.asked.get(key) ?? {};
+    const listed = this.listed.get(key);
+    const said = { ...listed, pictures: listed?.pictures ?? this.asked.get(key)?.pictures };
     return said.pictures === undefined && this.tookPictures.has(key) ? { ...said, pictures: true } : said;
   }
 
   /** Keeps what a provider's list says of its models. */
-  list(models: ReadonlyArray<readonly [model: string, inputs: ModelInputs]>): void {
+  list(models: ReadonlyArray<readonly [model: string, about: ListedAbout]>): void {
     this.read();
     let isChanged = false;
-    for (const [model, inputs] of models) {
+    for (const [model, about] of models) {
       const known = this.listed.get(keyOf(model));
-      const saysNothing = inputs.pictures === undefined && inputs.pdfs === undefined;
-      if (saysNothing || (known?.pictures === inputs.pictures && known?.pdfs === inputs.pdfs)) continue;
-      this.listed.set(keyOf(model), inputs);
+      if (known && isDeepStrictEqual({ ...NOTHING, ...known }, { ...NOTHING, ...about })) continue;
+      this.listed.set(keyOf(model), about);
       isChanged = true;
     }
     if (isChanged) this.save();
+  }
+
+  /** A connection leads to another server now. */
+  forget(provider: string): void {
+    this.read();
+    const gone = [...this.listed.keys()].filter((model) => model.startsWith(`${keyOf(provider)}/`));
+    for (const model of gone) this.listed.delete(model);
+    if (gone.length > 0) this.save();
   }
 
   answered(model: string, inputs: ModelInputs): void {
@@ -144,7 +170,12 @@ export class KnownInputs {
       const yesOrNo = (value: unknown): boolean | undefined => (typeof value === 'boolean' ? value : undefined);
       for (const [model, inputs] of Object.entries(asRecord(saved?.['listed']) ?? {})) {
         const said = asRecord(inputs);
-        this.listed.set(model, { pictures: yesOrNo(said?.['pictures']), pdfs: yesOrNo(said?.['pdfs']) });
+        const endpoints = words(said?.['endpoints']);
+        this.listed.set(model, {
+          pictures: yesOrNo(said?.['pictures']),
+          pdfs: yesOrNo(said?.['pdfs']),
+          ...(endpoints.length > 0 ? { endpoints } : {}),
+        });
       }
       this.tookPictures = new Set(words(saved?.['tookPictures']));
     } catch {

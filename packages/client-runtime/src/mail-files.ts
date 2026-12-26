@@ -1,16 +1,19 @@
 /** The files that are added to a mail while it is written. They go to the service at once, also while another mail or page is open. */
 import type { GoodVibesClient } from './client.ts';
 import { addMailFile, dropMailFile, type FileAtHand } from './large-files.ts';
-import type { MailFile, UnsentMail } from './mail-writing.ts';
+import { keepTyped, type MailFile, type UnsentMail } from './mail-writing.ts';
 import { newIdempotencyKey } from './rpc-error.ts';
 
 /** A mail that is written, where the app keeps it. */
 export interface MailInWork {
   /** No other mail has it, on any machine. */
   readonly key: string;
+  /** That of the draft or the answered mail it was typed into. A new mail has one of the app's own. */
+  readonly id: string;
   /** Nothing when it is sent, saved or discarded. */
   readonly read: () => UnsentMail | undefined;
   readonly keep: (mail: UnsentMail) => void;
+  readonly forget: () => void;
 }
 
 export interface FileOnTheWay extends MailFile {
@@ -31,6 +34,8 @@ const NOTHING: MailFilesNow = { onTheWay: [], problems: [] };
 
 export class FilesOfMails {
   private readonly now = new Map<string, MailFilesNow>();
+  /** Why mails could not be made drafts of their own, by mail, so that it isn't said at each try. */
+  private readonly said = new Map<string, string>();
 
   /** `during` does a change of what is shown, and shows it. */
   constructor(private readonly during: (change: () => void) => void) {}
@@ -126,5 +131,29 @@ export class FilesOfMails {
     const files = mail.read()?.files ?? [];
     this.forget(mail);
     for (const file of files) void dropMailFile(client, file).catch(() => {});
+  }
+
+  /**
+   * Of mails that were typed and left there, those whose draft or answered mail is gone become drafts of their own, with
+   * their files. `tell` says it of each. Those that are open in this app, or on their way, are not for this.
+   */
+  async keepTyped(client: Client, mails: readonly MailInWork[], tell: (text: string) => void): Promise<void> {
+    for (const mail of mails) {
+      const typed = mail.read();
+      if (!typed || this.of(mail.key).onTheWay.length > 0) continue;
+      // Without an answer it stays in the app and is looked after the next time
+      const kept = await keepTyped(client, mail.id, typed).catch(() => undefined);
+      // Another look can have been faster, and somebody can have gone on with it
+      if (!kept || JSON.stringify(mail.read()) !== JSON.stringify(typed)) continue;
+      const { isOver, remark } = kept;
+      if (isOver) {
+        this.forget(mail);
+        mail.forget();
+      }
+      if (remark === undefined || this.said.get(mail.key) === remark) continue;
+      if (isOver) this.said.delete(mail.key);
+      else this.said.set(mail.key, remark);
+      tell(remark);
+    }
   }
 }

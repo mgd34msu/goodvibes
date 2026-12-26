@@ -5,13 +5,16 @@ import {
   type ApprovalScope,
   type EventEnvelope,
 } from '@goodvibes/contracts';
-import { approvalChoices, approvedText, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
+import { approvalChoices, approvedText, limitedLine, scopeText, unofferedApprovalText, whyNotDone } from '@goodvibes/client-runtime';
 import { PARAMETERIZED_SLASH_COMMANDS } from '../commands.ts';
 import { programOf, setSessionModel } from '../program-models.ts';
+import { otherMessagesText } from '../tree-and-checkpoints.ts';
 import {
   handlePluginDaemonEvent,
   handlePluginsPanelsMouseHit,
+  typeInPanel,
 } from './modal-keys/plugins-panels.ts';
+import { chooseTheme } from './modal-keys/settings-modules.ts';
 import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptInput, isInSecretField } from './secret-prompt-handler.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
@@ -50,7 +53,7 @@ import {
 import { textColumns, type FullTable, type OfferedWay } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { shownContextUse } from './context-use.ts';
-import { firstRow, listRows, searchMessages } from './found-chats.ts';
+import { firstRow, listRows, searchMessages, showArchive } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
@@ -62,11 +65,12 @@ import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
 import { openProgramServer } from './program-sign-in.ts';
 import { clickPurchase } from './purchase-screen.ts';
-import { getActiveSlashCompletions } from './render-frame.ts';
+import { getActiveSlashCompletions, renderTuiFrame } from './render-frame.ts';
 import {
   ClipboardSilentError, copyToClipboard, formatCopyReceipt, readClipboard, SelectionManager, type ClipboardContent,
 } from './selection-clipboard.ts';
 import {
+  bringNextProblem,
   dropSentPrompt,
   forgetDraft,
   getActiveSession,
@@ -77,11 +81,11 @@ import {
   isMeantForAnother,
   isSessionScopedWorkspaceModal,
   isTurnRunning,
-  lastVisibleTreeRow,
   offeredNextMessage,
   persistSessionFolds,
   rebuildTranscriptLines,
   resetMidStreamBuffers,
+  rowToSelect,
   scrollToTreeRow,
   shownTreeRow,
   showKeptNote,
@@ -431,10 +435,9 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         const hit = clickedOn(frame, ev);
         if (hit) {
           if (hit.id === 'escape') {
-            if (tui.activeWorkspaceModal?.kind === 'theme') {
-              actions.setThemeId(tui.activeWorkspaceModal.originalThemeId);
-            }
-            actions.closeModal(null);
+            // One step back, as the key does: a form asks before it drops what was typed.
+            if (tui.activeWorkspaceModal) handleWorkspaceModalKey(tui, actions, { kind: 'key', name: 'escape' }, 'back');
+            else actions.closeModal(null);
           } else if (hit.id.startsWith('picker:') && tui.modal.kind === 'picker') {
             const idx = Number.parseInt(hit.id.slice('picker:'.length), 10);
             const filtered = filterPickerItems(tui.modal.items, tui.modal.query);
@@ -495,15 +498,15 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             if (target) {
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
                 actions.closeModal(null);
-                actions.setThemeId(target.id);
-                void tui.client.call('settings.set', { key: 'display.theme', value: target.id }).catch(() => {});
-                actions.setTransientStatus(`Theme: ${target.name}`);
+                chooseTheme(tui, actions, target);
               } else {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 actions.setThemeId(target.id);
                 actions.renderNow();
               }
             }
+          } else if ((hit.id === 'tab:chats' || hit.id === 'tab:archived') && tui.activeWorkspaceModal?.kind === 'sessions') {
+            showArchive(tui, actions, tui.activeWorkspaceModal, hit.id === 'tab:archived');
           } else if (hit.id.startsWith('session:') && tui.activeWorkspaceModal?.kind === 'sessions') {
             const idx = Number.parseInt(hit.id.slice('session:'.length), 10);
             const target = Number.isFinite(idx) ? listRows(tui.activeWorkspaceModal)[idx] : undefined;
@@ -997,6 +1000,13 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         typeInChannel(actions, wm, singleLinePaste);
       } else if (wm.kind === 'hosts') {
         typeInHosts(actions, wm, singleLinePaste);
+      } else if (wm.kind === 'plugins') {
+        if (wm.confirmAction) return;
+        wm.query += singleLinePaste;
+        wm.selectedIndex = 0;
+        actions.renderNow();
+      } else if (wm.kind === 'panels') {
+        typeInPanel(actions, wm, singleLinePaste);
       } else if (wm.kind === 'pages') {
         wm.type(stripAllAnsi(ev.text.replace(/\r\n?/g, '\n')));
       } else if (wm.kind === 'contract-change') {
@@ -1370,6 +1380,11 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     return;
   }
   if (resolvedAction === 'mode.cycle') {
+    const { rights } = tui.client.getState();
+    if (rights) {
+      actions.setTransientStatus(limitedLine(rights));
+      return;
+    }
     const curLevel = getCurrentAutonomyLevel(tui);
     const curIdx = AUTONOMY_LEVELS.indexOf(curLevel);
     const nextLevel = AUTONOMY_LEVELS[(curIdx + 1) % AUTONOMY_LEVELS.length]!;
@@ -1387,6 +1402,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   // 4. Live Work Tree keyboard focus (`Alt+Up` or rebound `work-tree.focus`)
   let exitedWorkTreeThisEvent = false;
   if (tui.workTreeFocus.isFocused()) {
+    if (keyInput.name === 'n' && bringNextProblem(tui)) renderTuiFrame(tui);
     const wtAction = tui.workTreeFocus.handleKey(keyInput, tui.cachedWorkTree.blocks);
     if (runTreeAction(tui, actions, wtAction)) return;
     if (wtAction.passThrough) {
@@ -1395,7 +1411,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   }
 
   if (resolvedAction === 'work-tree.focus') {
-    if (tui.workTreeFocus.enterFocus(tui.cachedWorkTree.blocks, lastVisibleTreeRow(tui))) {
+    const row = rowToSelect(tui, () => renderTuiFrame(tui));
+    if (tui.workTreeFocus.enterFocus(tui.cachedWorkTree.blocks, row)) {
       const focusedBlk = tui.workTreeFocus.findFocused(tui.cachedWorkTree.blocks);
       if (focusedBlk) scrollToTreeRow(tui, focusedBlk.startRow);
       actions.setTransientStatus(TREE_KEYS_HINT);
@@ -1724,7 +1741,7 @@ export function handleDaemonEvent(
   }
 
   if (env.event.type === 'session.updated' && env.event.branchSwitched && env.event.session.id === tui.activeSessionId) {
-    actions.resyncActiveSession('This is another branch of the chat now');
+    actions.resyncActiveSession(otherMessagesText(env.event.isShortened));
   }
 
   if (env.event.type === 'session.deleted') {

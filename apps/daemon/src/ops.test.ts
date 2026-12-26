@@ -7,7 +7,8 @@ import { GoodVibesClient, applyEnvelope, createInitialClientState } from '@goodv
 import { WEBSOCKET_CHUNK_CHARS, type EventEnvelope } from '@goodvibes/contracts';
 import { describeSummary, type CompactableMessage } from '@goodvibes/driver-native';
 import { BootRollbackCoordinator, BootRollbackTriggeredError, decideCrashLoopRollback, writePreviousVersionSidecar } from './boot-rollback.ts';
-import { addSummary, packLeft } from './conversation-summary.ts';
+import { addSummary } from './conversation-summary.ts';
+import { packPiece } from './left-chat.ts';
 import { compareVersions, DaemonAutoUpdater } from './auto-updater.ts';
 import { startDaemon } from './server.ts';
 
@@ -665,7 +666,7 @@ describe('Daemon boot-rollback, auto-updater, SSE fallback & chunked WS E2E', ()
           tokensBeforeEstimate: 500,
           tokensAfterEstimate: 100,
         }, before);
-        addSummary(daemon.sink, snap, packLeft({ model: before }));
+        addSummary(daemon.sink, snap, [packPiece({ model: before })]);
         let sawSessionUpdated = false;
         wsClient.subscribeEvents((env) => {
           if (env.event.type === 'session.updated' && env.event.session.id === sess.id) {

@@ -1,11 +1,12 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'bun:test';
 import { z } from 'zod';
-import { defineModule, type EventEnvelope, type ModuleContext, type RpcMethodRegistration } from '@goodvibes/contracts';
+import { defineModule, type EventEnvelope, type ModuleContext, type RpcMethodRegistration, type ShellSnapshot } from '@goodvibes/contracts';
 import { EventSink, SessionEngine } from '@goodvibes/kernel';
 import { PolicyGate } from '@goodvibes/policy';
+import type { ExportRedactionContext } from '@goodvibes/redaction';
 import {
   buildFleetReadFilterForPrincipal,
   createDaemonAuthManager,
@@ -13,9 +14,11 @@ import {
   PEER_DENIED_EVENT_DOMAINS,
   reclampAllSessionCeilingsForLiveGlobal,
   reclampSessionCeilingForLiveGlobal,
+  registerPrincipalRedactionProvider,
   requestPrincipalStorage,
   RESTRICTED_DEVICE_DENIED_EVENT_DOMAINS,
   sanitizeEventEnvelopeForPrincipal,
+  sanitizeSnapshotForPrincipal,
   writeSessionCeiling,
   type AuthPrincipal,
 } from './auth-principals.ts';
@@ -108,6 +111,43 @@ describe('auth-principals workspace containment, relay sweep, and event sanitiza
     } finally {
       sink.close();
       rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
+
+  test('a connection without full rights works in the folder it was shown, and never in another of the same name', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'gv-shown-'));
+    const [mine, other, tree] = [join(base, 'alice', 'work', 'api'), join(base, 'alice', 'old', 'api'), join(base, 'alice', 'trees', 'fix')];
+    for (const folder of [mine, other, tree]) mkdirSync(folder, { recursive: true });
+    const sink = new EventSink(':memory:');
+    try {
+      const engine = new SessionEngine(sink, new PolicyGate());
+      const project = engine.upsertProject({ name: 'Api', path: mine });
+      const twin = engine.upsertProject({ name: 'Old Api', path: other });
+      engine.createSession({ projectId: project.id, title: 'In a worktree', worktreePath: tree });
+      engine.createSession({ projectId: twin.id, title: 'Not for the sign-in', worktreePath: join(base, 'alice', 'trees') });
+      const snapshot: ShellSnapshot = {
+        cursor: 0, permissionMode: 'plan', autonomyLevel: 'off', defaultDriver: 'native', providerDrivers: {},
+        projects: sink.listProjects(), sessions: sink.listSessions(), approvals: [], fleet: [], previews: [], drivers: [],
+      };
+      const { assertContainedInRegisteredProject } = createWorkspaceContainmentTools(sink);
+      const nameless = (): ExportRedactionContext => ({ userName: 'alice', homeDirectory: join(base, 'alice') });
+      const signIn: AuthPrincipal = { kind: 'user', userId: 'u1', role: 'editor', workspaceIds: [project.id] };
+      const phone: AuthPrincipal = { kind: 'device', deviceId: 'dev_phone', scopes: ['session:read', 'session:write'] };
+      for (const principal of [signIn, phone]) {
+        registerPrincipalRedactionProvider(principal, nameless);
+        const shown = await sanitizeSnapshotForPrincipal(snapshot, principal);
+        expect(JSON.stringify(shown)).not.toContain('alice');
+        const inUse = (folder: string | undefined): string => requestPrincipalStorage.run(principal, () => assertContainedInRegisteredProject(folder ?? ''));
+        expect(inUse(shown.projects.find(({ id }) => id === project.id)?.path)).toBe(realpathSync(mine));
+        expect(inUse(shown.sessions.find(({ projectId }) => projectId === project.id)?.worktreePath)).toBe(realpathSync(tree));
+      }
+      const asSignIn = (folder: string) => (): string => requestPrincipalStorage.run(signIn, () => assertContainedInRegisteredProject(folder));
+      for (const folder of [`[workspace]/${twin.id}/api`, '[workspace]/api', other, `[workspace]/${project.id}/api/../../old/api`]) {
+        expect(asSignIn(folder)).toThrow('Forbidden');
+      }
+    } finally {
+      sink.close();
+      rmSync(base, { recursive: true, force: true });
     }
   });
 

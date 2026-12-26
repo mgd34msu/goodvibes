@@ -9,6 +9,7 @@ import {
   type RelayTunnelConnection,
   type RelayTunnelDialer,
 } from './relay-client.ts';
+import { whyNotOverRelay } from './host-address.ts';
 import { PairingRefusedError, refusedCode, refusedRelayText } from './pairing-refused.ts';
 import { RELAY_CODE_HEADER } from '@goodvibes/relay-protocol';
 
@@ -117,10 +118,15 @@ export async function redeemPairingCodeOverRelay(
     tunnel?.close('pairing-timeout');
   }, timeoutMs);
 
+  const overRelay = <T>(work: Promise<T>): Promise<T> => work.catch((err: unknown) => {
+    if (opts.signal?.aborted) throw err;
+    const why = whyNotOverRelay(err instanceof Error ? err.message : String(err));
+    throw new Error(`The other computer can't be reached over the relay: ${why}.`, { cause: err });
+  });
   let succeeded = false;
   try {
     const dialer = opts.dialer ?? relayDialer;
-    tunnel = await dialer.dial(
+    tunnel = await overRelay(dialer.dial(
       {
         relayUrl: parsedPairing.relayUrl,
         rendezvousId: parsedPairing.rendezvousId,
@@ -134,7 +140,7 @@ export async function redeemPairingCodeOverRelay(
         socketFactory: opts.socketFactory,
       },
       abortCtrl.signal,
-    );
+    ));
 
     if (abortCtrl.signal.aborted) {
       throw new Error(timedOut ? notAnswered : 'Relayed pairing redemption aborted');
@@ -157,12 +163,12 @@ export async function redeemPairingCodeOverRelay(
       }),
     );
 
-    const resp = await tunnel.request({
+    const resp = await overRelay(tunnel.request({
       method: 'POST',
       path: '/api/pair/redeem',
       headers,
       body: bodyBytes,
-    });
+    }));
 
     const rawText = resp.body.byteLength > 0 ? new TextDecoder().decode(resp.body) : '';
     let parsedJson: unknown = null;

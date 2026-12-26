@@ -919,6 +919,17 @@ const CORE_V22_CHAT_SUMMARIES_DDL = `
   );
 `;
 
+/** Plugins can keep large values. Such a one is stored in pieces, and its row only says which. */
+const CORE_V23_LARGE_PLUGIN_VALUES_DDL = `
+  CREATE TABLE IF NOT EXISTS plugin_kv_pieces (
+    value_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    body BLOB NOT NULL,
+    PRIMARY KEY (value_id, seq)
+  );
+  CREATE INDEX IF NOT EXISTS idx_plugin_kv_storage_value ON plugin_kv_storage(value_id) WHERE value_id IS NOT NULL;
+`;
+
 /** What the model of GoodVibes' own agent was given (zstd-compressed JSON), and the messages left out of it. */
 const CORE_V13_MODEL_CONVERSATION_DDL = `
   CREATE TABLE IF NOT EXISTS conversation_parts (
@@ -1118,6 +1129,24 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_chat_summaries',
     checksumSource: CORE_V22_CHAT_SUMMARIES_DDL,
     up: (db) => runStatements(db, CORE_V22_CHAT_SUMMARIES_DDL),
+  },
+  {
+    version: 23,
+    name: 'core_v4_large_plugin_values',
+    checksumSource: `-- additive:plugin_kv_storage(value_id)\n${CORE_V23_LARGE_PLUGIN_VALUES_DDL}`,
+    up(db) {
+      ensureColumn(db, 'plugin_kv_storage', 'value_id', 'INTEGER');
+      runStatements(db, CORE_V23_LARGE_PLUGIN_VALUES_DDL);
+    },
+  },
+  {
+    version: 24,
+    name: 'core_v4_pinned_and_archived',
+    checksumSource: '-- additive:sessions(pinned,archived)',
+    up(db) {
+      ensureColumn(db, 'sessions', 'pinned', 'INTEGER');
+      ensureColumn(db, 'sessions', 'archived', 'INTEGER');
+    },
   },
 ];
 

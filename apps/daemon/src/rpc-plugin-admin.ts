@@ -656,7 +656,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         trustStore,
       });
       if (removed && (effectiveKind === undefined || effectiveKind === 'plugin')) {
-        pluginHost.clearPluginStorage(targetId);
+        await pluginHost.clearPluginStorage(targetId);
       }
       // A plugin that is installed again starts without them, also while they are still being deleted.
       if (removed && effectiveKind !== undefined) void removePluginFolders(daemon.dataDir, effectiveKind, targetId).catch(() => {});

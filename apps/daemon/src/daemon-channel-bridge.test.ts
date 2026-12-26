@@ -500,7 +500,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       while (!pred()) await new Promise<void>((resolve) => setImmediate(resolve));
     };
 
-    const origProtoDispatch = RemoteAccessService.prototype.dispatchPush;
+    const originalNotify = RemoteAccessService.prototype.notify;
     try {
       const proj = daemon.engine.upsertProject({ name: 'Push Repo', path: projDir });
 
@@ -523,10 +523,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
       const writeOnlyDevId = await pairDevice('WriteOnly Kiosk', ['session:write']);
 
       const pushed: Array<{ deviceId: string; title: string; body: string; data?: Readonly<Record<string, unknown>> | undefined }> = [];
-      RemoteAccessService.prototype.dispatchPush = async function (input) {
-        pushed.push({ deviceId: input.deviceId, title: input.title, body: input.body, data: input.data });
-        return { sent: 1 };
-      } as RemoteAccessService['dispatchPush'];
+      RemoteAccessService.prototype.notify = ({ deviceId, title, body, data }) => pushed.push({ deviceId, title, body, data });
 
       const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Failed Push Session' });
       daemon.sink.commit([{
@@ -557,7 +554,7 @@ describe('daemon-channel-bridge workstream 3: project targeting, session reuse, 
         });
       }
     } finally {
-      RemoteAccessService.prototype.dispatchPush = origProtoDispatch;
+      RemoteAccessService.prototype.notify = originalNotify;
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
     }

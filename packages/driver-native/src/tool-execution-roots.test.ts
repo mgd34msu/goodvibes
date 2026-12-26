@@ -23,29 +23,17 @@ afterEach(() => {
 
 function openAiToolCallReply(calls: ReadonlyArray<{ id: string; name: string; args: Record<string, unknown> }>): Response {
   return Response.json({
-    id: 'chatcmpl_tc',
-    choices: [{
-      index: 0,
-      message: {
-        role: 'assistant',
-        content: '',
-        tool_calls: calls.map((c) => ({
-          id: c.id,
-          type: 'function',
-          function: { name: c.name, arguments: JSON.stringify(c.args) },
-        })),
-      },
-      finish_reason: 'tool_calls',
-    }],
-    usage: { prompt_tokens: 10, completion_tokens: 5 },
+    status: 'completed',
+    output: calls.map((c) => ({ type: 'function_call', call_id: c.id, name: c.name, arguments: JSON.stringify(c.args) })),
+    usage: { input_tokens: 10, output_tokens: 5 },
   });
 }
 
 function openAiTextReply(text: string): Response {
   return Response.json({
-    id: 'chatcmpl_txt',
-    choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
-    usage: { prompt_tokens: 10, completion_tokens: 5 },
+    status: 'completed',
+    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] }],
+    usage: { input_tokens: 10, output_tokens: 5 },
   });
 }
 

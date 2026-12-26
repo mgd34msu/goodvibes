@@ -470,7 +470,7 @@ describe('apps/web/public/sw.js service line & push parity', () => {
     expect(note.options['renotify']).toBe(true);
     expect(note.options['requireInteraction']).toBe(true);
     expect(note.options['actions']).toEqual([
-      { action: 'approve', title: 'Allow' },
+      { action: 'look', title: 'Look at It' },
       { action: 'deny', title: 'Deny' },
     ]);
   });

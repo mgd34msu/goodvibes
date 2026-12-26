@@ -59,9 +59,9 @@ export function sessionOrDefaultModel(
 const MAX_TITLE_LENGTH = 50;
 
 /** What a program calls the conversation: the session's name, or how it begins while it has none. */
-export function conversationTitle(title: string, transcript: readonly MessageRecord[]): string | undefined {
+export function conversationTitle(title: string, transcript: () => readonly MessageRecord[]): string | undefined {
   if (title !== UNNAMED_SESSION) return title;
-  const asked = transcript.find((message) => message.role === 'user');
+  const asked = transcript().find((message) => message.role === 'user');
   const first = asked && shownMessage(asked).replace(/\s+/g, ' ').trim();
   if (!first) return undefined;
   const characters = [...first];

@@ -3,10 +3,6 @@ export { chatsInOrder, type ChatSearch, type FoundText, type FoundTexts } from '
 export {
   buildFts5MatchQuery,
   EventSink,
-  MAX_PLUGIN_KV_KEY_CHARS,
-  MAX_PLUGIN_KV_KEYS_PER_PLUGIN,
-  MAX_PLUGIN_KV_TOTAL_BYTES_PER_PLUGIN,
-  MAX_PLUGIN_KV_VALUE_BYTES,
   type EventSinkDiagnostics,
   type EventSinkOptions,
   type EventSubscriber,
@@ -19,7 +15,6 @@ export {
   type CutOffTurn,
   type OutboxRow,
   type TurnContinuation,
-  type PluginKvStore,
   type QueuedMessageWithAttachments,
   type ReadEventsSinceResult,
   type SearchSessionsAndMessagesResult,
@@ -39,24 +34,31 @@ export { type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 export { ChangeNotice } from './change-notice.ts';
 export { EventFeed, type EventReader } from './event-feed.ts';
 export { GO_ON_AFTER_PAUSE } from './paused-turns.ts';
+export { type PluginValue, type PluginValueStore, type TakeRoom } from './plugin-values.ts';
 export { importedHome, onceAfterImport, type ImportedHome } from './imported-home.ts';
 export { addChatSummary, dropChatSummaries, listChatSummaries, readSummaryPieces, type ChatSummary } from './chat-summaries.ts';
+export { deleteAside, type ChatChanges, type MessagePlace, type MessagesChange } from './chat-changes.ts';
 export {
   addModelMessages,
-  besideThatGoes,
-  besideTogether,
   changeModelMessages,
-  copyModelConversation,
   dropSummaries,
+  keysOfTurns,
   listContextEdits,
   listModelMessageParts,
-  putBackBesideMessages,
-  readKeptBesideMessages,
+  ofChatThatGoes,
+  ofChatTogether,
+  putBackTurns,
+  readKeptModelMessages,
+  readKeptOfChat,
+  readKeptToolOutput,
   readModelMessages,
   setContextEdits,
+  setKeptOfChat,
   withMessageIds,
   type KeptBesideMessages,
   type KeptContextEdit,
+  type KeptOfChat,
+  type KeptOfTurns,
   type ModelMessage,
   type ModelMessagesPart,
 } from './model-conversation.ts';

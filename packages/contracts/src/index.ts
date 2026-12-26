@@ -248,8 +248,11 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('project.deleted'), projectId: z.string() }),
   /** `agent` when a reply of the parent session started it; forks and branches have a parent too. */
   z.object({ type: z.literal('session.created'), session: SessionRecordSchema, agent: z.boolean().optional() }),
-  /** `branchSwitched` when other messages of its tree are shown from now on. */
-  z.object({ type: z.literal('session.updated'), session: SessionRecordSchema, branchSwitched: z.literal(true).optional() }),
+  /**
+   * `branchSwitched` when other messages are shown from now on: those of another branch of its tree, or, with `isShortened`,
+   * the ones that are left after the chat was made shorter, or all of them again.
+   */
+  z.object({ type: z.literal('session.updated'), session: SessionRecordSchema, branchSwitched: z.literal(true).optional(), isShortened: z.boolean().optional() }),
   z.object({ type: z.literal('session.deleted'), sessionId: z.string() }),
   z.object({
     type: z.literal('session.rewound'),
@@ -457,12 +460,20 @@ export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>;
 // Shell Snapshot & WebSocket Wire Frames
 // ---------------------------------------------------------------------------
 
+/**
+ * What a connection may do that may not do everything: use the chats, or as an admin of some projects also answer for the
+ * agents there, change their files and stop them. The apps show nothing else to it.
+ */
+export const LimitedRightsSchema = z.enum(['chats', 'projects']);
+export type LimitedRights = z.infer<typeof LimitedRightsSchema>;
+
 export const ShellSnapshotSchema = z.object({
   cursor: z.number().int().nonnegative(),
   /** Tells this service from another one that has the same chats, such as one made of its backup. */
   serviceId: z.string().optional(),
   /** What the computer it runs on is called. Who opened a share link doesn't get it. */
   computerName: z.string().optional(),
+  rights: LimitedRightsSchema.optional(),
   permissionMode: PermissionModeSchema,
   autonomyLevel: AutonomyLevelSchema.optional(),
   defaultDriver: DriverIdSchema,

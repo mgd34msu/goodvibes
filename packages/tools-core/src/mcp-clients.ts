@@ -1106,8 +1106,10 @@ export class McpStdioPluginClient extends McpClientBase {
     };
     let release: (() => readonly string[]) | undefined;
     let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
+    const { id, mark } = markForProgram();
     try {
       const wrapped = wrapContainedCommand([bin, ...args], {
+        id,
         cwd,
         isCheckedCwd: true,
         useBubblewrap: this.config.useBubblewrap ?? true,
@@ -1123,7 +1125,6 @@ export class McpStdioPluginClient extends McpClientBase {
       if (sandboxedWithBwrap) removeTmpDir();
       else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
       const tmp = sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
-      const { id, mark } = markForProgram();
       const env = { ...buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }), ...mark };
       const startedAt = Date.now();
       this.hasRunOut = watchMemory();
@@ -1147,7 +1148,10 @@ export class McpStdioPluginClient extends McpClientBase {
         if (told) return told.then(closeInput);
         closeInput();
         const left = await endWholeProgram(
-          { id, pid, processesAbove, startedAt, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
+          {
+            id, pid, processesAbove, startedAt, exited, isAllSignalled: sandboxedWithBwrap,
+            signal: (signal) => signalCommand({ proc, sandboxedWithBwrap, processesAbove, mark }, signal),
+          },
           STOP_GRACE_MS,
         );
         if (left) this.config.onLeft?.(left);

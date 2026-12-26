@@ -26,6 +26,8 @@ export interface PurchaseScreen extends Pages<PurchasePage, PurchaseVisit> {
 type View = PagesView<PurchaseVisit>;
 
 class PurchaseVisit extends PagesVisit<PurchasePage, PurchaseVisit, PurchaseScreen> {
+  readonly name = 'Purchases';
+
   constructor(tui: TuiSessionState, private readonly actions: Actions, screen: PurchaseScreen) {
     super(tui, actions.renderNow, screen);
   }

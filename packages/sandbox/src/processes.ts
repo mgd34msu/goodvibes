@@ -5,6 +5,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
 import { lockLimitsOf, NO_LIMIT, numberOf } from './lock-limit.ts';
+import { familiesOf, isFamilyKnown } from './mac-families.ts';
 import { childrenOnMac, sessionOnMac } from './mac-processes.ts';
 import { HELPER } from './mount-helper.ts';
 import { openFileIn, openFileOf } from './open-file.ts';
@@ -154,11 +155,11 @@ export async function readProcesses(): Promise<SeenProcess[]> {
 }
 
 /**
- * The programs of this user that nobody can say who started: macOS hides the variables of its own programs, such as
- * `sleep`, and their parent is gone. `variables` is their command line.
+ * The programs of this user of which nobody can say whether the one with this id has started them: macOS hides the variables
+ * of its own programs, such as `sleep`, and their parent is gone. `variables` is their command line.
  */
-export async function readUntold(startedSince: number): Promise<SeenProcess[]> {
-  if (process.platform !== 'darwin') return [];
+export async function readUntold(id: string, startedSince: number): Promise<SeenProcess[]> {
+  if (process.platform !== 'darwin' || isFamilyKnown(id)) return [];
   const [shown, bare] = await Promise.all([readMac(undefined), readMac(undefined, false)]);
   const commands = new Map(bare.map(({ pid, variables }) => [pid, variables]));
   return shown.filter(({ pid, parentPid, startedAt, variables }) =>
@@ -168,7 +169,7 @@ export async function readUntold(startedSince: number): Promise<SeenProcess[]> {
     && !/^\/(?:System|Library|usr\/libexec|usr\/sbin)\//.test(variables));
 }
 
-/** By the id of a program, who carries its number or has its file open. */
+/** By the id of a program, who carries its number or has its file open. On macOS, all that is known to be its own. */
 type Holders = ReadonlyMap<string, ReadonlySet<number>>;
 
 /** On macOS, who has these empty files of this user open, by the file itself and not only by its name. */
@@ -205,7 +206,9 @@ export async function readWithHolders(ids: readonly string[]): Promise<SeenWithH
   if (ids.length === 0) return { seen: await readProcesses(), holders: new Map() };
   if (process.platform === 'darwin') {
     const [seen, holders] = await Promise.all([readProcesses(), holdersOnMac(ids).catch((): Holders => new Map())]);
-    return { seen, holders };
+    const known = (id: string): number[] =>
+      seen.filter((one) => holders.get(id)?.has(one.pid) || hasVariable(one, 'GOODVIBES_\\w+_ID', id)).map(({ pid }) => pid);
+    return { seen, holders: familiesOf(ids, seen, known) };
   }
   const seen = await readProcesses();
   const holders = new Map(ids.map((id) => [id, new Set<number>()]));
@@ -253,7 +256,10 @@ export async function argumentsOf({ pid, variables }: SeenProcess): Promise<read
  * can have such arguments, so what may end is decided by where a process stands.
  */
 export const saysItHelps = (args: readonly string[]): boolean =>
-  args.slice(1, 6).some((one) => one.includes(`# ${HELPER}`) || one.includes(`/* ${HELPER}`));
+  args.slice(1, 6).some((one) => one.includes(`# ${HELPER}`)) || helpsInBun(args);
+
+/** Whether that helper is one in JavaScript. */
+export const helpsInBun = (args: readonly string[]): boolean => args.slice(1, 6).some((one) => one.includes(`/* ${HELPER}`));
 
 /** Signals each of them that is still the one that was seen. */
 export async function signalProcesses(processes: readonly SeenProcess[], signal: NodeJS.Signals): Promise<void> {

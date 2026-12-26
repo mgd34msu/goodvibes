@@ -47,7 +47,7 @@ import { unrefTimer, type LentDevice } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
 import { askFirst, copyText, headed } from './page-parts.ts';
-import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { PagesScreen, type ChangeKind, type View as PagesView } from './pages.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type Page =
@@ -59,7 +59,6 @@ type Page =
   | { readonly at: 'endCode'; readonly code: RelayCode }
   | { readonly at: 'removePasskey'; readonly passkey: Passkey }
   | { readonly at: 'key' | 'newKey' | 'endKey'; readonly key: AccessKey };
-type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 

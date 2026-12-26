@@ -48,6 +48,7 @@ import {
   authorizePrincipalRpc,
   buildDefaultExportRedactionContext,
   buildFleetReadFilterForPrincipal,
+  folderMeant,
   getPrincipalAllowedSessionIds,
   getPrincipalRedactionContext,
   isAdminPrincipal,
@@ -79,6 +80,7 @@ import {
   toPrincipalIdempotencyScope,
   toPrincipalKey,
   type AuthPrincipal,
+  type FolderInUse,
   type PrincipalRevocationKind,
   type ResolvedAuthSource,
   type RpcAuthDecision,
@@ -513,6 +515,7 @@ export const PEER_ALLOWED_WRITE_METHODS = new Set([
   'session.delete',
   'session.addFile',
   'turn.send',
+  'turn.resend',
   'turn.cancel',
   'turn.steer',
   'queue.edit',
@@ -682,6 +685,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.tightenCeiling',
   'session.toolOutputs',
   'turn.send',
+  'turn.resend',
   'turn.cancel',
   'turn.steer',
   'queue.edit',
@@ -1498,8 +1502,9 @@ export interface DaemonAuthManager {
     readonly principal?: AuthPrincipal | undefined;
     readonly authSource?: ResolvedAuthSource | undefined;
   }): AuthPrincipal | null;
+  /** `event` may be made for each connection. */
   broadcastCustomEvent(
-    event: Readonly<Record<string, unknown>>,
+    event: Readonly<Record<string, unknown>> | ((principal: AuthPrincipal) => Readonly<Record<string, unknown>>),
     opts?: {
       readonly targetDeviceId?: string | undefined;
       readonly targetPrincipalKey?: string | undefined;
@@ -1933,7 +1938,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
   };
 
   const broadcastCustomEvent = (
-    event: Readonly<Record<string, unknown>>,
+    event: Readonly<Record<string, unknown>> | ((principal: AuthPrincipal) => Readonly<Record<string, unknown>>),
     opts?: {
       readonly targetDeviceId?: string | undefined;
       readonly targetPrincipalKey?: string | undefined;
@@ -1942,13 +1947,10 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
       readonly adminOnly?: boolean | undefined;
     },
   ): number => {
-    const envelope: Readonly<Record<string, unknown>> = {
-      seq: 0,
-      eventId: `live_${randomUUID().slice(0, 12)}`,
-      ts: deps.clockNow(),
-      event,
-    };
-    const matchesRecipient = (principal: AuthPrincipal | undefined): boolean => {
+    const same = { seq: 0, eventId: `live_${randomUUID().slice(0, 12)}`, ts: deps.clockNow() };
+    const envelopeFor = (principal: AuthPrincipal): Readonly<Record<string, unknown>> =>
+      ({ ...same, event: typeof event === 'function' ? event(principal) : event });
+    const matchesRecipient = (principal: AuthPrincipal | undefined): principal is AuthPrincipal => {
       if (!principal) return false;
       if (!opts?.allowGuest && principal.kind === 'guest') return false;
       if (principal.kind !== 'guest' && isSessionScopedPrincipal(principal)) return false;
@@ -1973,7 +1975,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
           ? wsClient.revalidatePrincipal() ?? undefined
           : wsClient.getPrincipal();
         if (!matchesRecipient(livePrincipal)) continue;
-        if (wsClient.sendCustomEvent(envelope)) delivered += 1;
+        if (wsClient.sendCustomEvent(envelopeFor(livePrincipal))) delivered += 1;
       } catch {
         // Ignore broken client delivery
       }
@@ -1985,7 +1987,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
           ? sseClient.revalidatePrincipal() ?? undefined
           : sseClient.principal;
         if (!matchesRecipient(livePrincipal)) continue;
-        if (sseClient.sendCustomEvent(envelope)) delivered += 1;
+        if (sseClient.sendCustomEvent(envelopeFor(livePrincipal))) delivered += 1;
       } catch {
         // Ignore broken SSE client delivery
       }
@@ -2493,21 +2495,33 @@ export interface WorkspaceContainmentTools {
 }
 
 export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceContainmentTools {
-  const assertContainedInRegisteredProject = (rawPath: string, label = 'workspace'): string => {
-    const root = validateWorkspaceInUse(rawPath);
-    const caller = requestPrincipalStorage.getStore();
-    if (isRestrictedDevicePrincipal(caller) || (caller?.kind === 'user' && caller.workspaceIds !== undefined)) {
-      for (const proj of sink.listProjects()) {
-        if (!isPrincipalAllowedProject(caller, proj.id)) continue;
-        try {
-          return assertWithinWorkspace(proj.path, root);
-        } catch {
-          // Try next registered project
-        }
+  const worktreesOfChats = (caller: AuthPrincipal): FolderInUse[] =>
+    sink.db.query<{ id: string; projectId: string; path: string }, []>(
+      'SELECT id, project_id AS projectId, worktree_path AS path FROM sessions WHERE worktree_path IS NOT NULL',
+    ).all().filter((chat) => isPrincipalAllowedSession(caller, chat));
+
+  /** Where a folder is that lies in one of these, or undefined. It may be given as it was shown to the caller. */
+  const findInside = (caller: AuthPrincipal, given: string, folders: readonly FolderInUse[]): string | undefined => {
+    const root = validateWorkspaceInUse(folderMeant(caller, given, folders) ?? given);
+    for (const { path } of folders) {
+      try {
+        return assertWithinWorkspace(path, root);
+      } catch {
+        // It may lie in the next one
       }
-      throw new Error(`Forbidden: ${label} path must be contained within a registered project workspace`);
     }
-    return root;
+    return undefined;
+  };
+
+  const assertContainedInRegisteredProject = (rawPath: string, label = 'workspace'): string => {
+    const caller = requestPrincipalStorage.getStore();
+    if (caller && (isRestrictedDevicePrincipal(caller) || (caller.kind === 'user' && caller.workspaceIds !== undefined))) {
+      const inside = findInside(caller, rawPath, sink.listProjects().filter(({ id }) => isPrincipalAllowedProject(caller, id)))
+        ?? findInside(caller, rawPath, worktreesOfChats(caller));
+      if (inside === undefined) throw new Error(`Forbidden: ${label} path must be contained within a registered project workspace`);
+      return inside;
+    }
+    return validateWorkspaceInUse(rawPath);
   };
 
   const assertNonAdminSubpathContained = (

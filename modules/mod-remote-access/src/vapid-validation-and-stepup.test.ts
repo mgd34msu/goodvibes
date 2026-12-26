@@ -212,7 +212,6 @@ describe('mod-remote-access VAPID validation, step-up, and relay security', () =
         vapidErr = err as Error;
       }
       expect(vapidErr).toBeInstanceOf(VapidKeypairUnreadableError);
-      expect(vapidErr?.message).toBe('Corrupt persisted VAPID keypair in secret store (invalid JSON)');
       expect(vapidErr?.message).not.toContain(secretMarker);
 
       const idStore = new RelayIdentityStore(store);

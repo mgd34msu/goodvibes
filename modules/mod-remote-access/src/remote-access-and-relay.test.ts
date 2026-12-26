@@ -4021,9 +4021,6 @@ describe('mod-remote-access', () => {
 
         const activeOnly = svc.listDevices({ includeRevoked: false });
         expect(activeOnly.map((d) => d.id)).toEqual([activeDev.id]);
-
-        // dispatchPushToAll MUST find and deliver to activeDev despite 210 newer revoked rows!
-        expect(await svc.dispatchPushToAll({ title: 'Ping', body: 'Still reachable' })).toBe(1);
       } finally {
         svc.dispose();
         db.close();

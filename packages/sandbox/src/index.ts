@@ -58,9 +58,20 @@ export { terminalLine, type TerminalLine } from './terminal-line.ts';
 export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './exchange-paths.ts';
+export { writeOut } from './write-out.ts';
 export { freeSpaceIn, freeText, isDiskFull, liesInMemory, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
-export { fillMessageIndex, giveMessageIndexUp, keepMessageIndex, renewMessageIndex, UNINDEXED_ROWS } from './message-index.ts';
+export {
+  fillMessageIndex,
+  giveMessageIndexUp,
+  keepMessageIndex,
+  leaveOutOfIndex,
+  leftOutOfIndex,
+  NO_CHAT,
+  renewMessageIndex,
+  takeIntoIndex,
+  UNINDEXED_ROWS,
+} from './message-index.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,
@@ -220,6 +231,7 @@ export { unsentTo } from './connection-checks.ts';
 export { computingTime } from './computing-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
+export { pinnedHttp2Request } from './http2-request.ts';
 export { isRefused } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export { mayHaveArrived, requestFromService, requestsToOther, whyServiceFailed } from './service-request.ts';

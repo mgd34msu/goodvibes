@@ -13,6 +13,8 @@ export interface FailedReply {
   readonly isOfProgram: boolean;
   /** The message it answers is one of the person's. */
   readonly canRetry: boolean;
+  /** This connection may not sign in or change settings. */
+  readonly isLimited: boolean;
   /** The key that goes to these rows. */
   readonly key: string;
 }
@@ -20,11 +22,15 @@ export interface FailedReply {
 /** Below the text of the reason. */
 const INDENT = ' '.repeat(7);
 
-function waysOn({ reason, isOfProgram, canRetry }: FailedReply): ReadonlyArray<readonly [way: WayOn, label: string]> {
+function waysOn({ reason, isOfProgram, canRetry, isLimited }: FailedReply): ReadonlyArray<readonly [way: WayOn, label: string]> {
   const failure = classifyTurnFailure(reason);
-  return [
+  const inTheChat = [
     ...(failure.canRetry && canRetry ? [['retry', 'Try again'] as const] : []),
     ...(failure.canSwitchModel ? [['model', 'Choose another model'] as const] : []),
+  ];
+  if (isLimited) return inTheChat;
+  return [
+    ...inTheChat,
     ...(failure.canSignIn ? [['sign-in', isOfProgram ? 'Sign in' : 'Sign in or enter a key'] as const] : []),
     ...(failure.settings === 'connection' ? [['connection', 'Open the connection\'s settings'] as const] : []),
     ...(failure.settings === 'permissions' ? [['permissions', 'Open the permission settings'] as const] : []),

@@ -35,7 +35,7 @@ const NEW_CHANNEL: ResourceInspectorItem = {
 
 /** The last row of the other lists. Skills and workflows are not made here. */
 function newEntryRow(wm: InspectorModal): ResourceInspectorItem[] {
-  const entry = NEW_ENTRIES[wm.resourceKind];
+  const entry = wm.isOnlyShown ? undefined : NEW_ENTRIES[wm.resourceKind];
   return entry ? [{ id: 'new', isNew: true, label: entry.row, detailLines: [entry.about] }] : [];
 }
 

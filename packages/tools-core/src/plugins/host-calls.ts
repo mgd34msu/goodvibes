@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { unrefTimer } from '@goodvibes/contracts';
-import { LIMITED_PLUGIN_MEMORY_BYTES, MAX_PLUGIN_EVENTS_AT_ONCE } from './validators.ts';
+import { LIMITED_PLUGIN_MEMORY_BYTES, MAX_PLUGIN_EVENTS_AT_ONCE, tooLargeForPlugin, type TakeRoom } from './validators.ts';
 
 /**
  * The bytes that are on their way from a plugin or to it. They have to fit into its memory together, so no more of them is
@@ -8,7 +8,7 @@ import { LIMITED_PLUGIN_MEMORY_BYTES, MAX_PLUGIN_EVENTS_AT_ONCE } from './valida
  */
 export class UnderWay {
   /** `counter` can be shared with the plugin's thread. */
-  constructor(private readonly counter = new Int32Array(1)) {}
+  constructor(private readonly counter: Int32Array = new Int32Array(1)) {}
 
   /** False when there is no room for them. */
   take(bytes: number): boolean {
@@ -20,6 +20,19 @@ export class UnderWay {
 
   giveBack(bytes: number): void {
     Atomics.sub(this.counter, 0, bytes);
+  }
+}
+
+/** Reads something for a plugin whose size only shows then. It counts as under way until it is read. */
+export async function readIntoRoom<T>(underWay: UnderWay, what: string, read: (takeRoom: TakeRoom) => Promise<T> | T): Promise<T> {
+  let taken = 0;
+  try {
+    return await read((bytes) => {
+      if (!underWay.take(bytes)) throw tooLargeForPlugin(what);
+      taken += bytes;
+    });
+  } finally {
+    underWay.giveBack(taken);
   }
 }
 

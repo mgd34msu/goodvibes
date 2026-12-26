@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { unrefTimer, type LentDevice } from '@goodvibes/contracts';
 import type { EventSink } from '@goodvibes/kernel';
 import type { DaemonLiveServices, PhoneCommandResultRecord } from './daemon-context.ts';
+import type { NoticeAbout } from './device-notices.ts';
 import { answerCutOffCalls } from './model-conversation.ts';
 import { NO_END, NO_PHONE_ANSWER, type PhoneCommandStore, type StoredPhoneCommand } from './phone-command-store.ts';
 
@@ -70,13 +71,15 @@ export class DeviceRequests {
       expiresAtMs: lastsMs === undefined ? NO_END : issuedAtMs + lastsMs,
       sessionId,
     });
-    void this.live.remoteAccessService?.dispatchPush({
+    this.live.remoteAccessService?.notify({
       deviceId,
+      about: `request:${request.commandId}` satisfies NoticeAbout,
+      scopes: [],
       title: 'The agent asks this device for something',
       body: 'Open GoodVibes to answer it.',
       // A push holds less than 4 KB. GoodVibes gets the request itself once it is open there.
       data: { kind: 'phone.command', commandId: request.commandId, deviceId },
-    }).catch(() => {});
+    });
     this.tell(deviceId, { type: 'phone.command', ...requestForDevice(request) });
     return request;
   }

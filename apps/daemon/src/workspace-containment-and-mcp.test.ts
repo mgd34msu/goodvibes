@@ -187,12 +187,13 @@ describe('regressions', () => {
       });
       expect(okStage.ok).toBe(true);
 
-      const okProof = await callRpc<{ verified: boolean }>(daemon.url, nonAdminToken, 'contracts.verifyExecutionProof', {
+      const deniedProof = await callRpc(daemon.url, nonAdminToken, 'contracts.verifyExecutionProof', {
         contractId,
         workspaceRoot: registeredRepo,
         touchedPaths: ['tracked.txt'],
       });
-      expect(okProof.ok).toBe(true);
+      expect(deniedProof.ok).toBe(false);
+      expect(deniedProof.message ?? '').toMatch(/lacks "admin" scope/i);
 
       // Area 6 R35 P1-3: hooks.dispatch now requires admin scope (non-admin device refused even inside workspace)
       const deniedHook = await callRpc(daemon.url, nonAdminToken, 'hooks.dispatch', {
@@ -617,7 +618,7 @@ describe('regressions', () => {
         sessionId: channelSessionId,
       });
       expect(blockedNote.ok).toBe(false);
-      expect(blockedNote.message ?? '').toMatch(/refused owner profile write/i);
+      expect(blockedNote.message ?? '').toMatch(/led by messages from a channel/);
 
       const blockFor = async (from: { readonly sessionId?: string }): Promise<string> =>
         (await callRpc<{ block: string }>(daemon.url, daemon.token, 'owner.contextBlock', {

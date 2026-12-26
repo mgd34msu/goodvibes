@@ -8,7 +8,7 @@ import { statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import {
   boundToolOutput,
-  endRunsInCopy,
+  endedInCopy,
   firstChars,
   MAX_SESSION_NOTE_CHARS,
   RefusedError,
@@ -76,8 +76,8 @@ export interface ChatArrivals {
 }
 
 /** Parts that arrived, naming only sessions that arrived with them: any other id could be one of this host's own. */
-function linkParts(parts: readonly MessagePart[], sessionIds: ReadonlyMap<string, string>, now: number): MessagePart[] {
-  return endRunsInCopy(parts, now).flatMap((p): MessagePart[] => {
+function linkParts(parts: readonly MessagePart[], sessionIds: ReadonlyMap<string, string>): MessagePart[] {
+  return parts.flatMap((p): MessagePart[] => {
     if (p.kind === 'agent') {
       const sessionId = sessionIds.get(p.sessionId);
       return sessionId ? [{ kind: 'agent', sessionId }] : [];
@@ -121,11 +121,8 @@ class ArrivingSession {
     return `ho3_${createHash('sha256').update(`${this.id}\n${sentId}`).digest('hex').slice(0, 26)}`;
   }
 
-  message(
-    { id: sentId, role, content, tools, parts, deliveryState, parentId: sentParent, thinking, ...rest }: MessageRecord,
-    sessionIds: ReadonlyMap<string, string>,
-    now: number,
-  ): MessageRecord {
+  message(sent: MessageRecord, sessionIds: ReadonlyMap<string, string>, now: number): MessageRecord {
+    const { id: sentId, role, content, tools, parts, deliveryState, parentId: sentParent, thinking, ...rest } = { ...sent, ...endedInCopy(sent, now) };
     const id = this.messageId(sentId);
     this.messageIds.set(sentId, id);
     for (const file of rest.attachments ?? []) {
@@ -141,19 +138,19 @@ class ArrivingSession {
       role: role === 'assistant' ? 'assistant' : 'user',
       content: role === 'system' ? `[Transferred system note] ${content}` : content,
       ...(thinking ? { thinking } : {}),
-      deliveryState: deliveryState === 'failed' ? 'failed' : deliveryState === 'cancelled' || deliveryState === 'streaming' ? 'cancelled' : 'sent',
+      deliveryState: deliveryState === 'failed' || deliveryState === 'cancelled' ? deliveryState : 'sent',
       ...(tools ? {
         tools: tools.map(({ output, ...call }) => ({
           ...call,
           ...(output && rest.turnId !== undefined && this.outputs.delete(callKey(rest.turnId, call.callId)) ? { output } : {}),
         })),
       } : {}),
-      ...(role === 'assistant' && parts ? { parts: linkParts(parts, sessionIds, now) } : {}),
+      ...(role === 'assistant' && parts ? { parts: linkParts(parts, sessionIds) } : {}),
     };
   }
 
   record(now: number, attached: SessionRecord['workspaceRoots']): SessionRecord {
-    const { session: { title, driverId, model, options, lastUsage, createdAt, activeLeafId: sentLeaf } } = this.sent;
+    const { session: { title, pinned, archived, driverId, model, options, lastUsage, createdAt, activeLeafId: sentLeaf } } = this.sent;
     const activeLeafId = sentLeaf === undefined ? undefined : this.messageIds.get(sentLeaf);
     const { projectId, worktreePath, branchName } = this.place;
     return {
@@ -161,6 +158,8 @@ class ArrivingSession {
       projectId: projectId!,
       ...(this.parentId ? { parentSessionId: this.parentId } : {}),
       title,
+      ...(pinned ? { pinned } : {}),
+      ...(archived ? { archived } : {}),
       driverId,
       ...(model ? { model } : {}),
       ...(options ? { options } : {}),
@@ -284,8 +283,9 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
       const { at } = folders;
       placeOf = (sentId) => {
         const place = sent.sessions[sentId]?.place;
-        if (!place) throw new Error('The session did not arrive as a whole.');
-        return at(place);
+        const here = place && (at(place) ?? at({ ...place, inside: '' }));
+        if (!here) throw new Error('The session did not arrive as a whole.');
+        return here;
       };
     } else {
       // Nothing says which folders it worked in.
@@ -322,7 +322,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
 
       const checkpoints = sessions.flatMap(({ id: sessionId, sent }) =>
         (head.folders?.sessions[sent.session.id]?.checkpoints ?? []).flatMap(({ place, ...checkpoint }) => {
-          const { repoRoot, projectId, worktreePath } = folders!.at(place);
+          const { repoRoot, projectId, worktreePath } = folders!.at(place) ?? {};
           if (!repoRoot || !worktreePath) return [];
           const id = `cp_${randomUUID().slice(0, 12)}`;
           return [{
@@ -345,17 +345,19 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
         ...(warnings.size > 0 ? { warnings: [...warnings] } : {}),
       };
       const attachedTo = ({ sent }: ArrivingSession): NonNullable<SessionRecord['workspaceRoots']> =>
-        (head.folders?.sessions[sent.session.id]?.attached ?? []).map(({ place, readOnly }) => {
-          const { path, projectId, worktreePath, branchName } = folders!.at(place);
-          return {
+        (head.folders?.sessions[sent.session.id]?.attached ?? []).flatMap(({ place, readOnly }) => {
+          const here = folders!.at(place);
+          if (!here) return [];
+          const { path, projectId, worktreePath, branchName } = here;
+          return [{
             path,
-            role: 'attached',
+            role: 'attached' as const,
             ...(projectId ? { projectId } : {}),
             ...(worktreePath && worktreePath !== path ? { worktreePath } : {}),
             ...(branchName ? { branchName } : {}),
             ...(readOnly !== undefined ? { readOnly } : {}),
             attachedAt: now,
-          };
+          }];
         });
       // From here to the limits of each session nothing else runs in between.
       call?.goesThrough();

@@ -1,8 +1,9 @@
 import { memo, useEffect, useMemo, useState } from 'react';
 import { BookOpen, Brain, ChevronDown, ChevronRight, GitBranch } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { limitedLine, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, ToolActivitySummary } from '@goodvibes/contracts';
 import { reachOfMemory } from '../lib/memory-words.ts';
+import { useRights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 
@@ -267,6 +268,8 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
   const [detailsById, setDetailsById] = useState<Record<string, MemoryDetail>>({});
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const [problem, setProblem] = useState<string>();
+  /** What is in a memory is only for a connection that may do everything. The others see which ones there were. */
+  const rights = useRights();
 
   const provenance = useMemo(
     () =>
@@ -309,7 +312,7 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
 
   // Fetch full memory details when expanded and not yet loaded for the current memoryIdsKey
   useEffect(() => {
-    if (!open || !enabled || !client || !memoryIdsKey || loadedKey === memoryIdsKey) {
+    if (!open || !enabled || !client || !memoryIdsKey || loadedKey === memoryIdsKey || rights) {
       setLoading(false);
       return undefined;
     }
@@ -335,7 +338,7 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
       cancelled = true;
       setLoading(false);
     };
-  }, [open, enabled, client, memoryIdsKey, loadedKey]);
+  }, [open, enabled, client, memoryIdsKey, loadedKey, rights]);
 
   // Honest-absence contract: never render an empty/dead chip when no memories or knowledge nodes were injected/cited
   if (!enabled || provenance.mode === 'empty') return null;
@@ -451,6 +454,7 @@ export const MemoryProvenanceChip = memo(function MemoryProvenanceChip(props: {
       {open && (
         <div className="gv-provenance-popover">
           {problem && <div className="gv-text-danger">{problem}</div>}
+          {rights && memoryIdsKey && <div className="gv-muted">{limitedLine(rights)} What is in the memories stays closed here.</div>}
           {provenance.mode === 'structured' ? (
             <>
               {turnInjection && (

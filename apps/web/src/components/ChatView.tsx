@@ -20,6 +20,7 @@ import {
   approvalDetailLabel,
   approvalKind,
   approvedText,
+  askedElsewhereLine,
   backgroundWorkLine,
   chooseProgramModel,
   createInitialClientState,
@@ -50,7 +51,7 @@ import {
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { NAMED_FILE, sentParts, shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
+import { shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
 import { costText, type Cost } from '@goodvibes/contracts/usage';
@@ -80,7 +81,6 @@ import {
   usePendingApprovals,
   usePendingSecretPrompts,
   usePermissionState,
-  useProjectList,
   useReplyNotes,
   useSessionLastUsage,
   useSessionList,
@@ -93,7 +93,7 @@ import {
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, putInBox, settleSending, useDraft, type DraftFile, type Sending } from '../lib/drafts.ts';
+import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, settleSending, useDraft, type DraftFile, type Edited, type Sending } from '../lib/drafts.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { hasSignedOutSince } from '../lib/kept-drafts.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
@@ -104,12 +104,13 @@ import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
 import { placeBefore, useHoldPage, useKeptPlace } from '../lib/page-place.ts';
 import {
-  BUILTIN_SLASH_SUGGESTIONS,
+  builtinSlashSuggestions,
   mergeSlashSuggestions,
   usePluginSlashSuggestions,
   useProgramSlashSuggestions,
 } from '../lib/plugin-slash-commands.ts';
-import { errMsg } from '../lib/rpc-helpers.ts';
+import { mayDoEverything } from '../lib/rights.ts';
+import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { blobAsBase64, isInputMethodKey, safeGetLocalStorage } from '../lib/safe-browser.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isPasskeyMissing, isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -127,6 +128,7 @@ import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
+import { DeletedPaths } from './DeletedPaths.tsx';
 import type { ListKeys } from './FileMentionList.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { ImportNote } from './ImportNote.tsx';
@@ -183,68 +185,6 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
 
 const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
 
-/** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
-const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
-  message.attachments?.some((file) => file.dataLeftOut) ? client.wholeMessage(message) : message;
-
-export async function retryFailedTurn(params: {
-  readonly client: {
-    readonly call: <TResult = unknown>(
-      method: string,
-      params?: Record<string, unknown>,
-      options?: { readonly idempotencyKey: string },
-    ) => Promise<TResult>;
-    readonly loadSessionDetail: GoodVibesClient['loadSessionDetail'];
-  };
-  readonly sessionId: string;
-  readonly messages: readonly MessageRecord[];
-  readonly shouldContinue?: (() => boolean) | undefined;
-  readonly shouldContinueAfterRewind?: (() => boolean) | undefined;
-  /** The message is out of the conversation by then, and isn't in it again. Without an error, another computer was gone to. */
-  readonly onRefused?: ((message: MessageRecord, err: unknown) => void) | undefined;
-}): Promise<boolean> {
-  const { client, sessionId, messages, shouldContinue, shouldContinueAfterRewind, onRefused } = params;
-  let lastUserIdx = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user') {
-      lastUserIdx = i;
-      break;
-    }
-  }
-  const targetUser = lastUserIdx >= 0 ? messages[lastUserIdx] : undefined;
-  // The user did not write what stands for a turn the program began by itself.
-  if (!targetUser || targetUser.ownTurn) return false;
-  if (shouldContinue && !shouldContinue()) return false;
-  const beforeUser = lastUserIdx > 0 ? messages[lastUserIdx - 1] : undefined;
-  await client.call('session.rewind', {
-    sessionId,
-    ...(beforeUser !== undefined ? { upToMessageId: beforeUser.id } : { clearAll: true }),
-  }, { idempotencyKey: newIdempotencyKey() });
-  const mayGoOn = (): boolean => {
-    const guard = shouldContinueAfterRewind ?? shouldContinue;
-    if (!guard || guard()) return true;
-    onRefused?.(targetUser, undefined);
-    return false;
-  };
-  try {
-    if (!mayGoOn()) return false;
-    await client.loadSessionDetail(sessionId);
-    if (!mayGoOn()) return false;
-    await client.call('turn.send', {
-      sessionId,
-      content: targetUser.content,
-      ...(targetUser.attachments && targetUser.attachments.length > 0
-        ? { attachments: targetUser.attachments }
-        : {}),
-    }, { idempotencyKey: newIdempotencyKey() });
-  } catch (err) {
-    if (!onRefused) throw err;
-    onRefused(targetUser, err);
-    return false;
-  }
-  return true;
-}
-
 function StopButton({ isStopping: isBeingStopped, title, onStop }: {
   readonly isStopping: boolean;
   readonly title: string;
@@ -278,7 +218,8 @@ export function ChatView(props: {
   readonly activeProjectName?: string | undefined;
   readonly activeCwd: string;
   readonly reasoningEffort: ReasoningEffort;
-  readonly onChangeReasoningEffort: (effort: ReasoningEffort) => void;
+  /** Missing where it can't be changed. */
+  readonly onChangeReasoningEffort?: ((effort: ReasoningEffort) => void) | undefined;
   readonly onSlashCommand: (cmd: string) => Promise<boolean>;
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSelectSession: (sessionId: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => void;
@@ -318,7 +259,6 @@ export function ChatView(props: {
 
   const storeConnection = useConnectionState(effectiveStore);
   const storeSessions = useSessionList(effectiveStore);
-  const storeProjects = useProjectList(effectiveStore);
   const storeDrivers = useDriverState(effectiveStore);
   const { autonomyLevel: storeAutonomyLevel } = usePermissionState(effectiveStore);
   const storeApprovals = usePendingApprovals(effectiveStore);
@@ -340,10 +280,13 @@ export function ChatView(props: {
   const storeBackgroundWork = useBackgroundWorkLine(effectiveStore, activeSessionId);
   const storeElsewhere = useElsewhereLine(effectiveStore, activeSessionId);
   const storeServiceId = useClientStore(effectiveStore, (known) => known.serviceId);
+  const storeRights = useClientStore(effectiveStore, (known) => known.rights);
+  const storeIsLoaded = useClientStore(effectiveStore, (known) => known.isLoaded);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
+  const rights = stateProp ? stateProp.rights : storeRights;
+  const hasEverything = mayDoEverything(rights);
   const sessions = stateProp ? stateProp.sessions : storeSessions;
-  const projects = stateProp ? stateProp.projects : storeProjects;
   const autonomyLevel = stateProp ? stateProp.autonomyLevel : storeAutonomyLevel;
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
   const drivers = stateProp ? stateProp.drivers : storeDrivers.drivers;
@@ -451,7 +394,7 @@ export function ChatView(props: {
     bargeInSpeech,
     speakMessage,
   } = useChatVoice({ client, connection, setComposer, onNotify });
-  useHoldPage(() => attachments.length > 0 || isSending || recording || speakingActive);
+  useHoldPage(() => attachments.length > 0 || isSending || recording || speakingActive || branchActionInFlightRef.current || retryingTurnRef.current);
 
   useEffect(() => {
     const onToggle = (ev: Event): void => {
@@ -625,6 +568,7 @@ export function ChatView(props: {
   });
 
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
+  const askedElsewhere = askedElsewhereLine(rights, activeSession);
   /** Shown in the empty box; one who types or attaches something has their own next message. */
   const offeredText = !isTurnActive && !isNewChat && !isSending && composer === '' && attachments.length === 0
     && suggestion?.messageId !== dismissedSuggestion
@@ -947,11 +891,13 @@ export function ChatView(props: {
     return () => window.removeEventListener('keydown', onApprovalKey);
   }, [client, hotkeyApproval, onNotify]);
 
-  const { suggestions: pluginSlashSuggestions, reading: pluginCommands, load: loadPluginCommands } = usePluginSlashSuggestions(client, connection);
+  const { suggestions: pluginSlashSuggestions, reading: pluginCommands, load: loadPluginCommands } = usePluginSlashSuggestions(
+    client, connection, rights, (stateProp ? stateProp.isLoaded : storeIsLoaded) !== false,
+  );
   const programSlashSuggestions = useProgramSlashSuggestions(client, connection, activeSessionId, composer.trimStart().startsWith('/'));
   const allSlashSuggestions = useMemo(
-    () => mergeSlashSuggestions(mergeSlashSuggestions(BUILTIN_SLASH_SUGGESTIONS, pluginSlashSuggestions), programSlashSuggestions),
-    [pluginSlashSuggestions, programSlashSuggestions],
+    () => mergeSlashSuggestions(mergeSlashSuggestions(builtinSlashSuggestions(rights), pluginSlashSuggestions), programSlashSuggestions),
+    [rights, pluginSlashSuggestions, programSlashSuggestions],
   );
 
   const slashMatches = useMemo(() => {
@@ -1118,8 +1064,10 @@ export function ChatView(props: {
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>): void => {
-    e.preventDefault();
     setDragging(false);
+    // The browser puts text into the field itself
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
     const { files, problems } = droppedFiles(e.dataTransfer);
     if (files.length > 0) void ingestFiles(files);
     if (problems.length > 0) onNotify(problems.join(' '), 'error');
@@ -1207,86 +1155,43 @@ export function ChatView(props: {
     }
   };
 
-  /** A message that was to go out again and was refused stands in the box of its chat, where the reason is told too. */
-  const putBack = (sessionId: string, { content, attachments }: Pick<MessageRecord, 'content' | 'attachments'>, sentAt: number, err: unknown): void => {
-    // Once this page was left, the reason is inside
-    const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
-    const { outputs, text } = sentParts(content);
-    putInBox(sessionId, hostId, stateProp ? stateProp.serviceId : storeServiceId, {
-      // Nothing else has the outputs. The files that the text names are read again.
-      text: [...outputs.map(({ block }) => block), text].join('\n\n'),
-      files: attachments?.filter(({ id }) => !id.startsWith(NAMED_FILE)),
-      failure: reason === undefined ? undefined : isPasskeyMissing(reason) ? PASSKEY_WANTED : errMsg(reason),
-      sentAt,
-    });
-  };
+  /**
+   * Sends a message in the place of an earlier one, whose files go along. The service does all of it in one call. So whatever
+   * ends meanwhile, the page or the connection, the message is not lost between two.
+   */
+  const resend = (
+    { id: messageId, content }: Pick<MessageRecord, 'id' | 'content'>, inCopy: boolean, idempotencyKey = newIdempotencyKey(),
+  ): Promise<{ readonly session?: SessionRecord }> =>
+    callWithStepUp<{ readonly session?: SessionRecord }>('turn.resend', { sessionId: activeSessionId, messageId, content, inCopy }, { idempotencyKey })
+      .catch((err: unknown) => {
+        throw isRpcNotFound(err) ? new Error('GoodVibes on that computer is too old to send a message again. Update it there first.') : err;
+      });
 
-  const handleEditAndResend = async (msgIndex: number, newText: string, list = messages): Promise<void> => {
+  /** @param change what the message was changed to; without it the message goes out as it was, for another reply */
+  const resendInBranch = async (message: MessageRecord, change?: Edited): Promise<void> => {
     const reqClient = client;
     const reqSessionId = activeSessionId;
-    const message = list[msgIndex];
-    const editedId = message?.id;
-    if (!reqClient || !reqSessionId || !editedId || !newText.trim() || branchActionInFlightRef.current) return;
-    const content = withOtherText(message.content, newText.trim());
-    // A reply that is asked for again sends the message as it was
-    const change = edited[editedId]?.text === newText ? edited[editedId] : undefined;
-    if (change?.isBusy) return;
+    if (!reqClient || !reqSessionId || branchActionInFlightRef.current || change?.isBusy) return;
     const reqHostGen = hostGenRef.current;
     const reqBranchGen = ++branchActionGenRef.current;
     const sentAt = performance.now();
-    /** Sent there, or in its message box. */
-    let isInBranch = false;
+    // When the page ends before the answer, the same change is sent once all the same
+    const sent = change && { ...change, key: change.key ?? newIdempotencyKey() };
     let isSent = false;
-    if (change) setEdited(editedId, { ...change, isBusy: true });
+    if (sent) setEdited(message.id, { ...sent, isBusy: true });
     branchActionInFlightRef.current = true;
     setBranchActionBusy(true);
     try {
-      const known = await history.messagesWith((loaded) => loaded[0]?.id !== editedId);
-      if (!known) return;
-      const original = known.find((m) => m.id === editedId);
-      const attachments = original && (await withItsFiles(reqClient, original)).attachments;
-      const prevMsg = known[known.findIndex((m) => m.id === editedId) - 1];
-      const rootParentId = activeSession?.parentSessionId ?? reqSessionId;
-      let targetBranch: SessionRecord;
-      if (prevMsg) {
-        // Non-destructive branch fork up to the message BEFORE the edited turn, preserving original branch history
-        targetBranch = await callWithStepUp<SessionRecord>('session.fork', {
-          sessionId: reqSessionId,
-          upToMessageId: prevMsg.id,
-          title: `${activeSession?.title ?? 'Chat'} (branch)`,
-        }, { idempotencyKey: newIdempotencyKey() });
-      } else {
-        // First message (index 0): create a sibling branch linked via parentSessionId so Branch Switcher & Compare see it
-        targetBranch = await callWithStepUp<SessionRecord>('session.create', {
-          projectId: activeSession?.projectId ?? projects[0]?.id ?? 'default',
-          parentSessionId: rootParentId,
-          title: `${activeSession?.title ?? 'Chat'} (branch)`,
-          driverId: activeSession?.driverId ?? defaultDriver,
-          ...(activeSession?.model ? { model: activeSession.model } : {}),
-        }, { idempotencyKey: newIdempotencyKey() });
-      }
-      // Another chat that was opened meanwhile stays open. The message goes out in its own.
-      if (
-        !unmountedRef.current
-        && activeClientRef.current === reqClient
-        && hostGenRef.current === reqHostGen
-        && activeSessionIdRef.current === reqSessionId
-      ) {
-        onSelectSession(targetBranch.id, { freshlyCreated: true });
-      }
-      try {
-        await callWithStepUp('turn.send', {
-          sessionId: targetBranch.id,
-          content,
-          ...(attachments?.length ? { attachments } : {}),
-        }, { idempotencyKey: newIdempotencyKey() });
-        isSent = true;
-      } catch (err) {
-        putBack(targetBranch.id, { content, attachments }, sentAt, err);
-      }
-      isInBranch = true;
-      if (change) endEdited(editedId, change.text);
-      if (!isSent || unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+      const { session: branch } = await resend(
+        sent ? { id: message.id, content: withOtherText(message.content, sent.text.trim()) } : message,
+        true,
+        sent?.key,
+      );
+      isSent = true;
+      if (sent) endEdited(message.id, sent.text);
+      if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
+      // Another chat that was opened meanwhile stays open
+      if (branch && activeSessionIdRef.current === reqSessionId) onSelectSession(branch.id, { freshlyCreated: true });
       onNotify('Sent in a branch of its own. The chat before it is kept.', 'success');
     } catch (err) {
       if (
@@ -1298,7 +1203,7 @@ export function ChatView(props: {
         notifyRpcErr(err);
       }
     } finally {
-      if (change && !isInBranch && !hasSignedOutSince(sentAt)) setEdited(editedId, change);
+      if (sent && !isSent && !hasSignedOutSince(sentAt)) setEdited(message.id, sent);
       if (branchActionGenRef.current === reqBranchGen) {
         branchActionInFlightRef.current = false;
         if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) {
@@ -1308,17 +1213,21 @@ export function ChatView(props: {
     }
   };
 
+  const handleEditAndResend = async (msgIndex: number, newText: string): Promise<void> => {
+    const message = messages[msgIndex];
+    const change = message && edited[message.id];
+    if (message && change?.text === newText && newText.trim()) await resendInBranch(message, change);
+  };
+
   const handleRegenerate = async (assistantIndex: number): Promise<void> => {
     if (!client || !activeSessionId || branchActionInFlightRef.current) return;
     const replyId = messages[assistantIndex]?.id;
-    /** The user's message before the reply, or -1. */
-    const promptBefore = (list: readonly MessageRecord[]): number =>
-      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLastIndex((m) => m.role === 'user' && !m.ownTurn);
-    const known = await history.messagesWith((loaded) => promptBefore(loaded) !== -1);
-    if (!known || activeSessionIdRef.current !== activeSessionId) return;
-    const userIdx = promptBefore(known);
-    if (userIdx === -1) return;
-    await handleEditAndResend(userIdx, known[userIdx]!.content, known);
+    /** The user's message before the reply. */
+    const promptBefore = (list: readonly MessageRecord[]): MessageRecord | undefined =>
+      list.slice(0, Math.max(0, list.findIndex((m) => m.id === replyId))).findLast((m) => m.role === 'user' && !m.ownTurn);
+    const known = await history.messagesWith((loaded) => promptBefore(loaded) !== undefined);
+    const prompt = known && promptBefore(known);
+    if (prompt && activeSessionIdRef.current === activeSessionId) await resendInBranch(prompt);
   };
 
   const handleRetryFailedTurn = async (): Promise<void> => {
@@ -1327,7 +1236,6 @@ export function ChatView(props: {
     if (!reqClient || !reqSessionId || retryingTurnRef.current) return;
     const reqHostGen = hostGenRef.current;
     const reqRetryGen = ++retryGenRef.current;
-    const sentAt = performance.now();
     retryingTurnRef.current = true;
     setRetryingTurn(true);
     const isSameHost = (): boolean =>
@@ -1338,22 +1246,14 @@ export function ChatView(props: {
       && isSameHost()
       && activeSessionIdRef.current === reqSessionId;
     try {
-      // Without the message before the one to send again, the whole session would be cleared.
-      const known = await history.messagesWith((loaded) => loaded.findLastIndex((m) => m.role === 'user') > 0);
-      if (!known) return;
-      const prompt = known.findLast((m) => m.role === 'user');
-      const whole = prompt && await withItsFiles(reqClient, prompt);
-      const retried = await retryFailedTurn({
-        client: { call: callWithStepUp, loadSessionDetail: reqClient.loadSessionDetail.bind(reqClient) },
-        sessionId: reqSessionId,
-        messages: known.map((m) => (whole && m === prompt ? whole : m)),
-        shouldContinue: isStillActiveSession,
-        shouldContinueAfterRewind: isSameHost,
-        onRefused: (message, err) => putBack(reqSessionId, message, sentAt, err),
-      });
-      if (retried && isStillActiveSession()) {
+      const known = await history.messagesWith((loaded) => loaded.some((m) => m.role === 'user'));
+      const prompt = known?.findLast((m) => m.role === 'user');
+      // The user did not write what stands for a turn the program began by itself.
+      if (!prompt || prompt.ownTurn || !isStillActiveSession()) return;
+      await resend(prompt, false);
+      if (isStillActiveSession()) {
         onNotify('Trying it again…', 'info');
-      } else if (retried && !unmountedRef.current && isSameHost()) {
+      } else if (!unmountedRef.current && isSameHost()) {
         onNotify('Trying it again in the other chat…', 'info');
       }
     } catch (err) {
@@ -1399,7 +1299,7 @@ export function ChatView(props: {
     const sid = activeSessionId ?? await onEnsureSession();
     if (!sid || !client) return;
     try {
-      const notice = await chooseProgramModel(callWithStepUp, sid, program, modelId);
+      const notice = await chooseProgramModel(callWithStepUp, sid, program, modelId, hasEverything);
       onNotify(modelId ? `${modelId} answers from now on` : `${programName} takes the model it chooses itself`, 'success');
       if (notice) onNotify(notice);
     } catch (err) { notifyRpcErr(err); }
@@ -1528,7 +1428,11 @@ export function ChatView(props: {
     <div
       className={`gv-chat-root ${dragging ? 'dragging' : ''}`}
       data-state={isNewChat ? 'new' : 'active'}
-      onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        setDragging(true);
+      }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
     >
@@ -1824,8 +1728,8 @@ export function ChatView(props: {
               retrying={retryingTurn}
               onRetry={messages.findLast((m) => m.role === 'user')?.ownTurn ? undefined : () => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
-              onSignIn={signInToProgram}
-              onOpenSettings={(section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section))}
+              onSignIn={hasEverything ? signInToProgram : undefined}
+              onOpenSettings={hasEverything ? (section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section)) : undefined}
             />
           );
         })()}
@@ -1836,7 +1740,7 @@ export function ChatView(props: {
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <span>{programTrouble}</span>
-            <button type="button" className="gv-btn" onClick={openProviderSettings}>Settings</button>
+            {hasEverything && <button type="button" className="gv-btn" onClick={openProviderSettings}>Settings</button>}
           </div>
         </div>
       )}
@@ -1901,6 +1805,7 @@ export function ChatView(props: {
                   </span>
                 </div>
                 {!app.questions && <div>{app.summary}</div>}
+                <DeletedPaths deletes={app.deletes} />
                 {app.detail && app.detailKind && (
                   <div className="gv-muted" style={{ fontSize: 12 }}>{approvalDetailLabel(app.detailKind)}</div>
                 )}
@@ -2091,6 +1996,7 @@ export function ChatView(props: {
             <span className="gv-truncate" title={elsewhere}>{elsewhere}</span>
           </div>
         )}
+        {askedElsewhere !== undefined && <div className="gv-banner-warn" role="status" style={{ fontSize: 12, marginBottom: 8 }}>{askedElsewhere}</div>}
         {backgroundWork !== undefined && !isTurnActive && (
           <div className="gv-background-work" role="status">
             <span className="gv-truncate" title={backgroundWork}>{backgroundWork}</span>
@@ -2358,7 +2264,7 @@ export function ChatView(props: {
                     if (!sid || !client) return;
                     try {
                       await callWithStepUp('session.update', { sessionId: sid, driverId: nextDriver });
-                      await callWithStepUp('settings.set', { key: 'drivers.default', value: nextDriver }).catch(() => {});
+                      if (hasEverything) await callWithStepUp('settings.set', { key: 'drivers.default', value: nextDriver }).catch(() => {});
                     } catch (err) {
                       notifyRpcErr(err);
                     }
@@ -2493,13 +2399,15 @@ export function ChatView(props: {
             >
               See the agents
             </button>
-            <button
-              type="button"
-              className="gv-suggestion-chip"
-              onClick={() => onOpenSettings('harnesses')}
-            >
-              Set up programs and models
-            </button>
+            {hasEverything && (
+              <button
+                type="button"
+                className="gv-suggestion-chip"
+                onClick={() => onOpenSettings('harnesses')}
+              >
+                Set up programs and models
+              </button>
+            )}
             <ImportButton className="gv-suggestion-chip" />
           </div>
         )}
@@ -2520,7 +2428,7 @@ export function ChatView(props: {
               setModelPickerOpen(false);
               setOptionsOpen(true);
             }}
-            onSignIn={() => setSignInTo(program)}
+            onSignIn={hasEverything ? () => setSignInTo(program) : undefined}
           />
         </Suspense>
       )}
@@ -2556,13 +2464,13 @@ export function ChatView(props: {
                 if (!sid || !client) return;
                 try {
                   await callWithStepUp('session.update', { sessionId: sid, model });
-                  await callWithStepUp('settings.set', { key: 'model.default', value: model }).catch(() => {});
+                  if (hasEverything) await callWithStepUp('settings.set', { key: 'model.default', value: model }).catch(() => {});
                   onNotify(`${model} answers from now on`, 'success');
                 } catch (err) { notifyRpcErr(err); }
               })();
             }}
             onChangeReasoningEffort={onChangeReasoningEffort}
-            onSignIn={() => onOpenSettings('providers')}
+            onSignIn={hasEverything ? () => onOpenSettings('providers') : undefined}
           />
         </Suspense>
       )}

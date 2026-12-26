@@ -56,7 +56,7 @@ import {
   type ShellSnapshot,
 } from '@goodvibes/contracts';
 import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
-import { discoverAcpPresets, resolveHarnessBinary, type DiscoveredAcpPreset, type DriverMcpServerSpec } from '@goodvibes/driver-core';
+import { discoverAcpPresets, resolveHarnessBinary, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { homeHolder, quickCheck, whyItWaits } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
@@ -70,6 +70,7 @@ import {
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
 import { createBoundedStdioLineReader } from './cli-mcp-commands.ts';
+import { acpAgentLines, shownAcpAgents, type AcpAgentsAnswer } from './list-lines.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
@@ -692,21 +693,15 @@ export async function handleDaemonManagementCommand(input: {
       client.call<{ drivers: Array<{ id: string; displayName?: string; installed: boolean; authenticated?: boolean }> }>('drivers.status', {}),
       newestKnown().catch(() => []),
     ]);
-    const acpRes = await client.call<{ presets?: readonly DiscoveredAcpPreset[] }>('acp.agents.list', {}).catch(() => null);
-    const acpPresets = Array.isArray(acpRes?.presets) ? acpRes.presets : discoverAcpPresets();
+    const acpRes = await client.call<AcpAgentsAnswer>('acp.agents.list', {}).catch(() => null);
+    const acpPresets = shownAcpAgents(acpRes);
     if (parsed.output === 'json') { out(`${JSON.stringify({ ...res, setups, acpPresets }, null, 2)}\n`); return 0; }
     for (const d of res.drivers) {
       const setup = setups.find(({ driverId }) => driverId === d.id);
       const version = setup?.installed ? ` (${programVersionLine(setup)})` : '';
       out(`${d.installed ? '✓' : '·'} ${sanitizeDisplayText(d.id).padEnd(13)} ${sanitizeDisplayText(`${d.displayName ?? d.id}${version}`)}${d.authenticated ? ', signed in' : ''}\n`);
     }
-    if (acpPresets.length > 0) {
-      out('\nAgents that speak ACP:\n');
-      for (const preset of acpPresets) {
-        const cmd = [preset.binary, ...preset.args].join(' ');
-        out(`${preset.installed ? '✓' : '·'} ${sanitizeDisplayText(preset.id).padEnd(16)} ${sanitizeDisplayText(preset.displayName)} (${sanitizeDisplayText(cmd)}) [${preset.installed ? 'installed' : 'not installed'}]\n`);
-      }
-    }
+    if (acpPresets.length > 0) out(`\nAgents that speak ACP:\n${acpAgentLines(acpRes).map((line) => `${line}\n`).join('')}`);
     return 0;
   }
 

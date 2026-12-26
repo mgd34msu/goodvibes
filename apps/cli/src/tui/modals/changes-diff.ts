@@ -1,5 +1,5 @@
 import { commitHooksLine, commitRunLine } from '@goodvibes/client-runtime';
-import type { CommitRun, CommitState } from '@goodvibes/contracts';
+import type { CommitRun, CommitState, LimitedRights } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { BookmarkRecord } from '../selection-clipboard.ts';
 import { formatSemanticDiffChip, type SemanticDiffSummary } from '../semantic-diff.ts';
@@ -60,14 +60,15 @@ export interface ChangedFileEntry {
   readonly isUnknownToGit?: boolean | undefined;
 }
 
-export function buildSteerMessageFromReviewComments(
-  comments: ReadonlyArray<{ readonly path: string; readonly line?: number | undefined; readonly comment: string }>,
-): string {
-  if (comments.length === 0) return '';
-  return [
-    'Please address these diff review comments:',
-    ...comments.map((c, i) => `${i + 1}. ${c.path}${c.line ? `:${c.line}` : ''} — ${c.comment}`),
-  ].join('\n');
+const REVIEW = 'Please address these diff review comments:';
+
+/** Adds a comment on a file to what stands in the message. Comments that follow each other are one list. */
+export function withReviewComment(message: string, path: string, comment: string): string {
+  const before = message.trimEnd();
+  const lines = before.slice(before.lastIndexOf(REVIEW) + REVIEW.length).split('\n').slice(1);
+  const goesOn = before.includes(REVIEW) && lines.length > 0 && lines.every((line, i) => line.startsWith(`${i + 1}. `));
+  const start = goesOn ? `${before}\n` : `${before}${before ? '\n\n' : ''}${REVIEW}\n`;
+  return `${start}${goesOn ? lines.length + 1 : 1}. ${path} — ${comment}`;
 }
 
 /** Whether the stage key stages what is not staged yet, or takes back what is. */
@@ -86,28 +87,35 @@ export interface CommitView {
   readonly hooksNote?: string | undefined;
   /** There are hooks that run once the folder is trusted. */
   readonly canTrust?: boolean | undefined;
+  /** This connection may look at the changes, and not stage, undo or commit them. */
+  readonly isOnlyShown?: boolean | undefined;
 }
 
 export function commitViewOf(wm: {
   readonly commitRun?: CommitRun | undefined;
   readonly commitReport?: readonly string[] | undefined;
   readonly commitState?: CommitState | undefined;
-}): CommitView {
+}, rights: LimitedRights | undefined): CommitView {
   const { commitRun: run, commitReport: report, commitState: state } = wm;
-  return { run, report, hooksNote: state ? commitHooksLine(state) : undefined, canTrust: Boolean(state?.hooks.length) && !state?.isTrusted };
+  return {
+    run,
+    report,
+    hooksNote: state ? commitHooksLine(state) : undefined,
+    canTrust: rights === undefined && Boolean(state?.hooks.length) && !state?.isTrusted,
+    isOnlyShown: rights !== undefined,
+  };
 }
 
 /** Whether there is a hook to stop. */
 export const canStopCommit = (run: CommitRun | undefined): boolean => Boolean(run && (run.hook || run.isStopping));
 
 const changesHints = (scope: ChangesViewScope, focused: ChangedFileEntry | undefined, commit: CommitView | undefined): readonly KitHint[] => [
-  ...(canStopCommit(commit?.run) ? [['x', commit?.run?.isStopping ? 'stop now' : 'stop hook'] as const] : []),
+  ...(canStopCommit(commit?.run) && !commit?.isOnlyShown ? [['x', commit?.run?.isStopping ? 'stop now' : 'stop hook'] as const] : []),
   ...(commit?.canTrust ? [['t', 'trust folder'] as const] : []),
   ['tab', 'scope'],
-  ['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'],
-  ['r', 'revert'],
+  ...(commit?.isOnlyShown ? [] : [['s', focused && isUnstaging(scope, focused) ? 'unstage' : 'stage'], ['r', 'revert']] satisfies KitHint[]),
   ['c', 'comment'],
-  ['g', 'commit'],
+  ...(commit?.isOnlyShown ? [] : [['g', 'commit']] satisfies KitHint[]),
   ['m', 'reviewed'],
   ['←→', 'scroll'],
   ['shift+←→', 'page'],

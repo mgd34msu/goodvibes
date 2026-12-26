@@ -12,6 +12,37 @@ export const MAX_PARALLEL_JOBS_TOTAL = 128;
 export const MAX_TRACKED_VARS = 256;
 export const MAX_TRACKED_VAR_VALUE_CHARS = 4_096;
 
+/** How much of a command is read. */
+export interface WalkLimits {
+  readonly depth: number;
+  readonly steps: number;
+  readonly programs: number;
+  readonly functionCalls: number;
+  /** How many commands `parallel` makes of its lists, of one and of all together. */
+  readonly parallelCombinations: number;
+  readonly parallelJobs: number;
+  readonly nodes?: number | undefined;
+  readonly nodeDepth?: number | undefined;
+}
+
+export const ORDINARY_LIMITS: WalkLimits = {
+  depth: MAX_WALK_DEPTH,
+  steps: MAX_WALK_STEPS,
+  programs: MAX_WALK_PROGRAMS,
+  functionCalls: MAX_FUNCTION_INVOCATIONS,
+  parallelCombinations: MAX_PARALLEL_COMBINATIONS,
+  parallelJobs: MAX_PARALLEL_JOBS_TOTAL,
+};
+
+/** Room for everything that stands in a command of this length. Only functions that call each other over and over come to more. */
+export function limitsToItsEnd(length: number): WalkLimits {
+  const count = Math.max(10_000, length);
+  return {
+    depth: 100, steps: count * 4, programs: count * 4, functionCalls: count, parallelCombinations: count, parallelJobs: count,
+    nodes: count, nodeDepth: 200,
+  };
+}
+
 export interface WalkedProgram {
   /** Normalized program basename (e.g. `rm`, `git`, `goodvibes`, `curl`). */
   readonly program: string;
@@ -57,12 +88,19 @@ export interface CommandWalkOptions {
   readonly knownFolders?: KnownFolders | undefined;
   readonly maxDepth?: number | undefined;
   readonly maxScriptBytes?: number | undefined;
+  /**
+   * With limits that grow with the command, and up to the place from which on it can't be read, as a shell carries out the lines
+   * before that. For what has to be known of all of it. The answer to the others stays the one they get for a shorter command.
+   */
+  readonly isToItsEnd?: boolean | undefined;
 }
 
 export interface CommandWalkSummary {
   readonly programs: readonly WalkedProgram[];
   readonly unreadReasons: readonly string[];
   readonly tooDeep: boolean;
+  /** Whether something was left out: behind a quote that is never closed, or because there is more of it than was read. */
+  readonly isCutShort: boolean;
   readonly scriptTooLarge: boolean;
   readonly reconstructedCommands: readonly string[];
   readonly assignments: readonly string[];
@@ -245,6 +283,7 @@ export interface WalkProgramCallContext {
 export interface WalkContext {
   readonly options: CommandWalkOptions;
   readonly visitor?: CommandWalkVisitor | undefined;
+  readonly limits: WalkLimits;
   readonly maxDepth: number;
   readonly maxScriptBytes: number;
   readonly readScripts: boolean;
@@ -264,6 +303,7 @@ export interface WalkContext {
   totalParallelJobs: number;
   budgetExhausted: boolean;
   tooDeep: boolean;
+  isCutShort: boolean;
   scriptTooLarge: boolean;
   /** Whether it came to a script, so that it counts whether scripts are read, and with which folders for temporary files. */
   isAboutScripts: boolean;

@@ -47,6 +47,7 @@ import {
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
 import { useOtherMachines } from '../lib/machines.ts';
+import { hasInspectorTab, mayDoEverything, mayWorkInProjects } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
@@ -129,7 +130,6 @@ export function InspectorPanels(props: {
     client,
     hostId = 'default',
     state,
-    activeTab,
     onSelectTab,
     activeCwd,
     activeProjectId,
@@ -144,6 +144,10 @@ export function InspectorPanels(props: {
     trustChanges = 0,
     onTrustFolder,
   } = props;
+  const { rights } = state;
+  const isEverythingHere = mayDoEverything(rights);
+  const mayWork = mayWorkInProjects(rights);
+  const activeTab = hasInspectorTab(rights, props.activeTab) ? props.activeTab : 'fleet';
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
@@ -339,7 +343,7 @@ export function InspectorPanels(props: {
     const reqHostGen = panelHostGenRef.current;
     const mode = modeOverride ?? diffMode;
     const reqGen = ++gitReqGenRef.current;
-    void folderCommits(reqClient, reqCwd).load();
+    if (mayWork) void folderCommits(reqClient, reqCwd).load();
     try {
       const [s, d, wt] = await Promise.all([
         reqClient.call<GitStatusView>('git.status', { cwd: reqCwd }),
@@ -725,7 +729,7 @@ export function InspectorPanels(props: {
     <aside className="gv-inspector" aria-label="Side panel">
       <div className="gv-tabs-bar">
         <div className="gv-tabs">
-          {(['fleet', 'git', 'terminal', 'preview', 'plugins', 'ops'] as const).map((tab) => (
+          {(['fleet', 'git', 'terminal', 'preview', 'plugins', 'ops'] as const).filter((tab) => hasInspectorTab(rights, tab)).map((tab) => (
             <button
               key={tab}
               type="button"
@@ -756,19 +760,21 @@ export function InspectorPanels(props: {
           <>
             <div className="gv-row-between">
               <strong>Agents at Work</strong>
-              <label className="gv-check-label">
-                <input
-                  type="checkbox"
-                  checked={showBgServices}
-                  onChange={(e) => setShowBgServices(e.target.checked)}
-                />
-                Background services
-              </label>
+              {isEverythingHere && (
+                <label className="gv-check-label">
+                  <input
+                    type="checkbox"
+                    checked={showBgServices}
+                    onChange={(e) => setShowBgServices(e.target.checked)}
+                  />
+                  Background services
+                </label>
+              )}
             </div>
 
             {visibleFleet.length === 0 ? (
               <div className="gv-card gv-muted">
-                No agent is working.{showBgServices ? '' : ' What GoodVibes itself runs in the background is behind “Background services”.'}
+                No agent is working.{showBgServices || !isEverythingHere ? '' : ' What GoodVibes itself runs in the background is behind “Background services”.'}
               </div>
             ) : (
               (() => {
@@ -826,7 +832,7 @@ export function InspectorPanels(props: {
                         </button>
                       )}
                       {/* A program started elsewhere is only watched: nothing here can pause or stop it. */}
-                      {node.status === 'running' && !(node.id.startsWith('obs_') && node.kind === 'external-harness') && (
+                      {mayWork && node.status === 'running' && !(node.id.startsWith('obs_') && node.kind === 'external-harness') && (
                         <>
                           <button
                             type="button"
@@ -873,7 +879,7 @@ export function InspectorPanels(props: {
                           </button>
                         </>
                       )}
-                      {node.status === 'waiting' && (
+                      {mayWork && node.status === 'waiting' && (
                         <button
                           type="button"
                           className="gv-btn gv-btn-accent"
@@ -1123,7 +1129,7 @@ export function InspectorPanels(props: {
                   <RefreshCw size={13} /> Refresh
                 </button>
               </div>
-              {activeCwd && (
+              {activeCwd && mayWork && (
                 <CommitBox
                   key={activeCwd}
                   client={client}
@@ -1133,7 +1139,7 @@ export function InspectorPanels(props: {
                   stageAll={stageAllOnCommit}
                   onStageAll={setStageAllOnCommit}
                   trustChanges={trustChanges}
-                  onTrustFolder={onTrustFolder}
+                  onTrustFolder={isEverythingHere ? onTrustFolder : undefined}
                   onChanged={() => void refreshGit()}
                   onNotify={onNotify}
                 />
@@ -1182,12 +1188,12 @@ export function InspectorPanels(props: {
                       workspaceRoot={activeCwd}
                       onNotify={onNotify}
                       onToggleCollapse={handleToggleCollapseDiffFile}
-                      onStageFile={handleStageDiffFile}
-                      onUnstageFile={handleUnstageDiffFile}
-                      onRevertFile={handleRequestRevertDiffFile}
-                      onStageHunk={handleStageDiffHunk}
-                      onUnstageHunk={handleUnstageDiffHunk}
-                      onRevertHunk={handleRequestRevertDiffHunk}
+                      onStageFile={mayWork ? handleStageDiffFile : undefined}
+                      onUnstageFile={mayWork ? handleUnstageDiffFile : undefined}
+                      onRevertFile={mayWork ? handleRequestRevertDiffFile : undefined}
+                      onStageHunk={mayWork ? handleStageDiffHunk : undefined}
+                      onUnstageHunk={mayWork ? handleUnstageDiffHunk : undefined}
+                      onRevertHunk={mayWork ? handleRequestRevertDiffHunk : undefined}
                       onSendHunkComment={onSendToChat ? handleSendHunkComment : undefined}
                     />
                   );
@@ -1220,7 +1226,7 @@ export function InspectorPanels(props: {
                         <FolderOpen size={12} />
                       </button>
                     )}
-                    {!wt.isMain && (
+                    {!wt.isMain && isEverythingHere && (
                       <button
                         type="button"
                         className="gv-icon-btn"
@@ -1234,49 +1240,51 @@ export function InspectorPanels(props: {
                   </div>
                 </div>
               ))}
-              <div className="gv-row">
-                <input
-                  className="gv-input"
-                  style={{ flex: 1 }}
-                  aria-label="Name of the new branch"
-                  placeholder="New branch, such as fix/login"
-                  value={newBranch}
-                  onChange={(e) => setNewBranch(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={creatingWorktree || !isBranchName(toBranchName(newBranch)) || !activeCwd}
-                  onClick={async () => {
-                    const safe = toBranchName(newBranch);
-                    if (!isBranchName(safe) || !activeCwd || creatingWorktreeRef.current) return;
-                    const reqClient = client;
-                    const reqHostGen = panelHostGenRef.current;
-                    const reqCwd = activeCwd;
-                    creatingWorktreeRef.current = true;
-                    setCreatingWorktree(true);
-                    const emptied = emptiedSince();
-                    try {
-                      await reqClient.call('git.worktree.create', { repoRoot: reqCwd, branchName: safe });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setNewBranch(emptied(newBranch));
-                      await refreshGit();
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      onNotify(`The worktree ${safe} was made`, 'success');
-                    } catch (err) {
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      notifyRpcErr(err);
-                    } finally {
-                      if (isCurrentHost(reqClient, reqHostGen)) {
-                        creatingWorktreeRef.current = false;
-                        setCreatingWorktree(false);
+              {isEverythingHere && (
+                <div className="gv-row">
+                  <input
+                    className="gv-input"
+                    style={{ flex: 1 }}
+                    aria-label="Name of the new branch"
+                    placeholder="New branch, such as fix/login"
+                    value={newBranch}
+                    onChange={(e) => setNewBranch(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    disabled={creatingWorktree || !isBranchName(toBranchName(newBranch)) || !activeCwd}
+                    onClick={async () => {
+                      const safe = toBranchName(newBranch);
+                      if (!isBranchName(safe) || !activeCwd || creatingWorktreeRef.current) return;
+                      const reqClient = client;
+                      const reqHostGen = panelHostGenRef.current;
+                      const reqCwd = activeCwd;
+                      creatingWorktreeRef.current = true;
+                      setCreatingWorktree(true);
+                      const emptied = emptiedSince();
+                      try {
+                        await reqClient.call('git.worktree.create', { repoRoot: reqCwd, branchName: safe });
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        setNewBranch(emptied(newBranch));
+                        await refreshGit();
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        onNotify(`The worktree ${safe} was made`, 'success');
+                      } catch (err) {
+                        if (!isCurrentHost(reqClient, reqHostGen)) return;
+                        notifyRpcErr(err);
+                      } finally {
+                        if (isCurrentHost(reqClient, reqHostGen)) {
+                          creatingWorktreeRef.current = false;
+                          setCreatingWorktree(false);
+                        }
                       }
-                    }
-                  }}
-                >
-                  <Plus size={13} /> {creatingWorktree ? 'Adding…' : 'Add'}
-                </button>
-              </div>
+                    }}
+                  >
+                    <Plus size={13} /> {creatingWorktree ? 'Adding…' : 'Add'}
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Hidden Checkpoints */}
@@ -1289,32 +1297,36 @@ export function InspectorPanels(props: {
                       {cp.label} · {new Date(cp.createdAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })} · <code>{cp.commitSha.slice(0, 8)}</code>
                       {cp.repoPath && <div className="gv-muted gv-mono">{cp.repoPath}</div>}
                     </span>
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      style={{ flex: 'none' }}
-                      onClick={() => {
-                        const targetCwd = cp.repoPath ?? activeCwd;
-                        if (targetCwd) {
-                          setConfirmRestoreCheckpoint({ checkpoint: cp, cwd: targetCwd, sessionCwd: activeCwd });
-                        }
-                      }}
-                    >
-                      Go Back to It
-                    </button>
+                    {isEverythingHere && (
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        style={{ flex: 'none' }}
+                        onClick={() => {
+                          const targetCwd = cp.repoPath ?? activeCwd;
+                          if (targetCwd) {
+                            setConfirmRestoreCheckpoint({ checkpoint: cp, cwd: targetCwd, sessionCwd: activeCwd });
+                          }
+                        }}
+                      >
+                        Go Back to It
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
             )}
 
-            <ForgeCards
-              client={client}
-              isConnected={state.connection === 'connected'}
-              hostId={hostId}
-              cwd={activeCwd}
-              changes={gitStatus?.branch}
-              onNotify={onNotify}
-            />
+            {isEverythingHere && (
+              <ForgeCards
+                client={client}
+                isConnected={state.connection === 'connected'}
+                hostId={hostId}
+                cwd={activeCwd}
+                changes={gitStatus?.branch}
+                onNotify={onNotify}
+              />
+            )}
           </>
         )}
 

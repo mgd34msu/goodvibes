@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { programCommandSummary, type ProgramCommands } from '@goodvibes/contracts/programs';
 import { useReadings, type Reading, type WhyRead } from './readings.ts';
+import { hasAppCommand, mayDoEverything, type Rights } from './rights.ts';
 
 export interface SlashCommandSuggestion {
   readonly command: string;
@@ -29,6 +30,11 @@ export const BUILTIN_SLASH_SUGGESTIONS: readonly SlashCommandSuggestion[] = [
   { command: '/export', description: 'Save this chat as Markdown' },
   { command: '/settings', description: 'Settings' },
 ];
+
+/** Without those that lead to something this connection may not use. */
+export function builtinSlashSuggestions(rights: Rights): readonly SlashCommandSuggestion[] {
+  return mayDoEverything(rights) ? BUILTIN_SLASH_SUGGESTIONS : BUILTIN_SLASH_SUGGESTIONS.filter(({ command }) => hasAppCommand(rights, command));
+}
 
 export interface RawPluginCommandDescriptor {
   readonly name?: string | undefined;
@@ -116,8 +122,8 @@ export function onPluginChanged(client: GoodVibesClient, changed: () => void): (
   }) ?? (() => {});
 }
 
-/** The commands of the plugins, read again whenever a plugin changed or the connection is back. */
-export function usePluginSlashSuggestions(client: GoodVibesClient | null, connection: ConnectionState): {
+/** The commands of the plugins, read as soon as the rights are known, and again whenever a plugin changed or the connection is back. */
+export function usePluginSlashSuggestions(client: GoodVibesClient | null, connection: ConnectionState, rights?: Rights, isRightsKnown = true): {
   readonly suggestions: readonly SlashCommandSuggestion[];
   readonly reading: Reading | undefined;
   /** For a press, which may ask for the passkey. */
@@ -132,10 +138,10 @@ export function usePluginSlashSuggestions(client: GoodVibesClient | null, connec
   };
   useEffect(() => () => setSuggestions(NO_SUGGESTIONS), [client]);
   useEffect(() => {
-    if (!client || connection !== 'connected') return undefined;
+    if (!client || connection !== 'connected' || !isRightsKnown || !mayDoEverything(rights)) return undefined;
     load({});
     return onPluginChanged(client, () => load({ isChanged: true }));
-  }, [client, connection]);
+  }, [client, connection, rights, isRightsKnown]);
 
   return { suggestions, reading: readings['commands'], load: () => load({ isByPerson: true }) };
 }

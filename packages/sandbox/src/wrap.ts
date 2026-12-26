@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readlinkSync, statSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { isClosedInOtherHome } from './account-homes.ts';
 import {
   ContainmentUnavailableError,
   type ContainmentResourceLimits,
@@ -14,6 +16,7 @@ import {
 import { fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
 import { databaseMounts } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
+import { closedAmongFiles, gitForClosedFiles, withFirst } from './git-closed-files.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
@@ -69,6 +72,8 @@ import { filesOfWorktree, type KnownWorktree, openWorktrees, rightsOfWorktrees, 
 const OWN_PROGRAM_AT = '/run/goodvibes-program';
 /** Where a command sees the folder of `gitIdentityFolder`. */
 const GIT_SETTINGS_AT = '/run/goodvibes-git';
+/** The same for the folder of `gitForClosedFiles`. */
+const CLOSED_GIT_AT = '/run/goodvibes-closed-files';
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -93,6 +98,8 @@ export interface WrappedCommand {
   readonly keepFor?: ((pid: number) => void) | undefined;
   /** What every Git of the command has pushed, once it is released. Only where they report to the sandbox anyway, see `listenForPushes`. */
   readonly pushes?: readonly GitPush[] | undefined;
+  /** The id that the sandbox is known by (see "mac-families.ts"). It is the command's own as well. */
+  readonly id?: string | undefined;
 }
 
 function applyPostWrapResourceLimits(
@@ -212,6 +219,8 @@ export function wrapContainedCommand(
      */
     readonly hasOwnTerminal?: boolean | undefined;
     readonly resourceLimits?: ContainmentResourceLimits | undefined;
+    /** The id the caller has for the command already. */
+    readonly id?: string | undefined;
   },
 ): WrappedCommand {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
@@ -374,26 +383,30 @@ export function wrapContainedCommand(
       ? linksInOwnHome(ownHome, realHome, [realCwd, ...programPlacesOn(process.env['PATH'] ?? '').map(({ at }) => at)]
           .filter((path) => !expandedDeniedTargets.some((denied) => isPathAtOrInside(path, denied) || isPathAtOrInside(denied, path))))
       : [];
+    const closedFiles = options.noOtherPrograms || options.ownFolderOnly || forGit
+      ? new Map<string, readonly string[]>()
+      : closedAmongFiles(expandedDeniedTargets, (path) => pathEntryLstat(path) !== null);
 
     if (bwrap) {
       // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
       // standard system prefixes (e.g. ~/.bun, ~/.local/share/mise, ~/.nvm, ~/.volta, ~/.cargo/bin)
       // while NEVER exposing `/`, `/tmp`, `/run`, `/var/*`, `/dev/shm`, `/sys`, `/root`, `/home`, `/Users`,
-      // $HOME, another user's home, or any sensitive subpath or its ancestors (parity with main:sandbox/backend.ts).
+      // $HOME, another home folder as a whole, or any sensitive subpath or its ancestors.
       const BLOCKED_AUTO_BIND_SUBTREES = ['/tmp', '/private/tmp', '/private/var/tmp', '/run', '/var/run', '/var/log', '/var/lib', '/var/tmp', '/dev/shm', '/sys', '/root', '/home', '/Users'];
       const HOME_HOSTING_ROOTS = new Set(['/home', '/Users', '/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp']);
       const isBlockedAutoBindDir = (dir: string): boolean => {
         for (const blocked of BLOCKED_AUTO_BIND_SUBTREES) {
           if (dir === blocked) return true;
           // Allow user-owned tool-manager subdirs strictly INSIDE `realHome` (checked below),
-          // even when an isolated/ephemeral `$HOME` lives under `/tmp`, but NEVER sibling dirs or other users' homes.
+          // even when an isolated/ephemeral `$HOME` lives under `/tmp`, but NEVER what lies beside it there.
           if (!HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
             return true;
           }
           if (HOME_HOSTING_ROOTS.has(blocked) && dir.startsWith(`${blocked}/`)) {
-            if (!realHome || dir === realHome || escapesRelative(relative(realHome, dir))) {
-              return true;
-            }
+            const isOutside = blocked === '/home' || blocked === '/Users'
+              ? isClosedInOtherHome(dir, realHome)
+              : !realHome || escapesRelative(relative(realHome, dir));
+            if (dir === realHome || isOutside) return true;
           }
         }
         return false;
@@ -427,12 +440,8 @@ export function wrapContainedCommand(
         ) {
           return true;
         }
-        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-          const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
-          if (!isOwnRuntimeBinary && (!realHome || escapesRelative(relative(realHome, norm)))) {
-            return true;
-          }
-        }
+        const isOwnRuntimeBinary = Boolean(ownExecPath && (norm === ownExecPath || norm === ownExecReal));
+        if (!isOwnRuntimeBinary && isClosedInOtherHome(norm, realHome)) return true;
         if (expandedDeniedTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
           return true;
         }
@@ -449,7 +458,8 @@ export function wrapContainedCommand(
             for (const p of new Set([resolvedBin, realBin])) {
               const parentDir = dirname(p);
               if (isInOwnFolder(p)) continue;
-              if ((parentDir === '/tmp' || isBlockedAutoBindDir(parentDir)) && !seenRoBinds.has(p)) {
+              // A folder that the command's own one lies in isn't shown for it either.
+              if ((parentDir === '/tmp' || isBlockedAutoBindDir(parentDir) || isPathStrictlyInside(realCwd, parentDir)) && !seenRoBinds.has(p)) {
                 seenRoBinds.add(p);
                 addedRoBinds.push(p);
                 realPlaces.set(p, realBin);
@@ -558,9 +568,7 @@ export function wrapContainedCommand(
         ) {
           return false;
         }
-        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-          if (!realHome || escapesRelative(relative(realHome, norm))) return false;
-        }
+        if (isClosedInOtherHome(norm, realHome)) return false;
         if (
           FORBIDDEN_SYSTEM_ROOTS.has(norm)
           || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
@@ -886,9 +894,7 @@ export function wrapContainedCommand(
         ) {
           return true;
         }
-        if (norm.startsWith('/home/') || norm.startsWith('/Users/')) {
-          if (!realHome || !isPathAtOrInside(norm, realHome)) return true;
-        }
+        if (isClosedInOtherHome(norm, realHome)) return true;
         if (!isInOneOf(norm, writableBoundRoots)) return true;
         if (!isPathEqual(norm, lexicalCandidate) && isPathAtOrInside(lexicalCandidate, norm)) return true;
         if (isInsideSensitiveDirCover(norm) || isSensitivePathOrTarget(norm) || isInsideExistingNestedRoDir(norm)) return true;
@@ -1271,6 +1277,7 @@ export function wrapContainedCommand(
       const gitIdentity = forGit?.settings ? null : gitIdentityFolder(
         realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], { asSystemFile: !settingsAreCovered, at: GIT_SETTINGS_AT },
       );
+      const closedGit = gitForClosedFiles(realHome, closedFiles, 'real');
       const settingsForGit = forGit?.settings ?? (gitIdentity ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
       const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome);
@@ -1284,6 +1291,7 @@ export function wrapContainedCommand(
       });
       const settingsMounts: readonly Mount[] = [
         ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: GIT_SETTINGS_AT } as const] : []),
+        ...(closedGit ? [{ kind: 'ro-bind', source: closedGit, path: CLOSED_GIT_AT } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
         ...(forGit?.reads ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
         ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
@@ -1385,7 +1393,9 @@ export function wrapContainedCommand(
         : [];
       const list = helperList(helper ? mounts : [], closedFolders, watched, sharedCovers, helper?.canWatch ? later : undefined);
       const hasShell = Boolean(options.hasOwnTerminal || (helper?.language === 'bun' && standIns));
-      const command = [...before, ...effectiveArgv];
+      const command = closedGit
+        ? [...withFirst(CLOSED_GIT_AT), ...before, ...withNamedGits(effectiveArgv, { folder: CLOSED_GIT_AT })]
+        : [...before, ...effectiveArgv];
       const inSandbox = hasShell ? behindShell(command, Boolean(options.hasOwnTerminal)) : command;
 
       return applyPostWrapResourceLimits(
@@ -1467,11 +1477,17 @@ export function wrapContainedCommand(
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
     })), gitSettingsFile, openSettings, isAlone);
     const script = ownGit || !needsSettings ? null : gitThatFindsSettings(rawHome, gitSettingsFile, { real: join(realCwd, '.git'), top: realCwd }, openSettings);
-    const firstGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
+    const otherGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
+    const closedGit = gitForClosedFiles(rawHome, closedFiles, !otherGit ? 'real' : ownGit && isAlone ? 'alone' : 'own');
+    const firstGit = closedGit === null
+      ? otherGit
+      : { folder: closedGit, writable: [], env: {}, pushes: [], ...otherGit, readable: [...(otherGit?.readable ?? []), closedGit] };
     const gitCommand = firstGit && forGit ? { ...firstGit, env: { ...firstGit.env, [GIT_FOLDER_VARIABLE]: firstGit.folder } } : firstGit;
     const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile) : null;
     const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
-    const command = ownGit ? withNamedGits(named, ownGit) : named;
+    const namedGit = closedGit ?? ownGit?.folder;
+    const command = namedGit === undefined ? named : withNamedGits(named, { folder: namedGit });
+    const start = closedGit ? [...withFirst(closedGit), ...before] : before;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
@@ -1505,7 +1521,9 @@ export function wrapContainedCommand(
       const effectivePrivateTmpDir = options.privateTmpDir?.trim()
         ? options.privateTmpDir.trim()
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
+      const id = options.id ?? randomUUID();
       const { args, end } = startSeatbelt(rawHome, buildSeatbeltRules(realCwd, Boolean(options.isolateNetwork), rawHome, effectivePrivateTmpDir, {
+        id,
         extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.flatMap((git) => (git.writable && !git.isInFixed ? closedIn(git) : []))],
         extraRwBinds: options.extraRwBinds,
         writableInRo: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
@@ -1531,7 +1549,7 @@ export function wrapContainedCommand(
             ...args,
             '--',
             ...seatbeltStart(options.isCheckedCwd ? realCwd : undefined, { GIT_CONFIG_GLOBAL: gitSettingsFile, ...gitCommand?.env }, gitCommand?.folder, seatbeltRoFiles),
-            ...before,
+            ...start,
             ...command,
           ],
           ...release,
@@ -1539,6 +1557,7 @@ export function wrapContainedCommand(
             end();
             return release.release?.() ?? [];
           }),
+          id,
           sandboxedWithBwrap: false,
           sandboxBackend: 'seatbelt',
           containmentStatus: 'active',
@@ -1574,7 +1593,7 @@ export function wrapContainedCommand(
         extraRwBinds: options.extraRwBinds,
         ownFolders,
         ownHome,
-        before,
+        before: start,
         isSessionTmp,
         readOnlyCwd: options.readOnlyCwd,
         homeDir: rawHome,

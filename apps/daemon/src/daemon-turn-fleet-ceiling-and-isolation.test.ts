@@ -709,11 +709,8 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       const writeOnlyDevId = await pairDevice('WriteOnly Kiosk', ['session:write']);
 
       const pushed: Array<{ deviceId: string; title: string; body: string; data?: Readonly<Record<string, unknown>> | undefined }> = [];
-      const origProtoDispatch = RemoteAccessService.prototype.dispatchPush;
-      RemoteAccessService.prototype.dispatchPush = async function (input) {
-        pushed.push({ deviceId: input.deviceId, title: input.title, body: input.body, data: input.data });
-        return { sent: 1 };
-      } as RemoteAccessService['dispatchPush'];
+      const originalNotify = RemoteAccessService.prototype.notify;
+      RemoteAccessService.prototype.notify = ({ deviceId, title, body, data }) => pushed.push({ deviceId, title, body, data });
 
       try {
         const sess = daemon.engine.createSession({ projectId: proj.id, title: 'Push Test Session' });
@@ -764,7 +761,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
           expect(body).toContain(vaultSecret);
         }
       } finally {
-        RemoteAccessService.prototype.dispatchPush = origProtoDispatch;
+        RemoteAccessService.prototype.notify = originalNotify;
       }
     } finally {
       await daemon.stop();

@@ -55,6 +55,13 @@ export const SETTINGS_SECTION_META: Readonly<Record<SettingsSection, { readonly 
   },
 };
 
+/** What a section has on a connection that may not do everything, where that is less. */
+export const LIMITED_SECTION_META: typeof SETTINGS_SECTION_META = {
+  ...SETTINGS_SECTION_META,
+  voice: { title: 'Voice', subtitle: 'The wake word this browser listens for.' },
+  migration: { title: 'Desktop app', subtitle: 'How the app behaves on this computer.' },
+};
+
 /** `keywords` are in small letters, as what is typed is compared. */
 export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   readonly section: SettingsSection;

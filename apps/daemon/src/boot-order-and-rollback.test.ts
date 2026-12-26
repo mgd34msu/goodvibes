@@ -345,7 +345,7 @@ describe('Boot-order outbox draining & delayed crash-rollback stability window',
     }
   });
 
-  test('startDaemon leaves failed-start recorded during stability window and commits cleanly on graceful stop()', async () => {
+  test('an ordinary end during the stability window is no failed start, and does not yet show that the version runs', async () => {
     const dir = makeTempDir('gv-daemon-stability-live-');
     try {
       const daemon = await startDaemon({
@@ -366,14 +366,14 @@ describe('Boot-order outbox draining & delayed crash-rollback stability window',
         await daemon.stop();
       }
 
-      // Graceful daemon.stop() cancels timer and commits healthy boot so clean restarts don't trigger rollback
+      // Otherwise the version before could not come back any more, should this one crash later
       expect(existsSync(join(dir, 'lifecycle.json'))).toBe(true);
       const afterGracefulStop = new BootRollbackCoordinator({
         dataDir: dir,
         currentVersion: DAEMON_VERSION,
       }).readMarker();
       expect(afterGracefulStop.failedStartTimestamps).toEqual([]);
-      expect(afterGracefulStop.lastStartedVersion).toBe(DAEMON_VERSION);
+      expect(afterGracefulStop.lastStartedVersion).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -428,7 +428,7 @@ describe('Boot-order outbox draining & delayed crash-rollback stability window',
       writeFileSync(binPath, 'the new version', 'utf8');
       writeFileSync(`${binPath}.previous`, 'the version before', 'utf8');
       writePreviousVersionSidecar(binPath, '1.0.0');
-      const old = new BootRollbackCoordinator({ dataDir: dir, currentVersion: '1.0.0' });
+      const old = new BootRollbackCoordinator({ dataDir: dir, currentVersion: '1.0.0', dbPath: join(dir, 'goodvibes.db') });
       old.markBootHealthy();
       old.recordPreviousVersion('1.0.0', DAEMON_VERSION, ['mod-shelf']);
 

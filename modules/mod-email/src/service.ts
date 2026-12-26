@@ -92,7 +92,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     if (!cols.some((c) => c.name === 'reply_to')) db.exec('ALTER TABLE mod_emails ADD COLUMN reply_to TEXT');
     db.query("UPDATE mod_emails SET attachment_tries = ? WHERE id LIKE 'ext\\_%' ESCAPE '\\'").run(LOOK_AGAIN_TRIES);
   },
-}];
+}, MAIL_LIST_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -155,6 +155,7 @@ import { fetchImapFile, readStoredImapMails } from './imap-known-mail.ts';
 import { rereadOldImapMails, REREAD_TRIES } from './imap-reread.ts';
 import { appendDraftViaImap, fetchRecentViaImap, type ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
+import { MAIL_LIST_MIGRATION, pageOfMails } from './mail-list.ts';
 import {
   composeRfc5322Message,
   decodeRfc2047,
@@ -1758,22 +1759,39 @@ export class EmailService {
     return { synced: 0, provider: 'none' };
   }
 
-  /** Listing received messages records external exposure for the calling session. */
-  list(folder?: EmailFolder, limit = 50, sessionId?: string): EmailMessageRecord[] {
+  /**
+   * One page of the mails, the newest first, and how many there are in all; with a query, of those that hold every word
+   * of it. Listing received messages records external exposure for the calling session.
+   */
+  page(wanted: {
+    readonly folder?: EmailFolder | undefined;
+    readonly query?: string | undefined;
+    readonly limit: number;
+    readonly offset?: number | undefined;
+    /** So much of each text is given, with "…" where it goes on; all of it when left out. */
+    readonly previewChars?: number | undefined;
+    readonly sessionId?: string | undefined;
+  }): { readonly messages: EmailMessageRecord[]; readonly total: number } {
+    const { folder, query, limit, offset = 0, previewChars, sessionId } = wanted;
     if (folder !== undefined && !VALID_FOLDERS.has(folder)) {
       throw new Error(`Invalid email folder: "${String(folder)}"`);
     }
-    const clampedLimit = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
-    const rows = this.db.query<
-      {
-        id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
-        account_id: string | null; thread_id: string | null; message_id: string | null; in_reply_to: string | null;
-        references_hdr: string | null; uid: number | null; flags_json: string | null; triage_status: string | null;
-      },
-      [string | null, string | null, number]
-    >('SELECT * FROM mod_emails WHERE (? IS NULL OR folder = ?) ORDER BY received_at DESC LIMIT ?')
-      .all(folder ?? null, folder ?? null, clampedLimit);
-    return this.mailsFor(rows, normalizeEmailSessionId(sessionId));
+    const { rowIds, total } = pageOfMails(this.db, { folder, query, limit, offset });
+    const chars = previewChars === undefined ? undefined : Math.max(0, Math.floor(previewChars) || 0);
+    const body = chars === undefined
+      ? 'body'
+      : `CASE WHEN length(body) > ${chars} THEN rtrim(substr(body, 1, ${chars})) || '…' ELSE body END AS body`;
+    const rows = this.db.query<Parameters<EmailService['mapEmailRow']>[0] & { readonly r: number }, [string]>(
+      `SELECT rowid AS r, id, folder, from_addr, to_addr, reply_to, subject, ${body}, received_at, account_id, thread_id, message_id,
+              in_reply_to, references_hdr, uid, flags_json, triage_status
+       FROM mod_emails WHERE rowid IN (SELECT value FROM json_each(?))`,
+    ).all(JSON.stringify(rowIds));
+    const byRowId = new Map(rows.map((row) => [row.r, row]));
+    return { messages: this.mailsFor(rowIds.flatMap((r) => byRowId.get(r) ?? []), normalizeEmailSessionId(sessionId)), total };
+  }
+
+  list(folder?: EmailFolder, limit = 50, sessionId?: string): EmailMessageRecord[] {
+    return this.page({ folder, limit: Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50))), sessionId }).messages;
   }
 
   /** Reading an inbound email marks the reading session as externally exposed (prompt-injection defense). */

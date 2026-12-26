@@ -3,6 +3,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
+import { haveSameEntries } from './git-index.ts';
 import { readFileAt } from './git-settings.ts';
 import { removeAllSync, removeIfPossible } from './rights.ts';
 
@@ -441,6 +442,8 @@ export class GitFiles {
       if (name === 'packed-refs') {
         removeIfPossible(this.noteOn(name));
         copyTo(this.noteOn(name), next);
+      } else if (name === 'index') {
+        this.keepIndex(real, next);
       } else if (name === 'HEAD') {
         this.same.set(name, { real: now, copy: stamp });
         this.note();
@@ -451,6 +454,34 @@ export class GitFiles {
       this.same.set(name, { real: now, copy: stamp });
     }
     if (!isNoted) this.note();
+  }
+
+  /** To tell later what another program has changed in it. Git always makes a new file for it, so a second name keeps the old one. */
+  private keepIndex(real: string, copy: string): void {
+    const kept = this.noteOn('index');
+    removeIfPossible(kept);
+    try {
+      linkSync(real, kept);
+    } catch {
+      // It is on another drive, there is none, or the drive knows no second names.
+      copyTo(kept, copy);
+    }
+  }
+
+  /** Whether another program has only noted in the index when files were last changed, as `git status` does. */
+  private isSameIndex(real: string, last: Stamp): boolean {
+    const [kept, inode] = [this.noteOn('index'), (stamp: Stamp) => /^file \d+:\d+:/.exec(stamp ?? '')?.[0]];
+    const now = stampOf(kept);
+    // Not every program makes a new file for it. Then the second name leads to what has been changed.
+    if (now === null || (now !== last && inode(now) === inode(last))) return false;
+    const copy = this.noteOn('index.now');
+    removeIfPossible(copy);
+    try {
+      copyTo(copy, real);
+      return haveSameEntries(this.real, kept, copy);
+    } finally {
+      removeIfPossible(copy);
+    }
   }
 
   private note(): void {
@@ -548,14 +579,15 @@ export class GitFiles {
           this.same.set(name, { real: now, copy });
           return;
         }
-        if (name !== 'packed-refs') {
+        if (name === 'packed-refs') {
+          this.mergePackedRefs(next, real);
+          isDeleted = false;
+        } else if (name !== 'index' || !this.isSameIndex(real, last.real)) {
           this.notes.add(`Another program has changed ${join(this.real, name)} meanwhile, so what a Git of the command has written there was not saved.`);
           // The next Git finds what the other program has written.
           this.same.set(name, { real: '', copy });
           return;
         }
-        this.mergePackedRefs(next, real);
-        isDeleted = false;
       }
       const stamp = stampOf(next);
       if (stamp === null && !isDeleted) throw new Error('what is new of it has gone');

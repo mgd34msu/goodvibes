@@ -38,11 +38,17 @@ const NAMED_SETTINGS = 20;
 export type Settings = Map<string, readonly (string | null)[]>;
 
 export function askGit(...args: readonly string[]): string | null {
+  const answer = askGitWith([], ...args);
+  return answer && new TextDecoder().decode(answer);
+}
+
+/** The same with more variables (`NAME=value`). Paths in what it answers can be in any encoding. */
+export function askGitWith(variables: readonly string[], ...args: readonly string[]): Uint8Array | null {
   const res = runBackendSyncProbe(
-    ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, 'HOME=/', 'git', '-C', '/', ...args],
+    ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, 'HOME=/', ...variables, 'git', '-C', '/', ...args],
     { stdout: 'pipe', stderr: 'ignore' },
   );
-  return res.exitCode === 0 ? new TextDecoder().decode(res.stdout) : null;
+  return res.exitCode === 0 ? res.stdout : null;
 }
 
 /** Throws what the system says when a file can't be read. Git itself only says that it can't. */
@@ -387,7 +393,7 @@ export class GitSettingsCopy {
     // The second line is what `GitFiles` keeps there.
     for (const ending of [
       '', '.of', '.before', '.link', '.next', '.never', '.hooks',
-      '.files', '.files.next', '.packed-refs', '.locks', '.again', '.HEAD', '.trees',
+      '.files', '.files.next', '.packed-refs', '.index', '.index.now', '.locks', '.again', '.HEAD', '.trees',
     ]) removeIfPossible(`${this.folder}${ending}`);
   }
 

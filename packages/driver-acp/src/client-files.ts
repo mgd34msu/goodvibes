@@ -2,7 +2,7 @@
 import { closeSync, fstatSync, readFileSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { isGoodVibesDatabaseFile, isPathAtOrInside, openInPlace } from '@goodvibes/sandbox';
+import { isGoodVibesDatabaseFile, isPathAtOrInside, openInPlace, whyNotThere } from '@goodvibes/sandbox';
 import { AcpRequestError } from './protocol.ts';
 
 const BAD_REQUEST = -32602;
@@ -48,6 +48,10 @@ export async function readClientFile(
     leadsTo(resolve(cwd, asked)),
     ...roots.map((root) => realpath(root).catch(() => undefined)),
   ]);
+  for (const [i, folder] of folders.entries()) {
+    const why = folder === undefined ? undefined : whyNotThere(roots[i]!, folder, true);
+    if (why) throw new AcpRequestError(why.message, FAILED);
+  }
   if (!found || !folders.some((folder) => folder !== undefined && isPathAtOrInside(found.place, folder))) {
     return refuse('is outside the folders of this session');
   }

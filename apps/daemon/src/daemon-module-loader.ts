@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   defineModule,
@@ -81,6 +81,7 @@ import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import { folderInWorktree } from './project-places.ts';
 import { createPurchaseHost } from './purchase-host.ts';
 import { extractManagedAllowedPlugins, isPluginAllowedByAllowlist } from './rpc-plugin-admin.ts';
 import { registerExecutionRpcs } from './execution-rpcs.ts';
@@ -210,8 +211,14 @@ export function createContractWorktreeTools(deps: {
         ownership: 'contract',
         requireOsContainment: requireGitOsContainment,
       });
-      // A project's folder that is not in the last commit yet is missing in the worktree.
-      if (projectFolder) mkdirSync(join(wt.path, projectFolder), { recursive: true });
+      try {
+        if (projectFolder) folderInWorktree(wt.path, projectFolder);
+      } catch (err) {
+        await removeManagedWorktree(input.projectPath, wt.path, {
+          deleteBranch: true, branchName: wt.branch, force: true, requireOsContainment: requireGitOsContainment,
+        }).catch(() => {});
+        throw err;
+      }
       return {
         worktreePath: wt.path,
         projectFolder,

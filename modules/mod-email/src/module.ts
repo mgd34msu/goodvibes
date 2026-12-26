@@ -479,9 +479,9 @@ export function createEmailModule(
         riskClass: 'admin',
         description: 'Say how large the pages of a PDF attached to an email are, or draw one of them, or fetch the words on some with their places',
         inputSchema: z.object({ attachmentId: z.string().min(1), ...PDF_QUESTION, ...OF_AN_OPENING }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           chats.ofCall();
-          return { ...await getService().aboutPdf(p.attachmentId, p), ...openings.given(p) };
+          return { ...await getService().aboutPdf(p.attachmentId, p, call?.signal), ...openings.given(p) };
         },
       });
       ctx.registerRpc({

@@ -1077,9 +1077,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     riskClass: 'read',
     description: 'Say how large the pages of a PDF attached to a message are, or draw one of them, or fetch the words on some with their places',
     inputSchema: attachmentInput.extend(PDF_QUESTION),
-    handler: async (p) => {
+    handler: async (p, call) => {
       assertSessionScope(p.sessionId);
-      return answerAboutPdf(await shownFile(dataDir, p.sessionId, `${p.messageId}\n${p.attachmentId}`, () => attachmentOf(p)), p);
+      return answerAboutPdf(await shownFile(dataDir, p.sessionId, `${p.messageId}\n${p.attachmentId}`, () => attachmentOf(p)), p, call?.signal);
     },
   });
 

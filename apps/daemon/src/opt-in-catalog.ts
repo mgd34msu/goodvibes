@@ -1284,7 +1284,7 @@ export function createDefaultOptInCatalog(deps: {
       return wrapModuleWithWarmSecrets(createEmailModule(deps.db, deps.exposure, undefined, {
         officeText: officeTextIn,
         ...(dataDir ? {
-          pdfAnswer: (attachmentId, fetchFile, question) => fromMailFile(dataDir, attachmentId, fetchFile, (path) => answerAboutPdf(path, question)),
+          pdfAnswer: (attachmentId, fetchFile, question, signal) => fromMailFile(dataDir, attachmentId, fetchFile, (path) => answerAboutPdf(path, question, signal)),
           pictureAnswer: (attachmentId, fetchFile, page) => mailPictureToShow(dataDir, attachmentId, fetchFile, page),
           onFilesGone: (attachmentIds) => {
             void removeMailFiles(dataDir, attachmentIds).catch((err: unknown) => {

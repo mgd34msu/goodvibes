@@ -21,6 +21,9 @@ const MAX_CHECKIN_MOOD_CHARS = 128;
 const MAX_CHECKIN_NOTE_CHARS = 16_384;
 
 export class CheckinStore {
+  /** Called when a check-in comes or goes. */
+  onListChanged: (() => void) | undefined;
+
   constructor(
     private readonly db: Database,
     private readonly options?: CheckinStoreOptions,
@@ -115,6 +118,7 @@ export class CheckinStore {
     const createdAt = Date.now();
     this.db.query('INSERT INTO mod_checkins (id, mood, energy, note, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(id, mood ?? null, input.energy ?? null, note, createdAt);
+    this.onListChanged?.();
     return {
       id,
       ...(mood !== undefined ? { mood } : {}),
@@ -140,7 +144,9 @@ export class CheckinStore {
 
   delete(id: string, sessionId?: string): boolean {
     this.assertWritable(sessionId);
-    return this.db.query('DELETE FROM mod_checkins WHERE id = ?').run(id).changes > 0;
+    const isDeleted = this.db.query('DELETE FROM mod_checkins WHERE id = ?').run(id).changes > 0;
+    if (isDeleted) this.onListChanged?.();
+    return isDeleted;
   }
 }
 
@@ -171,6 +177,7 @@ export function createCheckinsModule(
       generation += 1;
       const gen = generation;
       const activeStore = getStore();
+      activeStore.onListChanged = () => ctx.listChanged?.('checkins');
       const assertActive = (): CheckinStore => {
         if (disposed || gen !== generation || !store) {
           throw new Error('Check-ins module disposed');

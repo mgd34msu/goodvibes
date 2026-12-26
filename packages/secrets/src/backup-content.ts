@@ -44,8 +44,8 @@ const MAIL = 'mail';
 const DICTATIONS: readonly string[] = ['voice-recordings', 'dictation'];
 
 export const DURABLE_HOME_DIRS: readonly string[] = [
-  'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', 'opened-files', 'models', ATTACHMENTS,
-  ...DICTATIONS, ...WORKED_IN,
+  'compaction-snapshots', 'ecosystem', 'skills', 'saved-blocks', 'themes', 'archives', 'opened-files', 'unsent-images', 'cli-history', 'models',
+  ATTACHMENTS, ...DICTATIONS, ...WORKED_IN,
 ];
 
 /** What a version that was undone has left beside a database, with what the version now has no place for. */

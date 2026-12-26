@@ -188,13 +188,10 @@ class CalendarScreen extends PagesScreen<Page> {
   /** In the month that is now, the first look goes to what is next, unless the person has moved already. */
   private toNextEvent(): void {
     const { first, events = [] } = this.month;
-    if (this.screen.path.length > 1 || this.screen.selectedIndex > 0 || first.getTime() !== thisMonth().getTime()) return;
+    if (this.isTouched || this.screen.path.length > 1 || first.getTime() !== thisMonth().getTime()) return;
     const now = Date.now();
     const next = events.filter(({ endIso }) => Date.parse(endIso) >= now).sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso))[0];
-    const at = this.monthView().rows.findIndex(({ id }) => id === next?.id);
-    if (at < 0) return;
-    this.screen.selectedIndex = at;
-    this.renderNow();
+    this.beginAt(this.monthView().rows.findIndex(({ id }) => id === next?.id));
   }
 
   private async loadCalendars(): Promise<void> {
@@ -371,6 +368,7 @@ class CalendarScreen extends PagesScreen<Page> {
                 id: status,
                 label,
                 ...(answered === status ? { right: '✓' } : {}),
+                decides: true,
                 run: () => this.answer(event, status, label),
               })),
               this.field(
@@ -392,14 +390,15 @@ class CalendarScreen extends PagesScreen<Page> {
   private deleteView(event: CalendarEvent): View {
     const title = `Delete ${event.title}?`;
     const keep = { id: 'keep', label: 'Keep it', run: () => this.back() };
-    if (!eventRepeats(event)) return { title, lines: [], rows: [keep, { id: 'delete', label: 'Delete', isDanger: true, run: () => this.remove(event) }] };
+    const remove = { isDanger: true, decides: true };
+    if (!eventRepeats(event)) return { title, lines: [], rows: [keep, { id: 'delete', label: 'Delete', ...remove, run: () => this.remove(event) }] };
     return {
       title,
       lines: [{ text: 'This event repeats.' }],
       rows: [
         keep,
-        { id: 'date', label: `Delete only ${eventWhen(event)}`, isDanger: true, run: () => this.remove(event, 'date') },
-        { id: 'series', label: 'Delete the whole series with all its dates', isDanger: true, run: () => this.remove(event, 'series') },
+        { id: 'date', label: `Delete only ${eventWhen(event)}`, ...remove, run: () => this.remove(event, 'date') },
+        { id: 'series', label: 'Delete the whole series with all its dates', ...remove, run: () => this.remove(event, 'series') },
       ],
     };
   }
@@ -520,6 +519,7 @@ class CalendarScreen extends PagesScreen<Page> {
           label: 'Disconnect',
           detail: 'its events go from your calendar here',
           isDanger: true,
+          decides: true,
           run: () => this.change('Disconnecting', async () => {
             await this.call('calendar.accounts.remove', { id: account.id });
             if (this.page.at === 'account') this.back();
@@ -559,6 +559,7 @@ class CalendarScreen extends PagesScreen<Page> {
           id: 'unfollow',
           label: 'Stop following it',
           isDanger: true,
+          decides: true,
           run: () => this.change('Removing its events', async () => {
             await this.call('calendar.subscriptions.remove', { id: feed.id });
             if (this.page.at === 'unfollow') this.back(2);

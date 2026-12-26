@@ -1,4 +1,4 @@
-import { whyNotLoaded } from '@goodvibes/client-runtime';
+import { NOT_REACHED, whyNotLoaded } from '@goodvibes/client-runtime';
 import type { TuiThemeTokens } from '../themes.ts';
 import { sanitizeModalInput } from './layout.ts';
 
@@ -36,6 +36,9 @@ export const isListNotLoaded = (notice: string | undefined): boolean => notice?.
 export const NOT_LOADED = 'Not loaded.';
 
 export const isFailure = (notice: string | undefined): boolean => notice?.startsWith(FAILED) ?? false;
+
+/** Whether a notice stops being true as soon as the connection is back. */
+export const saysAway = (notice: string | undefined): boolean => notice?.includes(NOT_REACHED) ?? false;
 
 /** How every screen shows its notice line. */
 export function noticeLine(notice: string, tokens: TuiThemeTokens): { readonly text: string; readonly style: { readonly fg: string; readonly bold: true } } {

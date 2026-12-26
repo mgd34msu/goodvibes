@@ -293,6 +293,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'email.drafts.sync': 'agent',
   'email.expectations.add': 'ui',
   'email.expectations.list': 'ui',
+  'email.expectations.remove': 'ui',
   'email.ingest': 'webhook',
   'email.list': 'ui',
   'email.older': 'ui',

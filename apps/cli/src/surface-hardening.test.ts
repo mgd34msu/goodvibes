@@ -366,6 +366,7 @@ describe('Cycle 8 Domain 6 & Domain 4 #15 CLI/TUI remediations', () => {
       await flushMicrotasks();
       expect(gridText()).toContain('OPENAI_API_KEY');
       ctrl!.feedInput('\x1b'); // leave set-key
+      ctrl!.feedInput('\x1b[20~'); // F9 in between makes the next Esc a press of its own
       ctrl!.feedInput('\x1b'); // close providers modal
       await flushMicrotasks();
 

@@ -733,6 +733,7 @@ export function buildPanelsModal(input: {
         desc: sanitizeDisplayText(panel.pluginId),
         selected: idx === clampedPanelIdx,
         hitId: `panel:${idx}`,
+        of: `${panel.pluginId} ${panel.id}`,
       }));
 
   if (twoCol) {

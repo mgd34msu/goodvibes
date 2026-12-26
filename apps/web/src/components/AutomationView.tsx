@@ -17,13 +17,14 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { CI_WATCH_NODE_PREFIX, type ListPage } from '@goodvibes/contracts';
+import { CI_WATCH_NODE_PREFIX } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { isPasskeyMissing, isStepUpCancelledError, unwrapStepUpRawClient, type Asker } from '../lib/step-up-rpc.ts';
-import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
+import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useForgeList, type ForgeList, type ReadForgePage } from '../lib/use-forge-list.ts';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -217,6 +218,7 @@ export function AutomationView(props: {
   const [wfName, setWfName] = useState('');
   const [wfMaxConcurrency, setWfMaxConcurrency] = useState('4');
   const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
+  const wfRows = useRowKeys(wfSteps.length);
 
   // Triggers & Action Grants
   const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string; grantId?: string; grantDigest?: string }>>([]);
@@ -358,18 +360,17 @@ export function AutomationView(props: {
   const showForgeList = async <T,>(
     ofTab: AutomationSubTab,
     list: ForgeList<T>,
-    readPage: (from: Asker, cursor: string) => Promise<ListPage<T>>,
-    { isByPerson = false }: WhyRead = { isByPerson: true },
+    readPage: ReadForgePage<T>,
+    why?: WhyRead,
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient || activeTabRef.current !== ofTab) return;
     const reqHostGen = hostGenRef.current;
-    const from = isByPerson ? reqClient : unwrapStepUpRawClient(reqClient);
-    await list.load((cursor) => readPage(from, cursor), (err) => {
+    await list.load(readPage, (err) => {
       if (!isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== ofTab) return;
       if (isRpcNotFound(err)) setOffTab(ofTab);
-      else if (!isPasskeyMissing(err)) notifyRpcErr(err);
-    });
+      else notifyRpcErr(err);
+    }, why);
   };
 
   const loadMergeRequests = (why?: WhyRead): Promise<void> => showForgeList('gitlab', glMrs, async (from, cursor) => {
@@ -407,26 +408,27 @@ export function AutomationView(props: {
     setConfirmAction(null);
     if (state.connection === 'connected') setOffTab(undefined);
   }, [tab, state.connection, client]);
-  const ciNews = tab === 'ci'
+  /** Another value whenever the agent, another app or the service changed something in what this tab shows. */
+  const news = tab === 'ci'
     ? state.fleet.filter(({ id }) => id.startsWith(CI_WATCH_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join()
-    : undefined;
-  useReadingByItself(client, state.connection === 'connected', ciNews, (why) => void loadTab(why), tab);
+    : tab === 'workflows' || tab === 'triggers' || tab === 'watchers' ? state.listChanges?.[tab] : undefined;
+  useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(why), tab);
 
   const loadForgejoPrs = (): Promise<void> => showForgeList('forgejo', fjPrs, async (from, cursor) => {
     const res = await from.call<{ pullRequests?: readonly PullRequestRow[]; nextCursor?: string }>('forgejo.prs.list', { owner: fjOwner.trim(), repo: fjRepo.trim(), cursor });
     return { items: res.pullRequests ?? [], nextCursor: res.nextCursor };
   });
 
-  const loadLinearIssues = (): Promise<void> => showForgeList('linear', linIssues, async (from, cursor) => {
+  const loadLinearIssues = (why?: WhyRead): Promise<void> => showForgeList('linear', linIssues, async (from, cursor) => {
     const teamKey = linTeamKey.trim();
     const res = await from.call<{ issues?: readonly LinearIssueRow[]; nextCursor?: string }>('linear.issues.list', { ...(teamKey ? { teamKey } : {}), cursor });
     return { items: res.issues ?? [], nextCursor: res.nextCursor };
-  });
+  }, why);
 
-  const loadJiraIssues = (): Promise<void> => showForgeList('jira', jiraIssues, async (from, cursor) => {
+  const loadJiraIssues = (why?: WhyRead): Promise<void> => showForgeList('jira', jiraIssues, async (from, cursor) => {
     const res = await from.call<{ issues?: readonly JiraIssueRow[]; nextCursor?: string }>('jira.issues.search', { jql: jiraJql.trim(), cursor });
     return { items: res.issues ?? [], nextCursor: res.nextCursor };
-  });
+  }, why);
 
   return (
     <div className="gv-dest-stack">
@@ -495,8 +497,8 @@ export function AutomationView(props: {
                     <Plus size={12} /> Add Step
                   </button>
                 </div>
-                <div className="gv-row">
-                  <input className="gv-input" style={{ flex: 1 }} aria-label="Short name of the workflow" placeholder="Short name, such as release-check" value={wfId} onChange={(e) => setWfId(e.target.value)} />
+                <div className="gv-row-wrap">
+                  <input className="gv-input" style={{ flex: '1 1 230px', minWidth: 0 }} aria-label="Short name of the workflow" placeholder="Short name, such as release-check" value={wfId} onChange={(e) => setWfId(e.target.value)} />
                   <label className="gv-row gv-muted" style={{ fontSize: 12 }}>
                     Steps at the same time
                     <input className="gv-input" style={{ width: 64 }} type="number" min={1} max={16} value={wfMaxConcurrency} onChange={(e) => setWfMaxConcurrency(e.target.value)} />
@@ -512,7 +514,7 @@ export function AutomationView(props: {
                     setWfSteps((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
                   };
                   return (
-                    <div key={idx} className="gv-card" style={{ padding: 10, gap: 6 }}>
+                    <div key={wfRows.keys[idx]} className="gv-card" style={{ padding: 10, gap: 6 }}>
                       <div className="gv-row-between">
                         <strong style={{ fontSize: 12 }}>Step {idx + 1}</strong>
                         {wfSteps.length > 1 && (
@@ -522,6 +524,7 @@ export function AutomationView(props: {
                             aria-label={`Remove step ${step.id || idx + 1}`}
                             onClick={() => {
                               const removedId = step.id.trim();
+                              wfRows.drop(idx);
                               setWfSteps((prev) => prev
                                 .filter((_, i) => i !== idx)
                                 .map((s) => ({ ...s, dependsOn: s.dependsOn.filter((d) => d !== removedId) })));
@@ -531,10 +534,10 @@ export function AutomationView(props: {
                           </button>
                         )}
                       </div>
-                      <div className="gv-row">
+                      <div className="gv-row-wrap">
                         <input
                           className="gv-input gv-mono"
-                          style={{ width: 120 }}
+                          style={{ width: 100 }}
                           aria-label={`Step ${idx + 1} ID`}
                           placeholder={`step-${idx + 1}`}
                           value={step.id}
@@ -542,7 +545,7 @@ export function AutomationView(props: {
                         />
                         <input
                           className="gv-input"
-                          style={{ flex: 1 }}
+                          style={{ flex: '1 1 140px', minWidth: 0 }}
                           aria-label={`Step ${idx + 1} name`}
                           placeholder={`Step ${idx + 1} name`}
                           value={step.name}
@@ -574,20 +577,20 @@ export function AutomationView(props: {
                         onChange={(e) => updateStep({ prompt: e.target.value })}
                       />
                       {step.kind === 'tool' && (
-                        <div className="gv-row">
+                        <div className="gv-row-wrap">
                           <input
                             className="gv-input gv-mono"
-                            style={{ flex: 1 }}
+                            style={{ flex: '1 1 180px', minWidth: 0 }}
                             aria-label={`Step ${idx + 1} tool name`}
-                            placeholder="Name of the tool, such as exec"
+                            placeholder="Tool, such as exec"
                             value={step.toolName}
                             onChange={(e) => updateStep({ toolName: e.target.value })}
                           />
                           <input
                             className="gv-input gv-mono"
-                            style={{ flex: 1 }}
+                            style={{ flex: '1 1 260px', minWidth: 0 }}
                             aria-label={`Step ${idx + 1} tool input JSON`}
-                            placeholder='What it gets, as JSON, such as {"cmd":"bun test"}'
+                            placeholder='Its input: {"cmd":"bun test"}'
                             value={step.toolInputJson}
                             onChange={(e) => updateStep({ toolInputJson: e.target.value })}
                           />
@@ -597,7 +600,7 @@ export function AutomationView(props: {
                         <input
                           className="gv-input"
                           aria-label={`Step ${idx + 1} approval choices`}
-                          placeholder="What you can choose from, such as deploy, hold (optional)"
+                          placeholder="Choices (optional): deploy, hold"
                           value={step.choicesText}
                           onChange={(e) => updateStep({ choicesText: e.target.value })}
                         />
@@ -628,18 +631,18 @@ export function AutomationView(props: {
                       )}
                       <div className="gv-row-wrap" style={{ gap: 6, fontSize: 11 }} data-testid={`workflow-step-placement-${idx + 1}`}>
                         <input
-                          className="gv-input gv-mono"
-                          style={{ flex: 1, minWidth: 120 }}
+                          className="gv-input"
+                          style={{ flex: '1 1 210px', minWidth: 0 }}
                           aria-label={`Machine of step ${idx + 1}`}
-                          placeholder="ID of the machine it runs on (optional)"
+                          placeholder="ID of its machine (optional)"
                           value={step.placementNodeId}
                           onChange={(e) => updateStep({ placementNodeId: e.target.value })}
                         />
                         <input
                           className="gv-input"
-                          style={{ flex: 1, minWidth: 150 }}
+                          style={{ flex: '1 1 210px', minWidth: 0 }}
                           aria-label={`What the machine of step ${idx + 1} needs`}
-                          placeholder="What the machine needs, such as gpu"
+                          placeholder="What it needs, such as gpu"
                           value={step.placementCapabilitiesText}
                           onChange={(e) => updateStep({ placementCapabilitiesText: e.target.value })}
                         />
@@ -914,9 +917,9 @@ export function AutomationView(props: {
                 <div className="gv-muted" style={{ fontSize: 12 }}>
                   A trigger can run a command instead of asking the agent. It runs exactly what you enter here.
                 </div>
-                <div className="gv-row">
-                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Short name of the command" placeholder="Short name, such as lint-check" value={grantId} onChange={(e) => setGrantId(e.target.value)} />
-                  <input className="gv-input" style={{ flex: 1 }} aria-label="Your name" placeholder="Your name" value={grantConfirmedBy} onChange={(e) => setGrantConfirmedBy(e.target.value)} />
+                <div className="gv-row-wrap">
+                  <input className="gv-input gv-mono" style={{ flex: '2 1 250px', minWidth: 0 }} aria-label="Short name of the command" placeholder="Short name, such as lint-check" value={grantId} onChange={(e) => setGrantId(e.target.value)} />
+                  <input className="gv-input" style={{ flex: '1 1 120px', minWidth: 0 }} aria-label="Your name" placeholder="Your name" value={grantConfirmedBy} onChange={(e) => setGrantConfirmedBy(e.target.value)} />
                 </div>
                 <input className="gv-input" aria-label="What the command does" placeholder="What it does" value={grantDesc} onChange={(e) => setGrantDesc(e.target.value)} />
                 <div className="gv-row">
@@ -1242,6 +1245,7 @@ export function AutomationView(props: {
             <HooksPanel
               client={client}
               isConnected={state.connection === 'connected'}
+              changes={state.listChanges?.hooks}
               onNotify={onNotify}
               onModuleOff={() => setOffTab('hooks')}
             />
@@ -1273,7 +1277,7 @@ export function AutomationView(props: {
                     }),
                     async () => {
                       setGlTitle(''); setGlSource('');
-                      await loadMergeRequests();
+                      await loadMergeRequests({ isChanged: true });
                       onNotify('Created the merge request', 'success');
                     },
                     'gitlab.mrs.create',
@@ -1283,7 +1287,7 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Merge Requests{glMrs.isLoaded && ` (${forgeListCount(glMrs)})`}</strong>
+                <strong>Merge Requests{forgeListCount(glMrs)}</strong>
                 <ForgeListRows list={glMrs} noun="merge requests">
                   {(mr) => (
                     <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(mr.webUrl)}>
@@ -1346,7 +1350,7 @@ export function AutomationView(props: {
                     (c) => c.call('linear.issues.create', { teamId: linTeamId.trim(), title: linTitle.trim() }),
                     async () => {
                       setLinTitle('');
-                      await loadLinearIssues();
+                      await loadLinearIssues({ isChanged: true });
                       onNotify('Created Linear issue', 'success');
                     },
                     'linear.issues.create',
@@ -1356,7 +1360,7 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Issues{linIssues.isLoaded && ` (${forgeListCount(linIssues)})`}</strong>
+                <strong>Issues{forgeListCount(linIssues)}</strong>
                 <ForgeListRows list={linIssues} noun="issues">
                   {(iss) => (
                     <button type="button" className="gv-nav-item" onClick={() => void openExternalUrl(iss.url)}>
@@ -1393,7 +1397,7 @@ export function AutomationView(props: {
                     (c) => c.call('jira.issues.create', { projectKey: jiraProj.trim(), summary: jiraSummary.trim() }),
                     async () => {
                       setJiraSummary('');
-                      await loadJiraIssues();
+                      await loadJiraIssues({ isChanged: true });
                       onNotify('Created Jira issue', 'success');
                     },
                     'jira.issues.create',
@@ -1403,7 +1407,7 @@ export function AutomationView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Issues{jiraIssues.isLoaded && ` (${forgeListCount(jiraIssues)})`}</strong>
+                <strong>Issues{forgeListCount(jiraIssues)}</strong>
                 <ForgeListRows list={jiraIssues} noun="issues">
                   {(iss) => (
                     <div className="gv-row-between">

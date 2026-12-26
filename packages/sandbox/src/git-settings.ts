@@ -14,9 +14,9 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { freemem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { freeMemory } from './free-memory.ts';
 import { readStart } from './fs-safety.ts';
 import type { Mount } from './mounts.ts';
 import { FolderRights, giveBackMode, openForOwner, OWNER, removeIfPossible } from './rights.ts';
@@ -229,7 +229,7 @@ export function readFileAt(path: string): FileNow {
   try {
     const st = fstatSync(fd);
     if (stamp === null || !st.isFile()) throw new Error('that is no settings file');
-    if (st.size > freemem() / MEMORY_SHARE) throw new Error(`there is not enough memory free for ${Math.ceil(st.size / 1024 ** 2).toLocaleString('en-US')} MB of settings`);
+    if (st.size > freeMemory() / MEMORY_SHARE) throw new Error(`there is not enough memory free for ${Math.ceil(st.size / 1024 ** 2).toLocaleString('en-US')} MB of settings`);
     return { text: readStart(fd, st.size), stamp };
   } finally {
     closeSync(fd);

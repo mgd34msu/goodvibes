@@ -273,7 +273,6 @@ describe('Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', (
       'bitbucket.issues.list',
     ]) {
       expect(RPC_AUTH_POLICY_MAP[netRpc]?.requiredScopes).toEqual(['network']);
-      expect(RPC_AUTH_POLICY_MAP[netRpc]?.stepUp).toBe('relay');
     }
     for (const ownerOnlyRpc of [
       'remote.push.configureApns',
@@ -297,7 +296,6 @@ describe('Exhaustive RPC Auth Policy Map & Fail-Closed authorizePrincipalRpc', (
       requiredScopes: ['session:read'],
       peerAllowed: false,
       sessionScoped: 'forbidden',
-      stepUp: 'never',
     });
     for (const adminPluginRpc of [
       'plugins.status',

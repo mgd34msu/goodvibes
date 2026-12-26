@@ -35,10 +35,12 @@ import {
   TurnResumedEventSchema,
   TurnSuspendedEventSchema,
 } from './execution-schemas.ts';
+import { ChangingListSchema, type ChangingList } from './changing-lists.ts';
 import { ToolOutputInfoSchema } from './tool-output.ts';
 import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './branch-names.ts';
+export * from './changing-lists.ts';
 export * from './command-line.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
@@ -334,6 +336,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('skill-proposals.updated') }),
   /** A connection to a proxy or model server came, changed or went, or its server was asked. A screen that shows them loads them again. Not stored. */
   z.object({ type: z.literal('connections.updated') }),
+  /** Something in a list of a module came, changed or went. A screen that shows the list reads it again. Not stored. */
+  z.object({ type: z.literal('list.updated'), list: ChangingListSchema }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -472,6 +476,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'board.updated':
     case 'skill-proposals.updated':
     case 'connections.updated':
+    case 'list.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':
@@ -635,16 +640,11 @@ export const RPC_SESSION_SCOPE_MODES = ['required', 'filtered', 'forbidden'] as 
 export const RpcSessionScopeModeSchema = z.enum(RPC_SESSION_SCOPE_MODES);
 export type RpcSessionScopeMode = z.infer<typeof RpcSessionScopeModeSchema>;
 
-export const RPC_STEP_UP_MODES = ['never', 'relay', 'always'] as const;
-export const RpcStepUpModeSchema = z.enum(RPC_STEP_UP_MODES);
-export type RpcStepUpMode = z.infer<typeof RpcStepUpModeSchema>;
-
 export interface RpcAuthPolicy {
   readonly access: RpcAuthAccess;
   readonly requiredScopes?: readonly string[] | undefined;
   readonly peerAllowed?: boolean | undefined;
   readonly sessionScoped?: RpcSessionScopeMode | undefined;
-  readonly stepUp?: RpcStepUpMode | undefined;
 }
 
 /** What a handler can know about the call it works on. */
@@ -801,6 +801,8 @@ export interface ModuleContext {
   ) => string) | undefined;
   readonly registerHttpRoute?: ((route: ModuleHttpRouteRegistration) => void) | undefined;
   readonly getStorageNamespace?: (() => ModuleStorageNamespace) | undefined;
+  /** Tells the open screens that something in this list is different now. What changes in one go is told once. */
+  readonly listChanged?: ((list: ChangingList) => void) | undefined;
 }
 
 export interface GoodVibesModule {

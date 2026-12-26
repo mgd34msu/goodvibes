@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type {
   CallFate,
+  ChangingList,
   EventDomain,
   EventEnvelope,
   GoodVibesModule,
@@ -38,6 +39,7 @@ import {
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
 import { CallBook, DONE_ALREADY } from './call-book.ts';
+import { ChangeNotice } from './change-notice.ts';
 import type { EventSink } from './event-sink.ts';
 import {
   buildModuleStorageNamespace,
@@ -157,7 +159,11 @@ export interface ModuleRegistryBridges {
   readonly toolBridge?: ModuleToolBridge | undefined;
   readonly outboxBridge?: ModuleOutboxBridge | undefined;
   readonly httpRouteBridge?: ModuleHttpRouteBridge | undefined;
+  readonly onListChanged?: ((list: ChangingList) => void) | undefined;
 }
+
+/** The screens that show a list read it again no more often than this. A watched folder can change many times a second. */
+const LIST_TOLD_EVERY_MS = 1_000;
 
 type RouteSegment =
   | { readonly kind: 'static'; readonly value: string }
@@ -393,6 +399,8 @@ export class ModuleRegistry {
   private readonly toolBridge?: ModuleToolBridge | undefined;
   private readonly outboxBridge?: ModuleOutboxBridge | undefined;
   private readonly httpRouteBridge?: ModuleHttpRouteBridge | undefined;
+  private readonly onListChanged?: ((list: ChangingList) => void) | undefined;
+  private readonly listNotices = new Map<ChangingList, ChangeNotice>();
 
   constructor(
     sink: EventSink,
@@ -412,6 +420,7 @@ export class ModuleRegistry {
       this.toolBridge = toolBridgeOrBridges.toolBridge;
       this.outboxBridge = toolBridgeOrBridges.outboxBridge;
       this.httpRouteBridge = toolBridgeOrBridges.httpRouteBridge;
+      this.onListChanged = toolBridgeOrBridges.onListChanged;
     } else {
       this.toolBridge = toolBridgeOrBridges;
       this.outboxBridge = outboxBridge;
@@ -421,6 +430,16 @@ export class ModuleRegistry {
 
   has(moduleId: string): boolean {
     return this.modules.has(moduleId);
+  }
+
+  private listChanged(list: ChangingList): void {
+    if (!this.onListChanged) return;
+    let notice = this.listNotices.get(list);
+    if (!notice) {
+      notice = new ChangeNotice(() => this.onListChanged?.(list), LIST_TOLD_EVERY_MS);
+      this.listNotices.set(list, notice);
+    }
+    notice.changed();
   }
 
   /** Idempotent concurrency-safe registration: concurrent callers await any in-flight unregister/register. */
@@ -705,6 +724,7 @@ export class ModuleRegistry {
             );
             return cachedStorageNamespace;
           },
+          listChanged: (list) => { if (active) this.listChanged(list); },
         });
         this.modules.set(id, mod);
         this.moduleCleanups.set(id, cleanup);
@@ -1246,6 +1266,13 @@ export class KernelWsHub {
       ...(client.sessionFilter ? { sessionId: client.sessionFilter } : {}),
       ...(client.domainFilter ? { domains: [...client.domainFilter] } : {}),
     }, {}).catch(() => this.dropClient(client));
+  }
+
+  /** What is stored has changed without an event: every client loads what it shows anew. */
+  startAllOver(): void {
+    for (const client of [...this.clients]) {
+      if (client.subscribed || client.replayBuffer) this.startOver(client, this.sink.getCurrentSeq());
+    }
   }
 
   getMetrics(): KernelWsHubMetrics {

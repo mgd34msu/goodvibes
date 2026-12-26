@@ -207,11 +207,12 @@ function connectionView(connection: Connection, isTesting: boolean): View {
       ...(isUsable
         ? [
             isTesting
-              ? { id: 'test', label: 'Stop the test', run: (visit: ConnectionVisit) => visit.stopTest() }
+              ? { id: 'stop', label: 'Stop the test', decides: true, run: (visit: ConnectionVisit) => visit.stopTest() }
               : {
                   id: 'test',
                   label: 'Test it',
                   isMuted: check === 'running',
+                  decides: true,
                   run: (visit: ConnectionVisit) => {
                     if (check !== 'running') visit.test(connection);
                   },
@@ -265,7 +266,7 @@ function connectionView(connection: Connection, isTesting: boolean): View {
           },
         }),
       },
-      ...(key === 'none' ? [] : [{ id: 'no-key', label: 'Use it without a key', run: (visit: ConnectionVisit) => visit.change({ key: null }) }]),
+      ...(key === 'none' ? [] : [{ id: 'no-key', label: 'Use it without a key', decides: true, run: (visit: ConnectionVisit) => visit.change({ key: null }) }]),
       { id: 'format', label: 'Format', right: CONNECTION_FORMAT_NAMES[format], run: (visit) => visit.open({ at: 'format' }, CONNECTION_FORMATS.indexOf(format)) },
       {
         id: 'models',
@@ -305,7 +306,7 @@ function removeView(connection: Connection): View {
     lines: [{ text: 'Its key is deleted. Conversations with its models stay. To go on in one, choose another model there.' }],
     rows: [
       { id: 'keep', label: 'Leave it as it is', run: (visit) => visit.back() },
-      { id: 'remove', label: 'Remove', isDanger: true, run: (visit) => visit.remove(connection) },
+      { id: 'remove', label: 'Remove', isDanger: true, decides: true, run: (visit) => visit.remove(connection) },
     ],
   };
 }
@@ -393,7 +394,7 @@ export function leaveConnection(tui: TuiSessionState, actions: Actions, screen: 
 
 export function handleConnectionKey(tui: TuiSessionState, actions: Actions, screen: ConnectionScreen, ev: ModalKeyEvent, nav: ModalNav): void {
   const visit = new ConnectionVisit(tui, actions, screen);
-  if (pressOnPage(screen, shownView(screen), visit, ev, nav)) actions.renderNow();
+  if (pressOnPage(screen, () => shownView(screen), visit, ev, nav)) actions.renderNow();
 }
 
 export function pasteIntoConnection(actions: Actions, screen: ConnectionScreen, text: string): void {

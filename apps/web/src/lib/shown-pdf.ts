@@ -1,8 +1,17 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AttachmentRecord, PdfQuestion } from '@goodvibes/contracts';
 import { loadPart } from './lazy-part.ts';
+import { askingInTurn, unwrapStepUpRawClient, type Asker } from './step-up-rpc.ts';
 
 export type AskAboutPdf = <T>(question: PdfQuestion) => Promise<T>;
+
+/** Two ways to ask the service about a PDF. */
+export interface AskPdf {
+  /** For what is fetched as somebody scrolls. */
+  readonly quietly: AskAboutPdf;
+  /** For what one press asks for, with the passkey where that is needed. */
+  readonly byPress: () => AskAboutPdf;
+}
 
 /** A PDF for the viewer. The file stays with the service, which draws the pages that are looked at. */
 export interface ShownPdf {
@@ -11,14 +20,17 @@ export interface ShownPdf {
   /** What was read of the PDF is kept as long as this is. */
   readonly file: object;
   /** Missing while there is no service to ask. */
-  readonly ask?: AskAboutPdf | undefined;
+  readonly ask?: AskPdf | undefined;
 }
 
 type Client = GoodVibesClient | null | undefined;
 
 /** A large file from a slow mail account, or with many pages on a slow computer, takes as long as it takes. */
-const askAbout = (client: Client, method: string, which: Readonly<Record<string, string>>): AskAboutPdf | undefined =>
-  client ? (question) => client.call(method, { ...which, ...question }) : undefined;
+function askAbout(client: Client, method: string, which: Readonly<Record<string, string>>): AskPdf | undefined {
+  if (!client) return undefined;
+  const askWith = (from: Asker): AskAboutPdf => (question) => from.call(method, { ...which, ...question });
+  return { quietly: askWith(unwrapStepUpRawClient(client)), byPress: () => askWith(askingInTurn(client)) };
+}
 
 export const pdfOfMessage = (client: Client, sessionId: string, messageId: string, file: AttachmentRecord): ShownPdf => ({
   id: `${messageId} ${file.id}`,

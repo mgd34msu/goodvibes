@@ -52,6 +52,7 @@ import type {
   SpawnDelegatedSessionResult,
 } from './daemon-context.ts';
 import type { ClusterRuntimePort } from './opt-in-ports.ts';
+import { readableOutputs } from './workflow-sources.ts';
 
 export interface RunOnLeader {
   /** The session here that shows what is done there. */
@@ -380,7 +381,10 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const daemon = getDaemon();
     const clusterRt = daemon.live.optInRuntimes.cluster;
     if (!clusterRt) return;
-    const leases = new clusterRt.ClusterJobLeaseManager(daemon.sink.db, { nowFn: daemon.clockNow });
+    const leases = new clusterRt.ClusterJobLeaseManager(daemon.sink.db, {
+      nowFn: daemon.clockNow,
+      writeLarge: (write) => daemon.sink.writeLarge(write),
+    });
     leases.labelOf = (nodeId) => machineName(svc, nodeId);
     const link = { svc, leases };
     jobs ??= {
@@ -957,7 +961,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         ...(step.toolInput ? { toolInput: step.toolInput } : {}),
         projectId,
         ...(step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {}),
-        priorOutputs,
+        priorOutputs: readableOutputs(priorOutputs),
       };
       // The hooks of that machine run there, before its session begins.
       const here = daemon.resolveTargetProject(context.projectId, `run workflow step "${step.name}"`);

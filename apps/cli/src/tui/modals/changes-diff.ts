@@ -419,6 +419,7 @@ export function buildBookmarksModal(input: {
         right: b.key,
         selected: idx === clamped,
         hitId: `bookmark:${idx}`,
+        of: b.key,
       }));
 
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;

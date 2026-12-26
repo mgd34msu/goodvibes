@@ -185,7 +185,7 @@ export function buildAppPaletteActions(ctx: AppPaletteContext): PaletteAction[] 
     { id: 'go-plugins-page', label: 'Go to Plugin Pages', group: 'Navigate', run: () => ctx.navigate('plugins') },
     { id: 'go-phone', label: 'Go to Mobile / Phone Node (Web Push & Capabilities)', group: 'Navigate', run: ctx.openPhoneNode },
     { id: 'open-diff', label: 'Open Diff & Git Multibuffer', group: 'Cockpit', run: () => ctx.openInspector('git') },
-    { id: 'open-term', label: 'Open Integrated Terminal (PTY)', group: 'Cockpit', run: () => ctx.openInspector('terminal') },
+    { id: 'open-term', label: 'Open Terminal', group: 'Cockpit', run: () => ctx.openInspector('terminal') },
     { id: 'open-preview', label: 'Open Live Preview', group: 'Cockpit', run: () => ctx.openInspector('preview') },
     { id: 'open-fleet', label: 'Open Agent Fleet', group: 'Cockpit', run: () => ctx.openInspector('fleet') },
     { id: 'open-plugins', label: 'Open Plugin Panels', group: 'Cockpit', run: () => ctx.openInspector('plugins') },

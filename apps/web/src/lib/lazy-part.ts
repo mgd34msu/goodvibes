@@ -10,9 +10,16 @@ const LOOK_AGAIN_MS = 1_000;
 let isServiceAway = false;
 let isPartMissing = false;
 const listeners = new Set<() => void>();
+const tellListeners = (): void => { for (const listener of listeners) listener(); };
+const subscribe = (listener: () => void): (() => void) => {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+};
 
 export function noteServiceAway(isAway: boolean): void {
+  if (isServiceAway === isAway) return;
   isServiceAway = isAway;
+  tellListeners();
 }
 
 const isNotLoaded = (err: unknown): boolean =>
@@ -40,7 +47,7 @@ export async function loadPart<T>(load: () => Promise<T>): Promise<T> {
     if (!isNotLoaded(err)) throw err;
   }
   isPartMissing = true;
-  for (const listener of listeners) listener();
+  tellListeners();
   return new Promise<T>(() => {});
 }
 
@@ -48,13 +55,7 @@ export async function loadPart<T>(load: () => Promise<T>): Promise<T> {
 export const lazy: typeof reactLazy = (load) => reactLazy(() => loadPart(load));
 
 /** Whether something was opened that only comes when the page itself is loaded again. */
-export function useIsPartMissing(): boolean {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
-    },
-    () => isPartMissing,
-    () => false,
-  );
-}
+export const useIsPartMissing = (): boolean => useSyncExternalStore(subscribe, () => isPartMissing, () => false);
+
+/** Whether the connection is gone that was there before, as during a restart of the service. */
+export const useIsServiceAway = (): boolean => useSyncExternalStore(subscribe, () => isServiceAway, () => false);

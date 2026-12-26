@@ -963,6 +963,7 @@ describe('Encrypted Home Backup & Import', () => {
       'mod_cluster_meta',
       'mod_cluster_authority',
       'mod_cluster_job_leases',
+      'mod_cluster_job_claims',
       'mod_cluster_fencing_tokens',
       'mod_cluster_config_replica',
       'mod_cluster_config_held',

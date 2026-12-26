@@ -115,7 +115,7 @@ export function useReadings(client: GoodVibesClient | null): {
     const turn = now.begun;
     const isNewest = (): boolean => host.current === at && turn >= now.taken;
     try {
-      const isTaken = await work(isByPerson ? askingInTurn(client) : unwrapStepUpRawClient(client), isNewest);
+      const isTaken = await work(isByPerson ? askingInTurn(client, () => { now.isDue = false; }) : unwrapStepUpRawClient(client), isNewest);
       if (isTaken !== false && isNewest() && (isTaken === true || now.begun === turn)) {
         now.taken = turn;
         end(part, undefined, false);
@@ -164,8 +164,11 @@ export function useReadingByItself(
 export interface ListReading<T, A = undefined> {
   readonly list: PagedList<T, A>;
   readonly reading: Reading | undefined;
-  /** Reads the list again. With `start` it is another list that is wanted, such as another folder, and that begins at once. */
-  readonly load: (why?: WhyRead, start?: () => Promise<boolean>) => Promise<void>;
+  /**
+   * Reads the list again, and says whether that worked. With `start` it is another list that is wanted, such as another
+   * folder, and that begins at once.
+   */
+  readonly load: (why?: WhyRead, start?: () => Promise<boolean>) => Promise<boolean>;
 }
 
 /** A list that is read when the screen comes up, and again whenever `changes` is another one or the connection is back. */
@@ -189,7 +192,8 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     isOpening: isOpenedByPress && isConnected,
     /** The person asked, and the answer or the passkey is still to come. */
     isAsked: false,
-    mayAsk: false,
+    /** Asks for the passkey where it is needed. */
+    asker: undefined as Asker | undefined,
     /** Something changed since the person asked. */
     isDue: false,
     byItself: undefined as Promise<unknown> | undefined,
@@ -198,7 +202,8 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
   const list = usePagedList<T, A>(
     client,
     async (from, page) => {
-      const answer = await readPage(now.mayAsk ? (method, params, options) => from.call(method, params, options) : quietly(from), page);
+      const { asker } = now;
+      const answer = await readPage(asker ? (method, params, options) => asker.call(method, params, options) : quietly(from), page);
       if (now.client === from) setReading(READ);
       return answer;
     },
@@ -209,31 +214,34 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     }),
   );
 
-  const read = async ({ isByPerson = false, isChanged = false }: WhyRead, start?: () => Promise<boolean>): Promise<void> => {
+  const read = async ({ isByPerson = false, isChanged = false }: WhyRead, start?: () => Promise<boolean>): Promise<boolean> => {
     if (now.isAsked && !start) {
       now.isDue ||= isChanged;
-      return;
+      return false;
     }
     now.turn += 1;
     const { turn, byItself } = now;
     now.isAsked = isByPerson;
     // The list is read once at a time, and the refusal of the one before must not become the answer to the press.
     if (isByPerson && !start) await byItself?.catch(() => {});
-    if (turn !== now.turn) return;
-    now.mayAsk = isByPerson;
+    if (turn !== now.turn) return false;
+    now.asker = isByPerson && client ? askingInTurn(client, () => { now.isDue = false; }) : undefined;
     const reload = (start ?? list.reload)();
     if (!isByPerson) now.byItself = reload;
+    let hasWorked = true;
     try {
       await reload;
     } catch (err) {
+      hasWorked = false;
       if (turn === now.turn) setReading((before) => readingAfter(before, err, isChanged));
     }
-    if (!isByPerson || turn !== now.turn) return;
+    if (!isByPerson || turn !== now.turn) return hasWorked;
     now.isAsked = false;
-    now.mayAsk = false;
-    if (!now.isDue) return;
+    now.asker = undefined;
+    if (!now.isDue) return hasWorked;
     now.isDue = false;
     void read({});
+    return hasWorked;
   };
 
   useEffect(() => {
@@ -245,7 +253,7 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
       now.turn += 1;
       now.isOpening = false;
       now.isAsked = false;
-      now.mayAsk = false;
+      now.asker = undefined;
       now.isDue = false;
       now.byItself = undefined;
       setReading(undefined);

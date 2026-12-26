@@ -18,6 +18,7 @@ import { ComposerBuffer } from './composer.ts';
 import type { KeybindingsManager } from './keybindings.ts';
 import { buildTuiShortcutsHelpLines } from './modal-key-contexts.ts';
 import { buildCommandPaletteModal, buildShortcutsHelpModal, buildSurfaceModalLayer } from './modals.ts';
+import type { PlaceOnScreen } from './one-press.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   buildComposerPopupLayer,
@@ -182,6 +183,8 @@ const TILDE_KEY_MAP: Readonly<Record<number, string>> = {
  * `modifyOtherKeys=2` (`CSI 27;mod;code~`), SGR mouse, and split chunk boundaries
  * (including lone trailing `\x1b` buffered until follow-up bytes or `flushEscape()`).
  */
+const ESCAPE_DISAMBIGUATION_MS = 25;
+const ESCAPE_SEQUENCE_CONTINUATION_MS = 1_000;
 const CONTROL_STRING_INTRODUCERS = new Set([']', 'P', '_', '^', 'X']);
 const AMBIGUOUS_ESC_PREFIXES = new Set([']', 'P', '_', '^', 'X', '[', 'O']);
 
@@ -199,8 +202,6 @@ function looksLikeControlStringPayload(introducer: string, rest: string): boolea
   }
   return false;
 }
-
-const MAX_BRACKETED_PASTE_CHARS = 2 * 1024 * 1024;
 
 export class TerminalInputDecoder {
   private pending = '';
@@ -260,7 +261,7 @@ export class TerminalInputDecoder {
    *   SGR mouse, Kitty CSI-u) and multi-byte OSC/DCS/APC control strings use `longMs` (e.g. 1000ms)
    *   so SSH/WAN packet jitter does not split pastes or leak OSC replies into the composer.
    */
-  getPendingFlushDelayMs(shortMs: number, longMs: number): number | null {
+  getPendingFlushDelayMs(shortMs = ESCAPE_DISAMBIGUATION_MS, longMs = ESCAPE_SEQUENCE_CONTINUATION_MS): number | null {
     if (!this.hasPendingEscape()) return null;
     if (this.discardingCtrlString !== null || this.discardingCsi) return longMs;
     if (this.pending === '\x1b') return shortMs;
@@ -486,19 +487,11 @@ export class TerminalInputDecoder {
         if (endIdx === -1) {
           // Keep last 5 chars in case end marker (`\x1b[201~` or `\x9b201~`) spans chunks
           const keep = Math.min(5, data.length);
-          const appendPart = data.slice(0, data.length - keep).replace(/[\x03\x04]/g, '');
-          const room = MAX_BRACKETED_PASTE_CHARS - this.pasteBuf.length;
-          if (room > 0) {
-            this.pasteBuf += appendPart.length <= room ? appendPart : appendPart.slice(0, room);
-          }
+          this.pasteBuf += data.slice(0, data.length - keep).replace(/[\x03\x04]/g, '');
           this.pending = data.slice(data.length - keep);
           break;
         }
-        const finalPart = data.slice(0, endIdx).replace(/[\x03\x04]/g, '');
-        const room = MAX_BRACKETED_PASTE_CHARS - this.pasteBuf.length;
-        if (room > 0) {
-          this.pasteBuf += finalPart.length <= room ? finalPart : finalPart.slice(0, room);
-        }
+        this.pasteBuf += data.slice(0, endIdx).replace(/[\x03\x04]/g, '');
         events.push({ kind: 'paste', text: this.pasteBuf });
         this.pasteBuf = '';
         this.inPaste = false;
@@ -969,10 +962,7 @@ export interface FooterHitTarget {
   readonly endCol: number;
 }
 
-export interface ModalScreenHitTarget {
-  readonly id: string;
-  readonly x: number;
-  readonly y: number;
+export interface ModalScreenHitTarget extends PlaceOnScreen {
   readonly width: number;
   readonly height: number;
 }
@@ -2025,6 +2015,8 @@ export function buildScreenFrame(
         y: layer.y + h.y,
         width: h.width,
         height: h.height,
+        what: h.what,
+        isSelected: h.isSelected,
       });
     }
   };

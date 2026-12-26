@@ -24,6 +24,7 @@ import {
   unregisterActiveSynchronously,
   type PluginHostLifecycleContext,
 } from './host-lifecycle.ts';
+import { finishSwaps } from './bundle-swap.ts';
 import { listInstalledBundles, validateBundleManifest, type InstalledBundleReceipt } from './bundles.ts';
 import { resolveConfinedInstallDir } from './confinement.ts';
 import { DevPluginHotReloadWatcher } from './dev-hot-reload.ts';
@@ -286,6 +287,7 @@ export class PluginRuntimeHost {
    * loaded, which `loadAll` does.
    */
   async loadPacks(): Promise<void> {
+    finishSwaps(this.ecosystemDir);
     await this.bundleLoader.reload();
     const trust = new PluginTrustStore(this.trustStorePath);
     for (const receipt of listInstalledBundles(this.ecosystemDir)) {

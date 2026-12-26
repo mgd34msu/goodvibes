@@ -349,6 +349,9 @@ interface RawTemplateRow {
 }
 
 export class TemplateStore {
+  /** Called when a template comes, changes or goes. */
+  onListChanged: (() => void) | undefined;
+
   constructor(
     private readonly db: Database,
     private readonly options?: TemplateStoreOptions,
@@ -493,6 +496,7 @@ export class TemplateStore {
         body = excluded.body,
         updated_at = excluded.updated_at
     `).run(id, name, scope, projectId, input.body, updatedAt);
+    this.onListChanged?.();
 
     const globalExists = scope === 'project' && Boolean(
       this.db.query<{ id: string }, [string]>(
@@ -602,12 +606,11 @@ export class TemplateStore {
   ): boolean {
     this.assertWritable(opts?.sessionId);
     const requestedProjectId = opts?.projectId?.trim() || undefined;
-    if (requestedProjectId !== undefined) {
-      return this.db.query(
-        "DELETE FROM mod_templates WHERE id = ? AND scope = 'project' AND project_id = ?",
-      ).run(id, requestedProjectId).changes > 0;
-    }
-    return this.db.query('DELETE FROM mod_templates WHERE id = ?').run(id).changes > 0;
+    const { changes } = requestedProjectId === undefined
+      ? this.db.query('DELETE FROM mod_templates WHERE id = ?').run(id)
+      : this.db.query("DELETE FROM mod_templates WHERE id = ? AND scope = 'project' AND project_id = ?").run(id, requestedProjectId);
+    if (changes > 0) this.onListChanged?.();
+    return changes > 0;
   }
 }
 
@@ -638,6 +641,7 @@ export function createTemplatesModule(
       const ns = ctx.getStorageNamespace?.();
       ns?.registerOwnedTables(['mod_templates']);
       const activeStore = getStore();
+      activeStore.onListChanged = () => ctx.listChanged?.('templates');
       const assertActive = (): TemplateStore => {
         if (disposed || gen !== generation || !store) {
           throw new Error('Templates module disposed');

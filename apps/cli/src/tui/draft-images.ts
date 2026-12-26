@@ -3,7 +3,7 @@ import { existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { AttachmentRecordSchema } from '@goodvibes/contracts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
-import type { ComposerDraft, PasteBlock } from './composer.ts';
+import { foldDraft, type ComposerDraft, type PasteBlock } from './composer.ts';
 
 const IMAGE_TOKENS = /\[Image #\d+\] ?/g;
 
@@ -39,12 +39,11 @@ export class DraftImages {
   load(sessionId: string, text: string): ComposerDraft {
     const pasteBlocks = text.search(IMAGE_TOKENS) < 0 ? [] : this.read(sessionId);
     if (pasteBlocks.length > 0) this.kept.set(sessionId, pasteBlocks);
-    const shown = withoutImages(text, (token) => !pasteBlocks.some((block) => block.token === token));
-    return { text: shown, cursor: shown.length, pasteBlocks };
+    return foldDraft(withoutImages(text, (token) => !pasteBlocks.some((block) => block.token === token)), pasteBlocks);
   }
 
   private read(sessionId: string): readonly PasteBlock[] {
-    const raw = readRegularPrivateFile(join(this.folder, this.fileOf(sessionId)), Number.MAX_SAFE_INTEGER);
+    const raw = readRegularPrivateFile(join(this.folder, this.fileOf(sessionId)));
     try {
       const blocks: unknown = raw === null ? [] : JSON.parse(raw);
       return !Array.isArray(blocks) ? [] : blocks.flatMap((block: { readonly token?: unknown; readonly image?: unknown } | null) => {

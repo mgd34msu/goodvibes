@@ -641,6 +641,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         },
         unregisterRoute: (method, path) => { registeredModuleHttpRoutes.delete(`${method} ${path}`); },
       },
+      onListChanged: (list) => {
+        if (!live.daemonStopped) cleanupRefs.auth?.broadcastCustomEvent({ type: 'list.updated', list });
+      },
     });
     cleanupRefs.registry = registry;
 
@@ -1639,6 +1642,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
       stopMcpClient: async (client) => mcpManager.stopMcpClient(client),
+      whyMcpProgramIsLeft: (id) => mcpManager.whyMcpProgramIsLeft(id),
       cancelMcpReconnect: () => {},
       whenToolsReady: async (toolNames, limit) => {
         await started.promise;
@@ -1917,6 +1921,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     }
     if (!options.checkStartOnly) {
       cleanupRefs.homeLock?.noteService('running');
+      void sink.mendTexts().then((hasMended) => {
+        if (hasMended) hub.startAllOver();
+      });
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {
@@ -1924,7 +1931,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         });
       }
       if (isDaemonSupervised()) {
-        completeServiceEntry().catch((err: unknown) => {
+        completeServiceEntry('this version').catch((err: unknown) => {
           console.warn(`[goodvibes-daemon] The entry of the service could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
         });
       }
@@ -2067,6 +2074,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
 export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './boot-rollback.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export {
+  completeSearchPath,
   INHERITED_SUPERVISOR_ENV_KEYS,
   isDaemonSupervised,
   isStartCheck,

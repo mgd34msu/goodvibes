@@ -1,5 +1,8 @@
+/** Bun's advice for its programmers, at the end of what the service passes on. */
+const BUN_ADVICE = / For more information, pass `verbose: true`.*$/;
+
 export function errMsg(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return (err instanceof Error ? err.message : String(err)).replace(BUN_ADVICE, '');
 }
 
 /** An answer as text, all of it: IDs that the next step needs may stand at its end. */

@@ -36,6 +36,7 @@ import {
   modelSettingKey,
   programVersionLine,
   readListPage,
+  typedSecret,
   type AutonomyLevel,
   type EventEnvelope,
   type KeyHold,
@@ -771,7 +772,7 @@ export async function handleDaemonManagementCommand(input: {
       const positionalVal = parsed.subArgs.slice(2).join(' ').trim();
       let val = '';
       if (parsed.readStdin) {
-        val = (options.stdinText ?? await new Response(Bun.stdin.stream()).text()).trim();
+        val = typedSecret(options.stdinText ?? await new Response(Bun.stdin.stream()).text());
       } else if (positionalVal) {
         errOut('Warning: Passing secrets on command-line argv exposes them in process listings and shell history. Prefer `goodvibes secrets set <KEY> --stdin` or omit <VALUE> for a hidden TTY prompt.\n');
         val = positionalVal;

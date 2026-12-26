@@ -121,7 +121,11 @@ export class CheckoutUpdate {
   private async installPackages(options: Partial<CommandOptions> = {}): Promise<void> {
     // Bun ends a silent connection after a minute and asks again, for each package five times and after the first few only
     // for four at a time. With many packages that takes hours, and what it says about it comes at the end.
-    await this.do([process.execPath, 'install', '--frozen-lockfile'], { ...options, unansweredAfterMs: SILENCE_MS * 1.5 });
+    await this.do([process.execPath, 'install', '--frozen-lockfile'], { ...options, unansweredAfterMs: SILENCE_MS * 1.5 }).catch((err: unknown) => {
+      // It ends at once when that happens in the middle of a package.
+      const cutOff = /^Fail extracting tarball for "?([^"]+)"?$/i.exec(messageOf(err))?.[1];
+      throw cutOff === undefined ? err : new Error(`the package ${cutOff} did not arrive whole from the server with the packages`);
+    });
   }
 
   /** Why the disk took nothing more, when that is why something failed. The packages also come into a folder of Bun's in the home. */

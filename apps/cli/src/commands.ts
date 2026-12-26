@@ -2099,7 +2099,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{ hosts: Array<{ id: string; label: string; username: string; host: string; port: number }> }>(ctx, 'mod-ssh', 'ssh.hosts.list', {});
-        if (res.hosts.length === 0) { ctx.write('No SSH hosts registered.\n'); return; }
+        if (res.hosts.length === 0) { ctx.write('There are none yet. Add one in the web app under Places, Machines, SSH Hosts.\n'); return; }
         for (const h of res.hosts) ctx.write(`  ${sanitizeDisplayText(h.id)}  ${sanitizeDisplayText(h.label)} (${sanitizeDisplayText(h.username)}@${sanitizeDisplayText(h.host)}:${h.port})\n`);
       },
     }),

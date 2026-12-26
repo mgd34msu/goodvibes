@@ -1447,7 +1447,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: 'cycle:theme',
           category: 'Appearance',
           label: 'Theme',
-          description: 'The colours of this app. "auto" takes those of your terminal. Your own themes are in the list too.',
+          description: 'The colors of this app. "auto" takes those of your terminal. Your own themes are in the list too.',
           kind: 'cycle',
           settingKey: 'display.theme',
           value: tui.themeId,
@@ -1982,7 +1982,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       model: [
         { id: 'driver', label: 'Program', kind: 'text', description: 'Who answers in this chat. Space or Enter goes on to the next one.', value: cur.driverId },
         { id: 'model', label: 'Model', kind: 'modelPicker', description: 'The model that answers. Type its name, or go through them with Space or Enter.', value: cur.model ?? 'auto' },
-        { id: 'theme', label: 'Theme', kind: 'text', description: 'The colours of this app; "auto" takes those of your terminal. Space or Enter goes on to the next one.', value: tui.themeId },
+        { id: 'theme', label: 'Theme', kind: 'text', description: 'The colors of this app; "auto" takes those of your terminal. Space or Enter goes on to the next one.', value: tui.themeId },
       ],
       'sign-in': [
         { id: SIGN_IN_SETTING, label: 'Provider to Sign In To', kind: 'text', description: 'The one /login signs in to when you give it no name. Space or Enter goes on to the next one.', value: signInProviderIn(signInRes) ?? NO_SIGN_IN_PROVIDER },
@@ -2506,7 +2506,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
       { id: '__modal:sessions', label: 'Chats (/sessions)', category: 'Screen', detail: 'Open another chat, or begin a new one' },
       { id: '__modal:import', label: 'Import Conversations', category: 'Screen', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
-      { id: '__modal:theme', label: 'Themes (/theme)', category: 'Screen', detail: 'The colours of this app, seen while you choose' },
+      { id: '__modal:theme', label: 'Themes (/theme)', category: 'Screen', detail: 'The colors of this app, seen while you choose' },
       { id: '__modal:modules', label: 'Modules (/modules)', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
       { id: '__modal:plugins', label: 'Plugins (/plugins)', category: 'Screen', detail: 'Add, trust, load again and remove plugins' },
       { id: '__modal:panels', label: 'Pages of Plugins (/panels)', category: 'Screen', detail: 'What your plugins show, with the actions they offer' },

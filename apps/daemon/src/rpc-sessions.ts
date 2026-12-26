@@ -29,7 +29,6 @@ import {
   type MessageRecord,
   type ModuleContext,
   type PermissionMode,
-  type QueuedMessageRecord,
   type SessionEvent,
   type SessionRecord,
   type ToolActivitySummary,

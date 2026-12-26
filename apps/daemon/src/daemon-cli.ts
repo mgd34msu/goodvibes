@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { harnessSearchPath } from '@goodvibes/driver-core';
 import { HomeLockBusyError, HomeLockUnavailableError } from '@goodvibes/kernel';
-import { endProgram } from '@goodvibes/sandbox';
+import { endProgram, endSignals } from '@goodvibes/sandbox';
 import { SecretStoreUnreadableError } from '@goodvibes/secrets';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
@@ -62,11 +62,9 @@ export function formatDaemonStartupLines(input: {
   readonly wsUrl: string;
   readonly webDistDir?: string | undefined;
 }): readonly string[] {
-  const lines = [`GoodVibes v4 daemon listening on ${input.url} (ws: ${input.wsUrl})`];
+  const lines = [`GoodVibes runs at ${input.url} (${input.wsUrl})`];
   if (input.webDistDir) {
-    lines.push(
-      `WebUI: ${input.url} (local loopback browsers auto-login; API/non-loopback clients read ~/.goodvibes/v4/daemon.json)`,
-    );
+    lines.push(`The web app: ${input.url}. In a browser on this computer you are signed in; another device connects with a code: goodvibes pair`);
   }
   return lines;
 }
@@ -171,6 +169,5 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
     })();
     return shutdownPromise;
   };
-  process.on('SIGINT', () => { void shutdown(); });
-  process.on('SIGTERM', () => { void shutdown(); });
+  for (const signal of endSignals()) process.on(signal, () => { void shutdown(); });
 }

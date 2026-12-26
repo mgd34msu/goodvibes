@@ -757,7 +757,7 @@ export async function defaultHostFetch(
   let body = normalized.body;
   const signal = AbortSignal.timeout(normalized.timeoutMs);
 
-  let current = await resolveSafePublicDestination(normalized.url);
+  let current = await resolveSafePublicDestination(normalized.url, undefined, { signal });
   assertPluginAllowedDomain(pluginId, current.url.toString(), normalized.allowedDomains);
   const initialOrigin = current.url.origin;
   const visited = new Set<string>([current.url.toString()]);
@@ -779,7 +779,7 @@ export async function defaultHostFetch(
       }
       const nextUrl = new URL(location, current.url).toString();
       assertPluginAllowedDomain(pluginId, nextUrl, normalized.allowedDomains);
-      const next = await resolveSafePublicDestination(nextUrl);
+      const next = await resolveSafePublicDestination(nextUrl, undefined, { signal });
       assertPluginAllowedDomain(pluginId, next.url.toString(), normalized.allowedDomains);
       const nextKey = next.url.toString();
       if (visited.has(nextKey)) {

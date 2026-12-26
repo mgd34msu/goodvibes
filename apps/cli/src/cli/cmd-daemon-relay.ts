@@ -152,22 +152,22 @@ export async function handleDaemonRelayAndGuards(input: {
   // device/PKCE flows and HTTP callback/pairing endpoints stay alive after this CLI command exits.
   const requiresLiveDaemonReason = (() => {
     if (parsed.command === 'auth' && (parsed.subArgs[0] === 'login' || parsed.subArgs[0] === 'poll')) {
-      return `\`goodvibes auth ${parsed.subArgs[0]}\` requires a running persistent daemon so OAuth device flow state stays alive between login and poll.`;
+      return 'GoodVibes has to run while you sign in.';
     }
     if (parsed.command === 'mcp' && parsed.subArgs[0] === 'oauth') {
-      return '`goodvibes mcp oauth` requires a running persistent daemon to keep its OAuth PKCE state and callback listener alive.';
+      return 'GoodVibes has to run while you sign in.';
     }
     if (
       parsed.command === 'pair'
       || (parsed.command === 'remote' && (parsed.subArgs[0] === undefined || parsed.subArgs[0] === 'pair'))
     ) {
-      return `\`goodvibes ${parsed.command}\` requires a running persistent daemon so the pairing code and endpoint remain reachable.`;
+      return 'GoodVibes has to run for another device to connect.';
     }
     return null;
   })();
   if (requiresLiveDaemonReason && !parsed.standalone && !options.standaloneDaemonOptions) {
     if (!await runningService(dataDir)) {
-      const msg = `${requiresLiveDaemonReason} Start it with \`goodvibes daemon\` first.`;
+      const msg = `${requiresLiveDaemonReason} Start it first: goodvibes serve, or goodvibes service start when the service is installed.`;
       if (parsed.output === 'json' || parsed.output === 'stream-json') {
         out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
       } else {
@@ -256,7 +256,7 @@ export async function undoSettingsOfRun(lifecycle: DaemonSessionLifecycleState, 
   const failures: string[] = [];
   for (const ruleId of transientRuleIds.splice(0)) {
     await client.call('permissions.rules.revoke', { id: ruleId }).catch(() => {
-      failures.push(`revoke transient rule ${ruleId}`);
+      failures.push(`the rule ${ruleId}`);
     });
   }
   const configEntries = [...priorConfigToRestore.entries()].reverse();
@@ -264,16 +264,17 @@ export async function undoSettingsOfRun(lifecycle: DaemonSessionLifecycleState, 
   for (const [key, prior] of configEntries) {
     if (!prior.exists) {
       await client.call('settings.delete', { key }).catch(() => {
-        failures.push(`delete transient config "${key}"`);
+        failures.push(`the setting ${key}`);
       });
     } else {
       await client.call('settings.set', { key, value: prior.value }).catch(() => {
-        failures.push(`restore config "${key}"`);
+        failures.push(`the setting ${key}`);
       });
     }
   }
   lifecycle.overrideSessionToRestore = null;
   if (overrideSessionToRestore) {
+    const ownSettings = `the permission mode, effort and system prompt of the chat ${overrideSessionToRestore.sessionId}`;
     if (overrideSessionToRestore.previous) {
       await client.call('session.setOverrides', {
         sessionId: overrideSessionToRestore.sessionId,
@@ -283,11 +284,11 @@ export async function undoSettingsOfRun(lifecycle: DaemonSessionLifecycleState, 
         ...(overrideSessionToRestore.previous.reasoningEffort ? { reasoningEffort: overrideSessionToRestore.previous.reasoningEffort } : {}),
         ...(overrideSessionToRestore.previous.systemPrompt ? { systemPrompt: overrideSessionToRestore.previous.systemPrompt } : {}),
       }).catch(() => {
-        failures.push(`restore session overrides on ${overrideSessionToRestore.sessionId}`);
+        failures.push(ownSettings);
       });
     } else {
       await client.call('session.setOverrides', { sessionId: overrideSessionToRestore.sessionId, clear: true }).catch(() => {
-        failures.push(`clear session overrides on ${overrideSessionToRestore.sessionId}`);
+        failures.push(ownSettings);
       });
     }
   }
@@ -351,10 +352,10 @@ export async function cleanupCliDaemonSession(
         }
       }
     } else if (hasTransientCleanup && !embeddedDaemon) {
-      cleanupFailures = ['could not reconnect to daemon to restore transient CLI overrides/rules/config'];
+      cleanupFailures = ['GoodVibes could not be reached any more to take it back'];
     }
     if (cleanupFailures.length > 0 && !embeddedDaemon) {
-      errOut(`Warning: Failed to clean up transient CLI overrides on daemon: ${stripAllAnsi(cleanupFailures.join('; '))}\n`);
+      errOut(`Warning: What was set for this run alone may still count: ${stripAllAnsi(cleanupFailures.join('; '))}\n`);
     }
     client.disconnect();
   }

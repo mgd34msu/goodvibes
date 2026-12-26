@@ -244,8 +244,15 @@ fn send_notification(title: String, body: String) -> Result<(), String> {
     Ok(())
 }
 
+/// What the first window shows. The others that open with it have their own place in their address.
 #[tauri::command]
-fn take_pending_deep_link(state: tauri::State<'_, PendingDeepLink>) -> Option<String> {
+fn take_pending_deep_link(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, PendingDeepLink>,
+) -> Option<String> {
+    if window.label() != "main" {
+        return None;
+    }
     state.0.lock().ok().and_then(|mut g| g.take())
 }
 
@@ -841,6 +848,8 @@ pub fn run() {
             Err(_) => None,
         }
     };
+    #[cfg(target_os = "linux")]
+    outside::remember_plugins(&resolve_v4_home());
 
     #[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(unused_mut))]
     let mut builder = tauri::Builder::default()

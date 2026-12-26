@@ -3,15 +3,8 @@ import type { Database } from 'bun:sqlite';
 import { cutAt, firstChars } from '@goodvibes/contracts';
 import { doAtOnce, Pace } from '@goodvibes/sandbox';
 import { embeddingSpaceKey, HASHED_EMBEDDING_PROVIDER, type EmbeddingProvider } from './embeddings.ts';
-import {
-  CODE_VECTOR_DIMS,
-  distanceToSimilarity,
-  encodeEmbeddingBlob,
-  loadSqliteVecOrFallback,
-  normalizeVector,
-  topKCosineSearch,
-  type VectorBackend,
-} from './sqlite-vec-loader.ts';
+import { ChangedEntries, KeptVectors } from './kept-vectors.ts';
+import { CODE_VECTOR_DIMS, encodeEmbeddingBlob, loadSqliteVecOrFallback, normalizeVector } from './sqlite-vec-loader.ts';
 import { whereFound } from './text-pieces.ts';
 
 /** So much of a text goes into one vector. The more it is, the less a vector says of a single sentence in it, and the longer the part that has to be shown. */
@@ -25,8 +18,8 @@ const MOST_CHARS = 128 * 1024;
 const PIECES_AT_ONCE = 32;
 /** Less than this in common is nothing in common. */
 const LEAST_SIMILARITY = 0.05;
-/** How many pieces sqlite-vec gives at most, when only some entries are wanted. */
-const MOST_NEAREST = 256;
+/** Once so many of the closest were asked one by one whether they are wanted, asking for all the wanted ones takes less time. */
+const ASKED_ONE_BY_ONE = 500;
 
 export interface PieceOfText {
   readonly start: number;
@@ -102,18 +95,17 @@ export interface VectorTables {
   readonly entries: string;
   /** One row for each piece of an entry. */
   readonly vectors: string;
-  /** The same vectors once more for sqlite-vec, which finds the closest ones faster. */
-  readonly nearest: string;
+  /** The same vectors once more, which up to 4.4.0 were kept for sqlite-vec. Nothing reads them any more. */
+  readonly copy: string;
   /** Keys and values. */
   readonly meta: string;
-  /** What the column with the entry is called in `vectors` and `nearest`. */
+  /** What the column with the entry is called in `vectors`. */
   readonly id: string;
   /** What the column with the revision of the entry is called in `vectors`. */
   readonly revision: string;
 }
 
 export interface EntryVectorStats {
-  readonly backend: VectorBackend;
   readonly dims: number;
   readonly spaceId: string;
   readonly semanticRetrievalAvailable: boolean;
@@ -134,24 +126,14 @@ const inTurn = (db: Database): WriteInSteps => async (writes) => {
   }
 };
 
-/** A piece and its entry in the table for sqlite-vec, which has only one column for both. */
-const PIECE_KEY = 'piece || \':\' ||';
-
-function partsOfKey(key: string): { readonly id: string; readonly piece: number } {
-  const colon = key.indexOf(':');
-  return { id: key.slice(colon + 1), piece: Number(key.slice(0, colon)) };
-}
-
 const keyOf = ({ id, revision }: EntryTexts): string => `${revision}:${id}`;
 
 export class EntryVectors {
-  private backend: VectorBackend;
-  /** Whether the table for sqlite-vec is there for the vectors of this provider, and has to be kept in line with the other one. */
-  private hasNearest = false;
-  /** Whether it has all of them. */
-  private isInLine = false;
-  /** The latest time that the tables were to be brought in line. An earlier one ends when it sees another. */
-  private settling = 0;
+  private readonly kept: KeptVectors;
+  /** The entries that have come, have another text or have lost vectors. */
+  private readonly changed: ChangedEntries;
+  /** Those that can be without their vectors. Undefined: any of them. */
+  private unsure: Set<string> | undefined;
   /** The entries whose vectors are being made, so that nobody makes them a second time meanwhile. */
   private readonly making = new Set<string>();
   private readonly writeInSteps: WriteInSteps;
@@ -167,8 +149,13 @@ export class EntryVectors {
   ) {
     this.current = provider;
     this.writeInSteps = writeInSteps;
-    this.backend = loadSqliteVecOrFallback(db);
-    this.settle();
+    this.dropCopy();
+    this.kept = new KeptVectors(db, tables.vectors, tables.id);
+    this.changed = new ChangedEntries(db, `${tables.entries}_waiting`, [
+      { table: tables.entries, id: 'id', kinds: ['INSERT', 'UPDATE OF revision'] },
+      { table: tables.vectors, id: tables.id, kinds: ['DELETE'] },
+    ]);
+    this.dropStrangers();
   }
 
   get provider(): EmbeddingProvider {
@@ -178,7 +165,8 @@ export class EntryVectors {
   /** The vectors of the one before go: they can't be compared with its own. */
   set provider(provider: EmbeddingProvider) {
     this.current = provider;
-    this.settle();
+    this.unsure = undefined;
+    this.dropStrangers();
   }
 
   get spaceId(): string {
@@ -200,7 +188,6 @@ export class EntryVectors {
     const total = count(`SELECT COUNT(*) AS n FROM ${this.tables.entries}`);
     const waiting = count(`SELECT COUNT(*) AS n ${this.waitingSql()}`, this.spaceId, this.dims * 4);
     return {
-      backend: this.backend,
       dims: this.dims,
       spaceId: this.spaceId,
       semanticRetrievalAvailable: this.isSemantic,
@@ -209,17 +196,18 @@ export class EntryVectors {
     };
   }
 
-  /** The entries without vectors for what they say now, the newest first. */
-  waiting(limit: number): string[] {
-    return this.db.query<{ id: string }, [string, number, number]>(`SELECT m.id ${this.waitingSql()} ORDER BY m.updated_at DESC, m.rowid DESC LIMIT ?`)
-      .all(this.spaceId, this.dims * 4, limit).map(({ id }) => id);
+  /** Those of these entries, or of all, that have no vectors for what they say now, the newest first. */
+  private waiting(limit: number, of?: ReadonlySet<string>): string[] {
+    const ofThese = of ? 'AND m.id IN (SELECT value FROM json_each(?))' : '';
+    return this.db.query<{ id: string }, (string | number)[]>(`SELECT m.id ${this.waitingSql()} ${ofThese} ORDER BY m.updated_at DESC, m.rowid DESC LIMIT ?`)
+      .all(this.spaceId, this.dims * 4, ...(of ? [JSON.stringify([...of])] : []), limit).map(({ id }) => id);
   }
 
   /** The first piece of an entry is written last, so it stands for all of them. */
   private waitingSql(): string {
     const { entries, vectors, id, revision } = this.tables;
     return `FROM ${entries} m LEFT JOIN ${vectors} v ON v.${id} = m.id AND v.piece = 0
-      WHERE v.${id} IS NULL OR v.space_id != ? OR v.${revision} != m.revision OR LENGTH(v.embedding) != ?`;
+      WHERE (v.${id} IS NULL OR v.space_id != ? OR v.${revision} != m.revision OR LENGTH(v.embedding) != ?)`;
   }
 
   /**
@@ -227,9 +215,16 @@ export class EntryVectors {
    * one entry. Says how many entries have theirs now.
    */
   async catchUp(limit: number, textsOf: (id: string) => EntryTexts | undefined, signal?: AbortSignal): Promise<number> {
+    // Every search begins with this, and going through all of them takes long.
+    const changed = this.changed.take();
+    if (!changed) this.unsure = undefined;
+    else for (const id of changed) this.unsure?.add(id);
+    if (this.unsure?.size === 0) return 0;
+    const waiting = this.waiting(limit, this.unsure);
+    if (waiting.length === 0) this.unsure = new Set();
     const entries: EntryTexts[] = [];
     let pieces = 0;
-    for (const id of this.waiting(limit)) {
+    for (const id of waiting) {
       const entry = textsOf(id);
       if (!entry || this.making.has(keyOf(entry))) continue;
       if (entries.length > 0 && pieces + entry.texts.length > limit) break;
@@ -292,7 +287,7 @@ export class EntryVectors {
    * waits for its vectors.
    */
   private *writes(texts: readonly EntryTexts[], made: readonly (readonly number[])[], isOver: () => boolean, kept: Set<string>): Generator<void, void> {
-    const { entries, vectors, nearest, id: idColumn, revision: revisionColumn } = this.tables;
+    const { entries, vectors, id: idColumn, revision: revisionColumn } = this.tables;
     const isAsRead = this.db.query(`SELECT 1 FROM ${entries} WHERE id = ? AND revision = ?`);
     const add = this.db.query(`INSERT OR REPLACE INTO ${vectors} (${idColumn}, piece, embedding, space_id, ${revisionColumn}, updated_at) VALUES (?, ?, ?, ?, ?, ?)`);
     let from = 0;
@@ -303,13 +298,7 @@ export class EntryVectors {
         if (isOver()) return;
         if (isAsRead.get(id, revision) === null) break;
         if (piece === length - 1) this.forget(id);
-        const blob = encodeEmbeddingBlob(normalizeVector(own[piece]!, this.dims), this.dims);
-        add.run(id, piece, blob, this.spaceId, revision, Date.now());
-        this.withNearest(() => {
-          // One can be left of an entry that was deleted somewhere else.
-          this.db.query(`DELETE FROM ${nearest} WHERE ${idColumn} = ?`).run(`${piece}:${id}`);
-          this.db.query(`INSERT INTO ${nearest} (${idColumn}, embedding) VALUES (?, ?)`).run(`${piece}:${id}`, blob);
-        });
+        add.run(id, piece, encodeEmbeddingBlob(normalizeVector(own[piece]!, this.dims), this.dims), this.spaceId, revision, Date.now());
         if (piece === 0) kept.add(id);
         yield;
       }
@@ -318,27 +307,7 @@ export class EntryVectors {
 
   /** Removes the vectors of an entry. */
   forget(id: string): void {
-    const { vectors, nearest, id: idColumn } = this.tables;
-    this.withNearest(() => {
-      // One by one: with a set of them sqlite-vec goes through its whole table.
-      const remove = this.db.query(`DELETE FROM ${nearest} WHERE ${idColumn} = ?`);
-      const first = this.db.query<{ key: string }, [string]>(`SELECT ${PIECE_KEY} ${idColumn} AS key FROM ${vectors} WHERE ${idColumn} = ? AND piece < ${PIECES_AT_ONCE}`);
-      for (const { key } of first.all(id)) remove.run(key);
-    });
-    const { changes } = this.db.query(`DELETE FROM ${vectors} WHERE ${idColumn} = ?`).run(id);
-    // When it doesn't get to its end, the next start does it.
-    if (changes > PIECES_AT_ONCE && this.hasNearest) void this.writeInSteps(this.forgetNearest(id, changes)).catch(() => {});
-  }
-
-  /** Takes the other pieces of a long entry out of the table for sqlite-vec too. Until then nothing counts them any more. */
-  private *forgetNearest(id: string, pieces: number): Generator<void, void> {
-    const { vectors, nearest, id: idColumn } = this.tables;
-    const isThere = this.db.query(`SELECT 1 FROM ${vectors} WHERE ${idColumn} = ? AND piece = ?`);
-    for (let piece = PIECES_AT_ONCE; piece < pieces; piece += 1) {
-      // The entry may have new ones already, or may have stayed after all.
-      if (isThere.get(id, piece) === null) this.withNearest(() => this.db.query(`DELETE FROM ${nearest} WHERE ${idColumn} = ?`).run(`${piece}:${id}`));
-      yield;
-    }
+    this.db.query(`DELETE FROM ${this.tables.vectors} WHERE ${this.tables.id} = ?`).run(id);
   }
 
   /** The entries that are closest to a text, the closest first. */
@@ -348,167 +317,59 @@ export class EntryVectors {
       const [search] = await this.current.embedBatch([text], signal);
       if (!search || signal?.aborted) return [];
       // Another provider may have been chosen meanwhile.
-      if (this.spaceId === spaceId) return this.closest(search, filter, limit);
+      if (this.spaceId === spaceId) return this.closest(search, filter, limit, signal);
     }
   }
 
   /** The entries that are closest to a search, the closest first. Without `limit`: all that have something in common with it. */
-  closest(search: readonly number[], filter: EntryFilter, limit = Infinity): CloseEntry[] {
-    const vector = encodeEmbeddingBlob(normalizeVector(search, this.dims), this.dims);
-    return this.closestPieces(vector, filter, limit) ?? this.compareAll(search, vector, filter).slice(0, limit);
-  }
-
-  /**
-   * Asks sqlite-vec for the closest pieces. `undefined` when there may be more entries than those that came with them. Only
-   * those count that the other table has too: it is the one that whoever deletes an entry keeps right.
-   */
-  private closestPieces(vector: Uint8Array, filter: EntryFilter, limit: number): CloseEntry[] | undefined {
-    if (limit > MOST_NEAREST || !this.isInLine) return undefined;
-    const { entries, vectors, nearest, id: idColumn } = this.tables;
-    const most = Math.min(MOST_NEAREST, limit * 4);
-    return this.withNearest(() => {
-      const pieces = this.db.query<{ key: string; distance: number }, [Uint8Array, number]>(
-        `SELECT ${idColumn} AS key, distance FROM ${nearest} WHERE embedding MATCH ? AND k = ? ORDER BY distance`,
-      ).all(vector, most).map(({ key, distance }) => ({ ...partsOfKey(key), similarity: distanceToSimilarity(distance) }));
-      const near = pieces.filter(({ similarity }) => similarity > LEAST_SIMILARITY);
-      const isThere = this.db.query<unknown, (string | number | null)[]>(
-        `SELECT 1 FROM ${vectors} v JOIN ${entries} m ON m.id = v.${idColumn} WHERE v.${idColumn} = ? AND v.piece = ? AND (${filter.sql})`,
-      );
-      const seen = new Set<string>();
-      const found = near.filter(({ id, piece }) => {
-        if (seen.has(id) || !isThere.get(id, piece, ...filter.params)) return false;
-        seen.add(id);
-        return true;
-      });
-      return found.length < limit && near.length === most ? undefined : found.slice(0, limit);
-    });
-  }
-
-  private compareAll(search: readonly number[], vector: Uint8Array, filter: EntryFilter): CloseEntry[] {
-    const { entries, vectors, id: idColumn } = this.tables;
-    const from = `FROM ${vectors} v JOIN ${entries} m ON m.id = v.${idColumn} WHERE v.space_id = ? AND LENGTH(v.embedding) = ? AND (${filter.sql})`;
-    const params = [this.spaceId, this.dims * 4, ...filter.params];
-    if (this.backend === 'sqlite-vec') {
-      return this.db.query<{ id: string; piece: number; distance: number }, [Uint8Array, ...(string | number | null)[]]>(
-        `SELECT m.id, v.piece, MIN(vec_distance_L2(v.embedding, ?)) AS distance ${from} GROUP BY m.id ORDER BY distance`,
-      ).all(vector, ...params)
-        .map(({ distance, ...entry }) => ({ ...entry, similarity: distanceToSimilarity(distance) }))
-        .filter(({ similarity }) => similarity > LEAST_SIMILARITY);
-    }
-    const rows = this.db.query<{ id: string; piece: number; embedding: Uint8Array }, (string | number | null)[]>(
-      `SELECT m.id, v.piece, v.embedding ${from}`,
-    ).all(...params);
+  async closest(search: readonly number[], filter: EntryFilter, limit = Infinity, signal?: AbortSignal): Promise<CloseEntry[]> {
+    const ids = `SELECT m.id FROM ${this.tables.entries} m WHERE (${filter.sql})`;
+    const one = this.db.query<{ id: string }, (string | number | null)[]>(`${ids} AND m.id = ?`);
+    let wanted: ReadonlySet<string> | undefined;
     const seen = new Set<string>();
-    return topKCosineSearch(search, rows.map(({ embedding }, rowid) => ({ rowid, embedding })), rows.length).flatMap(({ rowid, similarity }) => {
-      const { id, piece } = rows[rowid]!;
-      if (seen.has(id) || similarity <= LEAST_SIMILARITY) return [];
-      seen.add(id);
-      return [{ id, piece, similarity }];
-    });
-  }
-
-  /** Does something with the table for sqlite-vec. Where that can't be used, or fails, the table with the vectors does alone. */
-  private withNearest<T>(use: () => T): T | undefined {
-    if (!this.hasNearest) return undefined;
-    try {
-      return use();
-    } catch {
-      return undefined;
+    const found: CloseEntry[] = [];
+    const pace = new Pace();
+    for (const piece of await this.kept.closest(Float32Array.from(normalizeVector(search, this.dims)), this.spaceId, LEAST_SIMILARITY, signal)) {
+      if (found.length >= limit || signal?.aborted) break;
+      if (seen.has(piece.id)) continue;
+      seen.add(piece.id);
+      if (seen.size === ASKED_ONE_BY_ONE) {
+        wanted = new Set(this.db.query<{ id: string }, (string | number | null)[]>(ids).all(...filter.params).map(({ id }) => id));
+      }
+      if (wanted ? wanted.has(piece.id) : one.get(...filter.params, piece.id) !== null) found.push(piece);
+      if (pace.isDue()) await pace.rest();
     }
+    return found;
   }
 
-  /**
-   * Leaves only the vectors of the provider in use, and brings the table for sqlite-vec in line with them. What takes long goes on
-   * in steps after this, and a search looks through the other table until then.
-   */
-  private settle(): void {
-    this.settling += 1;
-    this.hasNearest = false;
-    this.isInLine = false;
-    const steps = this.putInLine(this.settling);
+  /** The vectors of another provider can't be compared with those of the one in use. Many of them go in steps, after this. */
+  private dropStrangers(): void {
+    const { spaceId } = this;
+    if (this.db.query<{ value: string }, []>(`SELECT value FROM ${this.tables.meta} WHERE key = 'embedding_space'`).get()?.value === spaceId) return;
+    const steps = this.droppingStrangers(spaceId);
     let isDone = false;
     this.db.transaction(() => {
-      this.makeNearest();
-      this.setMeta('embedding_space', this.spaceId);
       for (let step = 0; step < PIECES_AT_ONCE && !isDone; step += 1) isDone = steps.next().done === true;
     })();
     // When it doesn't get to its end, the next start does it.
     if (!isDone) void this.writeInSteps(steps).catch(() => {});
   }
 
-  /** Makes the table for sqlite-vec. One with the vectors of another provider goes: which ones it has can't be told by their keys. */
-  private makeNearest(isAnew = false): void {
-    if (this.backend !== 'sqlite-vec') return;
-    const { nearest, meta, id: idColumn } = this.tables;
-    const { dims, spaceId } = this;
-    try {
-      const space = this.db.query<{ value: string }, []>(`SELECT value FROM ${meta} WHERE key = 'embedding_space'`).get()?.value;
-      const made = this.db.query<{ sql: string | null }, [string]>('SELECT sql FROM sqlite_master WHERE name = ?').get(nearest);
-      if (made && (isAnew || space !== spaceId || !made.sql?.includes(`float[${dims}]`))) this.db.run(`DROP TABLE ${nearest}`);
-      this.db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS ${nearest} USING vec0(${idColumn} TEXT PRIMARY KEY, embedding float[${dims}])`);
-      this.setMeta('vec0_dims', String(dims));
-      this.hasNearest = true;
-    } catch {
-      this.doWithoutNearest();
-    }
-  }
-
-  private doWithoutNearest(): void {
-    this.hasNearest = false;
-    this.isInLine = false;
-    this.backend = 'pure-ts-cosine';
-  }
-
-  private *putInLine(settling: number): Generator<void, void> {
-    const { vectors } = this.tables;
-    const { spaceId, dims } = this;
-    const strangers = this.db.query(
-      `DELETE FROM ${vectors} WHERE rowid IN (SELECT rowid FROM ${vectors} WHERE space_id != ? OR LENGTH(embedding) != ? LIMIT ${PIECES_AT_ONCE})`,
-    );
-    while (strangers.run(spaceId, dims * 4).changes > 0) {
+  private *droppingStrangers(spaceId: string): Generator<void, void> {
+    const { vectors, meta } = this.tables;
+    const some = this.db.query(`DELETE FROM ${vectors} WHERE rowid IN (SELECT rowid FROM ${vectors} WHERE space_id != ? LIMIT ${PIECES_AT_ONCE})`);
+    while (some.run(spaceId).changes > 0) {
       yield;
-      if (this.settling !== settling) return;
+      // Another one was chosen meanwhile.
+      if (this.spaceId !== spaceId) return;
     }
-    if (!this.hasNearest) return;
-    try {
-      yield* this.putNearestInLine(settling);
-    } catch {
-      if (this.settling === settling) this.doWithoutNearest();
-    }
+    this.db.query(`INSERT INTO ${meta} (key, value) VALUES ('embedding_space', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(spaceId);
   }
 
-  private *putNearestInLine(settling: number): Generator<void, void> {
-    const { vectors, nearest, id: idColumn } = this.tables;
-    const [there, wanted] = [`SELECT ${idColumn} AS key FROM ${nearest}`, `SELECT ${PIECE_KEY} ${idColumn} AS key FROM ${vectors}`];
-    const keysOf = (sql: string): string[] => this.db.query<{ key: string }, []>(sql).all().map(({ key }) => key);
-    // Entries come and go meanwhile, so it looks once more at the end.
-    for (;;) {
-      const [tooMany, missing] = [keysOf(`${there} EXCEPT ${wanted}`), keysOf(`${wanted} EXCEPT ${there}`)];
-      if (tooMany.length === 0 && missing.length === 0) break;
-      if (tooMany.length > 0 && this.db.query(`${there} INTERSECT ${wanted} LIMIT 1`).get() === null) {
-        // One of an earlier version, with other keys.
-        this.makeNearest(true);
-      } else {
-        const remove = this.db.query(`DELETE FROM ${nearest} WHERE ${idColumn} = ?`);
-        for (const key of tooMany) {
-          remove.run(key);
-          yield;
-          if (this.settling !== settling) return;
-        }
-      }
-      for (const key of missing) {
-        const { id, piece } = partsOfKey(key);
-        this.db.query(`DELETE FROM ${nearest} WHERE ${idColumn} = ?`).run(key);
-        this.db.query(`INSERT INTO ${nearest} (${idColumn}, embedding) SELECT ?, embedding FROM ${vectors} WHERE ${idColumn} = ? AND piece = ?`).run(key, id, piece);
-        yield;
-        if (this.settling !== settling) return;
-      }
-    }
-    this.isInLine = true;
-  }
-
-  private setMeta(key: string, value: string): void {
-    this.db.query(`INSERT INTO ${this.tables.meta} (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value != excluded.value`)
-      .run(key, value);
+  private dropCopy(): void {
+    const { copy } = this.tables;
+    if (this.db.query('SELECT 1 FROM sqlite_master WHERE name = ?').get(copy) === null) return;
+    // Without the library SQLite can't take it away. Then it stays and does no harm.
+    if (loadSqliteVecOrFallback(this.db) === 'sqlite-vec') this.db.run(`DROP TABLE ${copy}`);
   }
 }

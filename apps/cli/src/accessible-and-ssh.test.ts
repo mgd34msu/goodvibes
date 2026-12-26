@@ -185,7 +185,7 @@ describe('Accessible mode, Headless Intake Recovery & --omit-accumulated', () =>
     // Mutually exclusive intake flags rejected with parseError
     expect(parseCliArgs(['run', '--intake-status', '--intake-retry']).parseError).toContain('Cannot combine');
     // Intake recovery combined with replacement prompt rejected
-    expect(parseCliArgs(['run', '--intake-retry', 'new prompt']).parseError).toContain('replacement prompt');
+    expect(parseCliArgs(['run', '--intake-retry', 'new prompt']).parseError).toContain('another message');
 
     // End-to-end intake-status + intake-retry + --omit-accumulated in isolated workspace
     const dir = mkdtempSync(join(tmpdir(), 'gv-mf-cli-'));

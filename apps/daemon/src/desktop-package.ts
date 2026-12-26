@@ -1,5 +1,4 @@
 /** The package of the desktop app that this service came in: where it is, and how a newer one takes its place. */
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants, cpSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -186,16 +185,13 @@ async function expectDebianPackage(program: string, signal: AbortSignal): Promis
   throw new Error('the desktop app was not installed from a package of a release, but by another program, such as the package manager of this computer. Update it there');
 }
 
-/** `apt-get` waits until no other program installs something. */
-const installCommand = (file: string): readonly string[] => [
-  'pkexec', '--disable-internal-agent', 'apt-get', 'install', '--yes', '--allow-downgrades', '-o', 'DPkg::Lock::Timeout=-1', file,
-];
 /** Whoever was asked has not entered the password, or there is nobody who could ask for it. */
-const NOT_ALLOWED: ReadonlySet<number | null> = new Set([126, 127]);
+const NOT_ALLOWED: ReadonlySet<number> = new Set([126, 127]);
 
-/** Has the system install a package, for which it asks for the user's password. Says whether it was allowed to. */
+/** Has the system install a package, for which it asks for the user's password, for any time. Says whether it was allowed to. */
 export async function installPackage(file: string, signal: AbortSignal): Promise<boolean> {
-  const argv = installCommand(file);
+  // `apt-get` waits until no other program installs something.
+  const argv = ['pkexec', '--disable-internal-agent', 'apt-get', 'install', '--yes', '--allow-downgrades', '-o', 'DPkg::Lock::Timeout=-1', file];
   let result: CommandResult;
   try {
     result = await runCommand(argv, { env: environment(), signal });
@@ -208,15 +204,7 @@ export async function installPackage(file: string, signal: AbortSignal): Promise
   return true;
 }
 
-/** The same for the package of the version before, while a start goes back to it. Nothing else runs then. */
-export function installPackageBefore(file: string): void {
-  const [program = '', ...args] = installCommand(file);
-  const { status, stderr, error } = spawnSync(program, args, { env: environment(), stdio: ['ignore', 'ignore', 'pipe'], encoding: 'utf8' });
-  if (error || NOT_ALLOWED.has(status)) throw new Error('the password was not entered');
-  if (status !== 0) throw new Error(reasonOf([program], { exitCode: status ?? 1, stderr }));
-}
-
-const FIELDS = ['Package', 'Version', 'Architecture', 'Maintainer', 'Depends', 'Section', 'Priority', 'Installed-Size', 'Description'];
+const FIELDS = ['Package', 'Version', 'Architecture', 'Maintainer', 'Depends', 'Recommends', 'Section', 'Priority', 'Installed-Size', 'Description'];
 
 /** Makes a package of what is installed of `name`, to go back to. The one it was installed from may be gone. */
 export async function packInstalled(name: string, to: string, signal: AbortSignal): Promise<void> {

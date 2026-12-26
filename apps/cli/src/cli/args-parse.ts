@@ -133,14 +133,14 @@ const MAX_DURATION_MS = 2_147_483_647;
 export function parseDurationMs(raw: string): number {
   const s = raw.trim().toLowerCase();
   const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(s);
-  if (!m) throw new Error(`Invalid duration "${raw}" (expected e.g. 500ms, 30s, 2m, 1h)`);
+  if (!m) throw new Error(`"${raw}" is no length of time (expected something like 500ms, 30s, 2m or 1h)`);
   const val = Number.parseFloat(m[1]!);
-  if (!Number.isFinite(val) || val <= 0) throw new Error(`Duration must be > 0 (got "${raw}")`);
+  if (!Number.isFinite(val) || val <= 0) throw new Error(`The time has to be longer than 0, not "${raw}"`);
   const unit = m[2] ?? 's';
   const rawMs = unit === 'ms' ? val : unit === 'm' ? val * 60_000 : unit === 'h' ? val * 3_600_000 : val * 1_000;
   const rounded = Math.round(rawMs);
-  if (rounded < 1) throw new Error(`Duration must be at least 1ms (got "${raw}")`);
-  if (rounded > MAX_DURATION_MS) throw new Error(`Duration "${raw}" exceeds maximum supported timeout (~24.8 days)`);
+  if (rounded < 1) throw new Error(`The time has to be 1ms or longer, not "${raw}"`);
+  if (rounded > MAX_DURATION_MS) throw new Error(`"${raw}" is too long: 24 days is the most`);
   return rounded;
 }
 
@@ -227,133 +227,6 @@ function isOneSlip(candidate: string, target: string): boolean {
   }
   return false;
 }
-
-export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
-  run: [
-    'goodvibes run|exec|-p "<prompt>" — Headless non-interactive turn execution',
-    'Flags: --output text|json|stream-json|--json, --omit-accumulated, --timeout <dur>, --max-turns <n>, --max-budget-usd <usd>,',
-    '       --schema <json|file>, --mode <mode>|--autonomy <level>|--just-vibes|--yolo, --answer-permissions[=allow|deny|stdin],',
-    '       --prompt-file <path|->, --continue|-r|--resume <id>|--fork, --driver <id>, --model <id>, --effort <lvl>, --trust,',
-    '       --intake-status|--intake-retry|--intake-resume|--intake-cancel,',
-    '       --system-prompt <text>, --allowed-tools <csv>, --disallowed-tools <csv>, -c|--config k=v, --standalone',
-    'Example: goodvibes run "Summarize git status" --output json --max-turns 5',
-  ].join('\n'),
-  trust: [
-    'goodvibes trust [path] — Trust a folder once: its skills are on then, and its Git hooks run when you commit',
-    'Example: goodvibes trust .',
-  ].join('\n'),
-  untrust: [
-    'goodvibes untrust [path] — Trust a folder no more: its skills and its Git hooks stay off',
-    'Example: goodvibes untrust .',
-  ].join('\n'),
-  workflows: [
-    'goodvibes workflows [list|run <workflowId> [--wait]|runs|delete <workflowId> [--yes]] — Manage and execute multi-step workflows',
-    '  `workflows run <id>` starts asynchronously by default (`workflows.start`); pass `--wait` to block until completion.',
-    '  With `--wait` it exits with 0 when the run completed, 1 when it failed and 130 when it was cancelled.',
-    '  `--timeout <dur>` stops waiting after that time and exits with 124; the run goes on.',
-  ].join('\n'),
-  fleet: [
-    'goodvibes ps|fleet [list|inspect <id>|stop <id>|clean|wait <id>] — Inspect and manage active agents & harnesses',
-    'Flags: --all (include background services), -w|--wide, --flat, --sort status|label|kind, -q|--quiet, --timeout <dur>, --json',
-    'Example: goodvibes ps --wide',
-  ].join('\n'),
-  doctor: [
-    'goodvibes doctor [explain <tool|cmd>|routing|hooks] [--strict] [--json] — Diagnostics & live policy inspection',
-    'Examples:',
-    '  goodvibes doctor --strict',
-    '  goodvibes doctor explain "rm -rf build"',
-    '  goodvibes doctor routing',
-  ].join('\n'),
-  service: [
-    'goodvibes service <print|status|check|install|start|stop|restart|refresh|uninstall> [systemd|launchd]',
-    'Manages the user-level background daemon service.',
-    '`refresh` is for after an installation: once the running replies are finished, it starts the GoodVibes that runs again with the installed version, however it was started.',
-  ].join('\n'),
-  mcp: [
-    'goodvibes mcp [list|serve|import|add|change|remove <id>|repin <server>|oauth <server>] — Manage MCP servers, tool schema pins, OAuth, or MCP stdio',
-    '',
-    'goodvibes mcp add <id> [options] <url | command...>',
-    'goodvibes mcp change <id> [options] [url | command...]',
-    'Options stand before the command; everything after its first word belongs to it.',
-    '  --key[=<key>]              Key for an address. Without the value you are asked for it. References such as op://… work too',
-    '  --header <name>            Header the key is sent in, instead of "Authorization: Bearer …"',
-    '  --no-key                   Remove the key',
-    '  --secret <NAME[=value]>    Environment variable of a local program that is never shown again',
-    '  --env <NAME=value>         Environment variable of a local program that is no secret',
-    '  --unset <NAME>             Remove a variable',
-    '  --stdin                    Read the values left out above from standard input, one a line',
-    '  --sse                      The address speaks SSE instead of Streamable HTTP',
-    '  --all-projects | --this-project   Who gets its tools; a new server is for this project',
-    '',
-    'goodvibes mcp oauth <id> [options]',
-    '  --client-id <ID>           Of an app you registered yourself, when the sign-in service does not let apps register',
-    '  --client-secret            Its secret, if it has one. You are asked for it, or give it with --stdin',
-    '',
-    'Examples:',
-    '  goodvibes mcp add tickets https://mcp.example.com/mcp --key',
-    '  goodvibes mcp add db --secret DB_PASSWORD --env DB_NAME=shop npx -y some-mcp-server',
-    '  goodvibes mcp change tickets --key',
-    '  goodvibes mcp serve --mode plan',
-  ].join('\n'),
-  sessions: [
-    'goodvibes sessions [list|show <id>|export <id> [markdown|json]|resume <id>] [--json]',
-    'Inspect, export, or resume persisted WAL SQLite sessions.',
-    '',
-    IMPORT_USAGE,
-    'List the conversations that Claude Code, Codex, OpenCode, Muse and ACP agents have in this folder (--all: in all folders), newest first.',
-    'With a program and ids from the list, import those: goodvibes sessions import codex <id>',
-  ].join('\n'),
-  auth: [
-    'goodvibes auth [status|set <KEY> [--stdin]|delete <KEY> [--yes]|login github-copilot|poll github-copilot <codeId>]',
-    'Manage encrypted credentials and OAuth device-code sign-in (use --stdin or hidden TTY prompt rather than argv).',
-  ].join('\n'),
-  secrets: [
-    'goodvibes secrets [list|set <KEY> [--stdin]|delete <KEY> [--yes]|reset [--yes]]',
-    'Manage AES-256-GCM encrypted secrets in ~/.goodvibes/v4/secrets.enc.',
-    'reset: when they can\'t be opened any more, start without them. The files with the old ones are kept.',
-  ].join('\n'),
-  remote: [
-    'goodvibes remote [discover|pair] | goodvibes pair — Pair mobile/remote devices via single-use QR code',
-  ].join('\n'),
-  relay: [
-    'goodvibes relay serve [--hostname <host>] [--port <port>] — Run standalone zero-knowledge E2EE WebSocket relay server',
-    'Flags: --hostname|--host <host> (default 127.0.0.1), --port <port> (default 4880)',
-    'Example: goodvibes relay serve --hostname 0.0.0.0 --port 4880',
-  ].join('\n'),
-  'support-bundle': [
-    'goodvibes support-bundle [export [path]|inspect <path>|import <path>] — Export or inspect redacted diagnostic bundles',
-  ].join('\n'),
-  db: [
-    'goodvibes db <check|restore|salvage> — Offline SQLite database recovery & maintenance',
-    '  goodvibes db check [--data-dir <dir>] [--json]     Say whether this version can read the data, or a newer one has used it',
-    '  goodvibes db restore [--data-dir <dir>] [--json]   Put the data back as it was before the last update, with what was',
-    '                                                     done since, to install the version before again',
-    '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] [--allow-foreign-key-violations] [--json]',
-    '  GoodVibes must not run meanwhile. To end it: goodvibes service stop',
-    '  Preserves the original DB as <db>.corrupt.<timestamp>, salvages tables/rows, quarantines process-bound',
-    '  outbox rows, settles in-flight state, and rebuilds FTS5.',
-  ].join('\n'),
-  backup: [
-    'goodvibes backup <export|import|transfer> — Encrypted portable GoodVibes v4 home backups (.gvbackup)',
-    '  goodvibes backup export <outFile.gvbackup> [--data-dir <dir>] [--passphrase-file <path>] [--include-code-indexes] [--json]',
-    '  goodvibes backup import <inFile.gvbackup> [--target <dir>] [--mode migrate|clone] [--force] [--passphrase-file <path>] [--json]',
-    '  goodvibes backup transfer <targetUrl|outFile.gvbackup> [--out <tmpFile.gvbackup>] [--data-dir <dir>] [--mode migrate|clone]',
-    '                            [--force] [--include-code-indexes] [--passphrase-file <path>] [--token-file <path>|--token-stdin] [--json]',
-    '  Passphrase is read ONLY via --passphrase-file, GOODVIBES_BACKUP_PASSPHRASE, or hidden TTY prompt (never argv).',
-  ].join('\n'),
-  plugin: [
-    'goodvibes plugin <status|reload|bundles|init|validate|sign|verify|trust> — Manage plugins, live reloads, capability bundles, and trust',
-    '  goodvibes plugin bundles browse <index-url-or-file>',
-    '  goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]',
-    '  goodvibes plugin bundles list | uninstall <id>',
-    '  goodvibes plugin init --id <id> [--kind plugin|skill|hook-pack|policy-pack] [--out <dir>]',
-    '  goodvibes plugin validate --manifest <path> | --index <path>',
-    '  goodvibes plugin sign --dir <dir> --key <ed25519.pem>',
-    '  goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]',
-    '  goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>]',
-    '  goodvibes plugin status | reload [<id>] | unload <id> | panel [<panelId> [actionId]] [--json]',
-  ].join('\n'),
-};
 
 export function formatHostForUrl(host: string): string {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
@@ -759,19 +632,19 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
           break;
         case '--max-turns': {
           const rawTurns = takeVal();
-          if (!/^\d+$/.test(rawTurns)) return fail(`Invalid --max-turns "${rawTurns}" (expected integer 1..500)`);
+          if (!/^\d+$/.test(rawTurns)) return fail(`Invalid --max-turns "${rawTurns}" (expected a whole number from 1 to 500)`);
           const n = Number.parseInt(rawTurns, 10);
-          if (n < 1 || n > 500) return fail('Invalid --max-turns (expected integer 1..500)');
+          if (n < 1 || n > 500) return fail(`Invalid --max-turns "${rawTurns}" (expected a whole number from 1 to 500)`);
           maxTurns = n;
           break;
         }
         case '--max-budget-usd': {
           const rawBudget = takeVal().trim();
           if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(rawBudget)) {
-            return fail(`Invalid --max-budget-usd "${rawBudget}" (expected positive USD number)`);
+            return fail(`Invalid --max-budget-usd "${rawBudget}" (expected an amount in dollars, such as 2.50)`);
           }
           const num = Number.parseFloat(rawBudget);
-          if (!Number.isFinite(num) || num <= 0) return fail(`Invalid --max-budget-usd "${rawBudget}" (expected positive USD number)`);
+          if (!Number.isFinite(num) || num <= 0) return fail(`Invalid --max-budget-usd "${rawBudget}" (expected an amount in dollars, such as 2.50)`);
           maxBudgetUsd = num;
           break;
         }
@@ -815,9 +688,9 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
         }
         case '--port': {
           const rawPort = takeVal();
-          if (!/^\d+$/.test(rawPort)) return fail(`Invalid --port "${rawPort}" (expected integer 0..65535)`);
+          if (!/^\d+$/.test(rawPort)) return fail(`Invalid --port "${rawPort}" (expected a whole number from 0 to 65535)`);
           const p = Number.parseInt(rawPort, 10);
-          if (p < 0 || p > 65535) return fail('Invalid --port (expected 0..65535)');
+          if (p < 0 || p > 65535) return fail(`Invalid --port "${rawPort}" (expected a whole number from 0 to 65535)`);
           port = p;
           break;
         }
@@ -873,7 +746,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
   if (helpRequested) {
     return {
       command: 'help',
-      helpTarget: command !== 'tui' && command !== 'help' ? command : undefined,
+      helpTarget: command !== 'help' && (command !== 'tui' || firstPos === 'tui') ? command : undefined,
       subArgs: positional,
       output,
       standalone,
@@ -888,7 +761,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     intakeCancel ? '--intake-cancel' : null,
   ].filter((x): x is string => x !== null);
   if (intakeFlagsUsed.length > 1) {
-    return fail(`Cannot combine intake recovery flags: ${intakeFlagsUsed.join(', ')}`);
+    return fail(`Cannot combine ${intakeFlagsUsed.join(' with ')}`);
   }
   if (intakeFlagsUsed.length === 1 && command === 'tui') {
     command = 'run';
@@ -904,22 +777,22 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
   const combinedPosPrompt = positional.length > 0 ? positional.join(' ') : undefined;
   const resolvedPrompt = explicitPrompt ?? combinedPosPrompt;
   if (intakeFlagsUsed.length === 1 && (resolvedPrompt !== undefined || promptFile !== undefined)) {
-    return fail(`Cannot combine ${intakeFlagsUsed[0]!} with a replacement prompt or --prompt-file`);
+    return fail(`Cannot combine ${intakeFlagsUsed[0]!} with another message or --prompt-file`);
   }
   if (command === 'run' && explicitPrompt !== undefined && combinedPosPrompt !== undefined) {
-    return fail('Cannot combine -p/--prompt with a positional prompt');
+    return fail('Cannot combine -p or --prompt with a second message');
   }
   if (command === 'run' && promptFile !== undefined && resolvedPrompt !== undefined) {
-    return fail('Cannot combine --prompt-file with an inline or positional prompt');
+    return fail('Cannot combine --prompt-file with a message in the command');
   }
   if (answerPermissions === 'stdin' && output !== 'stream-json') {
-    return fail('Bare --answer-permissions (stdin protocol) requires --output stream-json');
+    return fail('--answer-permissions without a value reads the answers from standard input, which works only with --output stream-json');
   }
   if (promptFile === '-' && answerPermissions === 'stdin') {
-    return fail('Cannot combine --prompt-file - with bare --answer-permissions (both read stdin)');
+    return fail('Cannot combine --prompt-file - with --answer-permissions without a value: both read standard input');
   }
   if (sshTarget && command !== 'tui') {
-    return fail('--ssh is only valid for interactive TUI sessions');
+    return fail('--ssh is only valid with the terminal app');
   }
   if (waitFlag) {
     if (command !== 'workflows') {
@@ -1035,44 +908,4 @@ export function emitUsageError(
     errOut(`Error: ${sanitizeDisplayText(message)}\n`);
   }
   return 2;
-}
-
-export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'subArgs'>): string {
-  const requestedTarget = parsed.helpTarget ?? (parsed.subArgs[0] ? SUBCOMMAND_ALIASES[parsed.subArgs[0].toLowerCase()] : undefined);
-  if (requestedTarget) {
-    const detail = COMMAND_HELP_DOCS[requestedTarget];
-    if (detail) return `${detail}\n`;
-    return `GoodVibes v4 — \`goodvibes ${requestedTarget}\`\nRun \`goodvibes --help\` for full command overview and exit codes.\n`;
-  }
-  return [
-    `GoodVibes v4 (${CLI_VERSION}) — Unified Terminal Coding & Autonomy CLI`,
-    '',
-    'Usage:',
-    '  goodvibes [tui] ["<prompt>"] [--agent] [--standalone] [--driver <id>] [--model <id>] [--autonomy <level>] [--theme <name>] [--no-color]',
-    '  goodvibes run|exec|-p|--prompt|--print "<prompt>" [--output text|json|stream-json|--json] [--timeout 30s] [--max-turns 20]',
-    '                     [--max-budget-usd <num>] [--system-prompt <text>] [--allowed-tools <csv>] [--disallowed-tools <csv>]',
-    '                     [--schema <json|file>] [--mode <mode>|--autonomy <level>|--just-vibes|--yolo] [--answer-permissions[=allow|deny|stdin]]',
-    '                     [--prompt-file <path|->] [--continue|-r|--resume <id>|--fork] [-c|--config k=v] [--standalone]',
-    '  goodvibes daemon|serve [--port 4878]       Start local GoodVibes v4 daemon',
-    '  goodvibes web [--port 4878]                Start daemon serving WebUI',
-    '  goodvibes acp                              Run GoodVibes as an ACP stdio host for IDEs',
-    '  goodvibes mcp [list|serve|import|add|change|remove|repin|oauth] Manage MCP servers, tool pins, OAuth, or MCP stdio server',
-    '  goodvibes plugin <status|reload|bundles|init|validate|sign|verify|trust> Manage plugins & signed bundles',
-    '  goodvibes setup | auth | doctor [explain|routing|hooks] [--strict] | status',
-    '  goodvibes service <print|status|check|install|start|stop|restart|refresh|uninstall>',
-    '  goodvibes providers|models [list|current|use <m>|discover <p>] | drivers | sessions [list|show|export|resume|import]',
-    '  goodvibes ps|fleet [list|inspect|stop|clean|wait] [-w|--wide|--flat|--sort <k>|-q|--all]',
-    '  goodvibes modules | secrets [list|set [--stdin]|delete|reset] | config | work [list|show|create]',
-    '  goodvibes remote [discover|pair] | pair | relay serve [--port 4880] | support-bundle [export [path]|inspect <path>] | open goodvibes://...',
-    '  goodvibes db check|restore                                         Say whether this version can read the data | put it back as before the last update',
-    '  goodvibes db salvage [--db goodvibes|decisions] [--data-dir <dir>] Repair a damaged database while GoodVibes is stopped',
-    '  goodvibes backup <export|import|transfer> ...                      Encrypted portable home backups (.gvbackup)',
-    '  goodvibes memory | knowledge | skills | trust [path] | untrust [path] | hooks | schedules | workflows | channels | tailscale | ssh | cluster | browser | ci',
-    '  goodvibes import-v3 [--source <dir>] [--archive-v3] One-way read-only migration from v3 (optional archive to ~/.goodvibes/v3)',
-    '  goodvibes completion <bash|zsh|fish>       Print shell completions',
-    '',
-    'Keys in the terminal app: Ctrl+K search and actions · Ctrl+R what you wrote · Shift+Tab autonomy · Ctrl+O fleet · !cmd shell · /help',
-    'Exit codes: 0 success, 1 error, 2 invalid usage, 3 unsettled/budget, 124 timeout, 130 cancelled.',
-    '',
-  ].join('\n');
 }

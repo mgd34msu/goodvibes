@@ -602,7 +602,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
           stderr: (s: string) => { errOut += s; },
         });
         expect(code).toBe(1);
-        expect(errOut).toContain('requires a running persistent daemon');
+        expect(errOut).toContain('GoodVibes has to run');
       }
 
       // MED-6: start a real shared daemon with discovery file and verify restricted `-c` keys are refused

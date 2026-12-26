@@ -75,6 +75,7 @@ interface LinkToReach {
   readonly linkId: string;
   readonly allowInsecureHttp?: boolean | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 /** A call the linked computer did not answer, or refused. */
@@ -306,7 +307,10 @@ export class PeerLinkStore {
       throw new Error('This computer is no longer linked.');
     }
     const allowInsecureHttp = link.allowInsecureHttp === true || input.allowInsecureHttp === true;
-    const dest = await resolveSafeServiceDestination(validatePeerUrl(link.url, { allowInsecureHttp }), 'peer link URL', { dnsLookupFn: input.dnsLookupFn });
+    const dest = await resolveSafeServiceDestination(validatePeerUrl(link.url, { allowInsecureHttp }), 'peer link URL', {
+      dnsLookupFn: input.dnsLookupFn,
+      signal: input.signal,
+    });
     if (dest.url.protocol === 'http:' && !allowInsecureHttp) {
       for (const addr of dest.addresses) {
         if (!isLoopbackHost(addr)) {
@@ -325,7 +329,6 @@ export class PeerLinkStore {
     readonly params?: unknown;
     readonly bearerToken: string;
     readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
-    readonly signal?: AbortSignal | undefined;
   }): Promise<unknown> {
     const send = requestsToOther({ name: 'The linked computer', ...await this.placeOf(input), requestFn: input.requestFn });
     const { method, bearerToken: token, signal } = input;

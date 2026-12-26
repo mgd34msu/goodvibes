@@ -546,7 +546,7 @@ export class CloudflareApiClient {
     try {
       const usePinnedRealSocket = this.fetchImpl === fetch;
       if (usePinnedRealSocket || this.dnsLookupFn) {
-        const dest = await resolveSafePublicDestination(verifiedUrl.toString(), this.dnsLookupFn, { requireHttps: true });
+        const dest = await resolveSafePublicDestination(verifiedUrl.toString(), this.dnsLookupFn, { requireHttps: true, signal });
         if (usePinnedRealSocket) {
           resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
             method,

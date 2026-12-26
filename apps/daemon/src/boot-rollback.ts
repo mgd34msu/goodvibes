@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
 import { canCloneIn, removeTreeSync, withReason } from '@goodvibes/sandbox';
 import { copyNeeds, DatabaseBackup, isRegularNonSymlinkFile, type DatabaseBackupMeta } from './database-backup.ts';
-import { installPackageBefore, packageFile } from './desktop-package.ts';
+import { installPackage, packageFile } from './desktop-package.ts';
 import { keptDatabaseSince, whatIsKept, type PutBack } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
 import {
@@ -168,9 +168,23 @@ interface GoingBack {
   readonly exchanged: number;
   readonly restored: readonly string[];
   readonly receipt: BootReceipt;
+  /** What was noted before that, for when it can't be done. An older version has not written it down. */
+  readonly before?: LifecycleMarker | undefined;
 }
 
 type BegunUndo = UndoNote & { readonly begun: GoingBack };
+
+/**
+ * Does work for which the user has something to do first. `why` says what that is. When this program is asked to end meanwhile,
+ * the work hears it from the signal and the program ends after it. The next start goes on with it.
+ */
+export type WaitForUser = <T>(why: string, work: (signal: AbortSignal) => Promise<T>) => Promise<T>;
+
+class PasswordMissingError extends Error {
+  constructor() {
+    super('the password was not entered');
+  }
+}
 
 export interface CrashLoopRollbackInput {
   readonly currentVersion: string;
@@ -260,8 +274,6 @@ export interface BootRollbackCoordinatorOptions {
   readonly stabilityWindowMs?: number | undefined;
   /** The opt-in modules that run now. */
   readonly runningModules?: (() => readonly string[]) | undefined;
-  /** Hears what the user has to do before the version before can come back. */
-  readonly onWaiting?: ((why: string) => void) | undefined;
   readonly now?: (() => number) | undefined;
 }
 
@@ -289,6 +301,16 @@ export type BootAttemptResult =
 
 /** The version before is back. */
 export type Undone = Extract<BootAttemptResult, { rolledBack: true }>;
+
+type NotUndone = Exclude<BootAttemptResult, Undone>;
+
+/** It is time to go back, or to go on with that. */
+interface DueUndo {
+  readonly marker: LifecycleMarker;
+  readonly failures: number;
+  readonly cutOff: BegunUndo | undefined;
+  readonly begin: () => BegunUndo;
+}
 
 /** The programs of the version before, when all of them can come back. */
 interface KeptPrograms {
@@ -423,7 +445,6 @@ export class BootRollbackCoordinator {
   private readonly isStartNoted: boolean;
   private readonly stabilityWindowMs: number;
   private readonly runningModules: (() => readonly string[]) | undefined;
-  private readonly onWaiting: ((why: string) => void) | undefined;
   private readonly now: () => number;
   private pendingHealthyTimer: ReturnType<typeof setTimeout> | null = null;
   /** The service is up, and only has to go on running. */
@@ -442,7 +463,6 @@ export class BootRollbackCoordinator {
     this.isStartNoted = options.isStartNoted === true;
     this.stabilityWindowMs = Math.max(0, Math.floor(options.stabilityWindowMs ?? DEFAULT_BOOT_STABILITY_WINDOW_MS));
     this.runningModules = options.runningModules;
-    this.onWaiting = options.onWaiting;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -624,8 +644,20 @@ export class BootRollbackCoordinator {
    * pre-migration DB snapshot) WITHOUT recording a new failed start attempt yet. Call BEFORE opening
    * SQLite on boot so rollback can safely swap the DB file before any handle opens it.
    */
-  checkAndApplyRollbackOnly(): BootAttemptResult {
-    return this.evaluateBootRollback(false);
+  async checkAndApplyRollbackOnly(wait: WaitForUser = (_why, work) => work(new AbortController().signal)): Promise<BootAttemptResult> {
+    const due = this.lookWhetherDue();
+    if (!('begin' in due)) return due;
+    try {
+      const undo = due.begin();
+      const { message, begun: { package: file, to } } = undo;
+      if (file !== undefined && !this.isThisVersion(to)) {
+        const why = `${message}. To bring ${to} back, enter your password in the window on this computer.`;
+        if (!await wait(why, (signal) => installPackage(file, signal))) throw new PasswordMissingError();
+      }
+      return this.finishUndo(due, undo);
+    } catch (err) {
+      return this.staysHere(due, err);
+    }
   }
 
   /** Notes this start, before anything of it can fail that is the fault of this version. */
@@ -649,9 +681,22 @@ export class BootRollbackCoordinator {
    * Called at the very top of daemon boot before starting subsystems that can fail.
    * Evaluates whether the failed starts before this one require restoring `.previous` binaries.
    * Multi-target swaps are all-or-nothing: any failure unwinds previously swapped targets.
+   * Not for what the system installs.
    */
   recordBootAttemptAndCheckRollback(): BootAttemptResult {
-    return this.evaluateBootRollback(true);
+    const due = this.lookWhetherDue();
+    let result: BootAttemptResult;
+    if ('begin' in due) {
+      try {
+        result = this.finishUndo(due, due.begin());
+      } catch (err) {
+        return this.staysHere(due, err);
+      }
+    } else {
+      result = due;
+    }
+    if (!result.rolledBack) this.recordBootAttempt();
+    return result;
   }
 
   /** The modules that ran in the version before, while this one has yet to show that it runs. */
@@ -824,6 +869,7 @@ export class BootRollbackCoordinator {
         exchanged: 0,
         restored: [...restorable.map(({ label }) => label), ...databases.filter(({ isPutBack }) => isPutBack).map(({ path }) => basename(path))],
         receipt,
+        before: { ...prev, undoNext: undefined, receipts: [] },
       },
     };
     this.writeMarker({
@@ -850,10 +896,6 @@ export class BootRollbackCoordinator {
     let { exchanged } = begun;
     const places = [...begun.places.entries()];
     const isBack = this.isThisVersion(begun.to);
-    if (begun.package !== undefined && !isBack) {
-      this.onWaiting?.(`${why.message}. To bring ${begun.to} back, enter your password in the window on this computer.`);
-      installPackageBefore(begun.package);
-    }
     try {
       for (const [at, path] of places) {
         if (at < exchanged) {
@@ -879,66 +921,57 @@ export class BootRollbackCoordinator {
     try { this.writeMarker(marker); } catch { /* The next start finds that nothing is left to do */ }
   }
 
-  private evaluateBootRollback(recordAttemptIfNotRolledBack: boolean): BootAttemptResult {
-    const prev = this.readMarker();
-    const failures = this.failedBefore(prev).length;
+  private lookWhetherDue(): DueUndo | NotUndone {
+    const marker = this.readMarker();
+    const failures = this.failedBefore(marker).length;
     const noted = this.notedUndo();
-    const cutOff = this.cutOffUndo(prev);
-    const kept = this.keptPrograms(prev);
-    const verdict = this.decide(prev, kept, noted ? this.threshold : failures);
+    const cutOff = this.cutOffUndo(marker);
+    const kept = this.keptPrograms(marker);
+    const verdict = this.decide(marker, kept, noted ? this.threshold : failures);
+    if (!cutOff && !verdict.rollback) return { rolledBack: false, reason: verdict.reason, failedStarts: failures };
+    const begin = (): BegunUndo => cutOff ?? this.beginUndo(marker, kept, noted ?? failedAgain(this.currentVersion, failures));
+    return { marker, failures, cutOff, begin };
+  }
 
-    if (cutOff || verdict.rollback) {
-      const recordRollbackFailureAndAllowBoot = (err: unknown): BootAttemptResult => {
-        const ts = this.now();
-        const autoRollbackAt = rolledBackAt(prev, this.currentVersion);
-        const told = withReason('The version before could not be brought back', err, dirname(this.markerPath)).replace(/\.$/, '');
-        const receipt: BootReceipt = { at: ts, kind: 'update-error', message: `${told}. GoodVibes goes on with ${this.currentVersion}.` };
-        try {
-          this.writeMarker({
-            version: this.currentVersion,
-            ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
-            ...(prev.previousVersion !== undefined ? { previousVersion: prev.previousVersion } : {}),
-            // Otherwise every start would try it again where the folder of the programs can't be written.
-            ...this.onlyThisStart(prev),
-            ...(autoRollbackAt !== undefined ? { autoRollbackAt } : {}),
-            ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
-            // Without the one that says that it is done.
-            receipts: withReceipt(prev.receipts.filter(({ at }) => at !== cutOff?.begun.receipt.at), receipt),
-          });
-        } catch {
-          // Best-effort marker update; still allow boot to proceed cleanly
-        }
-        return {
-          rolledBack: false,
-          reason: 'rollback-failed',
-          failedStarts: failures,
-        };
-      };
-
-      try {
-        const undo = cutOff ?? this.beginUndo(prev, kept, noted ?? failedAgain(this.currentVersion, failures));
-        this.putProgramsBack(undo);
-        if (this.isThisVersion(undo.version)) {
-          return {
-            rolledBack: true,
-            failedStarts: failures,
-            restored: undo.begun.restored,
-            rejectedVersion: undo.version,
-            receipt: undo.begun.receipt,
-          };
-        }
-      } catch (err) {
-        return recordRollbackFailureAndAllowBoot(err);
-      }
-    }
-
-    if (recordAttemptIfNotRolledBack) this.recordBootAttempt();
-
+  private finishUndo({ failures }: DueUndo, undo: BegunUndo): BootAttemptResult {
+    this.putProgramsBack(undo);
+    if (!this.isThisVersion(undo.version)) return { rolledBack: false, reason: 'healthy', failedStarts: failures };
     return {
-      rolledBack: false,
-      reason: verdict.rollback ? 'healthy' : verdict.reason,
+      rolledBack: true,
       failedStarts: failures,
+      restored: undo.begun.restored,
+      rejectedVersion: undo.version,
+      receipt: undo.begun.receipt,
     };
+  }
+
+  /** The version before can't come back now, so this one is started once more. */
+  private staysHere({ marker, failures, cutOff }: DueUndo, err: unknown): NotUndone {
+    const before = (cutOff && this.isThisVersion(cutOff.version) ? cutOff.begun.before : undefined) ?? marker;
+    const told = withReason('The version before could not be brought back', err, dirname(this.markerPath)).replace(/\.$/, '');
+    // The user can enter it the next time. Where the folder of the programs can't be written, every start would try that again.
+    const mayAskAgain = err instanceof PasswordMissingError && before.failedStartTimestamps.length >= this.threshold;
+    const receipt: BootReceipt = {
+      at: this.now(),
+      kind: 'update-error',
+      message: `${told}. GoodVibes goes on with ${this.currentVersion}.${mayAskAgain ? ' If that fails again, you are asked for the password again.' : ''}`,
+    };
+    try {
+      this.writeMarker({
+        version: this.currentVersion,
+        versionBefore: before.versionBefore,
+        lastStartedVersion: before.lastStartedVersion,
+        previousVersion: before.previousVersion,
+        ...(mayAskAgain ? { failedStartTimestamps: before.failedStartTimestamps, startUnderway: before.startUnderway } : this.onlyThisStart(marker)),
+        autoRollbackAt: rolledBackAt(before, this.currentVersion),
+        rejectedVersion: before.rejectedVersion,
+        // Without the one that says that it is done.
+        receipts: withReceipt(marker.receipts.filter(({ at }) => at !== cutOff?.begun.receipt.at), receipt),
+      });
+    } catch {
+      // Best-effort marker update; still allow boot to proceed cleanly
+    }
+    return { rolledBack: false, reason: 'rollback-failed', failedStarts: failures };
   }
 
   /**

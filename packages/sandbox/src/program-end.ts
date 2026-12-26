@@ -2,6 +2,36 @@
 import { dlopen, FFIType } from 'bun:ffi';
 import { LIBRARIES } from './connection-checks.ts';
 
+const SIGHUP = 1;
+const SIG_IGN = 1n;
+
+function ignoresHangup(): boolean {
+  // `struct sigaction` begins with what is done on the signal, on every system.
+  const action = new BigUint64Array(32);
+  for (const library of LIBRARIES) {
+    try {
+      const { symbols } = dlopen(library, { sigaction: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 } });
+      return symbols.sigaction(SIGHUP, null, action) === 0 && action[0] === SIG_IGN;
+    } catch {
+      // Not the library of this system.
+    }
+  }
+  return false;
+}
+
+type EndSignal = 'SIGINT' | 'SIGTERM' | 'SIGHUP';
+
+let signals: readonly EndSignal[] | undefined;
+
+/**
+ * What a program that wants to end in order listens to. A closed terminal window sends the last one. A program started with
+ * `nohup` goes on without its window: the system ignores that signal for it, but no longer once something listens to it.
+ */
+export function endSignals(): readonly EndSignal[] {
+  signals ??= ignoresHangup() ? ['SIGINT', 'SIGTERM'] : ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  return signals;
+}
+
 /** The threads that run, each with whether it is at work. */
 const threads = new Map<Worker, () => boolean>();
 

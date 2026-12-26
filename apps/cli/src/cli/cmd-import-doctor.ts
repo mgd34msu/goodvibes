@@ -58,7 +58,7 @@ export async function handleOfflineImportAndDoctorCommands(input: {
         const norm = candidate.length > 1 ? candidate.replace(/[\\/]+$/, '') : candidate;
         for (const activeDir of activeDataDirs) {
           if (isEqualOrInside(activeDir, norm)) {
-            throw new Error(`Refused import-v3 --source "${resolvedSource}": cannot import active v4 / GOODVIBES_HOME data directory`);
+            throw new Error(`Nothing was imported. "${resolvedSource}" holds the data of this GoodVibes, not that of version 3.`);
           }
         }
         for (const h of [homeResolved, homeReal]) {
@@ -68,7 +68,7 @@ export async function handleOfflineImportAndDoctorCommands(input: {
             if (parts[0] === '.goodvibes') {
               const secondSeg = (parts[1] ?? '').toLowerCase();
               if (secondSeg === 'next' || (/^v\d+$/.test(secondSeg) && secondSeg !== 'v3')) {
-                throw new Error(`Refused import-v3 --source "${resolvedSource}": cannot target versioned ~/.goodvibes/${secondSeg} directory`);
+                throw new Error(`Nothing was imported. ~/.goodvibes/${secondSeg} holds the data of another version, not that of version 3.`);
               }
             }
           }
@@ -155,7 +155,7 @@ export async function handleOfflineImportAndDoctorCommands(input: {
       const raw = readFileSync(resolve(cwd, parsed.subArgs[1]), 'utf8');
       const parsedBundle = JSON.parse(raw) as unknown;
       if (!parsedBundle || typeof parsedBundle !== 'object' || Array.isArray(parsedBundle)) {
-        return emitUsageError('Support bundle file must contain a JSON object', parsed.output, out, errOut);
+        return emitUsageError(`${parsed.subArgs[1]} is no report of GoodVibes.`, parsed.output, out, errOut);
       }
       const rec = parsedBundle as Record<string, unknown>;
       const summary = {
@@ -168,7 +168,7 @@ export async function handleOfflineImportAndDoctorCommands(input: {
       out(`${JSON.stringify(summary, null, 2)}\n`);
       return 0;
     } catch (err) {
-      return emitUsageError(`Failed to ${parsed.subArgs[0]} support bundle: ${err instanceof Error ? err.message : String(err)}`, parsed.output, out, errOut);
+      return emitUsageError(`The report ${parsed.subArgs[1]} could not be read: ${err instanceof Error ? err.message : String(err)}`, parsed.output, out, errOut);
     }
   }
 

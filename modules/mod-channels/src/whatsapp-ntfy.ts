@@ -10,7 +10,7 @@ import {
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import type { Sent } from './outgoing.ts';
-import { movedText, refusalOf } from './refusals.ts';
+import { lookedUp, movedText, refusalOf } from './refusals.ts';
 
 export const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -182,7 +182,9 @@ export async function sendWhatsAppMessage(params: {
     type: 'text',
     text: { body: params.text },
   });
-  const dest = fetchImpl === fetch ? await resolveSafePublicDestination(url, params.dnsLookupFn, { requireHttps: true }) : undefined;
+  const dest = fetchImpl === fetch
+    ? await lookedUp(resolveSafePublicDestination(url, params.dnsLookupFn, { requireHttps: true, signal: params.stop }), params.stop)
+    : undefined;
   const resp = await requestUntilSilent('WhatsApp', (signal) => (dest
     ? pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, body, signal })
     : fetchImpl(url, { method: 'POST', redirect: 'error', headers, body, signal })), params.stop);
@@ -226,7 +228,7 @@ export async function publishNtfy(params: {
   const requireHttps = Boolean(accessToken);
   const parsed = requireHttps ? assertSafePublicHttpsUrl(params.topicUrl) : assertSafePublicHttpUrl(params.topicUrl);
   const dest = fetchImpl === fetch || params.dnsLookupFn
-    ? await resolveSafePublicDestination(parsed.toString(), params.dnsLookupFn, { requireHttps })
+    ? await lookedUp(resolveSafePublicDestination(parsed.toString(), params.dnsLookupFn, { requireHttps, signal: params.stop }), params.stop)
     : { url: parsed, addresses: [] as readonly string[] };
   const headers: Record<string, string> = {
     'content-type': 'text/plain; charset=utf-8',
@@ -339,7 +341,7 @@ export class NtfySubscriber {
     if (since !== undefined) parsedTopic.searchParams.set('since', String(since));
     const streamUrl = parsedTopic.toString();
     const dest = fetchImpl === fetch || this.options.dnsLookupFn
-      ? await resolveSafePublicDestination(streamUrl, this.options.dnsLookupFn, { requireHttps })
+      ? await resolveSafePublicDestination(streamUrl, this.options.dnsLookupFn, { requireHttps, signal: this.stopping })
       : { url: parsedTopic, addresses: [] as readonly string[] };
     if (this.stopped || gen !== this.startGen) return null;
     const ac = new AbortController();

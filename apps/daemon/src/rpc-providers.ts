@@ -939,7 +939,9 @@ export function registerProviderRpcs(
         } else {
           // Probe live schemas from the server without pinStore so drifted schemas can be explicitly re-pinned
           if (!url && (!command || command.length === 0)) {
-            throw new Error(`The MCP server "${p.id}" has to run, or its tools have to be given, before they can be used as they are now.`);
+            throw new Error(liveClient || persisted
+              ? `The MCP server "${p.id}" has neither an address nor a command. Add it again.`
+              : `There is no MCP server "${p.id}".`);
           }
           const place = placeOf({ url, command });
           const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, savedValues(secrets, p.id, 'headers', place).values ?? liveHeaders, 'header');

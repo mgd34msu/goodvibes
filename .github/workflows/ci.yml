@@ -78,8 +78,12 @@ jobs:
 
   live-sandbox:
     name: Live Linux Bubblewrap Sandbox Proof
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
+      # This Ubuntu forbids them to every program without an AppArmor profile, and bwrap has none.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 

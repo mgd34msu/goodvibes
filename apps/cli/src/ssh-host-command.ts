@@ -1,6 +1,7 @@
 /** A command on a registered SSH host, started with `/ssh exec` or `goodvibes ssh exec`. */
 import { followSshRun, sshOutputMissing, startSshCommand, stopSshCommand, trustSshKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { sshHostKeyHelp, type SshRun } from '@goodvibes/contracts/ssh-runs';
+import { endSignals } from '@goodvibes/sandbox/program-end';
 import { RemoteCommandError } from './ssh-commands.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { PieceText, type CommandStarter } from './typed-command.ts';
@@ -39,8 +40,6 @@ export const onSshHost = (client: GoodVibesClient, hostId: string, command: stri
 /** Why it could not be written, or nothing once there is room for more. */
 const written = (to: NodeJS.WriteStream, what: string | Uint8Array): Promise<NodeJS.ErrnoException | null | undefined> =>
   new Promise((resolve) => { to.write(what, resolve); });
-
-const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 
 interface HostCommand {
   readonly client: GoodVibesClient;
@@ -102,7 +101,7 @@ async function runOnce({ client, hostId, command, isJson, streams, out, errOut }
     if (stopper.signal.aborted) leave();
     stopper.abort();
   };
-  for (const name of SIGNALS) process.on(name, onSignal);
+  for (const name of endSignals()) process.on(name, onSignal);
   try {
     const ran = runToEnd(client, hostId, command, isJson ? (piece, stream) => { collected[stream].push(piece); } : write, stopper.signal);
     const run = await Promise.race([ran, hasLeft]);
@@ -120,6 +119,6 @@ async function runOnce({ client, hostId, command, isJson, streams, out, errOut }
     }
     return { code: stopper.signal.aborted ? 130 : exitCode === 0 ? 0 : 1, run };
   } finally {
-    for (const name of SIGNALS) process.off(name, onSignal);
+    for (const name of endSignals()) process.off(name, onSignal);
   }
 }

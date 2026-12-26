@@ -243,8 +243,12 @@ export function usageMachineLine({ status, reading, error }: UsageMachineState):
   }
 }
 
-/** What one conversation used since it began: a few words, and all there is to say. Nothing when nothing is known. */
-export function conversationTotal({ figures: sent, uncounted }: ConversationUsage): { readonly short: string; readonly long: string } | undefined {
+/** What one conversation used since it began: a few words, the same with tokens and cost, and all there is to say. Nothing when nothing is known. */
+export function conversationTotal({ figures: sent, uncounted }: ConversationUsage): {
+  readonly short: string;
+  readonly both: string;
+  readonly long: string;
+} | undefined {
   const figures = addFigures(NO_USAGE, sent);
   const { requests, unpriced, unpricedTokens, costSubscription } = figures;
   if (requests === 0) return undefined;
@@ -252,6 +256,7 @@ export function conversationTotal({ figures: sent, uncounted }: ConversationUsag
   const isPriced = unpriced < requests;
   return {
     short: `${isPriced ? usageText('cost', figures) : tokens} in all`,
+    both: isPriced ? `${tokens} · ${usageText('cost', figures)}` : tokens,
     long: [
       `Since it began, this conversation used ${tokens} in ${usageCount(requests, 'request')}.`,
       ...(isPriced ? [`${costSubscription > 0 ? 'At the prices of the providers’ APIs that is worth' : 'They cost'} ${usageText('cost', figures)}.`] : []),

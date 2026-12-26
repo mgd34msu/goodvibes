@@ -101,10 +101,11 @@ function validateSshHost(raw: string): string {
   return host;
 }
 
-async function resolveSafeSshTarget(host: string, port: number, dnsLookupFn?: DnsLookupFn): Promise<readonly string[]> {
+async function resolveSafeSshTarget(host: string, port: number, dnsLookupFn?: DnsLookupFn, signal?: AbortSignal): Promise<readonly string[]> {
   const urlHostInput = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   const dest = await resolveSafeServiceDestination(`http://${urlHostInput}:${port}/`, 'SSH host', {
     ...(dnsLookupFn ? { dnsLookupFn } : {}),
+    signal,
   });
   // Defense in depth: verify every resolved IP against cloud metadata blocks.
   const uniqueAddrs: string[] = [];
@@ -363,7 +364,7 @@ export class SshService {
 
   /** Runs a command until it is done, or until `signal` stops it. */
   async exec(input: SshCommandInput, signal?: AbortSignal): Promise<SshExecResult> {
-    const { id, hostId, sessionId } = await this.start(input, SHOWN_OF_EACH);
+    const { id, hostId, sessionId } = await this.start(input, signal, SHOWN_OF_EACH);
     const stop = (): void => void this.commands.stop(id).catch(() => {});
     if (signal?.aborted) stop();
     else signal?.addEventListener('abort', stop, { once: true });
@@ -388,7 +389,7 @@ export class SshService {
   async unknownKeyOf(hostId: string, signal?: AbortSignal): Promise<SshHostKey | undefined> {
     this.assertNotDisposed();
     this.chats.ofCall();
-    return this.keys.check(await this.targetOf(hostId), signal);
+    return this.keys.check(await this.targetOf(hostId, signal), signal);
   }
 
   /** From now on a host is known by this key, which the person has seen. */
@@ -421,14 +422,14 @@ export class SshService {
     return { host: row.label, knownAs: nameInSsh(row.host, row.port) };
   }
 
-  /** Starts a command, which runs until it is done or stopped. */
-  async start(input: SshCommandInput, shownOfEach?: number): Promise<SshRun> {
+  /** Starts a command, which runs until it is done or stopped. `stop` ends only the way to its start. */
+  async start(input: SshCommandInput, stop?: AbortSignal, shownOfEach?: number): Promise<SshRun> {
     this.assertNotDisposed();
     const sessionId = this.chats.ofCall(input.sessionId);
     if (/[\0]/.test(input.command) || !input.command.trim()) {
       throw new Error('SSH command cannot be empty or contain NUL bytes');
     }
-    const target = await this.targetOf(input.hostId);
+    const target = await this.targetOf(input.hostId, stop);
     const { dataDir } = this.options ?? {};
     // The commands and tools of the conversation can read what is in there. Without one, it goes with the next start.
     const folder = dataDir === undefined ? undefined : sessionFolder(sessionId ?? 'no-session', dataDir);
@@ -442,7 +443,7 @@ export class SshService {
   }
 
   /** How a host is reached now, with nothing in it that was not checked. */
-  private async targetOf(hostId: string): Promise<SshTarget> {
+  private async targetOf(hostId: string, stop: AbortSignal | undefined): Promise<SshTarget> {
     const r = this.db.query<
       { id: string; label: string; host: string; port: number; username: string; identity_file: string | null },
       [string]
@@ -458,7 +459,7 @@ export class SshService {
     // Fail-closed DNS resolution & IP pinning whenever executing real `ssh` or when a custom dnsLookupFn is provided.
     let addresses: readonly string[] = [host];
     if (this.isDefaultRunner || this.options?.dnsLookupFn) {
-      addresses = await resolveSafeSshTarget(host, r.port, this.options?.dnsLookupFn);
+      addresses = await resolveSafeSshTarget(host, r.port, this.options?.dnsLookupFn, stop);
     }
     const hostKeyAlias = await this.keys.nameFor(host, r.port);
     this.assertNotDisposed();
@@ -608,7 +609,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
         handler: async ({ wait = true, ...p }, call): Promise<SshExecResult | { readonly run: SshRun }> => {
           const sessionId = chats.ofCall(p.sessionId);
           const active = assertActive();
-          return wait ? active.exec({ ...p, sessionId }, call?.signal) : { run: await active.start({ ...p, sessionId }) };
+          return wait ? active.exec({ ...p, sessionId }, call?.signal) : { run: await active.start({ ...p, sessionId }, call?.signal) };
         },
       });
       const runSchema = z.object({ runId: z.string().min(1).max(64), sessionId: z.string().trim().min(1).max(256).optional() });
@@ -704,7 +705,7 @@ export function createSshModule(db: Database, runner?: SshRunner, options?: SshS
               return { output: `[${stateOf(now)}]${keyNote(now)}\n${text || '(no output)'}`, detail: stateOf(now) };
             }
             if (!hostId || !command) return failed(`"${action}" needs a hostId and a command.`);
-            const { id: runId } = await active.start({ hostId, command, sessionId });
+            const { id: runId } = await active.start({ hostId, command, sessionId }, toolCtx?.signal);
             if (action === 'start') return { output: `It runs as ${runId}.`, detail: runId };
             const stop = (): void => void commands.stop(runId).catch(() => {});
             if (toolCtx?.signal?.aborted) stop();

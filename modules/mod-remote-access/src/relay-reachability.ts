@@ -1,8 +1,8 @@
-import { lookup as dnsLookup } from 'node:dns/promises';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpsUrl,
+  lookUpName,
   pinnedHttpRequestAnyAddress,
   resolveSafePublicDestination,
   type DnsLookupFn,
@@ -584,7 +584,7 @@ export class RelayReachabilityController {
             throw err;
           }
           const dnsOutcome = { threw: false, recordCount: -1 };
-          const baseLookup: DnsLookupFn = this.options.dnsLookupFn ?? ((host) => dnsLookup(host, { all: true }));
+          const baseLookup: DnsLookupFn = this.options.dnsLookupFn ?? lookUpName;
           const observedLookup: DnsLookupFn = async (host) => {
             try {
               const recs = await baseLookup(host);

@@ -67,7 +67,7 @@ const IS_CLOSED_TO_USER = /\[(?:NOPERM|NONEXISTENT|CANNOT)\]|permission denied|a
 async function signIn(mailbox: ImapMailbox): Promise<Connection> {
   const { user, pass, signal } = mailbox;
   const { host, addresses } = !mailbox.socketFactory || mailbox.dnsLookupFn
-    ? await resolveSafeMailDestination(mailbox.host, 'IMAP', mailbox.dnsLookupFn)
+    ? await resolveSafeMailDestination(mailbox.host, 'IMAP', mailbox.dnsLookupFn, signal)
     : { host: mailbox.host.trim(), addresses: [] as readonly string[] };
   assertSignInIsRead(user, pass);
   const port = Math.max(1, Math.min(65535, Math.floor(mailbox.port || 993)));

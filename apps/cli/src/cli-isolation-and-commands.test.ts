@@ -124,7 +124,7 @@ describe('CLI surface hardening regressions (H1, H2, M1-M3, L1-L3, L10)', () => 
         expect(status.authenticated).toBe(false);
         await expect(
           claude!.startSession({ sessionId: 'sess-ssh', cwd: sourceDir }),
-        ).rejects.toThrow(/--ssh remote-only isolation/i);
+        ).rejects.toThrow(/--ssh works only with GoodVibes' own agent/);
       } finally {
         await conn.embeddedDaemon?.stop();
         if (conn.ephemeralStandaloneDir) {
@@ -158,7 +158,7 @@ describe('CLI surface hardening regressions (H1, H2, M1-M3, L1-L3, L10)', () => 
         expect(status.authenticated).toBe(false);
         await expect(
           claude!.startSession({ sessionId: 'sess-standalone-ssh', cwd: sourceDir }),
-        ).rejects.toThrow(/--ssh remote-only isolation/i);
+        ).rejects.toThrow(/--ssh works only with GoodVibes' own agent/);
 
         // Mutating ephemeral SSH daemon settings MUST NOT mutate the live sourceDir database
         daemon.sink.setSetting('model.default', 'ephemeral-only-model');

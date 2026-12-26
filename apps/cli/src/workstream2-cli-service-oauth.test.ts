@@ -178,7 +178,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
       expect(typeof capturedAutoUpdate?.onIncompleteHandover).toBe('function');
       expect(servedStatus).toBe(200);
       expect(servedHtml).toContain('Packaged WebUI');
-      expect(webOut).toContain('WebUI available at ');
+      expect(webOut).toContain('The web app: ');
       expect(codeWithUi).toBe(75);
       expect(relaunchCalls).toBe(0);
 
@@ -209,8 +209,8 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
           })();
         },
       });
-      expect(noUiOut).not.toContain('WebUI available at ');
-      expect(noUiOut).toContain('Warning: WebUI bundle (web-dist/index.html) not found');
+      expect(noUiOut).not.toContain('The web app: ');
+      expect(noUiOut).toContain('Warning: the files of the web app are not there');
       expect(codeNoUi).toBe(0);
       expect(relaunchCalls).toBe(1);
     } finally {
@@ -581,8 +581,7 @@ describe('Workstream 2 CLI, service, embedded daemon, MCP OAuth, and TUI channel
         ['systemctl', '--user', 'daemon-reload'],
         ['systemctl', '--user', 'enable', 'goodvibes-daemon.service'],
       ]);
-      expect(stdout).toContain('Installed systemd service');
-      expect(stdout).toContain('enabled goodvibes-daemon.service');
+      expect(stdout).toContain('The service is installed with systemd and starts by itself');
       expect(stderr).toBe('');
 
       // If `systemctl --user enable` fails (e.g. headless container without user bus), emit warning and still return 0

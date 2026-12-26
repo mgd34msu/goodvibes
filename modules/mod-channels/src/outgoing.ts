@@ -101,7 +101,7 @@ function whyNot(text: string, rest: string, message: string, reason: string, isE
   return `${sentence} ${message.length < rest.trimEnd().length ? some(message.length) : 'The message'} may have arrived.`;
 }
 
-/** Ends `afterMs` after `givenUp` was aborted, also when `answer` waits for something that can't be stopped, such as the address of a name. */
+/** Ends `afterMs` after `givenUp` was aborted, also when `answer` waits for something that can't be stopped. */
 function atLast<T>(answer: Promise<T>, givenUp: AbortSignal, afterMs: number): Promise<T> {
   return new Promise((resolve, reject) => {
     let last: ReturnType<typeof setTimeout> | undefined;

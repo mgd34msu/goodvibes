@@ -41,7 +41,8 @@ import {
 } from './client-transport.ts';
 import { LateFiles } from './late-files.ts';
 import {
-  DefaultRelayTunnelDialer,
+  loadRelayTunnel,
+  relayDialer,
   type ClientRelayOptions,
   type RelayTunnelConnection,
 } from './relay-client.ts';
@@ -110,6 +111,11 @@ const SESSION_TIMEOUT_MS = 5 * 60_000;
 /** Calls that last as long as the files of a repository, a model or a download need. They end with their answer or their connection. */
 const OPEN_ENDED = /^(?:git\.|contracts\.|github\.(?:commit|push)$|plugins\.bundles\.install$|session\.(?:compact|delete|handoff|restoreCheckpoint|rewind)$)/;
 const DEFAULT_PART_CHARS = 150_000;
+
+/** What a route needs is loaded as soon as the route is known. When that fails, the connection over it says so. */
+function prepareFor(routes: readonly ClientRoute[]): void {
+  if (routes.some(({ kind }) => kind === 'relay')) void loadRelayTunnel().catch(() => undefined);
+}
 
 /**
  * Single shared WebSocket (+ SSE fallback) cursor-resumable projection client used by
@@ -187,6 +193,7 @@ export class GoodVibesClient {
     }
     const relayOptions: ClientRelayOptions | undefined = options.relay;
     const initialRoutes = routeSelector.getRoutes(this.environmentId);
+    prepareFor(initialRoutes);
     if (initialRoutes.length > 0) {
       this.boundEndpointKeys = new Set(computeRouteEndpointIdentityKeys(initialRoutes, relayOptions));
     } else if (options.httpBaseUrl) {
@@ -453,6 +460,7 @@ export class GoodVibesClient {
     }
     t.routeSelector.setRoutes(routes, this.environmentId);
     const currentRoutes = t.routeSelector.getRoutes(this.environmentId);
+    prepareFor(currentRoutes);
     const prevActive = t.activeRoute;
     const matchingUpdated = prevActive
       ? currentRoutes.find(
@@ -1434,7 +1442,7 @@ export class GoodVibesClient {
         if (signal.aborted) throw new Error('Aborted');
         if (route.kind === 'relay') {
           const dialOpts = resolveRelayDialOptions(t, route);
-          const dialer = t.relayOptions?.dialer ?? new DefaultRelayTunnelDialer();
+          const dialer = t.relayOptions?.dialer ?? relayDialer;
           const tunnel = await dialer.dial(dialOpts, signal);
           return { kind: 'relay', tunnel, route };
         }

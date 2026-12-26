@@ -1,15 +1,17 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  RELAY_CODE_HEADER,
+  deriveRelayVerificationCode,
+  deriveRendezvousId,
   deriveX25519RendezvousId,
   encodeTunnelMessage,
   generateRawX25519KeyPair,
   respondRawX25519RelayHandshake,
   type RelaySecureChannel,
 } from '@goodvibes/relay-protocol';
+import { ClientRelayTunnel } from './relay-tunnel.ts';
 import {
-  CLIENT_RELAY_CODE_HEADER,
   CLIENT_RELAY_PAIRING_PREFIX,
-  ClientRelayTunnel,
   DEFAULT_DEAD_BACKOFF_MS,
   DEFAULT_FLAKY_COOLDOWN_MS,
   DEFAULT_STREAM_BUDGET_MAX_BYTES,
@@ -20,8 +22,6 @@ import {
   ROUTE_KIND_RANK,
   StreamBudgetTracker,
   compactWireIds,
-  deriveClientRelaySasCode,
-  deriveClientRendezvousId,
   expandWireIds,
   getRouteKey,
   measureUtf8Bytes,
@@ -245,7 +245,7 @@ async function createTestDaemonRelayPeer(opts: {
 }) {
   const staticKp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
   const staticRawPub = new Uint8Array(await crypto.subtle.exportKey('raw', staticKp.publicKey));
-  const rendezvousId = await deriveClientRendezvousId(staticRawPub);
+  const rendezvousId = deriveRendezvousId(staticRawPub);
   const observedCiphertexts: Uint8Array[] = [];
   let serverTranscriptHash: Uint8Array | null = null;
 
@@ -369,7 +369,7 @@ async function createTestDaemonRelayPeer(opts: {
         if (msg['kind'] !== 'request') return;
         const headers = (msg['headers'] ?? {}) as Record<string, string>;
         if (opts.expectedRelayCode) {
-          const presented = Object.entries(headers).find(([k]) => k.toLowerCase() === CLIENT_RELAY_CODE_HEADER)?.[1];
+          const presented = Object.entries(headers).find(([k]) => k.toLowerCase() === RELAY_CODE_HEADER)?.[1];
           if (presented !== opts.expectedRelayCode) {
             await sendEncrypted({
               kind: 'response',
@@ -692,7 +692,7 @@ describe('ClientRelayTunnel E2EE Noise-NK handshake, pairing codec, and GoodVibe
   test('parses gvrelay1 pairing payloads and rejects tampered public key / bad prefix', async () => {
     const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
     const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
-    const rid = await deriveClientRendezvousId(rawPub);
+    const rid = deriveRendezvousId(rawPub);
     const payload = {
       p: 1,
       u: 'wss://relay.goodvibes.test/ws',
@@ -727,7 +727,7 @@ describe('ClientRelayTunnel E2EE Noise-NK handshake, pairing codec, and GoodVibe
       expectedRelayCode: relayCode,
       maxMessageBytes: 4096, // small frame cap to prove fragmentation/reassembly
       onRequest: async ({ id, method, path, headers, body, sendEncrypted }) => {
-        const presentedCode = Object.entries(headers).find(([k]) => k.toLowerCase() === CLIENT_RELAY_CODE_HEADER)?.[1];
+        const presentedCode = Object.entries(headers).find(([k]) => k.toLowerCase() === RELAY_CODE_HEADER)?.[1];
         receivedRequests.push({ method, path, relayCode: presentedCode, bodyText: dec.decode(body) });
 
         if (path.startsWith('/api/events')) {
@@ -820,9 +820,7 @@ describe('ClientRelayTunnel E2EE Noise-NK handshake, pairing codec, and GoodVibe
     const tunnel = client.getRelayTunnel()!;
     expect(tunnel.isConnected).toBe(true);
     expect(tunnel.transcriptHash).toEqual(daemonPeer.getServerTranscriptHash()!);
-    const clientSas = await deriveClientRelaySasCode(tunnel.transcriptHash!);
-    const daemonSas = await deriveClientRelaySasCode(daemonPeer.getServerTranscriptHash()!);
-    expect(clientSas).toEqual(daemonSas);
+    expect(tunnel.verificationCode).toEqual(deriveRelayVerificationCode(daemonPeer.getServerTranscriptHash()!));
 
     // Relay ping/pong works
     expect(await tunnel.ping(42)).toBe(42);

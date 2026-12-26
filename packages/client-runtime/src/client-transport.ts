@@ -15,7 +15,7 @@ import {
   scheduleSseReconnect,
 } from './client-sse.ts';
 import {
-  DefaultRelayTunnelDialer,
+  relayDialer,
   validateClientRelayUrl,
   type ClientRelayDialOptions,
   type RelayTunnelConnection,
@@ -571,7 +571,7 @@ async function connectSpecificRoute(
   ctx.activeRoute = route;
   if (route.kind === 'relay') {
     const dialOpts = resolveRelayDialOptions(ctx, route);
-    const dialer = ctx.relayOptions?.dialer ?? new DefaultRelayTunnelDialer();
+    const dialer = ctx.relayOptions?.dialer ?? relayDialer;
     ctx.setState({
       ...ctx.state,
       connection: ctx.reconnectAttempt > 0 ? 'reconnecting' : 'connecting',
@@ -711,7 +711,7 @@ export async function connectOrderedRoutes(ctx: ClientTransportContext): Promise
   const dialCandidate = async (route: ClientRoute, signal: AbortSignal): Promise<RaceWin> => {
     if (route.kind === 'relay') {
       const dialOpts = resolveRelayDialOptions(ctx, route);
-      const dialer = ctx.relayOptions?.dialer ?? new DefaultRelayTunnelDialer();
+      const dialer = ctx.relayOptions?.dialer ?? relayDialer;
       const tunnel = await dialer.dial(dialOpts, signal);
       return { kind: 'relay', tunnel, route };
     }

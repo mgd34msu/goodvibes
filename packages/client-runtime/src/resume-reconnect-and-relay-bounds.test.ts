@@ -2,11 +2,11 @@ import { describe, expect, test } from 'bun:test';
 import {
   GoodVibesClient,
   MultiRouteSelector,
-  wrapWebSocketAsRelaySocket,
   type ClientRoute,
   type RelayTunnelConnection,
   type ResumeRaceTimer,
 } from './index.ts';
+import { wrapWebSocketAsRelaySocket } from './relay-tunnel.ts';
 
 class FakeResumeTimer implements ResumeRaceTimer {
   private readonly callbacks = new Set<() => void>();

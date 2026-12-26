@@ -10,10 +10,12 @@ import { parseIpv6ToBytes } from './loopback-peer.ts';
 /** After so much silence it asks for the first time. How often, and when it gives up, is up to the system. */
 const ASK_AFTER_SECONDS = 60;
 
-/** SOL_SOCKET, SO_KEEPALIVE, and the option of TCP that holds the time. */
+/** SOL_SOCKET, SO_KEEPALIVE, the option of TCP that holds the time, and SO_NWRITE, which only macOS has. */
 const OPTIONS = process.platform === 'darwin'
-  ? { socket: 0xffff, keepAlive: 0x0008, idle: 0x10 }
-  : { socket: 1, keepAlive: 9, idle: 4 };
+  ? { socket: 0xffff, keepAlive: 0x0008, idle: 0x10, unsent: 0x1024 }
+  : { socket: 1, keepAlive: 9, idle: 4, unsent: undefined };
+/** What Linux asks with `ioctl` instead. */
+const SIOCOUTQ = 0x5411;
 const IPPROTO_TCP = 6;
 const AF_INET = 2;
 const AF_INET6 = process.platform === 'darwin' ? 30 : 10;
@@ -26,6 +28,8 @@ export const LIBRARIES = process.platform === 'darwin'
 interface SocketCalls {
   readonly getpeername: (fd: number, address: Uint8Array, length: Uint32Array) => number;
   readonly setsockopt: (fd: number, level: number, option: number, value: Int32Array, length: number) => number;
+  readonly getsockopt: (fd: number, level: number, option: number, value: Int32Array, length: Uint32Array) => number;
+  readonly ioctl: (fd: number, request: number, value: Int32Array) => number;
 }
 
 let calls: SocketCalls | null | undefined;
@@ -38,10 +42,14 @@ function socketCalls(): SocketCalls | null {
       const { symbols } = dlopen(library, {
         getpeername: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
         setsockopt: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+        getsockopt: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+        ioctl: { args: [FFIType.i32, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
       });
       calls = {
         getpeername: (fd, address, length) => symbols.getpeername(fd, address, length),
         setsockopt: (fd, level, option, value, length) => symbols.setsockopt(fd, level, option, value, length),
+        getsockopt: (fd, level, option, value, length) => symbols.getsockopt(fd, level, option, value, length),
+        ioctl: (fd, request, value) => symbols.ioctl(fd, request, value),
       };
       break;
     } catch {
@@ -72,6 +80,38 @@ function setNumber({ setsockopt }: SocketCalls, fd: number, level: number, optio
   setsockopt(fd, level, option, new Int32Array([value]), 4);
 }
 
+function asPeer(address: string, port: number): Peer {
+  return { address: String([...(parseIpv6ToBytes(address.includes(':') ? address : `::ffff:${address}`) ?? [])]), port };
+}
+
+function openFiles(): number[] {
+  return readdirSync(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd').map(Number);
+}
+
+/**
+ * Finds the connection of this program to a client, and tells from then on how much the system still has to send on it.
+ * Undefined when it is gone, or when this system doesn't say.
+ */
+export function unsentTo(address: string, port: number): () => number | undefined {
+  const native = socketCalls();
+  if (!native || (process.platform !== 'linux' && process.platform !== 'darwin')) return () => undefined;
+  const wanted = asPeer(address, port);
+  // The number of a closed connection is given to the next one.
+  const isIt = (fd: number): boolean => {
+    const peer = peerOf(fd, native);
+    return peer?.port === wanted.port && peer.address === wanted.address;
+  };
+  const fd = openFiles().find(isIt);
+  return () => {
+    if (fd === undefined || !isIt(fd)) return undefined;
+    const bytes = new Int32Array(1);
+    const said = OPTIONS.unsent === undefined
+      ? native.ioctl(fd, SIOCOUTQ, bytes)
+      : native.getsockopt(fd, OPTIONS.socket, OPTIONS.unsent, bytes, new Uint32Array([4]));
+    return said === 0 ? bytes[0] : undefined;
+  };
+}
+
 /**
  * From now on the system checks the open connections of this program to `address` and `port`, or to the port of a proxy.
  * False when there is none yet.
@@ -79,10 +119,9 @@ function setNumber({ setsockopt }: SocketCalls, fd: number, level: number, optio
 export function checkConnectionsTo(address: string, port: number, proxyPort?: number): boolean {
   const native = socketCalls();
   if (!native) return true;
-  const wanted = String([...(parseIpv6ToBytes(address.includes(':') ? address : `::ffff:${address}`) ?? [])]);
+  const { address: wanted } = asPeer(address, port);
   let isFound = false;
-  for (const name of readdirSync(process.platform === 'darwin' ? '/dev/fd' : '/proc/self/fd')) {
-    const fd = Number(name);
+  for (const fd of openFiles()) {
     const peer = peerOf(fd, native);
     if (!peer || !((peer.port === port && peer.address === wanted) || peer.port === proxyPort)) continue;
     setNumber(native, fd, OPTIONS.socket, OPTIONS.keepAlive, 1);

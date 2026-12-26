@@ -519,7 +519,9 @@ export class WorkflowEngine {
   private readonly defs = new Map<string, WorkflowDefinition>();
   /** The names of the deleted workflows, for whatever still wants to start one. */
   private readonly deleted = new Map<string, string>();
+  /** What each unfinished run works by. */
   private readonly runDefinitions = new Map<string, WorkflowDefinition>();
+  /** The runs of an engine without a database. */
   private readonly runs: WorkflowRunRecord[] = [];
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly activeRunPromises = new Map<string, Promise<WorkflowRunRecord>>();
@@ -1089,7 +1091,10 @@ export class WorkflowEngine {
 
   /** The session that started a run, if one did. */
   callerOf(runId: string): string | undefined {
-    return this.runs.find((r) => r.runId === runId)?.callerSessionId;
+    if (this.disposed) return undefined;
+    if (!this.db) return this.runs.find((r) => r.runId === runId)?.callerSessionId;
+    return this.db.query<{ caller: string | null }, [string]>('SELECT caller_session_id AS caller FROM mod_workflow_runs WHERE run_id = ?')
+      .get(runId)?.caller ?? undefined;
   }
 
   cancelRun(runId: string): boolean {
@@ -1126,7 +1131,7 @@ export class WorkflowEngine {
     };
     this.persistRunHeader(cancelledRecord, false);
     this.setRest(runId, undefined);
-    this.upsertInMemoryRun(cancelledRecord);
+    this.noteRun(cancelledRecord);
     return true;
   }
 
@@ -1172,12 +1177,12 @@ export class WorkflowEngine {
     const cached = this.runDefinitions.get(runId);
     if (cached) return snapshotWorkflowDefinition(cached);
     if (this.db) {
-      const row = this.db.query<{ definition_json: string | null }, [string]>(
-        'SELECT definition_json FROM mod_workflow_runs WHERE run_id = ?',
+      const row = this.db.query<{ status: string; definition_json: string | null }, [string]>(
+        'SELECT status, definition_json FROM mod_workflow_runs WHERE run_id = ?',
       ).get(runId);
       if (row && row.definition_json !== null) {
         const snap = this.parseRunDefinitionSnapshot(row.definition_json, runId);
-        this.runDefinitions.set(runId, snap);
+        if (!isTerminalWorkflowRunStatus(row.status)) this.runDefinitions.set(runId, snap);
         return snapshotWorkflowDefinition(snap);
       }
     }
@@ -1309,8 +1314,13 @@ export class WorkflowEngine {
     }
   }
 
-  private upsertInMemoryRun(record: WorkflowRunRecord): void {
+  /** Tells of a run as it is now. It is kept here only without a database, which holds all of them. */
+  private noteRun(record: WorkflowRunRecord): void {
     this.report(record);
+    if (this.db) {
+      if (isTerminalWorkflowRunStatus(record.status)) this.runDefinitions.delete(record.runId);
+      return;
+    }
     const idx = this.runs.findIndex((r) => r.runId === record.runId);
     if (idx >= 0) {
       this.runs[idx] = record;
@@ -1394,12 +1404,7 @@ export class WorkflowEngine {
       `).all(record.workflowId, record.workflowId, MAX_RETAINED_RUNS);
       if (pruned.length > 0) {
         const tx = this.db.transaction(() => {
-          for (const p of pruned) {
-            if (!this.activeRunPromises.has(p.run_id) && !this.activeControllers.has(p.run_id)) {
-              this.runDefinitions.delete(p.run_id);
-            }
-            this.deleteRunRows(p.run_id);
-          }
+          for (const p of pruned) this.deleteRunRows(p.run_id);
         });
         tx();
       }
@@ -1682,7 +1687,7 @@ export class WorkflowEngine {
       ...(opts?.inputs ? { inputs: { ...opts.inputs } } : {}),
     };
     this.persistRunHeader(initialRecord, true, maxConcurrency, def);
-    this.upsertInMemoryRun(initialRecord);
+    this.noteRun(initialRecord);
     return { def, ordered, runId, startedAt, initialState, maxConcurrency, frame };
   }
 
@@ -1869,7 +1874,7 @@ export class WorkflowEngine {
         finishStep(step);
         this.persistPendingApprovals(runId, pendingApprovals);
         const run = progress();
-        this.upsertInMemoryRun(run);
+        this.noteRun(run);
         wake();
         return run;
       },
@@ -2110,7 +2115,7 @@ export class WorkflowEngine {
               // Persist pending_approvals_json immediately on mod_workflow_runs so a crash/restart
               // while sibling parallel branches are still running never drops the approval gate.
               this.persistPendingApprovals(runId, pendingApprovals);
-              if (!this.disposed) this.upsertInMemoryRun(progress());
+              if (!this.disposed) this.noteRun(progress());
             } catch (err) {
               pendingApprovals.delete(step.id);
               const errMsg = err instanceof Error ? err.message : String(err);
@@ -2276,7 +2281,7 @@ export class WorkflowEngine {
     if (!this.disposed) {
       this.persistRunHeader(record, finalStatus === 'waiting_approval', maxConcurrency);
       this.setRest(runId, finalStatus === 'waiting_approval' ? waitsForAnswer(def.name) : undefined);
-      this.upsertInMemoryRun(record);
+      this.noteRun(record);
     }
     return record;
   }
@@ -2542,7 +2547,7 @@ export class WorkflowEngine {
       };
       this.persistStepState(input.runId, resolvedStep);
       this.persistPendingApprovals(input.runId, new Map(stillAsked.map((each) => [each.stepId, each])));
-      this.upsertInMemoryRun(run);
+      this.noteRun(run);
       return { run, over: Promise.resolve(run) };
     }
 
@@ -2596,7 +2601,7 @@ export class WorkflowEngine {
       ...(pendingApprovals.size > 0 ? { pendingApprovals: [...pendingApprovals.values()] } : {}),
     };
     this.persistRunHeader(resumingRecord, true, mergedOpts.maxConcurrency);
-    this.upsertInMemoryRun(resumingRecord);
+    this.noteRun(resumingRecord);
 
     const execPromise = this.executeDag(
       def,
@@ -2706,7 +2711,7 @@ export class WorkflowEngine {
       ...(pendingApprovals.size > 0 ? { pendingApprovals: [...pendingApprovals.values()] } : {}),
     };
     this.persistRunHeader(resumingRecord, true, mergedOpts.maxConcurrency);
-    this.upsertInMemoryRun(resumingRecord);
+    this.noteRun(resumingRecord);
 
     const execPromise = this.executeDag(
       def,

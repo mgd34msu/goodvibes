@@ -2,8 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
-import { endThread, startThread } from '@goodvibes/sandbox';
-import { onStopOfPlugin, stopOfPluginCall, UnderWay } from './host-calls.ts';
+import { endThread, Pace, startThread } from '@goodvibes/sandbox';
+import { onStopOfPlugin, readIntoRoom, stopOfPluginCall, UnderWay } from './host-calls.ts';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 import { PluginTierRefusalError, resolveCapabilityManifest } from './trust.ts';
 import {
@@ -18,10 +18,12 @@ import {
   type BridgedPluginTool,
   type BridgedPluginVirtualModel,
   type LoadLimitedPluginOptions,
+  type PluginBundle,
   type PluginPanelRenderedOutput,
   type SandboxedPluginInstance,
 } from './validators.ts';
 import {
+  bytesToHandOver,
   PLUGIN_WORKER_INTERRUPT_BYTES,
   PLUGIN_WORKER_INTERRUPT_DISPOSED,
   PLUGIN_WORKER_INTERRUPT_RUNNING,
@@ -46,6 +48,12 @@ import {
 } from './workspace-context.ts';
 
 const textEncoder = new TextEncoder();
+
+/**
+ * For the answers to the calls of all plugins. Each brings the next call, and a plugin that always has some more would leave
+ * the service no time for anything else.
+ */
+const pace = new Pace();
 
 function serializeError(err: unknown): { readonly error: string; readonly refusal?: SerializedTierRefusal | undefined } {
   if (err instanceof PluginTierRefusalError) {
@@ -163,9 +171,9 @@ export async function loadLimitedPluginInWorker(
   const activeCallAsyncSnapshots = new Map<number, <R>(fn: () => R) => R>();
   const activeCallWorkspaceRoots = new Map<number, string>();
 
-  const postToWorker = (msg: MainToWorkerMessage): void => {
+  const postToWorker = (msg: MainToWorkerMessage, handedOver: ArrayBuffer[] = []): void => {
     if (disposed) return;
-    worker.postMessage(toScriptValue(msg));
+    worker.postMessage(toScriptValue(msg), handedOver);
   };
 
   interface Watch {
@@ -785,6 +793,9 @@ export async function loadLimitedPluginInWorker(
     try {
       let value: unknown;
       switch (req.op) {
+        case 'beforeStart':
+          await options.beforeStart?.();
+          break;
         case 'hostFsRead':
           value = await options.host?.hostFsRead?.(req.pluginId, req.relPath, call);
           break;
@@ -804,7 +815,7 @@ export async function loadLimitedPluginInWorker(
           value = await options.host?.hostExec?.(req.pluginId, req.command, req.args, req.opts, call);
           break;
         case 'hostStorageGet':
-          value = await options.host?.hostStorageGet?.(req.pluginId, req.key);
+          value = await readIntoRoom(underWay, `The value for "${req.key}"`, (takeRoom) => options.host?.hostStorageGet?.(req.pluginId, req.key, takeRoom));
           break;
         case 'hostStorageSet':
           await options.host?.hostStorageSet?.(req.pluginId, req.key, req.value);
@@ -813,7 +824,7 @@ export async function loadLimitedPluginInWorker(
           value = await options.host?.hostStorageDelete?.(req.pluginId, req.key);
           break;
         case 'hostStorageList':
-          value = await options.host?.hostStorageList?.(req.pluginId, req.prefix);
+          value = await readIntoRoom(underWay, 'The list of its keys', (takeRoom) => options.host?.hostStorageList?.(req.pluginId, req.prefix, takeRoom));
           break;
         case 'uiSelect':
           value = await options.host?.ui?.select?.(req.prompt, req.choices);
@@ -828,7 +839,8 @@ export async function loadLimitedPluginInWorker(
           await options.host?.onEventEmitted?.(req.eventName, req.payload, req.meta);
           break;
       }
-      postToWorker({ type: 'host-async-res', callId, ok: true, value });
+      if (pace.isDue()) await pace.rest();
+      postToWorker({ type: 'host-async-res', callId, ok: true, value }, bytesToHandOver(value));
     } catch (err) {
       const ser = serializeError(err);
       postToWorker({
@@ -844,7 +856,7 @@ export async function loadLimitedPluginInWorker(
     }
   };
 
-  type Loaded = Pick<SandboxedPluginInstance, 'grantedCapabilities' | 'css' | 'leftOut' | 'hasDeactivate'>;
+  type Loaded = PluginBundle & Pick<SandboxedPluginInstance, 'grantedCapabilities' | 'hasDeactivate'>;
   let initResolve!: (loaded: Loaded) => void;
   let initReject!: (err: Error) => void;
   let initSettled = false;
@@ -894,11 +906,10 @@ export async function loadLimitedPluginInWorker(
         return;
       case 'init-res':
         startWatch?.end();
-        if (msg.ok) {
+        if (msg.ok && msg.bundle) {
           const loaded = {
             grantedCapabilities: msg.grantedCapabilities ?? capRes.granted,
-            css: msg.css,
-            leftOut: msg.leftOut ?? [],
+            ...msg.bundle,
             hasDeactivate: msg.hasDeactivate ?? false,
           };
           settleAsync(() => initResolve(loaded));
@@ -981,6 +992,8 @@ export async function loadLimitedPluginInWorker(
       ...(options.entry !== undefined ? { entry: options.entry } : {}),
       // A Buffer does not arrive as one. The worker reads the files it needs and compares them with the snapshot.
       ...(options.snapshot !== undefined ? { snapshot: { ...options.snapshot, fileContents: {} } } : {}),
+      ...(options.bundle !== undefined ? { bundle: options.bundle } : {}),
+      hasBeforeStart: options.beforeStart !== undefined,
       trustTier: options.trustTier,
       ...(options.declaredCapabilities !== undefined ? { declaredCapabilities: options.declaredCapabilities } : {}),
       ...(options.allowedDomains !== undefined ? { allowedDomains: options.allowedDomains } : {}),

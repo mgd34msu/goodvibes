@@ -222,7 +222,7 @@ export function classifyProviderFailure(err: unknown): ClassifiedProviderFailure
   const billingHaystack = `${message}\n${errorCode}\n${fullBody}`;
   if (
     (statusCode === undefined || statusCode === 400 || statusCode === 429)
-    && /insufficient_quota|billing[_ -]?(?:hard[_ -]?limit|limit|error|disabled|not active|issue|details)|exceeded your current quota|payment required|credit balance is too low|out of credits|insufficient (?:funds|credits)/i.test(billingHaystack)
+    && /insufficient_quota|credit_balance_exhausted|_(?:spend|usage)_limit_exceeded|billing[_ -]?(?:hard[_ -]?limit|limit|error|disabled|not active|issue|details)|exceeded your current quota|payment required|credit balance is too low|out of credits|insufficient (?:funds|credits)/i.test(billingHaystack)
   ) {
     return { category: 'billing', statusCode, retryable: false, message };
   }
@@ -398,7 +398,7 @@ export const RECHECK_HOLD_MS = 10 * 60_000;
 
 export function normalizeHealthProviderKey(provider: string): string {
   const normalized = provider.trim().toLowerCase();
-  return normalized === 'gemini' ? 'google' : normalized;
+  return normalized === 'gemini' ? 'google' : normalized === 'openai-responses' ? 'openai' : normalized;
 }
 
 export interface ProviderHealthTrackerOptions {

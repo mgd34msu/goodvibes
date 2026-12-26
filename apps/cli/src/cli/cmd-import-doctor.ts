@@ -1,7 +1,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
+import { BUILTIN_PROVIDERS, ModelCatalogService } from '@goodvibes/driver-native';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import {
   acquireHomeSingleWriterLock,
@@ -113,17 +113,16 @@ export async function handleOfflineImportAndDoctorCommands(input: {
   }
 
   if (parsed.command === 'providers' && parsed.standalone && !options.standaloneDaemonOptions && parsed.subArgs.length === 0) {
+    const catalog = new ModelCatalogService({ cacheDir: join(dataDir, 'cache'), listProviders: () => [], discoverProviderModels: async () => [] });
+    const providers = BUILTIN_PROVIDERS.map((p) => {
+      const configured = Boolean((p.apiKeyEnv && process.env[p.apiKeyEnv]) || (p.altApiKeyEnv && process.env[p.altApiKeyEnv]));
+      return { id: p.id, displayName: p.displayName, configured, defaultModels: catalog.suggestedModels({ ...p, configured }) };
+    });
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
-      const providers = BUILTIN_PROVIDERS.map((p) => ({
-        id: p.id,
-        displayName: p.displayName,
-        configured: Boolean((p.apiKeyEnv && process.env[p.apiKeyEnv]) || (p.altApiKeyEnv && process.env[p.altApiKeyEnv])),
-        defaultModels: p.defaultModels,
-      }));
       out(`${JSON.stringify({ providers }, null, 2)}\n`);
       return 0;
     }
-    for (const p of BUILTIN_PROVIDERS) {
+    for (const p of providers) {
       out(`${p.id.padEnd(20)} ${p.displayName.padEnd(26)} ${p.defaultModels[0] ?? ''}\n`);
     }
     return 0;

@@ -14,14 +14,15 @@ test('What a program leaves running ends with it, also in a session of its own, 
   const stranger = Bun.spawn(['sleep', '300'], { env: { ...env, GOODVIBES_PROGRAM_ID: crypto.randomUUID() } });
   // macOS has no `setsid`
   const ownSession = process.platform === 'linux' ? 'setsid ' : `perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' `;
+  // The last one gives up the open file by which it would be found on macOS.
   const program = spawnExternalProgram(
-    ['/bin/sh', '-c', `sleep 300 >/dev/null 2>&1 & echo $!; ${ownSession}sleep 300 >/dev/null 2>&1 & echo $!`],
+    ['/bin/sh', '-c', ['', ownSession, ownSession].map((how, at) => `${how}sleep 300 >/dev/null 2>&1 ${at === 2 ? '3<&- 4<&- ' : ''}& echo $!`).join('; ')],
     { cwd: import.meta.dir, env, driverId: 'claude-code' },
   );
   const left = (await new Response(program.stdout).text()).trim().split('\n').map(Number);
   expect(await program.exited).toBe(0);
   await remainsEnded();
-  expect(left.map(isRunning)).toEqual([false, false]);
+  expect(left.map(isRunning)).toEqual([false, false, false]);
   expect(isRunning(stranger.pid)).toBe(true);
   stranger.kill();
   await stranger.exited;

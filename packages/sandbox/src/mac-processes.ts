@@ -40,6 +40,62 @@ export function childrenOnMac(parent: number): readonly number[] {
   return [...pids.subarray(0, Math.max(0, bytes) / pids.BYTES_PER_ELEMENT)].filter((pid) => pid > 0);
 }
 
+/** `PROC_PIDUNIQIDENTIFIERINFO` and what its struct holds: the number of the process and that of the one that has started it. */
+const NUMBERS = { kind: 17, bytes: 56, own: 16, parent: 24 };
+
+let askNumbers: ((pid: number, kind: number, more: number, into: Uint8Array, bytes: number) => number) | null | undefined;
+
+function loadNumbers(): NonNullable<typeof askNumbers> | null {
+  try {
+    return dlopen('/usr/lib/libSystem.B.dylib', {
+      proc_pidinfo: { args: [FFIType.i32, FFIType.i32, FFIType.u64, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+    }).symbols.proc_pidinfo;
+  } catch {
+    return null;
+  }
+}
+
+/** The number the system has given a process, which no other ever gets, and that of the one that has started it, even when that one has ended. */
+export function numbersOnMac(pid: number): { readonly own: bigint; readonly parent: bigint } | undefined {
+  askNumbers ??= loadNumbers();
+  const info = new Uint8Array(NUMBERS.bytes);
+  if (askNumbers?.(pid, NUMBERS.kind, 0, info, info.length) !== info.length) return undefined;
+  const numbers = new DataView(info.buffer);
+  return { own: numbers.getBigUint64(NUMBERS.own, true), parent: numbers.getBigUint64(NUMBERS.parent, true) };
+}
+
+/** `SANDBOX_FILTER_GLOBAL_NAME` with `SANDBOX_CHECK_NO_REPORT`: a refusal isn't written into the log of the computer. */
+const BY_NAME_QUIETLY = 2 | 0x4000_0000;
+/** No rules allow this one. */
+const ALLOWED_NOWHERE = 'goodvibes.sandbox.none';
+const cString = (text: string): Uint8Array => new TextEncoder().encode(`${text}\0`);
+const LOOKUP = cString('mach-lookup');
+
+let askSandbox: ((pid: number, name: Uint8Array) => number) | null | undefined;
+
+function loadSandbox(): NonNullable<typeof askSandbox> | null {
+  const { i32, i64, ptr } = FFIType;
+  try {
+    // The name is one of any number of arguments. Apple's own processors look for those behind the eight that have a register.
+    if (process.arch === 'arm64') {
+      const { sandbox_check: check } = dlopen('/usr/lib/libSystem.B.dylib', {
+        sandbox_check: { args: [i32, ptr, i32, i64, i64, i64, i64, i64, ptr], returns: i32 },
+      }).symbols;
+      return (pid, name) => check(pid, LOOKUP, BY_NAME_QUIETLY, 0, 0, 0, 0, 0, name);
+    }
+    const { sandbox_check: check } = dlopen('/usr/lib/libSystem.B.dylib', { sandbox_check: { args: [i32, ptr, i32, ptr], returns: i32 } }).symbols;
+    return (pid, name) => check(pid, LOOKUP, BY_NAME_QUIETLY, name);
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the rules a process runs under allow it to look for a service of this name. Without any rules, everything is allowed. */
+export function mayLookFor(pid: number, name: string = ALLOWED_NOWHERE): boolean {
+  askSandbox ??= loadSandbox();
+  return !askSandbox || askSandbox(pid, cString(name)) === 0;
+}
+
 /**
  * How long a process has worked and what it has written so far, to tell whether that goes on. The time is rounded to a
  * hundredth of a second, as Linux gives it, since one that only looks at the clock now and then does not work.

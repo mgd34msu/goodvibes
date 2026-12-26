@@ -1642,7 +1642,7 @@ describe('driver-native', () => {
       fetchImpl: async () => {
         fetchCalls += 1;
         return new Response(
-          'data: {"choices":[{"delta":{"content":"live-ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          'data: {"type":"response.output_text.delta","delta":"live-ok"}\n\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n',
           { status: 200, headers: { 'content-type': 'text/event-stream' } },
         );
       },

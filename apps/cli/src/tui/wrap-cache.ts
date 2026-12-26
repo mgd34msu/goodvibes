@@ -25,7 +25,8 @@ export interface WrapCacheStats {
   readonly cols: number;
 }
 
-const DEFAULT_MAX_WRAP_CACHE_ENTRIES = 12_000;
+/** Many screens of lines. Others are wrapped again when somebody comes back to them. */
+const DEFAULT_MAX_WRAP_CACHE_ENTRIES = 4_000;
 const MAX_CHROME_LINE_CACHE_ENTRIES = 256;
 
 /**
@@ -102,11 +103,24 @@ export class TranscriptWrapCache {
     return typeof row === 'string' ? this.wrapLine(row, cols) : computeWrappedTranscriptRows(row, cols);
   }
 
-  /** So many lines of the transcript were wrapped before and are still the same. */
+  /** How many rows a line takes. One that clearly fits on one isn't wrapped for that. */
+  rowsOf(row: DrawnRow, cols: number): number {
+    if (typeof row !== 'string') return 1;
+    const plain = stripAnsi(row);
+    return CARD_ROW_RE.test(plain) || (plain.length <= innerColsOf(cols) && PRINTABLE_RE.test(plain)) ? 1 : this.wrapLine(row, cols).length;
+  }
+
+  /** So many lines of the transcript were counted before and are still the same. */
   noteKept(lines: number): void {
     this.hits += lines;
   }
 }
+
+/** The columns that text has on a row of the transcript. */
+const innerColsOf = (cols: number): number => Math.max(4, cols - 4);
+const PRINTABLE_RE = /^[\x20-\x7e]*$/;
+/** A row of the user's message, which is as wide as the screen already. */
+const CARD_ROW_RE = /^ {2}[╻┃╹]/;
 
 /** Blank columns left of transcript text. */
 const TEXT_INDENT = 3;
@@ -166,11 +180,9 @@ export function computeWrappedTranscriptRows(rawLine: DrawnRow, cols: number): r
     finishedRows.set(rawLine, { cols, rows });
     return rows;
   }
-  const innerCols = Math.max(4, cols - 4);
+  const innerCols = innerColsOf(cols);
   const plainRaw = stripAnsi(rawLine);
-  // Preserve pre-formatted full-width user cards (`  ╻▄...`, `  ┃  ...`, `  ╹▀...`) verbatim
-  const isCardRow = /^ {2}[╻┃╹]/.test(plainRaw);
-  if (isCardRow) {
+  if (CARD_ROW_RE.test(plainRaw)) {
     const fitted = fitDisplayWidth(rawLine, cols);
     const cellLine = stringToLine(fitted, { width: cols, padChrome: true });
     // The card's top and bottom edges hold no text at all.

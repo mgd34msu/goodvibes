@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from './git-files.ts';
-import { FIND_COMMAND, findSettings, hooksFindGit, type HooksThatFindGit, lfsThatFindsGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS } from './git-finds-settings.ts';
+import { FIND_COMMAND, findSettings, FORGET_COPY, hooksFindGit, type HooksThatFindGit, lfsThatFindsGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS } from './git-finds-settings.ts';
 import { lineFor } from './git-identity.ts';
 import { BY_NAME, calledAs, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
@@ -50,14 +50,15 @@ export interface GitCommand {
 }
 
 /** The text of a command for a shell, with a function for each Git that it names by its full path. */
-export function withNamedGits(argv: readonly string[], { folder }: GitCommand): readonly string[] {
+export function withNamedGits(argv: readonly string[], { folder }: Pick<GitCommand, 'folder'>): readonly string[] {
   const [shell = '', option = '', text = '', ...more] = argv;
   if (!/^(?:.*\/)?(?:ba)?sh$/.test(shell) || !/^-\w*c$/.test(option)) return argv;
   const named = [...new Set(text.match(/(?<![\w.~$}/-])(?:\/[\w.+-]+)+\/git(?![\w./-])/g) ?? [])].filter(isProgram);
   if (named.length === 0) return argv;
-  // Only Bash can name one like that, and not while it follows the standard. On macOS it is what `sh` is.
+  // Only Bash can name one like that, and not while it follows the standard. On macOS it is what `sh` is. A newer one doesn't look
+  // for such names as long as it does. It goes on without then, but with what the standard changes in what commands do.
   const functions = quoted(named.map((path) => `function ${path} { GV_GIT=${path} ${quoted(join(folder, 'git'))} "$@"; }`).join('; '));
-  const start = `case \${BASH_VERSION+:$SHELLOPTS:} in '') ;; *:posix:*) set +o posix; eval ${functions}; set -o posix ;; *) eval ${functions} ;; esac; `;
+  const start = `case \${BASH_VERSION+:$SHELLOPTS:} in '') ;; *:posix:*) set +o posix; eval 'function /gv { :; }; '${functions}; set -o posix; /gv 2>/dev/null || { set +o posix; shopt -s inherit_errexit expand_aliases shift_verbose; } ;; *) eval ${functions} ;; esac; `;
   return [shell, option, start + text, ...more];
 }
 
@@ -269,7 +270,7 @@ ${steps}${this.files ? `  gv_files=${quoted(folderOfGitFolder(this.real) ?? '')}
   private hookScript(hook: string): string {
     const own = join(dirname(this.folder), GIT_COMMAND_FOLDER);
     return `#!/bin/sh
-${this.files ? `. ${quoted(join(own, OUTSIDE))}\n` : `${putFirst(own)}unset GIT_COMMON_DIR GIT_TRACE2_PARENT_NAME\n${TAKE_BACK}`}[ -x ${quoted(hook)} ] || exit 0
+${this.files ? `. ${quoted(join(own, OUTSIDE))}\n` : `${putFirst(own)}unset GIT_COMMON_DIR GIT_TRACE2_PARENT_NAME\n${TAKE_BACK}`}${FORGET_COPY}[ -x ${quoted(hook)} ] || exit 0
 exec ${quoted(hook)} "$@"
 `;
   }

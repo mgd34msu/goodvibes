@@ -21,6 +21,7 @@ import { isRowGroup, type RowGroup } from './row-group.ts';
 import type { SyntaxHighlighter } from './syntax-highlighter.ts';
 import { DEFAULT_DARK_TOKENS, DEFAULT_LIGHT_TOKENS, type TuiThemeTokens } from './themes.ts';
 import { countOf, formatCost, type ResultPart, type ToolGroup } from './tool-words.ts';
+import type { Place } from './transcript-rows.ts';
 import {
   drawColumnNames,
   drawRowText,
@@ -556,6 +557,28 @@ function buildGutterCells(
 const placedBodies = new WeakMap<PaintedBody, { readonly key: string; readonly lines: readonly TreeRow[] }>();
 /** The same for the groups of long text. */
 const placedText = new WeakMap<RowGroup, { readonly key: string; readonly group: RowGroup }>();
+/** And for the rows of what was written, as `renderProse` gave them. */
+const placedProse = new WeakMap<readonly TreeRow[], { readonly key: string; readonly lines: readonly TreeRow[] }>();
+
+interface KeptRow {
+  readonly look: string;
+  readonly line: Line;
+}
+
+/** The row an event was last drawn as, and the blank one above it. */
+const keptRows = new WeakMap<LaneEvent, { readonly own?: KeptRow | undefined; readonly gap?: KeptRow | undefined }>();
+
+function keepRow(ev: LaneEvent, which: 'own' | 'gap', look: string, draw: () => Line): Line {
+  const kept = keptRows.get(ev);
+  const known = kept?.[which];
+  if (known?.look === look) return known.line;
+  const line = draw();
+  keptRows.set(ev, { ...kept, [which]: { look, line } });
+  return line;
+}
+
+/** Give up the rows that an event was drawn as. */
+export const forgetKeptRows = (ev: LaneEvent): boolean => keptRows.delete(ev);
 
 const gutterKey = (cells: Line): string => cells.map((c) => `${c.char}${c.fg}${c.bold}`).join();
 
@@ -661,6 +684,7 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
     litLane = spawns.get(litLane)!.parent;
   }
   const look: GutterLook = { glyphs, tokens, litLanes };
+  const rowLook = `${options.themeKey ?? Object.values(tokens).join(' ')}:${glyphs.foldClosed}:${width}:${Object.values(columns).join()}`;
 
   const finalizeRow = (row: Line): Line => {
     if (row.length > width) {
@@ -713,7 +737,9 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
     const level = levelOf(textLane(ev));
     const from = textCol + level * LEVEL_INDENT;
     const pushGap = (): void => {
-      if (before && isApart(ev)) lines.push(finalizeRow(buildGutterCells(layout.cont[before.at]!, look, false)));
+      if (!before || !isApart(ev)) return;
+      const gutter = buildGutterCells(layout.cont[before.at]!, look, false);
+      lines.push(keepRow(ev, 'gap', `${width}:${gutterKey(gutter)}`, () => finalizeRow(gutter)));
     };
 
     if (ev.kind === 'row' && ev.body) {
@@ -743,25 +769,29 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       };
       const laneKey = `${width}:${level}:${ownerId ?? ''}:${gutterKey(buildGutterCells(cRow, look, false))}`;
       const firstKey = `${laneKey}:${gutterKey(buildGutterCells(gRow, look, false))}`;
+      const placeGroup = (group: RowGroup, r: number): RowGroup => {
+        const key = r === 0 ? firstKey : laneKey;
+        let placed = placedText.get(group);
+        if (placed?.key !== key) {
+          placed = { key, group: group.placed((line, at, focused) => place(line, r === 0 && at === 0, focused), width, ownerId) };
+          placedText.set(group, placed);
+        }
+        return placed.group;
+      };
+      let placed = placedProse.get(rows);
+      if (placed?.key !== firstKey) {
+        placed = { key: firstKey, lines: rows.map((row, r) => (isRowGroup(row) ? placeGroup(row, r) : place(row, r === 0, false))) };
+        placedProse.set(rows, placed);
+      }
       let nth = 0;
       rows.forEach((row, r) => {
-        if (isRowGroup(row)) {
-          const key = r === 0 ? firstKey : laneKey;
-          let placed = placedText.get(row);
-          if (placed?.key !== key) {
-            placed = { key, group: row.placed((line, at, focused) => place(line, r === 0 && at === 0, focused), width, ownerId) };
-            placedText.set(row, placed);
-          }
-          lines.push(placed.group);
-          return;
-        }
-        const block = textRowBlock(row, `${ev.id}:${nth + 1}`, lines.length, ownerId);
+        const block = isRowGroup(row) ? undefined : textRowBlock(row, `${ev.id}:${nth + 1}`, lines.length, ownerId);
         if (block) {
           nth += 1;
           blocks.push(block);
         }
         const focused = block !== undefined && options.focusedId === block.id;
-        lines.push(place(focused ? selectTextRow(row, glyphs.focusBar, tokens) : row, r === 0, focused));
+        lines.push(focused && !isRowGroup(row) ? place(selectTextRow(row, glyphs.focusBar, tokens), r === 0, true) : placed.lines[r]!);
       });
       before = { ev, at: i, opened: false };
       continue;
@@ -850,8 +880,13 @@ export function paintWorkTree(options: PaintWorkTreeOptions): PaintedWorkTree {
       const text = drawRowText(ms === undefined ? row : { ...row, time: timePart(ms, factColor) }, from, width, columns, tokens, isFocused);
       return finalizeRow([...prefix, ...text]);
     };
-    if (isRunning) live.push({ row: lines.length, draw });
-    lines.push(draw(options.now ?? 0));
+    if (isRunning) {
+      live.push({ row: lines.length, draw });
+      lines.push(draw(options.now ?? 0));
+    } else {
+      const gutter = gutterKey(buildGutterCells(gRow, look, isFocused, beadStatus));
+      lines.push(keepRow(ev, 'own', `${rowLook}:${from}:${isExpanded}:${laneColor}:${gutter}`, () => draw(0)));
+    }
 
     let moreRow: number | undefined;
     if (painted) {
@@ -1177,6 +1212,8 @@ export interface FoldStoreSnapshot {
 export interface SessionView {
   /** Rows it was scrolled up from the end. */
   readonly scroll?: number | undefined;
+  /** What stood at the top of the screen then. How many rows are below it is only known once they were drawn. */
+  readonly top?: Place | undefined;
   /** What was being written. */
   readonly draft?: string | undefined;
   /** The messages in the draft that were sent, and nobody here knows whether they arrived. */
@@ -1192,6 +1229,12 @@ export function readUnanswered(value: unknown): readonly UnansweredMessage[] {
     if (typeof key !== 'string' || typeof text !== 'string') return [];
     return [{ key, text, ...(Array.isArray(before) ? { before: before.filter((id) => typeof id === 'string') } : {}) }];
   });
+}
+
+function readPlace(value: unknown): Place | undefined {
+  const { block, group, groupsBefore, chars, text, isBlank } = (value ?? {}) as Record<string, unknown>;
+  if (typeof block !== 'string' || typeof groupsBefore !== 'number' || typeof chars !== 'number' || typeof text !== 'string') return undefined;
+  return { block, group: typeof group === 'string' ? group : undefined, groupsBefore, chars, text, isBlank: isBlank === true };
 }
 
 /** How many sessions stay scrolled where they were. */
@@ -1270,9 +1313,11 @@ export class WorkTreeFoldStore {
   loadView(sessionId: string): SessionView {
     const view: unknown = this.read().views?.[sessionId];
     if (!view || typeof view !== 'object') return {};
-    const { scroll, draft, unanswered, service } = view as Record<string, unknown>;
+    const { scroll, top, draft, unanswered, service } = view as Record<string, unknown>;
+    const place = readPlace(top);
     return {
       ...(typeof scroll === 'number' && Number.isFinite(scroll) ? { scroll } : {}),
+      ...(place ? { top: place } : {}),
       ...(typeof draft === 'string' ? { draft } : {}),
       unanswered: readUnanswered(unanswered),
       ...(typeof service === 'string' ? { service } : {}),
@@ -1301,7 +1346,7 @@ export class WorkTreeFoldStore {
    * Keep where a session was left; the end of it with nothing written is where a session opens anyway. A draft that another
    * window has left there meanwhile stays in its place, and one that was only shown here counts for nothing.
    */
-  saveView(sessionId: string, { scroll = 0, draft = '', unanswered = [], service }: SessionView): () => Steps {
+  saveView(sessionId: string, { scroll = 0, top, draft = '', unanswered = [], service }: SessionView): () => Steps {
     const known = this.known.get(sessionId) ?? '';
     this.known.set(sessionId, draft);
     const wasOnlyShown = draft === known;
@@ -1313,9 +1358,9 @@ export class WorkTreeFoldStore {
       const { views = {} } = left;
       const { [sessionId]: there, ...others } = views;
       const stays = there?.draft && (wasOnlyShown || (there.draft !== known && there.draft !== draft));
-      const { scroll: _before, ...written } = stays ? there : own;
+      const { scroll: _before, top: _topBefore, ...written } = stays ? there : own;
       if (scroll > 0 || written.draft) {
-        return { ...left, views: { ...others, [sessionId]: { ...(scroll > 0 ? { scroll } : {}), ...written } } };
+        return { ...left, views: { ...others, [sessionId]: { ...(scroll > 0 ? { scroll, ...(top ? { top } : {}) } : {}), ...written } } };
       }
       return there ? { ...left, views: others } : left;
     });

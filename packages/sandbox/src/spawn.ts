@@ -564,6 +564,8 @@ export interface ContainedProcessOptions {
    * with it from `startMarked` stands behind that pipe.
    */
   readonly launcher?: { readonly argv: readonly string[]; readonly mark: ProgramMark } | undefined;
+  /** Only with `sandboxPolicy: 'contain'`: the id the caller has for the command already, for what it has started to be found by. */
+  readonly id?: string | undefined;
   /** Optional observer invoked when `sandboxPolicy: 'contain'` cannot activate OS containment and falls back under `boundary: 'host-allowed'`. */
   readonly onContainmentFallback?: ((warning: string) => void) | undefined;
 }
@@ -672,6 +674,7 @@ export function spawnContainedProcess(
           forGit: options.forGit,
           isDetached: true,
           resourceLimits: options.resourceLimits,
+          id: options.id,
         })
       : wrapContainedCommand(argv, {
           cwd: safeCwd,
@@ -707,6 +710,10 @@ export function spawnContainedProcess(
           detached: true,
         })))));
 
+    const { sandboxedWithBwrap, processesAbove } = wrapped;
+    // `launcher` stands above it too, but only without a sandbox.
+    const command = { proc, sandboxedWithBwrap, processesAbove, mark };
+    const withLauncher = launcher ? { ...command, mark: launcher.mark } : command;
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;
     let handle!: ContainedProcessHandle;
@@ -747,14 +754,12 @@ export function spawnContainedProcess(
           }
         : {}),
       kill: (sig?: number | NodeJS.Signals) => {
-        if (!isProcExited()) signalCommand(proc, sig ?? 'SIGTERM', wrapped.sandboxedWithBwrap);
+        if (!isProcExited()) signalCommand(withLauncher, sig ?? 'SIGTERM');
       },
     };
     liveContainedProcessCheck.set(handle, isProcExited);
-    const { sandboxedWithBwrap, processesAbove } = wrapped;
     endersOfLeftGroups.set(handle, (graceIsOver, withGroup) => {
-      const command = { proc, sandboxedWithBwrap, processesAbove, mark };
-      if (withGroup) void graceIsOver.then(() => signalCommand(proc, 'SIGKILL', sandboxedWithBwrap));
+      if (withGroup) void graceIsOver.then(() => signalCommand(command, 'SIGKILL'));
       return endLeftGroup(command, graceIsOver);
     });
     return handle;

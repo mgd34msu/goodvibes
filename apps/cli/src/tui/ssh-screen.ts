@@ -36,7 +36,7 @@ import {
 import { callAutoEnableRpc } from './modal-keys/loaders.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
 import { longestPageScroll } from './modals/pages.ts';
-import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { PagesScreen, stillDoing, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import { saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -198,7 +198,10 @@ class SshScreen extends PagesScreen<SshPage> {
       this.say(failedNotice(problem));
       return;
     }
-    if (this.isSaving) return;
+    if (this.isSaving) {
+      this.say(stillDoing());
+      return;
+    }
     this.isSaving = true;
     this.say('Saving…');
     this.attempt(async () => {

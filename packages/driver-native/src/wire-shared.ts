@@ -16,10 +16,11 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import type { PagePart, ReadImage } from '@goodvibes/tools-core';
-import { BUILTIN_PROVIDER_MAP } from './provider-catalog.ts';
+import { BUILTIN_PROVIDER_MAP, type BuiltinProviderSpec } from './provider-catalog.ts';
 import { BARE_MODEL_TAG_SUFFIX_RE, KNOWN_COLON_PROVIDER_PREFIXES } from './catalog.ts';
 import type { AwsCredentials } from './cloud-auth.ts';
 import type { ContextEditEntry, ContextEditInput } from './compaction.ts';
+import type { KeptOutput } from './kept-output.ts';
 import { providerName, refusedRequest, sentElsewhere, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError } from './retry.ts';
 import { TRIMMED_HANDOFF_HEADER, userMessagesSection, withoutUserMessages } from './user-messages.ts';
@@ -80,6 +81,8 @@ export interface ThinkingBlockRecord {
   /** A fingerprint of all that stood before it, and which thinking it followed then; see bound-thinking.ts. */
   readonly before?: string | undefined;
   readonly previous?: string | undefined;
+  /** Stands alone, for the whole answer: what an OpenAI model gave beside it. */
+  readonly output?: KeptOutput | undefined;
 }
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -472,6 +475,18 @@ export function parseLocalEnvEndpoints(
   return out;
 }
 
+/** OpenAI itself, also at its addresses for one region. All its models answer at `/responses`, not all at `/chat/completions`. */
+export const isOpenAiItself = (address: string): boolean =>
+  URL.canParse(address) && /(?:^|\.)api\.openai\.com$/i.test(new URL(address).hostname);
+
+/** In which format a provider is asked. */
+export function kindOf(spec: BuiltinProviderSpec, baseUrl: string): NativeProviderKind {
+  if (spec.protocol === 'anthropic') return 'anthropic';
+  if (spec.protocol === 'gemini') return 'google';
+  if (spec.id === 'openai-codex' || isOpenAiItself(baseUrl)) return 'openai-responses';
+  return spec.id === 'openrouter' || spec.id === 'ollama' || spec.id === 'openai' ? spec.id : 'custom';
+}
+
 export function defaultResolveEndpoint(
   model: string,
   env: Readonly<Record<string, string | undefined>>,
@@ -489,21 +504,7 @@ export function defaultResolveEndpoint(
         lookupCredential(spec.apiKeyEnv, env, secretResolver)
         ?? lookupCredential(spec.altApiKeyEnv, env, secretResolver)
         ?? (spec.localOnly ? 'local' : undefined);
-      const kind: NativeProviderKind =
-        spec.id === 'openai-codex'
-          ? 'openai-responses'
-          : spec.protocol === 'anthropic'
-            ? 'anthropic'
-            : spec.protocol === 'gemini'
-              ? 'google'
-              : spec.id === 'openrouter'
-                ? 'openrouter'
-                : spec.id === 'ollama'
-                  ? 'ollama'
-                  : spec.id === 'openai'
-                    ? 'openai'
-                    : 'custom';
-      return { kind, baseUrl, apiKey };
+      return { kind: kindOf(spec, baseUrl), baseUrl, apiKey };
     }
     const localEnvEp = localEnvEndpoints.find((e) => e.id === prefix);
     if (localEnvEp) {
@@ -532,7 +533,7 @@ export function defaultResolveEndpoint(
   }
   const openAiBaseUrl = (Object.hasOwn(env, 'OPENAI_BASE_URL') ? env['OPENAI_BASE_URL']?.trim() : undefined) || 'https://api.openai.com/v1';
   return {
-    kind: 'openai',
+    kind: isOpenAiItself(openAiBaseUrl) ? 'openai-responses' : 'openai',
     baseUrl: openAiBaseUrl,
     apiKey: lookupCredential('OPENAI_API_KEY', env, secretResolver),
   };
@@ -556,21 +557,7 @@ export async function defaultResolveEndpointAsync(
         (await lookupCredentialAsync(spec.apiKeyEnv, env, secretResolverAsync, secretResolver))
         ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, secretResolverAsync, secretResolver))
         ?? (spec.localOnly ? 'local' : undefined);
-      const kind: NativeProviderKind =
-        spec.id === 'openai-codex'
-          ? 'openai-responses'
-          : spec.protocol === 'anthropic'
-            ? 'anthropic'
-            : spec.protocol === 'gemini'
-              ? 'google'
-              : spec.id === 'openrouter'
-                ? 'openrouter'
-                : spec.id === 'ollama'
-                  ? 'ollama'
-                  : spec.id === 'openai'
-                    ? 'openai'
-                    : 'custom';
-      return { kind, baseUrl, apiKey };
+      return { kind: kindOf(spec, baseUrl), baseUrl, apiKey };
     }
     const localEnvEp = localEnvEndpoints.find((e) => e.id === prefix);
     if (localEnvEp) {
@@ -601,7 +588,7 @@ export async function defaultResolveEndpointAsync(
   }
   const openAiBaseUrl = (Object.hasOwn(env, 'OPENAI_BASE_URL') ? env['OPENAI_BASE_URL']?.trim() : undefined) || 'https://api.openai.com/v1';
   return {
-    kind: 'openai',
+    kind: isOpenAiItself(openAiBaseUrl) ? 'openai-responses' : 'openai',
     baseUrl: openAiBaseUrl,
     apiKey: await lookupCredentialAsync('OPENAI_API_KEY', env, secretResolverAsync, secretResolver),
   };
@@ -1023,6 +1010,12 @@ export function mapOpenAiErrorCodeToStatus(codeOrType?: string): number | undefi
     case 'too_many_requests':
     case 'insufficient_quota':
     case 'usage_limit_reached':
+    case 'slow_down':
+    case 'credit_balance_exhausted':
+    case 'organization_spend_limit_exceeded':
+    case 'project_spend_limit_exceeded':
+    case 'api_key_spend_limit_exceeded':
+    case 'organization_usage_limit_exceeded':
       return 429;
     case 'context_length_exceeded':
     case 'invalid_request_error':
@@ -1030,8 +1023,24 @@ export function mapOpenAiErrorCodeToStatus(codeOrType?: string): number | undefi
     case 'invalid_prompt':
     case 'content_policy_violation':
     case 'bad_request':
+    // What OpenAI says of a request that would fail again.
+    case 'data_residency_mismatch':
+    case 'bio_policy':
+    case 'misalignment_policy_violation':
+    case 'invalid_image':
+    case 'invalid_image_format':
+    case 'invalid_base64_image':
+    case 'invalid_image_mode':
+    case 'unsupported_image_media_type':
+    case 'image_too_large':
+    case 'image_too_small':
+    case 'image_file_too_large':
+    case 'image_parse_error':
+    case 'image_content_policy_violation':
+    case 'empty_image_file':
       return 400;
     case 'server_error':
+    case 'server_is_overloaded':
     case 'overloaded':
     case 'model_overloaded':
     case 'service_unavailable':

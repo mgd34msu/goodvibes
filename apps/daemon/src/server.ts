@@ -1027,13 +1027,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       secretResolver: (k) => secrets.resolveRef(k),
       secretValuesProvider,
       readSetting: (key) => sink.getSetting<unknown>(key, undefined),
-      storage: {
-        get: (pluginId, key) => sink.getPluginKv(pluginId, key),
-        set: (pluginId, key, value) => sink.setPluginKv(pluginId, key, value, clockNow()),
-        delete: (pluginId, key) => sink.deletePluginKv(pluginId, key),
-        list: (pluginId, prefix) => sink.listPluginKvKeys(pluginId, prefix),
-        clear: (pluginId) => sink.clearPluginKv(pluginId),
-      },
+      storage: sink.pluginValues,
       devHotReload: sink.getSetting<boolean>('plugins.devHotReload', false) === true,
       onHotReloaded: (changedPluginIds) => {
         auth.broadcastCustomEvent({

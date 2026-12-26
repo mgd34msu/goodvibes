@@ -1,8 +1,9 @@
+import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { EventSink, MAX_PLUGIN_KV_KEYS_PER_PLUGIN } from '@goodvibes/kernel';
+import { EventSink } from '@goodvibes/kernel';
 import { PluginTrustStore } from '@goodvibes/tools-core';
 import { startDaemon } from './server.ts';
 
@@ -104,7 +105,7 @@ function installLocalLimitedPlugin(
 }
 
 describe('Daemon plugin SQLite KV persistence & opt-in live dev hot reload', () => {
-  test('persists plugin api.storage across daemon restarts, isolates plugins, keeps values as they are, clears on uninstall, and enforces quotas', async () => {
+  test('persists plugin api.storage across daemon restarts, isolates plugins, keeps values as they are, clears on uninstall, and takes large values', async () => {
     const dataDir = makeTmp('gv-daemon-kv-');
     const token = 'test-kv-token';
 
@@ -205,21 +206,32 @@ describe('Daemon plugin SQLite KV persistence & opt-in live dev hot reload', () 
         kind: 'plugin',
       });
       expect(uninstallRes.ok).toBe(true);
-      expect(daemon2.sink.listPluginKvKeys('kv-alpha')).toEqual([]);
+      expect(await daemon2.sink.pluginValues.list('kv-alpha')).toEqual([]);
     } finally {
       await daemon2.stop();
     }
 
-    // Verify EventSink 500-key quota directly on the persisted SQLite database
+    // A large value is stored in pieces: a new one takes the place of the old one whole, and none of them is left over.
     const sink = new EventSink(join(dataDir, 'goodvibes.db'));
     try {
-      for (let i = 0; i < MAX_PLUGIN_KV_KEYS_PER_PLUGIN; i += 1) {
-        sink.setPluginKv('quota-plug', `k_${i}`, i);
-      }
-      expect(() => sink.setPluginKv('quota-plug', 'k_overflow', 1)).toThrow(/maximum storage key limit/i);
-      expect(sink.clearPluginKv('quota-plug')).toBe(MAX_PLUGIN_KV_KEYS_PER_PLUGIN);
+      const values = sink.pluginValues;
+      const large = (byte: number): Uint8Array<ArrayBuffer> => new Uint8Array(1_000_000).fill(byte);
+      await values.set('large-plug', 'state', large(1));
+      const [, read] = await Promise.all([values.set('large-plug', 'state', large(2)), values.get('large-plug', 'state')]);
+      expect(read).toEqual(large(2));
+      await values.set('large-plug', 'state', '"small"');
+      expect(await values.get('large-plug', 'state')).toBe('"small"');
+      await values.set('large-plug', 'other', large(3));
+      await values.clear('large-plug');
+      expect(await values.list('large-plug')).toEqual([]);
     } finally {
       sink.close();
+    }
+    const db = new Database(join(dataDir, 'goodvibes.db'), { readonly: true });
+    try {
+      expect(db.query('SELECT count(*) AS pieces FROM plugin_kv_pieces').get()).toEqual({ pieces: 0 });
+    } finally {
+      db.close();
     }
   });
 

@@ -1,11 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import type { ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { endOfAnswer } from './answer-end.ts';
+import { answerAsGiven, isKeptRefused, keptOutput, serviceMark } from './kept-output.ts';
+import { computeStablePromptCacheKey } from './prompt-cache.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
-import { withRetry } from './retry.ts';
+import { ProviderHttpError, withRetry } from './retry.ts';
+import { LevelOfRequest, type AskedLevel } from './thinking-levels.ts';
+import { requestInit, setCopilotHeaders, type OpenAiOptions } from './wire-openai-chat.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -15,6 +18,7 @@ import {
   deduplicateToolCallIds,
   fetchProviderOnce,
   finiteNumber,
+  hasHeaderCaseInsensitive,
   nonNegativeFiniteNumber,
   nonEmptyString,
   readSseLines,
@@ -36,35 +40,16 @@ function responsesPart(part: WirePart): Record<string, unknown> {
     : { type: 'input_file', filename: part.name, file_data: `data:application/pdf;base64,${part.dataBase64}` };
 }
 
-/** OpenAI Codex / Responses API (`/responses`) streaming adapter. */
-export async function callOpenAiResponses(
-  endpoint: NativeProviderEndpoint,
-  model: string,
-  messages: readonly WireMessage[],
-  tools: readonly CoreToolDefinition[],
-  callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
-  signal: AbortSignal,
-  fetchImpl: FetchLike,
-  reasoningEffort?: ReasoningEffort,
-  retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
-  cacheOpts?: {
-    readonly noCacheWrite?: boolean | undefined;
-    readonly customProviderIds?: ReadonlySet<string> | undefined;
-    /** How long the answer can be. Without it the provider decides. */
-    readonly longestAnswer?: number | undefined;
-  },
-  secretValues?: readonly string[] | undefined,
-): Promise<ParsedLlmResponse> {
-  const headers: Record<string, string> = {
-    'content-type': 'application/json',
-    accept: 'text/event-stream',
-    ...(endpoint.headers ?? {}),
-  };
-  if (endpoint.apiKey) {
-    setHeaderCaseInsensitive(headers, 'authorization', `Bearer ${endpoint.apiKey}`);
-  }
-  const instructions = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n').trim()
-    || 'You are a helpful assistant.';
+export interface ResponsesOptions extends OpenAiOptions {
+  /** Leaves out what was kept of the thinking in all the messages. */
+  readonly isWithoutThinking?: boolean | undefined;
+  /** The provider refused it. Without it the same request is taken. */
+  readonly onThinkingRefused?: (() => void) | undefined;
+}
+
+/** The conversation as `/responses` takes it, without the instructions. */
+function inputOf(messages: readonly WireMessage[], from: string, isWithoutThinking: boolean): Array<Record<string, unknown>> {
+  const refusedUpTo = isWithoutThinking ? messages.length : messages.findLastIndex((m) => m.isEarlierThinkingRefused);
   const inputItems: Array<Record<string, unknown>> = [];
   let pendingRespVision: Array<Record<string, unknown>> = [];
   const flushRespVision = (): void => {
@@ -73,7 +58,7 @@ export async function callOpenAiResponses(
       pendingRespVision = [];
     }
   };
-  for (const m of messages) {
+  for (const [at, m] of messages.entries()) {
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
       inputItems.push({ type: 'function_call_output', call_id: m.toolCallId ?? 'call', output: m.content });
@@ -83,7 +68,10 @@ export async function callOpenAiResponses(
       continue;
     }
     flushRespVision();
-    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+    const given = m.role === 'assistant' && at >= refusedUpTo ? answerAsGiven(m, from) : undefined;
+    if (given) {
+      inputItems.push(...given);
+    } else if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
       if (m.content) inputItems.push({ role: 'assistant', content: m.content });
       for (const tc of m.toolCalls) {
         inputItems.push({ type: 'function_call', call_id: tc.id, name: tc.name, arguments: tc.arguments });
@@ -95,15 +83,65 @@ export async function callOpenAiResponses(
     }
   }
   flushRespVision();
+  return inputItems;
+}
+
+/** What a request does without where a server doesn't know it. */
+const OPTIONAL_FIELDS = ['include', 'parallel_tool_calls', 'prompt_cache_key'] as const;
+/** What a model of an address didn't take, so that the next request leaves it out at once. */
+const REFUSED = new Set<string>();
+
+export function forgetRefusedParts(): void {
+  REFUSED.clear();
+}
+
+/** OpenAI's newer format, at `/responses`. Nothing of a request or an answer is stored there. */
+export async function callOpenAiResponses(
+  endpoint: NativeProviderEndpoint,
+  model: string,
+  messages: readonly WireMessage[],
+  tools: readonly CoreToolDefinition[],
+  callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
+  signal: AbortSignal,
+  fetchImpl: FetchLike,
+  firstLevel?: AskedLevel,
+  retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
+  options: ResponsesOptions = {},
+  secretValues?: readonly string[] | undefined,
+): Promise<ParsedLlmResponse> {
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    ...(endpoint.headers ?? {}),
+  };
+  if (endpoint.apiKey && !endpoint.awsSigV4) {
+    setHeaderCaseInsensitive(headers, 'authorization', `Bearer ${endpoint.apiKey}`);
+  }
+  setCopilotHeaders(headers, messages);
+  const isSubscription = options.providerId === 'openai-codex';
+  if (isSubscription && options.sessionId) headers['session_id'] = options.sessionId;
+  const bareModel = stripProviderPrefix(model, options.customProviderIds);
+  const instructions = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n').trim();
+  const cacheKey = isSubscription ? options.sessionId : instructions && computeStablePromptCacheKey(options.providerId ?? endpoint.kind, bareModel, instructions);
+  const from = serviceMark(endpoint.baseUrl);
+  /**
+   * The instructions go in front of the conversation. In the field of their own OpenAI's newer models read them after it,
+   * and they cost their full price with each request.
+   */
+  const inputWith = (isWithoutThinking: boolean): unknown[] => [
+    ...(instructions ? [{ role: hasHeaderCaseInsensitive(headers, 'editor-version') ? 'system' : 'developer', content: instructions }] : []),
+    ...inputOf(messages, from, isWithoutThinking),
+  ];
+  let isWithoutThinking = options.isWithoutThinking === true;
   const bodyObj: Record<string, unknown> = {
-    model: stripProviderPrefix(model, cacheOpts?.customProviderIds),
+    model: bareModel,
     store: false,
-    instructions,
-    input: inputItems,
+    input: inputWith(isWithoutThinking),
     stream: true,
+    include: ['reasoning.encrypted_content'],
     parallel_tool_calls: true,
-    ...(cacheOpts?.longestAnswer !== undefined ? { max_output_tokens: cacheOpts.longestAnswer } : {}),
-    ...(!cacheOpts?.noCacheWrite && endpoint.headers?.['session_id'] ? { prompt_cache_key: endpoint.headers['session_id'] } : {}),
+    ...(options.longestAnswer !== undefined ? { max_output_tokens: options.longestAnswer } : {}),
+    ...(!options.noCacheWrite && cacheKey ? { prompt_cache_key: cacheKey } : {}),
     ...(tools.length > 0
       ? {
           tools: tools.map((t) => ({
@@ -116,14 +154,75 @@ export async function callOpenAiResponses(
           })),
         }
       : {}),
-    ...(reasoningEffort && reasoningEffort !== 'none'
-      ? { reasoning: { effort: reasoningEffort === 'max' ? 'high' : reasoningEffort, summary: 'auto' } }
-      : {}),
   };
 
   const allSecrets = collectEndpointSecrets(endpoint, secretValues);
   const responsesUrl = `${endpoint.baseUrl.replace(/\/$/, '')}/responses`;
-  const responsesBodyStr = JSON.stringify(bodyObj);
+  const asked = `${responsesUrl} ${bareModel}`;
+  const level = new LevelOfRequest(asked, firstLevel, options.isLevelUnsure === true);
+  const isRefused = (part: string): boolean => REFUSED.has(`${asked} ${part}`);
+  const putLevel = (): void => {
+    const effort = level.current;
+    bodyObj['reasoning'] = effort && { effort, ...(effort === 'none' || isRefused('summary') ? {} : { summary: 'auto' }) };
+  };
+  const putInstructions = (): void => {
+    bodyObj['instructions'] = instructions || 'You are a helpful assistant.';
+    bodyObj['input'] = inputOf(messages, from, isWithoutThinking);
+  };
+  putLevel();
+  if (isRefused('without instructions')) putInstructions();
+  for (const field of OPTIONAL_FIELDS) if (isRefused(field)) delete bodyObj[field];
+  /** Whether a refused request can go out once more with something in it changed. */
+  const changeAfter = (refusal: unknown): boolean => {
+    if (!(refusal instanceof ProviderHttpError) || ![400, 403, 404, 422].includes(refusal.statusCode) || options.isAskedElsewhere?.(refusal)) return false;
+    const said = refusal.body;
+    const refuse = (part: string): boolean => {
+      if (isRefused(part)) return false;
+      REFUSED.add(`${asked} ${part}`);
+      return true;
+    };
+    if (!isWithoutThinking && isKeptRefused(refusal, messages)) {
+      options.onThinkingRefused?.();
+      isWithoutThinking = true;
+      if (bodyObj['instructions'] === undefined) bodyObj['input'] = inputWith(true);
+      else putInstructions();
+      return true;
+    }
+    // An account has to be verified before it gets to read what the model thinks.
+    if (/reasoning[._ ]summar/i.test(said) && level.current !== undefined && refuse('summary')) {
+      putLevel();
+      return true;
+    }
+    const field = OPTIONAL_FIELDS.find((name) => bodyObj[name] !== undefined && new RegExp(`\\b${name}\\b`).test(said));
+    if (field) {
+      delete bodyObj[field];
+      return refuse(field);
+    }
+    if (bodyObj['instructions'] === undefined && /\binstructions\b/i.test(said) && refuse('without instructions')) {
+      putInstructions();
+      return true;
+    }
+    if (!level.isRefused(said)) return false;
+    putLevel();
+    return true;
+  };
+  const request = async (): Promise<Response> => {
+    try {
+      return await fetchProviderOnce(
+        fetchImpl,
+        responsesUrl,
+        requestInit(endpoint, responsesUrl, headers, JSON.stringify(bodyObj), signal),
+        {
+          label: providerName(endpoint),
+          secretValues: allSecrets,
+          ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
+        },
+      );
+    } catch (refusal) {
+      if (!changeAfter(refusal)) throw refusal;
+      return request();
+    }
+  };
   let deliveredAnyDelta = false;
   const emitDelta = (delta: string): void => {
     if (delta) deliveredAnyDelta = true;
@@ -139,18 +238,12 @@ export async function callOpenAiResponses(
 
   return withRetry(
     () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
-      const resp = await fetchProviderOnce(
-        fetchImpl,
-        responsesUrl,
-        { method: 'POST', redirect: 'error', headers, signal, body: responsesBodyStr },
-        {
-          label: providerName(endpoint),
-          secretValues: allSecrets,
-          ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
-        },
-      );
+      const resp = await request();
+      options.onTaken?.(level.taken());
 
       let text = '';
+      /** All of the answer as it came, each at its place. */
+      const output = new Map<number, Record<string, unknown>>();
       const kept = new KeptInMemory(WHOLE_REPLY);
       const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined }> = [];
       const fnAccum = new Map<
@@ -246,6 +339,17 @@ export async function callOpenAiResponses(
         });
         return canonicalKey;
       };
+      /** Where the calls stand. Some servers give a call another id in each event, but its place stays. */
+      const idAtPlace = new Map<number, string>();
+      const firstIdOf = (id: string | undefined, place: number | undefined, callId?: string): string | undefined => {
+        const there = place === undefined ? undefined : idAtPlace.get(place);
+        const isKnown = id !== undefined && fnAccum.has(id);
+        if (there !== undefined && !isKnown && (callId === undefined || fnAccum.get(there)?.id === callId)) return there;
+        if (place !== undefined && id !== undefined && callId !== undefined) idAtPlace.set(place, id);
+        return id;
+      };
+      /** The part of the thinking that came last. */
+      let thinkingPart: string | undefined;
       const deltaSeenTextParts = new Set<string>();
       const doneSeenTextParts = new Set<string>();
       let sawUnkeyedTextDelta = false;
@@ -253,6 +357,7 @@ export async function callOpenAiResponses(
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheReadTokens = 0;
+      let cacheWriteTokens = 0;
       let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
       let sawTerminalResponse = false;
@@ -260,6 +365,7 @@ export async function callOpenAiResponses(
         inputTokens,
         outputTokens,
         cacheReadTokens,
+        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
         ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
       });
       /** Said once, together with the end, also when the answer failed. */
@@ -267,7 +373,9 @@ export async function callOpenAiResponses(
         const usageRec = asRecord(response?.['usage']);
         inputTokens = nonNegativeFiniteNumber(usageRec?.['input_tokens']) ?? inputTokens;
         outputTokens = nonNegativeFiniteNumber(usageRec?.['output_tokens']) ?? outputTokens;
-        cacheReadTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['input_tokens_details'])?.['cached_tokens']) ?? cacheReadTokens;
+        const inputDetails = asRecord(usageRec?.['input_tokens_details']);
+        cacheReadTokens = nonNegativeFiniteNumber(inputDetails?.['cached_tokens']) ?? cacheReadTokens;
+        cacheWriteTokens = nonNegativeFiniteNumber(inputDetails?.['cache_write_tokens']) ?? cacheWriteTokens;
         thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['output_tokens_details'])?.['reasoning_tokens']) ?? thinkingTokens;
       };
       usesNow(() => ({ said: usage(), uncounted: inputTokens > 0 ? 0 : kept.length }));
@@ -286,6 +394,7 @@ export async function callOpenAiResponses(
             type?: string;
             delta?: string;
             text?: string;
+            refusal?: string;
             arguments?: string;
             item_id?: string;
             code?: string;
@@ -323,11 +432,16 @@ export async function callOpenAiResponses(
           const rawEvRec = rawEv as Record<string, unknown>;
           const rawContentIdx = finiteNumber(rawEvRec['content_index']);
           const rawOutputIdx = finiteNumber(rawEvRec['output_index']);
+          // Why it won't answer comes in events of its own.
+          const doneText = ev.type === 'response.refusal.done' ? ev.refusal : ev.text;
+          const callItemId = firstIdOf(itemIdStr, rawOutputIdx);
           const textPartKeys: string[] = [];
           if (itemIdStr) textPartKeys.push(`item:${itemIdStr}:${rawContentIdx ?? 0}`);
           if (rawOutputIdx !== undefined) textPartKeys.push(`out:${rawOutputIdx}:${rawContentIdx ?? 0}`);
-          // A model can also say no in words of its own, which come as a part of another kind.
-          const wholeText = ev.type === 'response.output_text.done' ? nonEmptyString(ev.text) : ev.type === 'response.refusal.done' ? nonEmptyString(rawEvRec['refusal']) : undefined;
+          if (ev.type === 'response.output_item.done' && itemRec) {
+            kept.add(nonEmptyString(itemRec['encrypted_content'])?.length ?? 0);
+            output.set(rawOutputIdx ?? output.size, itemRec);
+          }
           if ((ev.type === 'response.output_text.delta' || ev.type === 'response.refusal.delta') && deltaStr) {
             if (textPartKeys.length > 0) {
               for (const k of textPartKeys) deltaSeenTextParts.add(k);
@@ -337,7 +451,7 @@ export async function callOpenAiResponses(
             kept.add(deltaStr.length);
             text += deltaStr;
             emitDelta(deltaStr);
-          } else if (wholeText) {
+          } else if ((ev.type === 'response.output_text.done' || ev.type === 'response.refusal.done') && typeof doneText === 'string' && doneText) {
             const alreadyStreamed = textPartKeys.length > 0
               ? sawUnkeyedTextDelta || textPartKeys.some((k) => deltaSeenTextParts.has(k) || doneSeenTextParts.has(k))
               : sawUnkeyedTextDelta || sawUnkeyedTextDone || deltaSeenTextParts.size > 0 || doneSeenTextParts.size > 0;
@@ -347,16 +461,18 @@ export async function callOpenAiResponses(
               } else {
                 sawUnkeyedTextDone = true;
               }
-              kept.add(wholeText.length);
-              text += wholeText;
-              emitDelta(wholeText);
+              kept.add(doneText.length);
+              text += doneText;
+              emitDelta(doneText);
             }
           } else if ((ev.type === 'response.reasoning_summary_text.delta' || ev.type === 'response.reasoning_text.delta') && deltaStr) {
             kept.add(deltaStr.length);
-            emitThinkingDelta(deltaStr);
+            const part = [rawOutputIdx ?? itemIdStr, rawEvRec['summary_index'] ?? rawContentIdx].join(':');
+            emitThinkingDelta(thinkingPart === undefined || thinkingPart === part ? deltaStr : `\n\n${deltaStr}`);
+            thinkingPart = part;
           } else if (ev.type === 'response.output_item.added' && itemRec?.['type'] === 'function_call') {
-            const itemId = nonEmptyString(itemRec['id']);
             const callId = nonEmptyString(itemRec['call_id']);
+            const itemId = firstIdOf(nonEmptyString(itemRec['id']), rawOutputIdx, callId);
             const rawItemArgs = itemRec['arguments'];
             const addedArgs = typeof rawItemArgs === 'string' && rawItemArgs.length > 0 ? rawItemArgs : undefined;
             const malformedArgs = rawItemArgs !== undefined && rawItemArgs !== null && typeof rawItemArgs !== 'string';
@@ -365,16 +481,16 @@ export async function callOpenAiResponses(
               args: addedArgs,
               malformedArgs,
             });
-          } else if (ev.type === 'response.function_call_arguments.delta' && itemIdStr && deltaStr) {
+          } else if (ev.type === 'response.function_call_arguments.delta' && callItemId && deltaStr) {
             kept.add(deltaStr.length);
-            const acc = fnAccum.get(itemIdStr);
+            const acc = fnAccum.get(callItemId);
             if (acc) {
               acc.args += deltaStr;
             } else {
-              fnAccum.set(itemIdStr, { id: itemIdStr, name: '', args: deltaStr, hasExplicitItemId: true });
+              fnAccum.set(callItemId, { id: callItemId, name: '', args: deltaStr, hasExplicitItemId: true });
             }
-          } else if (ev.type === 'response.function_call_arguments.done' && itemIdStr && typeof ev.arguments === 'string') {
-            const acc = fnAccum.get(itemIdStr);
+          } else if (ev.type === 'response.function_call_arguments.done' && callItemId && typeof ev.arguments === 'string') {
+            const acc = fnAccum.get(callItemId);
             if (acc) {
               if (ev.arguments.length > 0) {
                 if (ev.arguments.length > acc.args.length) {
@@ -385,11 +501,11 @@ export async function callOpenAiResponses(
               }
             } else {
               kept.add(ev.arguments.length);
-              fnAccum.set(itemIdStr, { id: itemIdStr, name: '', args: ev.arguments, hasExplicitItemId: true });
+              fnAccum.set(callItemId, { id: callItemId, name: '', args: ev.arguments, hasExplicitItemId: true });
             }
           } else if (ev.type === 'response.output_item.done' && itemRec?.['type'] === 'function_call') {
-            const itemId = nonEmptyString(itemRec['id']);
             const callId = nonEmptyString(itemRec['call_id']);
+            const itemId = firstIdOf(nonEmptyString(itemRec['id']), rawOutputIdx, callId);
             const rawItemArgs = itemRec['arguments'];
             const doneArgs = typeof rawItemArgs === 'string' && rawItemArgs.length > 0 ? rawItemArgs : undefined;
             const malformedArgs = rawItemArgs !== undefined && rawItemArgs !== null && typeof rawItemArgs !== 'string';
@@ -444,11 +560,13 @@ export async function callOpenAiResponses(
               }
               if (Array.isArray(respRec['output'])) {
                 const matchedKeysInCompletedPass = new Set<string>();
-                for (const outItem of respRec['output']) {
+                const hasCome = output.size > 0;
+                for (const [place, outItem] of respRec['output'].entries()) {
                   const outRec = asRecord(outItem);
+                  if (outRec && !hasCome) output.set(place, outRec);
                   if (outRec?.['type'] === 'function_call') {
-                    const itemId = nonEmptyString(outRec['id']);
                     const callId = nonEmptyString(outRec['call_id']);
+                    const itemId = firstIdOf(nonEmptyString(outRec['id']), place, callId);
                     const name = typeof outRec['name'] === 'string' ? outRec['name'] : '';
                     const rawOutArgs = outRec['arguments'];
                     const outArgs = typeof rawOutArgs === 'string' && rawOutArgs.length > 0 ? rawOutArgs : undefined;
@@ -535,9 +653,10 @@ export async function callOpenAiResponses(
           throw unreadableAnswer(providerName(endpoint), 'there is no reply in it');
         }
         const hasOutputText = typeof json.output_text === 'string' && json.output_text.length > 0;
-        for (const rawItem of Array.isArray(json.output) ? json.output : []) {
+        for (const [place, rawItem] of (Array.isArray(json.output) ? json.output : []).entries()) {
           const itemRec = asRecord(rawItem);
           if (!itemRec) continue;
+          output.set(place, itemRec);
           const itemType = typeof itemRec['type'] === 'string' ? itemRec['type'] : '';
           if (itemType === 'function_call' && typeof itemRec['name'] === 'string' && itemRec['name']) {
             let args: Record<string, unknown> = {};
@@ -580,9 +699,12 @@ export async function callOpenAiResponses(
         }
       }
 
+      const answer = { text, toolCalls: deduplicateToolCallIds(toolCalls) };
+      const inOrder = [...output].sort(([a], [b]) => a - b).map(([, item]) => item);
+      const thinkingBlocks = finishReason ? [] : keptOutput(inOrder, answer, endpoint.baseUrl);
       return endOfAnswer(endpoint, messages, {
-        text,
-        toolCalls: deduplicateToolCallIds(toolCalls),
+        ...answer,
+        ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {}),
         ...(finishReason ? { finishReason } : {}),
         usage: usage(),
       }, { secrets: allSecrets, canAskAgain: canRetryAttempt() });

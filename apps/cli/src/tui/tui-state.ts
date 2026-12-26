@@ -126,6 +126,7 @@ import type { ImportScreen } from './modals/import-conversations.ts';
 import type { Mail, MailScreen } from './modals/mail.ts';
 import type { PagedRows } from './paged-rows.ts';
 import type { PluginLogView } from './modals/plugin-log.ts';
+import type { PanelReach } from './modals/plugins-panels.ts';
 import type { DecisionModelState } from './modals/settings.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
@@ -318,6 +319,8 @@ export type ActiveWorkspaceModal =
       isTouched?: boolean | undefined;
       /** Since when another item stands under the selection, when the person didn't put it there. */
       cameUnderAt?: number | undefined;
+      /** The entry the person just made. It is selected as soon as the list has it. */
+      justMade?: string | undefined;
       /** The selected item is open to be read whole, from this row on. */
       readFrom?: number | undefined;
       statusNotice?: string | undefined;
@@ -391,9 +394,17 @@ export type ActiveWorkspaceModal =
       panels: PluginPanelModalEntry[];
       selectedPanelIndex: number;
       renderedPanel: RenderedPluginPanelData | null;
+      /** Which one that is. */
+      renderedKey?: string | undefined;
+      /** Counts what was asked for: only the last answer is shown. */
+      asked?: number | undefined;
       loading: boolean;
       error?: string | undefined;
       scrollOffset: number;
+      /** Where the last drawing of the panel ended. */
+      reach?: PanelReach | undefined;
+      /** The panel whose next rows are on their way. */
+      isReadingOnIn?: RenderedPluginPanelData | undefined;
       selectedActionIndex: number;
       activeTabId?: string | undefined;
       formEditing: boolean;

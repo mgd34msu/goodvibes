@@ -26,6 +26,7 @@ import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
+import { DeleteWorkflow } from './DeleteWorkflow.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { HooksPanel, RunningHooks } from './HooksPanel.tsx';
@@ -134,6 +135,7 @@ interface CiTargetView {
   readonly failingChecks?: readonly string[];
   readonly retiredAt?: number;
   readonly updatedAt?: number;
+  readonly lastError?: string;
 }
 
 interface CiCheckView {
@@ -590,7 +592,7 @@ export function AutomationView(props: {
                           value={step.placementAffinity}
                           onChange={(e) => updateStep({ placementAffinity: e.target.value as WorkflowDraftStep['placementAffinity'] })}
                         >
-                          <option value="">Runs here, unless a machine is named</option>
+                          <option value="">Runs here unless one is named</option>
                           <option value="prefer-remote">Runs on another machine if it can</option>
                           <option value="require-remote">Runs only on another machine</option>
                           <option value="local">Runs here</option>
@@ -700,26 +702,29 @@ export function AutomationView(props: {
                 <ReadingLine reading={readings['workflows']} what="The workflows" onLoad={() => void loadTab({ isByPerson: true })} />
                 {isRead(readings['workflows']) && workflows.length === 0 && <div className="gv-muted">There are no workflows yet.</div>}
                 {workflows.map((w) => (
-                  <div key={w.id} className="gv-row-between">
-                    <div>
+                  <div key={w.id} className="gv-row-between" data-row={w.id}>
+                    <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                       <strong>{w.name}</strong> <code>({w.id})</code> · {w.steps.length} step{w.steps.length === 1 ? '' : 's'}
                       <ProjectTag projects={state.projects} projectId={w.projectId} otherwise="runs in the project you start it from" />
                     </div>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      disabled={busyAction !== null}
-                      onClick={() => void runGuardedMutation(
-                        (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
-                        async (started) => {
-                          setStartedRuns((n) => n + 1);
-                          onNotify(`Started workflow run ${started.runId}`, 'success');
-                        },
-                        `workflow:${w.id}`,
-                      )}
-                    >
-                      <Play size={12} /> {busyAction === `workflow:${w.id}` ? 'Starting…' : 'Run'}
-                    </button>
+                    <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-accent"
+                        disabled={busyAction !== null}
+                        onClick={() => void runGuardedMutation(
+                          (c) => c.call<{ runId: string; status: string }>('workflows.start', { workflowId: w.id, ...madeHere }),
+                          async (started) => {
+                            setStartedRuns((n) => n + 1);
+                            onNotify(`Started workflow run ${started.runId}`, 'success');
+                          },
+                          `workflow:${w.id}`,
+                        )}
+                      >
+                        <Play size={12} /> {busyAction === `workflow:${w.id}` ? 'Starting…' : 'Run'}
+                      </button>
+                      <DeleteWorkflow client={client} workflow={w} onDeleted={() => loadTab()} onNotify={onNotify} />
+                    </div>
                   </div>
                 ))}
                 <WorkflowRuns
@@ -728,6 +733,7 @@ export function AutomationView(props: {
                   workflows={workflows}
                   fleet={state.fleet}
                   started={startedRuns}
+                  listChanges={state.listChanges?.workflows}
                   onNotify={onNotify}
                 />
               </div>
@@ -1118,6 +1124,7 @@ export function AutomationView(props: {
                       <div className="gv-muted" style={{ fontSize: 11 }}>
                         {t.retiredAt ? `Everything passed, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
                       </div>
+                      {t.lastError && <div style={{ fontSize: 12 }}>The last look failed: {t.lastError}</div>}
                       {ciChecks[t.id] ? (
                         <div className="gv-long-list" style={{ fontSize: 12, gap: 2 }}>
                           {ciChecks[t.id]!.map((check, i) => (

@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { onlySaysWhere, partHasLineBreak, partsNotRead } from '@goodvibes/contracts';
+import { onlySaysWhere, partHasLineBreak, partsNotRead, type KeyPlaces } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
   assertSafeServiceBaseUrl,
@@ -18,12 +18,12 @@ import { buildContainedUrl, notAMailServer, orLost, pinnedEmailHttpsFetch, type 
 
 export type EmailAccountProvider = 'imap-smtp' | 'gmail-oauth' | 'msgraph-oauth';
 
-export interface EmailSecretStorePort {
+export interface EmailSecretStorePort extends KeyPlaces {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
   /** Also of one whose value can't be read from where it is kept. */
   has?(key: string): boolean;
-  set(key: string, value: string): void;
+  set(key: string, value: string, isFor?: string): void;
   delete(key: string): boolean;
 }
 
@@ -50,6 +50,18 @@ export interface EmailAccountCredentials {
   readonly clientId?: string | undefined;
   readonly clientSecret?: string | undefined;
   readonly expiresAt?: number | undefined;
+}
+
+/** The ones that count where an account names none. */
+const USUAL_PORTS = { imap: 993, smtp: 587 } as const;
+
+/**
+ * Where the sign-in of an account is sent. It is stored with it, for the account itself is stored elsewhere: when the
+ * service ends between the two, the new password stands there with the former server, and is not sent to that one.
+ */
+function destinationOf(account: Omit<EmailAccountRecord, 'id' | 'label' | 'emailAddress' | 'createdAt' | 'updatedAt'>): string {
+  const { provider, imapHost, imapPort = USUAL_PORTS.imap, smtpHost, smtpPort = USUAL_PORTS.smtp, tokenEndpoint, tenantId } = account;
+  return JSON.stringify([provider, normalizeMailHost(imapHost), imapPort, normalizeMailHost(smtpHost), smtpPort, tokenEndpoint, tenantId?.trim()]);
 }
 
 const DEFAULT_GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -86,11 +98,8 @@ function normalizeMailHost(raw?: string | null): string | null {
   return clean || null;
 }
 
-/** Where no port is named, it is the usual one. */
-const isOtherPort = (kind: 'imap' | 'smtp', before: number | undefined, now: number | null): boolean => {
-  const usual = kind === 'imap' ? 993 : 587;
-  return (before ?? usual) !== (now ?? usual);
-};
+const isOtherPort = (kind: 'imap' | 'smtp', before: number | undefined, now: number | null): boolean =>
+  (before ?? USUAL_PORTS[kind]) !== (now ?? USUAL_PORTS[kind]);
 
 function validateMailPort(port: number | undefined, label: string): number | null {
   if (port === undefined) return null;
@@ -236,6 +245,7 @@ export class EmailAccountRegistry {
   ) {
     runStatements(this.db, EMAIL_ACCOUNTS_DDL);
     this.db.exec(MAIL_WALKS_DDL);
+    this.secretStore?.noteFor?.(Object.fromEntries(this.listAccounts().map((account) => [`email.account.${account.id}`, destinationOf(account)])));
   }
 
   private mapRow(r: {
@@ -334,6 +344,7 @@ export class EmailAccountRegistry {
     const label = input.label.trim();
     const emailAddress = input.emailAddress.trim();
     const formerKeys = this.secretStore?.get(`email.account.${id}`);
+    const formerPlace = this.secretStore?.savedFor?.(`email.account.${id}`);
     let hasNewKeys = false;
     const savepoint = `sp_reg_email_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     this.db.exec(`SAVEPOINT ${savepoint}`);
@@ -386,7 +397,7 @@ export class EmailAccountRegistry {
       // Persist new credentials INSIDE the SQLite savepoint so any secretStore failure rolls back
       // the SQLite host/endpoint/cursor changes and never retargets old credentials to a new host.
       if (input.credentials) {
-        this.secretStore!.set(`email.account.${id}`, JSON.stringify(input.credentials));
+        this.storeCredentials(id, input.credentials);
         hasNewKeys = true;
       }
       this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
@@ -397,7 +408,7 @@ export class EmailAccountRegistry {
       } catch { /* ignore rollback cleanup error */ }
       try {
         // The account keeps its former server, so the new password must not be sent there.
-        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`email.account.${id}`, formerKeys);
+        if (hasNewKeys && formerKeys !== undefined) this.secretStore!.set(`email.account.${id}`, formerKeys, formerPlace);
         else if (hasNewKeys) this.secretStore!.delete(`email.account.${id}`);
       } catch { /* what went wrong first is told */ }
       throw err;
@@ -519,9 +530,20 @@ export class EmailAccountRegistry {
     return EmailAccountRegistry.UNRESOLVED_SECRET_REF_RE.test(trimmed);
   }
 
+  private storeCredentials(id: string, credentials: EmailAccountCredentials): void {
+    const account = this.getAccount(id);
+    this.secretStore?.set(`email.account.${id}`, JSON.stringify(credentials), account ? destinationOf(account) : undefined);
+  }
+
+  private isForAccount(id: string): boolean {
+    const savedFor = this.secretStore?.savedFor?.(`email.account.${id}`);
+    const account = savedFor === undefined ? undefined : this.getAccount(id);
+    return !account || savedFor === destinationOf(account);
+  }
+
   private readRawCredentials(id: string): EmailAccountCredentials | null {
     const raw = this.secretStore?.get(`email.account.${id}`);
-    if (!raw) return null;
+    if (!raw || !this.isForAccount(id)) return null;
     try {
       return JSON.parse(raw) as EmailAccountCredentials;
     } catch {
@@ -590,6 +612,9 @@ export class EmailAccountRegistry {
       ? (await this.secretStore.getAsync(key)) ?? this.secretStore.get(key)
       : (this.secretStore?.get(key) ?? (this.secretResolverAsync ? await this.secretResolverAsync(key) : undefined));
     if (!raw) return null;
+    if (!this.isForAccount(id)) {
+      throw new SignInOverError(`The sign-in of "${this.getAccount(id)?.label ?? id}" was saved for another server. Connect the account again to enter it.`);
+    }
     try {
       return JSON.parse(raw) as EmailAccountCredentials;
     } catch {
@@ -851,7 +876,7 @@ export class EmailAccountRegistry {
       ...(nextClientSecret !== undefined ? { clientSecret: nextClientSecret } : {}),
       expiresAt: nowMs + expiresInSec * 1000,
     };
-    this.secretStore?.set(`email.account.${accountId}`, JSON.stringify(updated));
+    this.storeCredentials(accountId, updated);
     return updated.accessToken!;
   }
 

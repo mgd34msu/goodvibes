@@ -4,12 +4,16 @@ import { open } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   freeSpaceIn,
+  freeText,
+  isDiskFull,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStrict,
-  removeTreeSync,
   resolveSafePublicDestination,
+  sizeText,
   STUCK_AFTER_MS,
+  whyDiskFull,
+  whyNoRoom,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { RELEASE_PROGRAMS, unpackedSize, unpackedSizeIn, unpackReleaseArchive } from './archive-extract.ts';
@@ -23,7 +27,7 @@ import {
   type BootReceipt,
 } from './boot-rollback.ts';
 import { reasonIn } from './checkout-update.ts';
-import { endInstallation, isUnfinished, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation } from './program-places.ts';
+import { dropInstallation, endInstallation, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation } from './program-places.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { runCommand } from '@goodvibes/driver-core';
 
@@ -130,7 +134,9 @@ export interface DaemonAutoUpdaterOptions {
   /** The free space on the disk of a folder, in bytes. */
   readonly freeSpaceIn?: ((folder: string) => number | undefined) | undefined;
   /** What the first start of the new version will take on that disk besides, in bytes. */
-  readonly firstStartNeeds?: (() => number) | undefined;
+  readonly firstStartNeeds?: ((folder: string) => number) | undefined;
+  /** Where that start writes. It can be on another disk than the programs. */
+  readonly dataDir?: string | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly isIdle: () => boolean;
   readonly describeActiveWork?: (() => readonly string[]) | undefined;
@@ -160,7 +166,6 @@ const ANSWER_WITHIN_MS = 30_000;
 /** A download may take as long as it takes, but it ends when nothing more arrives. */
 const NOTHING_ARRIVED_MS = 60_000;
 
-const megabytes = (bytes: number): string => `${Math.ceil(bytes / 1_000_000)} MB`;
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const sizeOrNone = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
@@ -219,7 +224,8 @@ export class DaemonAutoUpdater {
   private readonly failureQuietWindowMs: number;
   private readonly maxMetadataBytes: number;
   private readonly freeSpaceIn: (folder: string) => number | undefined;
-  private readonly firstStartNeeds: () => number;
+  private readonly firstStartNeeds: (folder: string) => number;
+  private readonly dataDir?: string | undefined;
   private readonly dnsLookupFn?: DnsLookupFn | undefined;
   private readonly isIdle: () => boolean;
   private readonly describeActiveWork?: (() => readonly string[]) | undefined;
@@ -272,6 +278,7 @@ export class DaemonAutoUpdater {
     this.maxMetadataBytes = Math.max(1024, options.maxMetadataBytes ?? DEFAULT_MAX_METADATA_BYTES);
     this.freeSpaceIn = options.freeSpaceIn ?? freeSpaceIn;
     this.firstStartNeeds = options.firstStartNeeds ?? (() => 0);
+    this.dataDir = options.dataDir;
     this.dnsLookupFn = options.dnsLookupFn;
     this.isIdle = options.isIdle;
     this.describeActiveWork = options.describeActiveWork;
@@ -603,11 +610,15 @@ export class DaemonAutoUpdater {
       this.lastAlertedError = undefined;
       this.lastAlertedAt = undefined;
       this.lastError = undefined;
-      this.emitReceipt({
-        at: ts,
-        kind: 'update-recovered',
-        message: `Auto-updater recovered at ${formatReceiptTimestamp(ts)}`,
-      });
+      try {
+        this.emitReceipt({
+          at: ts,
+          kind: 'update-recovered',
+          message: `Auto-updater recovered at ${formatReceiptTimestamp(ts)}`,
+        });
+      } catch (err) {
+        console.warn(`[goodvibes-daemon] That updates work again could not be written down: ${messageOf(err)}`);
+      }
     } else {
       this.lastError = undefined;
     }
@@ -644,10 +655,10 @@ export class DaemonAutoUpdater {
   }
 
   private expectRoom(folder: string, bytes: number, version: string): void {
-    const needed = bytes + this.firstStartNeeds();
+    const needed = bytes + this.firstStartNeeds(folder);
     const free = this.freeSpaceIn(folder);
     if (free === undefined || free >= needed) return;
-    throw new Error(`there is not enough space on the disk: ${version} needs ${megabytes(needed)} in ${folder}, and ${megabytes(free)} are free. ${this.currentVersion} stays`);
+    throw new Error(`there is not enough space on the disk: ${version} needs ${sizeText(needed)} in ${folder}, and ${freeText(free)} are free. ${this.currentVersion} stays`);
   }
 
   /** The room an archive on the server needs to be unpacked. Undefined when the server doesn't give the end of a file by itself. */
@@ -783,7 +794,7 @@ export class DaemonAutoUpdater {
           : await this.mustPutOff()
             ? { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] }
             : undefined;
-        if (outcome) removeTreeSync(workDir);
+        if (outcome) dropInstallation(binDir, work);
         return outcome;
       };
       // Extracting takes the processor from replies that run.
@@ -816,16 +827,25 @@ export class DaemonAutoUpdater {
       const late = await mayNotSwap();
       if (late) return late;
       this.setState('applying');
+      // What is still to be written is little, but without it the new version could not start.
+      for (const folder of [binDir, this.dataDir ?? binDir]) {
+        this.expectRoom(folder, 0, manifest.version);
+        const problem = whyNoRoom(folder);
+        if (problem !== undefined) throw new Error(`${problem}. ${this.currentVersion} stays`);
+      }
       installation = { from: this.currentVersion, to: manifest.version, at: this.now(), work };
       putInPlace(binDir, primaryBinName, installation, this.beforeTargetSwap);
       this.paused = true;
     } catch (err) {
+      // While what it has written still takes up the room it did not find.
+      const needed = (manifest.size ?? 0) + (this.unpacked?.sha256 === manifest.sha256 ? this.unpacked.bytes : 0);
+      const reason = isDiskFull(err) ? `${whyDiskFull(err, binDir, needed || undefined)}. ${this.currentVersion} stays` : messageOf(err);
       // What could not be taken back is for the next start.
-      if (!isUnfinished(binDir, work)) removeTreeSync(workDir);
+      dropInstallation(binDir, work);
       if (this.stopped) {
         return { status: 'disabled' };
       }
-      return this.handleFailure(messageOf(err), manifest.version);
+      return this.handleFailure(reason, manifest.version);
     }
 
     // Post-swap hooks are strictly best-effort: the live binary is already swapped on disk and
@@ -838,11 +858,7 @@ export class DaemonAutoUpdater {
     } catch {
       // Best-effort: never abort restart handover after live swap. The next start writes down what is missing
     }
-    try {
-      this.recordRecoveryIfNeeded();
-    } catch {
-      // Best-effort recovery receipt: never abort restart handover after live swap
-    }
+    this.recordRecoveryIfNeeded();
     this.activeWork = undefined;
 
     // Never tear down the live daemon when no restart handover mechanism is configured — leave the
@@ -919,9 +935,14 @@ export class DaemonAutoUpdater {
     if (!withinQuietWindow) {
       this.lastAlertedError = message;
       this.lastAlertedAt = ts;
-      this.emitReceipt(version === undefined
-        ? { at: ts, kind: 'update-error', message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}` }
-        : updateFailed(version, message, this.currentVersion, ts));
+      try {
+        this.emitReceipt(version === undefined
+          ? { at: ts, kind: 'update-error', message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}` }
+          : updateFailed(version, message, this.currentVersion, ts));
+      } catch (err) {
+        // A full disk, say, which may be why it has failed.
+        console.warn(`[goodvibes-daemon] That the update failed could not be written down: ${messageOf(err)}`);
+      }
       return { status: 'error', error: message, alerted: true };
     }
     return { status: 'error', error: message, alerted: false };

@@ -11,6 +11,7 @@ fn main() {
             "start_local_daemon",
             "get_daemon_boot_diagnostics",
             "restart_local_daemon",
+            "start_without_secrets",
             "list_desktop_hosts",
             "save_desktop_host",
             "remove_desktop_host",

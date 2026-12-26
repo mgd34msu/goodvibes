@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import {
-  addressNotSaved,
   cantBe,
   cantBeRead,
   defineModule,
@@ -8,12 +7,14 @@ import {
   hasLineBreak,
   type ListPage,
   notEncrypted,
-  notEntered,
+  readEntered,
   readListPage,
   RefusedError,
   sayMorePages,
   serviceMoved,
+  signInFor,
   SignInNeededError,
+  usableKey,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -21,10 +22,11 @@ import {
   isCloudMetadataHost,
   isRestrictedHost,
   MAX_LIST_CURSOR_CHARS,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestFromService,
   resolveSafeServiceDestination,
   serviceRefusal,
+  whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -44,20 +46,7 @@ const PROJECT_KEY_RE = /^[A-Z][A-Z0-9_]{0,19}$/;
 const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]{0,19}-\d+$/;
 const TRANSITION_ID_RE = /^[0-9]{1,10}$/;
 const MAX_JIRA_RESPONSE_BYTES = 2 * 1024 * 1024;
-const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
-
-function assertResolvedCredential(raw: string | undefined, envKey: string): string {
-  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new SignInNeededError(hasLineBreak(envKey));
-  }
-  const val = raw?.trim();
-  if (!val) throw new SignInNeededError(notEntered(envKey));
-  if (UNRESOLVED_TOKEN_REF_RE.test(val)) {
-    throw new SignInNeededError(cantBeRead(envKey));
-  }
-  return val;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -94,17 +83,24 @@ export interface JiraTrackerServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly savedFor?: ((key: string) => string | undefined) | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 export class JiraTrackerService {
   /** By the address that was entered. */
-  private readonly ownServers = new Map<string, Promise<boolean>>();
+  private readonly ownServers = new Map<string, boolean>();
 
   constructor(
     private readonly fetchImpl: JiraFetchLike = fetch,
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: JiraTrackerServiceOptions,
   ) {}
+
+  /** The same service for one call, whose requests end with `stop`. Both remember the same servers. */
+  until(stop: AbortSignal | undefined): JiraTrackerService {
+    return stop ? Object.create(this, { options: { value: { ...this.options, stop } } }) : this;
+  }
 
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
     const safeBase = validateJiraBaseUrl(rawBase);
@@ -117,79 +113,42 @@ export class JiraTrackerService {
   }
 
   /** Where Jira is, and what lets GoodVibes in there. */
-  private access(): { readonly rawBase: string; readonly authHeader: string; readonly secrets: readonly string[] } {
-    const vaultHasBase = Boolean(this.options?.hasVaultKey?.('JIRA_BASE_URL'));
-    const vaultHasToken = Boolean(this.options?.hasVaultKey?.('JIRA_API_TOKEN'));
-    const rawBaseVault = this.options?.vaultSecretResolver?.('JIRA_BASE_URL');
-    const rawBaseEnv = this.env['JIRA_BASE_URL'];
-    const rawTokenVault = this.options?.vaultSecretResolver?.('JIRA_API_TOKEN');
-    const rawTokenEnv = this.env['JIRA_API_TOKEN'];
-    if (rawBaseVault !== undefined && /[\r\n\0]/.test(rawBaseVault)) {
-      throw new SignInNeededError(hasLineBreak('JIRA_BASE_URL'));
-    }
-    if (rawTokenVault !== undefined && /[\r\n\0]/.test(rawTokenVault)) {
-      throw new SignInNeededError(hasLineBreak('JIRA_API_TOKEN'));
-    }
-    const vaultBase = rawBaseVault?.trim();
-    const envBase = rawBaseEnv?.trim();
-    const vaultToken = rawTokenVault?.trim();
-    if (vaultHasBase && !vaultBase) {
-      throw new SignInNeededError(cantBeRead('JIRA_BASE_URL'));
-    }
-    if (vaultHasToken && !vaultToken) {
-      throw new SignInNeededError(cantBeRead('JIRA_API_TOKEN'));
-    }
-    const tokenFromVault = Boolean(vaultToken);
-    if (!tokenFromVault && !vaultBase && rawBaseEnv !== undefined && /[\r\n\0]/.test(rawBaseEnv)) {
-      throw new SignInNeededError(hasLineBreak('JIRA_BASE_URL'));
-    }
-    if (!vaultBase && !envBase) throw new SignInNeededError(notEntered('JIRA_BASE_URL'));
-    if (tokenFromVault && !vaultBase && envBase) {
-      throw new SignInNeededError(addressNotSaved('JIRA_API_TOKEN', 'JIRA_BASE_URL'));
-    }
-    const rawBase = tokenFromVault ? rawBaseVault : (vaultBase ? rawBaseVault : rawBaseEnv);
-    if (!rawBase?.trim()) throw new SignInNeededError(notEntered('JIRA_BASE_URL'));
-    const token = assertResolvedCredential(tokenFromVault ? rawTokenVault : rawTokenEnv, 'JIRA_API_TOKEN');
-    const vaultHasEmail = Boolean(this.options?.hasVaultKey?.('JIRA_EMAIL'));
-    const rawEmailVault = this.options?.vaultSecretResolver?.('JIRA_EMAIL');
-    const rawEmailEnv = this.env['JIRA_EMAIL'];
-    if (rawEmailVault !== undefined && /[\r\n\0]/.test(rawEmailVault)) {
-      throw new SignInNeededError(hasLineBreak('JIRA_EMAIL'));
-    }
-    if (vaultHasEmail && !rawEmailVault?.trim()) {
-      throw new SignInNeededError(cantBeRead('JIRA_EMAIL'));
-    }
-    if (!tokenFromVault && !rawEmailVault?.trim() && rawEmailEnv !== undefined && /[\r\n\0]/.test(rawEmailEnv)) {
-      throw new SignInNeededError(hasLineBreak('JIRA_EMAIL'));
-    }
-    const selectedRawEmail = tokenFromVault ? rawEmailVault : (rawEmailVault?.trim() ? rawEmailVault : rawEmailEnv);
-    const email = selectedRawEmail?.trim() ? assertResolvedCredential(selectedRawEmail, 'JIRA_EMAIL') : undefined;
+  private access(): { readonly address: string; readonly authHeader: string; readonly secrets: readonly string[] } {
+    const entered = {
+      env: this.env,
+      saved: this.options?.vaultSecretResolver,
+      isSaved: this.options?.hasVaultKey,
+      savedFor: this.options?.savedFor,
+    };
+    const { token, isSaved, address } = signInFor('JIRA_API_TOKEN', entered);
+    // The one in the environment belongs to the token there.
+    const { value: account } = readEntered('JIRA_EMAIL', isSaved ? { ...entered, env: {} } : entered);
+    const email = account?.trim() ? usableKey(account, 'JIRA_EMAIL') : undefined;
     if (email && email.includes(':')) {
       throw new Error('The email address for Jira can\'t have a colon in it.');
     }
     const basicEncoded = email ? Buffer.from(`${email}:${token}`).toString('base64') : undefined;
     const authHeader = basicEncoded ? `Basic ${basicEncoded}` : `Bearer ${token}`;
-    return { rawBase, authHeader, secrets: basicEncoded ? [token, basicEncoded] : [token] };
+    return { address, authHeader, secrets: basicEncoded ? [token, basicEncoded] : [token] };
   }
 
   /** A Jira on a server of one's own takes other calls than the one at Atlassian, which may have an address of its own too. */
   private async isOwnServer(): Promise<boolean> {
-    const { rawBase } = this.access();
-    const { hostname } = new URL(validateJiraBaseUrl(rawBase));
+    const { address } = this.access();
+    const { hostname } = new URL(validateJiraBaseUrl(address));
     if (hostname.endsWith('.atlassian.net') || hostname === 'api.atlassian.com') return false;
-    const known = this.ownServers.get(rawBase) ?? this.request<unknown>('/rest/api/2/serverInfo')
-      .then((info) => !isRecord(info) || info['deploymentType'] !== 'Cloud');
-    this.ownServers.set(rawBase, known);
-    return known.catch((err: unknown) => {
-      this.ownServers.delete(rawBase);
-      throw err;
-    });
+    const known = this.ownServers.get(address);
+    if (known !== undefined) return known;
+    const info = await this.request<unknown>('/rest/api/2/serverInfo');
+    const isOwn = !isRecord(info) || info['deploymentType'] !== 'Cloud';
+    this.ownServers.set(address, isOwn);
+    return isOwn;
   }
 
-  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
-    const { rawBase, authHeader, secrets } = this.access();
+  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown; readonly onlyReads?: boolean }): Promise<T> {
+    const { address, authHeader, secrets } = this.access();
     try {
-      const dest = await this.resolveDestination(rawBase);
+      const dest = await this.resolveDestination(address);
       if (dest.url.protocol === 'http:') {
         const isPrivateTarget = dest.addresses.length > 0
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
@@ -205,22 +164,14 @@ export class JiraTrackerService {
         'content-type': 'application/json',
         accept: 'application/json',
       };
-      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
-      const signal = AbortSignal.timeout(15_000);
-      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
-            method: init?.method ?? 'GET',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          })
-        : await this.fetchImpl(targetUrl.toString(), {
-            method: init?.method ?? 'GET',
-            redirect: 'error',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          });
+      const resp = await requestFromService('Jira', targetUrl, {
+        method: init?.method ?? 'GET',
+        headers,
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+        addresses: dest.addresses,
+        fetchImpl: this.fetchImpl,
+        stop: this.options?.stop,
+      });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Jira', resp.status));
@@ -233,7 +184,7 @@ export class JiraTrackerService {
       return await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira response') as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), secrets));
+      throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST' && !init.onlyReads), secrets));
     }
   }
 
@@ -254,6 +205,7 @@ export class JiraTrackerService {
       const startAt = Number(cursor);
       const data = await this.request<unknown>(isOwnServer ? '/rest/api/2/search' : '/rest/api/3/search/jql', {
         method: 'POST',
+        onlyReads: true,
         body: {
           jql: input.jql.trim(), maxResults, fields: ['summary', 'status'], ...(isOwnServer ? { startAt } : cursor ? { nextPageToken: cursor } : {}),
         },
@@ -395,9 +347,9 @@ export function createJiraTrackerModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('jira.issues.search', p.sessionId);
-          const { items: issues, nextCursor } = await service.pageOfIssues(p);
+          const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `${iss.key} [${iss.status}] ${iss.summary}`)
@@ -470,7 +422,7 @@ export function createJiraTrackerModule(
             };
           }
           const p = i as { jql: string; maxResults?: number; cursor?: string };
-          const page = await service.pageOfIssues({ ...p, maxResults: p.maxResults ?? 20 });
+          const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, maxResults: p.maxResults ?? 20 });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)') + sayMorePages(page);
           if (effectiveSessionId) {

@@ -176,6 +176,20 @@ export function formatScheduleSpec(schedule: ScheduleRecord, userZone?: string):
   return zone ? `${schedule.cron} [${zone}]` : schedule.cron;
 }
 
+/** The schedule with this id or name. */
+function scheduleCalled(schedules: readonly ScheduleRecord[], asked: string, userZone: string): ScheduleRecord {
+  const wanted = asked.trim();
+  const byId = schedules.find(({ id }) => id === wanted);
+  if (byId) return byId;
+  const [found, ...others] = schedules.filter(({ name }) => name.trim().toLowerCase() === wanted.toLowerCase());
+  if (!found) throw new Error(`There is no schedule "${wanted}".`);
+  if (others.length > 0) {
+    const all = [found, ...others].map((one) => `${one.id} (${one.enabled ? 'on' : 'off'}, ${formatScheduleSpec(one, userZone)})`);
+    throw new Error(`More than one schedule is called "${found.name}". Name it by its id: ${all.join('; ')}.`);
+  }
+  return found;
+}
+
 type CronField =
   | { readonly type: 'any' }
   | { readonly type: 'list'; readonly values: ReadonlySet<number> };
@@ -2012,9 +2026,7 @@ export function createSchedulesModule(
           const zone = userZone();
           const { runsOf, offset = 0 } = i as { runsOf?: string; offset?: number };
           if (runsOf?.trim()) {
-            const wanted = runsOf.trim();
-            const found = list.find(({ id }) => id === wanted) ?? list.find(({ name }) => name.toLowerCase() === wanted.toLowerCase());
-            if (!found) return { output: `There is no schedule "${wanted}".`, isError: true };
+            const found = scheduleCalled(list, runsOf, zone);
             const total = s.countRuns(found.id);
             const runs = s.listRuns(found.id, AGENT_RUNS, offset);
             const last = offset + runs.length;
@@ -2068,6 +2080,45 @@ export function createSchedulesModule(
             output: `Created schedule ${created.id}: ${created.name} (${formatScheduleSpec(created, userZone())})${isOn() ? '' : `. It does not run yet: the user turned schedules and watchers off (${SCHEDULES_AND_WATCHERS.key})`}`,
             detail: created.id,
           };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'schedules_toggle',
+        description: 'Turn a schedule on or off, by its name or id. One that is off stays in the list and does not run.',
+        riskClass: 'admin',
+        inputSchema: z.object({ schedule: z.string().trim().min(1), enabled: z.boolean() }),
+        activityLabel: (i) => {
+          const { schedule = '', enabled } = i as { schedule?: string; enabled?: boolean };
+          return firstChars(`Turning ${enabled ? 'on' : 'off'} schedule: ${schedule}`, 120);
+        },
+        execute: async (i, toolCtx) => {
+          const s = assertActive();
+          if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
+            return { output: 'Non-owner session cannot change owner schedules.', isError: true };
+          }
+          const { schedule, enabled } = i as { schedule: string; enabled: boolean };
+          const found = scheduleCalled(s.list(), schedule, userZone());
+          s.setEnabled(found.id, enabled, currentNow(), userZone());
+          ticker?.reschedule();
+          const stillOff = enabled && !isOn() ? ` It does not run yet: the user turned schedules and watchers off (${SCHEDULES_AND_WATCHERS.key}).` : '';
+          return { output: `The schedule "${found.name}" is ${enabled ? 'on' : 'off'} now.${stillOff}`, detail: found.id };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'schedules_delete',
+        description: 'Delete a schedule, by its name or id, with the history of its runs.',
+        riskClass: 'admin',
+        inputSchema: z.object({ schedule: z.string().trim().min(1) }),
+        activityLabel: (i) => firstChars(`Deleting schedule: ${(i as { schedule?: string }).schedule ?? ''}`, 120),
+        execute: async (i, toolCtx) => {
+          const s = assertActive();
+          if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
+            return { output: 'Non-owner session cannot delete owner schedules.', isError: true };
+          }
+          const found = scheduleCalled(s.list(), (i as { schedule: string }).schedule, userZone());
+          s.delete(found.id);
+          ticker?.reschedule();
+          return { output: `Deleted the schedule "${found.name}".`, detail: found.id };
         },
       });
       ctx.registerRpc({

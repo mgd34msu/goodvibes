@@ -42,6 +42,11 @@ export interface DaemonBootDiagnostics {
   readonly daemonAlive: boolean;
   /** What is waited for while the service does not answer yet. */
   readonly waiting: string | null;
+  /**
+   * When that are the stored passwords and API keys, and it can also start without them: the folder in which it then
+   * keeps the old ones.
+   */
+  readonly setAsideIn?: string | undefined;
 }
 
 export interface LocalDaemonResult extends DaemonBootDiagnostics {
@@ -77,7 +82,18 @@ function normalizeDaemonBootDiagnostics(raw: unknown): DaemonBootDiagnostics | n
     tailLines: Array.isArray(obj['tailLines']) ? obj['tailLines'].filter((l): l is string => typeof l === 'string') : [],
     daemonAlive: obj['daemonAlive'] === true,
     waiting: typeof obj['waiting'] === 'string' ? obj['waiting'] : null,
+    ...(typeof obj['setAsideIn'] === 'string' ? { setAsideIn: obj['setAsideIn'] } : {}),
   };
+}
+
+/** Has the service that waits for the key to the stored passwords and API keys start without them. The answer is what went wrong. */
+export async function startWithoutSecrets(): Promise<string | undefined> {
+  try {
+    await invokeTauri<unknown>('start_without_secrets');
+    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
 }
 
 export async function getDaemonBootDiagnostics(): Promise<DaemonBootDiagnostics | null> {

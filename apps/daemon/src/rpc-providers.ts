@@ -8,12 +8,14 @@ import {
   effortSettingKey,
   isSignInOver,
   joinCommandLine,
+  MAX_PANEL_ROWS_PER_CALL,
   mcpServerSignInLine,
   type DriverId,
   type McpServerKey,
   type McpServerVariable,
   type ModuleContext,
   type PageOfServer,
+  type PanelRowsAnswer,
   type ProgramModels,
   type ProgramSignIn,
   unrefTimer,
@@ -58,11 +60,10 @@ import {
 } from './auth-principals.ts';
 import type { ActiveSubscriptionFlow, DaemonContext, McpConnectConfig, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
-import { shownKey, shownNames, shownVariables } from './mcp-keys.ts';
+import { placeOf, savedValues, shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
   endPendingMcpSignIns,
   findUntrustedMcpSecretRef,
-  parseSaved,
   resolveMcpRecordSecretRefs,
   runWithMcpServerLock,
   sameStringRecord,
@@ -460,8 +461,8 @@ export function registerProviderRpcs(
       };
       const device = askingDevice();
       /** What the user gave a server, as it is saved, or as it runs when it isn't. */
-      const given = (id: string, kind: 'headers' | 'env', running: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> => {
-        return parseSaved(secrets.get(`mcp.${id}.${kind}`)) ?? (running ?? {}) as Record<string, string>;
+      const given = (id: string, kind: 'headers' | 'env', place: string, running: Readonly<Record<string, string | undefined>> | undefined): Record<string, string> => {
+        return savedValues(secrets, id, kind, place).values ?? (running ?? {}) as Record<string, string>;
       };
       /** How a server stands with its sign-in: missing or there, and the one that runs now or has failed. */
       const signInOf = (id: string, state: McpServerConnectionState | undefined) => {
@@ -488,7 +489,7 @@ export function registerProviderRpcs(
         readonly attemptCount: number;
         readonly changedTools?: readonly string[] | undefined;
         readonly needsSignIn?: boolean | undefined;
-        readonly needsKey?: 'missing' | 'refused' | undefined;
+        readonly needsKey?: McpServerConnectionState['needsKey'];
         readonly signedIn?: boolean | undefined;
         readonly signIn?: ProgramSignIn | undefined;
         /** The key of an address; absent when it has none. */
@@ -532,8 +533,9 @@ export function registerProviderRpcs(
         const command = row ? savedCommand(row.command_json) : entry?.client.config.command;
         const project = row ? row.project : entry?.project;
         const transport = row ? row.transport : entry?.client.config.transport ?? (url ? 'http' : 'stdio');
-        const key = url ? shownKey(given(id, 'headers', entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
-        const env = url ? {} : given(id, 'env', entry?.client.config.env);
+        const place = placeOf({ url, command });
+        const key = url ? shownKey(given(id, 'headers', place, entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
+        const env = url ? {} : given(id, 'env', place, entry?.client.config.env);
         const pages = pagesOf(entry?.client.getDiscoveredToolInfos() ?? []);
         servers.push({
           id,
@@ -664,8 +666,8 @@ export function registerProviderRpcs(
       if (connected) return undefined;
       const isAsSaved = saved?.command_json === (spec.command ? JSON.stringify(spec.command) : null)
         && saved.url === (spec.url ?? null)
-        && (!spec.env || sameStringRecord(parseSaved(secrets.get(`mcp.${name}.env`)), spec.env))
-        && (!spec.headers || sameStringRecord(parseSaved(secrets.get(`mcp.${name}.headers`)), spec.headers));
+        && (!spec.env || sameStringRecord(savedValues(secrets, name, 'env', placeOf(spec)).values, spec.env))
+        && (!spec.headers || sameStringRecord(savedValues(secrets, name, 'headers', placeOf(spec)).values, spec.headers));
       if (isAsSaved && daemon.mcpServerStates.get(name)?.isStarting) return undefined;
       return { name, replace: saved?.project === project && saved.cwd === root && saved.expected_digest === null };
     }
@@ -906,18 +908,9 @@ export function registerProviderRpcs(
           if (!url && (!command || command.length === 0)) {
             throw new Error(`Cannot repin MCP server "${p.id}": provide explicit tools or configure/connect the server first`);
           }
-          const savedHeadersRaw = secrets.get(`mcp.${p.id}.headers`);
-          const savedEnvRaw = secrets.get(`mcp.${p.id}.env`);
-          let savedHeaders: Record<string, string> | undefined;
-          let savedEnv: Record<string, string> | undefined;
-          if (savedHeadersRaw) {
-            try { savedHeaders = JSON.parse(savedHeadersRaw) as Record<string, string>; } catch { /* ignore */ }
-          }
-          if (savedEnvRaw) {
-            try { savedEnv = JSON.parse(savedEnvRaw) as Record<string, string>; } catch { /* ignore */ }
-          }
-          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, savedHeaders ?? liveHeaders, 'header');
-          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, savedEnv ?? liveEnv, 'env');
+          const place = placeOf({ url, command });
+          const resolvedHeaders = await resolveMcpRecordSecretRefs(secrets, p.id, savedValues(secrets, p.id, 'headers', place).values ?? liveHeaders, 'header');
+          const resolvedEnv = await resolveMcpRecordSecretRefs(secrets, p.id, savedValues(secrets, p.id, 'env', place).values ?? liveEnv, 'env');
           const storedSignIn = storedMcpSignIn(secrets, () => mcpOAuthSecretKey(p.id));
           const savedOAuthToken = storedSignIn.load() ?? liveClient?.client.config.oauthToken;
           const requireOsContainment = policy.requiresOsContainment();
@@ -1196,7 +1189,23 @@ export function registerProviderRpcs(
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p) => {
       const caller = assertPluginSurfaceCaller('render plugin panels');
-      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24)), caller);
+      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24);
+      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), caller);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.panelRows',
+    riskClass: 'read',
+    description: 'Read more rows of a long table in a plugin panel',
+    inputSchema: z.object({
+      tableId: z.string().min(1).max(64),
+      offset: z.number().int().min(0),
+      limit: z.number().int().min(1).max(MAX_PANEL_ROWS_PER_CALL),
+    }),
+    handler: async ({ tableId, offset, limit }): Promise<PanelRowsAnswer> => {
+      const caller = assertPluginSurfaceCaller('render plugin panels');
+      return cleanRpcOutputForPrincipal({ rows: pluginHost.panelTables.rowsOf(tableId, offset, limit) }, caller);
     },
   });
 

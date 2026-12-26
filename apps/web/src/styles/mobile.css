@@ -138,6 +138,17 @@
     gap: 8px;
   }
 
+  /* The title gives way first, and never the button for the list of chats. What finds no room goes to a second line. */
+  .gv-topbar-group:first-child {
+    flex: 1 1 44px;
+    min-width: 44px;
+  }
+  .gv-topbar-group:last-child {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
   .gv-topbar-secondary {
     display: none;
   }
@@ -167,6 +178,11 @@
   }
   .gv-greeting-title { font-size: var(--text-2xl); line-height: 32px; }
   .gv-message.user { max-width: 88%; }
+}
+
+@media (max-width: 480px) {
+  .gv-topbar-word { display: none; }
+  .gv-settings-pane .gv-row-between:has(> .gv-btn, > .gv-select, > .gv-row-wrap > .gv-btn) { flex-wrap: wrap; }
 }
 
 .gv-composer-wrap {
@@ -255,7 +271,7 @@
     justify-content: center;
   }
 
-  .gv-msg-actions { opacity: 1; }
+  .gv-msg-actions { opacity: 1; flex-wrap: wrap; }
   .gv-session-row.active {
     flex-wrap: wrap;
     padding-right: 0;

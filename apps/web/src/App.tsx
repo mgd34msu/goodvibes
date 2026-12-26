@@ -1353,6 +1353,12 @@ export function App() {
     }
   }, [callWithStepUp, newProjectPath, notify]);
 
+  /** The computers this app knows and can ask. */
+  const machinesOfPool = () => poolEnvironments.flatMap(({ environmentId, label, connected }) => {
+    const machine = clientOfMachine(environmentId);
+    return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
+  });
+
   const handleCommitRename = useCallback(async (sessionId: string): Promise<void> => {
     const reqEpoch = hostEpochRef.current;
     const nextTitle = renameText.trim();
@@ -1766,10 +1772,7 @@ export function App() {
                     initialTab={workInitialTab}
                     focusApprovalId={focusApprovalId}
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-                    usageMachines={poolEnvironments.flatMap(({ environmentId, label, connected }) => {
-                      const machine = clientOfMachine(environmentId);
-                      return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
-                    })}
+                    usageMachines={machinesOfPool()}
                     onOpenConversation={(id, environmentId) => {
                       if (environmentId !== activeEnvId) handleSwitchPoolEnvironment(environmentId);
                       setActiveSessionId(id);
@@ -1824,6 +1827,7 @@ export function App() {
                     activeRouteUrl={clientRef.current?.getActiveRoute()?.httpBaseUrl ?? clientRef.current?.getActiveRoute()?.url}
                     poolEnvironments={poolEnvironments}
                     activeEnvironmentId={activeEnvId}
+                    otherMachines={machinesOfPool().filter(({ id, isReachable }) => isReachable && id !== activeEnvId)}
                     onConnectClusterRoute={handleConnectClusterRoute}
                     onClusterRoutesLoaded={syncClusterRoutesToPool}
                     onSelectEnvironment={handleSwitchPoolEnvironment}

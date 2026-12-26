@@ -53,6 +53,8 @@ const FORBIDDEN_RECURSIVE_TOOLS = new Set(['python_ptc', 'codemode']);
 
 /** How long what the script has started and left running may hold up the end of its output. */
 const LEFT_RUNNING_MS = 250;
+/** For what a script holds back itself. The rest is in the pipe. In the middle of something that Python doesn't interrupt it never comes. */
+const PASSES_ON_WITHIN_MS = 250;
 const ABORTED = 'Python PTC execution aborted.';
 
 // ---------------------------------------------------------------------------
@@ -179,6 +181,8 @@ interface LocalKernelSession {
   printed: LongAnswer;
   /** Written behind what a script printed. */
   readonly printedMark: Buffer;
+  /** While a script runs, until the mark behind it. */
+  allPrinted?: Promise<void> | undefined;
   /** Called at the mark. */
   onAllPrinted?: (() => void) | undefined;
   isStoring: boolean;
@@ -266,13 +270,16 @@ export class PythonPtcKernelManager {
       active.reject(new Error(reason ?? `Python PTC kernel for session "${sessionId}" was torn down.`));
     }
 
+    const { allPrinted } = session;
     session.stopping = stopChildGracefully(session.handle, {
-      // The kernel ends by itself then, also in the middle of a script, and passes on what that has printed.
+      // Between two scripts the kernel ends by itself then. In the middle of one it passes on what that has printed.
       cancel: async () => {
         session.handle.stdin?.end?.();
-        await session.handle.exited;
+        await Promise.race([session.handle.exited, ...(allPrinted ? [allPrinted] : [])]);
       },
-      graceMs: 150,
+      graceMs: allPrinted ? PASSES_ON_WITHIN_MS : 150,
+      // A script that was stopped can have made copies of itself that take no signal.
+      withGroup: true,
       forcedExitMs: 1_500,
     });
     await session.stopping;
@@ -541,6 +548,7 @@ export class PythonPtcKernelManager {
       for (let at = rest.indexOf(mark); at >= 0; at = rest.indexOf(mark)) {
         await store(rest.subarray(0, at));
         session.printed = this.newOutput(session.sessionId);
+        session.allPrinted = undefined;
         session.onAllPrinted?.();
         rest = rest.subarray(at + mark.length);
       }
@@ -763,6 +771,7 @@ export class PythonPtcKernelManager {
     const allPrinted = new Promise<void>((resolve) => {
       session.onAllPrinted = resolve;
     });
+    session.allPrinted = allPrinted;
     const end = await this.runScript(session, input, ctx);
     if (session.alive) await Promise.race([allPrinted, session.handle.exited]);
     if (!session.alive) await this.printedByStopped(session);

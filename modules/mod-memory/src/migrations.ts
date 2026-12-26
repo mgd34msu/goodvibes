@@ -110,6 +110,28 @@ const MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL = `
     WHERE json_valid(provenance_json) AND provenance_json LIKE '%"device:%';
 `;
 
+/**
+ * What the consolidation has already compared by meaning, so that each run goes on where the one before ended: the memories
+ * compared with all those like them, and every pair the decision model has judged. Both count for the text as it was then.
+ */
+const MOD_MEMORY_V6_COMPARED_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_memory_compared (
+    record_id TEXT PRIMARY KEY,
+    revision TEXT NOT NULL,
+    space_id TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_memory_compared_pairs (
+    first_id TEXT NOT NULL,
+    second_id TEXT NOT NULL,
+    first_revision TEXT NOT NULL,
+    second_revision TEXT NOT NULL,
+    PRIMARY KEY (first_id, second_id)
+  );
+  ALTER TABLE mod_memory_consolidation_runs ADD COLUMN compared INTEGER;
+  ALTER TABLE mod_memory_consolidation_runs ADD COLUMN to_compare INTEGER;
+  ALTER TABLE mod_memory_consolidation_runs ADD COLUMN problem TEXT;
+`;
+
 export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -206,6 +228,14 @@ export const MOD_MEMORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL,
     up(db: Database): void {
       runStatements(db, MOD_MEMORY_V4_OWN_DEVICE_WRITERS_SQL);
+    },
+  },
+  {
+    version: 6,
+    name: 'mod_memory_v6_compared',
+    checksumSource: MOD_MEMORY_V6_COMPARED_DDL,
+    up(db: Database): void {
+      runStatements(db, MOD_MEMORY_V6_COMPARED_DDL);
     },
   },
 ];

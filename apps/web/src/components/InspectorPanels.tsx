@@ -1292,6 +1292,7 @@ export function InspectorPanels(props: {
                     <button
                       type="button"
                       className="gv-btn"
+                      style={{ flex: 'none' }}
                       onClick={() => {
                         const targetCwd = cp.repoPath ?? activeCwd;
                         if (targetCwd) {
@@ -1623,6 +1624,7 @@ export function InspectorPanels(props: {
                       invokingActionId={pluginPanels.runningActionId}
                       onInvokeAction={pluginPanels.invoke}
                       onRequestDangerAction={setConfirmPluginAction}
+                      onMoreRows={pluginPanels.loadMoreRows}
                     />
                   </Suspense>
                 )}

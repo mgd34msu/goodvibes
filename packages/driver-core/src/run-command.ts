@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import { lastChars, unrefTimer } from '@goodvibes/contracts';
 import { bytesMoved, processorTime, Progress, spawnContainedProcess, stopChildGracefully, waitsForDisk } from '@goodvibes/sandbox';
 import { resolveSafeProbeCwd } from './env.ts';
+import { watchReceived } from './received-bytes.ts';
 
 /** How long output may still arrive after the command has ended: something it started can hold it open. */
 const LATE_OUTPUT_MS = 1_000;
@@ -20,6 +21,8 @@ export interface CommandOptions {
   readonly silentAfterMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly onLine?: ((line: string) => void) | undefined;
+  /** How much it has received over the network so far, on a system that tells. */
+  readonly onReceived?: ((bytes: number) => void) | undefined;
 }
 
 export interface CommandResult {
@@ -103,6 +106,7 @@ export const runCommand: CommandRunner = async (argv, options) => {
   const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.timeoutMs);
   if (timer) unrefTimer(timer);
   const endWatch = options.stuckAfterMs === undefined ? undefined : watchWork(child.pid, options.stuckAfterMs, () => stop('timeout'));
+  const endCount = options.onReceived && watchReceived(child.pid, options.onReceived);
   const silence = options.silentAfterMs === undefined ? undefined : setTimeout(() => stop('timeout'), options.silentAfterMs);
   if (silence) unrefTimer(silence);
   const listenOn = (): void => { silence?.refresh(); };
@@ -119,6 +123,7 @@ export const runCommand: CommandRunner = async (argv, options) => {
     clearTimeout(timer);
     clearTimeout(silence);
     endWatch?.();
+    endCount?.();
     options.signal?.removeEventListener('abort', cancel);
   }
 };

@@ -11,29 +11,19 @@ export const DEFAULT_WINDOW_LINES = 60;
 export const DEFAULT_WINDOW_OVERLAP_LINES = 10;
 export const MAX_CHUNK_EMBED_CHARS = 8_000;
 
-function splitChunkBodyBounded(
-  header: string,
-  body: string,
-  maxChars = MAX_CHUNK_EMBED_CHARS,
-): string[] {
-  const full = `${header}\n${body}`;
-  if (full.length <= maxChars) return [full];
-  const headerPrefix = `${header}\n`;
-  const avail = Math.max(256, maxChars - headerPrefix.length);
-  const out: string[] = [];
-  let offset = 0;
-  while (offset < body.length) {
-    const remaining = body.slice(offset);
-    let piece = firstChars(remaining, avail);
-    if (piece.length === 0) {
-      piece = remaining.slice(0, 1);
-    }
-    if (piece.trim().length > 0) {
-      out.push(`${headerPrefix}${piece}`);
-    }
-    offset += piece.length;
+/** So much text goes into one piece beside its header. */
+export const roomBeside = (header: string): number => Math.max(256, MAX_CHUNK_EMBED_CHARS - header.length - 1);
+
+/** A text in pieces that are short enough, each with the header before it. */
+export function splitChunkBody(header: string, body: string): readonly Pick<CodeChunkDraft, 'text' | 'embedText'>[] {
+  const room = roomBeside(header);
+  const pieces: Pick<CodeChunkDraft, 'text' | 'embedText'>[] = [];
+  for (let offset = 0; offset < body.length;) {
+    const text = firstChars(body.slice(offset), room);
+    if (text.trim().length > 0) pieces.push({ text, embedText: `${header}\n${text}` });
+    offset += text.length;
   }
-  return out.length > 0 ? out : [firstChars(full, maxChars)];
+  return pieces;
 }
 
 export interface CodeChunkDraft {
@@ -44,6 +34,12 @@ export interface CodeChunkDraft {
   readonly kind: string;
   readonly startLine: number;
   readonly endLine: number;
+  /** Where its lines are in a large file, which is not read as a whole to show them. */
+  readonly startByte?: number | undefined;
+  readonly endByte?: number | undefined;
+  /** What stands in the file. */
+  readonly text: string;
+  /** The same with a header before it, from which its vector is made. */
   readonly embedText: string;
 }
 
@@ -132,9 +128,6 @@ const SYMBOL_CHUNKING = ':2';
 export function chunkedRevision(relPath: string, contentRevision: string): string {
   return SYMBOL_LANGUAGES.has(detectCodeLanguage(relPath)) ? `${contentRevision}${SYMBOL_CHUNKING}` : contentRevision;
 }
-
-/** Whether a stored file was cut up by an earlier version, which left out the code outside functions. */
-export const OLD_CHUNKING_SQL = `kind <> 'window' AND file_revision NOT LIKE '%${SYMBOL_CHUNKING}'`;
 
 interface LineRange {
   readonly startLine: number;
@@ -282,8 +275,8 @@ export async function chunkCodeFile(
   const add = (range: LineRange, kind: string, symbol: string, header: string): void => {
     const slice = lines.slice(range.startLine - 1, range.endLine).join('\n');
     if (slice.trim().length === 0) return;
-    for (const embedText of splitChunkBodyBounded(header, slice)) {
-      chunks.push({ chunkId: `${relPath}#${chunks.length}`, path: relPath, lang, symbol, kind, ...range, embedText });
+    for (const piece of splitChunkBody(header, slice)) {
+      chunks.push({ chunkId: `${relPath}#${chunks.length}`, path: relPath, lang, symbol, kind, ...range, ...piece });
     }
   };
 

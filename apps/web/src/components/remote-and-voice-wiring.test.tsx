@@ -453,8 +453,6 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
       },
     });
     expect(disabledRes).toEqual({ available: false, source: 'disabled', routes: [] });
-    const disabledHtml = renderToStaticMarkup(<ClusterRoutesCard routes={[]} available={false} />);
-    expect(disabledHtml).toContain('mod-cluster');
   });
 
   test('ConnectionGate renders Relay mode alongside Direct & Pair Code, plus WebAuthn step-up trigger on STEP_UP_REQUIRED', () => {

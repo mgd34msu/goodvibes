@@ -108,6 +108,27 @@ async function handleEarlyCliCommandsLazy(input: {
     return { kind: 'exit', exitCode };
   }
 
+  // The service may wait for just that.
+  if (parsed.command === 'secrets' && parsed.subArgs[0] === 'reset') {
+    const [{ resetSecrets }, { confirmDestructiveCliAction }] = await Promise.all([import('../secrets-reset.ts'), import('../subcommands.ts')]);
+    const exitCode = await resetSecrets({
+      dataDir,
+      output: parsed.output,
+      out,
+      errOut,
+      confirm: (prompt) => confirmDestructiveCliAction({
+        yes: parsed.yes,
+        isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        output: parsed.output,
+        stdin: options.stdin,
+        out,
+        errOut,
+        prompt,
+      }),
+    });
+    return { kind: 'exit', exitCode };
+  }
+
   if (parsed.command === 'service' && parsed.subArgs[0]?.toLowerCase() === 'refresh') {
     const { refreshService } = await import('../service-refresh.ts');
     return { kind: 'exit', exitCode: await refreshService(dataDir, (text) => out(`${text}\n`)) };

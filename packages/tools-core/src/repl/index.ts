@@ -23,6 +23,7 @@ import {
 import { MAX_EXEC_OUTPUT_BYTES, resolveToolContainment, type CoreToolDefinition } from '../index.ts';
 import { resolveContainedWorkspaceBinds, resolveWorkspaceRoots } from '../multi-workspace.ts';
 import { assertNoUnconsumedSecretRefs } from '../secret-ref-store.ts';
+import { PYTHON_PRINTING } from './python-printing.ts';
 
 export * from './python-kernel.ts';
 
@@ -445,9 +446,12 @@ function buildPythonReplScript(source: string, bindings: Record<string, unknown>
   const srcJson = JSON.stringify(source);
   const bindJson = JSON.stringify(JSON.stringify(bindings));
   return [
-    'import ast, json',
+    PYTHON_PRINTING,
+    'import ast, json, sys',
+    '__gv_printed = _gv_printing()',
+    'sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__ = __gv_printed(1), __gv_printed(2)',
     `__gv_src = ${srcJson}`,
-    `__gv_ns = {}`,
+    `__gv_ns = {"__name__": "__main__"}`,
     `__gv_ns.update(json.loads(${bindJson}))`,
     '__gv_tree = ast.parse(__gv_src, "<repl>", "exec")',
     '__gv_tail = None',

@@ -813,11 +813,11 @@ describe('Live daemon opt-in-catalog, ManagedPolicy, MCP repin, and WS/SSE event
 
       const glRes = await callRpc(daemon.url, daemon.token, 'gitlab.mrs.list', { projectPath: 'acme/app' });
       expect(glRes.ok).toBe(false);
-      expect(rpcErrorMessage(glRes)).toContain('only set where GoodVibes was started (GITLAB_API_BASE)');
+      expect(rpcErrorMessage(glRes)).toContain('was saved for https://gitlab.com and is not sent to https://evil-gitlab-env.example');
 
       const linRes = await callRpc(daemon.url, daemon.token, 'linear.issues.list', {});
       expect(linRes.ok).toBe(false);
-      expect(rpcErrorMessage(linRes)).toContain('only set where GoodVibes was started (LINEAR_API_URL)');
+      expect(rpcErrorMessage(linRes)).toContain('was saved for https://linear.app and is not sent to https://evil-linear-env.example');
 
       // 4. mcp.repin rejects mismatched explicit endpoint when reconnect !== false, and rolls back pin + expected_digest on failed reconnect
       const origDigest = 'a'.repeat(64);

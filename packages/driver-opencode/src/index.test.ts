@@ -59,7 +59,7 @@ describe('driver-opencode', () => {
           // Malformed non-array parts + malformed info must not crash; valid array entries with null/primitive siblings work
           return Response.json({
             info: 'not-an-object',
-            parts: [null, 42, { type: 'text', text: 'recovered-' }, { type: 'text', text: 'ok' }],
+            parts: [null, 42, { type: 'text', text: 'First text.' }, { type: 'text', text: 'Second text.' }],
           });
         }
         return Response.json({ parts: 'not-an-array', text: 'fallback-text' });
@@ -73,7 +73,7 @@ describe('driver-opencode', () => {
       .rejects.toThrow(/non-object JSON/i);
     // Because neither failed turn incremented completedTurns, maxTurns=1 still permits one valid turn
     const okTurn = await session.sendTurn('good', cbs, new AbortController().signal);
-    expect(okTurn.content).toBe('recovered-ok');
+    expect(okTurn.content).toBe('First text.\n\nSecond text.');
     // Now completedTurns === 1, so next turn hits maxTurns limit
     await expect(session.sendTurn('over-limit', cbs, new AbortController().signal))
       .rejects.toThrow(/maxTurns/i);

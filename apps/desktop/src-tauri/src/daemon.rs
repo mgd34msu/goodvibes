@@ -11,11 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 use crate::discovery::{
-    home_holder, is_daemon_pid_alive, is_daemon_reachable, resolve_daemon_discovery,
+    home_holder, is_daemon_pid_alive, is_daemon_reachable, resolve_daemon_discovery, why_no_room,
     DaemonDiscovery, HomeHolder,
 };
 use crate::emit_webview_app_event;
 use crate::hosts::ensure_safe_state_dir;
+use crate::installed::{daemon_binary_candidates, newest_first};
 
 pub(crate) const DAEMON_BOOT_LOG_MAX_BYTES: u64 = 1024 * 1024;
 const DAEMON_BOOT_LOG_TAIL_LINES: usize = 40;
@@ -52,6 +53,9 @@ pub struct DaemonBootDiagnostics {
     pub daemon_alive: bool,
     /// What is waited for while the daemon does not answer yet.
     pub waiting: Option<String>,
+    /// When that are the stored passwords and API keys and it can also start without them: the
+    /// folder in which it then keeps the old ones.
+    pub set_aside_in: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,131 +69,6 @@ pub struct DaemonRestartResult {
     pub last_error: Option<String>,
     pub tail_lines: Vec<String>,
     pub daemon_alive: bool,
-}
-
-/// Build ordered candidate `(binary_path, needs_daemon_subcommand)` list for local daemon auto-start.
-pub fn daemon_binary_candidates(
-    exe_dir: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> Vec<(PathBuf, bool)> {
-    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = exe_dir {
-        search_dirs.push(dir.to_path_buf());
-    }
-    if let Some(home) = home_dir {
-        search_dirs.push(home.join(".goodvibes").join("v4").join("runtime"));
-        search_dirs.push(home.join(".goodvibes").join("bin"));
-        search_dirs.push(home.join(".local").join("bin"));
-    }
-    let bin_names: &[(&str, bool)] = &[("goodvibes-daemon", false), ("goodvibes", true)];
-
-    for dir in &search_dirs {
-        for &(name, needs_arg) in bin_names {
-            let p = dir.join(name);
-            if p.is_file() {
-                candidates.push((p, needs_arg));
-            }
-        }
-    }
-    for &(name, needs_arg) in bin_names {
-        candidates.push((PathBuf::from(name), needs_arg));
-    }
-    candidates
-}
-
-/// Its three numbers, and whether it was released: `4.5.0-rc.1` comes before `4.5.0`.
-pub type Version = (u64, u64, u64, bool);
-
-/// The version in `goodvibes 4.5.0` and the like.
-pub fn version_in(said: &str) -> Option<Version> {
-    let word = said.split_whitespace().last()?.trim_start_matches('v');
-    let (numbers, is_release) = match word.split_once('-') {
-        Some((numbers, _)) => (numbers, false),
-        None => (word.split('+').next()?, true),
-    };
-    let mut parts = numbers.split('.').map(|part| part.parse::<u64>().ok());
-    Some((parts.next()??, parts.next()??, parts.next()??, is_release))
-}
-
-/// The file behind a candidate, also of one that is only a name on the search path.
-fn file_of(program: &Path) -> Option<PathBuf> {
-    if program.components().count() > 1 {
-        return fs::canonicalize(program).ok();
-    }
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(program))
-        .find(|path| path.is_file())
-        .and_then(|path| fs::canonicalize(path).ok())
-}
-
-/// What the programs in a folder say about their version. Only `goodvibes` is asked: a
-/// `goodvibes-daemon` of 4.4.0 and earlier would start the service instead.
-fn version_in_folder(folder: &Path) -> Option<Version> {
-    let program = folder.join("goodvibes");
-    if !program.is_file() {
-        return None;
-    }
-    // The programs up to 4.4.0 run what a `bunfig.toml` names in the folder they are started in.
-    let said = Command::new(program)
-        .arg("--version")
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    version_in(&String::from_utf8_lossy(&said.stdout))
-}
-
-/// The newest one comes first, since an older version can't read data that a newer one has used.
-/// Where there are several of the same version, their order stays. `own_daemon` came with this app.
-pub fn newest_first(
-    candidates: Vec<(PathBuf, bool)>,
-    own_daemon: Option<&Path>,
-) -> Vec<(PathBuf, bool)> {
-    let own_daemon = own_daemon.and_then(file_of);
-    let mut programs: Vec<(PathBuf, bool, PathBuf)> = Vec::new();
-    for (program, needs_arg) in candidates {
-        if let Some(file) = file_of(&program) {
-            if !programs.iter().any(|(_, _, known)| *known == file) {
-                programs.push((program, needs_arg, file));
-            }
-        }
-    }
-    let folder_of = |file: &Path| file.parent().map(Path::to_path_buf).unwrap_or_default();
-    let mut folders: Vec<PathBuf> = programs
-        .iter()
-        .filter(|(_, _, file)| Some(file) != own_daemon.as_ref())
-        .map(|(_, _, file)| folder_of(file))
-        .collect();
-    folders.sort();
-    folders.dedup();
-    let versions: Vec<(PathBuf, Option<Version>)> = std::thread::scope(|scope| {
-        let asked: Vec<_> = folders
-            .iter()
-            .map(|folder| (folder, scope.spawn(|| version_in_folder(folder))))
-            .collect();
-        asked
-            .into_iter()
-            .map(|(folder, answer)| (folder.clone(), answer.join().ok().flatten()))
-            .collect()
-    });
-    let version_of = |file: &PathBuf| {
-        if Some(file) == own_daemon.as_ref() {
-            return version_in(env!("CARGO_PKG_VERSION"));
-        }
-        let folder = folder_of(file);
-        versions
-            .iter()
-            .find(|(asked, _)| *asked == folder)
-            .and_then(|(_, version)| *version)
-    };
-    programs.sort_by_key(|(_, _, file)| std::cmp::Reverse(version_of(file)));
-    programs
-        .into_iter()
-        .map(|(program, needs_arg, _)| (program, needs_arg))
-        .collect()
 }
 
 fn find_checkout_daemon_entry(start_dir: Option<&Path>) -> Option<PathBuf> {
@@ -385,8 +264,28 @@ pub fn collect_daemon_boot_diagnostics_in(
         last_error,
         tail_lines: read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES),
         daemon_alive,
+        set_aside_in: holder
+            .as_ref()
+            .filter(|h| h.can_start_without_secrets())
+            .map(|_| data_dir.display().to_string()),
         waiting: holder.map(|h| h.describe()),
     }
+}
+
+/// Has the daemon that waits for the key to the stored passwords and API keys put them aside and
+/// start without them. It looks for this file, and does it itself.
+pub fn ask_to_start_without_secrets(data_dir: &Path) -> Result<(), String> {
+    if !home_holder(data_dir).is_some_and(|holder| holder.can_start_without_secrets()) {
+        return Err("GoodVibes does not wait for your stored passwords and API keys any more.".to_string());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(data_dir.join("secrets.start-without"))
+        .map(|_| ())
+        .map_err(|e| format!("GoodVibes could not be told to start without them: {e}"))
 }
 
 /// A daemon that this app has started.
@@ -397,24 +296,38 @@ struct StartedDaemon {
     end: Arc<OnceLock<Option<i32>>>,
 }
 
+/// None when the disk takes no file for it. The daemon starts all the same, and says that it waits for room.
+fn daemon_boot_log(data_dir: &Path) -> Result<Option<fs::File>, String> {
+    match prepare_daemon_boot_log(data_dir) {
+        Ok((_, file)) => Ok(Some(file)),
+        Err(_) if why_no_room(data_dir).is_some() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn spawn_daemon_with_log(
     cmd: &mut Command,
     data_dir: &Path,
     label: &str,
 ) -> Result<StartedDaemon, String> {
-    let (_, mut log_file) = prepare_daemon_boot_log(data_dir)?;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let _ = writeln!(log_file, "[{ts}] Launching local daemon: {label}");
-    let stderr_file = log_file
-        .try_clone()
-        .map_err(|e| format!("Failed cloning daemon boot log handle: {e}"))?;
+    let (stdout, stderr) = match daemon_boot_log(data_dir)? {
+        Some(mut log_file) => {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(log_file, "[{ts}] Launching local daemon: {label}");
+            let stderr_file = log_file
+                .try_clone()
+                .map_err(|e| format!("Failed cloning daemon boot log handle: {e}"))?;
+            (Stdio::from(log_file), Stdio::from(stderr_file))
+        }
+        None => (Stdio::null(), Stdio::null()),
+    };
     let mut child = cmd
         .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(stderr_file))
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .map_err(|e| format!("Failed to spawn {label}: {e}"))?;
     let pid = child.id();
@@ -431,6 +344,8 @@ fn spawn_daemon_with_log(
 }
 
 fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, String> {
+    // What is wrong with the log is no reason to look for another program.
+    daemon_boot_log(data_dir)?;
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -622,6 +537,7 @@ pub(crate) fn ensure_local_daemon_and_notify(
                         pid: s.pid,
                         service: Some("starting".to_string()),
                         why: None,
+                        way_out: None,
                     }
                     .describe(),
                 ),
@@ -697,6 +613,7 @@ pub fn terminate_live_local_daemon_in(
         pid,
         service: Some("ending".to_string()),
         why: None,
+        way_out: None,
     };
     while is_daemon_pid_alive(pid) {
         on_wait(ending.describe());

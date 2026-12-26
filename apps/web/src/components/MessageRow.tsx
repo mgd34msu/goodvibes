@@ -175,8 +175,8 @@ export interface MessageRowProps {
   readonly onRegisterRef: (messageId: string, el: HTMLElement | null) => void;
   readonly onToggleThinking: (messageId: string) => void;
   readonly onToggleTool: (callId: string) => void;
-  readonly onStartEdit: (messageId: string, content: string) => void;
-  readonly onChangeEditingText: (messageId: string, text: string) => void;
+  readonly onStartEdit: (msg: MessageRecord) => void;
+  readonly onChangeEditingText: (msg: MessageRecord, text: string) => void;
   readonly onSaveEdit: (msgIndex: number, newText: string) => void;
   readonly onCancelEdit: (messageId: string) => void;
   readonly onRegenerate: (assistantIndex: number) => void;
@@ -250,7 +250,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
           type="button"
           className="gv-icon-btn"
           title="Edit & resend"
-          onClick={() => onStartEdit(m.id, m.content)}
+          onClick={() => onStartEdit(m)}
         >
           <Pencil size={13} />
         </button>
@@ -396,7 +396,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             rows={3}
             value={editingText}
             readOnly={branchActionBusy}
-            onChange={(e) => onChangeEditingText(m.id, e.target.value)}
+            onChange={(e) => onChangeEditingText(m, e.target.value)}
           />
           <div className="gv-row">
             <button

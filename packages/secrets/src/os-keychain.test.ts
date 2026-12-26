@@ -427,7 +427,7 @@ describe('@goodvibes/secrets OS keychain master-key wrapping', () => {
 
       expect(await read(desktop)).toBe(value);
       expect(existsSync(join(dir, 'secrets.key'))).toBe(false);
-      await expect(read(service)).rejects.toThrow(/currently unavailable\. Start GoodVibes once/);
+      await expect(read(service)).rejects.toThrow(/can't be reached from here\. Start GoodVibes once/);
       expect(await read(desktop)).toBe(value);
       expect(await read(service)).toBe(value);
       expect(await read(desktop)).toBe(value);

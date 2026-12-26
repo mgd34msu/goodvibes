@@ -696,6 +696,8 @@ export interface OpenCodeSseStreamState {
   readonly seenPartLen?: Map<string, number> | undefined;
   /** Set once the stream was not open for a while. */
   gap?: OpenCodeGap;
+  /** The part that the text shown so far ends with. */
+  lastText?: string;
 }
 
 /** The texts and thoughts, by their parts, for which there is no doubt how much of them has been told since a gap. */

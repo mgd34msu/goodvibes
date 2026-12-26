@@ -41,6 +41,15 @@ interface ConsolidationReceipt {
   readonly merged: number;
   readonly archived: number;
   readonly proposalsCreated: number;
+  /** How many the run compared by meaning, and how many are left. Missing without a decision model. */
+  readonly compared?: number;
+  readonly toCompare?: number;
+  readonly problem?: string;
+}
+
+function comparedText({ compared, toCompare, problem }: ConsolidationReceipt): string {
+  if (compared === undefined) return '';
+  return `${toCompare ? `${compared} compared by meaning, ${toCompare} left for the next run` : 'all compared by meaning'}${problem ? ` · ${problem}` : ''}`;
 }
 
 interface ConsolidationPage {
@@ -85,7 +94,8 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
     setIsScanning(true);
     await run((c) => c.call<{ receipt: ConsolidationReceipt; proposals: readonly unknown[] }>('memory.consolidate', {}), async ({ receipt, proposals: made }) => {
       await load();
-      onNotify(`Looked through ${receipt.scanned} memories: ${made.length} for you to decide`, 'success');
+      const compared = comparedText(receipt);
+      onNotify(`Looked through ${receipt.scanned} memories: ${made.length} for you to decide${compared && ` · ${compared}`}`, receipt.problem ? 'error' : 'success');
     });
     setIsScanning(false);
   };
@@ -168,9 +178,10 @@ export function ConsolidationReceipts({ client, isConnected, changes, onChanged,
       ) : (
         <div className="gv-long-list" data-testid="memory-receipts">
           {receipts.items.map((receipt) => (
-            <div key={receipt.id} className="gv-row-between" style={{ fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
+            <div key={receipt.id} className="gv-row-between" style={{ flexWrap: 'wrap', fontSize: 12, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
               <span>
                 <strong>{receipt.scope}</strong> · looked through {receipt.scanned} · merged {receipt.merged} · archived {receipt.archived} · {receipt.proposalsCreated} to decide
+                {receipt.compared !== undefined && ` · ${comparedText(receipt)}`}
               </span>
               <span className="gv-muted">{new Date(receipt.createdAt).toLocaleString()}</span>
             </div>

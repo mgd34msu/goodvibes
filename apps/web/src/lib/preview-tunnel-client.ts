@@ -1,4 +1,5 @@
 import type { ActiveClientTransport, GoodVibesClient } from '@goodvibes/client-runtime';
+import { firstChars } from '@goodvibes/contracts';
 import { getAppBasePath, isLoopbackHostName, parseSafeDaemonUrl } from './desktop-bridge.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { SandboxedHtmlHardeningError, hardenSandboxedSrcDocHtml } from './sandbox-html-csp.ts';
@@ -251,7 +252,7 @@ function messageOf(answer: string): string {
   } catch {
     // Not from the service.
   }
-  return answer.trim().slice(0, 300);
+  return firstChars(answer.trim(), 300);
 }
 
 /**

@@ -1,5 +1,6 @@
 /** Tells the user's devices of a mail they wait for: once, also when several of the user's machines fetch it. */
 import { createHash } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 import type { ArrivedMessage, MessageSharing, MessageTaker } from '@goodvibes/mod-channels';
 import type { EmailAccountRecord, InboundTriageNotice } from '@goodvibes/mod-email';
 import type { DaemonContext } from './daemon-context.ts';
@@ -32,8 +33,8 @@ export class MailNotices implements MessageTaker {
     const mail: ExpectedMail = {
       place: placeOf(this.addresses.get(notice.accountId) ?? notice.accountId),
       id: createHash('sha256').update(notice.messageId ?? `${notice.receivedAt}\0${notice.fromAddr}\0${notice.subject}`).digest('hex').slice(0, 32),
-      sender: notice.fromAddr.slice(0, 1_000),
-      content: notice.subject.slice(0, 100),
+      sender: firstChars(notice.fromAddr, 1_000),
+      content: firstChars(notice.subject, 100),
       notice,
     };
     const sharing = this.getSharing();
@@ -52,7 +53,7 @@ export class MailNotices implements MessageTaker {
   async take(mail: ExpectedMail): Promise<boolean> {
     const isTold = await this.push({
       title: `Expected email arrived: ${mail.content}`,
-      body: `From ${mail.sender}`.slice(0, 180),
+      body: firstChars(`From ${mail.sender}`, 180),
       data: { kind: 'email-triage', ...(mail.notice ? { emailId: mail.notice.emailId, accountId: mail.notice.accountId } : {}) },
       requiredAnyScopes: ['admin'],
     }) > 0;

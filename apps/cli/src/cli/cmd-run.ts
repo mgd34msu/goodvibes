@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
+  firstChars,
   permissionModeToAutonomyLevel,
   type AutonomyLevel,
   type DriverId,
@@ -233,7 +234,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
 
   // Resolve or create session (explicit error on --continue when no prior session exists)
   const effectiveDriverForCreate: DriverId | undefined = parsed.sshTarget ? 'native' : parsed.driver;
-  const title = (resolvedRunPrompt || parsed.prompt)?.slice(0, 48) || 'Terminal session';
+  const title = firstChars(resolvedRunPrompt || parsed.prompt || '', 48) || 'Terminal session';
   let session: SessionRecord;
   const existingSessions = snapshot.sessions;
   if (parsed.resumeSessionId) {

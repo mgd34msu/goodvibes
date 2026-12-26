@@ -1,6 +1,7 @@
 import { createHash, type Hash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir,
   buildSanitizedEnv,
@@ -681,7 +682,7 @@ export async function autoCommitContractWorktree(
       identityEnv['GIT_AUTHOR_EMAIL'] = 'goodvibes@goodvibes.local';
       identityEnv['GIT_COMMITTER_EMAIL'] = 'goodvibes@goodvibes.local';
     }
-    const cleanMsg = commitMessage.trim().replace(/[\r\n\0]+/g, ' ').slice(0, 200) || 'Auto-commit contract attempt changes';
+    const cleanMsg = firstChars(commitMessage.trim().replace(/[\r\n\0]+/g, ' '), 200) || 'Auto-commit contract attempt changes';
     const commitRes = await runHardenedGit(safeWorktreePath, ['commit', '--no-gpg-sign', '-m', cleanMsg], {
       requireOsContainment,
       writableGitDirs: true,

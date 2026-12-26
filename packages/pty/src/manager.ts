@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { type SessionEvent, unrefTimer } from '@goodvibes/contracts';
+import { cutAt, lastChars, type SessionEvent, unrefTimer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeWorkspaceDir,
@@ -27,10 +27,8 @@ import {
   wrapPipeFallbackWithSetsid,
 } from './posix-orphans.ts';
 import {
-  adjustSplitIndexSafeUtf16,
   type EscapeStripState,
   sanitizeTerminalOutput,
-  sliceTailSafeUtf16,
   stripDangerousTerminalEscapesStreaming,
 } from './sanitizer.ts';
 
@@ -488,8 +486,7 @@ export class PtyManager {
     let currentOffset = prevTotalChars;
     let pos = 0;
     while (pos < emittedChunk.length) {
-      const rawEnd = Math.min(pos + MAX_EMIT_CHUNK_CHARS, emittedChunk.length);
-      const end = adjustSplitIndexSafeUtf16(emittedChunk, rawEnd, pos + 1);
+      const end = cutAt(emittedChunk, Math.min(pos + MAX_EMIT_CHUNK_CHARS, emittedChunk.length));
       const slice = emittedChunk.slice(pos, end);
       currentOffset += slice.length;
       this.safeEmitEvent({ type: 'pty.output', ptyId, chunk: slice, offset: currentOffset });
@@ -619,7 +616,7 @@ export class PtyManager {
       const chunk = stripDangerousTerminalEscapesStreaming(escapeState, decoded);
       if (!chunk) return;
       const prevTotal = entry.totalChars;
-      entry.buffer = sliceTailSafeUtf16(entry.buffer + chunk, this.maxBufferChars);
+      entry.buffer = lastChars(entry.buffer + chunk, this.maxBufferChars);
       entry.totalChars += chunk.length;
       this.emitBoundedChunks(ptyId, prevTotal, chunk);
     };

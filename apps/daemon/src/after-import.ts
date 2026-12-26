@@ -2,7 +2,7 @@
  * The first start of a home that came here in a backup. What its sessions had under way or waiting then may have been
  * done where the backup comes from, so none of it goes on by itself: the session says what there was.
  */
-import { MAX_SESSION_NOTE_CHARS } from '@goodvibes/contracts';
+import { cutAt, MAX_SESSION_NOTE_CHARS } from '@goodvibes/contracts';
 import { bringsResult } from '@goodvibes/driver-core';
 import { importedHome, type EventSink, type SessionEngine } from '@goodvibes/kernel';
 import { CUT_OFF_BY_BACKUP_SETTING } from '@goodvibes/secrets';
@@ -15,8 +15,7 @@ const TEXT_CHARS = MAX_SESSION_NOTE_CHARS - 4_096;
 function piecesOf(text: string): string[] {
   const pieces: string[] = [];
   for (let at = 0; at < text.length;) {
-    let end = Math.min(at + TEXT_CHARS, text.length);
-    if (end < text.length && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end -= 1;
+    const end = cutAt(text, Math.min(at + TEXT_CHARS, text.length));
     pieces.push(text.slice(at, end));
     at = end;
   }

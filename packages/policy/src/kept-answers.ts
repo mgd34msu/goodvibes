@@ -6,6 +6,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { shortTitle } from '@goodvibes/contracts';
 import { homedir } from 'node:os';
 import { relative } from 'node:path';
 import { isLongNumber } from '@goodvibes/redaction';
@@ -68,8 +69,7 @@ function matchKeyOf(kind: string, value: unknown): string {
 }
 
 function shorten(words: string): string {
-  const line = words.replace(/\s+/g, ' ').trim();
-  return line.length > MAX_COVERS_CHARS ? `${line.slice(0, MAX_COVERS_CHARS - 1)}…` : line;
+  return shortTitle(words.replace(/\s+/g, ' ').trim(), MAX_COVERS_CHARS);
 }
 
 export function commandsOf(req: PolicyRequest): readonly string[] {

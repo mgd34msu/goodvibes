@@ -1,4 +1,5 @@
 /** Why a channel's service did not take a message, or gave none, in a plain sentence and with the service's own words. */
+import { firstChars } from '@goodvibes/contracts';
 import { NoAnswerError, readBoundedTextStream, wasNeverSent } from '@goodvibes/sandbox';
 
 type Reason = 'token' | 'address' | 'forbidden' | 'tooMany' | 'tooLong' | 'fault';
@@ -89,7 +90,7 @@ function secondsToWait(resp: Response, answer: unknown): number | undefined {
 function sentence(service: string, reason: Reason | undefined, words: string | undefined, status?: number, wait?: number): string {
   const seconds = wait === undefined ? undefined : Math.ceil(wait);
   const next = seconds === undefined ? '' : ` and takes the next one in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}`;
-  const said = words?.replace(/\s+/g, ' ').trim().slice(0, WORDS_CHARS);
+  const said = firstChars(words?.replace(/\s+/g, ' ').trim() ?? '', WORDS_CHARS);
   return `${service} ${reason ? SENTENCES[reason] : 'refused it'}${next}${status === undefined ? '' : ` (HTTP ${status})`}${said ? `: ${said}` : ''}`;
 }
 

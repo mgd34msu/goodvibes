@@ -54,7 +54,6 @@ import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 import {
   isSensitiveWorkspaceFilePath,
   SENSITIVE_RIPGREP_EXCLUDE_GLOBS,
-  sliceUtf16SafeStart,
 } from './sensitive-files.ts';
 import {
   escapesWorkspaceRelative,
@@ -67,7 +66,7 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
+import { diffOutput, diffText, firstChars, unrefTimer } from '@goodvibes/contracts';
 import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
@@ -351,7 +350,7 @@ function shownChange(path: string, before: string, after: string): ToolOutput | 
 const MAX_LABEL_COMMAND_CHARS = 160;
 
 const shortCommand = (command: string): string =>
-  (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${command.slice(0, MAX_LABEL_COMMAND_CHARS - 1)}…`);
+  (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${firstChars(command, MAX_LABEL_COMMAND_CHARS - 1)}…`);
 
 const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
 const MAX_UNDO_PER_SESSION = 50;
@@ -1773,7 +1772,7 @@ export function createBuiltinCoreTools(options?: {
       }
       const maxMatches = input.maxMatches ?? 100;
       const formatLine = (l: string): string =>
-        l.length > MAX_GREP_LINE_CHARS ? `${sliceUtf16SafeStart(l, MAX_GREP_LINE_CHARS)}… [line truncated]` : l;
+        l.length > MAX_GREP_LINE_CHARS ? `${firstChars(l, MAX_GREP_LINE_CHARS)}… [line truncated]` : l;
       const rgPath = env['PATH'] !== undefined ? Bun.which('rg', { PATH: env['PATH'] }) : Bun.which('rg');
       if (rgPath) {
         const linesOfFiles = new Map<string, readonly string[]>();
@@ -1980,7 +1979,7 @@ export function createBuiltinCoreTools(options?: {
       maxResults: z.number().int().min(1).max(15).optional(),
     }),
     describeActivity(input) {
-      return { label: `Searching web: ${input.query.slice(0, 64)}`, detail: input.query };
+      return { label: `Searching web: ${firstChars(input.query, 64)}`, detail: input.query };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'web_search tool input');
@@ -2272,7 +2271,7 @@ export function createBuiltinCoreTools(options?: {
               .map((line, i) => ({ line: line.trim(), num: i + 1 }))
               .filter((l) => SYMBOL_LINE_RE.test(l.line))
               .slice(0, 12)
-              .map((l) => `  L${l.num}: ${l.line.slice(0, 100)}`);
+              .map((l) => `  L${l.num}: ${firstChars(l.line, 100)}`);
             entries.push(syms.length > 0 ? `${rel}\n${syms.join('\n')}` : rel);
             if (entries.length >= maxFiles) return;
           }
@@ -2617,7 +2616,7 @@ export function createBuiltinCoreTools(options?: {
     }),
     describeActivity(input) {
       return {
-        label: `Delegating subagent: ${input.title.slice(0, 64)}`,
+        label: `Delegating subagent: ${firstChars(input.title, 64)}`,
         detail: input.targetNodeId ? `${input.driverId ?? 'native'} @ ${input.targetNodeId}` : (input.driverId ?? 'native'),
       };
     },

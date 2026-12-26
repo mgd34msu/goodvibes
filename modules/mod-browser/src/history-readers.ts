@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { firstChars } from '@goodvibes/contracts';
 import {
   chmodSync,
   closeSync,
@@ -493,7 +494,7 @@ export function readLocalBrowserHistory(
               out.push({
                 url: safe.url,
                 domain: safe.domain,
-                title: (r.title?.trim() || safe.domain).slice(0, MAX_TITLE_CHARS),
+                title: firstChars(r.title?.trim() || safe.domain, MAX_TITLE_CHARS),
                 visitCount: Math.max(1, r.visit_count),
                 lastVisitAt,
                 ...(r.transition !== null ? { transition: decodeChromiumTransition(r.transition) } : {}),
@@ -534,7 +535,7 @@ export function readLocalBrowserHistory(
               out.push({
                 url: safe.url,
                 domain: safe.domain,
-                title: (r.title?.trim() || safe.domain).slice(0, MAX_TITLE_CHARS),
+                title: firstChars(r.title?.trim() || safe.domain, MAX_TITLE_CHARS),
                 visitCount: Math.max(1, r.visit_count),
                 lastVisitAt,
                 source: 'history',
@@ -583,7 +584,7 @@ export function readLocalBrowserHistory(
                   out.push({
                     url: safe.url,
                     domain: safe.domain,
-                    title: (r.title?.trim() || safe.domain).slice(0, MAX_TITLE_CHARS),
+                    title: firstChars(r.title?.trim() || safe.domain, MAX_TITLE_CHARS),
                     visitCount: 1,
                     lastVisitAt: addedAt,
                     source: 'bookmark',
@@ -630,7 +631,7 @@ export function readLocalBrowserHistory(
               out.push({
                 url: safe.url,
                 domain: safe.domain,
-                title: (r.title?.trim() || safe.domain).slice(0, MAX_TITLE_CHARS),
+                title: firstChars(r.title?.trim() || safe.domain, MAX_TITLE_CHARS),
                 visitCount: Math.max(1, r.visit_count),
                 lastVisitAt,
                 source: 'history',
@@ -684,7 +685,7 @@ export function readLocalBrowserHistory(
               out.push({
                 url: safe.url,
                 domain: safe.domain,
-                title: (rec.name?.trim() || safe.domain).slice(0, MAX_TITLE_CHARS),
+                title: firstChars(rec.name?.trim() || safe.domain, MAX_TITLE_CHARS),
                 visitCount: 1,
                 lastVisitAt,
                 source: 'bookmark',

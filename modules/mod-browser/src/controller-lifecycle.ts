@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   isRestrictedHost,
@@ -1266,8 +1266,8 @@ export async function tryOpenViaCdpImpl(
       }
       const pageId = `page_${randomUUID().slice(0, 10)}`;
       const safeUrlStr = host.scrubForPage(safeFinal.toString(), pageId, sessionId);
-      const safeTitle = host.scrubForPage(parsedVal.title || 'Untitled page', pageId, sessionId).slice(0, 200);
-      const safeText = host.scrubForPage(parsedVal.text || '', pageId, sessionId).slice(0, 32 * 1024);
+      const safeTitle = firstChars(host.scrubForPage(parsedVal.title || 'Untitled page', pageId, sessionId), 200);
+      const safeText = firstChars(host.scrubForPage(parsedVal.text || '', pageId, sessionId), 32 * 1024);
       if (sessionId) {
         host.recordBrowserExposure(sessionId, safeFinal.origin, [safeUrlStr, safeTitle, safeText].filter(Boolean).join('\n'));
       }
@@ -1433,8 +1433,8 @@ export async function openPageImpl(
       pageId,
       ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
       url: host.scrubForPage(sanitizedUrl.toString(), pageId, normalizedSessionId),
-      title: host.scrubForPage(title, pageId, normalizedSessionId).slice(0, 200),
-      textExcerpt: host.scrubForPage(text, pageId, normalizedSessionId).slice(0, 32 * 1024),
+      title: firstChars(host.scrubForPage(title, pageId, normalizedSessionId), 200),
+      textExcerpt: firstChars(host.scrubForPage(text, pageId, normalizedSessionId), 32 * 1024),
       backend: 'fetch',
       updatedAt: Date.now(),
     };

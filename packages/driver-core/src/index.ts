@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import type { ApprovalAnswer, ApprovalDetailKind, ApprovalQuestion, ApprovalScope, AttachmentRecord, AutonomyLevel, Cost, DriverId, DriverStatusRecord, OptionValue, PermissionMode, ProgramModel, RiskClass, SignInAnswer, SignInMethod, SignInState, SignInStep, ToolActivitySummary, ToolOutput } from '@goodvibes/contracts';
-import { fileSizeText, HISTORY_AS_TEXT } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, HISTORY_AS_TEXT } from '@goodvibes/contracts';
 import type { TurnInputParty } from '@goodvibes/policy';
 import { IncomingMessage, type RoomFor, type TooLargeMessage } from '@goodvibes/sandbox';
 import type { DriverBackgroundWork } from './background-work.ts';
@@ -1054,7 +1054,7 @@ export function newestWithin<M extends { readonly content: string }>(
     from -= 1;
     const message = messages[from]!;
     if (!message.content.trim()) continue;
-    recent.unshift(message.content.length > left ? { ...message, content: `${message.content.slice(0, left)}…` } : message);
+    recent.unshift(message.content.length > left ? { ...message, content: `${firstChars(message.content, left)}…` } : message);
     left -= message.content.length;
   }
   return { recent, from };
@@ -1097,7 +1097,7 @@ export function normalizeAdditionalWorkspaceRoots(
 export function sanitizeDriverErrorText(raw: unknown, maxChars = MAX_DRIVER_ERROR_CHARS): string {
   const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
   const limit = Math.max(16, maxChars);
-  return str.length <= limit ? str : `${str.slice(0, limit - 3)}...`;
+  return str.length <= limit ? str : `${firstChars(str, limit - 3)}...`;
 }
 
 /** Drain a child stderr/stdout stream quietly (optionally capturing a bounded tail into `ringBuffer`) so OS pipe buffers never deadlock. Cancels the reader immediately when `signal` aborts so inherited pipe FDs never leak locks/closures. */

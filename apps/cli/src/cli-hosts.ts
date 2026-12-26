@@ -13,7 +13,7 @@ import {
 import type { EventEnvelope, ShellSnapshot } from '@goodvibes/contracts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 export const SAFE_HOST_PROFILE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 export const SAFE_HOST_TOKEN_REF_RE = /^(?:vault|env):[A-Za-z0-9._:-]{1,128}$/;
@@ -242,7 +242,7 @@ export function validateSavedHostProfile(raw: {
   const routeTier: RouteKind = mappedTier && VALID_ROUTE_KINDS.has(mappedTier)
     ? (mappedTier as RouteKind)
     : inferRouteKindFromUrl(normalized.wsUrl);
-  const label = sanitizeDisplayText(raw.label ?? '').trim().slice(0, 80) || id;
+  const label = firstChars(sanitizeDisplayText(raw.label ?? '').trim(), 80) || id;
   return {
     id,
     label,

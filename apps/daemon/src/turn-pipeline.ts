@@ -7,6 +7,7 @@ import {
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   effortSettingKey,
+  firstChars,
   getAutonomyLevelSpec,
   permissionModeToAutonomyLevel,
   type AttachmentRecord,
@@ -759,7 +760,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       return [...own?.additionalContext ?? [], ofPlugins?.additionalContext].filter(Boolean).join('\n');
     };
     const told = await run('post-tool', summary);
-    if (status === 'error') await run('on-error', (error ?? summary ?? 'Tool execution error').slice(0, 300));
+    if (status === 'error') await run('on-error', firstChars(error ?? summary ?? 'Tool execution error', 300));
     return told || undefined;
   };
 
@@ -809,7 +810,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           ? await live.hooksEngine.dispatchAsync('pre-turn', 'turn', {
               cwd: hctx.cwd,
               sessionId: hctx.sessionId,
-              summary: hctx.prompt.slice(0, 200),
+              summary: firstChars(hctx.prompt, 200),
               input: { prompt: hctx.prompt },
               eventPath: 'pre:turn:start',
               signal,
@@ -867,7 +868,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         await live.hooksEngine?.dispatchAsync('post-turn', hctx.status, {
           cwd: postCwd,
           sessionId: hctx.sessionId,
-          summary: hctx.content.slice(0, 200),
+          summary: firstChars(hctx.content, 200),
           input: { content: hctx.content },
           eventPath: `post:turn:${hctx.status}`,
           signal,
@@ -877,14 +878,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           cwd: postCwd,
           sessionId: hctx.sessionId,
           status: hctx.status,
-          summary: hctx.content.slice(0, 200),
+          summary: firstChars(hctx.content, 200),
           content: hctx.content,
         }, signal).catch(() => {});
         if (hctx.status === 'failed') {
           await live.hooksEngine?.dispatchAsync('on-error', 'turn', {
             cwd: postCwd,
             sessionId: hctx.sessionId,
-            summary: hctx.content.slice(0, 300),
+            summary: firstChars(hctx.content, 300),
             error: hctx.content,
             eventPath: 'error:turn:failed',
             signal,
@@ -893,7 +894,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             target: 'turn',
             cwd: postCwd,
             sessionId: hctx.sessionId,
-            summary: hctx.content.slice(0, 300),
+            summary: firstChars(hctx.content, 300),
             error: hctx.content,
           }, signal).catch(() => {});
         }
@@ -1328,7 +1329,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           } catch (execErr) {
             const toolEndMs = Date.now();
             const thrownMsg = execErr instanceof Error ? execErr.message : String(execErr);
-            await runHooksAfterTool({ ...called, status: 'error', summary: thrownMsg.slice(0, 300), error: thrownMsg });
+            await runHooksAfterTool({ ...called, status: 'error', summary: firstChars(thrownMsg, 300), error: thrownMsg });
             if (live.observeService) {
               live.observeService.recordSpan({
                 name: `tool.${tool.name}`,
@@ -2515,7 +2516,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               if (!isCurrentTurnActive()) return;
               const wait = delayMs !== undefined && delayMs >= 1_000 ? ` in ${Math.round(delayMs / 1_000)} s` : '';
               const count = attempt === undefined ? '' : ` (${attempt}${maxAttempts === undefined ? '' : ` of ${maxAttempts}`})`;
-              const cause = reason.replace(/\s+/g, ' ').trim().slice(0, 300);
+              const cause = firstChars(reason.replace(/\s+/g, ' ').trim(), 300);
               retryRow = {
                 callId: retryRow?.callId ?? `retry-${ctx.turnId}-${++retryRows}`,
                 toolName: 'retry',
@@ -2540,7 +2541,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // Reported twice.
               if (compactionRow && Boolean(running) === (state === 'running')) return;
               const now = Date.now();
-              const cause = reason?.replace(/\s+/g, ' ').trim().slice(0, 300);
+              const cause = firstChars(reason?.replace(/\s+/g, ' ').trim() ?? '', 300);
               const what = state === 'running' ? 'shortens' : state === 'done' ? 'shortened' : 'could not shorten';
               compactionRow = {
                 callId: running?.callId ?? `compaction-${ctx.turnId}-${++compactionRows}`,
@@ -3142,7 +3143,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       const wfToolEndMs = Date.now();
       const errMsg = execErr instanceof Error ? execErr.message : String(execErr);
       settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: errMsg });
-      await runHooksAfterTool({ ...called, status: 'error', summary: errMsg.slice(0, 300), error: errMsg });
+      await runHooksAfterTool({ ...called, status: 'error', summary: firstChars(errMsg, 300), error: errMsg });
       if (live.observeService) {
         live.observeService.recordSpan({
           name: `tool.${tool.name}`,

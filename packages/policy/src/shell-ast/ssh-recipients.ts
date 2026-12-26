@@ -1,3 +1,4 @@
+import { firstChars } from '@goodvibes/contracts';
 import type { WalkedProgram } from './command-walk.ts';
 import { tokenizeShell } from './tokenizer.ts';
 
@@ -169,7 +170,7 @@ export function inspectEmbeddedSshCommand(
   if (!trimmedRsh) return;
   const tokRes = tokenizeShell(trimmedRsh, 256);
   if (tokRes.truncated) {
-    unread.push(`${outerProgram} ${optLabel} command "${trimmedRsh.slice(0, 64)}" could not be fully parsed`);
+    unread.push(`${outerProgram} ${optLabel} command "${firstChars(trimmedRsh, 64)}" could not be fully parsed`);
   }
   const rshWords = tokRes.tokens
     .filter((t): t is { readonly kind: 'word'; readonly word: WalkedProgram['words'][number] } => t.kind === 'word')
@@ -178,7 +179,7 @@ export function inspectEmbeddedSshCommand(
     tokRes.tokens.some((t) => t.kind !== 'word')
     || rshWords.some((w) => w.built || w.substitutions.length > 0)
   ) {
-    unread.push(`${outerProgram} ${optLabel} command "${trimmedRsh.slice(0, 64)}" contains shell operators or expansions`);
+    unread.push(`${outerProgram} ${optLabel} command "${firstChars(trimmedRsh, 64)}" contains shell operators or expansions`);
   }
   const rshProg = rshWords[0]?.value.split('/').pop()?.toLowerCase() ?? '';
   if (rshProg === 'ssh' || rshProg === 'slogin' || rshProg === 'autossh') {
@@ -206,7 +207,7 @@ export function inspectEmbeddedSshCommand(
       break;
     }
   } else if (rshProg) {
-    unread.push(`${outerProgram} ${optLabel} invokes custom remote transport "${trimmedRsh.slice(0, 64)}"`);
+    unread.push(`${outerProgram} ${optLabel} invokes custom remote transport "${firstChars(trimmedRsh, 64)}"`);
   }
 }
 

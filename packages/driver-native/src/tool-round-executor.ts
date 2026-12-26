@@ -1,4 +1,4 @@
-import { MAX_ATTACHMENT_BASE64_CHARS, type ToolOutput } from '@goodvibes/contracts';
+import { firstChars, lastChars, MAX_ATTACHMENT_BASE64_CHARS, type ToolOutput } from '@goodvibes/contracts';
 import type { DriverMcpCall, DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -21,7 +21,7 @@ function boundTextHeadTail(raw: string, maxChars: number, label: string): string
   const approxOmitted = raw.length - maxChars;
   const marker = `\n...[truncated ~${approxOmitted} chars of ${label}]...\n`;
   if (marker.length >= maxChars) {
-    return raw.slice(0, maxChars);
+    return firstChars(raw, maxChars);
   }
   const budget = maxChars - marker.length;
   const headChars = Math.floor(budget * 0.65);
@@ -29,12 +29,12 @@ function boundTextHeadTail(raw: string, maxChars: number, label: string): string
   const exactOmitted = raw.length - headChars - tailChars;
   const exactMarker = `\n...[truncated ${exactOmitted} chars of ${label}]...\n`;
   if (exactMarker.length <= marker.length) {
-    return `${raw.slice(0, headChars)}${exactMarker}${tailChars > 0 ? raw.slice(raw.length - tailChars) : ''}`;
+    return `${firstChars(raw, headChars)}${exactMarker}${lastChars(raw, tailChars)}`;
   }
   const adjBudget = Math.max(0, maxChars - exactMarker.length);
   const adjHead = Math.floor(adjBudget * 0.65);
   const adjTail = adjBudget - adjHead;
-  return `${raw.slice(0, adjHead)}${exactMarker}${adjTail > 0 ? raw.slice(raw.length - adjTail) : ''}`;
+  return `${firstChars(raw, adjHead)}${exactMarker}${lastChars(raw, adjTail)}`;
 }
 
 function boundHookContexts(contexts: readonly (string | undefined)[]): string | undefined {

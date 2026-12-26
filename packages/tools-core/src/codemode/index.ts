@@ -3,6 +3,7 @@ import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { firstChars, lastChars } from '@goodvibes/contracts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import { endThread, startThread } from '@goodvibes/sandbox';
@@ -125,13 +126,13 @@ function spillOverflowOutput(fullText: string, maxChars: number): { readonly tex
     const headLen = Math.floor(maxChars * 0.75);
     const tailLen = Math.floor(maxChars * 0.15);
     return {
-      text: `${fullText.slice(0, headLen)}\n\n... [${fullText.length - headLen - tailLen} chars truncated] ...\n\n${fullText.slice(fullText.length - tailLen)}`,
+      text: `${firstChars(fullText, headLen)}\n\n... [${fullText.length - headLen - tailLen} chars truncated] ...\n\n${lastChars(fullText, tailLen)}`,
     };
   }
   const headLen = Math.floor(maxChars * 0.75);
   const tailLen = Math.floor(maxChars * 0.15);
   return {
-    text: `${fullText.slice(0, headLen)}\n\n... [${fullText.length - headLen - tailLen} chars omitted; full output saved to ${spillPath}] ...\n\n${fullText.slice(fullText.length - tailLen)}`,
+    text: `${firstChars(fullText, headLen)}\n\n... [${fullText.length - headLen - tailLen} chars omitted; full output saved to ${spillPath}] ...\n\n${lastChars(fullText, tailLen)}`,
     spillPath,
   };
 }
@@ -555,7 +556,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       aspectRatio: z.string().optional(),
     }),
     describeActivity(input) {
-      return { label: `Generating image: ${input.prompt.slice(0, 48)}` };
+      return { label: `Generating image: ${firstChars(input.prompt, 48)}` };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'codemode_generate_images input');
@@ -607,7 +608,7 @@ export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefiniti
       replay_run_id: z.string().optional().describe('Only to replay an earlier run: its run ID (cm_...). Omit for a new run.'),
     }),
     describeActivity(input) {
-      const firstLine = (input.code.trim().split('\n', 1)[0] ?? 'script').slice(0, 60);
+      const firstLine = firstChars(input.code.trim().split('\n', 1)[0] ?? 'script', 60);
       return { label: `Codemode: ${firstLine}` };
     },
     async execute(input, ctx) {

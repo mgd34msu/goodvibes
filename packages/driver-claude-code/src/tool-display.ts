@@ -1,4 +1,4 @@
-import { diffOutput, diffText, type ToolOutput } from '@goodvibes/contracts';
+import { diffOutput, diffText, firstChars, type ToolOutput } from '@goodvibes/contracts';
 import { displayPath } from '@goodvibes/driver-core';
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -13,7 +13,10 @@ export function claudeToolLabel(name: string, input: unknown, cwd: string): stri
   if (!args) return undefined;
   const file = str(args['file_path']) ?? str(args['notebook_path']);
   const path = file && displayPath(file, cwd);
-  const oneLine = (v: unknown, max = 200): string | undefined => str(v)?.replace(/\s+/g, ' ').trim().slice(0, max);
+  const oneLine = (v: unknown, max = 200): string | undefined => {
+    const line = str(v)?.replace(/\s+/g, ' ').trim();
+    return line === undefined ? undefined : firstChars(line, max);
+  };
   const say = (verb: string, arg: string | undefined): string | undefined => arg && `${verb} ${arg}`;
   switch (name) {
     case 'Bash':

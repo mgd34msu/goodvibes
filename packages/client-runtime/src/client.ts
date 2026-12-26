@@ -1,11 +1,12 @@
-import type {
-  DaemonProtocolInfo,
-  EventEnvelope,
-  MessageRecord,
-  ProtocolCompatibilityResult,
-  SessionDetailSnapshot,
-  WsClientFrame,
-  WsServerFrame,
+import {
+  lastChars,
+  type DaemonProtocolInfo,
+  type EventEnvelope,
+  type MessageRecord,
+  type ProtocolCompatibilityResult,
+  type SessionDetailSnapshot,
+  type WsClientFrame,
+  type WsServerFrame,
 } from '@goodvibes/contracts';
 import { SOCKET_FILES_CHARS } from '@goodvibes/contracts/rpc-parts';
 import { isLoopbackRelayHost } from '@goodvibes/relay-protocol';
@@ -355,7 +356,7 @@ export class GoodVibesClient {
     const entry = this.ptyBuffers.get(ptyId);
     if (!entry) return '';
     if (entry.chunks.length > 1 || entry.chars > MAX_PTY_BUFFER_CHARS) {
-      const compacted = entry.chunks.join('').slice(-MAX_PTY_BUFFER_CHARS);
+      const compacted = lastChars(entry.chunks.join(''), MAX_PTY_BUFFER_CHARS);
       entry.chunks = compacted ? [compacted] : [];
       entry.chars = compacted.length;
     }
@@ -380,7 +381,7 @@ export class GoodVibesClient {
     entry.chunks.push(chunk);
     entry.chars += chunk.length;
     if (entry.chunks.length > MAX_PTY_BUFFER_CHUNKS || entry.chars > MAX_PTY_BUFFER_CHARS * 2) {
-      const compacted = entry.chunks.join('').slice(-MAX_PTY_BUFFER_CHARS);
+      const compacted = lastChars(entry.chunks.join(''), MAX_PTY_BUFFER_CHARS);
       entry.chunks = compacted ? [compacted] : [];
       entry.chars = compacted.length;
     }

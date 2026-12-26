@@ -17,6 +17,7 @@ import {
   autonomyLevelToPermissionMode,
   costText,
   DRIVER_IDS,
+  firstChars,
   MISSING_OWN_TURN_NOTE,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
@@ -409,7 +410,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       },
       onFailed: (err) => {
         const reason = stripAllAnsi(err instanceof Error ? err.message : String(err));
-        const start = sanitizeDisplayText(text.length > 80 ? `${text.slice(0, 80)}…` : text);
+        const start = sanitizeDisplayText(text.length > 80 ? `${firstChars(text, 80)}…` : text);
         writeInlineErr(unansweredMessage(activeClient, sessionId, text)
           ? `\nNo answer to "${start}": ${reason}. If it is not in the conversation, send it again.\n`
           : `Error: ${reason}\n`);

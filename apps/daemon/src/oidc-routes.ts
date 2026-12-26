@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
+  firstChars,
   UserWorkspaceRoleSchema,
   type ModuleContext,
   type UserWorkspaceRole,
@@ -257,7 +258,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
     const prevEpoch = currentMap[trimmed]?.epoch ?? 0;
     const nextEpoch = prevEpoch + 1;
     const nowMs = daemon.clockNow();
-    const safeReason = reason ? reason.trim().slice(0, 256) : undefined;
+    const safeReason = reason ? firstChars(reason.trim(), 256) : undefined;
     const updated: Record<string, RevokedUserEntry> = {
       ...currentMap,
       [trimmed]: {

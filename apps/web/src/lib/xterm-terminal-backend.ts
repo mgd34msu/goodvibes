@@ -1,6 +1,7 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
+import { lastChars } from '@goodvibes/contracts';
 import { openExternalUrl } from './desktop-actions.ts';
 import { parseSafeDaemonUrl } from './desktop-bridge.ts';
 import type {
@@ -111,7 +112,7 @@ class XtermTerminalBackend implements TerminalBackend {
       const line = buf.getLine(i);
       if (line) out.push(line.translateToString(true));
     }
-    return out.join('\n').trim().slice(-maxChars);
+    return lastChars(out.join('\n').trim(), maxChars);
   }
 
   dispose(): void {

@@ -5,6 +5,7 @@ import {
   clockTime,
   computerTimeZone,
   defineModule,
+  firstChars,
   formatEveryInterval,
   isScheduleOver,
   momentIn,
@@ -2044,7 +2045,7 @@ export function createSchedulesModule(
         description: 'Create a cron, one-shot (at), or interval (every) schedule. Cron times and a runAt without an offset (2026-05-01T09:00) are in the user\'s time zone; pass an IANA timezone only for another one.',
         riskClass: 'admin',
         inputSchema: createScheduleInputSchema,
-        activityLabel: (i) => `Creating schedule: ${(i as { name?: string }).name ?? ''}`.slice(0, 120),
+        activityLabel: (i) => firstChars(`Creating schedule: ${(i as { name?: string }).name ?? ''}`, 120),
         execute: async (i, toolCtx) => {
           const s = assertActive();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {

@@ -1,5 +1,5 @@
 import { describeLeftAlone, type RestoreAnswer } from '@goodvibes/client-runtime';
-import type { CheckpointRecord } from '@goodvibes/contracts';
+import { firstChars, type CheckpointRecord } from '@goodvibes/contracts';
 import type { SlashCommandContext } from './commands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
@@ -166,7 +166,7 @@ export function formatSessionTreeOutput(res: SessionTreeResponse, fallbackActive
     const roleTag = node.role ? `[${sanitizeDisplayText(node.role)}]` : '';
     const branchTag = node.branchId ? ` (${sanitizeDisplayText(node.branchId)})` : '';
     const snippet = node.content
-      ? ` ${sanitizeDisplayText(node.content.replace(/\s+/g, ' ').trim()).slice(0, 72)}`
+      ? ` ${firstChars(sanitizeDisplayText(node.content.replace(/\s+/g, ' ').trim()), 72)}`
       : '';
     lines.push(`${indent}${marker} ${sanitizeDisplayText(node.id)} ${roleTag}${branchTag}${snippet}`);
     for (const child of children.get(node.id) ?? []) {

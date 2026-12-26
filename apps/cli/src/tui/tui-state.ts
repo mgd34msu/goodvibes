@@ -19,6 +19,7 @@ import {
   costText,
   endedForSignIn,
   MAX_SESSION_NOTE_CHARS,
+  firstChars,
   partsOf,
   partTexts,
   permissionModeToAutonomyLevel,
@@ -821,7 +822,7 @@ export function extractTranscriptActionBlocks(
   for (const blk of replies) {
     if (!blk.source.trim()) continue;
     seq += 1;
-    const firstLine = blk.source.trim().split('\n', 1)[0]?.replace(/\s+/g, ' ').slice(0, 60) || `Reply #${seq}`;
+    const firstLine = firstChars((blk.source.trim().split('\n', 1)[0] ?? '').replace(/\s+/g, ' '), 60) || `Reply #${seq}`;
     out.push({ id: `prose:${seq}`, kind: 'prose', label: `Assistant reply #${seq}: ${firstLine}`, ext: 'md', content: blk.source });
     const fenceRe = /```([A-Za-z0-9_+-]*)\n([\s\S]*?)```/g;
     let m: RegExpExecArray | null;
@@ -831,7 +832,7 @@ export function extractTranscriptActionBlocks(
       const lang = (m[1] || 'txt').toLowerCase();
       const body = m[2] ?? '';
       if (!body.trim()) continue;
-      const preview = body.trim().split('\n', 1)[0]?.slice(0, 48) || lang;
+      const preview = firstChars(body.trim().split('\n', 1)[0] ?? '', 48) || lang;
       out.push({
         id: `code:${seq}:${codeSeq}`,
         kind: 'code',
@@ -1437,7 +1438,7 @@ function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree =
   } else {
     const text = [...partTexts(parts, m.content).values()].join('\n\n');
     if (!isOver) {
-      streamReply(s, m.id, text.slice(0, MAX_STREAMED_CHARS));
+      streamReply(s, m.id, firstChars(text, MAX_STREAMED_CHARS));
     } else if (shown?.kind !== 'markdown' || shown.source !== text) {
       if (s.streamedReplyId === m.id) stopStream(s);
       if (text.trim()) putBlock(s, { kind: 'markdown', source: text, renderedCount: 0, replyId: m.id }, isIts);

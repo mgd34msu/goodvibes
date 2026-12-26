@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, ReasoningEffortSchema, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -1112,7 +1112,7 @@ export class NativeAgentDriver implements AgentDriver {
               if (judgeReadiness) {
                 const readiness = await this.evaluateModelReadiness({
                   candidateModel: buildReadinessCandidate(cand),
-                  taskSummary: prompt.slice(0, 600),
+                  taskSummary: firstChars(prompt, 600),
                   signal: localAbort.signal,
                 });
                 if (!readiness.capable) {
@@ -2241,7 +2241,7 @@ export class NativeAgentDriver implements AgentDriver {
                 && !localAbort.signal.aborted
               ) {
                 try {
-                  const promptForReview = prompt.slice(0, 4_000);
+                  const promptForReview = firstChars(prompt, 4_000);
                   let checkNeeded = toolsExecutedThisTurn;
                   if (!checkNeeded) {
                     const app = await completionApplicabilityBattery.run(
@@ -2260,7 +2260,7 @@ export class NativeAgentDriver implements AgentDriver {
                       .map((m) => ({
                         role: m.role,
                         ...(m.toolName ? { toolName: m.toolName } : {}),
-                        content: m.content.slice(0, 600),
+                        content: firstChars(m.content, 600),
                       }));
                     const review = await responseCompletionBattery.run(
                       judgmentPort,
@@ -2268,7 +2268,7 @@ export class NativeAgentDriver implements AgentDriver {
                         request: promptForReview,
                         transcript: recentTranscript,
                         tools: tools.map((t) => t.name),
-                        response: res.text.slice(0, 8_000),
+                        response: firstChars(res.text, 8_000),
                       },
                       { signal: localAbort.signal },
                     );

@@ -4,6 +4,7 @@
  * session that had the message.
  */
 import {
+  firstChars,
   ownTurnName,
   type ApprovalAnswer,
   type ApprovalQuestion,
@@ -97,7 +98,7 @@ const record = (value: unknown): Fields =>
 const words = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() ? value.trim() : undefined;
 
-const shown = (value: string): string => value.slice(0, MAX_DETAIL_CHARS);
+const shown = (value: string): string => firstChars(value, MAX_DETAIL_CHARS);
 
 /** What the user's side does with a report must not end the reply. */
 function isolated(report: () => void): void {
@@ -1600,7 +1601,7 @@ export function callResult(name: string, input: Fields, content: unknown, metada
 
 export function errorText(error: unknown): string {
   const { message, type } = record(error);
-  return (words(message) ?? words(type) ?? 'no reason given').slice(0, 300);
+  return firstChars(words(message) ?? words(type) ?? 'no reason given', 300);
 }
 
 /** What a call is about, in the words of its input. */

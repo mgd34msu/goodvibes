@@ -1,6 +1,7 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import { readWholeList, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { countOf, isRead, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
@@ -205,15 +206,16 @@ export function LibraryView(props: {
 
   const runGuardedMutation = async <T = unknown>(
     fn: (reqClient: GoodVibesClient) => Promise<T>,
-    onSuccess?: (result: T) => void | Promise<void>,
+    onSuccess?: (result: T, emptied: Emptied) => void | Promise<void>,
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient) return;
     const reqHostGen = hostGenRef.current;
+    const emptied = emptiedSince();
     try {
       const res = await fn(reqClient);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      if (onSuccess) await onSuccess(res);
+      if (onSuccess) await onSuccess(res, emptied);
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
@@ -385,9 +387,9 @@ export function LibraryView(props: {
                   disabled={!memTitle.trim() || !memContent.trim()}
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('memory.save', { title: memTitle.trim(), content: memContent.trim() }),
-                    async () => {
-                      setMemTitle('');
-                      setMemContent('');
+                    async (_, emptied) => {
+                      setMemTitle(emptied(memTitle));
+                      setMemContent(emptied(memContent));
                       await loadActive();
                       onNotify('Saved memory', 'success');
                     },
@@ -434,10 +436,10 @@ export function LibraryView(props: {
                   disabled={!nodeTitle.trim() || !nodeBody.trim()}
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('knowledge.upsertNode', { title: nodeTitle.trim(), body: nodeBody.trim() }),
-                    async () => {
-                      setNodeTitle('');
-                      setNodeBody('');
-                      nodeList.setQuery('');
+                    async (_, emptied) => {
+                      setNodeTitle(emptied(nodeTitle));
+                      setNodeBody(emptied(nodeBody));
+                      nodeList.setQuery(emptied(nodeList.query));
                       setKnowledgeNonce((n) => n + 1);
                       await loadActive();
                       onNotify('Saved the entry', 'success');
@@ -738,9 +740,9 @@ export function LibraryView(props: {
                   disabled={!tplName.trim() || !tplBody.trim()}
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('templates.save', { name: tplName.trim(), body: tplBody.trim() }),
-                    async () => {
-                      setTplName('');
-                      setTplBody('');
+                    async (_, emptied) => {
+                      setTplName(emptied(tplName));
+                      setTplBody(emptied(tplBody));
                       await loadActive();
                       onNotify('Saved template', 'success');
                     },
@@ -819,10 +821,10 @@ export function LibraryView(props: {
                   disabled={!bmTitle.trim() || !bmUrl.trim()}
                   onClick={() => void runGuardedMutation(
                     (c) => c.call('bookmarks.save', { title: bmTitle.trim(), url: bmUrl.trim() }),
-                    async () => {
-                      setBmTitle('');
-                      setBmUrl('');
-                      bookmarkList.setQuery('');
+                    async (_, emptied) => {
+                      setBmTitle(emptied(bmTitle));
+                      setBmUrl(emptied(bmUrl));
+                      bookmarkList.setQuery(emptied(bookmarkList.query));
                       await loadActive();
                       onNotify('Added bookmark', 'success');
                     },

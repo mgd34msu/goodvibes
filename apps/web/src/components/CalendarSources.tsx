@@ -6,6 +6,7 @@ import {
   syncCalendar, syncedText, syncFeed, type CalendarAccount, type CalendarAccountDraft, type CalendarFeed, type Calendars, type CalendarSyncState,
   type CalendarWithoutAccount, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { countOf } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -75,8 +76,10 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
     void run((c) => syncCalendar(c, calendar), (events) => done(syncedText(label, events)));
   };
   const importFile = (text: string): void => {
+    const emptied = emptiedSince();
     void run((c) => importIcs(c, text.trim(), calendarId.trim() || undefined), (events) => {
-      setTyped({ file: '', calendarId: '' });
+      const now = typedRef.current;
+      setTyped({ file: emptied(text)(now.file), calendarId: emptied(calendarId)(now.calendarId) });
       done(syncedText('the file', events));
     });
   };
@@ -137,7 +140,7 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
         className="gv-btn"
         disabled={accountProblem !== undefined}
         onClick={() => void run((c) => connectCalendar(c, account), () => {
-          setAccount(EMPTY_CALENDAR_ACCOUNT);
+          if (typedRef.current.account === account) setAccount(EMPTY_CALENDAR_ACCOUNT);
           done(`Connected ${account.label.trim()}`);
         })}
       >
@@ -191,7 +194,7 @@ export function CalendarSources({ client, accounts, withoutAccount, feeds, unsav
         onClick={() => {
           setIsAddingFeed(true);
           void run((c) => c.call('calendar.subscriptions.add', { label: feed.label.trim(), url: feed.url.trim() }), () => {
-            setFeed(NOTHING_TYPED.feed);
+            if (typedRef.current.feed === feed) setFeed(NOTHING_TYPED.feed);
             done(`Following ${feed.label.trim()}`);
           }).finally(() => setIsAddingFeed(false));
         }}

@@ -30,9 +30,13 @@ function splitPathForWalk(rawAbs: string): { readonly root: string; readonly seg
   return { root: '/', segments: rest.split('/').filter(Boolean) };
 }
 
+/** With the code the system itself gives for it. */
+export const tooManyLinks = (path: string): Error =>
+  Object.assign(new Error(`Too many symlink hops while resolving "${path}"`), { code: 'ELOOP' });
+
 export function resolveRealOrParent(p: string, hops = 0): string {
   if (hops > 32) {
-    throw new Error(`Too many symlink hops while resolving "${p}"`);
+    throw tooManyLinks(p);
   }
   // Prepare raw absolute path WITHOUT lexically collapsing `..` before OS symlink resolution.
   let rawAbs: string;
@@ -92,7 +96,7 @@ export function resolveRealOrParent(p: string, hops = 0): string {
     if (st && st.isSymbolicLink()) {
       hopCount += 1;
       if (hopCount > 32) {
-        throw new Error(`Too many symlink hops while resolving "${p}"`);
+        throw tooManyLinks(p);
       }
       const linkTarget = readlinkSync(nextCandidate);
       const tail = remaining.slice(head);

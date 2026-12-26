@@ -1,8 +1,7 @@
 /** Hands the MCP servers of GoodVibes to an OpenCode server, and takes them away again. */
-import type { DriverMcpServerSpec } from '@goodvibes/driver-core';
+import { watchReply, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { isOpenCodeV2Before } from './given-server.ts';
-import { watchReply } from './reply-watch.ts';
 import {
   discardBody,
   encodeSafePathSegment,

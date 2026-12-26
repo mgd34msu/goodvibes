@@ -96,7 +96,7 @@ export class Updates {
       const { checkout, updater, version } = this.host;
       if (checkout) {
         this.expectAllowed();
-        const { installed, newest, isNewer } = await checkout.look();
+        const { installed, newest, isNewer } = await checkout.look(this.host.ended);
         this.installedLabel = installed.label;
         this.know(newest.label, isNewer);
       } else {
@@ -211,7 +211,7 @@ export class Updates {
 
   private async updateCheckout(checkout: CheckoutUpdate): Promise<string | undefined> {
     this.expectAllowed();
-    const { installed, newest, isNewer } = await checkout.look();
+    const { installed, newest, isNewer } = await checkout.look(this.host.ended);
     this.installedLabel = installed.label;
     this.know(newest.label, isNewer);
     if (!isNewer) return `${installed.label} is the newest version.`;

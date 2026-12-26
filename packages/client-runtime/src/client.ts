@@ -86,14 +86,14 @@ import {
   areRoutesEquivalent,
   buildRelativeSsePath,
   detachRelayTunnel,
-  encodeOutboundWsFrames,
+  PendingChunkStream,
+  SocketSender,
   type ActiveClientTransport,
   type ClientAccess,
   type ClientTransportContext,
   type EventListener,
   type GoodVibesClientOptions,
   type GoodVibesResumeOptions,
-  type PendingChunkStream,
   type PendingRpc,
   type StateListener,
 } from './ws-framing.ts';
@@ -126,7 +126,8 @@ export class GoodVibesClient {
   private readonly eventListeners = new Set<EventListener>();
   private readonly pendingRpc = new Map<string, PendingRpc>();
   private readonly pendingPongWaiters = new Set<(alive: boolean) => void>();
-  private readonly chunkState: PendingChunkStream = { id: undefined, parts: [], chars: 0 };
+  private readonly chunkState = new PendingChunkStream();
+  private sender: SocketSender | undefined;
   private readonly environmentId: string;
   private authToken: string | undefined;
   private boundEndpointKeys: ReadonlySet<string> | null = null;
@@ -941,9 +942,15 @@ export class GoodVibesClient {
     if (!ws || ws.readyState !== WS_READY_STATE_OPEN) {
       throw new NotReachedError();
     }
-    for (const part of encodeOutboundWsFrames(JSON.stringify(frame))) {
-      ws.send(part);
+    if (this.sender?.ws !== ws) {
+      this.sender = new SocketSender(ws, (unsent, err) => {
+        if (unsent.kind !== 'rpc.request') return;
+        const call = this.pendingRpc.get(unsent.requestId);
+        this.pendingRpc.delete(unsent.requestId);
+        call?.reject(err instanceof Error ? err : new Error(String(err)));
+      });
     }
+    this.sender.send(frame);
   }
 
   async call<TResult = unknown>(

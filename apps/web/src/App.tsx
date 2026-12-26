@@ -1,5 +1,5 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
 import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
@@ -26,6 +26,7 @@ import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
+import { putInBox } from './lib/drafts.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
@@ -360,6 +361,8 @@ export function App() {
   const [confirmYoloPending, setConfirmYoloPending] = useState<null | 'autonomy' | 'permission-mode'>(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
+  const renameTextRef = useRef(renameText);
+  renameTextRef.current = renameText;
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [pluginPromptQueue, setPluginPromptQueue] = useState<readonly PluginPromptItem[]>([]);
   const [workspaceTrustPrompt, setWorkspaceTrustPrompt] = useState<{
@@ -954,7 +957,7 @@ export function App() {
         setFreshSessionId((prev) => (prev === targetSid ? undefined : prev));
       }).catch((err) => {
         if (hostEpochRef.current !== reqEpoch) return;
-        if (/not found|unknown session|does not exist/i.test(errMsg(err))) {
+        if (isRefused(err, 'SESSION_NOT_FOUND')) {
           setActiveSessionId((prev) => (prev === targetSid ? undefined : prev));
         } else if (!cancelled) {
           setChatLoadError(errMsg(err));
@@ -1092,6 +1095,25 @@ export function App() {
       return undefined;
     }
   }, [activeSessionId, callWithStepUp, newProjectPath, notify, defaultDriver, deletedAtCursorBySession, projects, sessions]);
+
+  /** Sends to the chat what was written on another page. When that fails, it stands in the message box. */
+  const sendToChat = async (text: string): Promise<void> => {
+    const client = clientRef.current;
+    const reqEpoch = hostEpochRef.current;
+    navigate('chat');
+    const sid = await ensureSession();
+    let failure: string | undefined;
+    try {
+      if (hostEpochRef.current !== reqEpoch) return;
+      if (sid) {
+        await callWithStepUp('turn.send', { sessionId: sid, content: text }, { idempotencyKey: newIdempotencyKey() });
+        return;
+      }
+    } catch (err) {
+      if (!isStepUpCancelledError(err)) failure = errMsg(err);
+    }
+    putInBox(sid, activeEnvId, client?.getState().serviceId, { text, failure });
+  };
 
   const handleNewChat = useCallback(async (): Promise<void> => {
     const client = clientRef.current;
@@ -1321,7 +1343,7 @@ export function App() {
         path: newProjectPath.trim(),
       });
       if (hostEpochRef.current !== reqEpoch) return;
-      setNewProjectPath('');
+      setNewProjectPath((now) => (now === newProjectPath ? '' : now));
       notify('The project was added.', 'success');
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
@@ -1336,11 +1358,13 @@ export function App() {
     try {
       await callWithStepUp('session.update', { sessionId, title: nextTitle });
     } catch (err) {
-      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
-        notify(errMsg(err), 'error');
-      }
+      if (hostEpochRef.current !== reqEpoch) return;
+      if (!isStepUpCancelledError(err)) notify(errMsg(err), 'error');
+      // The new title is still typed there. The field takes the focus, so it stays closed while something else is being written.
+      if (!isEditableKeyTarget(document.activeElement)) setRenamingSessionId((now) => now ?? sessionId);
+      return;
     }
-    if (hostEpochRef.current === reqEpoch) {
+    if (hostEpochRef.current === reqEpoch && renameTextRef.current === renameText) {
       setRenamingSessionId((prev) => (prev === sessionId ? null : prev));
     }
   }, [callWithStepUp, notify, renameText]);
@@ -1766,17 +1790,7 @@ export function App() {
                     state={state}
                     activeCwd={activeCwd}
                     onNotify={notify}
-                    onInsertPrompt={(text) => {
-                      const reqEpoch = hostEpochRef.current;
-                      navigate('chat');
-                      void ensureSession().then((sid) => {
-                        if (sid && hostEpochRef.current === reqEpoch) {
-                          void callWithStepUp('turn.send', { sessionId: sid, content: text }, { idempotencyKey: newIdempotencyKey() }).catch((err) => {
-                            if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-                          });
-                        }
-                      });
-                    }}
+                    onInsertPrompt={(text) => void sendToChat(text)}
                   />
                 )}
               </ClientStateBridge>
@@ -1861,17 +1875,7 @@ export function App() {
                   trustChanges={workspaceTrustChanges}
                   onTrustFolder={trustFolder}
                   onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-                  onSendToChat={(text) => {
-                    const reqEpoch = hostEpochRef.current;
-                    navigate('chat');
-                    void ensureSession().then((sid) => {
-                      if (sid && hostEpochRef.current === reqEpoch) {
-                        void callWithStepUp('turn.send', { sessionId: sid, content: text }, { idempotencyKey: newIdempotencyKey() }).catch((err) => {
-                          if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
-                        });
-                      }
-                    });
-                  }}
+                  onSendToChat={(text) => void sendToChat(text)}
                 />
               )}
             </ClientStateBridge>

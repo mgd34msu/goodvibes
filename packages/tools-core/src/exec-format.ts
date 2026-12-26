@@ -3,6 +3,7 @@
  * `stdout_dropped_lines` / `stderr_dropped_lines` and non-silent omission/overflow markers,
  * lifted from `main@0793f5bee:platform/tools/exec/result-format.ts`.
  */
+import type { WholeOutput } from '@goodvibes/sandbox';
 
 export type ExecVerbosity = 'count_only' | 'minimal' | 'standard' | 'verbose';
 
@@ -57,8 +58,9 @@ export interface RawExecCommandResult extends ExecSandboxFields, ExecNoticeField
   readonly success: boolean;
   readonly stdout: string;
   readonly stderr: string;
-  readonly stdout_truncated?: boolean | undefined;
-  readonly stderr_truncated?: boolean | undefined;
+  /** Set when only the beginning and the end are in `stdout` or `stderr`. */
+  readonly stdout_whole?: WholeOutput | undefined;
+  readonly stderr_whole?: WholeOutput | undefined;
   readonly duration_ms?: number | undefined;
   readonly cwd?: string | undefined;
   readonly env?: Readonly<Record<string, string>> | undefined;
@@ -80,30 +82,26 @@ export interface ShapedStream {
 /**
  * Shape a single `stdout` or `stderr` stream to `keptLines`, stripping a single trailing `\n`
  * so it is not double-counted as a blank line, and appending explicit non-silent markers
- * whenever lines are omitted or truncated at the output size limit.
+ * whenever lines are omitted. Of a long output, the text has only the beginning and the end: `whole` is the rest of it.
  */
 export function shapeStream(
   text: string,
   stream: 'stdout' | 'stderr',
   keptLines: number | null,
-  overflowTruncated = false,
+  whole?: WholeOutput | undefined,
 ): ShapedStream {
   const body = text.endsWith('\n') ? text.slice(0, -1) : text;
   const lines = body === '' ? [] : body.split('\n');
   const kept = keptLines === null ? lines : lines.slice(0, keptLines);
-  const droppedLines = lines.length - kept.length;
+  const droppedLines = keptLines === null ? 0 : (whole?.lines ?? lines.length) - kept.length;
 
   const outLines = [...kept];
   if (droppedLines > 0) {
     const plural = droppedLines === 1 ? '' : 's';
-    if (kept.length === 0) {
-      outLines.push(`[${droppedLines} ${stream} line${plural} omitted, raise verbosity or add a filter]`);
-    } else {
-      outLines.push(`[+${droppedLines} more ${stream} line${plural}, raise verbosity or add a filter]`);
-    }
-  }
-  if (overflowTruncated) {
-    outLines.push(`[${stream} was cut at the output size limit and is incomplete, narrow the command or read the overflow file]`);
+    const what = kept.length === 0 ? `${droppedLines} ${stream} line${plural} omitted` : `+${droppedLines} more ${stream} line${plural}`;
+    outLines.push(`[${what}, ${whole?.path ? `all of it is in ${whole.path}` : 'raise verbosity or add a filter'}]`);
+  } else if (keptLines !== null && whole) {
+    outLines.push(`[That is only the beginning of a line of ${whole.bytes} bytes${whole.path ? `, all of it is in ${whole.path}` : ''}]`);
   }
   return {
     text: outLines.join('\n'),
@@ -150,8 +148,8 @@ export interface FormattedExecResult extends ExecSandboxFields, ExecNoticeFields
   readonly stderr?: string | undefined;
   readonly stdout_dropped_lines?: number | undefined;
   readonly stderr_dropped_lines?: number | undefined;
-  readonly stdout_truncated?: boolean | undefined;
-  readonly stderr_truncated?: boolean | undefined;
+  readonly stdout_whole?: WholeOutput | undefined;
+  readonly stderr_whole?: WholeOutput | undefined;
   readonly duration_ms?: number | undefined;
   readonly cwd?: string | undefined;
   readonly env?: Readonly<Record<string, string>> | undefined;
@@ -202,8 +200,12 @@ export function formatExecResult(
   }
 
   const keptLines = EXEC_LINES_KEPT[verbosity];
-  const shapedOut = shapeStream(result.stdout, 'stdout', keptLines, Boolean(result.stdout_truncated));
-  const shapedErr = shapeStream(result.stderr, 'stderr', keptLines, Boolean(result.stderr_truncated));
+  const shapedOut = shapeStream(result.stdout, 'stdout', keptLines, result.stdout_whole);
+  const shapedErr = shapeStream(result.stderr, 'stderr', keptLines, result.stderr_whole);
+  const whole = {
+    ...(result.stdout_whole ? { stdout_whole: result.stdout_whole } : {}),
+    ...(result.stderr_whole ? { stderr_whole: result.stderr_whole } : {}),
+  };
 
   if (verbosity === 'count_only') {
     return {
@@ -214,8 +216,7 @@ export function formatExecResult(
       ...(shapedErr.text ? { stderr: shapedErr.text } : {}),
       ...(shapedOut.droppedLines > 0 ? { stdout_dropped_lines: shapedOut.droppedLines } : {}),
       ...(shapedErr.droppedLines > 0 ? { stderr_dropped_lines: shapedErr.droppedLines } : {}),
-      ...(result.stdout_truncated ? { stdout_truncated: true } : {}),
-      ...(result.stderr_truncated ? { stderr_truncated: true } : {}),
+      ...whole,
       ...sandboxFields,
       ...noticeFields,
     };
@@ -230,8 +231,7 @@ export function formatExecResult(
       stderr: shapedErr.text,
       ...(shapedOut.droppedLines > 0 ? { stdout_dropped_lines: shapedOut.droppedLines } : {}),
       ...(shapedErr.droppedLines > 0 ? { stderr_dropped_lines: shapedErr.droppedLines } : {}),
-      ...(result.stdout_truncated ? { stdout_truncated: true } : {}),
-      ...(result.stderr_truncated ? { stderr_truncated: true } : {}),
+      ...whole,
       ...sandboxFields,
       ...noticeFields,
     };
@@ -254,8 +254,7 @@ export function formatExecResult(
     success: result.success,
     stdout: shapedOut.text,
     stderr: shapedErr.text,
-    ...(result.stdout_truncated ? { stdout_truncated: true } : {}),
-    ...(result.stderr_truncated ? { stderr_truncated: true } : {}),
+    ...whole,
     ...(result.pty !== undefined ? { pty: result.pty } : {}),
     ...(result.prompts_answered !== undefined ? { prompts_answered: result.prompts_answered } : {}),
     ...sandboxFields,

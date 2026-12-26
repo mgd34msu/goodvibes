@@ -504,13 +504,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   const resolveHookSignal = (turnId?: string, explicitSignal?: AbortSignal, sessionId?: string): AbortSignal => {
     const signals: AbortSignal[] = [daemonShutdownAbort.signal];
-    const turnSig = turnId ? activeTurnSignalsByTurnId.get(turnId) : undefined;
-    if (turnSig) {
-      signals.push(turnSig);
-    } else if (sessionId) {
-      const sessSig = activeTurnSignalsBySessionId.get(sessionId)?.signal;
-      if (sessSig) signals.push(sessSig);
-    }
+    // The signal of the session can be that of the turn before, which was stopped for this one.
+    const turnSig = turnId
+      ? activeTurnSignalsByTurnId.get(turnId)
+      : sessionId ? activeTurnSignalsBySessionId.get(sessionId)?.signal : undefined;
+    if (turnSig) signals.push(turnSig);
     if (explicitSignal) signals.push(explicitSignal);
     const unique = [...new Set(signals)];
     return unique.length === 1 ? unique[0]! : AbortSignal.any(unique);

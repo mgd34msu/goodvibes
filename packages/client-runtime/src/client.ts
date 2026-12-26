@@ -83,11 +83,6 @@ import {
 import { shareHeaders } from './share-sign-in.ts';
 import { seekSocket } from './socket-seek.ts';
 import {
-  DEFAULT_STREAM_BUDGET_WINDOW_MS,
-  StreamBudgetTracker,
-  type StreamBudgetSnapshot,
-} from './wire-compact.ts';
-import {
   areRoutesEquivalent,
   buildRelativeSsePath,
   detachRelayTunnel,
@@ -133,7 +128,6 @@ export class GoodVibesClient {
   private readonly pendingPongWaiters = new Set<(alive: boolean) => void>();
   private readonly chunkState: PendingChunkStream = { id: undefined, parts: [], chars: 0 };
   private readonly environmentId: string;
-  private readonly streamBudget: StreamBudgetTracker;
   private authToken: string | undefined;
   private boundEndpointKeys: ReadonlySet<string> | null = null;
   private reqCounter = 1;
@@ -184,12 +178,6 @@ export class GoodVibesClient {
   constructor(private readonly options: GoodVibesClientOptions) {
     this.environmentId = options.environmentId ?? DEFAULT_ROUTE_ENVIRONMENT;
     this.authToken = options.token;
-    this.streamBudget = new StreamBudgetTracker({
-      ...options.streamBudget,
-      windowMs: options.streamBudget?.manualAck
-        ? 0
-        : (options.streamBudget?.windowMs ?? DEFAULT_STREAM_BUDGET_WINDOW_MS),
-    });
     const routeSelector = options.routeSelector ?? new MultiRouteSelector();
     if (options.routes && options.routes.length > 0) {
       routeSelector.setRoutes(options.routes, this.environmentId);
@@ -273,7 +261,7 @@ export class GoodVibesClient {
       resolveCurrentWsUrl: () => this.resolveCurrentWsUrl(),
       resolveCurrentHttpBaseUrl: () => this.resolveCurrentHttpBaseUrl(),
       hasMultiRouteOrRelay: () => this.hasMultiRouteOrRelay(),
-      handleFrame: (frame, rawByteLength) => this.handleFrame(frame, rawByteLength),
+      handleFrame: (frame) => this.handleFrame(frame),
       sendFrame: (frame) => this.sendFrame(frame),
       triggerSnapshotResync: () => this.triggerSnapshotResync(),
       skipEvent: (seq) => {
@@ -459,14 +447,6 @@ export class GoodVibesClient {
     this.applyAccess(access);
     if (this.transport.closed) await this.connect();
     else await this.resume();
-  }
-
-  getStreamBudgetSnapshot(): StreamBudgetSnapshot {
-    return this.streamBudget.snapshot();
-  }
-
-  ackStreamEvents(count = 1): { readonly items: number; readonly bytes: number } {
-    return this.streamBudget.ack(count);
   }
 
   setRoutes(routes: readonly ClientRoute[], opts?: { readonly reconnect?: boolean | undefined }): void {
@@ -792,20 +772,7 @@ export class GoodVibesClient {
     }
   }
 
-  private triggerStreamBudgetResync(snapshot: StreamBudgetSnapshot): void {
-    this.pendingGapReset = true;
-    this.deliveredDeltaLen.clear();
-    this.deliveredThinkingLen.clear();
-    this.setState({ ...this.transport.state, cursor: 0 });
-    try {
-      this.options.onStreamOverflow?.(snapshot);
-    } catch {
-      // Ignore observer errors
-    }
-    this.triggerSnapshotResync();
-  }
-
-  private handleFrame(frame: WsServerFrame, rawByteLength?: number): void {
+  private handleFrame(frame: WsServerFrame): void {
     const t = this.transport;
     if (frame.kind !== 'pong' && !(frame.kind === 'event' && PIECES.has(frame.envelope?.event?.type))) this.options.onBeforeNews?.();
     switch (frame.kind) {
@@ -828,7 +795,6 @@ export class GoodVibesClient {
         const clearCaches = this.pendingGapReset;
         this.pendingGapReset = false;
         t.snapshotResyncInFlight = false;
-        this.streamBudget.reset();
         this.deliveredDeltaLen.clear();
         this.deliveredThinkingLen.clear();
         this.ptyBuffers.clear();
@@ -858,13 +824,6 @@ export class GoodVibesClient {
           break;
         }
         if (this.cameOverTheOther(frame.envelope)) break;
-        const budgetRes = this.streamBudget.push(frame.envelope, rawByteLength);
-        if (!budgetRes.accepted) {
-          if (budgetRes.trippedNow) {
-            this.triggerStreamBudgetResync(this.streamBudget.snapshot());
-          }
-          break;
-        }
         const isDuplicateDurable = frame.envelope.seq > 0 && frame.envelope.seq <= t.state.cursor;
         const ev = frame.envelope.event;
         const trackPtyInState = this.options.trackPtyOutputInState === true;
@@ -1679,7 +1638,6 @@ export class GoodVibesClient {
     cleanupActiveTransport(t, reason);
     this.pendingGapReset = false;
     t.snapshotResyncInFlight = false;
-    this.streamBudget.reset();
     this.deliveredDeltaLen.clear();
     this.deliveredThinkingLen.clear();
     this.loadsAgain.clear();

@@ -230,7 +230,7 @@ export function registerChannelsAbiHandlers(
           if (/json|payload/i.test(msg)) {
             return { status: 400, body: { ok: false, code: 'INVALID_WEBHOOK', message: msg } };
           }
-          if (/not configured|external secret reference/i.test(msg)) {
+          if (/not configured|password manager/i.test(msg)) {
             return { status: 503, body: { ok: false, code: 'WEBHOOK_UNCONFIGURED', message: msg } };
           }
           // The channel may have been removed or turned off this moment. Otherwise the message is still wanted.

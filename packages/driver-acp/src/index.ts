@@ -185,7 +185,6 @@ export {
 export {
   DynamicAcpRegistry,
   FIRST_PARTY_ACP_ADAPTERS,
-  MAX_ACP_REGISTRY_ENTRIES,
   MAX_ACP_REGISTRY_MANIFEST_BYTES,
   type AcpAdapterCapabilitiesHint,
   type AcpRegistryAgentDescriptor,

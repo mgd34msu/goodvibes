@@ -55,10 +55,19 @@ export interface HomeAssistantClientOptions {
 
 export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+const httpsNeeded = (host: string): string => `${host} is on the internet, so the address of Home Assistant has to begin with https://.`;
+
+/** A saved token only goes to an address that was saved with it, never to one from the environment. */
+const NO_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address with it. Enter both under Personal, Home Assistant.';
+
+const NO_TOKEN_IN_IT = 'That is not a token of Home Assistant. Make one there in your profile, under Security.';
+
+const NOT_LOOKED_UP = 'The token for Home Assistant points to an entry in a password manager, and that entry could not be read.';
+
 /** Nobody entered where Home Assistant is, or the token for it. */
 class NotConfiguredError extends Error {
   constructor() {
-    super('Home Assistant URL and token are not configured');
+    super('Home Assistant is not set up yet: its address and token are missing.');
     this.name = 'NotConfiguredError';
   }
 }
@@ -306,7 +315,7 @@ function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHos
     const isPublicHost = !isRestrictedHost(host) || isCloudMetadataHost(host);
     if ((isIpLiteral || options?.rejectPublicHttpHostname) && isPublicHost) {
       throw new Error(
-        `Refusing to send Home Assistant Bearer token over cleartext http:// to public host "${host}"; use https://`,
+        httpsNeeded(host),
       );
     }
   }
@@ -316,7 +325,7 @@ function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHos
 function validateHaToken(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed || /[\r\n\0]/.test(trimmed)) {
-    throw new Error('Invalid Home Assistant access token');
+    throw new Error(NO_TOKEN_IN_IT);
   }
   return trimmed;
 }
@@ -324,7 +333,7 @@ function validateHaToken(raw: string): string {
 function validateResolvedHaToken(raw: string): string {
   const trimmed = validateHaToken(raw);
   if (UNRESOLVED_TOKEN_REF_RE.test(trimmed)) {
-    throw new Error('Invalid Home Assistant access token: unresolved secret reference');
+    throw new Error(NOT_LOOKED_UP);
   }
   return trimmed;
 }
@@ -543,7 +552,7 @@ export class HomeAssistantClient {
     // Never accept secret reference URIs (secret://, goodvibes://, op://, env:, file:, etc.)
     // in ha.configure, which pairs a caller-supplied URL with a caller-supplied token.
     if (UNRESOLVED_TOKEN_REF_RE.test(validToken)) {
-      throw new Error('Invalid Home Assistant access token: secret reference URIs are not permitted in ha.configure');
+      throw new Error('Enter the token itself, not where it is kept.');
     }
     this.baseUrl = validUrl;
     if (this.options?.secretStore) {
@@ -566,9 +575,7 @@ export class HomeAssistantClient {
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
     const unresolvedRe = kind === 'token' ? UNRESOLVED_TOKEN_REF_RE : UNRESOLVED_URL_REF_RE;
-    const errMsg = kind === 'token'
-      ? 'Invalid Home Assistant access token: unresolved secret reference'
-      : 'Invalid Home Assistant URL: unresolved secret reference';
+    const errMsg = kind === 'token' ? NOT_LOOKED_UP : 'The address of Home Assistant points to an entry in a password manager, and that entry could not be read.';
     // Never dereference internal vault URIs (secret://, goodvibes://) or env:/file: references.
     if (DISALLOWED_INTERNAL_HA_REF_RE.test(trimmed)) {
       throw new Error(errMsg);
@@ -667,9 +674,7 @@ export class HomeAssistantClient {
     } else if (configuredToken || vaultToken) {
       const vaultUrl = await this.lookupFirstVaultAsync(urlKeys, 'url');
       if (!vaultUrl) {
-        throw new Error(
-          'Refused Home Assistant request: vault token requires a pinned URL via ha.configure or vault HOME_ASSISTANT_URL/HOMEASSISTANT_URL/HA_URL (will not send vault token to process.env URL)',
-        );
+        throw new Error(NO_ADDRESS_SAVED);
       }
       rawUrl = vaultUrl;
       rawToken = configuredToken ?? vaultToken;
@@ -696,9 +701,7 @@ export class HomeAssistantClient {
         rawToken = resolvedTokenFromAsync;
         rawUrl = (await this.lookupFirstVaultAsync(urlKeys, 'url')) ?? resolvedUrlFromAsync;
         if (!rawUrl) {
-          throw new Error(
-            'Refused Home Assistant request: resolved token requires a pinned URL via ha.configure or vault/resolver HOME_ASSISTANT_URL/HOMEASSISTANT_URL/HA_URL (will not send resolved token to process.env URL)',
-          );
+          throw new Error(NO_ADDRESS_SAVED);
         }
       } else {
         rawUrl = (await this.lookupFirstVaultAsync(urlKeys, 'url'))
@@ -758,7 +761,7 @@ export class HomeAssistantClient {
         : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
       if (!isPrivateTarget) {
         throw new Error(
-          `Refusing to send Home Assistant Bearer token over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
+          httpsNeeded(dest.url.hostname),
         );
       }
     }

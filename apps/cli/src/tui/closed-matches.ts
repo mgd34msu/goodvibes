@@ -1,8 +1,10 @@
-import type { Line } from './cell-grid.ts';
+import type { FoldedCode, Line } from './cell-grid.ts';
 import { REPLY_CODE_LINES, type ToolBody } from './code-rows.ts';
 import type { TurnTree } from './turn-tree.ts';
-import { persistSessionFolds, rebuildTranscriptLines, transcriptTrees, type TuiSessionState } from './tui-state.ts';
-import type { LaneEvent, PaintedWorkTreeBlock } from './work-tree.ts';
+import { isRowGroup } from './row-group.ts';
+import { persistSessionFolds, rebuildTranscriptLines, shownTreeRow, transcriptTrees, type TuiSessionState } from './tui-state.ts';
+import type { LaneEvent, PaintedWorkTreeBlock, ProseEvent } from './work-tree.ts';
+import { isLine } from './wrap-cache.ts';
 
 /**
  * What a search finds in rows that are closed: calls, agents that are put away, and the ends of
@@ -28,6 +30,17 @@ function bodyText(body: ToolBody): string {
   return text;
 }
 
+const loweredProse = new WeakMap<ProseEvent, string>();
+
+function proseText(ev: ProseEvent): string {
+  let text = loweredProse.get(ev);
+  if (text === undefined) {
+    text = (ev.markdown ?? '').toLowerCase();
+    loweredProse.set(ev, text);
+  }
+  return text;
+}
+
 const lineText = (line: Line): string => line.map((c) => c.char).join('').toLowerCase();
 
 /** Enough of a line to know it by, and little enough to stand on one row. */
@@ -45,6 +58,21 @@ function isLeftOut(text: string, query: string, shown: readonly Line[]): boolean
   return false;
 }
 
+const hiddenCode = new WeakMap<FoldedCode, string>();
+
+/** What long code in a reply doesn't show while it is folded. */
+function hiddenIn(code: FoldedCode): string {
+  let hidden = hiddenCode.get(code);
+  if (hidden === undefined) {
+    const { code: text } = code;
+    let at = text.indexOf('\n');
+    for (let line = 1; line < REPLY_CODE_LINES && at >= 0; line += 1) at = text.indexOf('\n', at + 1);
+    hidden = at < 0 ? '' : text.slice(at).toLowerCase();
+    hiddenCode.set(code, hidden);
+  }
+  return hidden;
+}
+
 function closedInTree(tree: TurnTree, query: string, found: Map<Line, PaintedWorkTreeBlock>): void {
   const { blocks, lines } = tree.painted;
   const byId = new Map(tree.events.map((ev) => [ev.id, ev]));
@@ -53,9 +81,9 @@ function closedInTree(tree: TurnTree, query: string, found: Map<Line, PaintedWor
     return body !== undefined && bodyText(body).includes(query);
   };
   const rowHas = (ev: LaneEvent): boolean => {
+    if (ev.kind === 'row' || ev.kind === 'answer') return proseText(ev).includes(query);
     const said = ev.kind === 'bead' ? [ev.tool, ev.arg, ...(ev.result ?? []).map((p) => p.text)].filter(Boolean).join(' ')
-      : ev.kind === 'spawn' ? `${ev.label} ${ev.note ?? ''}`
-        : ev.kind === 'row' || ev.kind === 'answer' ? ev.markdown ?? '' : '';
+      : ev.kind === 'spawn' ? `${ev.label} ${ev.note ?? ''}` : '';
     return said.toLowerCase().includes(query);
   };
   /** What the lane started by the event `id` holds, with the lanes started from it. */
@@ -86,9 +114,10 @@ function closedInTree(tree: TurnTree, query: string, found: Map<Line, PaintedWor
       const ev = byId.get(block.id);
       const body = tree.bodies.get(block.id) ?? (ev?.kind === 'bead' ? ev.body : undefined);
       row = block.moreRow;
-      isFound = body !== undefined && isLeftOut(bodyText(body), query, lines.slice(block.startRow + 1, block.endRow + 1));
+      isFound = body !== undefined && isLeftOut(bodyText(body), query, lines.slice(block.startRow + 1, block.endRow + 1).filter(isLine));
     }
-    if (isFound) found.set(lines[row]!, block);
+    const line = lines[row];
+    if (isFound && isLine(line)) found.set(line, block);
   }
 }
 
@@ -101,8 +130,12 @@ export function closedMatches(s: TuiSessionState): ReadonlyMap<Line, PaintedWork
   const { blocks, lines } = s.cachedWorkTree;
   for (const block of blocks) {
     if (!block.code || block.code.open) continue;
-    const hidden = block.code.code.split('\n').slice(REPLY_CODE_LINES).join('\n');
-    if (hidden.toLowerCase().includes(query)) found.set(lines[block.startRow]!, block);
+    const row = lines[block.startRow];
+    const line = shownTreeRow(s, block.startRow);
+    if (!row || !line) continue;
+    // The row that ends long code knows itself what it puts away.
+    const isFound = Array.isArray(row) || isRowGroup(row) ? hiddenIn(block.code).includes(query) : row.group.countLinesWith(query) > 0;
+    if (isFound) found.set(line, block);
   }
   return found;
 }
@@ -113,7 +146,7 @@ export const MAX_ROWS_TO_OPEN = 12;
 /** The closed row the search is at in the last frame, if what it found is not showing. */
 export function searchedClosedRow(s: TuiSessionState): PaintedWorkTreeBlock | undefined {
   const frame = s.compositor.getLastFrame();
-  const line = frame?.searchRow !== undefined ? frame.historyLines[frame.searchRow] : undefined;
+  const line = frame?.searchRow !== undefined ? frame.historyLines.at(frame.searchRow) : undefined;
   return line && closedMatches(s).get(line);
 }
 

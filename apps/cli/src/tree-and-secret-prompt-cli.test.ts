@@ -181,7 +181,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
       params: { sessionId: 'sess_tree_1', targetLeafId: 'msg_3' },
     });
     expect(client.reloadCount).toBe(1);
-    expect(out.join('')).toContain('Switched session branch to leaf msg_3 (branch alt)');
+    expect(out.join('')).toContain('The chat goes on from the message msg_3 in the branch alt.');
 
     out.length = 0;
     await treeCmd!.run(['summarize', 'alt'], ctx);
@@ -189,7 +189,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
       method: 'session.branch.summarize',
       params: { sessionId: 'sess_tree_1', branchId: 'alt' },
     });
-    expect(out.join('')).toContain('Branch summary (alt):');
+    expect(out.join('')).toContain('Summary of the branch alt:');
     expect(out.join('')).toContain('Explored alternative implementation.');
     expect(out.join('')).not.toContain('[object Object]');
   });
@@ -229,8 +229,7 @@ describe('CLI /tree, multi-repo checkpoints, masked secret prompt', () => {
       restoredGroupId: 'grp_multi_99',
       restoredRepos: ['/work/repo-a', '/work/repo-b'],
     }, false);
-    expect(undoText).toContain('[group:grp_multi_99]');
-    expect(undoText).toContain('across 2 repo(s): /work/repo-a, /work/repo-b');
+    expect(undoText).toContain('The files are back as they were before it: /work/repo-a, /work/repo-b.');
 
     const state: ClientRuntimeState = {
       ...createInitialClientState(),

@@ -937,8 +937,8 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
       {localConfirmAction !== null && (
         <ConfirmDialog
           open
-          title="Run Destructive Plugin Action?"
-          message={`Execute destructive plugin action "${localConfirmAction.label}" in panel "${localConfirmAction.panelId}"?`}
+          title={`${localConfirmAction.label}?`}
+          message="The plugin says that this may delete or change something for good."
           confirmLabel={localConfirmAction.label}
           danger
           onCancel={() => setLocalConfirmAction(null)}

@@ -7,6 +7,7 @@ import type { GateCalibrationRecord } from './gate-calibration-record.ts';
 import type { TurnInputParty } from './product-reach.ts';
 import type { OwnerApproval, TaintFinding } from './taint/index.ts';
 
+export const neverRunAtAll = (what: string): string => `This is never run, at any permission level: ${what}.`;
 
 export type PolicyBatteryKind =
   | 'tool'

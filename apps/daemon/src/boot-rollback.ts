@@ -1,11 +1,23 @@
 import type { Database } from 'bun:sqlite';
-import { accessSync, constants, existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
-import { canCloneIn, removeTreeSync, writeFileAtomic } from '@goodvibes/sandbox';
+import { canCloneIn, removeTreeSync } from '@goodvibes/sandbox';
 import { copyNeeds, DatabaseBackup, isRegularNonSymlinkFile, type DatabaseBackupMeta } from './database-backup.ts';
 import { keptDatabaseSince, whatIsKept, type PutBack } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
+import {
+  CRASH_LOOP_FAILED_START_THRESHOLD,
+  failedStarts,
+  isSameVersion,
+  lifecycleFile,
+  readLifecycle,
+  rolledBackAt,
+  withoutStart,
+  withStart,
+  writeLifecycle,
+  type LifecycleMarker,
+} from './lifecycle-marker.ts';
 import {
   asideOf,
   endInstallation,
@@ -22,13 +34,7 @@ import {
   writePreviousVersionSidecar,
 } from './program-places.ts';
 
-export { normalizeVersion, writePreviousVersionSidecar };
-
-/** Consecutive failed starts within the crash-loop window that arm automatic rollback. */
-export const CRASH_LOOP_FAILED_START_THRESHOLD = 3;
-
-/** Time window (ms) in which consecutive failed starts count as a crash loop. */
-export const CRASH_LOOP_WINDOW_MS = 10 * 60 * 1000;
+export { CRASH_LOOP_FAILED_START_THRESHOLD, normalizeVersion, writePreviousVersionSidecar, type LifecycleMarker };
 
 /** Default post-boot uptime window (ms) required before a newly started daemon clears its failed-start record. */
 export const DEFAULT_BOOT_STABILITY_WINDOW_MS = 30_000;
@@ -116,9 +122,10 @@ export function updateFailed(version: string, reason: string, stayed: string, at
   return { at, kind: 'update-error', message: `The update to ${version} failed: ${reason.replace(/\.$/, '')}.`, failed: { version, reason, stayed } };
 }
 
-export function crashedAgain(version: string, failedStarts: number): UndoReason {
-  const crashed = `crashed ${failedStarts} times in a row after its start`;
-  return { message: `${version} ${crashed}`, reason: `it ${crashed}` };
+/** It has crashed, hung or ended with an error before it had shown that it runs. */
+export function failedAgain(version: string, times: number): UndoReason {
+  const failed = `failed to start ${times} times in a row`;
+  return { message: `${version} ${failed}`, reason: `it ${failed}` };
 }
 
 /** What a start of `version` leaves to the next one: to go back, or to go on with that after a power cut. */
@@ -139,19 +146,6 @@ interface GoingBack {
 }
 
 type BegunUndo = UndoNote & { readonly begun: GoingBack };
-
-export interface LifecycleMarker {
-  readonly version: string;
-  readonly lastStartedVersion?: string | undefined;
-  readonly previousVersion?: string | undefined;
-  readonly failedStartTimestamps: readonly number[];
-  readonly autoRollbackAt?: number | undefined;
-  readonly rejectedVersion?: string | undefined;
-  /** The opt-in modules that ran in the last version that has shown that it runs, or that an update has replaced. */
-  readonly ranModules?: readonly string[] | undefined;
-  readonly undoNext?: UndoNote | undefined;
-  readonly receipts: readonly BootReceipt[];
-}
 
 export interface CrashLoopRollbackInput {
   readonly currentVersion: string;
@@ -180,7 +174,7 @@ export type CrashLoopRollbackVerdict =
 
 /**
  * Pure decision logic enforcing all 4 crash-loop rollback safety invariants:
- * 1. Threshold: requires `failedStarts >= threshold` (default 3) rapid previous failed starts.
+ * 1. Threshold: requires `failedStarts >= threshold` (default 3) failed starts in a row before this one.
  * 2. Anti-oscillation: never rolls back twice in a row (`autoRollbackAt !== undefined`).
  * 3. Healthy-build immunity: never blames a version that has already reached healthy startup on this host.
  * 4. Valid target: never claims rollback without a kept `.previous` binary, never rolls back onto `rejectedVersion`,
@@ -236,7 +230,8 @@ export interface BootRollbackCoordinatorOptions {
   /** Optional SQLite database path so pre-migration backups are captured on upgrade and restored on binary rollback. */
   readonly dbPath?: string | undefined;
   readonly threshold?: number | undefined;
-  readonly windowMs?: number | undefined;
+  /** This start was noted already, before the service was loaded, so the last one that is noted is this one. */
+  readonly isStartNoted?: boolean | undefined;
   /** Post-boot uptime (ms) required before `scheduleHealthyBootCommit()` clears failed-start history (default 30s). */
   readonly stabilityWindowMs?: number | undefined;
   /** The opt-in modules that run now. */
@@ -375,23 +370,25 @@ export class BootRollbackCoordinator {
   private readonly mainBackup: DatabaseBackup | undefined;
   private readonly otherBackups: readonly DatabaseBackup[];
   private readonly threshold: number;
-  private readonly windowMs: number;
+  private readonly isStartNoted: boolean;
   private readonly stabilityWindowMs: number;
   private readonly runningModules: (() => readonly string[]) | undefined;
   private readonly now: () => number;
   private pendingHealthyTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The service is up, and only has to go on running. */
+  private isUp = false;
   private bootHealthyCommitted = false;
   private supersededByUpgradeInstall = false;
 
   constructor(options: BootRollbackCoordinatorOptions) {
-    this.markerPath = join(options.dataDir, 'lifecycle.json');
+    this.markerPath = lifecycleFile(options.dataDir);
     this.currentVersion = options.currentVersion;
     this.targets = options.targets ?? [];
     const dbPath = options.dbPath && options.dbPath !== ':memory:' ? resolve(options.dbPath) : undefined;
     this.mainBackup = dbPath === undefined ? undefined : new DatabaseBackup(mainDatabase(dbPath));
     this.otherBackups = dbPath === undefined ? [] : otherDatabases(options.dataDir).map((database) => new DatabaseBackup(database));
     this.threshold = Math.max(1, options.threshold ?? CRASH_LOOP_FAILED_START_THRESHOLD);
-    this.windowMs = Math.max(1_000, options.windowMs ?? CRASH_LOOP_WINDOW_MS);
+    this.isStartNoted = options.isStartNoted === true;
     this.stabilityWindowMs = Math.max(0, Math.floor(options.stabilityWindowMs ?? DEFAULT_BOOT_STABILITY_WINDOW_MS));
     this.runningModules = options.runningModules;
     this.now = options.now ?? (() => Date.now());
@@ -450,7 +447,7 @@ export class BootRollbackCoordinator {
     const copy = async (backup: DatabaseBackup, isNeeded: (db: Database) => boolean, whileWriting?: Parameters<DatabaseBackup['make']>[2]): Promise<boolean> => {
       if (!opts?.always && backup.meta()?.toVersion === normalizeVersion(this.currentVersion)) return false;
       const meta = (): DatabaseBackupMeta => ({
-        fromVersion: normalizeVersion(fromCandidate ?? marker.version),
+        fromVersion: normalizeVersion(fromCandidate ?? marker.versionBefore ?? marker.version),
         toVersion: normalizeVersion(this.currentVersion),
         createdAt: this.now(),
       });
@@ -480,44 +477,24 @@ export class BootRollbackCoordinator {
   }
 
   readMarker(): LifecycleMarker {
-    if (!existsSync(this.markerPath)) {
-      return {
-        version: this.currentVersion,
-        failedStartTimestamps: [],
-        receipts: [],
-      };
-    }
-    try {
-      const raw = JSON.parse(readFileSync(this.markerPath, 'utf8')) as Partial<LifecycleMarker>;
-      return {
-        version: typeof raw.version === 'string' ? raw.version : this.currentVersion,
-        ...(typeof raw.lastStartedVersion === 'string' ? { lastStartedVersion: raw.lastStartedVersion } : {}),
-        ...(typeof raw.previousVersion === 'string' ? { previousVersion: raw.previousVersion } : {}),
-        failedStartTimestamps: Array.isArray(raw.failedStartTimestamps)
-          ? raw.failedStartTimestamps.filter((n): n is number => typeof n === 'number' && Number.isFinite(n))
-          : [],
-        ...(typeof raw.autoRollbackAt === 'number' ? { autoRollbackAt: raw.autoRollbackAt } : {}),
-        ...(typeof raw.rejectedVersion === 'string' ? { rejectedVersion: raw.rejectedVersion } : {}),
-        ...(Array.isArray(raw.ranModules) ? { ranModules: raw.ranModules } : {}),
-        ...(typeof raw.undoNext?.version === 'string' ? { undoNext: raw.undoNext } : {}),
-        receipts: Array.isArray(raw.receipts)
-          ? raw.receipts.filter(
-              (r): r is BootReceipt =>
-                Boolean(r && typeof r === 'object' && typeof r.at === 'number' && typeof r.message === 'string'),
-            )
-          : [],
-      };
-    } catch {
-      return {
-        version: this.currentVersion,
-        failedStartTimestamps: [],
-        receipts: [],
-      };
-    }
+    return readLifecycle(this.markerPath, this.currentVersion);
   }
 
   private writeMarker(marker: LifecycleMarker): void {
-    writeFileAtomic(this.markerPath, JSON.stringify(marker, null, 2), { mode: 0o600, ensurePrivateParent: true });
+    writeLifecycle(this.markerPath, marker);
+  }
+
+  /** The starts that have failed before this one. */
+  private failedBefore(marker: LifecycleMarker): readonly number[] {
+    const failed = failedStarts(marker, this.currentVersion, this.now());
+    return this.isStartNoted && marker.startUnderway !== undefined ? failed.slice(0, -1) : failed;
+  }
+
+  /** What stays when nothing counts against this version any more: this start, where it is noted already. */
+  private onlyThisStart({ startUnderway }: LifecycleMarker): Pick<LifecycleMarker, 'failedStartTimestamps' | 'startUnderway'> {
+    return this.isStartNoted && startUnderway !== undefined
+      ? { failedStartTimestamps: [startUnderway], startUnderway }
+      : { failedStartTimestamps: [], startUnderway: undefined };
   }
 
   /**
@@ -533,13 +510,15 @@ export class BootRollbackCoordinator {
       this.supersededByUpgradeInstall = true;
     }
     const prev = this.readMarker();
-    const { autoRollbackAt: _clearedRollback, undoNext: _ofAnEarlierUpdate, ...rest } = prev;
+    const { autoRollbackAt: _clearedRollback, undoNext: _ofAnEarlierUpdate, versionBefore: _known, ...rest } = prev;
     this.writeMarker({
       ...rest,
       ...(installedVersion !== undefined ? { version: installedVersion } : {}),
       ...(modules !== undefined ? { ranModules: modules } : {}),
       previousVersion: normalizeVersion(previousVersion),
-      failedStartTimestamps: [],
+      ...(installedVersion === undefined || this.isThisVersion(installedVersion)
+        ? this.onlyThisStart(prev)
+        : { failedStartTimestamps: [], startUnderway: undefined }),
     });
   }
 
@@ -575,7 +554,7 @@ export class BootRollbackCoordinator {
   }
 
   /**
-   * Evaluate whether prior rapid failed starts have already reached the rollback threshold, or the
+   * Evaluate whether the failed starts before this one have already reached the rollback threshold, or the
    * last start wanted this version gone, and if so, restore `.previous` binaries (plus matching
    * pre-migration DB snapshot) WITHOUT recording a new failed start attempt yet. Call BEFORE opening
    * SQLite on boot so rollback can safely swap the DB file before any handle opens it.
@@ -584,37 +563,26 @@ export class BootRollbackCoordinator {
     return this.evaluateBootRollback(false);
   }
 
-  /**
-   * Record a boot attempt timestamp (call AFTER the HTTP/WS listener binds so unrelated port
-   * conflicts like EADDRINUSE never count toward crash-loop rollback).
-   */
+  /** Notes this start, before anything of it can fail that is the fault of this version. */
   recordBootAttempt(): void {
-    const ts = this.now();
-    const prev = this.readMarker();
-    const sameVersion = normalizeVersion(prev.version) === normalizeVersion(this.currentVersion);
-    const isRejectedCurrent =
-      prev.rejectedVersion !== undefined
-      && normalizeVersion(prev.rejectedVersion) === normalizeVersion(this.currentVersion);
-    const effectiveAutoRollbackAt = !sameVersion && !isRejectedCurrent ? undefined : prev.autoRollbackAt;
-    const recentFailures = sameVersion
-      ? prev.failedStartTimestamps.filter((t) => t <= ts && ts - t <= this.windowMs)
-      : [];
-    const updatedFailures = [...recentFailures, ts].slice(-20);
-    this.writeMarker({
-      version: this.currentVersion,
-      ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
-      ...(prev.previousVersion !== undefined ? { previousVersion: prev.previousVersion } : {}),
-      failedStartTimestamps: updatedFailures,
-      ...(effectiveAutoRollbackAt !== undefined ? { autoRollbackAt: effectiveAutoRollbackAt } : {}),
-      ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
-      ...(prev.ranModules !== undefined ? { ranModules: prev.ranModules } : {}),
-      receipts: prev.receipts,
-    });
+    this.writeMarker(withStart(this.readMarker(), this.currentVersion, this.now()));
+  }
+
+  /** This start has ended, and has not failed. */
+  dropStart(): void {
+    const marker = this.readMarker();
+    // Going back has already begun the count anew.
+    if (marker.startUnderway !== undefined) this.writeMarker(withoutStart(marker));
+  }
+
+  /** This start has failed. Otherwise one that went down with the whole computer afterwards would not count. */
+  noteStartFailed(): void {
+    this.writeMarker({ ...this.readMarker(), startUnderway: undefined });
   }
 
   /**
    * Called at the very top of daemon boot before starting subsystems that can fail.
-   * Evaluates whether prior rapid failed starts require restoring `.previous` binaries.
+   * Evaluates whether the failed starts before this one require restoring `.previous` binaries.
    * Multi-target swaps are all-or-nothing: any failure unwinds previously swapped targets.
    */
   recordBootAttemptAndCheckRollback(): BootAttemptResult {
@@ -676,21 +644,12 @@ export class BootRollbackCoordinator {
     return this.decide(marker, kept, this.threshold).rollback ? kept.previousVersion : undefined;
   }
 
-  private autoRollbackAtOf(marker: LifecycleMarker): number | undefined {
-    const sameVersion = normalizeVersion(marker.version) === normalizeVersion(this.currentVersion);
-    const isRejectedCurrent =
-      marker.rejectedVersion !== undefined
-      && normalizeVersion(marker.rejectedVersion) === normalizeVersion(this.currentVersion);
-    // Clear stale autoRollbackAt when a distinct (non-rejected) version starts (e.g. external upgrade after an unrecovered rollback)
-    return !sameVersion && !isRejectedCurrent ? undefined : marker.autoRollbackAt;
-  }
-
   private decide(marker: LifecycleMarker, { restorable, previousVersion }: KeptPrograms, failedStarts: number): CrashLoopRollbackVerdict {
     return decideCrashLoopRollback({
       currentVersion: this.currentVersion,
       lastStartedVersion: marker.lastStartedVersion,
       failedStarts,
-      autoRollbackAt: this.autoRollbackAtOf(marker),
+      autoRollbackAt: rolledBackAt(marker, this.currentVersion),
       hasKeptPrevious: restorable.length > 0,
       previousVersion,
       rejectedVersion: marker.rejectedVersion,
@@ -750,7 +709,7 @@ export class BootRollbackCoordinator {
   }
 
   private isThisVersion(version: string): boolean {
-    return normalizeVersion(version) === normalizeVersion(this.currentVersion);
+    return isSameVersion(version, this.currentVersion);
   }
 
   /** The copies of the databases that `to` left, before `from` changed them, and when they were made. */
@@ -845,21 +804,17 @@ export class BootRollbackCoordinator {
   }
 
   private evaluateBootRollback(recordAttemptIfNotRolledBack: boolean): BootAttemptResult {
-    const ts = this.now();
     const prev = this.readMarker();
-    const sameVersion = this.isThisVersion(prev.version);
-    const effectiveAutoRollbackAt = this.autoRollbackAtOf(prev);
-    // Reject future timestamps (e.g. backwards NTP clock step) so stale failures don't stay pinned forever
-    const recentFailures = sameVersion
-      ? prev.failedStartTimestamps.filter((t) => t <= ts && ts - t <= this.windowMs)
-      : [];
+    const failures = this.failedBefore(prev).length;
     const noted = this.notedUndo();
     const cutOff = this.cutOffUndo(prev);
     const kept = this.keptPrograms(prev);
-    const verdict = this.decide(prev, kept, noted ? this.threshold : recentFailures.length);
+    const verdict = this.decide(prev, kept, noted ? this.threshold : failures);
 
     if (cutOff || verdict.rollback) {
       const recordRollbackFailureAndAllowBoot = (err: unknown): BootAttemptResult => {
+        const ts = this.now();
+        const autoRollbackAt = rolledBackAt(prev, this.currentVersion);
         const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
         const errMsg = err instanceof Error ? err.message : String(err);
         const receipt: BootReceipt = {
@@ -874,9 +829,9 @@ export class BootRollbackCoordinator {
             version: this.currentVersion,
             ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
             ...(prev.previousVersion !== undefined ? { previousVersion: prev.previousVersion } : {}),
-            // Reset failed-start timestamps so an unwritable binary directory cannot deny boot for 10 minutes
-            failedStartTimestamps: [],
-            ...(effectiveAutoRollbackAt !== undefined ? { autoRollbackAt: effectiveAutoRollbackAt } : {}),
+            // Otherwise every start would try it again where the folder of the programs can't be written.
+            ...this.onlyThisStart(prev),
+            ...(autoRollbackAt !== undefined ? { autoRollbackAt } : {}),
             ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
             // Without the one that says that it is done.
             receipts: [...prev.receipts.filter(({ at }) => at !== cutOff?.begun.receipt.at).slice(-19), receipt],
@@ -887,17 +842,17 @@ export class BootRollbackCoordinator {
         return {
           rolledBack: false,
           reason: 'rollback-failed',
-          failedStarts: recentFailures.length,
+          failedStarts: failures,
         };
       };
 
       try {
-        const undo = cutOff ?? this.beginUndo(prev, kept, noted ?? crashedAgain(this.currentVersion, recentFailures.length));
+        const undo = cutOff ?? this.beginUndo(prev, kept, noted ?? failedAgain(this.currentVersion, failures));
         this.putProgramsBack(undo);
         if (this.isThisVersion(undo.version)) {
           return {
             rolledBack: true,
-            failedStarts: recentFailures.length,
+            failedStarts: failures,
             restored: undo.begun.restored,
             rejectedVersion: undo.version,
             receipt: undo.begun.receipt,
@@ -908,24 +863,12 @@ export class BootRollbackCoordinator {
       }
     }
 
-    if (recordAttemptIfNotRolledBack) {
-      const updatedFailures = [...recentFailures, ts].slice(-20);
-      this.writeMarker({
-        version: this.currentVersion,
-        ...(prev.lastStartedVersion !== undefined ? { lastStartedVersion: prev.lastStartedVersion } : {}),
-        ...(prev.previousVersion !== undefined ? { previousVersion: prev.previousVersion } : {}),
-        failedStartTimestamps: updatedFailures,
-        ...(effectiveAutoRollbackAt !== undefined ? { autoRollbackAt: effectiveAutoRollbackAt } : {}),
-        ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
-        ...(prev.ranModules !== undefined ? { ranModules: prev.ranModules } : {}),
-        receipts: prev.receipts,
-      });
-    }
+    if (recordAttemptIfNotRolledBack) this.recordBootAttempt();
 
     return {
       rolledBack: false,
       reason: verdict.rollback ? 'healthy' : verdict.reason,
-      failedStarts: recentFailures.length,
+      failedStarts: failures,
     };
   }
 
@@ -938,6 +881,7 @@ export class BootRollbackCoordinator {
    */
   scheduleHealthyBootCommit(windowMs?: number, onCommitted?: () => void): () => void {
     this.cancelPendingHealthyBootCommit();
+    this.isUp = true;
     if (this.bootHealthyCommitted || this.supersededByUpgradeInstall) {
       return () => {};
     }
@@ -986,18 +930,15 @@ export class BootRollbackCoordinator {
    * Cancels any pending stability-window timer and commits healthy boot when this instance has
    * not been superseded by an upgrade handover, so clean quick restarts never accumulate toward
    * crash-loop rollback while actual crashes (which bypass graceful shutdown) retain their failed starts.
-   * Says whether that has just shown that this version runs.
+   * Says whether that has just shown that this version runs. It may have run for long: a full disk can have kept that
+   * from being written down.
    */
   handleGracefulShutdown(): boolean {
-    const hadPending = this.pendingHealthyTimer !== null;
     this.cancelPendingHealthyBootCommit();
-    if (!hadPending || this.bootHealthyCommitted || this.supersededByUpgradeInstall) {
+    if (!this.isUp || this.bootHealthyCommitted || this.supersededByUpgradeInstall) {
       return false;
     }
-    const currentMarker = this.readMarker();
-    if (normalizeVersion(currentMarker.version) !== normalizeVersion(this.currentVersion)) {
-      return false;
-    }
+    if (!this.isThisVersion(this.readMarker().version)) return false;
     this.markBootHealthy();
     return true;
   }
@@ -1035,24 +976,21 @@ export class BootRollbackCoordinator {
 
   /** The version that has left a database which this one cannot read, as far as it is written down. */
   laterVersion(): string {
-    const { version: lastTried, lastStartedVersion, rejectedVersion } = this.readMarker();
-    return [lastTried, lastStartedVersion, rejectedVersion].find((version) => version !== undefined && compareVersions(version, this.currentVersion) > 0)
+    const { version: lastTried, versionBefore, lastStartedVersion, rejectedVersion } = this.readMarker();
+    return [lastTried, versionBefore, lastStartedVersion, rejectedVersion].find((version) => version !== undefined && compareVersions(version, this.currentVersion) > 0)
       ?? 'a later version';
   }
 
-  /** How often the version that is in place since `at` has started and ended soon after, once that is too often. */
-  crashesSince(at: number): number | undefined {
-    const { version, failedStartTimestamps } = this.readMarker();
-    if (normalizeVersion(version) !== normalizeVersion(this.currentVersion)) return undefined;
-    const now = this.now();
-    const { length } = failedStartTimestamps.filter((t) => t >= at && t <= now && now - t <= this.windowMs);
+  /** How often the version that is in place since `at` has failed to start, once that is too often. */
+  failuresSince(at: number): number | undefined {
+    const { length } = this.failedBefore(this.readMarker()).filter((failed) => failed >= at);
     return length >= this.threshold ? length : undefined;
   }
 
   /** A Git checkout went back to the version before. `rejected` is not installed again. */
   noteCheckoutBack(rejected: string | undefined): void {
     const { undoNext: _done, ...rest } = this.readMarker();
-    this.writeMarker({ ...rest, failedStartTimestamps: [], ...(rejected !== undefined ? { rejectedVersion: rejected } : {}) });
+    this.writeMarker({ ...rest, failedStartTimestamps: [], startUnderway: undefined, ...(rejected !== undefined ? { rejectedVersion: rejected } : {}) });
   }
 
   /**

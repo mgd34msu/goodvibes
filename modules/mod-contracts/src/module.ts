@@ -728,7 +728,7 @@ export function createContractsModule(
       ctx.registerRpc({
         method: 'contracts.attempts.judgeBestOfN',
         riskClass: 'write',
-        description: 'Judge Best-of-N contract attempts using budget-equalized candidate packing and System One bestOfNSelector',
+        description: 'Have the decision model choose the best of several attempts at a contract',
         inputSchema: z.object({
           contractId: z.string().min(1),
           attemptIds: z.array(z.string().min(1)).optional(),
@@ -789,7 +789,7 @@ export function createContractsModule(
               result: 'escalate',
               policy,
               decisionIds: [],
-              receipt: { evaluatedBy: 'classic', reason: 'No System One port configured; owner pick required', candidates: pool.map((a) => a.id) },
+              receipt: { evaluatedBy: 'classic', reason: 'No decision model is set up, so pick one yourself.', candidates: pool.map((a) => a.id) },
             });
             return {
               evaluatedBy: 'classic',
@@ -931,7 +931,7 @@ export function createContractsModule(
       ctx.registerRpc({
         method: 'contracts.judgeGroup',
         riskClass: 'write',
-        description: 'Compare two attempts or task-group deliverables via System One groupJudgeBattery',
+        description: 'Have the decision model compare two attempts or results',
         inputSchema: z.object({
           contractId: z.string().min(1).optional(),
           criteria: z.string().min(1),
@@ -964,14 +964,14 @@ export function createContractsModule(
                 result: 'escalate',
                 policy: createAcceptancePolicySnapshot(contract.stakes),
                 decisionIds: [],
-                receipt: { evaluatedBy: 'classic', winner: 'tie', reason: 'No System One port configured' },
+                receipt: { evaluatedBy: 'classic', winner: 'tie', reason: 'No decision model is set up, so compare the two yourself.' },
               });
               checkId = check.id;
             }
             return {
               evaluatedBy: 'classic',
               winner: 'tie',
-              reason: 'No System One port configured',
+              reason: 'No decision model is set up, so compare the two yourself.',
               ...(checkId ? { checkId } : {}),
             };
           }
@@ -1034,7 +1034,7 @@ export function createContractsModule(
       ctx.registerRpc({
         method: 'contracts.verifyCitations',
         riskClass: 'write',
-        description: 'Project ±1 line cited evidence excerpts and verify each claim against its citation via System One',
+        description: 'Have the decision model check each claim against the lines it cites',
         inputSchema: z.object({
           contractId: z.string().min(1).optional(),
           citations: z.array(z.object({
@@ -1146,7 +1146,7 @@ export function createContractsModule(
               decisionIds,
               receipt: {
                 evaluatedBy: port ? 'system-one' : 'classic',
-                ...(!port ? { reason: 'No System One port configured; owner review required' } : {}),
+                ...(!port ? { reason: 'No decision model is set up, so check the claims yourself.' } : {}),
                 total: results.length,
                 supportedCount: results.filter((r) => r.supported).length,
                 checkResult: citationCheckResult,
@@ -1221,7 +1221,7 @@ export function createContractsModule(
       ctx.registerRpc({
         method: 'contracts.judgeDeliverable',
         riskClass: 'write',
-        description: 'Evaluate a contract deliverable and final answer against acceptance criteria with stakes-tiered System One batteries',
+        description: 'Have the decision model check a result against the conditions of its contract',
         inputSchema: z.object({
           contractId: z.string().min(1).optional(),
           stakes: z.enum(['high', 'critical']).optional(),
@@ -1267,7 +1267,7 @@ export function createContractsModule(
           const evidenceDigest = createHash('sha256').update(deliverable.evidence).digest('hex').slice(0, 16);
           const port = options?.judgmentPort?.();
           if (!port) {
-            return { evaluatedBy: 'classic', stakes, policy, satisfied: false, reason: 'No System One port configured; owner review required.' };
+            return { evaluatedBy: 'classic', stakes, policy, satisfied: false, reason: 'No decision model is set up, so look at this one yourself.' };
           }
           const { controller, cleanup } = createLinkedController(port, 15_000, 'Deliverable judge timed out');
           try {
@@ -1524,7 +1524,7 @@ export function createContractsModule(
       });
       ctx.registerTool?.({
         name: 'contract_verify_citations',
-        description: 'Verify claims against line-ranged evidence excerpts using System One citation checking.',
+        description: 'Check a claim against the lines of the text it cites.',
         riskClass: 'read',
         inputSchema: z.object({
           claim: z.string().min(1),
@@ -1557,7 +1557,7 @@ export function createContractsModule(
           });
           const port = options?.judgmentPort?.();
           if (!port) {
-            return { output: `Excerpt projected (${excerpt.length} chars); no System One port configured.`, detail: 'classic' };
+            return { output: `No decision model is set up, so the claim was not checked. The lines it cites:\n${excerpt}`, detail: 'classic' };
           }
           const rawSignal = toolCtx && typeof toolCtx === 'object'
             ? (toolCtx as { readonly signal?: unknown }).signal

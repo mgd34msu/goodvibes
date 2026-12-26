@@ -71,9 +71,6 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
       if (method === 'plugins.reload') {
         return { reloaded: ['alpha', 'beta'], failed: [], message: '\x1b[31mhot-swapped\x1b[0m' };
       }
-      if (method === 'shell.snapshot') {
-        return { cursor: 42, sessions: [{ id: 's1' }], permissionMode: 'ask' };
-      }
       return {};
     });
 
@@ -93,13 +90,11 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
     };
 
     await reloadCmd!.run([], ctx);
-    expect(calls).toEqual(['plugins.reload', 'shell.snapshot']);
+    expect(calls).toEqual(['plugins.reload']);
     expect(refreshedTools).toBe(true);
     expect(refreshedStatus).toBe(true);
-    expect(output).toContain('plugins: 2 reloaded');
-    expect(output).toContain('hot-swapped');
+    expect(output).toContain('2 plugins run again. hot-swapped');
     expect(output).not.toContain('\x1b[');
-    expect(output).toContain('cursor 42');
   });
 
   test('/reload falls back cleanly if daemon lacks plugins.reload RPC', async () => {
@@ -109,9 +104,6 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
     const client = createStubClient(async (method) => {
       if (method === 'plugins.reload') {
         throw new Error('Unknown RPC method: plugins.reload');
-      }
-      if (method === 'shell.snapshot') {
-        return { cursor: 9, sessions: [], permissionMode: 'plan' };
       }
       return {};
     });
@@ -128,8 +120,7 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
       exit: () => {},
     };
     await reloadCmd.run([], ctx);
-    expect(output).toContain('cursor 9');
-    expect(output).toContain('mode plan');
+    expect(output).toBe('This chat was loaded again.\n');
   });
 
   test('goodvibes mcp repin updates mcp-tool-pins.json offline cleanly with 0o600 and fails closed on corrupt JSON', async () => {
@@ -407,7 +398,7 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
       errOut: (s) => { err += s; },
       callDaemonRpc,
     })).toBe(0);
-    expect(out).toContain('Reloaded 1 plugin(s) (1 failed, 1 quarantined).');
+    expect(out).toContain("1 plugin runs again. 1 didn't start. 1 held back.");
 
     // /reload slash command parses canonical plugins array too
     const slashMap = buildSlashCommandMap(createBuiltinSlashCommands());
@@ -435,7 +426,7 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
       setTheme: () => {},
       exit: () => {},
     });
-    expect(slashReloadOut).toContain('plugins: 1 reloaded, 1 quarantined');
+    expect(slashReloadOut).toContain('1 plugin runs again. 1 held back.');
 
     // plugin run & invoke
     out = '';
@@ -481,7 +472,7 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
       errOut: (s) => { err += s; },
       callDaemonRpc,
     })).toBe(0);
-    expect(out).toContain('Unloaded plugin(s): ok-plug (0 active VM(s) remaining).');
+    expect(out).toContain('Stopped: ok-plug.');
 
     // Interactive unknown /greet dispatches to plugins.invokeCommand when listed by plugins.list
     const invokedSlash: Array<{ method: string; params: Record<string, unknown> }> = [];

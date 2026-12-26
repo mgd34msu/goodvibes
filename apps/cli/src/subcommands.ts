@@ -7,6 +7,7 @@ import {
   deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
   pastedSecret,
+  PERMISSION_MODE_MEANINGS,
   scheduleTimeText,
   typedSecret,
   type DeletedKey,
@@ -40,7 +41,6 @@ import { PASTE_INACTIVITY_TIMEOUT_MS } from './tui/composer.ts';
 import { TerminalInputDecoder, type TerminalEvent } from './tui/compositor.ts';
 import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
-import { MODE_MEANINGS } from './tui/setting-switches.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './tui/typed-ahead.ts';
 import { UnmarkedPastes } from './tui/unmarked-pastes.ts';
@@ -173,7 +173,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
   }
   return [
     '[Unit]',
-    'Description=GoodVibes v4 Local Daemon',
+    'Description=GoodVibes',
     'After=network.target',
     '',
     '[Service]',
@@ -683,10 +683,10 @@ export async function handleExtendedSubcommand(input: {
           const pickedMode = await invokeSetupPicker({
             title: 'GoodVibes Quick Setup (2/2) — Permission Mode',
             items: [
-              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Mode', detail: MODE_MEANINGS['jev-decides'] },
-              { id: 'ask', label: 'ask', category: 'Mode', detail: MODE_MEANINGS.ask },
-              { id: 'just-vibes', label: 'just-vibes', category: 'Mode', detail: MODE_MEANINGS['just-vibes'] },
-              { id: 'plan', label: 'plan', category: 'Mode', detail: MODE_MEANINGS.plan },
+              { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Mode', detail: PERMISSION_MODE_MEANINGS['jev-decides'] },
+              { id: 'ask', label: 'ask', category: 'Mode', detail: PERMISSION_MODE_MEANINGS.ask },
+              { id: 'just-vibes', label: 'just-vibes', category: 'Mode', detail: PERMISSION_MODE_MEANINGS['just-vibes'] },
+              { id: 'plan', label: 'plan', category: 'Mode', detail: PERMISSION_MODE_MEANINGS.plan },
             ],
             out,
             accessible: effectiveAccessible,

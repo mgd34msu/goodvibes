@@ -24,9 +24,12 @@ import { placeDisplayText, renderMermaidBlock } from './tui/mermaid.ts';
 import { OscPaletteFilter, probeTerminalPalette, sweepPaletteReplies, type OscReplyEvent } from './tui/palette-probe.ts';
 import { renderMarkdownAnsi } from './tui/renderer.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
+import { CHANGES_OVER_SSH, MODULE_SWITCH_OVER_SSH } from './tui/setting-switches.ts';
 import { MAX_HIGHLIGHT_INPUT_CHARS, SyntaxHighlighter } from './tui/syntax-highlighter.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
+import { stripAnsi } from './tui/width.ts';
 import { paintWorkTree } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -397,8 +400,8 @@ describe('CLI & TUI surface hardening and isolation', () => {
     expect(rpcCalls.some((c) => c.method.startsWith('git.'))).toBe(false);
     expect(rpcCalls.some((c) => c.method.startsWith('mcp.'))).toBe(false);
     expect(rpcCalls.some((c) => c.method === 'modal:changes' || c.method === 'modal:mcp')).toBe(false);
-    expect(out).toContain('Refused /modules enable');
-    expect(out).toContain('Refused /diff');
+    expect(out).toContain(MODULE_SWITCH_OVER_SSH);
+    expect(out).toContain(CHANGES_OVER_SSH);
 
     await slashMap.get('undo')!.run([], sshCtx);
     await slashMap.get('retry')!.run(['retry prompt'], sshCtx);
@@ -471,7 +474,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
       stderr: (s: string) => { errText += s; },
     });
     expect(exitCode).toBe(2);
-    expect(errText).toMatch(/Refused -c "modules\.enabled"/);
+    expect(errText).toContain('none can be switched on with --ssh');
   });
 
   test('MED-2: narrow approval bar wraps actions onto 2 rows at cols=50 and disables visibleApprovalId when clipped at cols=20', () => {
@@ -919,7 +922,7 @@ describe('CLI & TUI surface hardening and isolation', () => {
     ] as const) {
       const painted = paintWorkTree({ events, width: inputW });
       expect(painted.lines.length).toBeGreaterThan(0);
-      for (const line of painted.lines) {
+      for (const line of painted.lines.filter(isLine)) {
         expect(line.length).toBe(expectedW);
       }
     }
@@ -940,10 +943,9 @@ describe('CLI & TUI surface hardening and isolation', () => {
     const stateRendered = renderMermaidBlock(stateLines, 80);
     expect(stateRendered).not.toBeNull();
 
-    // MED-14: renderMarkdownAnsi caps huge code fences and SyntaxHighlighter refuses > MAX_HIGHLIGHT_INPUT_CHARS
-    const hugeFence = `\`\`\`ts\n${'const x = 1;\n'.repeat(3_500)}\`\`\``;
-    const renderedMd = renderMarkdownAnsi(hugeFence, resolveTuiTheme('plain'), 80);
-    expect(renderedMd.split('\n').length).toBeLessThan(2_100);
+    // Printed code keeps its last line however long it is; SyntaxHighlighter refuses > MAX_HIGHLIGHT_INPUT_CHARS
+    const hugeFence = `\`\`\`ts\n${'const x = 1;\n'.repeat(3_500)}const last = 2;\n\`\`\``;
+    expect(stripAnsi(renderMarkdownAnsi(hugeFence, resolveTuiTheme('plain'), 80))).toContain('│ const last = 2;');
 
     const highlighter = new SyntaxHighlighter();
     expect(highlighter.highlight('a'.repeat(MAX_HIGHLIGHT_INPUT_CHARS + 1), 'ts', false)).toBeNull();

@@ -20,12 +20,12 @@ export const SEARCH_RULES = {
   saidAfterMs: SAID_AFTER_MS,
 } as const;
 
-type StepAsData = Pick<Step, 'isAny' | 'name' | 'isHidden'> & { readonly like?: string | undefined };
+type StepAsData = Pick<Step, 'isAny' | 'name' | 'isHidden'> & { readonly like?: readonly string[] | undefined };
 
 /** The steps of each alternative. */
 const asData = (pattern: PathPattern): ReadonlyArray<readonly StepAsData[]> => pattern.map((first) => {
   const steps: StepAsData[] = [];
-  for (let at: Step | undefined = first; at; at = at.next) steps.push({ isAny: at.isAny, name: at.name, like: at.like?.source, isHidden: at.isHidden });
+  for (let at: Step | undefined = first; at; at = at.next) steps.push({ isAny: at.isAny, name: at.name, like: at.like?.parts, isHidden: at.isHidden });
   return steps;
 });
 

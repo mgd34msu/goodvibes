@@ -17,7 +17,8 @@ import { copyToClipboard } from './tui/selection-clipboard.ts';
 import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/session-loop.ts';
 import { resolveTuiTheme } from './tui/themes.ts';
 import { stripAnsi } from './tui/width.ts';
-import { paintWorkTree, WorkTreeFocusController, type LaneEvent } from './tui/work-tree.ts';
+import { paintWorkTree, WorkTreeFocusController, type LaneEvent, type PaintedWorkTree } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 const daemons: RunningDaemon[] = [];
@@ -436,10 +437,9 @@ describe('keybindings and composer', () => {
     await loopPromise;
   });
 
-  test('pruneTranscriptOverflow trims single oversized markdown blocks and materializes partially-pruned markdown blocks across rebuilds', async () => {
+  test('a very long reply can be read from its first line to its last, also after a change of the theme', async () => {
     const dir = makeTmpDir('gv-r5-prune-');
     const session = makeFakeSession('sess-prune');
-    // Create ONE single oversized assistant markdown message (> 10,000 lines)
     const hugeMarkdown = Array.from({ length: 10_350 }, (_, i) => `md-row-${i}`).join('\n');
     const harness = makeHarnessClient({
       ...createInitialClientState(),
@@ -496,23 +496,14 @@ describe('keybindings and composer', () => {
     });
     await readyPromise;
 
-    const beforeRebuild = ctrl!.getLastFrame()!;
-    expect(beforeRebuild.historyLines.length).toBeLessThanOrEqual(10_000);
-    const beforeText = beforeRebuild.historyLines.map((row) => row.map((c) => c.char).join('')).join('\n');
-    expect(beforeText).not.toContain('md-row-0\n');
-    expect(beforeText).toContain('md-row-10349');
+    const rows = (): string[] => ctrl!.getLastFrame()!.historyLines.map((row) => row.map((c) => c.char).join('').trim()).filter((row) => row.startsWith('md-row-'));
+    expect(rows()).toEqual(hugeMarkdown.split('\n'));
 
-    // Trigger rebuildTranscriptLines() via setThemeId: pruned block must stay materialized 1:1 (never resurrect pruned lines)
     ctrl!.feedInput('/theme-rebuild\r');
     await Promise.resolve();
     await Promise.resolve();
     expect(setThemeFn).toBeDefined();
-
-    const afterRebuild = ctrl!.getLastFrame()!;
-    expect(afterRebuild.historyLines.length).toBeLessThanOrEqual(10_000);
-    const afterText = afterRebuild.historyLines.map((row) => row.map((c) => c.char).join('')).join('\n');
-    expect(afterText).not.toContain('md-row-0\n');
-    expect(afterText).toContain('md-row-10349');
+    expect(rows()).toEqual(hugeMarkdown.split('\n'));
 
     ctrl!.exit();
     await loopPromise;
@@ -600,6 +591,7 @@ describe('keybindings and composer', () => {
       { kind: 'bead', id: 'bead-child', lane: 'spine', tool: 'read', arg: 'src/index.ts', status: 'ok' },
     ];
     const focus = new WorkTreeFocusController();
+    const textOf = ({ lines }: PaintedWorkTree): string => lines.filter(isLine).map((l) => l.map((c) => c.char).join('')).join('\n');
 
     // Initially folded: child bead is hidden, header block marks folded: true
     const painted0 = paintWorkTree({
@@ -608,7 +600,7 @@ describe('keybindings and composer', () => {
       foldedIds: focus.getFoldedIds(),
       unfoldedIds: focus.getUnfoldedIds(),
     });
-    const text0 = painted0.lines.map((l) => l.map((c) => c.char).join('')).join('\n');
+    const text0 = textOf(painted0);
     expect(text0).toContain('Initial Folded Turn');
     expect(text0).not.toContain('src/index.ts');
     expect(painted0.blocks.find((b) => b.id === 'turn-init-folded')?.folded).toBe(true);
@@ -624,8 +616,7 @@ describe('keybindings and composer', () => {
       unfoldedIds: focus.getUnfoldedIds(),
       focusedId: focus.getFocusedId(),
     });
-    const text1 = painted1.lines.map((l) => l.map((c) => c.char).join('')).join('\n');
-    expect(text1).toContain('src/index.ts');
+    expect(textOf(painted1)).toContain('src/index.ts');
     expect(painted1.blocks.find((b) => b.id === 'turn-init-folded')?.folded).toBeUndefined();
 
     // Press Left -> re-folds!
@@ -639,7 +630,7 @@ describe('keybindings and composer', () => {
       unfoldedIds: focus.getUnfoldedIds(),
       focusedId: focus.getFocusedId(),
     });
-    expect(painted2.lines.map((l) => l.map((c) => c.char).join('')).join('\n')).not.toContain('src/index.ts');
+    expect(textOf(painted2)).not.toContain('src/index.ts');
 
     // Press Right -> unfolds again!
     focus.handleKey({ name: 'right' }, painted2.blocks);
@@ -650,7 +641,7 @@ describe('keybindings and composer', () => {
       unfoldedIds: focus.getUnfoldedIds(),
       focusedId: focus.getFocusedId(),
     });
-    expect(painted3.lines.map((l) => l.map((c) => c.char).join('')).join('\n')).toContain('src/index.ts');
+    expect(textOf(painted3)).toContain('src/index.ts');
 
     // Programmatic setFolded(id, false) from fresh controller also unfolds
     const focus2 = new WorkTreeFocusController();
@@ -661,7 +652,7 @@ describe('keybindings and composer', () => {
       foldedIds: focus2.getFoldedIds(),
       unfoldedIds: focus2.getUnfoldedIds(),
     });
-    expect(painted4.lines.map((l) => l.map((c) => c.char).join('')).join('\n')).toContain('src/index.ts');
+    expect(textOf(painted4)).toContain('src/index.ts');
   });
 
   test('buildSurfaceModalLayer title budget never overflows narrow viewports (cols < 24)', () => {

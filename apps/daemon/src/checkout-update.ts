@@ -5,8 +5,8 @@ import { firstChars } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
-import { removeTree, removeTreeSync, writeFileAtomic } from '@goodvibes/sandbox';
-import { BootRollbackCoordinator, crashedAgain, CRASH_LOOP_WINDOW_MS, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
+import { removeTree, removeTreeSync, STUCK_AFTER_MS, writeFileAtomic } from '@goodvibes/sandbox';
+import { BootRollbackCoordinator, failedAgain, type BootReceipt, type UndoReason, type Undone } from './boot-rollback.ts';
 import { whatIsKept } from './kept-database.ts';
 import {
   byHand,
@@ -234,17 +234,17 @@ export class CheckoutUpdate {
   }
 
   /**
-   * Goes back from a version that is in place and has crashed again and again since, counted as for a release, or that
-   * the last start wanted gone.
+   * Goes back from a version that is in place and has failed to start again and again since, counted as for a release, or
+   * that the last start wanted gone.
    */
   async goBackFromFailure(dataDir: string, bootRollback: BootRollbackCoordinator): Promise<Undone | undefined> {
     const plan = this.planOnTrial(dataDir);
     if (!plan) return undefined;
     const noted = bootRollback.notedUndo();
     if (noted) return this.undo(dataDir, bootRollback, noted, 1);
-    const crashes = bootRollback.crashesSince(plan.begun);
-    if (crashes === undefined) return undefined;
-    return this.undo(dataDir, bootRollback, crashedAgain(plan.newest.label, crashes), crashes);
+    const failures = bootRollback.failuresSince(plan.begun);
+    if (failures === undefined) return undefined;
+    return this.undo(dataDir, bootRollback, failedAgain(plan.newest.label, failures), failures);
   }
 
   /** The version in place and the one it can go back to, while that is so. */
@@ -506,7 +506,7 @@ export class CheckoutUpdate {
     const { exitCode, stderr, stopped } = await this.run([bun, ...startArgs(args)], {
       env: this.env({ [CHECK_START_ENV]: '1', GOODVIBES_HOME: dataDir }),
       cwd: existsSync(cwd) ? cwd : this.root,
-      stuckAfterMs: CRASH_LOOP_WINDOW_MS,
+      stuckAfterMs: STUCK_AFTER_MS,
     });
     if (stopped) return 'the new version does not come up';
     return exitCode === 0 ? undefined : `the new version does not start: ${reasonIn(stderr) ?? `it ended with ${exitCode}`}`;

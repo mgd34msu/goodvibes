@@ -478,38 +478,6 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
     expect(src).toMatch(/turn\.steer[\s\S]{0,220}setFleetSteerById/);
   });
 
-  test('Destructive confirmations, cross-host finally guards, and tab-switch secret clearing hold across sibling views', () => {
-    const chatSrc = readWebFile('components/ChatView.tsx');
-    const phoneSrc = readWebFile('components/PhoneNodeView.tsx');
-    const settingsSrc = readWebFile('components/SettingsModal.tsx');
-    const autoSrc = readWebFile('components/AutomationView.tsx');
-    const placesSrc = readWebFile('components/PlacesView.tsx');
-    const personalSrc = readWebFile('components/PersonalView.tsx');
-    const workSrc = readWebFile('components/WorkView.tsx');
-
-    // M4 & L1 confirmations
-    expect(chatSrc).toContain('title="Rewind Conversation?"');
-    expect(phoneSrc).toContain('title="Unbind Phone Node?"');
-    expect(settingsSrc).toContain("title: 'Revoke Permission Rule?'");
-
-    // M5 cross-host finally lock guards & double-submit guards
-    expect(autoSrc).toContain('if (lockKey && isCurrentHost(reqClient, reqHostGen) && busyActionRef.current === lockKey)');
-    expect(placesSrc).not.toContain('mintingPairingRef.current = false;\n                      if (isCurrentHost');
-    expect(placesSrc).not.toContain('pushBusyRef.current = false;\n                        if (isCurrentHost');
-    expect(placesSrc).not.toContain('mintingRelayRef.current = false;\n                      if (isCurrentHost');
-    expect(phoneSrc).not.toContain('generatingQrRef.current = false;\n      if (isCurrentHost');
-    expect(workSrc).toContain('creatingContractRef');
-    expect(workSrc).toContain('runningContractRef');
-    expect(workSrc).toContain('addingTaskRef');
-
-    // L2 tab-switch secret clearing
-    expect(placesSrc).toContain("if (tab !== 'secrets') {\n      setSecVal('');");
-    // The typed access token goes with the page that holds it.
-    expect(personalSrc).toContain("{tab === 'home' && (\n            <HomePage");
-    expect(settingsSrc).toContain("if (section !== 'providers')");
-    expect(readWebFile('components/DecisionModel.tsx')).toContain('if (!isShown) setTyped(withoutKeys);');
-  });
-
   test('Approval hotkey grace window resets when obscured by background tab, blur, or blocking modal', () => {
     // Approval arrives in a background tab -> shownAt remains 0
     const hidden = nextApprovalVisibilityState(

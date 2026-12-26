@@ -131,9 +131,12 @@ EOF
   fi
 
   if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
-    echo "SHA-256 checksum mismatch for ${ASSET}!" >&2
+    echo "${ASSET} does not match its SHA-256 checksum. Nothing was changed." >&2
     echo "  expected: ${EXPECTED_SHA}" >&2
     echo "  actual:   ${ACTUAL_SHA}" >&2
+    if [ -z "$FROM_DIR" ]; then
+      echo "It arrived damaged, or the files of the release are being replaced right now. Try again in a few minutes." >&2
+    fi
     exit 1
   fi
 
@@ -302,6 +305,8 @@ fetch() {
   if [ "$fetched" -eq 23 ]; then
     rm -f "${WORK_DIR}/$1"
     echo "Not enough space on the disk: $1 does not fit into the $(($(free_kb) / 1024)) MB that are free in ${INSTALL_DIR}. Nothing was changed." >&2
+  elif [ "$fetched" -ne 0 ]; then
+    echo "$1 could not be downloaded, for the reason above. Nothing was changed. If the release is being replaced right now, it works again in a few minutes." >&2
   fi
   return "$fetched"
 }

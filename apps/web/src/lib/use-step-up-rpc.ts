@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { NotReachedError } from '@goodvibes/client-runtime';
+import { askOnce } from './pressed-twice.ts';
 import {
   StepUpCancelledError,
   callRpcWithStepUp,
@@ -99,7 +100,7 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
     };
   }, [drainQueueWithCancel]);
 
-  const callWithStepUp = useCallback(async <TResult = unknown>(
+  const ask = useCallback(async <TResult = unknown>(
     method: string,
     params?: Record<string, unknown>,
     options?: CallRpcWithStepUpOptions,
@@ -161,6 +162,14 @@ export function useStepUpRpc(client: StepUpRpcClient | null): {
       });
     }
   }, [rawClient]);
+
+  const callWithStepUp = useCallback(<TResult = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    options?: CallRpcWithStepUpOptions,
+  ): Promise<TResult> => (rawClient && !options?.signal
+    ? askOnce(rawClient, method, params, () => ask<TResult>(method, params, options))
+    : ask<TResult>(method, params, options)), [rawClient, ask]);
 
   const handleVerified = useCallback(async (assertion: string, verifiedPromptId?: string): Promise<void> => {
     const current = queueRef.current[0];

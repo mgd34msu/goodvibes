@@ -30,12 +30,7 @@ import type { ClientRelayOptions, RelayTunnelConnection } from './relay-client.t
 import type { ClientRoute, MultiRouteSelector, ResumeRaceTimer } from './routes.ts';
 import type { ShareSignInOptions } from './share-sign-in.ts';
 import type { ClientRuntimeState } from './state-reducer.ts';
-import {
-  expandWireIdsWithStats,
-  measureUtf8Bytes,
-  type StreamBudgetOptions,
-  type StreamBudgetSnapshot,
-} from './wire-compact.ts';
+import { expandWireIds } from './wire-compact.ts';
 
 export type ClientTransportMode = 'ws' | 'sse' | 'auto';
 export type ActiveClientTransport = 'ws' | 'sse' | 'relay';
@@ -53,11 +48,9 @@ export interface GoodVibesClientOptions extends ShareSignInOptions {
   readonly routeSelector?: MultiRouteSelector | undefined;
   readonly environmentId?: string | undefined;
   readonly relay?: ClientRelayOptions | undefined;
-  readonly streamBudget?: StreamBudgetOptions | undefined;
   readonly resumeReplacementAfterMs?: number | undefined;
   readonly directHeadStartMs?: number | undefined;
   readonly routeRaceTimer?: ResumeRaceTimer | undefined;
-  readonly onStreamOverflow?: ((snapshot: StreamBudgetSnapshot) => void) | undefined;
   readonly onEvent?: ((envelope: EventEnvelope) => void) | undefined;
   /**
    * Called right before something new is taken in: an event, an answer, another state of the connection. Not for the
@@ -172,10 +165,8 @@ export function resetChunkState(chunkState: PendingChunkStream): void {
   chunkState.chars = 0;
 }
 
-export function reassembleIncomingWsMessage(
-  chunkState: PendingChunkStream,
-  raw: string,
-): { readonly frame: unknown; readonly byteLength: number } | undefined {
+/** The message that `raw` is, or the one that it completes. */
+export function reassembleIncomingWsMessage(chunkState: PendingChunkStream, raw: string): unknown {
   if (raw.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS) return undefined;
   let parsedJson: unknown;
   try {
@@ -187,7 +178,7 @@ export function reassembleIncomingWsMessage(
     if (chunkState.id !== undefined) {
       resetChunkState(chunkState);
     }
-    return { frame: parsedJson, byteLength: measureUtf8Bytes(raw) };
+    return parsedJson;
   }
   const chunk = parseWsChunkFrame(parsedJson);
   if (!chunk) {
@@ -214,7 +205,7 @@ export function reassembleIncomingWsMessage(
   const joined = chunkState.parts.join('');
   resetChunkState(chunkState);
   try {
-    return { frame: JSON.parse(joined) as unknown, byteLength: measureUtf8Bytes(joined) };
+    return JSON.parse(joined) as unknown;
   } catch {
     return undefined;
   }
@@ -226,22 +217,8 @@ export function eventSeqIn(frame: unknown): number {
   return kind === 'event' && typeof envelope?.seq === 'number' ? envelope.seq : 0;
 }
 
-export function decodeIncomingWirePayload<T>(
-  compactOption: boolean | undefined,
-  rawPayload: T,
-  rawByteLength: number,
-): { readonly payload: T; readonly effectiveBytes: number } {
-  if (compactOption === false) {
-    return { payload: rawPayload, effectiveBytes: rawByteLength };
-  }
-  if (rawPayload && typeof rawPayload === 'object' && Object.prototype.hasOwnProperty.call(rawPayload, '$ids')) {
-    const res = expandWireIdsWithStats(rawPayload);
-    return {
-      payload: res.value,
-      effectiveBytes: rawByteLength + res.addedBytes,
-    };
-  }
-  return { payload: rawPayload, effectiveBytes: rawByteLength };
+export function decodeIncomingWirePayload<T>(compactOption: boolean | undefined, rawPayload: T): T {
+  return compactOption === false ? rawPayload : expandWireIds(rawPayload);
 }
 
 /** The address of a socket, which tells the service what this client can do. */
@@ -340,7 +317,7 @@ export interface ClientTransportContext {
   resolveCurrentWsUrl(): string;
   resolveCurrentHttpBaseUrl(): string;
   hasMultiRouteOrRelay(): boolean;
-  handleFrame(frame: WsServerFrame, rawByteLength?: number): void;
+  handleFrame(frame: WsServerFrame): void;
   sendFrame(frame: WsClientFrame): void;
   triggerSnapshotResync(): void;
   /** Goes on behind an event that can't be taken in, and has what is shown loaded anew. 0 for one without a number. */

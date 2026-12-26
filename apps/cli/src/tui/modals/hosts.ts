@@ -293,7 +293,7 @@ export function buildHostsModal(input: {
                     style: { fg: tokens.textFaint },
                   }]
                 : []),
-              ...(input.powerSummary ? [{ text: '' }, { text: `This computer: ${sanitizeModalInput(input.powerSummary)}`, style: { fg: tokens.textFaint } }] : []),
+              ...(input.powerSummary ? [{ text: '' }, { text: sanitizeModalInput(input.powerSummary), style: { fg: tokens.textFaint } }] : []),
             ]
           : [{ text: 'Enter goes on with the selected host. Ctrl+N adds one.', style: { fg: tokens.textFaint } }]),
       ];

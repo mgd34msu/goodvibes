@@ -950,7 +950,7 @@ describe('ManagedPolicy ceiling clamping & PolicyGate enforcement', () => {
         mode: 'yolo',
       });
       expect(unsandboxedExec.action).toBe('deny');
-      expect(unsandboxedExec.reason).toContain('requires OS sandbox containment');
+      expect(unsandboxedExec.reason).toContain('only in the sandbox');
 
       // Plan-capped via maxAutonomyLevel: 'off' blocks writes & mutating execs even when requesting just-vibes/yolo
       const offCappedGate = new PolicyGate({

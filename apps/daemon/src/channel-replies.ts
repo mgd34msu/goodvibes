@@ -235,7 +235,7 @@ export class ChannelReplies {
       if (turn?.messageId === undefined) return;
       const instruction = instructionAfter(this.sink, event);
       if (instruction) this.expect(sessionId, instruction.id, turn.chat);
-      else this.say(turn.chat, '[GoodVibes] Request was cancelled before completion.', sessionId, turnId);
+      else this.say(turn.chat, '[GoodVibes] The agent was stopped.', sessionId, turnId);
       return;
     }
     const turn = this.end(event);
@@ -245,7 +245,7 @@ export class ChannelReplies {
       return;
     }
     const reason = event.error.trim();
-    this.say(turn.chat, reason ? `[GoodVibes] Turn failed: ${firstChars(reason, 400)}` : '[GoodVibes] Turn failed before a reply could be generated.', sessionId, turnId);
+    this.say(turn.chat, reason ? `[GoodVibes] The agent could not finish: ${firstChars(reason, 400)}` : '[GoodVibes] The agent could not finish.', sessionId, turnId);
   }
 
   private begin({ sessionId, turnId, goesOnFrom, userMessageId: messageId }: Extract<SessionEvent, { type: 'turn.started' }>): void {

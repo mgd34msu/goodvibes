@@ -77,7 +77,7 @@ function takeOver(ctx: ClientTransportContext, ws: WebSocket, route: ClientRoute
       finish(false);
       try { ws.close(); } catch { /* ignore */ }
     };
-    const take = (frame: WsServerFrame, bytes: number): void => {
+    const take = (frame: WsServerFrame): void => {
       if (frame.kind === 'event' && frame.envelope.seq > 0 && frame.envelope.seq <= ctx.state.cursor) return;
       // With a gap or a snapshot the service starts over: what the stream brings belongs to before
       const isNext = frame.kind === 'pong' || frame.kind === 'gap' || frame.kind === 'snapshot';
@@ -89,15 +89,14 @@ function takeOver(ctx: ClientTransportContext, ws: WebSocket, route: ClientRoute
         finish(true);
         adoptConnectedWebSocket(ctx, ws, route, { goesOn: frame.kind === 'pong' });
       }
-      ctx.handleFrame(frame, bytes);
+      ctx.handleFrame(frame);
     };
     ws.addEventListener('message', (ev) => {
       if (settled || typeof ev.data !== 'string') return;
       try {
-        const assembled = reassembleIncomingWsMessage(chunks, ev.data);
-        if (!assembled || !assembled.frame || typeof assembled.frame !== 'object') return;
-        const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
-        take(decoded.payload as WsServerFrame, decoded.effectiveBytes);
+        const frame = reassembleIncomingWsMessage(chunks, ev.data);
+        if (!frame || typeof frame !== 'object') return;
+        take(decodeIncomingWirePayload(ctx.options.compact, frame) as WsServerFrame);
       } catch {
         // A frame that can't be read is left out, as on every connection
       }

@@ -1,8 +1,9 @@
-/** Asks in threads who holds a connection. */
+/** Asks in threads who holds a connection, and which browsers are running. */
 import { existsSync } from 'node:fs';
-import { availableParallelism } from 'node:os';
+import { availableParallelism, homedir } from 'node:os';
+import { rememberBrowsersWith } from './browser-profiles.ts';
 import { currentMarking } from './connection-holder.ts';
-import type { AskedConnection, HolderAnswer, HolderQuestion } from './holder-worker-entry.ts';
+import type { AskedConnection, BrowserQuestion, HolderAnswer, HolderQuestion } from './holder-worker-entry.ts';
 import { KeptThread } from './kept-thread.ts';
 
 const BUNDLED_WORKER = '/$bunfs/root/packages/sandbox/src/holder-worker-entry.js';
@@ -76,6 +77,23 @@ export function isUsersConnection(connection: AskedConnection): Promise<boolean>
   waiting.push({ connection, answer: resolve });
   void answerWaiting();
   return promise;
+}
+
+/** A thread of its own, so that no page waits for it. */
+const browserThread = new KeptThread<BrowserQuestion, string[]>(workerFile, IDLE_MS);
+let isLookingForBrowsers = false;
+
+/** Finds the browsers of the user that are running, and closes their folders to commands wherever these are. */
+export async function closeRunningBrowsers(terminals: readonly number[]): Promise<void> {
+  if (isLookingForBrowsers) return;
+  isLookingForBrowsers = true;
+  try {
+    rememberBrowsersWith(await browserThread.ask({ marking: currentMarking(), terminals }), process.env['HOME']?.trim() || homedir());
+  } catch {
+    // It is looked for them again with the next page.
+  } finally {
+    isLookingForBrowsers = false;
+  }
 }
 
 /** Starts the threads that `isUsersConnection` needs with as many processes as there are now, so that the first page needn't wait. */

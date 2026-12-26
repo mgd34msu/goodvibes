@@ -57,6 +57,7 @@ import { roleLinesToCells, SyntaxHighlighter } from './tui/syntax-highlighter.ts
 import { resolveTuiTheme } from './tui/themes.ts';
 import { getDisplayWidth, stripAnsi, truncateDisplay, wrapAnsiLine } from './tui/width.ts';
 import { paintWorkTree, WorkTreeFocusController, WorkTreeFoldStore, type LaneEvent } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -776,13 +777,13 @@ describe('P2 & P3 Parity & Edge Cases', () => {
 
     // Rows never exceed the width, opened or not
     const lightPainted = paintWorkTree({ events, width: 40, expandedIds: new Set(['b1']), unfoldedIds: new Set(['s1']), isLight: true });
-    expect(lightPainted.lines.every((row) => row.length === 40)).toBe(true);
-    expect(lightPainted.lines.map((row) => row.map((c) => c.char).join('')).join('\n')).toContain('line 2');
+    expect(lightPainted.lines.every((row) => isLine(row) && row.length === 40)).toBe(true);
+    expect(lightPainted.lines.filter(isLine).map((row) => row.map((c) => c.char).join('')).join('\n')).toContain('line 2');
 
     // Folding a spawned lane hides its child bead & merge rows; folding a turn hides everything under it
     const foldedLane = paintWorkTree({ events, width: 60, foldedIds: new Set(['s1']) });
     expect(foldedLane.lines.length).toBeLessThan(lightPainted.lines.length);
-    expect(foldedLane.lines.map((r) => r.map((c) => c.char).join('')).join('\n')).not.toContain('grep token');
+    expect(foldedLane.lines.filter(isLine).map((r) => r.map((c) => c.char).join('')).join('\n')).not.toContain('grep token');
 
     const foldedTurn = paintWorkTree({ events, width: 60, foldedIds: new Set(['h1']) });
     expect(foldedTurn.lines.length).toBe(1);

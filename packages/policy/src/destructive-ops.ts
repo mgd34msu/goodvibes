@@ -879,15 +879,15 @@ export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()
     const checkRawChmodPos = (posList: readonly string[], isRef: boolean): string | undefined => {
       if (isRef && posList.length >= 1) {
         if (posList.some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
-          return 'recursively copying arbitrary permissions onto / or home directory with chmod --reference';
+          return 'giving the whole system or your home folder the rights of another file (chmod --reference)';
         }
       }
       if (!isRef && posList.length >= 2) {
         const modeKind = isCatastrophicChmodMode(posList[0]!);
         if (modeKind && posList.slice(1).some((t) => isCatastrophicRmTargetPath(t, defaultCwd, homeDir))) {
           return modeKind === 'world-writable'
-            ? 'recursively making / or home directory world-writable with chmod'
-            : 'recursively wiping permissions on / or home directory with chmod';
+            ? 'letting every account of this computer change the whole system or your home folder (chmod)'
+            : 'taking away the rights to the whole system or to your home folder (chmod)';
         }
       }
       return undefined;
@@ -925,14 +925,14 @@ export function hasCatastrophicSystemOpInPrograms(
         || (op === '>&' && !REDIRECT_FD_PREFIX_RE.test(r.operator) && !/^(?:\d+-?|-)$/.test(r.target.value));
       if (isFileWrite) {
         if (isRawBlockDeviceTargetOrDynamic(r.target.value, r.target.built, cwd, homeDir, assignedMap)) {
-          return 'redirecting output onto a raw block device';
+          return 'writing straight onto a disk';
         }
       }
     }
     if (p === 'chmod') {
       const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
       if (expanded.truncated) {
-        return 'recursively wiping permissions on / or home directory with chmod';
+        return 'taking away the rights to the whole system or to your home folder (chmod)';
       }
       for (const combo of expanded.combos) {
         let recursive = false;
@@ -997,7 +997,7 @@ export function hasCatastrophicSystemOpInPrograms(
           positionals.push({ value: tok, built, argIdx: item.argIdx });
         }
         if (hasUnresolvedSplittablePreDash) {
-          return 'recursively wiping permissions on / or home directory with chmod';
+          return 'taking away the rights to the whole system or to your home folder (chmod)';
         }
         const checkChmodPositionals = (
           posList: ReadonlyArray<{ readonly value: string; readonly built: boolean; readonly argIdx: number }>,
@@ -1007,7 +1007,7 @@ export function hasCatastrophicSystemOpInPrograms(
             if (
               posList.some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap, false))
             ) {
-              return 'recursively copying arbitrary permissions onto / or home directory with chmod --reference';
+              return 'giving the whole system or your home folder the rights of another file (chmod --reference)';
             }
           }
           if (!isRef && posList.length >= 2) {
@@ -1028,8 +1028,8 @@ export function hasCatastrophicSystemOpInPrograms(
               && posList.slice(1).some((t) => targetIsCatastrophicOrUnresolvableDynamic(t.value, t.built, cwd, homeDir, assignedMap, false))
             ) {
               return modeKind === 'world-writable'
-                ? 'recursively making / or home directory world-writable with chmod'
-                : 'recursively wiping permissions on / or home directory with chmod';
+                ? 'letting every account of this computer change the whole system or your home folder (chmod)'
+                : 'taking away the rights to the whole system or to your home folder (chmod)';
             }
           }
           return undefined;
@@ -1061,7 +1061,7 @@ export function hasCatastrophicSystemOpInPrograms(
           const rawArg = prog.args[ti]!;
           const rawBuilt = Boolean(prog.words[ti + 1]?.built);
           if (isRawBlockDeviceTargetOrDynamic(rawArg, rawBuilt, cwd, homeDir, assignedMap)) {
-            return 'writing directly to a raw block device with tee';
+            return 'writing straight onto a disk (tee)';
           }
         }
       }
@@ -1073,7 +1073,7 @@ export function hasCatastrophicSystemOpInPrograms(
           if (!afterDash && !item.unresolved && tok === '--') { afterDash = true; continue; }
           if (!afterDash && !item.unresolved && tok.startsWith('-') && tok.length > 1) continue;
           if (isRawBlockDeviceTargetOrDynamic(tok, built, cwd, homeDir, assignedMap)) {
-            return 'writing directly to a raw block device with tee';
+            return 'writing straight onto a disk (tee)';
           }
         }
       }
@@ -1124,14 +1124,14 @@ export function hasCatastrophicSystemOpInPrograms(
       if (expanded.truncated) {
         for (let di = 0; di < prog.args.length; di += 1) {
           if (checkDdOperand(prog.args[di]!, Boolean(prog.words[di + 1]?.built), true)) {
-            return 'overwriting a raw block device with dd';
+            return 'overwriting a disk (dd)';
           }
         }
       }
       for (const combo of expanded.combos) {
         for (const item of combo) {
           if (checkDdOperand(item.value, item.built, item.unresolved)) {
-            return 'overwriting a raw block device with dd';
+            return 'overwriting a disk (dd)';
           }
         }
       }
@@ -1166,7 +1166,7 @@ export function hasCatastrophicSystemOpInPrograms(
       };
       const expanded = expandProgramArgCandidates(prog, assignedMap, homeDir, cwd);
       if (expanded.truncated) {
-        return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
+        return 'deleting the files of the whole system, of a system folder or of your home folder (find)';
       }
       for (const combo of expanded.combos) {
         let fi = 0;
@@ -1334,11 +1334,11 @@ export function hasCatastrophicSystemOpInPrograms(
         if (hasDeleteAction) {
           for (const sp of startPoints) {
             if (targetIsCatastrophicOrUnresolvableDynamic(sp.value, sp.built, cwd, homeDir, assignedMap)) {
-              return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
+              return 'deleting the files of the whole system, of a system folder or of your home folder (find)';
             }
             const cleaned = sp.value.trim().replace(/^["']|["']$/g, '');
             if (prog.cwdOpaque === true && WHOLE_FOLDER_RE.test(withoutUnknownValues(cleaned) ?? '.')) {
-              return 'recursively deleting files under an opaque working directory with find -delete / -exec rm';
+              return 'deleting all files of a folder that is only known when the command runs (find)';
             }
             const spExpanded = expandShellAssignedVars(cleaned, assignedMap, homeDir, cwd);
             for (const expVal of spExpanded.values) {
@@ -1347,7 +1347,7 @@ export function hasCatastrophicSystemOpInPrograms(
                 braceRes.truncated
                 && (expVal.startsWith('/') || expVal.startsWith('{') || expVal.includes('..') || CATASTROPHIC_FIND_SYSTEM_DIRS.has(resolve(cwd)))
               ) {
-                return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
+                return 'deleting the files of the whole system, of a system folder or of your home folder (find)';
               }
               for (const variant of braceRes.values) {
                 const resolvedSp = normalizeCandidatePath(variant, cwd, homeDir) ?? resolve(cwd, variant);
@@ -1371,7 +1371,7 @@ export function hasCatastrophicSystemOpInPrograms(
                   || extglobHit
                   || (/[*?[]/.test(normSp) && [...CATASTROPHIC_FIND_SYSTEM_DIRS].some((dir) => shellGlobMatches(normSp, dir)))
                 ) {
-                  return 'recursively deleting files under root, home, or a system directory with find -delete / -exec rm';
+                  return 'deleting the files of the whole system, of a system folder or of your home folder (find)';
                 }
               }
             }

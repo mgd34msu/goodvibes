@@ -10,6 +10,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { deletionsInCode } from './code-deletions.ts';
 import { isCatastrophicRmTargetPath } from './destructive-ops.ts';
 import { inspectInlineCode } from './inline-code-inspection.ts';
+import { neverRunAtAll } from './policy-types.ts';
 import { hereText, walkShellCommand, type ShellWord, type WalkedProgram } from './shell-ast/index.ts';
 import { consumeSshClusteredFlag, SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
 import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
@@ -51,7 +52,7 @@ const mayDelete = (text: string): boolean =>
   text.includes("$'") || /rm|unlink|shred|delete|remove|clean/.test(text.replace(/['"\\\r\n]/g, ''));
 
 const notRun = (why: string): string => `Not run: a deletion has to name the actual path. ${why}`;
-const ROOT_OR_HOME = 'Blocked by never-run hard safety rail: deleting the root or home directory.';
+const ROOT_OR_HOME = neverRunAtAll('deleting the whole system or your home folder');
 const HIDDEN = notRun("This command doesn't show which paths it deletes. List them first, then delete them by name with rm.");
 const GIT_CLEAN = notRun('List what this deletes with `git clean -n` and the same options, then delete those paths by name.');
 const quoted = (raw: string): string => `\`${raw.length > 80 ? `${firstChars(raw, 80)}…` : raw}\``;

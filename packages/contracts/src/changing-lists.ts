@@ -22,6 +22,8 @@ export const CHANGING_LISTS = [
   'payments',
   /** The user's machines in a group, which of them are linked, and whether this one can be reached. */
   'machines',
+  /** Those that are paired: one is added, gets another name, or is removed. */
+  'devices',
 ] as const;
 
 export const ChangingListSchema = z.enum(CHANGING_LISTS);

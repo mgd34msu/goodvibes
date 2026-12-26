@@ -6,6 +6,7 @@ import {
   type DriverBackgroundWork,
   type DriverResumeState,
   type DriverTurnPoint,
+  type KnownPosition,
 } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 
@@ -54,6 +55,11 @@ export function sharedPart(
   return undefined;
 }
 
+/** How far GoodVibes has the program's conversation. One from before that was noted it has up to its last message. */
+export function knownPosition({ known }: DriverResumeState, lastMessage: MessageRecord | undefined): KnownPosition | undefined {
+  return known ?? (lastMessage && { at: lastMessage.updatedAt });
+}
+
 /** Whether the program still has the conversation where it keeps them now. */
 export function hasConversation(place: string | undefined, earlier: ReopenableConversation): boolean {
   return earlier.place === undefined || place === undefined || earlier.place === place;
@@ -85,6 +91,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
     const title = resume?.['title'];
     const mode = resume?.['mode'];
     const attached = parseAttached(resume?.['attached']);
+    const known = parseKnown(resume?.['known']);
     const work = Array.isArray(resume?.['backgroundWork']) ? resume['backgroundWork'].flatMap(parseWork) : [];
     const turns = Array.isArray(resume?.['turns']) ? resume['turns'].flatMap(parseTurn) : [];
     if (typeof cwd !== 'string' || typeof hash !== 'string' || typeof sessionId !== 'string') return undefined;
@@ -106,6 +113,7 @@ function parseConversation(json: string, lastMessageId: string): ReopenableConve
         ...(typeof title === 'string' ? { title } : {}),
         ...(typeof mode === 'string' ? { mode } : {}),
         ...(attached ? { attached } : {}),
+        ...(known ? { known } : {}),
         ...(work.length > 0 ? { backgroundWork: work } : {}),
         ...(resume?.['stoppedOnFailure'] === true ? { stoppedOnFailure: true } : {}),
       },
@@ -119,6 +127,16 @@ function parseAttached(value: unknown): DriverAttachedSize | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const { bytes, pages } = value as Record<string, unknown>;
   return typeof bytes === 'number' && typeof pages === 'number' ? { bytes, pages } : undefined;
+}
+
+function parseKnown(value: unknown): KnownPosition | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { lastId, at, open } = value as Record<string, unknown>;
+  if (typeof at !== 'number') return undefined;
+  const { marks, from } = (open ?? {}) as Record<string, unknown>;
+  const place = parseKnown(from);
+  const isOpen = Array.isArray(marks) && marks.length > 0 && marks.every((mark) => typeof mark === 'string');
+  return { at, ...(typeof lastId === 'string' ? { lastId } : {}), ...(isOpen && place ? { open: { marks, from: place } } : {}) };
 }
 
 function parseWork(value: unknown): DriverBackgroundWork[] {
@@ -195,15 +213,16 @@ export class DriverConversations {
       readonly title: string;
       /** None when the program does not tell what was said in it. */
       readonly lastMessageId: string | undefined;
+      readonly known: KnownPosition | undefined;
     },
   ): void {
-    const { nativeId, title, lastMessageId, ...where } = taken;
+    const { nativeId, title, lastMessageId, known, ...where } = taken;
     this.set(sessionId, program, {
       ...where,
       isNonOwner: false,
       // It has none of GoodVibes' instructions yet; they go to it with the first message.
       instructionsHash: '',
-      resume: { sessionId: nativeId, title },
+      resume: { sessionId: nativeId, title, known },
       lastMessageId: lastMessageId ?? NOT_TOLD,
     }, undefined);
   }
@@ -255,12 +274,12 @@ export class DriverConversations {
       .run(sessionId, lastMessageId);
   }
 
-  /** `lastTurn`: the message the newest turn began with, which `lastMessageId` ends. */
+  /** `newEnds`: the last message of the turns that have come or gone on, by the message each began with. */
   set(
     sessionId: string,
     program: string,
     conversation: Omit<ReopenableConversation, 'turnEnds'>,
-    lastTurn: string | undefined,
+    newEnds: Readonly<Record<string, string>> | undefined,
   ): void {
     const { lastMessageId, resume, ...scope } = conversation;
     const turns = (resume.turns ?? []).slice(-MAX_KEPT_TURNS).map(({ messageId, nativeId, writtenIds }) => (
@@ -269,7 +288,7 @@ export class DriverConversations {
     const known = turns.length > 0 ? this.get(sessionId, program)?.turnEnds : undefined;
     const turnEnds: Record<string, string> = {};
     for (const { messageId } of turns) {
-      const end = messageId === lastTurn ? lastMessageId : known?.[messageId];
+      const end = newEnds?.[messageId] ?? known?.[messageId];
       if (end) turnEnds[messageId] = end;
     }
     const rest = { ...scope, turnEnds, resume: { ...resume, turns } };

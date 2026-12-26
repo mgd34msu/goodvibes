@@ -18,6 +18,7 @@ import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
+import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import { behindShell, detectMountHelper, helperArgs, helperList, type LaterCovers, mountArgs, mountsOf, type Mount } from './mounts.ts';
@@ -352,6 +353,7 @@ export function wrapContainedCommand(
         extraRoBinds: [...(options.extraRoBinds ?? []), ...gitFolders.filter((git) => !git.writable).map((git) => git.path), ...pointers],
       };
     }
+    const lfsHooks = options.noOtherPrograms || options.forGit ? undefined : setUpLfsHooks(gitFolders);
     const isInOwnFolder = (path: string): boolean => {
       if (!ownFolders.some((folder) => isPathAtOrInside(path, folder))) return false;
       // A worktree in GoodVibes' own folder, which stays closed.
@@ -1362,11 +1364,11 @@ export function wrapContainedCommand(
 
       return applyPostWrapResourceLimits(
         {
-          ...(standIns || check
+          ...(standIns || check || lfsHooks
             ? {
                 release: onlyOnce(() => {
                   if (worktrees && !check && !options.noOtherPrograms) openWorktrees(worktrees.folders, worktrees.rights);
-                  return (standIns ?? check)?.finish() ?? [];
+                  return [...((standIns ?? check)?.finish() ?? []), ...(lfsHooks?.() ?? [])];
                 }),
                 keepFor: (pid: number) => standIns?.keepFor(pid),
               }
@@ -1445,11 +1447,11 @@ export function wrapContainedCommand(
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
-      ...(gitCopies || shared || check || decided.length > 0
+      ...(gitCopies || shared || check || lfsHooks || decided.length > 0
         ? {
             release: onlyOnce(() => {
               openWorktrees(decided, rightsBefore);
-              return [...((gitCopies ?? check)?.finish() ?? []), ...(shared ? noteOnTaken(shared) : [])];
+              return [...((gitCopies ?? check)?.finish() ?? []), ...(lfsHooks?.() ?? []), ...(shared ? noteOnTaken(shared) : [])];
             }),
           }
         : {}),

@@ -15,6 +15,7 @@ test('a command commits as the person would in that folder, and sees nothing pri
     writeFileSync(join(home, '.gitconfig'), [
       '[user]', 'name = Me', 'email = me@example.invalid',
       '[url "https://private@example.invalid/"]', 'insteadOf = x:',
+      '[filter "lfs"]', 'process = git-lfs filter-process', '[filter "other"]', 'clean = private-program',
       '[includeIf "gitdir:~/work/"]', 'path = work.inc',
       '[includeIf "gitdir:~/elsewhere/"]', 'path = elsewhere.inc',
     ].join('\n'));
@@ -33,7 +34,10 @@ test('a command commits as the person would in that folder, and sees nothing pri
     expect(await run('work', `cd a && ${commit}`)).toBe('Me me@work.invalid\n');
     expect(await run('.', `cd own && ${commit}`)).toBe('Me me@example.invalid\n');
     expect(await run('own', 'git config --global user.name Later && git commit -q --allow-empty -m x && git log -1 --format=%an')).toBe('Later\n');
-    expect(await run('own', 'git config --list; cat "$(dirname "$GIT_CONFIG_SYSTEM")"/*')).not.toContain('private');
+    const seen = await run('own', 'git config --list; cat "$(dirname "$GIT_CONFIG_SYSTEM")"/*');
+    expect(seen).not.toContain('private');
+    // Without it, a command would store large files in Git itself.
+    expect(seen).toContain('filter.lfs.process=git-lfs filter-process\n');
   } finally {
     for (const [name, value] of before) {
       if (value === undefined) delete process.env[name];

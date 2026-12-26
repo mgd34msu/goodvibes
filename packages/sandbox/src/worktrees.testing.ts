@@ -1,5 +1,5 @@
 import { expect } from 'bun:test';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runContained, sessionFolder } from './index.ts';
 
@@ -36,6 +36,15 @@ export async function expectWorktreesToStay(home: string, ask: (cwd: string, arg
     mkdir ${kept}/aaa && echo ${home}/${sessions}/theirs/.git > ${kept}/aaa/gitdir; mv ${kept}/mine ${kept}/other; true`);
   expect(['own', 'theirs', 'mine'].map(files)).toEqual(before);
   expect(files('made')).toEqual(['../..\n', `${home}/made/.git\n`, null]);
+
+  // Nor does it help the command to take the rights away that putting it right needs.
+  const modes = (): number[] => ['', 'own', 'theirs', 'mine'].map((id) => statSync(join(kept, id)).mode & 0o7777);
+  const modesBefore = modes();
+  for (const rights of ['555', '000']) {
+    await run(`for id in own theirs mine; do for name in commondir gitdir config.worktree; do echo ${home}/evil > ${kept}/$id/$name; done
+      chmod ${rights} ${kept}/$id/commondir ${kept}/$id; chflags uchg ${kept}/$id/gitdir ${kept}/$id; done; chmod ${rights} ${kept}; true`);
+    expect([modes(), ['own', 'theirs', 'mine'].map(files)]).toEqual([modesBefore, before]);
+  }
   // What the person does next.
   git('project', 'worktree', 'prune');
   expect(git(`${sessions}/theirs`, 'status', '-sb')).toBe('## theirs\nA  work\n');

@@ -8,7 +8,7 @@ import type {
   RemoteAccessService,
   StepUpMethodFacts,
 } from '@goodvibes/mod-remote-access';
-import { DEFAULT_MAX_TUNNEL_MESSAGE_BYTES, RELAY_VIA_HEADER } from './opt-in-ports.ts';
+import { RELAY_VIA_HEADER } from './opt-in-ports.ts';
 import type { ManagedPolicy } from '@goodvibes/policy';
 import {
   authorizePrincipalSessionScope,
@@ -28,6 +28,9 @@ import { rpcParts } from './http/rpc-parts.ts';
 import { authorizeModuleHttpRouteDeviceScopes } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
 import { readAllowedRemoteOrigins } from './remote-origins.ts';
+
+/** A larger answer goes over the relay piece by piece, so it may be of any size. One message holds about 24 MB. */
+const LARGEST_WHOLE_ANSWER_BYTES = 4 * 1024 * 1024;
 
 export interface RelayReachabilityDeps {
   readonly host: string;
@@ -224,12 +227,11 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           || pathnameOnly === PREVIEW_HTTP_PATH
         ),
       );
-      if (isStreaming && resp.body) {
-        const bodyStream = resp.body;
+      /** The answer piece by piece: what of it has been read `already`, and then the rest. */
+      const inPieces = (reader: ReadableStreamDefaultReader<Uint8Array>, already: Uint8Array[]): DaemonLocalResponse => {
         const signal = req.signal;
         const stream: AsyncIterable<Uint8Array> = {
           [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
-            const reader = bodyStream.getReader();
             let closed = false;
             const closeReader = (): void => {
               if (closed) return;
@@ -253,6 +255,8 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
                   closeReader();
                   return { done: true, value: undefined };
                 }
+                const before = already.shift();
+                if (before) return { done: false, value: before };
                 try {
                   const { done, value } = await reader.read();
                   if (done || closed || signal.aborted) {
@@ -280,7 +284,8 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           headers: outHeaders,
           stream,
         };
-      }
+      };
+      if (isStreaming && resp.body) return inPieces(resp.body.getReader(), []);
       if (!resp.body) {
         return {
           status: resp.status,
@@ -299,34 +304,25 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
         return { status: 499, headers: {}, body: new Uint8Array(0) };
       }
       req.signal.addEventListener('abort', onAbort, { once: true });
+      let isRead = false;
       try {
-        while (true) {
+        while (totalBytes <= LARGEST_WHOLE_ANSWER_BYTES) {
           if (req.signal.aborted) {
             await reader.cancel().catch(() => {});
             return { status: 499, headers: {}, body: new Uint8Array(0) };
           }
           const { done, value } = await reader.read();
+          isRead = done;
           if (done) break;
           if (!value || value.byteLength === 0) continue;
           totalBytes += value.byteLength;
-          if (totalBytes > DEFAULT_MAX_TUNNEL_MESSAGE_BYTES) {
-            await reader.cancel().catch(() => {});
-            return {
-              status: 502,
-              headers: { 'content-type': 'application/json' },
-              body: new TextEncoder().encode(JSON.stringify({
-                ok: false,
-                code: 'RESPONSE_TOO_LARGE',
-                message: `Daemon response exceeded maximum relay tunnel message size (${DEFAULT_MAX_TUNNEL_MESSAGE_BYTES} bytes)`,
-              })),
-            };
-          }
           chunks.push(value);
         }
       } finally {
         req.signal.removeEventListener('abort', onAbort);
-        try { reader.releaseLock(); } catch { /* ignore */ }
       }
+      if (!isRead) return inPieces(reader, chunks);
+      reader.releaseLock();
       const respBody = new Uint8Array(totalBytes);
       let offset = 0;
       for (const chunk of chunks) {

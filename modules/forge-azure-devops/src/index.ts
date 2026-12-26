@@ -29,10 +29,11 @@ import {
   isRestrictedHost,
   MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestFromService,
   resolveSafeServiceDestination,
   serviceRefusal,
+  whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -156,6 +157,7 @@ export interface AzureDevOpsForgeServiceOptions {
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
   readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly secretStore?: AzureDevOpsSecretStorePort | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 export class AzureDevOpsForgeService {
@@ -164,6 +166,11 @@ export class AzureDevOpsForgeService {
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: AzureDevOpsForgeServiceOptions,
   ) {}
+
+  /** The same service for one call, whose requests end with `stop`. */
+  until(stop: AbortSignal | undefined): AzureDevOpsForgeService {
+    return stop ? new AzureDevOpsForgeService(this.fetchImpl, this.env, { ...this.options, stop }) : this;
+  }
 
   configure(input: {
     readonly pat?: string | undefined;
@@ -201,7 +208,7 @@ export class AzureDevOpsForgeService {
   /** `readPage` picks what is needed out of a page of a list, or out of an answer that is shown with a link to `webBase`. */
   private async request<T>(
     path: string,
-    init?: { readonly method?: string; readonly body?: unknown },
+    init?: { readonly method?: string; readonly body?: unknown; readonly onlyReads?: boolean },
     readPage?: (json: unknown, webBase: string) => T,
   ): Promise<T> {
     const { token: pat, address } = signInFor('AZURE_DEVOPS_PAT', this.entered);
@@ -223,22 +230,14 @@ export class AzureDevOpsForgeService {
         'content-type': 'application/json',
         accept: 'application/json',
       };
-      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
-      const signal = AbortSignal.timeout(15_000);
-      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
-            method: init?.method ?? 'GET',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          })
-        : await this.fetchImpl(targetUrl.toString(), {
-            method: init?.method ?? 'GET',
-            redirect: 'error',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          });
+      const resp = await requestFromService('Azure DevOps', targetUrl, {
+        method: init?.method ?? 'GET',
+        headers,
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+        addresses: dest.addresses,
+        fetchImpl: this.fetchImpl,
+        stop: this.options?.stop,
+      });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Azure DevOps', resp.status));
@@ -248,7 +247,7 @@ export class AzureDevOpsForgeService {
       return readPage ? readPage(json, baseUrl) : json as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [pat, basicAuth]));
+      throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST' && !init.onlyReads), [pat, basicAuth]));
     }
   }
 
@@ -375,7 +374,7 @@ export class AzureDevOpsForgeService {
       if (at === undefined || (byChange && start >= AZDO_LATEST_CHANGES)) throw new Error('Invalid cursor for the work items of Azure DevOps');
       const queryRes = await this.request<unknown>(
         `/${org}/${proj}/_apis/wit/wiql?$top=${byChange ? start + top : top}&api-version=7.1`,
-        { method: 'POST', body: { query: byChange ? `${from} ORDER BY [System.ChangedDate] DESC` : `${from} AND [System.Id] < ${start} ORDER BY [System.Id] DESC` } },
+        { method: 'POST', onlyReads: true, body: { query: byChange ? `${from} ORDER BY [System.ChangedDate] DESC` : `${from} AND [System.Id] < ${start} ORDER BY [System.Id] DESC` } },
       );
       const ids = (isRecord(queryRes) && Array.isArray(queryRes['workItems']) ? queryRes['workItems'].filter(isRecord) : [])
         .map((r) => Number(r['id'] ?? 0))
@@ -485,9 +484,9 @@ export function createAzureDevOpsForgeModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('azdo.prs.list', p.sessionId);
-          const { items: pullRequests, nextCursor } = await service.pageOfPullRequests(p.organization, p.project, p.repository, p.status ?? 'active', p.cursor);
+          const { items: pullRequests, nextCursor } = await service.until(call?.signal).pageOfPullRequests(p.organization, p.project, p.repository, p.status ?? 'active', p.cursor);
           if (pullRequests.length > 0) {
             const summary = pullRequests
               .map((pr) => `#${pr.pullRequestId} [${pr.status}] ${pr.title} (${pr.sourceRefName}->${pr.targetRefName})`)
@@ -530,9 +529,9 @@ export function createAzureDevOpsForgeModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('azdo.workItems.list', p.sessionId);
-          const { items: workItems, nextCursor } = await service.pageOfWorkItems(p.organization, p.project, p);
+          const { items: workItems, nextCursor } = await service.until(call?.signal).pageOfWorkItems(p.organization, p.project, p);
           if (workItems.length > 0) {
             const summary = workItems
               .map((w) => `#${w.id} [${w.workItemType}/${w.state}] ${w.title}`)
@@ -610,7 +609,7 @@ export function createAzureDevOpsForgeModule(
           }
           const p = i as { organization?: string; project?: string; repository?: string; status?: AzureDevOpsPullRequestStatus; cursor?: string };
           const { organization, project, repository } = await nameRepository('azure-devops', p, ['organization', 'project', 'repository'], toolCtx.cwd, options?.findRepository);
-          const page = await service.pageOfPullRequests(organization, project, repository, p.status ?? 'active', p.cursor ?? '');
+          const page = await service.until(toolCtx.signal).pageOfPullRequests(organization, project, repository, p.status ?? 'active', p.cursor ?? '');
           const prs = page.items;
           const output = (prs.map((x) => `- #${x.pullRequestId} [${x.status}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
           if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:${organization.trim()}/${project.trim()}/${repository.trim()}`, output);
@@ -654,7 +653,7 @@ export function createAzureDevOpsForgeModule(
           }
           const p = i as { organization?: string; project?: string; top?: number; state?: string; cursor?: string };
           const { organization, project } = await nameRepository('azure-devops', p, ['organization', 'project'], toolCtx.cwd, options?.findRepository);
-          const page = await service.pageOfWorkItems(organization, project, { ...p, top: p.top ?? 50 });
+          const page = await service.until(toolCtx.signal).pageOfWorkItems(organization, project, { ...p, top: p.top ?? 50 });
           const items = page.items;
           const output = (items.map((w) => `- #${w.id} [${w.workItemType}/${w.state}] ${w.title}`).join('\n') || '(no work items)') + sayMorePages(page);
           if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:wit:${organization.trim()}/${project.trim()}`, output);

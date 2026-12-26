@@ -21,7 +21,7 @@ import {
 } from './index.ts';
 
 describe('forge-github', () => {
-  test('creates/lists PRs, reviews, issues, comments, marker checks, and checks with redirect:error and timeout signals', async () => {
+  test('creates/lists PRs, reviews, issues, comments, marker checks, and checks with redirect:error and a signal that ends them', async () => {
     const seenInits: Array<RequestInit | undefined> = [];
     const seenAuths: Array<string | undefined> = [];
     const fakeFetch: GitHubFetchLike = async (input, init) => {
@@ -94,7 +94,7 @@ describe('forge-github', () => {
     expect(await svc.hasReplyWithMarker({ owner: 'org', repo: 'repo', number: 42, kind: 'issue-comment', marker: '<!-- goodvibes:op=op-1 -->', sinceMs: 1700000000000 })).toBe(true);
     expect(await svc.hasReplyWithMarker({ owner: 'org', repo: 'repo', number: 42, kind: 'pr-review', marker: '<!-- goodvibes:op=missing -->' })).toBe(false);
 
-    // Every single call enforces redirect:'error', AbortSignal timeout, and secretResolver token
+    // Every single call refuses redirects, can be ended, and has the token of the secretResolver
     expect(seenInits.length).toBe(11);
     for (const init of seenInits) {
       expect(init?.redirect).toBe('error');

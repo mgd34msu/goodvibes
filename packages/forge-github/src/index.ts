@@ -35,16 +35,17 @@ import {
   meaningOfFailedJob,
   nextPageQuery,
   pageQuery,
-  pinnedHttpRequestAnyAddress,
   planGitFilters,
   readBoundedJsonStrict,
   readStreamBounded,
   reasonGiven,
+  requestFromService,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   runContained,
   spawnContainedProcess,
   untilSandboxIsKnown,
+  whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
   type RunOfCheck,
@@ -59,7 +60,6 @@ const MAX_GITHUB_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_FORGE_REMOTE_URL_LENGTH = 2048;
 const MAX_FORGE_PUSH_URLS = 16;
 const MAX_REMOTE_URL_LIST_BYTES = 64 * 1024;
-const GITHUB_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_MARKER_PAGINATION_PAGES = 25;
 const MAX_CHECKS_PAGINATION_PAGES = 10;
 const MAX_KNOWN_WORKFLOWS = 100;
@@ -216,6 +216,7 @@ export interface GitHubForgeOptions {
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   /** Prefer OS sandbox wrapping for git subprocesses even when containment is not strictly required. */
   readonly useBubblewrap?: boolean | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 function safeSlug(value: string, label: string): string {
@@ -634,7 +635,7 @@ export class GitHubForgeService {
   private readonly useBubblewrap: boolean;
   private readonly workflowsOfSuites = new Map<string, string>();
 
-  constructor(options: GitHubForgeOptions = {}) {
+  constructor(private readonly options: GitHubForgeOptions = {}) {
     this.given = options.apiBaseUrl !== undefined ? readGitHubAddress(options.apiBaseUrl) : options.token !== undefined ? GITHUB_COM : undefined;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.dnsLookupFn = options.dnsLookupFn;
@@ -643,6 +644,11 @@ export class GitHubForgeService {
     this.savedKeys = options.savedKeys;
     this.requireOsContainment = options.requireOsContainment;
     this.useBubblewrap = Boolean(options.useBubblewrap);
+  }
+
+  /** The same service for one call, whose requests end with `stop`. Both remember the same workflows. */
+  until(stop: AbortSignal | undefined): GitHubForgeService {
+    return stop ? Object.create(this, { options: { value: { ...this.options, stop } } }) : this;
   }
 
   private resolveSafeTokenCandidate(raw: string | undefined): string | undefined {
@@ -744,25 +750,27 @@ export class GitHubForgeService {
   ): Promise<{ readonly data: T; readonly headers: Headers }> {
     const access = this.access();
     const { token } = access;
-    const targetUrl = `${access.apiBaseUrl}${path}`;
-    const isOnNetwork = this.fetchImpl === fetch;
-    const to = isOnNetwork || this.dnsLookupFn !== undefined ? await this.destinationOf(access) : undefined;
-    const request = {
-      method: init.method ?? 'GET',
-      headers: this.headers(token),
-      signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
-      ...(init.body !== undefined ? { body: init.body } : {}),
-    };
-    const resp = isOnNetwork
-      ? await pinnedHttpRequestAnyAddress(new URL(targetUrl), to?.addresses ?? [], request)
-      : await this.fetchImpl(targetUrl, { ...request, redirect: 'error' });
-    if (resp.status >= 300 && resp.status < 400) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(serviceMoved('GitHub', resp.status));
+    const to = this.fetchImpl === fetch || this.dnsLookupFn !== undefined ? await this.destinationOf(access) : undefined;
+    try {
+      const resp = await requestFromService('GitHub', new URL(`${access.apiBaseUrl}${path}`), {
+        method: init.method ?? 'GET',
+        headers: this.headers(token),
+        body: init.body,
+        addresses: to?.addresses ?? [],
+        fetchImpl: this.fetchImpl,
+        stop: this.options.stop,
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(serviceMoved('GitHub', resp.status));
+      }
+      if (!resp.ok) throw await refusalOf(resp, token);
+      const data = (await readBoundedJsonStrict(resp, maxBytes, label)) as T;
+      return { data, headers: resp.headers };
+    } catch (err) {
+      if (init.method !== 'POST' || err instanceof RefusedError) throw err;
+      throw new Error(whyServiceFailed(err, true), { cause: err });
     }
-    if (!resp.ok) throw await refusalOf(resp, token);
-    const data = (await readBoundedJsonStrict(resp, maxBytes, label)) as T;
-    return { data, headers: resp.headers };
   }
 
   private async requestJson<T>(
@@ -1354,8 +1362,8 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
           state: z.enum(['open', 'closed', 'all']).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
-        handler: async (p) => {
-          const { items: pullRequests, nextCursor } = await service.pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor);
+        handler: async (p, call) => {
+          const { items: pullRequests, nextCursor } = await service.until(call?.signal).pageOfPullRequests(p.owner, p.repo, p.state ?? 'open', p.cursor);
           return { pullRequests, nextCursor };
         },
       });
@@ -1409,8 +1417,8 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
           state: z.enum(['open', 'closed', 'all']).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
-        handler: async (p) => {
-          const { items: issues, nextCursor } = await service.pageOfIssues(p.owner, p.repo, p.state ?? 'open', p.cursor);
+        handler: async (p, call) => {
+          const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p.owner, p.repo, p.state ?? 'open', p.cursor);
           return { issues, nextCursor };
         },
       });
@@ -1432,7 +1440,7 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
         riskClass: 'network',
         description: 'Fetch GitHub CI check runs for a ref',
         inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), ref: z.string().min(1) }),
-        handler: async (p) => ({ checks: await service.getChecks(p.owner, p.repo, p.ref) }),
+        handler: async (p, call) => ({ checks: await service.until(call?.signal).getChecks(p.owner, p.repo, p.ref) }),
       });
     },
   });

@@ -26,10 +26,11 @@ import {
   MAX_LIST_PAGE_BYTES,
   nextPageQuery,
   pageQuery,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestFromService,
   resolveSafeServiceDestination,
   serviceRefusal,
+  whyServiceFailed,
   type DnsLookupFn,
   type FailedJobMeans,
   type ResolvedDestination,
@@ -154,6 +155,7 @@ export interface GitLabForgeServiceOptions {
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
   readonly savedFor?: ((key: string) => string | undefined) | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 const MAX_KNOWN_ENDS = 500;
@@ -170,6 +172,11 @@ export class GitLabForgeService {
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: GitLabForgeServiceOptions,
   ) {}
+
+  /** The same service for one call, whose requests end with `stop`. Both remember the same pipelines. */
+  until(stop: AbortSignal | undefined): GitLabForgeService {
+    return stop ? Object.create(this, { options: { value: { ...this.options, stop } } }) : this;
+  }
 
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
     const safeBase = validateGitLabBaseUrl(rawBase);
@@ -211,22 +218,14 @@ export class GitLabForgeService {
         'private-token': token,
         'content-type': 'application/json',
       };
-      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
-      const signal = AbortSignal.timeout(15_000);
-      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
-            method: init?.method ?? 'GET',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          })
-        : await this.fetchImpl(targetUrl.toString(), {
-            method: init?.method ?? 'GET',
-            redirect: 'error',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          });
+      const resp = await requestFromService('GitLab', targetUrl, {
+        method: init?.method ?? 'GET',
+        headers,
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+        addresses: dest.addresses,
+        fetchImpl: this.fetchImpl,
+        stop: this.options?.stop,
+      });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('GitLab', resp.status));
@@ -236,7 +235,7 @@ export class GitLabForgeService {
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
+      throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST'), [token]));
     }
   }
 
@@ -585,9 +584,9 @@ export function createGitLabForgeModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('gitlab.mrs.list', p.sessionId);
-          const { items: mergeRequests, nextCursor } = await service.pageOfMergeRequests(p.projectPath, p.state ?? 'opened', p.cursor);
+          const { items: mergeRequests, nextCursor } = await service.until(call?.signal).pageOfMergeRequests(p.projectPath, p.state ?? 'opened', p.cursor);
           if (mergeRequests.length > 0) {
             const summary = mergeRequests
               .map((m) => `!${m.iid} [${m.state}] ${m.title} (${m.sourceBranch}->${m.targetBranch}) ${m.webUrl}`)
@@ -623,9 +622,9 @@ export function createGitLabForgeModule(
           ref: z.string().max(256).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('gitlab.pipelines.list', p.sessionId);
-          const pipelines = await service.listPipelineChecks(p.projectPath, p.ref);
+          const pipelines = await service.until(call?.signal).listPipelineChecks(p.projectPath, p.ref);
           if (pipelines.length > 0) {
             const summary = pipelines
               .map((pl) => `#${pl.id} [${pl.status}] ${pl.ref} ${pl.webUrl}`)
@@ -645,9 +644,9 @@ export function createGitLabForgeModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('gitlab.issues.list', p.sessionId);
-          const { items: issues, nextCursor } = await service.pageOfIssues(p.projectPath, p.state ?? 'opened', p.cursor);
+          const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p.projectPath, p.state ?? 'opened', p.cursor);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `#${iss.iid} [${iss.state}] ${iss.title} ${iss.webUrl}`)
@@ -694,7 +693,7 @@ export function createGitLabForgeModule(
           }
           const p = i as { projectPath?: string; state?: GitLabMergeRequestState; cursor?: string };
           const { projectPath } = await nameRepository('gitlab', p, ['projectPath'], toolCtx.cwd, options?.findRepository);
-          const page = await service.pageOfMergeRequests(projectPath, p.state ?? 'opened', p.cursor ?? '');
+          const page = await service.until(toolCtx.signal).pageOfMergeRequests(projectPath, p.state ?? 'opened', p.cursor ?? '');
           const mrs = page.items;
           const output = (mrs.map((m) => `- !${m.iid} [${m.state}] ${m.title}`).join('\n') || '(no MRs)') + sayMorePages(page);
           if (effectiveSessionId) {

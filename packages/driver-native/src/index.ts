@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { firstChars, noKeyYet, noProviderFor, ReasoningEffortSchema, toolsFailed, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
+import { endedTooSoon, firstChars, noKeyYet, noProviderFor, nothingFitted, ReasoningEffortSchema, toolsFailed, wroteNothing, type Cost, type DriverStatusRecord, type KeyHold, type OwnPrice, type PermissionMode, type SecretChanges } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
   isNonOwnerTurn,
@@ -87,6 +87,8 @@ import {
   statedRoomForAnswer,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
+import { isAsked, isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
+import { providerName } from './provider-error.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
 import { callWithModelNames } from './model-tool-names.ts';
@@ -193,6 +195,7 @@ export {
   type ThinkingBlockRecord,
   type TruncatedToolCallResult,
 } from './wire-shared.ts';
+export { withoutStopped } from './answer-end.ts';
 export { resolveAnthropicReasoningParams } from './wire-anthropic.ts';
 export { resolveGeminiThinkingConfig } from './wire-gemini.ts';
 export {
@@ -896,12 +899,12 @@ export class NativeAgentDriver implements AgentDriver {
         const ep = freshEp;
         if (ep.kind !== 'anthropic') return { cacheHit: false };
         lastWarmEndpoint = { ep: freshEp, model: mdl };
-        const projectedWarmHistory = compactionManager.projectMessages(history);
+        const projectedWarmHistory = withoutStopped(compactionManager.projectMessages(history), mdl);
         if (!projectedWarmHistory.some((m) => m.role !== 'system')) return { cacheHit: false };
         const tailMsg = projectedWarmHistory[projectedWarmHistory.length - 1];
         if (tailMsg?.role === 'assistant' && tailMsg.toolCalls && tailMsg.toolCalls.length > 0) return { cacheHit: false };
         const warmMessages: ConversationMessage[] = tailMsg?.role === 'assistant'
-          ? [...projectedWarmHistory, { role: 'user', content: '[cache-keepalive]' }]
+          ? [...projectedWarmHistory, { role: 'user', content: '[cache-keepalive]', written: '' }]
           : [...projectedWarmHistory];
         const warmProv = parseProviderModel(mdl, warmCustomIds).provider ?? ep.kind;
         try {
@@ -1012,11 +1015,19 @@ export class NativeAgentDriver implements AgentDriver {
             lastToolNames = postCompactTools.map((t) => t.name);
           }
         };
+        /** Set as long as the rules of a provider have the last word, with the models that refused the message. */
+        let stoppedFor: ReadonlySet<string> | undefined;
         /** The conversation keeps the turn however it ended, so that the next one goes on from it. */
         const keepTurn = (): void => {
           cleanupOrphanedRepairPrompt();
           if (unfinishedText.trim()) addAnswer({ id: turnAssistantMessageId, content: unfinishedText });
+          if (stoppedFor) addAnswer({ id: nextMessageId(), content: '', stoppedFor: [...stoppedFor] });
           tellConversation();
+        };
+        const noteRules = (err: unknown, mdl: string): void => {
+          stoppedFor = noteStopped(stoppedFor, err, mdl);
+          // What such an answer holds stays on the screen, but the model does not get it again.
+          if (err instanceof StoppedByRules) unfinishedText = '';
         };
         try {
         if (signal.aborted) {
@@ -1185,6 +1196,7 @@ export class NativeAgentDriver implements AgentDriver {
         let pendingRepairContext: string | undefined;
         let needsSemanticRepairSeparator = false;
         let toolsExecutedThisTurn = false;
+        let isAskedForWords = false;
         let toolRoundsExecuted = 0;
         let isComplete = false;
         let hitToolRoundLimit = false;
@@ -1211,6 +1223,16 @@ export class NativeAgentDriver implements AgentDriver {
             needsSemanticRepairSeparator = false;
           }
           fullText += chunk;
+        };
+
+        /** Ends a reply that could go on, in the reply itself. */
+        const sayWhyItStops = (why: string): string => {
+          const notice = `[This reply stops here: ${why} Write "continue" to go on.]`;
+          needsSemanticRepairSeparator = false;
+          const chunk = fullText.length > 0 && !fullText.endsWith('\n\n') ? `${fullText.endsWith('\n') ? '\n' : '\n\n'}${notice}` : notice;
+          appendFullText(chunk);
+          callbacks.onDelta(chunk);
+          return notice;
         };
 
         const usageByModel = new Map<string, DriverTurnUsage>();
@@ -1333,7 +1355,7 @@ export class NativeAgentDriver implements AgentDriver {
         const invokeWithEndpoint = async (
           ep: NativeProviderEndpoint,
           mdl: string,
-          messages: readonly ConversationMessage[],
+          conversation: readonly ConversationMessage[],
           toolList: readonly CoreToolDefinition[],
           cbs: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
           extra?: {
@@ -1342,6 +1364,7 @@ export class NativeAgentDriver implements AgentDriver {
             readonly signal?: AbortSignal | undefined;
           },
         ): Promise<ParsedLlmResponse> => {
+          const messages = withoutStopped(conversation, mdl);
           const customProviderIds = this.getCustomProviderIds();
           const provId = parseProviderModel(mdl, customProviderIds).provider ?? ep.kind;
           const normProvId = normalizeHealthProviderKey(provId);
@@ -1581,7 +1604,7 @@ export class NativeAgentDriver implements AgentDriver {
                   const preCompactContextEdits = compactionManager.getContextEdits();
                   try {
                     const outcome = await compactionManager.run({
-                      messages: history as readonly CompactableMessage[],
+                      messages: withoutStopped(history, resolvedModel) as readonly CompactableMessage[],
                       strategy: routed.strategy,
                       trigger: routed.trigger,
                       preferDistiller: this.options.preferDistillerCompaction,
@@ -1843,6 +1866,7 @@ export class NativeAgentDriver implements AgentDriver {
                 && !deliveredOutput
                 && !localAbort.signal.aborted
                 && effectivePrimaryErr instanceof ProviderHttpError
+                && !(effectivePrimaryErr instanceof StoppedByRules)
                 && CONTEXT_REFUSAL_STATUSES.has(effectivePrimaryErr.statusCode)
                 && resolveJudgmentPort() !== undefined
               ) {
@@ -1897,7 +1921,7 @@ export class NativeAgentDriver implements AgentDriver {
                     const retryEndpoint = endpoint;
                     let retryResponse: ParsedLlmResponse | undefined;
                     const makeShorter = () => compactionManager.run({
-                      messages: history as readonly CompactableMessage[],
+                      messages: withoutStopped(history, resolvedModel) as readonly CompactableMessage[],
                       strategy: 'reactive',
                       trigger: 'prompt_too_long',
                       judgmentPort: resolveJudgmentPort(),
@@ -1984,6 +2008,7 @@ export class NativeAgentDriver implements AgentDriver {
                   throw effectivePrimaryErr;
                 }
                 noteOutcome(primaryProv, effectivePrimaryErr);
+                noteRules(effectivePrimaryErr, resolvedModel);
                 failedModelsThisTurn.add(resolvedModel);
                 const pendingFallbacks = deliveredOutput
                   ? []
@@ -2039,6 +2064,7 @@ export class NativeAgentDriver implements AgentDriver {
                     }
                     failedModelsThisTurn.add(fbModel);
                     noteOutcome(fbProv, fbErr);
+                    noteRules(fbErr, fbModel);
                     const safeFbMsg = redactKnownValues(
                       fbErr instanceof Error ? fbErr.message : String(fbErr),
                       this.getEffectiveSecretValues(),
@@ -2098,6 +2124,8 @@ export class NativeAgentDriver implements AgentDriver {
                 res = recovered;
               }
             }
+
+            stoppedFor = undefined;
 
             if (res.usage && !recoveredUsageAccounted) {
               accountRoundUsage(res.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
@@ -2176,11 +2204,11 @@ export class NativeAgentDriver implements AgentDriver {
             if (
               completionRepairsUsed < MAX_COMPLETION_REPAIR_ROUNDS
               && round + 1 < maxRounds
-              && ((truncated && res.toolCalls.length === 0) || hasMalformedToolJson)
+              && ((truncated && res.toolCalls.length === 0) || hasMalformedToolJson || isCallMissing(res))
             ) {
               completionRepairsUsed += 1;
               pendingRepairContext = `repair-round-${completionRepairsUsed}`;
-              if (hasMalformedToolJson) {
+              if (hasMalformedToolJson || isCallMissing(res)) {
                 // Preserve already-streamed preamble text in DriverTurnResult.content so persisted transcript matches streamed UI
                 appendFullText(res.text);
                 if (res.text.length > 0) {
@@ -2197,7 +2225,9 @@ export class NativeAgentDriver implements AgentDriver {
                   turnMessageId: turnAssistantMessageId,
                   role: 'user',
                   written: '',
-                  content: '[Completion Repair] One or more tool call arguments contained invalid JSON. Re-emit the intended tool call(s) with strictly valid JSON arguments without repeating earlier prose.',
+                  content: hasMalformedToolJson
+                    ? '[Completion Repair] One or more tool call arguments contained invalid JSON. Re-emit the intended tool call(s) with strictly valid JSON arguments without repeating earlier prose.'
+                    : '[Completion Repair] Your tool call could not be read and was not made. Make it once more, with the name of a tool you have and strictly valid JSON arguments, without repeating earlier prose.',
                 });
                 pendingRepairUserMessageId = malformedRepairId;
                 continue;
@@ -2228,13 +2258,36 @@ export class NativeAgentDriver implements AgentDriver {
             appendFullText(res.text);
 
             if (res.toolCalls.length === 0) {
+              const who = providerName(endpoint);
+              if (!localAbort.signal.aborted) {
+                if (isCallMissing(res)) throw new Error(endedTooSoon(who, `it could not read how the model called a tool (${res.finishReason}).`));
+                if (truncated && !fullText.trim()) throw new Error(nothingFitted(who));
+                if (!fullText.trim() && !isAskedForWords && round + 1 < maxRounds) {
+                  // Models end like this when they take their work for done, most often after a tool, and rarely write more when only asked again.
+                  isAskedForWords = true;
+                  pendingRepairContext = 'asked-for-words';
+                  const askForWordsId = nextMessageId();
+                  history.push({
+                    id: askForWordsId,
+                    turnMessageId: turnAssistantMessageId,
+                    role: 'user',
+                    written: '',
+                    content: '[Completion Repair] Your answer is finished, but there is no text in it. Write it now for the user, from what you have found and done. Do not repeat calls that were already made.',
+                  });
+                  pendingRepairUserMessageId = askForWordsId;
+                  continue;
+                }
+                // What the tools did stands in the reply also without a word.
+                if (!fullText.trim() && !toolsExecutedThisTurn) throw new Error(wroteNothing(who));
+              }
+              const written = res.text.trim() ? res.text : fullText;
               // Semantic response-completion verification when a decision model port is configured
               const judgmentPort = resolveJudgmentPort();
               if (
                 judgmentPort
                 && completionRepairsUsed < MAX_COMPLETION_REPAIR_ROUNDS
                 && round + 1 < maxRounds
-                && res.text.trim().length > 0
+                && written.trim().length > 0
                 && !localAbort.signal.aborted
               ) {
                 try {
@@ -2265,7 +2318,7 @@ export class NativeAgentDriver implements AgentDriver {
                         request: promptForReview,
                         transcript: recentTranscript,
                         tools: tools.map((t) => t.name),
-                        response: firstChars(res.text, 8_000),
+                        response: firstChars(written, 8_000),
                       },
                       { signal: localAbort.signal },
                     );
@@ -2301,12 +2354,19 @@ export class NativeAgentDriver implements AgentDriver {
                 }
               }
 
-              addAnswer({
-                id: turnAssistantMessageId,
-                content: res.text,
-                ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
-              });
+              if (res.text.trim()) {
+                addAnswer({
+                  id: turnAssistantMessageId,
+                  content: res.text,
+                  ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
+                });
+              } else {
+                // Providers refuse a text of blanks, and thinking with nothing behind it.
+                cleanupOrphanedRepairPrompt();
+                addAnswer({ id: turnAssistantMessageId, content: '' });
+              }
               if (!localAbort.signal.aborted) {
+                if (truncated) sayWhyItStops('it reached the longest length of an answer.');
                 cacheWarmer?.touch();
               }
               isComplete = true;
@@ -2357,14 +2417,10 @@ export class NativeAgentDriver implements AgentDriver {
             }
           }
           if (hitToolRoundLimit && !localAbort.signal.aborted) {
-            const limitNotice = `[This reply stops here: it used tools ${maxRounds} times one after another, as often as the setting "Tool rounds in a reply" allows. Write "continue" to go on.]`;
-            needsSemanticRepairSeparator = false;
-            const noticeChunk = fullText.length > 0 && !fullText.endsWith('\n\n')
-              ? (fullText.endsWith('\n') ? `\n${limitNotice}` : `\n\n${limitNotice}`)
-              : limitNotice;
-            appendFullText(noticeChunk);
-            callbacks.onDelta(noticeChunk);
-            addAnswer({ id: turnAssistantMessageId, content: limitNotice });
+            addAnswer({
+              id: turnAssistantMessageId,
+              content: sayWhyItStops(`it used tools ${maxRounds} times one after another, as often as the setting "Tool rounds in a reply" allows.`),
+            });
           }
           if (preservePrefixCache && !turnOneCompleted && assistantCommitted && !localAbort.signal.aborted) {
             turnOneCompleted = true;

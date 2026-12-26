@@ -217,6 +217,8 @@ export interface McpServerStanding extends McpServerSignIn {
   readonly isStarting?: boolean | undefined;
   readonly nextRetryAt?: number | undefined;
   readonly afterCalls?: McpServerAfterCalls | undefined;
+  /** It was stopped, but a program of it is still there: why, as a sentence. */
+  readonly notEnded?: string | undefined;
 }
 
 export function isMcpServerConnected({ status = 'connected' }: McpServerStanding): boolean {
@@ -230,12 +232,15 @@ export function mcpServerStateLabel(server: McpServerStanding): string {
   return mcpServerNeedLabel(server) ?? (isConnected ? 'connected' : 'not connected');
 }
 
-/** What it does next by itself, as one line; nothing when that is nothing. */
+/** What it does next by itself, and what is still left of it, as one line; nothing when that is nothing. */
 export function mcpServerNextLine(server: McpServerStanding): string | undefined {
-  const { isStarting, nextRetryAt, afterCalls } = server;
-  if (afterCalls) return mcpServerAfterCallsLine(afterCalls);
-  if (isMcpServerConnected(server)) return isStarting ? 'Is starting anew. Until then it works as before.' : undefined;
-  return nextRetryAt !== undefined && !isStarting ? 'GoodVibes tries again by itself.' : undefined;
+  const { isStarting, nextRetryAt, afterCalls, notEnded } = server;
+  const next = (): string | undefined => {
+    if (afterCalls) return mcpServerAfterCallsLine(afterCalls);
+    if (isMcpServerConnected(server)) return isStarting ? 'Is starting anew. Until then it works as before.' : undefined;
+    return nextRetryAt !== undefined && !isStarting ? 'GoodVibes tries again by itself.' : undefined;
+  };
+  return [notEnded, next()].filter(Boolean).join(' ') || undefined;
 }
 
 export function toolCountText(count: number): string {

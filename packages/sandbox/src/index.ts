@@ -177,6 +177,7 @@ export {
 } from './messages.ts';
 export { JoinedOutput, LongOutput, newLinesIn, wholeCharacters, type OutputPlace, type WholeOutput } from './long-output.ts';
 export {
+  commandsEnded,
   endCommand,
   launchDetachedCommand,
   readPieces,

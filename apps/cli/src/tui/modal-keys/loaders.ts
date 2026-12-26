@@ -160,6 +160,7 @@ function mapRpcMcpServerEntry(
     signedIn: srv.signedIn,
     signIn: srv.signIn,
     afterCalls: srv.afterCalls,
+    notEnded: srv.notEnded,
     ...(typeof srv.lastError === 'string' && srv.lastError.length > 0
       ? { lastError: redactLocalText(srv.lastError) }
       : {}),

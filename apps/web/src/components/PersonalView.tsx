@@ -987,6 +987,7 @@ export function PersonalView(props: {
               client={client}
               hostId={hostId}
               isConnected={state.connection === 'connected'}
+              changes={state.mailChanges}
               onNotify={onNotify}
               onModuleOff={() => setDisabledMod(PERSONAL_MODS.mail)}
             />

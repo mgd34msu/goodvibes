@@ -110,6 +110,8 @@ export function MailPage(props: {
   readonly client: GoodVibesClient | null;
   readonly hostId: string;
   readonly isConnected: boolean;
+  /** Counts up whenever mails came in, were changed or went. */
+  readonly changes: number | undefined;
   readonly onNotify: Notify;
   /** The part of the service that this page needs is turned off. */
   readonly onModuleOff: () => void;
@@ -203,9 +205,10 @@ export function MailPage(props: {
   };
 
   useEffect(() => {
-    if (!isConnected) return;
-    void loadMails();
-    void loadSetup();
+    if (isConnected) void loadMails();
+  }, [client, isConnected, props.changes]);
+  useEffect(() => {
+    if (isConnected) void loadSetup();
   }, [client, isConnected]);
 
   useLayoutEffect(() => {

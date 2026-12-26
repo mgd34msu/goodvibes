@@ -1,9 +1,11 @@
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import {
   assertNotForbiddenSystemCwd,
+  browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
@@ -169,7 +171,10 @@ export function buildSeatbeltProfile(
     ...homeRoots.map((h) => join(h, '.goodvibes')),
     ...listGoodVibesProductHomes(homeDir),
   ];
-  const relocatedEnvTargets = collectRelocatedSensitiveEnvPaths(realHome || homeDir).map((e) => e.path);
+  const relocatedEnvTargets = [
+    ...collectRelocatedSensitiveEnvPaths(realHome || homeDir),
+    ...otherBrowserFolders(realHome, [realCwd, ...(extra?.extraRwBinds ?? []), ...(extra?.extraRoBinds ?? [])]),
+  ].map((e) => e.path);
   const relocatedWriteDeniedTargets = collectRelocatedWriteDeniedEnvPaths(realHome || homeDir).map((e) => e.path);
   const nonProductDeniedTargets = [
     ...homeRoots.flatMap((h) => closedInHome(h).filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
@@ -436,6 +441,15 @@ export function buildSeatbeltProfile(
     const escaped = escapeSbplString(target);
     otherDenyReadRules.push(`(deny file-read* (subpath "${escaped}") (literal "${escaped}"))`);
     otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
+  }
+  // A browser may be installed while the command runs. These are many, and the whole profile has to fit on the command line, so
+  // the rules are short.
+  for (const target of browsersToCome(realHome, 'macos').flatMap(macPathVariants)) {
+    if (emittedOtherTargets.has(target) || isProtectedCoverRoot(target, true) || isHomeAncestor(target)) continue;
+    emittedOtherTargets.add(target);
+    const escaped = escapeSbplString(target);
+    otherDenyReadRules.push(`(deny file-read* (subpath "${escaped}"))`);
+    otherDenyWriteRules.push(`(deny file-write* (subpath "${escaped}"))`);
   }
   const emittedWriteOnlyTargets = new Set<string>();
   for (const target of expandDenyTargets(writeOnlyDeniedTargets)) {

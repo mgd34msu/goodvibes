@@ -6,7 +6,9 @@
  */
 import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
+import { otherBrowserFolders } from './browser-profiles.ts';
 import {
+  browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
@@ -44,9 +46,13 @@ function isOpenToCommands(folder: string): boolean {
   if (folder.split('/').includes('.git')) return false;
   const closed = [
     ...(realHome ? [...closedInHome(realHome), ...SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS].map((sub) => join(realHome, sub)) : []),
+    ...browsersToCome(realHome, process.platform === 'darwin' ? 'macos' : 'linux'),
     ...listGoodVibesProductHomes(realHome),
-    ...collectRelocatedSensitiveEnvPaths(realHome).map(({ path }) => path),
-    ...collectRelocatedWriteDeniedEnvPaths(realHome).map(({ path }) => path),
+    ...[
+      ...collectRelocatedSensitiveEnvPaths(realHome),
+      ...otherBrowserFolders(realHome, []),
+      ...collectRelocatedWriteDeniedEnvPaths(realHome),
+    ].map(({ path }) => path),
   ];
   return !closed.some((path) => [path, resolveRealOrParent(path)].some((place) => isPathAtOrInside(folder, place) || isPathAtOrInside(place, folder)));
 }

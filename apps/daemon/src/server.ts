@@ -49,6 +49,7 @@ import {
   createContainedKeychainRunner,
   ensurePrivateDir,
   hasOsContainmentBackend,
+  keepBrowserFoldersIn,
   markWhatIsStarted,
   removeUnfinishedFiles,
   setTrustedFolderCheck,
@@ -256,6 +257,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     throw new Error(postCreateCustodyRefusal);
   }
   markWhatIsStarted(dataDir);
+  keepBrowserFoldersIn(join(dataDir, 'browser-folders', 'list'));
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   const discoveryPath = join(dataDir, 'daemon.json');

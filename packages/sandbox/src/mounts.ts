@@ -67,6 +67,14 @@ export interface SharedCover {
   readonly isReadable: boolean;
 }
 
+/** What is hidden from a command as soon as it is there, though that may be long after the command has started. */
+export interface LaterCovers {
+  /** Each with the folder shown to the command that it lies in. */
+  readonly named: ReadonlyArray<Pick<SharedCover, 'path' | 'root'>>;
+  /** All folders shown to the command, and a file to which the service adds what it finds, one after the other with a zero byte behind each. */
+  readonly found?: { readonly file: string; readonly roots: Iterable<string> } | undefined;
+}
+
 /**
  * Bubblewrap reads the list of all mounts again after each one it makes, which takes a third of a second for a home folder
  * with 300 entries. So it only makes the first few, and a helper inside the sandbox makes the others with one call each:
@@ -314,6 +322,7 @@ export function helperList(
   closed: readonly string[],
   watched: readonly WatchedFolder[] = [],
   shared: readonly SharedCover[] = [],
+  later: LaterCovers = { named: [] },
 ): HelperList {
   const real = (path: string): string => `${HOST_FOLDER}/real${path}`;
   const toClose = new Set(closed);
@@ -343,7 +352,12 @@ export function helperList(
     return source === null ? [] : ['ro', real(source), path];
   });
   const all = (parts: readonly string[]): string => parts.map((part) => `${part}\0`).join('');
-  const first = all([...watching, ...shared.flatMap(({ path, root, isReadable }) => [isReadable ? 'fixed' : 'hidden', root, path])]);
+  const first = all([
+    ...watching,
+    ...shared.flatMap(({ path, root, isReadable }) => [isReadable ? 'fixed' : 'hidden', root, path]),
+    ...later.named.flatMap(({ path, root }) => ['later', root, path]),
+    ...[...later.found?.roots ?? []].flatMap((root) => ['found', root, later.found!.file]),
+  ]);
   const rest = all(['devices', '', '', ...system, ...fields, ...[...toClose].flatMap((path) => ['closed', '', path])]);
   return { text: first + rest, watching: Buffer.byteLength(first) };
 }

@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { browserFoldersIn } from './browser-folders.ts';
+import { browserFoldersIn, isThere } from './browser-folders.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { parseIpv4AnyForm, parseIpv6Hextets } from './ssrf.ts';
@@ -1058,6 +1058,29 @@ export function closedInHome(home: string): readonly string[] {
   return [...CLOSED_HOME_SUBPATHS, ...browserFoldersIn(home)];
 }
 
+/**
+ * Where browsers would keep their data that this person hasn't used yet, by its real path. One can be installed while a command
+ * runs, and what the command puts there before that would be used by it.
+ */
+export function browsersToCome(home: string, system: 'macos' | 'linux'): string[] {
+  if (home === '') return [];
+  const isMoved = ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'CHROME_CONFIG_HOME'].some((name) => process.env[name]);
+  const places = [
+    ...browserFoldersIn(home, '', system).map((path) => `${home}/${path}`),
+    ...(isMoved ? collectRelocatedSensitiveEnvPaths(home, process.env, system).map(({ path }) => path) : []),
+  ];
+  // Many are in one folder, so what leads there is only looked at once.
+  const real = new Map<string, string>();
+  return places.flatMap((path) => {
+    const cut = path.lastIndexOf('/');
+    const folder = path.slice(0, cut);
+    let itsReal = real.get(folder);
+    if (itsReal === undefined) real.set(folder, itsReal = resolveRealOrParent(folder));
+    const place = `${itsReal}${path.slice(cut)}`;
+    return isThere(place) ? [] : [place];
+  });
+}
+
 export const SEATBELT_ALLOWED_HOME_TOOLCHAINS: readonly string[] = [
   '.bun',
   '.cargo/bin',
@@ -1187,10 +1210,12 @@ const ZDOTDIR_SENSITIVE_FILES: readonly string[] = [
  * `AWS_CONFIG_FILE`, `NPM_CONFIG_USERCONFIG`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`,
  * `AZURE_CONFIG_DIR`, `CHROME_USER_DATA_DIR`, `CHROME_CONFIG_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`,
  * `XDG_CACHE_HOME`, `CARGO_HOME`, `ZDOTDIR`, `HISTFILE`) so both Linux `bwrap` and macOS Seatbelt deny them.
+ * `allBrowsersOf`: see `browserFoldersIn`.
  */
 export function collectRelocatedSensitiveEnvPaths(
   homeDir: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  allBrowsersOf?: 'macos' | 'linux',
 ): RelocatedSensitiveEntry[] {
   const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
   const lexHome = homeDir ? resolve(homeDir) : '';
@@ -1258,7 +1283,7 @@ export function collectRelocatedSensitiveEnvPaths(
     [xdgData, '.local/share'],
     [resolveEnvTarget(env['XDG_CACHE_HOME']), '.cache'],
   ] as const) {
-    if (folder) for (const browser of browserFoldersIn(folder, usual)) add(join(folder, browser), 'dir');
+    if (folder) for (const browser of browserFoldersIn(folder, usual, allBrowsersOf)) add(join(folder, browser), 'dir');
   }
   const cargoHome = resolveEnvTarget(env['CARGO_HOME']);
   if (cargoHome) {

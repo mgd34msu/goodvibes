@@ -8,6 +8,7 @@ import {
 } from '@goodvibes/contracts';
 import { WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
+import { closeRunningBrowsers } from '@goodvibes/sandbox';
 import { describeStepUpRefusal } from '../opt-in-ports.ts';
 import { needsPasskey, passkeyHolder } from '../passkey-gate.ts';
 import {
@@ -65,6 +66,10 @@ export function createBunWebsocketHandler(
       if (!principal) {
         try { ws.close(4001, 'Unauthorized'); } catch { /* already closed */ }
         return;
+      }
+      // Whoever opens the app here has a browser running, or starts one now and then.
+      if (ws.data.kind !== 'preview-tunnel' && isOwnerPrincipal(principal) && !isWsDataRemoteNonLoopback(ws.data)) {
+        void closeRunningBrowsers(daemon.pty.usersTerminals());
       }
       const closeSocket = (code: number, reason: string): void => {
         try { ws.close(code, reason); } catch { /* already closed */ }

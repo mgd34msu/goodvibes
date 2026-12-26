@@ -18,7 +18,6 @@ import {
   CodeIndexStore,
   createBuiltinCoreTools,
   createUniversalHttpMcpHandler,
-  DEFAULT_MAX_SSE_EVENT_BYTES,
   EmbeddingProviderRegistry,
   installVerifiedBundle,
   listInstalledBundles,
@@ -523,70 +522,62 @@ describe('MCP OAuth, server teardown, and client lifecycle hardening', () => {
     }
   });
 
-  test('SSE parser cap overflow cancels response reader and aborts request signal in both McpHttpSseClient and McpHttpClient', async () => {
-    // 1. McpHttpSseClient.consumeSse
-    let legacyCancelled = false;
-    let legacyAborted = false;
-    const oversizedChunk = new TextEncoder().encode(`data: ${'A'.repeat(DEFAULT_MAX_SSE_EVENT_BYTES + 64)}\n\n`);
-    const legacyFetch = (async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      init?.signal?.addEventListener('abort', () => { legacyAborted = true; }, { once: true });
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(oversizedChunk);
-        },
-        cancel() {
-          legacyCancelled = true;
-        },
-      });
-      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
-    }) as unknown as typeof fetch;
+  test('an answer that is too large for the memory is refused by itself: the server and its other calls go on', async () => {
+    const large = 'x'.repeat(17 * 1024 * 1024);
+    const roomFor = (): boolean => false;
+    const refused = /too large for the free memory/;
 
-    const sseClient = new McpHttpSseClient(
-      { id: 'sse-overflow', transport: 'sse', url: 'http://127.0.0.1:9999/sse', cwd: tmpdir() },
-      legacyFetch,
-    );
-    await expect(sseClient.start()).rejects.toThrow(/byte cap|exceeded/i);
-    expect(legacyCancelled).toBe(true);
-    expect(legacyAborted).toBe(true);
+    const script = `
+      let buf = '';
+      let held;
+      const say = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+      for await (const chunk of process.stdin) {
+        buf += chunk;
+        for (let at; (at = buf.indexOf('\\n')) >= 0; buf = buf.slice(at + 1)) {
+          const { id, method } = JSON.parse(buf.slice(0, at));
+          if (method === 'initialize') say({ jsonrpc: '2.0', id, result: {} });
+          if (method === 'held') held = id;
+          if (method !== 'large') continue;
+          say({ result: { id: 99, text: 'x'.repeat(17 * 1024 * 1024) }, jsonrpc: '2.0', id });
+          say({ jsonrpc: '2.0', id: held, result: 'still here' });
+        }
+      }`;
+    const program = new McpStdioPluginClient({
+      id: 'program', transport: 'stdio', command: [process.execPath, '-e', script], cwd: tmpdir(), useBubblewrap: false, boundary: 'host-allowed', roomFor,
+    });
+    await program.start();
+    const heldByProgram = program.request('held', {});
+    await expect(program.request('large', {})).rejects.toThrow(refused);
+    expect(await heldByProgram).toBe('still here');
+    await program.stop();
 
-    // 2. McpHttpClient.openStandaloneSseStream
-    let standaloneCancelled = false;
-    let standaloneAborted = false;
-    const httpFetch = (async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
-      if (init?.method === 'GET') {
-        init.signal?.addEventListener('abort', () => { standaloneAborted = true; }, { once: true });
+    let send!: (event: string, data: string) => void;
+    let held: number | undefined;
+    const sseFetch = (async (_url: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      if (init?.method !== 'POST') {
         const body = new ReadableStream<Uint8Array>({
           start(controller) {
-            controller.enqueue(oversizedChunk);
-          },
-          cancel() {
-            standaloneCancelled = true;
+            send = (event, data) => controller.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${data}\n\n`));
+            send('endpoint', '/messages');
           },
         });
-        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
       }
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };
-      if (reqBody.method === 'server/discover') {
-        return new Response('Not Found', { status: 404 });
-      }
-      if (reqBody.method === 'initialize') {
-        return Response.json(
-          { jsonrpc: '2.0', id: reqBody.id, result: { protocolVersion: '2025-11-25', serverInfo: { name: 's', version: '1' }, capabilities: {} } },
-          { headers: { 'Mcp-Session-Id': 'sess-standalone-overflow' } },
-        );
+      const { id, method } = JSON.parse(String(init.body)) as { id?: number; method: string };
+      if (method === 'initialize') send('message', JSON.stringify({ jsonrpc: '2.0', id, result: {} }));
+      if (method === 'held') held = id;
+      if (method === 'large') {
+        send('message', JSON.stringify({ result: { id: 99, text: large }, jsonrpc: '2.0', id }));
+        send('message', JSON.stringify({ jsonrpc: '2.0', id: held, result: 'still here' }));
       }
       return new Response(null, { status: 202 });
     }) as unknown as typeof fetch;
-
-    const httpClient = new McpHttpClient(
-      { id: 'http-standalone-overflow', transport: 'http', url: 'http://127.0.0.1:9999/mcp', cwd: tmpdir() },
-      httpFetch,
-    );
-    await httpClient.start();
-    await httpClient.openStandaloneSseStream();
-    expect(standaloneCancelled).toBe(true);
-    expect(standaloneAborted).toBe(true);
-    await httpClient.stop();
+    const atAddress = new McpHttpSseClient({ id: 'address', transport: 'sse', url: 'http://127.0.0.1:9999/sse', cwd: tmpdir(), roomFor }, sseFetch);
+    await atAddress.start();
+    const heldAtAddress = atAddress.request('held', {});
+    await expect(atAddress.request('large', {})).rejects.toThrow(refused);
+    expect(await heldAtAddress).toBe('still here');
+    await atAddress.stop();
   });
 
   test('stop() during start() tears down legacy SSE delegate and aborts DNS-delayed McpHttpSseClient without post-stop requests', async () => {

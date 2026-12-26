@@ -1114,6 +1114,7 @@ dependencies = [
 name = "goodvibes-desktop"
 version = "4.4.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "tauri",

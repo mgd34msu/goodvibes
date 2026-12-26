@@ -30,6 +30,7 @@ import {
 } from '@goodvibes/sandbox';
 import {
   isPluginCapability,
+  MAX_PLUGIN_BYTES,
   PLUGIN_NAME_RE,
   PluginTrustStore,
   readRegularFileNoFollow,
@@ -61,7 +62,7 @@ export {
  * `main@0793f5bee:platform/runtime/ecosystem/bundle-*.ts` & `marketplace-index.ts`.
  */
 
-export const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
+export const MAX_BUNDLE_BYTES = MAX_PLUGIN_BYTES;
 export const MAX_BUNDLE_ENTRIES = 4_096;
 export const MAX_MARKETPLACE_INDEX_BYTES = 4 * 1024 * 1024;
 export const MAX_BUNDLE_REDIRECTS = 5;

@@ -8,6 +8,7 @@ import {
   buildNonOwnerPartyEnv,
   codexHomeDir,
   isNonOwnerTurn,
+  orAborted,
   partitionWorkspaceBinds,
   ProgramNotInstalledError,
   ProgramSignInNeededError,
@@ -15,6 +16,7 @@ import {
   resolveHarnessBinary,
   resolveSafeProbeCwd,
   sessionAutonomyLevel,
+  SharedQuestion,
   SignInFlows,
   spawnExternalProgram,
   type AgentDriver,
@@ -25,6 +27,7 @@ import {
   type DriverSessionOptions,
   type DriverSignInOptions,
   type DriverUsageLimits,
+  type ProgramQuestion,
   type ProgramRecordFolders,
   type SignInRun,
   type StoredConversations,
@@ -54,7 +57,6 @@ export interface CodexDriverOptions {
   readonly requireOsContainment?: boolean | (() => boolean) | undefined;
   /** Where running programs are recorded, so that the next daemon start can stop ones left behind. */
   readonly stateDir?: string | undefined;
-  readonly handshakeTimeoutMs?: number | undefined;
   readonly spawnImpl?: CodexSpawnFn | undefined;
   readonly spawnContainedImpl?: typeof spawnContainedProcess | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
@@ -66,10 +68,10 @@ export interface CodexDriverOptions {
   readonly onAuthChanged?: (() => void) | undefined;
 }
 
-const START_TIMEOUT_MS = 15_000;
-const SIGN_OUT_TIMEOUT_MS = 30_000;
-const QUESTION_TIMEOUT_MS = 8_000;
-const MODELS_TIMEOUT_MS = 20_000;
+const SIGN_OUT_TIMEOUT_MS = 5 * 60_000;
+/** How long the list of programs waits for this one, and who looks at the limits for those. */
+const ACCOUNT_WAIT_MS = 8_000;
+const USAGE_WAIT_MS = 25_000;
 const FRESH_MODELS_WAIT_MS = 3_000;
 /** Stored turns come many in one line, with the output of their commands. */
 const MAX_STORED_LINE_CHARS = 128 * 1024 * 1024;
@@ -89,7 +91,8 @@ export class CodexAgentDriver implements AgentDriver {
   private readonly signIns = new SignInFlows();
   /** What Codex last said of its account. */
   private isSignedIn: boolean | undefined;
-  private refreshing: Promise<unknown> | undefined;
+  /** For the list of programs, which waits only a little for it. */
+  private readonly accountCheck = new SharedQuestion((signal) => this.authStatus({ signal }));
 
   constructor(private readonly options: CodexDriverOptions = {}) {}
 
@@ -146,27 +149,30 @@ export class CodexAgentDriver implements AgentDriver {
     return this.options.home ?? codexHomeDir(this.env);
   }
 
-  /** Starts Codex, asks it, and ends it again. Throws when it does not start or answer. */
-  private async askAppServer<T>(
-    ask: (request: CodexRequest) => Promise<T>,
-    timeoutMs = QUESTION_TIMEOUT_MS,
-  ): Promise<T> {
+  /** Starts Codex, asks it, and ends it again. Throws when it ends without an answer, or `signal` ends it. */
+  private async askAppServer<T>(signal: AbortSignal | undefined, ask: (request: CodexRequest) => Promise<T>): Promise<T> {
+    signal?.throwIfAborted();
     const program = await this.spawnAppServer(resolveSafeProbeCwd());
     const server = new CodexAppServer(program);
-    const request: CodexRequest = (method, params, limitMs = timeoutMs) => server.request(method, params, { timeoutMs: limitMs });
+    const request: CodexRequest = (method, params) => server.request(method, params);
+    const work = (async () => {
+      await server.initialize();
+      return ask(request);
+    })();
     try {
-      await server.initialize(timeoutMs);
-      return await ask(request);
+      return await orAborted(work, signal);
     } finally {
       await server.close();
       await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });
     }
   }
 
-  async authStatus(): Promise<DriverAuthStatus> {
-    const answer = await this.askAppServer(async (request) => record(await request('account/read', { refreshToken: false }))).catch(() => undefined);
-    if (answer) return this.noteAccount(answer);
-    return { driverId: 'codex', loggedIn: false, supported: false, isUnknown: true, detail: 'Codex did not answer when asked for its account.' };
+  async authStatus({ signal }: ProgramQuestion = {}): Promise<DriverAuthStatus> {
+    const answer = await this.askAppServer(signal, async (request) => record(await request('account/read', { refreshToken: false })))
+      .catch((err: unknown) => (err instanceof Error ? err : new Error(String(err))));
+    if (answer && !(answer instanceof Error)) return this.noteAccount(answer);
+    const detail = `Codex did not say which account it has${answer ? `: ${answer.message}` : '.'}`;
+    return { driverId: 'codex', loggedIn: false, supported: false, isUnknown: true, detail };
   }
 
   private noteAccount(answer: Fields): DriverAuthStatus {
@@ -180,8 +186,12 @@ export class CodexAgentDriver implements AgentDriver {
     // Isolated tests never ask a real `codex`: only a given one answers there.
     const mayAsk = Boolean(this.options.spawnImpl) || process.env['GOODVIBES_TEST_ISOLATED'] !== '1';
     if (!mayAsk || !this.installedBinary()) return;
-    this.refreshing ??= this.authStatus().finally(() => { this.refreshing = undefined; });
-    await this.refreshing;
+    await this.accountCheck.within(ACCOUNT_WAIT_MS);
+  }
+
+  private accountChanged(): void {
+    this.accountCheck.stop();
+    this.options.onAuthChanged?.();
   }
 
   async signInMethods(): Promise<readonly SignInMethod[]> {
@@ -200,7 +210,7 @@ export class CodexAgentDriver implements AgentDriver {
     return this.signIns.start(method.id, 'Starting Codex…', async (stage) => {
       await signIn(stage);
       this.isSignedIn = true;
-      this.options.onAuthChanged?.();
+      this.accountChanged();
     });
   }
 
@@ -217,12 +227,15 @@ export class CodexAgentDriver implements AgentDriver {
   }
 
   async logoutAuth(options: Pick<DriverSignInOptions, 'stopSessions'> = {}): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
+    this.accountCheck.stop();
     await options.stopSessions?.();
+    const limit = AbortSignal.timeout(SIGN_OUT_TIMEOUT_MS);
     try {
-      await this.askAppServer((request) => request('account/logout', {}), SIGN_OUT_TIMEOUT_MS);
+      await this.askAppServer(limit, (request) => request('account/logout', {}));
       this.isSignedIn = false;
       return { ok: true };
     } catch (err) {
+      if (limit.aborted) return { ok: false, detail: `Codex did not finish signing out within ${SIGN_OUT_TIMEOUT_MS / 60_000} minutes.` };
       return { ok: false, detail: isTooOld(err) ? CODEX_TOO_OLD : err instanceof Error ? err.message : String(err) };
     }
   }
@@ -241,6 +254,7 @@ export class CodexAgentDriver implements AgentDriver {
   }
 
   dispose(): void {
+    this.accountCheck.stop();
     void this.signIns.dispose();
   }
 
@@ -257,9 +271,9 @@ export class CodexAgentDriver implements AgentDriver {
     return this.options.spawnImpl ? program : resolveHarnessBinary(program, { env: this.options.env });
   }
 
-  async probeModels(): Promise<DriverModelList> {
+  async probeModels({ signal }: ProgramQuestion = {}): Promise<DriverModelList> {
     const startedAt = Date.now();
-    return this.askAppServer(async (request) => {
+    return this.askAppServer(signal, async (request) => {
       const answer = record(await request('account/read', {}));
       if (answer) this.noteAccount(answer);
       const account = record(answer?.['account']);
@@ -277,7 +291,7 @@ export class CodexAgentDriver implements AgentDriver {
         options: models.find(({ id }) => id === defaultModel)?.options,
         ...(typeof account?.['email'] === 'string' ? { account: account['email'] } : {}),
       };
-    }, MODELS_TIMEOUT_MS);
+    });
   }
 
   private async hasReadModelsSince(startedAt: number): Promise<boolean> {
@@ -296,13 +310,17 @@ export class CodexAgentDriver implements AgentDriver {
   }
 
   async probeUsage(): Promise<DriverUsageLimits> {
-    const answer = await this.askAppServer(async (request) => record(await request('account/rateLimits/read', {}))).catch(() => undefined);
+    const answer = await this.askAppServer(
+      AbortSignal.timeout(USAGE_WAIT_MS),
+      async (request) => record(await request('account/rateLimits/read', {})),
+    ).catch(() => undefined);
     if (!answer) return { driverId: 'codex', available: false, summary: 'Codex did not answer when asked for its limits', windows: [] };
     return codexUsageLimits(record(answer['rateLimits']) ?? answer);
   }
 
-  async openConversations(): Promise<StoredConversations> {
+  async openConversations({ signal }: ProgramQuestion = {}): Promise<StoredConversations> {
     if (!this.installedBinary()) throw new ProgramNotInstalledError('Codex is not installed.');
+    signal?.throwIfAborted();
     const program = await this.spawnAppServer(resolveSafeProbeCwd());
     const server = new CodexAppServer(program, undefined, MAX_STORED_LINE_CHARS);
     const end = async (): Promise<void> => {
@@ -310,7 +328,7 @@ export class CodexAgentDriver implements AgentDriver {
       await stopChildGracefully(program, { graceMs: 250, forcedExitMs: 2_000 });
     };
     try {
-      await server.initialize(Math.max(500, this.options.handshakeTimeoutMs ?? START_TIMEOUT_MS));
+      await orAborted(server.initialize(), signal);
     } catch (err) {
       await end();
       throw err;
@@ -355,7 +373,6 @@ export class CodexAgentDriver implements AgentDriver {
         writableRoots: [...marked.rwRoots, ...(workingCopiesDir ? [workingCopiesDir] : [])],
         cwdReadOnly: marked.primaryReadOnly,
       }),
-      startTimeoutMs: Math.max(500, this.options.handshakeTimeoutMs ?? START_TIMEOUT_MS),
     });
   }
 }

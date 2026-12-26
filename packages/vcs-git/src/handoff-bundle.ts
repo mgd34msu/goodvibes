@@ -256,7 +256,7 @@ async function withTemporaryIndex<T>(
   c: VcsContainmentOptions,
   use: (options: GitExecOptions, dir: string) => Promise<T>,
 ): Promise<T> {
-  const dir = await createTempCheckpointIndexDir(worktree, c);
+  const dir = createTempCheckpointIndexDir(worktree);
   try {
     return await use({
       ...c,

@@ -31,7 +31,7 @@ import {
   requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
-import type { ChannelReplies } from './channel-replies.ts';
+import { chatLine, type ChannelReplies } from './channel-replies.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -43,6 +43,7 @@ import type { FinishedTurn } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import type { SharedChats } from './shared-chats.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
 export interface DaemonChannelBridge {
@@ -79,6 +80,8 @@ export interface DaemonChannelBridge {
   ) => Promise<boolean>;
   /** Shows the user a text in the session this channel goes on in. False when there is none. */
   readonly noteInChannelSession: (channelId: string, text: string) => boolean;
+  /** Whether a session here has this message already, or keeps it for later. */
+  readonly isInSession: (messageId: string) => boolean;
   readonly handleTriggerBusEvent: (env: EventEnvelope) => void;
   readonly handleScheduleDue: (
     sched: ScheduleRecord,
@@ -105,6 +108,7 @@ export function createDaemonChannelBridge(deps: {
   readonly sink: EventSink;
   readonly engine: SessionEngine;
   readonly channelReplies: ChannelReplies;
+  readonly sharedChats: Pick<SharedChats, 'bringUp'>;
   readonly policy: PolicyGate;
   readonly exposure: ExposureTracker;
   readonly fleet: FleetCoordinator;
@@ -156,6 +160,7 @@ export function createDaemonChannelBridge(deps: {
     sink,
     engine,
     channelReplies,
+    sharedChats,
     policy,
     exposure,
     fleet,
@@ -197,16 +202,6 @@ export function createDaemonChannelBridge(deps: {
   } = deps;
 
   let sourceScreeningSeq = 0;
-
-  const ensureChannelBindingSenderColumn = (): void => {
-    ensureChannelSessionBindingsSchema(sink.db);
-    const cols = new Set(
-      sink.db.query<{ name: string }, []>('PRAGMA table_info(channel_session_bindings)').all().map((c) => c.name),
-    );
-    if (!cols.has('sender_key')) {
-      sink.db.exec('ALTER TABLE channel_session_bindings ADD COLUMN sender_key TEXT');
-    }
-  };
 
   const resolveChannelProjectId = (channelId: string): string | undefined => {
     const fromManager = live.channelManager?.getProfile(channelId)?.projectId?.trim();
@@ -353,7 +348,7 @@ export function createDaemonChannelBridge(deps: {
       const machines = getClusterBridges();
       const ciWatch = capturedCiWatch && live.ciWatchService === capturedCiWatch ? capturedCiWatch : undefined;
       // One that waits for the end of a repair is only told now.
-      const mayRepair = Boolean(ciWatch && failingChecks && !target.failureWaits && !ciWatch.whyNoRepair(target.id, target.policyRevision));
+      const mayRepair = Boolean(ciWatch && failingChecks && !target.failureWaits && !target.isFromBackup && !ciWatch.whyNoRepair(target.id, target.policyRevision));
       if (!mayRepair) ciWatch?.holdFailure(target.id);
       const failure = ciWatch?.failureOf(target, checks);
       const isTold = mayRepair && failure !== undefined && ciWatch?.knownFailures.find(failure.runs).isTold === true;
@@ -366,7 +361,7 @@ export function createDaemonChannelBridge(deps: {
           return;
         }
       }
-      if (!isTold) push(summary);
+      if (!isTold) push(target.isFromBackup ? `It may be repaired where your backup comes from, so no repair begins here. ${summary}` : summary);
       if (!mayRepair || !project || !ciWatch || !failure || live.ciWatchService !== ciWatch) return;
       // Fail closed: never launch an un-fenced/unbudgeted autonomous CI repair turn without an allowed continuation.
       const contRes = ciWatch.beginContinuation({
@@ -549,8 +544,8 @@ export function createDaemonChannelBridge(deps: {
     return true;
   };
 
-  const isInSession = (messageId: string): boolean =>
-    sink.db.query('SELECT 1 FROM messages WHERE id = ?1 UNION ALL SELECT 1 FROM queued_messages WHERE id = ?1').get(messageId) !== null;
+  const isInSession = (messageId: string): boolean => !sink.isClosed()
+    && sink.db.query('SELECT 1 FROM messages WHERE id = ?1 UNION ALL SELECT 1 FROM queued_messages WHERE id = ?1').get(messageId) !== null;
 
   const bringIntoSession = async (
     msg: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
@@ -568,7 +563,7 @@ export function createDaemonChannelBridge(deps: {
     let targetSessionId: string | undefined;
     let isNewlyBoundSession = false;
     let wasAlreadyChannelBound = false;
-    ensureChannelBindingSenderColumn();
+    ensureChannelSessionBindingsSchema(sink.db);
     const channelProjectId = resolveChannelProjectId(msg.channelId);
     const inboundCaller = requestPrincipalStorage.getStore();
     const canImplicitBindExistingSession =
@@ -667,9 +662,15 @@ export function createDaemonChannelBridge(deps: {
         const postStopSess = sink.getSession(lockedTargetSessionId);
         if (!postStopSess || postStopSess.status === 'closed') return false;
       }
+      if (!fromOutside) {
+        await sharedChats.bringUp(lockedTargetSessionId, chat, { isNew: isNewlyBoundSession, messageId: msg.id });
+        assertNotEnding();
+        const status = sink.getSession(lockedTargetSessionId)?.status;
+        if (status === undefined || status === 'closed') return false;
+      }
       channelReplies.answerIn(lockedTargetSessionId, chat, () => engine.sendMessage(
         lockedTargetSessionId,
-        `[Channel ${msg.channelId} from ${safeSender}]: ${text}`,
+        chatLine(chat, text),
         { explicitOwnerTurn: !fromOutside, messageId: msg.id },
       ));
       return true;
@@ -1334,6 +1335,7 @@ export function createDaemonChannelBridge(deps: {
     handleCiFailure,
     handleChannelInbound,
     noteInChannelSession,
+    isInSession,
     handleTriggerBusEvent,
     handleScheduleDue,
     handleWatcherChanges,

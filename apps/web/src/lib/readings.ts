@@ -1,0 +1,233 @@
+/**
+ * How it stands with something a screen reads by itself. A device away from home may need the passkey for it. Only what
+ * the person does brings up that question; a reading that starts by itself says that it waits for a press.
+ */
+import { useEffect, useRef, useState } from 'react';
+import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { errMsg, isRpcForbidden, isRpcNotFound } from './rpc-helpers.ts';
+import {
+  askingInTurn, isPasskeyMissing, isStepUpCancelledError, isStepUpRequiredError, quietly, unwrapStepUpRawClient, type Asker,
+} from './step-up-rpc.ts';
+import { usePagedList, type PagedList } from './use-paged-list.ts';
+
+export interface Reading {
+  /** It was read once, and stays on the screen until it is read again. */
+  readonly isShown: boolean;
+  readonly problem?: string | undefined;
+  /** The part of GoodVibes it comes from is switched off. */
+  readonly isOff?: boolean | undefined;
+  /** This device or sign-in may not see it. */
+  readonly isRefused?: boolean | undefined;
+  /** Why it waits for a press; `closed` when the person closed the question for the passkey. */
+  readonly waits?: 'unread' | 'changed' | 'unsure' | 'more' | 'search' | 'closed' | undefined;
+}
+
+/** By what was read; missing for what has not been answered yet. */
+export type Readings = Readonly<Record<string, Reading | undefined>>;
+
+export const READ: Reading = { isShown: true };
+
+/** Whether it is known, so that "there is none" is true. */
+export const isRead = (reading: Reading | undefined): boolean => reading?.isShown === true && reading.problem === undefined;
+
+/** After a reading that failed. `isChanged` says that something has changed for sure since the one before. */
+export function readingAfter(before: Reading | undefined, err: unknown, isChanged: boolean): Reading {
+  const isShown = before?.isShown === true;
+  if (isStepUpCancelledError(err)) return { isShown, waits: 'closed' };
+  if (!isStepUpRequiredError(err)) return { isShown, problem: errMsg(err), isOff: isRpcNotFound(err), isRefused: isRpcForbidden(err) };
+  if (!isShown) return before?.waits ? before : { isShown, waits: 'unread' };
+  return { isShown, waits: isChanged || before?.waits === 'changed' ? 'changed' : 'unsure' };
+}
+
+/** `isByPerson` for a press, which may ask for the passkey; `isChanged` when it is known that something changed. */
+export interface WhyRead {
+  readonly isByPerson?: boolean | undefined;
+  readonly isChanged?: boolean | undefined;
+}
+
+/**
+ * Reads a part of a screen in as many calls as it takes, all of them with `from`. What it throws stands at this part
+ * then. False when the screen went on to something else meanwhile and shows nothing of it. `isNewest` says whether a
+ * later reading is shown already.
+ */
+export type ReadPart = (from: Asker, isNewest: () => boolean) => Promise<boolean | void>;
+
+/** For a page that counts what it reads in `turns`, each reading once: false when another one began since. */
+export const asNewestOf = (turns: { readonly current: number }, work: (from: Asker) => Promise<void>): ReadPart => async (from) => {
+  const turn = turns.current + 1;
+  await work(from);
+  return turns.current === turn;
+};
+
+/** What stands in for something that could not be read beside the rest. Not when only the passkey is missing for it. */
+export const insteadOf = <T>(none: T) => (err: unknown): T => {
+  if (isPasskeyMissing(err)) throw err;
+  return none;
+};
+
+interface PartUnderWay {
+  /** Which reading began last, and which one is shown. */
+  begun: number;
+  taken: number;
+  /** The person asked, and the answer or the passkey is still to come. */
+  isAsked: boolean;
+  /** Something changed since the person asked. */
+  isDue: boolean;
+}
+
+/** A screen that shows several things, each read by itself. What is shown stays when it can't be read again. */
+export function useReadings(client: GoodVibesClient | null): {
+  readonly readings: Readings;
+  readonly read: <T>(
+    part: string,
+    method: string,
+    params: Record<string, unknown>,
+    take: (answer: T) => void,
+    why?: WhyRead,
+  ) => Promise<void>;
+  readonly load: (part: string, work: ReadPart, why?: WhyRead) => Promise<void>;
+  /** It is known by another answer, or could not be read there. */
+  readonly note: (part: string, err?: unknown) => void;
+} {
+  const [readings, setReadings] = useState<Readings>({});
+  const host = useRef({ client, parts: new Map<string, PartUnderWay>() });
+  if (host.current.client !== client) host.current = { client, parts: new Map() };
+  useEffect(() => () => setReadings({}), [client]);
+
+  const end = (part: string, err: unknown, isChanged: boolean): void => {
+    setReadings((all) => ({ ...all, [part]: err === undefined ? READ : readingAfter(all[part], err, isChanged) }));
+  };
+  const load = async (part: string, work: ReadPart, { isByPerson = false, isChanged = false }: WhyRead = {}): Promise<void> => {
+    const at = host.current;
+    if (!client || at.client !== client) return;
+    const now = at.parts.get(part) ?? { begun: 0, taken: 0, isAsked: false, isDue: false };
+    at.parts.set(part, now);
+    // The answer to the press comes after the passkey, so it holds what a reading by itself would bring now.
+    if (now.isAsked) {
+      now.isDue ||= isChanged;
+      return;
+    }
+    now.begun += 1;
+    now.isAsked = isByPerson;
+    const turn = now.begun;
+    const isNewest = (): boolean => host.current === at && turn >= now.taken;
+    try {
+      const isTaken = await work(isByPerson ? askingInTurn(client) : unwrapStepUpRawClient(client), isNewest);
+      if (isTaken !== false && isNewest() && (isTaken === true || now.begun === turn)) {
+        now.taken = turn;
+        end(part, undefined, false);
+      }
+    } catch (err) {
+      if (host.current === at && now.begun === turn) end(part, err, isChanged);
+    }
+    if (!isByPerson) return;
+    now.isAsked = false;
+    if (!now.isDue) return;
+    now.isDue = false;
+    if (host.current === at) await load(part, work);
+  };
+  return {
+    readings,
+    load,
+    note: (part, err) => end(part, err, false),
+    read: <T>(part: string, method: string, params: Record<string, unknown>, take: (answer: T) => void, why?: WhyRead) => (
+      load(part, async (from, isNewest) => {
+        const answer = await from.call<T>(method, params);
+        if (!isNewest()) return false;
+        take(answer);
+        return true;
+      }, why)
+    ),
+  };
+}
+
+/** A list that is read when the screen comes up, and again whenever `changes` counts up or the connection is back. */
+export function useListReading<T extends { readonly id: string }>(
+  client: GoodVibesClient | null,
+  isConnected: boolean,
+  changes: number | undefined,
+  readPage: (
+    call: ProgramRpcCall,
+    page: { readonly query: string; readonly limit: number; readonly offset: number },
+  ) => Promise<{ readonly items: readonly T[]; readonly total: number }>,
+  /** The person opened this very list with a press, so the first reading may ask for the passkey. */
+  isOpenedByPress = false,
+): { readonly list: PagedList<T>; readonly reading: Reading | undefined; readonly load: (why?: WhyRead) => void } {
+  const [reading, setReading] = useState<Reading>();
+  const now = useRef({
+    client,
+    changes,
+    /** Counts the readings; only the newest says how it stands. */
+    turn: 0,
+    isOpening: isOpenedByPress && isConnected,
+    /** The person asked, and the answer or the passkey is still to come. */
+    isAsked: false,
+    mayAsk: false,
+    /** Something changed since the person asked. */
+    isDue: false,
+    byItself: undefined as Promise<unknown> | undefined,
+  }).current;
+
+  const list = usePagedList<T>(
+    client,
+    async (from, page) => {
+      const answer = await readPage(now.mayAsk ? (method, params, options) => from.call(method, params, options) : quietly(from), page);
+      if (now.client === from) setReading(READ);
+      return answer;
+    },
+    // What is typed is looked for by itself, and more of the list is read when its end comes into view.
+    (err) => setReading((before) => {
+      if (!isStepUpRequiredError(err) || !before?.isShown) return readingAfter(before, err, false);
+      return { isShown: true, waits: list.query.trim() !== list.shownQuery ? 'search' : 'more' };
+    }),
+  );
+
+  const read = async ({ isByPerson = false, isChanged = false }: WhyRead): Promise<void> => {
+    if (now.isAsked) {
+      now.isDue ||= isChanged;
+      return;
+    }
+    now.turn += 1;
+    const { turn, byItself } = now;
+    now.isAsked = isByPerson;
+    // The list is read once at a time, and the refusal of the one before must not become the answer to the press.
+    if (isByPerson) await byItself?.catch(() => {});
+    if (turn !== now.turn) return;
+    now.mayAsk = isByPerson;
+    const reload = list.reload();
+    if (!isByPerson) now.byItself = reload;
+    try {
+      await reload;
+    } catch (err) {
+      if (turn === now.turn) setReading((before) => readingAfter(before, err, isChanged));
+    }
+    if (!isByPerson || turn !== now.turn) return;
+    now.isAsked = false;
+    now.mayAsk = false;
+    if (!now.isDue) return;
+    now.isDue = false;
+    void read({});
+  };
+
+  useEffect(() => {
+    const isOther = now.client !== client;
+    const isChanged = now.changes !== changes;
+    now.client = client;
+    now.changes = changes;
+    if (isOther) {
+      now.turn += 1;
+      now.isOpening = false;
+      now.isAsked = false;
+      now.mayAsk = false;
+      now.isDue = false;
+      now.byItself = undefined;
+      setReading(undefined);
+    }
+    if (!client || !isConnected) return;
+    const isByPerson = now.isOpening;
+    now.isOpening = false;
+    void read({ isByPerson, isChanged });
+  }, [client, isConnected, changes]);
+
+  return { list, reading, load: (why = { isByPerson: true }) => void read(why) };
+}

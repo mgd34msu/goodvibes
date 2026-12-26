@@ -2,6 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import type { ModuleContext } from '@goodvibes/contracts';
+import { BOARD_COLUMN_NAMES, BOARD_COLUMNS, heldBackLine } from '@goodvibes/contracts/board';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { runSchemaMigrations } from '@goodvibes/kernel';
@@ -10,15 +11,7 @@ import { MOD_CONTRACTS_MIGRATIONS } from './migrations.ts';
 import { triageInboundForgeItem, type ForgeTriageScreener } from './triage.ts';
 import { buildHostExportRedactionContext } from './types.ts';
 
-export const KANBAN_CARD_STATUSES = [
-  'backlog',
-  'triage',
-  'ready',
-  'in_progress',
-  'review',
-  'done',
-  'blocked',
-] as const;
+export const KANBAN_CARD_STATUSES = BOARD_COLUMNS;
 
 export type KanbanCardStatus = (typeof KANBAN_CARD_STATUSES)[number];
 export const KanbanCardStatusSchema = z.enum(KANBAN_CARD_STATUSES);
@@ -100,6 +93,7 @@ export interface ListKanbanCardsFilter {
   readonly tainted?: boolean | undefined;
   readonly quarantined?: boolean | undefined;
   readonly limit?: number | undefined;
+  readonly offset?: number | undefined;
 }
 
 export interface MoveKanbanCardInput {
@@ -176,12 +170,40 @@ const DEFAULT_WIP_CAP = 3;
 const DEFAULT_LEASE_TTL_MS = 15 * 60 * 1_000;
 const MIN_LEASE_TTL_MS = 1_000;
 const MAX_LEASE_TTL_MS = 24 * 60 * 60 * 1_000;
-const MAX_TITLE_CHARS = 512;
-const MAX_DESCRIPTION_CHARS = 65_536;
 const MAX_LIST_LIMIT = 500;
 
 function isKanbanStatus(raw: string): raw is KanbanCardStatus {
   return (KANBAN_CARD_STATUSES as readonly string[]).includes(raw);
+}
+
+const noSuchCard = (cardId: string): string => `There is no card "${cardId}" on the board.`;
+const changedMeanwhile = (expected: number, actual: number): string =>
+  `The card was changed meanwhile: it is at version ${actual}, not ${expected}.`;
+const CHANGED_AT_THE_SAME_TIME = 'The card was changed at the same moment.';
+const OTHER_LEASE_TOKEN = 'This leaseToken is not the one that was given out when the card was taken.';
+const heldBack = (reason: string | null): string =>
+  `${heldBackLine(reason)} Only the user can move it out of "${BOARD_COLUMN_NAMES.blocked}".`;
+const isTakenBy = (row: RawKanbanCardRow): string =>
+  `"${row.lease_owner}" has taken the card${row.lease_expires_at === null ? '' : ` until ${new Date(row.lease_expires_at).toISOString()}`}.`;
+const tooManyInProgress = (cap: number, projectId: string, wipGroup: string): string =>
+  `No more than ${cap} card${cap === 1 ? '' : 's'} can be in progress at once in "${projectId}"${wipGroup === 'default' ? '' : ` (${wipGroup})`}.`;
+
+function filterSql(filter: ListKanbanCardsFilter | undefined): { readonly where: string; readonly params: Array<string | number> } {
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+  const only = (column: string, value: string | number | undefined): void => {
+    if (value === undefined || value === '') return;
+    clauses.push(`${column} = ?`);
+    params.push(value);
+  };
+  const flag = (value: boolean | undefined): number | undefined => (value === undefined ? undefined : Number(value));
+  only('project_id', filter?.projectId?.trim());
+  only('contract_id', filter?.contractId?.trim());
+  only('status', filter?.status);
+  only('wip_group', filter?.wipGroup?.trim());
+  only('tainted', flag(filter?.tainted));
+  only('quarantined', flag(filter?.quarantined));
+  return { where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
 }
 
 function timingSafeTokenEqual(expected: string, provided: string): boolean {
@@ -228,7 +250,7 @@ function rowToCard(row: RawKanbanCardRow, now: number): KanbanCardRecord {
 function normalizeWipCap(raw: number | undefined, fallback: number): number {
   const n = raw === undefined ? fallback : Math.floor(raw);
   if (!Number.isFinite(n) || n < 1) return 1;
-  return Math.min(n, 1_000);
+  return n;
 }
 
 function normalizeLeaseTtlMs(raw: number | undefined, fallback: number): number {
@@ -239,6 +261,8 @@ function normalizeLeaseTtlMs(raw: number | undefined, fallback: number): number 
 
 export class KanbanBoardStore {
   readonly defaultWipCap: number;
+  /** A card of this project came, went on or was taken. */
+  onChanged: ((projectId: string) => void) | undefined;
   private readonly defaultLeaseTtlMs: number;
   private readonly nowFn: () => number;
 
@@ -294,9 +318,9 @@ export class KanbanBoardStore {
   createCard(input: CreateKanbanCardInput): KanbanCardRecord {
     const projectId = input.projectId.trim();
     if (!projectId) throw new Error('projectId is required');
-    const title = input.title.trim().slice(0, MAX_TITLE_CHARS);
-    if (!title) throw new Error('Kanban card title is required');
-    const description = (input.description ?? '').trim().slice(0, MAX_DESCRIPTION_CHARS);
+    const title = input.title.trim();
+    if (!title) throw new Error('A card needs a title.');
+    const description = (input.description ?? '').trim();
     const quarantined = Boolean(input.quarantined);
     const status: KanbanCardStatus = quarantined ? 'blocked' : (input.status ?? 'backlog');
     const priority = Math.max(-100, Math.min(100, Math.floor(input.priority ?? 0)));
@@ -310,13 +334,11 @@ export class KanbanBoardStore {
     const id = `kcard_${randomUUID().slice(0, 12)}`;
     const now = this.nowFn();
 
-    return this.runImmediateTx(() => {
+    const card = this.runImmediateTx(() => {
       if (status === 'in_progress') {
         const cap = normalizeWipCap(input.wipCap, this.defaultWipCap);
         const activeCount = this.countActiveInProgress(projectId, wipGroup, now);
-        if (activeCount >= cap) {
-          throw new Error(`WIP cap (${cap}) exceeded for project "${projectId}" group "${wipGroup}"`);
-        }
+        if (activeCount >= cap) throw new Error(tooManyInProgress(cap, projectId, wipGroup));
       }
 
       this.db.query(
@@ -346,9 +368,16 @@ export class KanbanBoardStore {
       );
 
       const created = this.getCard(id);
-      if (!created) throw new Error('Failed to load newly created Kanban card');
+      if (!created) throw new Error('The new card could not be read back.');
       return created;
     });
+    this.onChanged?.(projectId);
+    return card;
+  }
+
+  private told<T extends { readonly ok: boolean; readonly card?: KanbanCardRecord }>(result: T): T {
+    if (result.ok && result.card) this.onChanged?.(result.card.projectId);
+    return result;
   }
 
   getCard(id: string): KanbanCardRecord | null {
@@ -359,56 +388,37 @@ export class KanbanBoardStore {
   }
 
   listCards(filter?: ListKanbanCardsFilter): KanbanCardRecord[] {
-    const clauses: string[] = [];
-    const params: Array<string | number> = [];
-    if (filter?.projectId) {
-      clauses.push('project_id = ?');
-      params.push(filter.projectId.trim());
-    }
-    if (filter?.contractId) {
-      clauses.push('contract_id = ?');
-      params.push(filter.contractId.trim());
-    }
-    if (filter?.status) {
-      clauses.push('status = ?');
-      params.push(filter.status);
-    }
-    if (filter?.wipGroup) {
-      clauses.push('wip_group = ?');
-      params.push(filter.wipGroup.trim());
-    }
-    if (filter?.tainted !== undefined) {
-      clauses.push('tainted = ?');
-      params.push(filter.tainted ? 1 : 0);
-    }
-    if (filter?.quarantined !== undefined) {
-      clauses.push('quarantined = ?');
-      params.push(filter.quarantined ? 1 : 0);
-    }
-    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { where, params } = filterSql(filter);
     const limit = Math.max(1, Math.min(MAX_LIST_LIMIT, Math.floor(filter?.limit ?? 100)));
-    params.push(limit);
+    const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
     const now = this.nowFn();
     const rows = this.db.query<RawKanbanCardRow, Array<string | number>>(
-      `SELECT * FROM mod_kanban_cards ${whereSql} ORDER BY priority DESC, created_at ASC LIMIT ?`,
-    ).all(...params);
+      `SELECT * FROM mod_kanban_cards ${where} ORDER BY priority DESC, created_at ASC, id ASC LIMIT ? OFFSET ?`,
+    ).all(...params, limit, offset);
     return rows.map((row) => rowToCard(row, now));
+  }
+
+  countCards(filter?: ListKanbanCardsFilter): number {
+    const { where, params } = filterSql(filter);
+    return this.db.query<{ readonly cnt: number }, Array<string | number>>(
+      `SELECT COUNT(*) AS cnt FROM mod_kanban_cards ${where}`,
+    ).get(...params)?.cnt ?? 0;
   }
 
   moveCard(input: MoveKanbanCardInput): MoveKanbanCardResult {
     const now = this.nowFn();
-    return this.runImmediateTx(() => {
+    return this.told(this.runImmediateTx((): MoveKanbanCardResult => {
       const existing = this.db.query<RawKanbanCardRow, [string]>(
         'SELECT * FROM mod_kanban_cards WHERE id = ?',
       ).get(input.cardId);
       if (!existing) {
-        return { ok: false, code: 'NOT_FOUND', message: `Kanban card "${input.cardId}" not found` };
+        return { ok: false, code: 'NOT_FOUND', message: noSuchCard(input.cardId) };
       }
       if (existing.version !== input.expectedVersion) {
         return {
           ok: false,
           code: 'VERSION_CONFLICT',
-          message: `Version mismatch for "${input.cardId}" (expected ${input.expectedVersion}, actual ${existing.version})`,
+          message: changedMeanwhile(input.expectedVersion, existing.version),
           currentVersion: existing.version,
         };
       }
@@ -416,7 +426,7 @@ export class KanbanBoardStore {
         return {
           ok: false,
           code: 'QUARANTINED',
-          message: `Refused moving quarantined card "${input.cardId}" out of blocked status without explicit owner override`,
+          message: heldBack(existing.quarantine_reason),
           currentVersion: existing.version,
         };
       }
@@ -439,8 +449,8 @@ export class KanbanBoardStore {
             ok: false,
             code: input.leaseToken ? 'LEASE_MISMATCH' : 'ALREADY_LEASED',
             message: input.leaseToken
-              ? `Lease token mismatch for actively leased card "${input.cardId}"`
-              : `Card "${input.cardId}" is actively leased by "${existing.lease_owner}" until ${existing.lease_expires_at}; provide matching leaseToken or forceLeaseOverride`,
+              ? OTHER_LEASE_TOKEN
+              : `${isTakenBy(existing)} Moving it takes the leaseToken they were given, or forceLeaseOverride.`,
             currentVersion: existing.version,
           };
         }
@@ -452,7 +462,7 @@ export class KanbanBoardStore {
           return {
             ok: false,
             code: 'WIP_CAP_EXCEEDED',
-            message: `WIP cap (${cap}) exceeded for project "${existing.project_id}" group "${nextWipGroup}"`,
+            message: tooManyInProgress(cap, existing.project_id, nextWipGroup),
             currentVersion: existing.version,
           };
         }
@@ -497,38 +507,38 @@ export class KanbanBoardStore {
         return {
           ok: false,
           code: 'VERSION_CONFLICT',
-          message: `Concurrent modification on card "${input.cardId}"`,
+          message: CHANGED_AT_THE_SAME_TIME,
           ...(latest ? { currentVersion: latest.version } : {}),
         };
       }
       const card = this.getCard(input.cardId);
       if (!card) {
-        return { ok: false, code: 'NOT_FOUND', message: `Kanban card "${input.cardId}" disappeared after update` };
+        return { ok: false, code: 'NOT_FOUND', message: noSuchCard(input.cardId) };
       }
       return { ok: true, card };
-    });
+    }));
   }
 
   claimCard(input: ClaimKanbanCardInput): ClaimKanbanCardResult {
     const workerId = input.workerId.trim();
-    if (!workerId) throw new Error('workerId is required to claim a Kanban card');
+    if (!workerId) throw new Error('Say who takes the card (workerId).');
     const now = this.nowFn();
     const ttlMs = normalizeLeaseTtlMs(input.leaseTtlMs, this.defaultLeaseTtlMs);
     const leaseToken = `lease_${randomUUID().replace(/-/g, '')}`;
     const leaseExpiresAt = now + ttlMs;
 
-    return this.runImmediateTx(() => {
+    return this.told(this.runImmediateTx((): ClaimKanbanCardResult => {
       const existing = this.db.query<RawKanbanCardRow, [string]>(
         'SELECT * FROM mod_kanban_cards WHERE id = ?',
       ).get(input.cardId);
       if (!existing) {
-        return { ok: false, code: 'NOT_FOUND', message: `Kanban card "${input.cardId}" not found` };
+        return { ok: false, code: 'NOT_FOUND', message: noSuchCard(input.cardId) };
       }
       if (existing.quarantined === 1) {
         return {
           ok: false,
           code: 'QUARANTINED',
-          message: `Refused claiming quarantined card "${input.cardId}" (${existing.quarantine_reason ?? 'quarantined'})`,
+          message: heldBack(existing.quarantine_reason),
           currentVersion: existing.version,
         };
       }
@@ -536,7 +546,7 @@ export class KanbanBoardStore {
         return {
           ok: false,
           code: 'INVALID_STATE',
-          message: `Cannot claim card "${input.cardId}" in terminal/blocked status "${existing.status}"`,
+          message: `Nobody can take a card that is under "${BOARD_COLUMN_NAMES[existing.status]}".`,
           currentVersion: existing.version,
         };
       }
@@ -544,7 +554,7 @@ export class KanbanBoardStore {
         return {
           ok: false,
           code: 'VERSION_CONFLICT',
-          message: `Version mismatch for "${input.cardId}" (expected ${input.expectedVersion}, actual ${existing.version})`,
+          message: changedMeanwhile(input.expectedVersion, existing.version),
           currentVersion: existing.version,
         };
       }
@@ -562,7 +572,7 @@ export class KanbanBoardStore {
           return {
             ok: false,
             code: 'ALREADY_LEASED',
-            message: `Card "${input.cardId}" is actively leased by "${existing.lease_owner}" until ${existing.lease_expires_at}`,
+            message: isTakenBy(existing),
             currentVersion: existing.version,
           };
         }
@@ -574,7 +584,7 @@ export class KanbanBoardStore {
         return {
           ok: false,
           code: 'WIP_CAP_EXCEEDED',
-          message: `WIP cap (${cap}) reached for project "${existing.project_id}" group "${existing.wip_group}"`,
+          message: tooManyInProgress(cap, existing.project_id, existing.wip_group),
           currentVersion: existing.version,
         };
       }
@@ -634,32 +644,32 @@ export class KanbanBoardStore {
         return {
           ok: false,
           code: 'VERSION_CONFLICT',
-          message: `CAS claim race lost for card "${input.cardId}"`,
+          message: CHANGED_AT_THE_SAME_TIME,
           ...(latest ? { currentVersion: latest.version } : {}),
         };
       }
       const card = this.getCard(input.cardId);
       if (!card) {
-        return { ok: false, code: 'NOT_FOUND', message: `Kanban card "${input.cardId}" disappeared after claim` };
+        return { ok: false, code: 'NOT_FOUND', message: noSuchCard(input.cardId) };
       }
       return { ok: true, card, leaseToken };
-    });
+    }));
   }
 
   releaseCard(input: ReleaseKanbanCardInput): ReleaseKanbanCardResult {
     const now = this.nowFn();
-    return this.runImmediateTx(() => {
+    return this.told(this.runImmediateTx((): ReleaseKanbanCardResult => {
       const existing = this.db.query<RawKanbanCardRow, [string]>(
         'SELECT * FROM mod_kanban_cards WHERE id = ?',
       ).get(input.cardId);
       if (!existing) {
-        return { ok: false, code: 'NOT_FOUND', message: `Kanban card "${input.cardId}" not found` };
+        return { ok: false, code: 'NOT_FOUND', message: noSuchCard(input.cardId) };
       }
       if (input.expectedVersion !== undefined && existing.version !== input.expectedVersion) {
         return {
           ok: false,
           code: 'VERSION_CONFLICT',
-          message: `Version mismatch for "${input.cardId}" (expected ${input.expectedVersion}, actual ${existing.version})`,
+          message: changedMeanwhile(input.expectedVersion, existing.version),
           currentVersion: existing.version,
         };
       }
@@ -668,7 +678,7 @@ export class KanbanBoardStore {
           return {
             ok: false,
             code: 'LEASE_MISMATCH',
-            message: `Lease token mismatch for card "${input.cardId}"`,
+            message: OTHER_LEASE_TOKEN,
             currentVersion: existing.version,
           };
         }
@@ -676,7 +686,7 @@ export class KanbanBoardStore {
           return {
             ok: false,
             code: 'LEASE_MISMATCH',
-            message: `Lease for card "${input.cardId}" has expired`,
+            message: 'The time the card was taken for is over.',
             currentVersion: existing.version,
           };
         }
@@ -686,7 +696,7 @@ export class KanbanBoardStore {
         return {
           ok: false,
           code: 'QUARANTINED',
-          message: `Quarantined card "${input.cardId}" cannot transition to "${nextStatus}"`,
+          message: heldBack(existing.quarantine_reason),
           currentVersion: existing.version,
         };
       }
@@ -697,7 +707,7 @@ export class KanbanBoardStore {
           return {
             ok: false,
             code: 'WIP_CAP_EXCEEDED',
-            message: `WIP cap (${cap}) exceeded for project "${existing.project_id}" group "${existing.wip_group}"`,
+            message: tooManyInProgress(cap, existing.project_id, existing.wip_group),
             currentVersion: existing.version,
           };
         }
@@ -721,16 +731,16 @@ export class KanbanBoardStore {
         return {
           ok: false,
           code: 'VERSION_CONFLICT',
-          message: `CAS release conflict for card "${input.cardId}"`,
+          message: CHANGED_AT_THE_SAME_TIME,
           ...(latest ? { currentVersion: latest.version } : {}),
         };
       }
       const card = this.getCard(input.cardId);
       if (!card) {
-        return { ok: false, code: 'NOT_FOUND', message: `Kanban card "${input.cardId}" disappeared after release` };
+        return { ok: false, code: 'NOT_FOUND', message: noSuchCard(input.cardId) };
       }
       return { ok: true, card };
-    });
+    }));
   }
 }
 
@@ -751,11 +761,13 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
     deps.isPeer() || Boolean(deps.shouldStripHostPaths?.()) || !deps.isAdmin?.();
   const redactCardExport = (card: KanbanCardRecord): KanbanCardRecord =>
     redactValue(card, 'export', buildHostExportRedactionContext()) as KanbanCardRecord;
+  const wipCapFor = (asked: number | undefined): number | undefined =>
+    asked === undefined || deps.isAdmin?.() ? asked : Math.min(asked, deps.getBoard().defaultWipCap);
 
   ctx.registerRpc({
     method: 'kanban.cards.list',
     riskClass: 'read',
-    description: 'List Kanban cards filtered by project, contract, status, or WIP group',
+    description: 'List the cards of the board, all or those of a project, contract, column or group. The answer says how many there are; read on with `offset`.',
     inputSchema: z.object({
       projectId: z.string().min(1).optional(),
       contractId: z.string().min(1).optional(),
@@ -764,13 +776,16 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       tainted: z.boolean().optional(),
       quarantined: z.boolean().optional(),
       limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional(),
+      offset: z.number().int().min(0).optional(),
     }).optional(),
     handler: async (p) => {
-      const cards = deps.getBoard().listCards(p);
+      const board = deps.getBoard();
+      const cards = board.listCards(p);
       return {
         cards: shouldRedactExport()
           ? (redactValue(cards, 'export', buildHostExportRedactionContext()) as KanbanCardRecord[])
           : cards,
+        total: board.countCards(p),
       };
     },
   });
@@ -778,13 +793,14 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
   ctx.registerRpc({
     method: 'kanban.cards.create',
     riskClass: 'write',
-    description: 'Create a Kanban card tracked with optimistic version CAS',
+    description: 'Put a new card on the board',
     inputSchema: z.object({
       projectId: z.string().trim().min(1).max(256),
       contractId: z.string().trim().min(1).max(256).nullable().optional(),
-      title: z.string().trim().min(1).max(MAX_TITLE_CHARS),
-      description: z.string().max(MAX_DESCRIPTION_CHARS).optional(),
+      title: z.string().trim().min(1),
+      description: z.string().optional(),
       status: KanbanCardStatusSchema.optional(),
+      wipCap: z.number().int().min(1).optional(),
       priority: z.number().int().min(-100).max(100).optional(),
       wipGroup: z.string().trim().min(1).max(128).optional(),
       sourceRef: z.string().trim().min(1).max(512).nullable().optional(),
@@ -792,19 +808,19 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
     }),
     handler: async (p) => {
       if (deps.isPeer()) throw new Error('Peer callers cannot create Kanban cards directly.');
-      return deps.getBoard().createCard(p);
+      return deps.getBoard().createCard({ ...p, wipCap: wipCapFor(p.wipCap) });
     },
   });
 
   ctx.registerRpc({
     method: 'kanban.cards.move',
     riskClass: 'write',
-    description: 'Move a Kanban card between columns using SQLite version CAS and WIP cap checks',
+    description: 'Move a card to another column of the board',
     inputSchema: z.object({
       cardId: z.string().min(1),
       expectedVersion: z.number().int().min(1),
       status: KanbanCardStatusSchema,
-      wipCap: z.number().int().min(1).max(1_000).optional(),
+      wipCap: z.number().int().min(1).optional(),
       priority: z.number().int().min(-100).max(100).optional(),
       wipGroup: z.string().trim().min(1).max(128).optional(),
       clearLease: z.boolean().optional(),
@@ -820,11 +836,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       if (p.forceLeaseOverride && !deps.isAdmin?.()) {
         throw new Error('Only owner/admin callers can force-override an active Kanban lease.');
       }
-      const board = deps.getBoard();
-      const clampedWipCap = p.wipCap !== undefined && !deps.isAdmin?.()
-        ? Math.min(p.wipCap, board.defaultWipCap)
-        : p.wipCap;
-      const result = board.moveCard({ ...p, ...(clampedWipCap !== undefined ? { wipCap: clampedWipCap } : {}) });
+      const result = deps.getBoard().moveCard({ ...p, wipCap: wipCapFor(p.wipCap) });
       if (result.ok && shouldRedactExport()) {
         return { ...result, card: redactCardExport(result.card) };
       }
@@ -835,22 +847,18 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
   ctx.registerRpc({
     method: 'kanban.cards.claim',
     riskClass: 'write',
-    description: 'Atomically claim a Kanban card worker lease via SQLite CAS while enforcing WIP caps',
+    description: 'Take a card of the board for a while, so that nobody else takes it. The answer has the leaseToken for moving it on or giving it back.',
     inputSchema: z.object({
       cardId: z.string().min(1),
       workerId: z.string().trim().min(1).max(256),
       leaseToken: z.string().min(1).max(256).optional(),
       expectedVersion: z.number().int().min(1).optional(),
-      wipCap: z.number().int().min(1).max(1_000).optional(),
+      wipCap: z.number().int().min(1).optional(),
       leaseTtlMs: z.number().int().min(MIN_LEASE_TTL_MS).max(MAX_LEASE_TTL_MS).optional(),
     }),
     handler: async (p) => {
       if (deps.isPeer()) throw new Error('Peer callers cannot claim Kanban leases.');
-      const board = deps.getBoard();
-      const clampedWipCap = p.wipCap !== undefined && !deps.isAdmin?.()
-        ? Math.min(p.wipCap, board.defaultWipCap)
-        : p.wipCap;
-      const result = board.claimCard({ ...p, ...(clampedWipCap !== undefined ? { wipCap: clampedWipCap } : {}) });
+      const result = deps.getBoard().claimCard({ ...p, wipCap: wipCapFor(p.wipCap) });
       if (result.ok && shouldRedactExport()) {
         return { ...result, card: redactCardExport(result.card) };
       }
@@ -861,13 +869,13 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
   ctx.registerRpc({
     method: 'kanban.cards.release',
     riskClass: 'write',
-    description: 'Release a claimed Kanban card lease and move it to the next workflow status',
+    description: 'Give a card back that was taken, and put it under the next column',
     inputSchema: z.object({
       cardId: z.string().min(1),
       leaseToken: z.string().min(1).optional(),
       expectedVersion: z.number().int().min(1).optional(),
       nextStatus: KanbanCardStatusSchema.optional(),
-      wipCap: z.number().int().min(1).max(1_000).optional(),
+      wipCap: z.number().int().min(1).optional(),
       force: z.boolean().optional(),
     }),
     handler: async (p) => {
@@ -875,11 +883,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       if (p.force && !deps.isAdmin?.()) {
         throw new Error('Only owner/admin callers can force-release a Kanban lease.');
       }
-      const board = deps.getBoard();
-      const clampedWipCap = p.wipCap !== undefined && !deps.isAdmin?.()
-        ? Math.min(p.wipCap, board.defaultWipCap)
-        : p.wipCap;
-      const result = board.releaseCard({ ...p, ...(clampedWipCap !== undefined ? { wipCap: clampedWipCap } : {}) });
+      const result = deps.getBoard().releaseCard({ ...p, wipCap: wipCapFor(p.wipCap) });
       if (result.ok && shouldRedactExport()) {
         return { ...result, card: redactCardExport(result.card) };
       }
@@ -890,7 +894,7 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
   ctx.registerRpc({
     method: 'kanban.triage.ingest',
     riskClass: 'write',
-    description: 'Screen and ingest an inbound forge PR or issue into the Kanban triage lane with fail-closed quarantine',
+    description: 'Put a pull request or an issue on the board to be sorted. Its text is checked first; one that looks like instructions to an agent is held back.',
     inputSchema: z.object({
       projectId: z.string().trim().min(1).max(256),
       contractId: z.string().trim().min(1).max(256).nullable().optional(),
@@ -898,8 +902,8 @@ export function registerKanbanRpcs(ctx: ModuleContext, deps: RegisterKanbanRpcDe
       kind: z.enum(['pr', 'issue']),
       repo: z.string().trim().min(1).max(256),
       number: z.union([z.number().int().positive(), z.string().trim().min(1).max(64)]),
-      title: z.string().min(1).max(2_048),
-      body: z.string().max(65_536).optional(),
+      title: z.string().min(1),
+      body: z.string().optional(),
       author: z.string().trim().min(1).max(256),
       comments: z.array(z.object({
         author: z.string().trim().min(1).max(256),

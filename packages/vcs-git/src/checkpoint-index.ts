@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { closeSync, copyFileSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fstatSync, linkSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { uptime } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Pace } from '@goodvibes/sandbox';
 import { z } from 'zod';
+import type { StoredNotes } from './checkpoint-notes.ts';
 import type { OwnBytes } from './exact-files.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, isGitContained, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
@@ -55,14 +56,50 @@ function readAtEnd(file: string, bytes: number): string {
   }
 }
 
+/** Files that are not in a checkpoint as they are in the last commit, both as `mode sha`. Null where there is none. */
+export type Differences = ReadonlyMap<string, { readonly head: string | null; readonly now: string | null }>;
+
+/** The last checkpoint of a worktree. It is remembered as long as GoodVibes runs. */
+export interface LastCheckpoint {
+  readonly ref: string;
+  readonly commit: string;
+  readonly tree: string;
+  /** The last commit then, empty before the first one. */
+  readonly parent: string;
+  readonly notes: StoredNotes;
+  /** The ignore rules that no commit holds, as one text. */
+  readonly rules: string;
+  /** Files that Git tracks although they are ignored, and which of them were not there. */
+  readonly ignoredFiles: readonly string[];
+  readonly absent: readonly string[];
+  /** Undefined when the next one can't go on from it, since it holds files that only it was to hold. */
+  readonly differences: Differences | undefined;
+}
+
+const lastCheckpoints = new Map<string, { readonly index: string; readonly checkpoint: LastCheckpoint }>();
+
+export function rememberCheckpoint(cwd: string, c: VcsContainmentOptions, index: string, checkpoint: LastCheckpoint): void {
+  const place = placeOfIndex(cwd, c);
+  if (place === undefined) return;
+  if (!lastCheckpoints.has(place)) for (const other of lastCheckpoints.keys()) if (!existsSync(dirname(other))) lastCheckpoints.delete(other);
+  lastCheckpoints.set(place, { index, checkpoint });
+}
+
 /** The index of the last checkpoint, and which of its files Git has stored in another form. */
 export interface LastIndex {
   readonly file: string;
+  /** What stands at its end, by which it is known. */
+  readonly hash: string;
   readonly own: OwnBytes;
+  readonly checkpoint: LastCheckpoint | undefined;
 }
 
-/** Takes the index of the last checkpoint into `tmpDir`, where it stays as it is. Nothing when there is none that can be trusted. */
-export async function takeLastIndex(cwd: string, tmpDir: string, c: VcsContainmentOptions): Promise<LastIndex | undefined> {
+/**
+ * Takes the index of the last checkpoint into `tmpDir`, where it stays as it is. Nothing when there is none that can be
+ * trusted. With `mayGoOn`, the checkpoint itself comes too, if it is known. Then the caller makes sure that it is still
+ * there, and with it all that Git has of its files.
+ */
+export async function takeLastIndex(cwd: string, tmpDir: string, c: VcsContainmentOptions, mayGoOn = false): Promise<LastIndex | undefined> {
   const place = placeOfIndex(cwd, c);
   if (place === undefined) return undefined;
   const file = join(tmpDir, 'last-index');
@@ -70,8 +107,10 @@ export async function takeLastIndex(cwd: string, tmpDir: string, c: VcsContainme
     const kept = KeptSchema.parse(JSON.parse(readFileSync(`${place}.json`, 'utf8')));
     linkOrCopy(place, file);
     if (!lstatSync(file).isFile() || readAtEnd(file, kept.index.length / 2) !== kept.index || clockWasSet(kept)) return undefined;
-    if (kept.own.raw && !(await execHardenedGit(cwd, ['cat-file', '-e', kept.own.raw], c)).ok) return undefined;
-    return { file, own: kept.own };
+    const known = lastCheckpoints.get(place);
+    const checkpoint = mayGoOn && known?.index === kept.index ? known.checkpoint : undefined;
+    if (kept.own.raw && !checkpoint && !(await execHardenedGit(cwd, ['cat-file', '-e', kept.own.raw], c)).ok) return undefined;
+    return { file, hash: kept.index, own: kept.own, checkpoint };
   } catch {
     // This is the first checkpoint.
     return undefined;
@@ -79,7 +118,7 @@ export async function takeLastIndex(cwd: string, tmpDir: string, c: VcsContainme
 }
 
 /** Git never writes into an index but puts a new one in its place, so a link stays what it is. */
-function linkOrCopy(from: string, to: string): void {
+export function linkOrCopy(from: string, to: string): void {
   try {
     linkSync(from, to);
   } catch {
@@ -100,25 +139,38 @@ export async function beginIndex(cwd: string, commit: string, last: LastIndex | 
 
 /** What a checkpoint has that the one before did not have in the same way. All names as `listGit` gives them. */
 export interface ChangedFiles {
-  readonly changed: readonly { readonly name: string; readonly mode: number; readonly sha: string }[];
-  readonly gone: readonly string[];
+  /** `before` is how the file was, as `mode sha`, or null. */
+  readonly changed: readonly { readonly name: string; readonly mode: number; readonly sha: string; readonly before: string | null }[];
+  readonly gone: readonly { readonly name: string; readonly before: string }[];
   /** Whether a `.gitattributes` is among all of its files. */
   readonly hasAttributes: boolean;
   /** Where in the index the files are that can change once more in the second in which they were read. */
   readonly tooNew: readonly number[];
+  /** Which of the files that were asked for are not in the index. */
+  readonly absent: readonly string[];
 }
 
 /** Disks with FAT keep times to two seconds. */
 const TOO_NEW_S = 2;
 
+/** Of an entry in an index, as `mode sha`. */
+export const contentOf = (entry: IndexEntry): string => `${entry.mode.toString(8)} ${entry.sha()}`;
+
 /** Compares an index with the one of the checkpoint before. `startedAt` is when Git began to read the files. */
-export async function compareIndexes(index: string, last: string | undefined, hashSize: HashSize, startedAt: number): Promise<ChangedFiles> {
-  const changed: { name: string; mode: number; sha: string }[] = [];
-  const gone: string[] = [];
+export async function compareIndexes(
+  index: string,
+  last: LastIndex | undefined,
+  hashSize: HashSize,
+  startedAt: number,
+  asked: readonly string[],
+): Promise<ChangedFiles> {
+  const changed: { name: string; mode: number; sha: string; before: string | null }[] = [];
+  const gone: { name: string; before: string }[] = [];
   const tooNew: number[] = [];
+  const absent = new Set(asked);
   let hasAttributes = false;
   const from = Math.floor(startedAt / 1000) - TOO_NEW_S;
-  const before: Iterator<IndexEntry, unknown> = last === undefined ? [][Symbol.iterator]() : indexEntries(last, hashSize);
+  const before: Iterator<IndexEntry, unknown> = last === undefined ? [][Symbol.iterator]() : indexEntries(last.file, hashSize);
   let old: IndexEntry | undefined;
   let oldName: string | undefined;
   const nextOld = (): void => {
@@ -130,25 +182,30 @@ export async function compareIndexes(index: string, last: string | undefined, ha
   const pace = new Pace();
   for (const entry of indexEntries(index, hashSize)) {
     const name = entry.name();
+    if (absent.size > 0) absent.delete(name);
     if (name.endsWith('s') && /(?:^|\/)\.gitattributes$/i.test(name)) hasAttributes = true;
     // An entry begins with the second of its last change.
     if (entry.state.readUInt32BE(0) >= from) tooNew.push(entry.at);
     while (oldName !== undefined && oldName < name) {
-      gone.push(oldName);
+      gone.push({ name: oldName, before: contentOf(old!) });
       nextOld();
     }
-    const isSame = oldName === name && entry.state.equals(old!.state);
-    if (oldName === name) nextOld();
-    if (!isSame) changed.push({ name, mode: entry.mode, sha: entry.sha() });
+    const isKnown = oldName === name;
+    if (!isKnown || !entry.state.equals(old!.state)) changed.push({ name, mode: entry.mode, sha: entry.sha(), before: isKnown ? contentOf(old!) : null });
+    if (isKnown) nextOld();
     if (pace.isDue()) await pace.rest();
   }
-  for (; oldName !== undefined; nextOld()) gone.push(oldName);
-  return { changed, gone, hasAttributes, tooNew };
+  for (; oldName !== undefined; nextOld()) gone.push({ name: oldName, before: contentOf(old!) });
+  return { changed, gone, hasAttributes, tooNew, absent: [...absent] };
 }
 
+/** Whether Git has not written the index anew that began as the last one: then nothing at all has changed. */
+export const isStillLast = (index: string, last: LastIndex | undefined): boolean => last !== undefined && lstatSync(last.file).ino === lstatSync(index).ino;
+
 /**
- * Keeps the index for the next checkpoint. Git tells by the second whether a file has changed. So what it knows of a file
- * that changed in the second in which it was read, or later, is taken out, and the next checkpoint reads that file again.
+ * Keeps the index for the next checkpoint, and returns what it is known by. Git tells by the second whether a file has
+ * changed. So what it knows of a file that changed in the second in which it was read, or later, is taken out, and the
+ * next checkpoint reads that file again.
  */
 export function keepIndex(
   cwd: string,
@@ -156,20 +213,21 @@ export function keepIndex(
   last: LastIndex | undefined,
   { own, tooNew, hashSize }: { readonly own: OwnBytes; readonly tooNew: readonly number[]; readonly hashSize: HashSize },
   c: VcsContainmentOptions,
-): void {
+): string | undefined {
   const place = placeOfIndex(cwd, c);
-  if (place === undefined) return;
+  if (place === undefined) return undefined;
   try {
-    // Nothing at all has changed, and Git has not written it anew.
-    if (last && lstatSync(last.file).ino === lstatSync(index).ino) return;
+    if (isStillLast(index, last)) return last?.hash;
     if (tooNew.length > 0) forgetTimes(index, tooNew, hashSize);
     const now = Date.now();
     const kept: z.infer<typeof KeptSchema> = { index: readAtEnd(index, hashSize), own: { raw: own.raw, lfs: [...own.lfs] }, keptAt: now, upSince: upSince(now) };
     writeFileSync(`${index}.json`, JSON.stringify(kept));
     renameSync(`${index}.json`, `${place}.json`);
     renameSync(index, place);
+    return kept.index;
   } catch {
     // The next checkpoint reads all files again.
+    return undefined;
   }
 }
 

@@ -8,17 +8,20 @@ import type { ShellSnapshot } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD, isDaemonSupervised } from '@goodvibes/daemon';
 import { runCommand } from '@goodvibes/driver-core';
-import { acquireHomeSingleWriterLock, HomeLockBusyError } from '@goodvibes/kernel';
+import { homeHolder } from '@goodvibes/kernel';
 import {
   isSpawnedPidAlive,
   readLiveDiscovery,
   resolveDetachedDaemonCommand,
+  runningService,
   spawnDetachedSharedDaemon,
+  waitingLines,
+  whyWaiting,
   type DiscoveryFile,
 } from './cli-daemon-bootstrap.ts';
 import { SUBCOMMAND_ALIASES } from './cli-args.ts';
+import { completeServiceEntry, SYSTEMD_UNIT } from '../../daemon/src/service-entry.ts';
 
-const UNIT = 'goodvibes-daemon.service';
 const LAUNCHD_LABEL = 'dev.goodvibes.daemon';
 const LOOK_MS = 100;
 const IDLE_LOOK_MS = 1_000;
@@ -108,58 +111,57 @@ async function noteModules(dataDir: string, service: DiscoveryFile, version: str
 }
 
 /** The service that runs now, once it answers. Undefined when it does not come up. */
-async function untilNewRuns(dataDir: string, oldPid: number, isComing: () => boolean | Promise<boolean>, lookMs: number): Promise<DiscoveryFile | undefined> {
+async function untilNewRuns(dataDir: string, oldPid: number, isComing: () => boolean | Promise<boolean>, lookMs: number, say: Say): Promise<DiscoveryFile | undefined> {
+  const tell = waitingLines(say);
   while (true) {
     const service = await readLiveDiscovery(dataDir);
     if (service && service.pid !== oldPid) return service;
     if (!await isComing()) return undefined;
+    const holder = homeHolder(dataDir);
+    if (holder) tell(whyWaiting(holder));
     await pause(lookMs);
   }
 }
 
-async function restartUnit(dataDir: string, pid: number): Promise<DiscoveryFile | undefined> {
-  await output(['systemctl', '--user', '--no-block', 'restart', UNIT]);
-  const isComing = async (): Promise<boolean> => !/^(?:failed|inactive)$/.test(await output(['systemctl', '--user', 'show', '-p', 'ActiveState', '--value', UNIT]));
-  return untilNewRuns(dataDir, pid, isComing, IDLE_LOOK_MS);
+async function restartUnit(dataDir: string, pid: number, say: Say): Promise<DiscoveryFile | undefined> {
+  // Otherwise systemd would end the version before by force when it takes long to store everything.
+  await completeServiceEntry().catch(() => {});
+  await output(['systemctl', '--user', '--no-block', 'restart', SYSTEMD_UNIT]);
+  const isComing = async (): Promise<boolean> => !/^(?:failed|inactive)$/.test(await output(['systemctl', '--user', 'show', '-p', 'ActiveState', '--value', SYSTEMD_UNIT]));
+  return untilNewRuns(dataDir, pid, isComing, IDLE_LOOK_MS, say);
 }
 
-async function endProcess(pid: number): Promise<void> {
+async function endProcess(pid: number, say: Say): Promise<void> {
+  const tell = waitingLines(say);
   if (isSpawnedPidAlive(pid)) process.kill(pid, 'SIGTERM');
-  while (isSpawnedPidAlive(pid)) await pause(LOOK_MS);
-}
-
-/** An open terminal window may have started it first, and it is only not ready yet. */
-function isStartedElsewhere(dataDir: string): boolean {
-  try {
-    acquireHomeSingleWriterLock(dataDir).release();
-    return false;
-  } catch (err) {
-    if (err instanceof HomeLockBusyError) return true;
-    throw err;
+  while (isSpawnedPidAlive(pid)) {
+    tell(whyWaiting({ pid, claimedAt: 0, service: 'ending' }));
+    await pause(LOOK_MS);
   }
 }
 
 /** Starts it as it was started before. When it does not come up again and again, it goes back to the version before. */
-async function restartDetached(dataDir: string, folder: string, old: RunningProgram, { host, port }: DiscoveryFile): Promise<DiscoveryFile | undefined> {
+async function restartDetached(dataDir: string, folder: string, old: RunningProgram, { host, port }: DiscoveryFile, say: Say): Promise<DiscoveryFile | undefined> {
   const command = old.env ? [join(folder, basename(old.file)), ...old.args] : resolveDetachedDaemonCommand() ?? [];
   const env = old.env ?? { ...process.env, GOODVIBES_HOME: dataDir, GOODVIBES_HOST: host, GOODVIBES_PORT: port === undefined ? undefined : String(port) };
   const cwd = old.cwd !== undefined && existsSync(old.cwd) ? old.cwd : undefined;
   const start = (): ReturnType<typeof spawnDetachedSharedDaemon> => spawnDetachedSharedDaemon(command, { cwd, env });
-  await endProcess(old.pid);
+  await endProcess(old.pid, say);
   let started = start();
   let failures = 0;
   return untilNewRuns(dataDir, old.pid, () => {
-    if (started.isAlive?.() || isStartedElsewhere(dataDir)) return true;
+    // An open terminal window may have started it first, and it is only not ready yet.
+    if (started.isAlive?.() || homeHolder(dataDir)) return true;
     if (!started.wantsRestart?.()) failures += 1;
     if (failures > CRASH_LOOP_FAILED_START_THRESHOLD) return false;
     started = start();
     return true;
-  }, LOOK_MS);
+  }, LOOK_MS, say);
 }
 
 /** Says nothing when no service runs. */
 export async function refreshService(dataDir: string, say: Say): Promise<number> {
-  const service = await readLiveDiscovery(dataDir);
+  const service = await runningService(dataDir, say);
   if (service?.pid === undefined) {
     new BootRollbackCoordinator({ dataDir, currentVersion: GOODVIBES_VERSION }).dropCutOffUndo();
     return 0;
@@ -170,7 +172,7 @@ export async function refreshService(dataDir: string, say: Say): Promise<number>
   const old = await lookAt(pid);
   const isKeptBySystemd = process.platform === 'linux'
     && Bun.which('systemctl') !== null
-    && await output(['systemctl', '--user', 'show', '-p', 'MainPID', '--value', UNIT]).catch(() => '') === String(pid);
+    && await output(['systemctl', '--user', 'show', '-p', 'MainPID', '--value', SYSTEMD_UNIT]).catch(() => '') === String(pid);
   if (dirname(old.file) !== folder) {
     say(`GoodVibes ${service.version} still runs, from ${old.file}. End it and start GoodVibes again to use ${GOODVIBES_VERSION}.`);
     return 0;
@@ -184,16 +186,16 @@ export async function refreshService(dataDir: string, say: Say): Promise<number>
   if (service.version !== undefined) await noteModules(dataDir, service, service.version).catch(() => {});
   let now: DiscoveryFile | undefined;
   if (isKeptBySystemd) {
-    now = await restartUnit(dataDir, pid);
+    now = await restartUnit(dataDir, pid, say);
   } else if (process.platform === 'darwin' && (await output(['launchctl', 'list', LAUNCHD_LABEL]).catch(() => '')).includes(`"PID" = ${pid};`)) {
     // launchd starts it again whenever it ends.
-    await endProcess(pid);
-    now = await untilNewRuns(dataDir, pid, () => true, IDLE_LOOK_MS);
+    await endProcess(pid, say);
+    now = await untilNewRuns(dataDir, pid, () => true, IDLE_LOOK_MS, say);
   } else if (old.env && isDaemonSupervised(old.env, process.platform, pid)) {
     say(`GoodVibes ${service.version} still runs, and is kept running by a service of yours. Restart that to use ${GOODVIBES_VERSION}.`);
     return 0;
   } else {
-    now = await restartDetached(dataDir, folder, old, service);
+    now = await restartDetached(dataDir, folder, old, service, say);
   }
   if (!now) {
     say(`GoodVibes ${GOODVIBES_VERSION} does not start. This shows why: goodvibes daemon`);

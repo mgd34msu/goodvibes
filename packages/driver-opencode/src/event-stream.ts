@@ -38,7 +38,7 @@ export async function openOpenCodeEvents(
     signal: closing,
   };
   const answer = server.fetchImpl(`${server.baseClean}${EVENT_ROUTES[generation]}`, request);
-  const response = await orAborted(answer, opening);
+  const response = await openedOrAborted(answer, opening);
   if (!response.ok) throw new Error(`OpenCode did not open its stream of events (${await refusalOf(response)}).`);
   const { body } = response;
   if (!body || !(response.headers.get('content-type') ?? '').includes('text/event-stream')) {
@@ -50,7 +50,7 @@ export async function openOpenCodeEvents(
 }
 
 /** The answer, unless `signal` is aborted first; a stream that opens later is closed again. */
-export async function orAborted(answer: Promise<Response>, signal: AbortSignal): Promise<Response> {
+export async function openedOrAborted(answer: Promise<Response>, signal: AbortSignal): Promise<Response> {
   signal.throwIfAborted();
   const aborted = Promise.withResolvers<never>();
   const onAbort = (): void => { aborted.reject(signal.reason); };

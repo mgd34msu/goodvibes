@@ -405,6 +405,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'email.expectations.list': ADMIN_FORBIDDEN_RELAY,
   'email.ingest': ADMIN_FORBIDDEN_RELAY,
   'email.list': ADMIN_FORBIDDEN_RELAY,
+  'email.older': ADMIN_FORBIDDEN_RELAY,
   'email.read': ADMIN_FORBIDDEN_RELAY,
   'email.send': ADMIN_FORBIDDEN_RELAY,
   'email.styleProfile': ADMIN_FORBIDDEN_RELAY,

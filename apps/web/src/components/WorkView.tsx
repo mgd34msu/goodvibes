@@ -440,15 +440,15 @@ export function WorkView(props: {
 
       {subTab === 'contracts' && (
         <div className="gv-dest-stack">
-        <Suspense fallback={<div className="gv-card gv-muted">Loading Kanban &amp; Forge Ops…</div>}>
-          <EcosystemOpsPanel client={client} activeProjectId={projectId} initialSection="kanban" onNotify={onNotify} />
+        <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
+          <EcosystemOpsPanel client={client} state={state} activeProjectId={projectId} initialSection="kanban" isBoardOff={!contractsEnabled} onNotify={onNotify} />
         </Suspense>
         {!contractsEnabled ? (
           <div className="gv-card">
-            <strong>Work Contracts module (`mod-contracts`) is currently disabled.</strong>
-            <p className="gv-muted">Enable it live to orchestrate multi-task DAG contracts and best-of-N attempts.</p>
+            <strong>The work contracts and the board are switched off.</strong>
+            <p className="gv-muted">A contract splits a goal into tasks, and several agents can try each task. The board keeps what is to be done in columns.</p>
             <button type="button" className="gv-btn gv-btn-accent" onClick={() => void enableMod('mod-contracts')}>
-              Enable Work Contracts
+              Switch on
             </button>
           </div>
         ) : (

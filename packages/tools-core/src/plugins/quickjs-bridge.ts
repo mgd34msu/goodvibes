@@ -189,8 +189,10 @@ export async function createQuickJsVmSession(
   let hostOom = false;
   let wasmFault = false;
   const externalInterruptView = options.interruptBuf ? new Int32Array(options.interruptBuf) : undefined;
+  let onFirstStep: (() => void) | undefined;
 
   const isInterrupted = (): boolean => {
+    onFirstStep?.();
     if (disposed || cpuQuarantined || hostOom) return true;
     if (externalInterruptView && Atomics.load(externalInterruptView, 0) !== 0) {
       deadlineTripped = true;
@@ -1182,14 +1184,22 @@ export async function createQuickJsVmSession(
   ): Promise<QuickJSHandle | undefined> => {
     let deactivateHandle: QuickJSHandle | undefined;
     try {
-      const activationStart = performance.now();
-      const activationDeadline = activationStart + timeoutMs;
+      let activationStart = 0;
+      let activationDeadline = 0;
       deadlineTripped = false;
-      activeDeadline = activationDeadline;
+      // The time counts from the plugin's own first step. QuickJS asks for the first time then, after it has compiled the script.
+      onFirstStep = () => {
+        onFirstStep = undefined;
+        activationStart = performance.now();
+        activationDeadline = activationStart + timeoutMs;
+        activeDeadline = activationDeadline;
+        options.onStart?.();
+      };
       let evalRes: ReturnType<typeof ctx.evalCode>;
       try {
         evalRes = ctx.evalCode(wrappedCode, filename);
       } finally {
+        if (activationStart === 0) onFirstStep();
         recordCpuBurn(performance.now(), Math.max(0, performance.now() - activationStart), false);
       }
       if (evalRes.error) {

@@ -1,13 +1,16 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, PenLine, Reply } from 'lucide-react';
 import {
+  MAIL_SEARCH_PAUSE_MS,
   mailSenders,
+  olderMailLines,
   openMail,
   otherSenderNotice,
   replyStart,
   senderOfAccount,
   type GoodVibesClient,
   type MailAccounts,
+  type MailOnServer,
 } from '@goodvibes/client-runtime';
 import { MAIL_IS_INCOMPLETE } from '@goodvibes/contracts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -20,6 +23,7 @@ import { ListEnd } from './ListEnd.tsx';
 import { MailAttachments, MailContent, type MailAttachment } from './MailAttachments.tsx';
 import { MailForm } from './MailForm.tsx';
 import { MailSetup, type MailExpectation } from './MailSetup.tsx';
+import { OlderMail } from './OlderMail.tsx';
 
 type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive';
 
@@ -32,7 +36,6 @@ const MAIL_FOLDERS: ReadonlyArray<{ readonly id: MailFolder; readonly name: stri
 
 /** How much of each mail the list shows; the whole text comes with opening it. */
 const MAIL_PREVIEW_CHARS = 180;
-
 interface Mail {
   readonly id: string;
   readonly folder: MailFolder;
@@ -133,6 +136,10 @@ export function MailPage(props: {
   const [asked, setAsked] = useState(0);
   const [sending, setSending] = useState<string>();
   const [isSyncing, setIsSyncing] = useState(false);
+  /** The list for which older mails are on their way from the mail server, and the last one they were asked for. */
+  const [askingFor, setAskingFor] = useState<string>();
+  const askedFor = useRef<string>(undefined);
+  const [askFailed, setAskFailed] = useState<{ readonly listed: string; readonly error: string }>();
   const folderRef = useRef(folder);
   const reading = useRef(0);
   const { run, tellError } = useClientCalls(client, onNotify, () => {
@@ -144,6 +151,8 @@ export function MailPage(props: {
     back();
     setSending(undefined);
     setIsSyncing(false);
+    setAskingFor(undefined);
+    setAskFailed(undefined);
   });
   const listFailed = (err: unknown): void => {
     if (isRpcNotFound(err)) {
@@ -153,16 +162,27 @@ export function MailPage(props: {
     setListError(errMsg(err));
     tellError(err);
   };
-  const mails = usePagedList<Mail>(client, async (c, page) => {
-    const { messages, total } = await c.call<{ messages: Mail[]; total: number }>(
+  const mails = usePagedList<Mail, readonly MailOnServer[]>(client, async (c, page) => {
+    const { messages, total, missing } = await c.call<{ messages: Mail[]; total: number; missing: readonly MailOnServer[] }>(
       'email.list',
       { folder: folderRef.current, previewChars: MAIL_PREVIEW_CHARS, ...page },
     );
-    return { items: messages, total };
+    return { items: messages, total, about: missing };
   }, listFailed);
   const isRead = readFolder === folder;
   const rows = isRead ? mails.items : NO_MAILS;
-  const listRef = useListPlace(`${folder} ${mails.shownQuery}`, rows);
+  const listed = `${folder} ${mails.shownQuery}`;
+  const listRef = useListPlace(listed, rows);
+  /** The rows, and between them where mails are missing that are still on their mail server. */
+  const failed = askFailed?.listed === listed ? askFailed.error : undefined;
+  const parts = useMemo(() => {
+    const lines = isRead ? olderMailLines({ mails: rows, total: mails.total, missing: mails.about ?? [], isSearch: mails.shownQuery !== '', failed }) : [];
+    const places = [...new Set(lines.map(({ index }) => index))].sort((a, b) => a - b);
+    return [...places, rows.length].map((end, i) => ({
+      mails: rows.slice(places[i - 1] ?? 0, end),
+      lines: i < places.length ? lines.filter(({ index }) => index === end) : [],
+    }));
+  }, [isRead, rows, mails.total, mails.about, mails.shownQuery, failed]);
   const newMailRef = useRef<HTMLButtonElement | null>(null);
   const { columnRef, backRef, comeFrom } = useInPlaceOfList(
     opened && keptAs(opened),
@@ -194,6 +214,7 @@ export function MailPage(props: {
           setFolder(wanted);
           setReadFolder(wanted);
           setListError(undefined);
+          setAskFailed(undefined);
         }
       },
     );
@@ -281,7 +302,24 @@ export function MailPage(props: {
     setIsSyncing(false);
   };
 
+  const firstMissing = useRef(0);
+  firstMissing.current = parts[0]!.mails.length;
+  const askForOlder = async (retry: boolean): Promise<void> => {
+    if (askingFor === listed) return;
+    setAskingFor(listed);
+    askedFor.current = listed;
+    await run(
+      (c) => c.call('email.older', { folder, query: mails.shownQuery, retry }, { isShown: true }).then(() => undefined, errMsg),
+      async (error) => {
+        setAskFailed(error === undefined ? undefined : { listed, error });
+        if (error === undefined && folderRef.current === folder) await mails.reloadFrom(firstMissing.current);
+      },
+    );
+    setAskingFor((now) => (now === listed ? undefined : now));
+  };
+
   const shownFolder = MAIL_FOLDERS.find((f) => f.id === folder)!;
+  const isMissingSome = parts.some(({ lines }) => lines.length > 0);
 
   return (
     <div className="gv-dest-grid">
@@ -347,7 +385,7 @@ export function MailPage(props: {
                 <button ref={newMailRef} type="button" className="gv-btn" onClick={newMail}><PenLine size={13} /> New Mail</button>
               </div>
             </div>
-            <strong>{shownFolder.name}{isRead && ` (${mails.total}${mails.shownQuery && ' found'})`}</strong>
+            <strong>{shownFolder.name}{isRead && ` (${mails.total}${mails.about?.length ? '+' : ''}${mails.shownQuery && ' found'})`}</strong>
             <input
               className="gv-input"
               placeholder="Search these mails"
@@ -358,13 +396,27 @@ export function MailPage(props: {
                 mails.setQuery(e.target.value);
               }}
             />
-            {rows.length === 0 && (
+            {rows.length === 0 && (listError !== undefined || !isMissingSome) && (
               <div className="gv-muted" role="status">
                 {listError ?? (!isRead ? 'Loading…' : mails.shownQuery ? `No mail found for "${mails.shownQuery}".` : shownFolder.whenEmpty)}
               </div>
             )}
             <div ref={listRef} className="gv-long-list">
-              <MailRows mails={rows} client={client} onOpen={openListed} onNotify={onNotify} />
+              {parts.map((part, i) => (
+                <Fragment key={i}>
+                  <MailRows mails={part.mails} client={client} onOpen={openListed} onNotify={onNotify} />
+                  {part.lines.map((line) => (
+                    <OlderMail
+                      key={line.text}
+                      line={line}
+                      pauseMs={mails.shownQuery && askedFor.current !== listed ? MAIL_SEARCH_PAUSE_MS : 0}
+                      isAsking={askingFor === listed}
+                      shown={parts}
+                      onAsk={() => void askForOlder(line.isProblem)}
+                    />
+                  ))}
+                </Fragment>
+              ))}
               <ListEnd shown={rows.length} hasMore={isRead && mails.hasMore} onMore={mails.loadMore} />
             </div>
           </div>

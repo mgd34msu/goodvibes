@@ -2419,6 +2419,7 @@ export function createSkillsModule(
     readonly projectOf?: ((sessionId: string) => string | undefined) | undefined;
     /** The project folder meant with a folder the user works in, such as a worktree. */
     readonly projectFor?: ((folder: string) => string) | undefined;
+    readonly onProposalsChanged?: (() => void) | undefined;
   },
 ): GoodVibesModule {
   let registry: SkillRegistry | undefined = registryOrDb instanceof SkillRegistry ? registryOrDb : undefined;
@@ -2469,6 +2470,7 @@ export function createSkillsModule(
           isSessionExposed: options?.isSessionExposed,
           isSessionTainted: options?.isSessionTainted,
           isNonOwnerCaller: options?.isNonOwnerCaller,
+          onChanged: options?.onProposalsChanged,
         },
       }).dispose;
       ctx.registerRpc({

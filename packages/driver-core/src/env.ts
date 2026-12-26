@@ -757,8 +757,6 @@ export function resolveHarnessSandboxBinds(
   };
 }
 
-export const MAX_HARNESS_APPEND_PROMPT_CHARS = 1_200;
-
 /** The user's read-only marks, told to an external program, which decides what it does. */
 export function readOnlyFoldersNote(roots: readonly string[] | undefined): string | undefined {
   const folders = (roots ?? []).map((root) => root.trim()).filter(Boolean);
@@ -768,7 +766,7 @@ export function readOnlyFoldersNote(roots: readonly string[] | undefined): strin
 }
 
 /**
- * Concise append-only prompt for external CLI harnesses (capped at 1200 chars).
+ * Concise append-only prompt for external CLI harnesses.
  * Supplies workspace context and attached GoodVibes MCP server names without replacing the vendor system prompt.
  */
 export function buildConciseHarnessAppendPrompt(input: {
@@ -783,10 +781,7 @@ export function buildConciseHarnessAppendPrompt(input: {
   if (input.extraNote?.trim()) {
     parts.push(input.extraNote.trim());
   }
-  const joined = parts.join('\n');
-  return joined.length <= MAX_HARNESS_APPEND_PROMPT_CHARS
-    ? joined
-    : `${joined.slice(0, MAX_HARNESS_APPEND_PROMPT_CHARS - 3)}...`;
+  return parts.join('\n');
 }
 
 const RATE_LIMIT_OR_QUOTA_RE = /\b(?:429|rate[_\s-]?limit(?:ed)?|too many requests|quota[\s_-]?exceeded|insufficient[_\s-]?quota|usage[\s_-]?limit|overloaded_error)\b/i;

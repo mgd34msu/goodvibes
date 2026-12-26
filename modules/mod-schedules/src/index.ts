@@ -17,7 +17,7 @@ import {
   type GoodVibesModule,
   type ProjectResolver,
 } from '@goodvibes/contracts';
-import { runSchemaMigrations } from '@goodvibes/kernel';
+import { onceAfterImport, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_SCHEDULES_MIGRATIONS } from './migrations.ts';
 import { MOD_SCHEDULES_OWNED_TABLES, publishScheduleStatusEvent } from './events.ts';
 
@@ -1062,7 +1062,7 @@ export class ScheduleStore {
    * Leaves out every time that came until `now`, and each schedule goes on with its next one.
    * A one-time schedule has none, so it is disabled, and the history says why it did not run.
    */
-  passOver(now: Date, fallbackTimeZone?: string): void {
+  passOver(now: Date, fallbackTimeZone?: string, note = 'Not run: schedules were turned off at its time'): void {
     const nowMs = now.getTime();
     this.db.transaction(() => {
       if (fallbackTimeZone) this.followTimeZone(fallbackTimeZone, now);
@@ -1071,9 +1071,10 @@ export class ScheduleStore {
         if (s.kind === 'at') {
           if (s.runAt === undefined || s.lastRunAt !== undefined || s.runAt > nowMs) continue;
           this.db.query('UPDATE mod_schedules SET enabled = 0 WHERE id = ?').run(s.id);
-          this.addRun(s.id, nowMs, 'skipped', 'Not run: schedules were turned off at its time');
+          this.addRun(s.id, nowMs, 'skipped', note);
           continue;
         }
+        if ((s.lastFiredUtcMs ?? s.lastRunAt ?? s.createdAt) >= nowMs) continue;
         const tz = s.timezone ?? fallbackTimeZone;
         const slotKey = s.kind === 'cron'
           ? laterSlotKey(s.lastFiredSlotKey, computeCronSlotKey(now, tz && isValidTimeZone(tz) ? tz : undefined))
@@ -1083,6 +1084,18 @@ export class ScheduleStore {
         ).run(nowMs, slotKey, s.id);
       }
     }).immediate();
+  }
+
+  /** In a home that came here in a backup: what came due before that may have run since where it comes from. */
+  passOverThoseOfBackup(fallbackTimeZone?: string): void {
+    onceAfterImport(this.db, 'schedules', ({ at }) => {
+      const note = 'Not run: its time was before the backup came here, and it may have run since';
+      const until = new Date(at);
+      for (const { schedule } of this.findMissedWithSlots(until, 24 * 60, fallbackTimeZone)) {
+        if (schedule.kind !== 'at') this.addRun(schedule.id, at, 'skipped', note);
+      }
+      this.passOver(until, fallbackTimeZone, note);
+    });
   }
 
   private addRun(scheduleId: string, ranAt: number, status: ScheduleRunStatus, note?: string): string {
@@ -1661,6 +1674,7 @@ export class ScheduleTicker {
         const startupTz = this.options.getTimeZone?.();
         const startupNow = this.currentNow();
         try {
+          this.store.passOverThoseOfBackup(startupTz);
           this.runSkippedByZoneChange(startupNow, startupTz);
           for (const missed of this.store.findMissedWithSlots(startupNow, 60, startupTz)) {
             if (!this.started || gen !== this.generation) return;

@@ -20,9 +20,7 @@ import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
   mcpServerAfterCallsLine,
-  mcpServerNeedLabel,
-  type McpServerAfterCalls,
-  type McpServerSignIn,
+  toolCountText,
   type PermissionMode,
   type RiskClass,
 } from '@goodvibes/contracts';
@@ -45,6 +43,7 @@ import {
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
 import { handleMcpAddCommand } from './cli-mcp-add.ts';
+import { mcpImportText, mcpServerListText, tellMcpServerStarts, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
 import { confirmDestructiveCliAction } from './subcommands.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
@@ -745,9 +744,17 @@ export async function handleMcpSubcommand(input: {
     return handleMcpAddCommand({ parsed, cwd, client, isTty, stdin: input.stdin, stdinText: input.stdinText, out, errOut });
   }
   if (sub === 'import') {
-    const res = await client.call('mcp.servers.importProjectConfig', { workspaceRoot: cwd });
-    out(`${JSON.stringify(res, null, 2)}\n`);
-    return 0;
+    const isText = parsed.output === 'text';
+    const res = await client.call<McpImport>('mcp.servers.importProjectConfig', {
+      workspaceRoot: cwd,
+      ...(isText ? { waitForStart: false } : {}),
+    });
+    if (!isText) {
+      out(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    out(`${mcpImportText(res)}\n`);
+    return await tellMcpServerStarts(client, res.imported, out) ? 0 : 1;
   }
   if (sub === 'reconnect') {
     const serverId = parsed.subArgs[1]?.trim();
@@ -768,19 +775,23 @@ export async function handleMcpSubcommand(input: {
         errOut,
       );
     }
+    const isText = parsed.output === 'text';
     const res = await client.call<{
       readonly id: string;
       readonly toolNames: readonly string[];
       readonly digest: string;
       readonly afterCalls?: boolean | undefined;
-    }>('mcp.servers.reconnect', { id: serverId });
-    if (parsed.output === 'json' || parsed.output === 'stream-json') {
+      readonly isStarting?: boolean | undefined;
+    }>('mcp.servers.reconnect', { id: serverId, ...(isText ? { waitForStart: false } : {}) });
+    if (!isText) {
       out(`${JSON.stringify({ ok: true, ...res }, null, 2)}\n`);
-    } else if (res?.afterCalls) {
+    } else if (res.afterCalls) {
       out(`MCP server "${sanitizeDisplayText(serverId)}": ${mcpServerAfterCallsLine('reconnect')}\n`);
+    } else if (res.isStarting) {
+      out(`Starting MCP server "${sanitizeDisplayText(serverId)}"…\n`);
+      return await tellMcpServerStarts(client, [serverId], out) ? 0 : 1;
     } else {
-      const count = Array.isArray(res?.toolNames) ? res.toolNames.length : 0;
-      out(`Reconnected MCP server "${sanitizeDisplayText(res?.id ?? serverId)}" (${count} tool${count === 1 ? '' : 's'}).\n`);
+      out(`Reconnected MCP server "${sanitizeDisplayText(serverId)}" (${toolCountText(res.toolNames.length)}).\n`);
     }
     return 0;
   }
@@ -1053,38 +1064,11 @@ export async function handleMcpSubcommand(input: {
     );
   }
 
-  const res = await client.call<{
-    servers: Array<McpServerSignIn & {
-      readonly id: string;
-      readonly transport: string;
-      readonly project?: string | undefined;
-      readonly status?: string | undefined;
-      readonly lastError?: string | undefined;
-      readonly lastAttemptAt?: number | undefined;
-      readonly nextRetryAt?: number | undefined;
-      readonly attemptCount?: number | undefined;
-      readonly afterCalls?: McpServerAfterCalls | undefined;
-      readonly toolCount: number;
-    }>;
-  }>('mcp.servers.list', {});
+  const res = await client.call<{ readonly servers: readonly ListedMcpServer[] }>('mcp.servers.list', {});
   if (parsed.output === 'json' || parsed.output === 'stream-json') {
     out(`${JSON.stringify(res, null, 2)}\n`);
     return 0;
   }
-  const servers = Array.isArray(res?.servers) ? res.servers : [];
-  if (servers.length === 0) {
-    out('No MCP servers configured.\n');
-    return 0;
-  }
-  const lines = servers.map((s) => {
-    const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
-    const base = `  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)}) [${sanitizeDisplayText(status)}] · ${s.toolCount} tool${s.toolCount === 1 ? '' : 's'} · ${sanitizeDisplayText(s.project ?? 'all projects')}`;
-    return [
-      base,
-      ...(s.afterCalls ? [`    ${mcpServerAfterCallsLine(s.afterCalls)}`] : []),
-      ...(s.lastError ? [`    error: ${sanitizeDisplayText(s.lastError)}`] : []),
-    ].join('\n');
-  });
-  out(`MCP servers (${servers.length}):\n${lines.join('\n')}\n`);
+  out(mcpServerListText(res.servers));
   return 0;
 }

@@ -42,7 +42,8 @@ import {
 } from './client-transport.ts';
 import { LateFiles } from './late-files.ts';
 import {
-  DefaultRelayTunnelDialer,
+  loadRelayTunnel,
+  relayDialer,
   type ClientRelayOptions,
   type RelayTunnelConnection,
 } from './relay-client.ts';
@@ -111,6 +112,11 @@ const CONNECT_AGAIN_MS = 1_000;
 /** How much of a session one answer brings when all of it is wanted, so that no session is too large to be sent. */
 const LARGEST_PART_CHARS = 16 * 1024 * 1024;
 
+/** What a route needs is loaded as soon as the route is known. When that fails, the connection over it says so. */
+function prepareFor(routes: readonly ClientRoute[]): void {
+  if (routes.some(({ kind }) => kind === 'relay')) void loadRelayTunnel().catch(() => undefined);
+}
+
 /**
  * Single shared WebSocket (+ SSE fallback) cursor-resumable projection client used by
  * WebUI (`apps/web`), Tauri Desktop (`apps/desktop`), and CLI/TUI (`apps/cli`).
@@ -130,7 +136,8 @@ export class GoodVibesClient {
   private readonly deliveredDeltaLen = new Map<string, number>();
   private readonly deliveredThinkingLen = new Map<string, number>();
   private readonly ptyBuffers = new Map<string, { chunks: string[]; chars: number }>();
-  private readonly sessionResyncInFlight = new Set<string>();
+  /** Loads of sessions that an event began, with the state the client had then. */
+  private readonly loadsAgain = new Map<string, { readonly cursor: number; readonly load: Promise<SessionDetailSnapshot> }>();
   private readonly olderLoads = new Map<string, Promise<boolean>>();
   private readonly openedSessions = new Set<string>();
   private readonly lateFiles = new LateFiles(
@@ -207,6 +214,7 @@ export class GoodVibesClient {
     }
     const relayOptions: ClientRelayOptions | undefined = options.relay;
     const initialRoutes = routeSelector.getRoutes(this.environmentId);
+    prepareFor(initialRoutes);
     if (initialRoutes.length > 0) {
       this.boundEndpointKeys = new Set(computeRouteEndpointIdentityKeys(initialRoutes, relayOptions));
     } else if (options.httpBaseUrl) {
@@ -476,6 +484,7 @@ export class GoodVibesClient {
     }
     t.routeSelector.setRoutes(routes, this.environmentId);
     const currentRoutes = t.routeSelector.getRoutes(this.environmentId);
+    prepareFor(currentRoutes);
     const prevActive = t.activeRoute;
     const matchingUpdated = prevActive
       ? currentRoutes.find(
@@ -809,7 +818,7 @@ export class GoodVibesClient {
         this.deliveredDeltaLen.clear();
         this.deliveredThinkingLen.clear();
         this.ptyBuffers.clear();
-        this.sessionResyncInFlight.clear();
+        this.loadsAgain.clear();
         this.setState(applyShellSnapshot(t.state, frame.snapshot, clearCaches));
         // A daemon that just started has not read the drivers' status yet.
         if (Array.isArray(frame.snapshot.drivers) && frame.snapshot.drivers.length === 0) {
@@ -889,21 +898,18 @@ export class GoodVibesClient {
         if (nextState !== t.state) {
           this.setState(nextState);
         }
-        if (
-          !isDuplicateDurable
-          && (ev.type === 'turn.delta_ack' || ev.type === 'session.rewound')
-          && nextState.needsResync
-          && nextState.resyncSessionIds?.includes(ev.sessionId)
-          && !t.closed
-          && !t.disposed
-          && !this.sessionResyncInFlight.has(ev.sessionId)
-        ) {
-          this.sessionResyncInFlight.add(ev.sessionId);
-          void this.loadSessionDetail(ev.sessionId)
-            .catch(() => {})
-            .finally(() => {
-              this.sessionResyncInFlight.delete(ev.sessionId);
-            });
+        if (!isDuplicateDurable && !t.closed && !t.disposed) {
+          if (ev.type === 'session.updated') {
+            // Also when a load runs already, which may have begun before the switch
+            if (ev.branchSwitched && this.openedSessions.has(ev.session.id)) this.loadAgain(ev.session.id);
+          } else if (
+            (ev.type === 'turn.delta_ack' || ev.type === 'session.rewound')
+            && nextState.needsResync
+            && nextState.resyncSessionIds?.includes(ev.sessionId)
+            && !this.loadsAgain.has(ev.sessionId)
+          ) {
+            this.loadAgain(ev.sessionId);
+          }
         }
         if (!isDuplicateDurable && prevMessages && prevMessages.length > 0 && (ev.type === 'session.deleted' || ev.type === 'session.rewound')) {
           const remainingIds = new Set((getOwn(nextState.messagesBySession, ev.sessionId) ?? []).map((m) => m.id));
@@ -1251,8 +1257,21 @@ export class GoodVibesClient {
     return this.lateFiles.wholeMessage(message);
   }
 
+  private loadAgain(sessionId: string): void {
+    const again = { cursor: this.transport.state.cursor, load: this.loadWhole(sessionId) };
+    this.loadsAgain.set(sessionId, again);
+    void again.load.catch(() => {}).finally(() => {
+      if (this.loadsAgain.get(sessionId) === again) this.loadsAgain.delete(sessionId);
+    });
+  }
+
   /** Loads a session: its newest messages when it is large and the daemon runs elsewhere, else all of them. */
-  async loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
+  loadSessionDetail(sessionId: string): Promise<SessionDetailSnapshot> {
+    const again = this.loadsAgain.get(sessionId);
+    return again?.cursor === this.transport.state.cursor ? again.load : this.loadWhole(sessionId);
+  }
+
+  private async loadWhole(sessionId: string): Promise<SessionDetailSnapshot> {
     const detail = await this.loadNewestPart(sessionId);
     if (this.partChars() !== undefined || !detail.olderMessages) return detail;
     for (let hasMore = true; hasMore;) hasMore = await this.loadOlderMessages(sessionId);
@@ -1462,7 +1481,7 @@ export class GoodVibesClient {
         if (signal.aborted) throw new Error('Aborted');
         if (route.kind === 'relay') {
           const dialOpts = resolveRelayDialOptions(t, route);
-          const dialer = t.relayOptions?.dialer ?? new DefaultRelayTunnelDialer();
+          const dialer = t.relayOptions?.dialer ?? relayDialer;
           const tunnel = await dialer.dial(dialOpts, signal);
           return { kind: 'relay', tunnel, route };
         }
@@ -1647,7 +1666,7 @@ export class GoodVibesClient {
     this.streamBudget.reset();
     this.deliveredDeltaLen.clear();
     this.deliveredThinkingLen.clear();
-    this.sessionResyncInFlight.clear();
+    this.loadsAgain.clear();
   }
 
   async logout(): Promise<void> {

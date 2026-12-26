@@ -156,7 +156,7 @@ describe('CLI detached shared daemon session isolation & slow-boot polling', () 
     }
   });
 
-  test('bootstrapDaemonConnection keeps waiting while spawned PID is alive past short initial timeout and attaches without HomeLockBusyError fallback', async () => {
+  test('bootstrapDaemonConnection waits as long as the spawned PID is alive and attaches without HomeLockBusyError fallback', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-cli-slow-boot-'));
     let slowDaemon: RunningDaemon | null = null;
     let fallbackCalled = false;
@@ -167,13 +167,9 @@ describe('CLI detached shared daemon session isolation & slow-boot polling', () 
         standalone: false,
         dataDir: dir,
         detachedDaemonCommand: ['/opt/gv/goodvibes-daemon'],
-        // Short unknown-PID timeout (20ms), generous live-PID ceiling (10s), fast poll interval (10ms)
-        detachedReadyTimeoutMs: 20,
-        detachedBootCeilingMs: 10_000,
         detachedPollIntervalMs: 10,
         spawnDetachedDaemonImpl: () => {
-          // Simulate a slow-booting detached daemon that finishes writing daemon.json after >20ms
-          // (triggered deterministically once polling checks liveness a few times)
+          // A daemon that starts slowly: it comes up once polling has checked a few times whether it lives
           let startedBoot = false;
           return {
             pid: process.pid,
@@ -212,17 +208,14 @@ describe('CLI detached shared daemon session isolation & slow-boot polling', () 
     }
   });
 
-  test('bootstrapDaemonConnection falls back promptly when spawned detached daemon exits before becoming ready', async () => {
+  test('bootstrapDaemonConnection falls back when spawned detached daemon exits before becoming ready', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-cli-dead-child-'));
     let fallbackDaemon: RunningDaemon | null = null;
-    const startedAt = Date.now();
     try {
       const conn = await bootstrapDaemonConnection({
         standalone: false,
         dataDir: dir,
         detachedDaemonCommand: ['/opt/gv/goodvibes-daemon'],
-        // Huge 30s ceiling proves we exit immediately on dead child instead of waiting out the ceiling
-        detachedBootCeilingMs: 30_000,
         detachedPollIntervalMs: 10,
         spawnDetachedDaemonImpl: () => ({
           pid: 999_999_999,
@@ -233,8 +226,6 @@ describe('CLI detached shared daemon session isolation & slow-boot polling', () 
           return fallbackDaemon;
         },
       });
-      const elapsedMs = Date.now() - startedAt;
-      expect(elapsedMs).toBeLessThan(10_000);
       expect(conn.embeddedDaemon).not.toBeNull();
       expect(conn.wsUrl).toBe(fallbackDaemon!.wsUrl);
     } finally {

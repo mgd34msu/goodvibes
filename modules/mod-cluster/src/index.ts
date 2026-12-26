@@ -534,6 +534,8 @@ export class ClusterService {
         this.dnsLookupFn,
         this.clock ? { nowFn: () => this.clock!.now() } : undefined,
       );
+      // Before the group hears of it: whoever it tells asks whether that machine may be linked again.
+      created.onPeerDisconnected((peerId) => this.links.disconnected(peerId));
       try {
         this.group.attachTransport(created);
       } catch (err) {
@@ -546,7 +548,6 @@ export class ClusterService {
         // The other machine is to see at once that this one is there.
         this.emitHeartbeatNow();
       });
-      created.onPeerDisconnected((peerId) => this.links.disconnected(peerId));
       this.links.watch();
     }
     return this.wsMesh;

@@ -23,6 +23,7 @@ import {
   chooseProgramModel,
   createInitialClientState,
   elsewhereLine,
+  GoodVibesRpcError,
   isStopping,
   newIdempotencyKey,
   secretPromptIn,
@@ -49,6 +50,7 @@ import {
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
 import { shownMessage } from '@goodvibes/contracts/own-turn';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
+import { costText, type Cost } from '@goodvibes/contracts/usage';
 import {
   APPROVAL_HOTKEY_GRACE_MS,
   createRafVisibilityScheduler,
@@ -87,8 +89,9 @@ import {
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { endSending, useDraft, type DraftFile } from '../lib/drafts.ts';
+import { dropArrived, endSending, forgetUnanswered, keyOfSending, useDraft, type DraftFile } from '../lib/drafts.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
+import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
 import {
@@ -151,6 +154,11 @@ const SecretPromptCard = lazy(() =>
 const ScreenshotAnnotatorModal = lazy(() =>
   import('./ScreenshotAnnotatorModal.tsx').then((m) => ({ default: m.ScreenshotAnnotatorModal })),
 );
+
+const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
+  estimated: 'The cost is worked out from the tokens at the prices of the providers’ APIs.',
+  incomplete: 'Some of its tokens have no known price, so they are missing in the cost.',
+};
 
 /** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
 const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
@@ -349,6 +357,9 @@ export function ChatView(props: {
   const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments } = draft;
   const isSending = draft.sending !== undefined && draft.sending.client === client;
   const onTheWay = isSending ? draft.onTheWay : undefined;
+  useEffect(() => {
+    if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued });
+  }, [activeSessionId, isLoading, messages, queued]);
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -1051,11 +1062,20 @@ export function ChatView(props: {
         ? await (await import('../lib/large-files.ts')).sendFilesOf(reqClient, sid, sending)
         : sending.files;
       if (!files) return;
-      await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
-        sessionId: sid,
-        content: raw || `Attached ${files.map((file) => file.name).join(', ')}`,
-        ...(files.length > 0 ? { attachments: files } : {}),
-      }, { idempotencyKey: newIdempotencyKey() });
+      const content = raw || `Attached ${files.map((file) => file.name).join(', ')}`;
+      const there = sid !== activeSessionId ? { messages: [], queued: [] } : isLoading ? undefined : { messages, queued };
+      try {
+        await callWithStepUp(isSteer ? 'turn.steer' : 'turn.send', {
+          sessionId: sid,
+          content,
+          ...(files.length > 0 ? { attachments: files } : {}),
+        }, { idempotencyKey: there ? keyOfSending(sid, content, sending, there) : newIdempotencyKey() });
+        forgetUnanswered(sid);
+      } catch (err) {
+        const isRefused = isStepUpCancelledError(err) || (err instanceof GoodVibesRpcError && err.code !== undefined);
+        if (isRefused) forgetUnanswered(sid);
+        throw err;
+      }
       done = 'message';
       if (isSteer && isCurrent()) onNotify('Steered active turn', 'info');
     } catch (err) {
@@ -1994,7 +2014,7 @@ export function ChatView(props: {
         </section>
       )}
 
-      <footer className="gv-composer-wrap">
+      <footer ref={keepNoticesAbove} className="gv-composer-wrap">
         <WakeBanner
           state={wakeState}
           detail={wakeDetail}
@@ -2276,9 +2296,9 @@ export function ChatView(props: {
                 </button>
               )}
               {lastUsage && (
-                <span className="gv-pill" title="Latest turn token & cost usage">
+                <span className="gv-pill" title={`Latest turn token & cost usage${lastUsage.costIs ? `. ${COST_NOTES[lastUsage.costIs]}` : ''}`}>
                   {lastUsage.inputTokens.toLocaleString()}in/{lastUsage.outputTokens.toLocaleString()}out
-                  {lastUsage.costUsd !== undefined ? ` · $${lastUsage.costUsd.toFixed(4)}` : ''}
+                  {lastUsage.costUsd !== undefined ? ` · ${costText(lastUsage)}` : ''}
                 </span>
               )}
               {client && activeSessionId && !isNewChat && connection === 'connected' && (

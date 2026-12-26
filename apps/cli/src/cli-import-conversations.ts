@@ -25,11 +25,13 @@ async function readRows(
   source: ConversationSource,
   cwd: string | undefined,
   isEnough: (rows: readonly Row[]) => boolean,
+  complain: (text: string) => void,
 ): Promise<ReadList> {
   const rows: Row[] = [];
   const program = conversationProgramKey(source);
   let cursor: string | undefined;
-  do {
+  let isWaiting = false;
+  for (;;) {
     let page: ConversationPage;
     try {
       page = await client.call<ConversationPage>('conversations.list', {
@@ -40,11 +42,16 @@ async function readRows(
     } catch (err) {
       return { rows, problem: `${source.name}: ${err instanceof Error ? err.message : String(err)}` };
     }
+    if (page.isPending) {
+      if (!isWaiting) complain(`${source.name} has not answered yet. Ctrl+C ends the wait.`);
+      isWaiting = true;
+      continue;
+    }
     rows.push(...page.conversations.map((conversation) => ({ ...conversation, program })));
     if (page.problem) return { rows, problem: page.problem.message };
     cursor = page.cursor;
-  } while (cursor !== undefined && !isEnough(rows));
-  return { rows };
+    if (cursor === undefined || isEnough(rows)) return { rows };
+  }
 }
 
 export async function runImportConversations(
@@ -75,7 +82,7 @@ export async function runImportConversations(
     for (const source of chosen) {
       if (wanted.length === 0) break;
       const left = wanted;
-      const { rows, problem } = await readRows(client, source, undefined, (read) => left.every((id) => read.some((row) => row.id === id)));
+      const { rows, problem } = await readRows(client, source, undefined, (read) => left.every((id) => read.some((row) => row.id === id)), complain);
       if (problem) problems.push(problem);
       const found = left.flatMap((id) => rows.find((row) => row.id === id) ?? []);
       if (found.length === 0) continue;
@@ -97,7 +104,7 @@ export async function runImportConversations(
     return failed.length === 0 ? 0 : 1;
   }
 
-  const lists = await Promise.all(chosen.map((asked) => readRows(client, asked, parsed.showAll ? undefined : cwd, () => false)));
+  const lists = await Promise.all(chosen.map((asked) => readRows(client, asked, parsed.showAll ? undefined : cwd, () => false, complain)));
   const rows = lists.flatMap((list) => list.rows).sort((a, b) => (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0));
   const problems = lists.flatMap(({ problem }) => problem ?? []);
   if (isJson) {

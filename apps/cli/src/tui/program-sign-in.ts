@@ -246,9 +246,11 @@ class LoginVisit extends SignInVisit {
     }));
   }
 
-  private async read(account: ProgramRef, models = this.modelsOf(account)): Promise<ProgramAccountStatus | undefined> {
-    const status = await loadProgramAccount(this.call, account);
-    if (this.isOver()) return undefined;
+  private read(account: ProgramRef, models = this.modelsOf(account)): Promise<ProgramAccountStatus | undefined> {
+    return loadProgramAccount(this.call, account, (status) => this.showAccount(account, status, models), () => this.isOver());
+  }
+
+  private showAccount(account: ProgramRef, status: ProgramAccountStatus, models: readonly string[]): void {
     const { login, tui } = this;
     tui.programAccounts.set(keyOf(account), accountEntries(account, status, models));
     const focused = filterProviderModalEntries(login.providers, login.query, login.filter)[login.selectedIndex]?.id;
@@ -258,7 +260,6 @@ class LoginVisit extends SignInVisit {
     ];
     reconcileProviderSelection(login, focused);
     this.actions.renderNow();
-    return status;
   }
 
   select(account: ProgramRef): void {
@@ -319,10 +320,10 @@ class McpVisit extends SignInVisit {
   /** Shows how the servers stand now. Why a sign-in failed stands at its server. */
   private async read(id: string): Promise<void> {
     this.tui.mcpLoadSeq += 1;
-    const servers = await readMcpServers(this.tui);
+    const read = await readMcpServers(this.tui);
     if (this.isOver()) return;
-    showMcpServers(this.mcp, servers);
-    if (servers.find((server) => server.id === id)?.signIn?.state === 'failed') this.mcp.statusNotice = undefined;
+    showMcpServers(this.mcp, read);
+    if (read.servers?.find((server) => server.id === id)?.signIn?.state === 'failed') this.mcp.statusNotice = undefined;
     this.actions.renderNow();
   }
 
@@ -333,7 +334,6 @@ class McpVisit extends SignInVisit {
     void work()
       .catch((err: unknown) => this.say(failure(err, `${what} failed`)))
       .then(() => this.read(id))
-      .catch(() => {})
       .finally(() => setModalInFlight(this.mcp, opKey, false));
   }
 

@@ -11,6 +11,12 @@ const OUTBOX_EXPORT_QUARANTINE_ERROR = 'Quarantined during backup export (outcom
 const OUTBOX_IMPORT_QUARANTINE_ERROR = 'Quarantined during backup import (outcome unknown)';
 const VEC0_TABLE_NAME_RE = /_vec0(?:_.*)?$/i;
 
+/** A setting that an imported home has until its first start: the sessions whose work the backup cut off. */
+export const CUT_OFF_BY_BACKUP_SETTING = 'backup.cutOffSessions';
+
+/** What is on its way to and from the chats of channels. */
+const CHAT_QUEUE_TABLES = ['daemon_channel_texts', 'mod_channel_waiting_messages', 'mod_channel_fetched_updates'] as const;
+
 export const CLONE_MODE_HOST_BOUND_TABLES: readonly string[] = [
   'mod_paired_devices', 'mod_pairing_codes', 'mod_pairing_authority_meta', 'mod_pairing_revocations',
   'mod_companion_tokens', 'mod_native_continuations', 'mod_relay_codes', 'mod_stepup_credentials',
@@ -20,6 +26,8 @@ export const CLONE_MODE_HOST_BOUND_TABLES: readonly string[] = [
   'mod_cluster_nodes', 'mod_cluster_meta', 'mod_cluster_authority',
   'mod_cluster_job_leases', 'mod_cluster_fencing_tokens',
   'mod_cluster_config_replica', 'mod_cluster_config_held', 'mod_cluster_secret_revisions',
+  'daemon_shared_chats',
+  ...CHAT_QUEUE_TABLES,
 ];
 
 function quoteSqlIdent(name: string): string {
@@ -124,6 +132,77 @@ function settleInFlightStateInDb(db: Database, now: number): void {
       db.exec(`UPDATE fleet_nodes SET ${sets.join(', ')} WHERE status IN ('running', 'waiting_approval')${bgFilter}`);
     }
   }
+}
+
+/** Before `settleInFlightStateInDb`: keeps for the first start after an import which sessions were at work. */
+function noteCutOffSessions(db: Database, now: number): void {
+  if (!sqlTableExists(db, 'settings') || !sqlTableExists(db, 'sessions') || !sqlTableColumns(db, 'sessions').has('status')) return;
+  db.query(`
+    INSERT OR REPLACE INTO settings (key, value_json, updated_at)
+    SELECT ?1, json_group_array(id), ?2 FROM (
+      SELECT id FROM sessions WHERE status IN ('running', 'waiting_approval')
+      UNION SELECT value FROM json_each((SELECT value_json FROM settings WHERE key = ?1))
+    )
+  `).run(CUT_OFF_BY_BACKUP_SETTING, Math.floor(now));
+}
+
+/** What a chat still waits for in this home is brought there by the installation the copy is made of. */
+function forgetChatQueues(db: Database): void {
+  for (const table of CHAT_QUEUE_TABLES) if (sqlTableExists(db, table)) db.exec(`DELETE FROM ${table}`);
+  if (sqlTableExists(db, 'daemon_channel_replies')) db.exec("DELETE FROM daemon_channel_replies WHERE message_id <> ''");
+}
+
+/**
+ * Nobody knows whether the installation the backup comes from was started again and has brought it to the chats itself.
+ * So nothing of it goes on by itself here: the user decides on each text and each message.
+ */
+function holdChatQueues(db: Database): void {
+  const has = (table: string, ...columns: readonly string[]): boolean => {
+    const there = sqlTableExists(db, table) ? sqlTableColumns(db, table) : new Set<string>();
+    return columns.every((column) => there.has(column));
+  };
+  if (has('daemon_channel_texts', 'text')) {
+    if (!has('daemon_channel_texts', 'from_backup')) db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN from_backup INTEGER NOT NULL DEFAULT 0');
+    if (has('daemon_channel_replies', 'message_id')) {
+      // Finished, and not yet among the texts to send.
+      db.exec(`
+        INSERT INTO daemon_channel_texts (channel_id, sender, session_id, turn_id, text)
+        SELECT asked.channel_id, asked.sender, asked.session_id, reply.turn_id, reply.content
+        FROM daemon_channel_replies asked
+        JOIN messages question ON question.id = asked.message_id
+        JOIN messages reply ON reply.rowid = (
+          SELECT rowid FROM messages
+          WHERE session_id = asked.session_id AND turn_id = question.turn_id AND role = 'assistant'
+          ORDER BY created_at DESC, rowid DESC LIMIT 1
+        )
+        WHERE reply.delivery_state = 'sent' AND trim(reply.content) <> ''
+        ORDER BY reply.created_at
+      `);
+      // A paused reply is still said there when the user has it go on.
+      db.exec(`
+        DELETE FROM daemon_channel_replies WHERE message_id <> '' AND session_id NOT IN (
+          SELECT value FROM json_each((SELECT value_json FROM settings WHERE key = 'fleet.pausedSessions'))
+        )
+      `);
+    }
+    db.exec('UPDATE daemon_channel_texts SET from_backup = 1');
+  }
+  for (const [table, message] of [['mod_channel_waiting_messages', 'message_json'], ['mod_channel_fetched_updates', 'update_json']] as const) {
+    if (has(table, message)) db.exec(`UPDATE ${table} SET ${message} = json_set(${message}, '$.isFromBackup', json('true'))`);
+  }
+}
+
+/** For everything that would go on by itself, see `importedHome` in the kernel. */
+function noteImport(db: Database, isClone: boolean, now: number): void {
+  if (!sqlTableExists(db, 'runtime_meta')) return;
+  const newest = sqlTableExists(db, 'sessions') && sqlTableColumns(db, 'sessions').has('updated_at')
+    ? db.query<{ at: number | null }, []>('SELECT MAX(updated_at) AS at FROM sessions').get()?.at ?? 0
+    : 0;
+  // The clock of the other computer may have been ahead.
+  const at = Math.floor(Math.max(now, newest));
+  const note = db.query('INSERT OR REPLACE INTO runtime_meta (key, value_int, updated_at) VALUES (?, ?, ?)');
+  note.run('imported_at', at, Math.floor(now));
+  if (isClone) note.run('cloned_at', at, Math.floor(now));
 }
 
 function bumpRuntimeEpochInDb(db: Database, now: number): number {
@@ -291,6 +370,8 @@ export interface Snapshot {
   readonly target: string;
   /** Whether it is `goodvibes.db`, with what was going on at the moment. */
   readonly isMain: boolean;
+  /** Whether the service makes the copy of its own database and goes on with everything itself. */
+  readonly isInUse: boolean;
   readonly now: number;
 }
 
@@ -311,7 +392,7 @@ export function sizeOfSnapshot(source: string): number {
 }
 
 /** Copies a database in one go, also while it is in use, and settles in the copy what was going on. Gives what was put on hold. */
-export function snapshotDatabase({ source, target, isMain, now }: Snapshot): number {
+export function snapshotDatabase({ source, target, isMain, isInUse, now }: Snapshot): number {
   const from = new Database(source);
   try {
     from.exec('PRAGMA busy_timeout = 5000;');
@@ -329,7 +410,9 @@ export function snapshotDatabase({ source, target, isMain, now }: Snapshot): num
     if (isMain) {
       db.transaction(() => {
         quarantined = quarantineOutboxInDb(db, OUTBOX_EXPORT_QUARANTINE_ERROR);
+        noteCutOffSessions(db, now);
         settleInFlightStateInDb(db, now);
+        if (isInUse) forgetChatQueues(db);
       })();
     }
     verifySqliteIntegrity(db, `the copy of "${source}"`);
@@ -376,7 +459,11 @@ export function prepareMainDatabase(path: string, isClone: boolean, now: number)
     verifySqliteIntegrity(db, 'goodvibes.db');
     const newRuntimeEpoch = bumpRuntimeEpochInDb(db, now);
     const outboxQuarantined = quarantineOutboxInDb(db, OUTBOX_IMPORT_QUARANTINE_ERROR);
+    noteCutOffSessions(db, now);
+    noteImport(db, isClone, now);
     settleInFlightStateInDb(db, now);
+    if (isClone) forgetChatQueues(db);
+    else holdChatQueues(db);
     const { droppedVec0Tables, rebuiltFtsTables } = dropVec0AndRebuildFtsForPortability(db);
     const nodeId = randomUUID();
     const { isRotated, cleared } = isClone ? forgetTheHost(db, nodeId) : { isRotated: false, cleared: [] };
@@ -399,7 +486,7 @@ export function prepareKeptMainDatabase(path: string, isClone: boolean, now: num
     // Every row that is listed has to stay.
     quarantineOutboxInDb(db, OUTBOX_IMPORT_QUARANTINE_ERROR, false);
     settleInFlightStateInDb(db, now);
-    if (!isClone) return;
+    if (!isClone) return holdChatQueues(db);
     const { cleared } = forgetTheHost(db, randomUUID());
     if (!sqlTableExists(db, NOT_TAKEN_OVER_TABLE)) return;
     const forget = db.query(`DELETE FROM ${NOT_TAKEN_OVER_TABLE} WHERE table_name = ?`);

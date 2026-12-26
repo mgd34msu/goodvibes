@@ -1,11 +1,12 @@
-/** Reads pictures and PDFs in a thread of its own, which can be ended in the middle of the work. */
+/** Reads pictures and PDFs, in the process that `media-worker.ts` starts for it. */
+import { takePart } from './packed-files.ts';
 import type { PagePictures, PdfPage, PdfPagePart, PdfWords } from './pdf.ts';
 import { pagesOfPdf, partOfPdf, picturesOfPdf } from './pdf-reader.ts';
 import { pageSizesOfPdf, pictureOfPart, wordsOfPdf } from './pdf-view-reader.ts';
 import { decodePictures } from './picture-decoders.ts';
 import type { Picture } from './pictures.ts';
 
-/** What the thread can do: what it is given for it, and what comes of it. */
+/** What it can do: what it is given for it, and what comes of it. */
 export interface MediaTasks {
   readonly pictures: { readonly given: { readonly mimeType: string; readonly bytes: Uint8Array }; readonly result: readonly Picture[] };
   readonly pdfPages: { readonly given: { readonly bytes: Uint8Array }; readonly result: readonly PdfPage[] };
@@ -18,10 +19,12 @@ export interface MediaTasks {
 
 export type MediaTask = keyof MediaTasks;
 export type MediaRequest = { readonly [T in MediaTask]: { readonly task: T; readonly given: MediaTasks[T]['given'] } }[MediaTask];
-export type MediaAnswer<K extends MediaTask = MediaTask> = { readonly result: MediaTasks[K]['result'] } | { readonly error: string };
+/** It may want a part of the program first. */
+export type MediaAnswer<K extends MediaTask = MediaTask> =
+  { readonly result: MediaTasks[K]['result'] } | { readonly error: string } | { readonly wants: string };
 
 declare const self: {
-  onmessage: ((event: MessageEvent<MediaRequest>) => void) | null;
+  onmessage: ((event: MessageEvent<MediaRequest | { readonly path: string; readonly file: Uint8Array }>) => void) | null;
   postMessage(answer: MediaAnswer): void;
 };
 
@@ -43,6 +46,7 @@ console.log = () => {};
 console.error = () => {};
 
 self.onmessage = ({ data }) => {
+  if ('file' in data) return takePart(data);
   void done(data).then(
     (result) => self.postMessage({ result }),
     (err: unknown) => self.postMessage({ error: err instanceof Error ? err.message : String(err) }),

@@ -33,6 +33,7 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  temporaryPath,
   thoseInPlace,
   TO_READ,
   wholeCharacters,
@@ -949,7 +950,7 @@ export function createBuiltinCoreTools(options?: {
       const tmp = join(folder, 'tmp');
       const isInWorkspace = resolveWorkspaceRoots(ctx).allRoots.some((root) => isPathAtOrInside(path, root));
       const isTmpItsOwn = !isInWorkspace && path.startsWith('/tmp/') && resolveToolContainment(ctx).useSandbox && detectBubblewrapPath() !== null;
-      const name = [tmp, '$TMPDIR', '${TMPDIR}', ...(isTmpItsOwn ? ['/tmp'] : [])].find((one) => path.startsWith(`${one}/`));
+      const name = [tmp, temporaryPath(folder), '$TMPDIR', '${TMPDIR}', ...(isTmpItsOwn ? ['/tmp'] : [])].find((one) => path.startsWith(`${one}/`));
       if (name !== undefined) {
         const below = path.slice(name.length + 1);
         const found = inspectSessionFile(tmp, below, path);
@@ -1578,9 +1579,6 @@ export function createBuiltinCoreTools(options?: {
       const startedAt = Date.now();
       const binds = resolveContainedWorkspaceBinds(ctx, cwd, wsRoots);
       const folder = sessionState.folderOf(ctx.sessionId);
-      const tmp = folder ? join(folder, 'tmp') : undefined;
-      // Without a sandbox, nothing else tells the command where the temporary files of the session are.
-      const isInSandbox = containment.useSandbox && containment.hasOsContainment;
       let res: Awaited<ReturnType<typeof runContained>>;
       try {
         res = await runContainedFn(resolveShellCommandArgv(input.command), {
@@ -1591,11 +1589,10 @@ export function createBuiltinCoreTools(options?: {
           ...(binds.extraRoBinds.length > 0 ? { extraRoBinds: binds.extraRoBinds } : {}),
           ...(binds.readOnlyCwd ? { readOnlyCwd: true } : {}),
           ...(containment.useSandbox ? { sessionFolder: folder } : {}),
-          ...(tmp && !isInSandbox ? { env: { TMPDIR: tmp, TEMP: tmp, TMP: tmp } } : {}),
           useBubblewrap: containment.useSandbox,
           ...(containment.requireBoundary ? { boundary: 'required' as const } : {}),
           ...(containment.isolateNetwork ? { isolateNetwork: true } : {}),
-          longOutput: { shown: MAX_EXEC_OUTPUT_BYTES, folder: tmp },
+          longOutput: { shown: MAX_EXEC_OUTPUT_BYTES, folder: folder ? join(folder, 'tmp') : undefined },
           timeoutMs,
           signal: ctx.signal,
         });
@@ -2542,14 +2539,10 @@ export function createBuiltinCoreTools(options?: {
         });
         release = wrapped.release;
         // With bwrap the folder of the session is `/tmp`.
-        const effectiveTmpDir = wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir ?? tmpdir();
+        const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
         proc = Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
-          env: buildSanitizedEnv(env, {
-            TMPDIR: effectiveTmpDir,
-            TEMP: effectiveTmpDir,
-            TMP: effectiveTmpDir,
-          }),
+          env: buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp }),
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
@@ -2570,7 +2563,7 @@ export function createBuiltinCoreTools(options?: {
       const streamAbort = new AbortController();
       const output = new LongOutput(MAX_BACKGROUND_OUTPUT_BYTES, privateTmpDir === undefined
         ? undefined
-        : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : '$TMPDIR' });
+        : { folder: privateTmpDir, shownAs: wrapped.sandboxedWithBwrap ? '/tmp' : privateTmpDir });
       const rec: BackgroundProcessRecord = {
         id,
         sessionId: ctx.sessionId,

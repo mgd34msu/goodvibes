@@ -59,6 +59,27 @@ export interface SkillAutoCuratorOptions {
   readonly isSessionTainted?: ((sessionId: string) => boolean) | undefined;
   readonly isNonOwnerCaller?: (() => boolean) | undefined;
   readonly now?: (() => number) | undefined;
+  /** A proposal came, or one was taken or turned down. */
+  readonly onChanged?: (() => void) | undefined;
+}
+
+interface SkillProposalFilter {
+  readonly status?: SkillProposalStatus | undefined;
+  readonly sessionId?: string | undefined;
+}
+
+function filterSql(filter: SkillProposalFilter | undefined): { readonly where: string; readonly params: string[] } {
+  const clauses: string[] = [];
+  const params: string[] = [];
+  if (filter?.status) {
+    clauses.push('status = ?');
+    params.push(filter.status);
+  }
+  if (filter?.sessionId) {
+    clauses.push('source_session_id = ?');
+    params.push(filter.sessionId.trim());
+  }
+  return { where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '', params };
 }
 
 export interface SkillPromoterTarget {
@@ -75,7 +96,9 @@ export interface SkillPromoterTarget {
   ): unknown;
 }
 
-const MAX_PROPOSAL_BODY_CHARS = 32_768;
+const MAX_LISTED_AT_ONCE = 1_000;
+const PROPOSAL_IS_GONE = 'This proposal is not there any more.';
+const PROPOSAL_IS_SETTLED = 'This proposal was already taken or turned down.';
 const MAX_PROPOSAL_NAME_CHARS = 96;
 const MAX_PROPOSAL_DESC_CHARS = 240;
 const MIN_CURATABLE_CONTENT_CHARS = 24;
@@ -120,15 +143,13 @@ function deriveProposalMetadata(
     .replace(/^-+|-+$/g, '')
     .slice(0, MAX_PROPOSAL_NAME_CHARS) || `curated-skill-${randomUUID().slice(0, 6)}`;
 
-  const firstSummaryLine = lines.find((l) => !l.startsWith('#') && !l.startsWith('```')) ?? headingLine ?? 'Auto-curated skill proposal';
+  const firstSummaryLine = lines.find((l) => !l.startsWith('#') && !l.startsWith('```')) ?? headingLine ?? 'From a conversation';
   const description = (suggestedDescription?.trim() || firstSummaryLine).slice(0, MAX_PROPOSAL_DESC_CHARS);
   const body = [
     `# ${rawName}`,
     '',
-    '<!-- Auto-curated skill proposal; requires explicit owner review before activation. -->',
-    '',
     content.trim(),
-  ].join('\n').slice(0, MAX_PROPOSAL_BODY_CHARS);
+  ].join('\n');
   return { name: rawName, description, body };
 }
 
@@ -193,7 +214,7 @@ export class SkillAutoCurator {
     };
 
     if (this.db) {
-      this.db.query(
+      const { changes } = this.db.query(
         `INSERT OR IGNORE INTO mod_skill_proposals (
            id, name, description, body, status, source_session_id, source_turn_id,
            source_exposed, source_tainted, requires_owner_review,
@@ -211,11 +232,13 @@ export class SkillAutoCurator {
         record.createdAt,
         record.updatedAt,
       );
+      if (changes > 0) this.options?.onChanged?.();
       return this.getProposal(record.id) ?? record;
     }
 
     if (!this.memoryProposals.has(record.id)) {
       this.memoryProposals.set(record.id, record);
+      this.options?.onChanged?.();
     }
     return this.memoryProposals.get(record.id) ?? record;
   }
@@ -246,34 +269,44 @@ export class SkillAutoCurator {
     return this.memoryProposals.get(id) ?? null;
   }
 
-  listProposals(filter?: {
-    readonly status?: SkillProposalStatus | undefined;
-    readonly sessionId?: string | undefined;
+  /** One that was neither taken nor turned down. */
+  private openProposal(id: string): SkillProposalRecord {
+    const proposal = this.getProposal(id);
+    if (!proposal) throw new Error(PROPOSAL_IS_GONE);
+    if (proposal.status !== 'proposed') throw new Error(PROPOSAL_IS_SETTLED);
+    return proposal;
+  }
+
+  /** The newest first. */
+  listProposals(filter?: SkillProposalFilter & {
     readonly limit?: number | undefined;
+    readonly offset?: number | undefined;
   }): SkillProposalRecord[] {
-    const limit = Math.max(1, Math.min(500, Math.floor(filter?.limit ?? 100)));
+    const limit = Math.max(1, Math.min(MAX_LISTED_AT_ONCE, Math.floor(filter?.limit ?? 100)));
+    const offset = Math.max(0, Math.floor(filter?.offset ?? 0));
     if (this.db) {
-      const clauses: string[] = [];
-      const params: Array<string | number> = [];
-      if (filter?.status) {
-        clauses.push('status = ?');
-        params.push(filter.status);
-      }
-      if (filter?.sessionId) {
-        clauses.push('source_session_id = ?');
-        params.push(filter.sessionId.trim());
-      }
-      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-      params.push(limit);
+      const { where, params } = filterSql(filter);
       const rows = this.db.query<RawSkillProposalRow, Array<string | number>>(
-        `SELECT * FROM mod_skill_proposals ${whereSql} ORDER BY created_at DESC LIMIT ?`,
-      ).all(...params);
+        `SELECT * FROM mod_skill_proposals ${where} ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?`,
+      ).all(...params, limit, offset);
       return rows.map(rowToProposal);
     }
-    return [...this.memoryProposals.values()]
-      .filter((p) => (!filter?.status || p.status === filter.status) && (!filter?.sessionId || p.sourceSessionId === filter.sessionId.trim()))
+    return this.inMemory(filter)
       .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, limit);
+      .slice(offset, offset + limit);
+  }
+
+  countProposals(filter?: SkillProposalFilter): number {
+    if (!this.db) return this.inMemory(filter).length;
+    const { where, params } = filterSql(filter);
+    return this.db.query<{ readonly cnt: number }, string[]>(
+      `SELECT COUNT(*) AS cnt FROM mod_skill_proposals ${where}`,
+    ).get(...params)?.cnt ?? 0;
+  }
+
+  private inMemory(filter: SkillProposalFilter | undefined): SkillProposalRecord[] {
+    return [...this.memoryProposals.values()]
+      .filter((p) => (!filter?.status || p.status === filter.status) && (!filter?.sessionId || p.sourceSessionId === filter.sessionId.trim()));
   }
 
   promoteProposal(
@@ -291,18 +324,12 @@ export class SkillAutoCurator {
     }
     const wantApproved = Boolean(input.approveAndEnable);
     const now = this.nowFn();
-    const safeReason = input.reason?.trim().slice(0, 500) || null;
+    const safeReason = input.reason?.trim() || null;
 
     if (this.db) {
       this.db.exec('BEGIN IMMEDIATE');
       try {
-        const existing = this.getProposal(input.proposalId);
-        if (!existing) {
-          throw new Error(`Skill proposal "${input.proposalId}" not found.`);
-        }
-        if (existing.status !== 'proposed') {
-          throw new Error(`Skill proposal "${input.proposalId}" is already "${existing.status}" and cannot be promoted.`);
-        }
+        const existing = this.openProposal(input.proposalId);
 
         const finalName = (input.name ?? existing.name).trim();
         if (!finalName) {
@@ -318,7 +345,7 @@ export class SkillAutoCurator {
            WHERE id = ? AND status = 'proposed'`,
         ).run(finalName, finalDesc, safeReason, now, existing.id);
         if (cas.changes !== 1) {
-          throw new Error(`Skill proposal "${input.proposalId}" could not be claimed for promotion (already transitioned).`);
+          throw new Error(PROPOSAL_IS_SETTLED);
         }
 
         const createdSkill = target.upsertSkill({
@@ -336,7 +363,7 @@ export class SkillAutoCurator {
         this.db.exec('COMMIT');
         const proposal = this.getProposal(existing.id);
         if (!proposal) {
-          throw new Error(`Skill proposal "${input.proposalId}" disappeared after promotion.`);
+          throw new Error(PROPOSAL_IS_GONE);
         }
         return { proposal, skill: createdSkill };
       } catch (err) {
@@ -349,13 +376,7 @@ export class SkillAutoCurator {
       }
     }
 
-    const existing = this.getProposal(input.proposalId);
-    if (!existing) {
-      throw new Error(`Skill proposal "${input.proposalId}" not found.`);
-    }
-    if (existing.status !== 'proposed') {
-      throw new Error(`Skill proposal "${input.proposalId}" is already "${existing.status}" and cannot be promoted.`);
-    }
+    const existing = this.openProposal(input.proposalId);
 
     const finalName = (input.name ?? existing.name).trim();
     if (!finalName) {
@@ -390,15 +411,9 @@ export class SkillAutoCurator {
     if (this.options?.isNonOwnerCaller?.()) {
       throw new Error('Refused skills.rejectProposal: only the local owner may reject auto-curated skill proposals.');
     }
-    const existing = this.getProposal(input.proposalId);
-    if (!existing) {
-      throw new Error(`Skill proposal "${input.proposalId}" not found.`);
-    }
-    if (existing.status !== 'proposed') {
-      throw new Error(`Skill proposal "${input.proposalId}" is already "${existing.status}".`);
-    }
+    const existing = this.openProposal(input.proposalId);
     const now = this.nowFn();
-    const safeReason = input.reason?.trim().slice(0, 500) || null;
+    const safeReason = input.reason?.trim() || null;
     const updated: SkillProposalRecord = {
       ...existing,
       status: 'rejected',
@@ -413,7 +428,7 @@ export class SkillAutoCurator {
          WHERE id = ? AND status = 'proposed'`,
       ).run(safeReason, now, existing.id);
       if (cas.changes !== 1) {
-        throw new Error(`Skill proposal "${input.proposalId}" was already transitioned.`);
+        throw new Error(PROPOSAL_IS_SETTLED);
       }
       return this.getProposal(existing.id) ?? updated;
     }
@@ -458,7 +473,7 @@ export function wireSkillAutoCurator(
       sessionId,
       turnId: ev.turnId,
       assistantMessageId: ev.assistantMessageId,
-      content: ev.content.slice(0, MAX_PROPOSAL_BODY_CHARS),
+      content: ev.content,
       exposed,
       tainted,
     };
@@ -480,13 +495,14 @@ export function wireSkillAutoCurator(
     inputSchema: z.object({
       status: z.enum(['proposed', 'promoted', 'rejected']).optional(),
       sessionId: z.string().min(1).optional(),
-      limit: z.number().int().min(1).max(500).optional(),
+      limit: z.number().int().min(1).max(MAX_LISTED_AT_ONCE).optional(),
+      offset: z.number().int().min(0).optional(),
     }).optional(),
     handler: async (p) => {
       if (deps.options?.isNonOwnerCaller?.()) {
         throw new Error('Refused skills.proposals.list: owner access required.');
       }
-      return { proposals: curator.listProposals(p) };
+      return { proposals: curator.listProposals(p), total: curator.countProposals(p) };
     },
   });
 
@@ -499,10 +515,11 @@ export function wireSkillAutoCurator(
       name: z.string().trim().min(1).max(MAX_PROPOSAL_NAME_CHARS).optional(),
       description: z.string().max(MAX_PROPOSAL_DESC_CHARS).optional(),
       approveAndEnable: z.boolean().optional(),
-      reason: z.string().max(500).optional(),
+      reason: z.string().optional(),
     }),
     handler: async (p) => {
       const res = curator.promoteProposal(deps.getRegistry(), p);
+      deps.options?.onChanged?.();
       deps.onCatalogMutated?.('promoteProposal');
       return res;
     },
@@ -514,9 +531,13 @@ export function wireSkillAutoCurator(
     description: 'Owner-only rejection of an auto-curated skill proposal',
     inputSchema: z.object({
       proposalId: z.string().min(1),
-      reason: z.string().max(500).optional(),
+      reason: z.string().optional(),
     }),
-    handler: async (p) => ({ proposal: curator.rejectProposal(p) }),
+    handler: async (p) => {
+      const proposal = curator.rejectProposal(p);
+      deps.options?.onChanged?.();
+      return { proposal };
+    },
   });
 
   return {

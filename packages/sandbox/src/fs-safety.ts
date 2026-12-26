@@ -287,6 +287,8 @@ const notDeleted = (path: string | Buffer, cause: unknown): Error => new Error(`
  *
  * Bun's `rmSync` with `force` ends as if all had gone well when an entry of a folder disappears before its turn, with the
  * rest still there. And what it has no name for is `EFAULT` there, whatever the system has said.
+ *
+ * A path that is not in UTF-8 comes as its bytes.
  */
 export function removeTreeSync(path: string | Buffer): void {
   let failed: unknown;

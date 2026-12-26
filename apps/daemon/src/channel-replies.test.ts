@@ -1,9 +1,10 @@
 import { afterAll, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventSink, SessionEngine } from '@goodvibes/kernel';
+import { exportEncryptedHomeBackup, importEncryptedHomeBackup } from '@goodvibes/secrets';
 import { ChannelReplies } from './channel-replies.ts';
 import { runDaemonMigrations } from './daemon-migrations.ts';
 
@@ -61,6 +62,43 @@ test('a chat gets each answer and what follows from it once, and nothing of what
     expect(await answer('Sent.')).toEqual([]);
     expect(await byItself('They wrote back.')).toEqual([]);
   } finally {
+    engine.dispose();
+    sink.close();
+  }
+});
+
+test('a finished reply that comes here in a backup is not sent again by itself, and only a move shows it to the user', async () => {
+  const from = join(dir, 'from');
+  mkdirSync(from, { mode: 0o700 });
+  const first = new EventSink(join(from, 'goodvibes.db'));
+  runDaemonMigrations(first);
+  const firstEngine = new SessionEngine(first, undefined, { deferOutboxDrain: true });
+  const project = firstEngine.upsertProject({ name: 'p', path: from });
+  const { id: sessionId } = firstEngine.createSession({ projectId: project.id, title: 'Chat', driverId: 'claude-code' });
+  first.db.query("INSERT INTO daemon_channel_texts (channel_id, sender, session_id, turn_id, text) VALUES ('plugin:p:c', 'me', ?, 't', 'It is done.')").run(sessionId);
+  firstEngine.dispose();
+  first.close();
+  const outFile = join(dir, 'home.gvbackup');
+  const passphrase = 'only for this test';
+  await exportEncryptedHomeBackup({ dataDir: from, outFile, passphrase, secretsStoreOptions: { keyStorage: 'file' }, kdfN: 1_024 });
+
+  for (const mode of ['migrate', 'clone'] as const) {
+    const targetDir = join(dir, mode);
+    await importEncryptedHomeBackup({ inFile: outFile, targetDir, passphrase, mode, keyStorage: 'file' });
+    const sink = new EventSink(join(targetDir, 'goodvibes.db'));
+    runDaemonMigrations(sink);
+    const engine = new SessionEngine(sink, undefined, { deferOutboxDrain: true });
+    const said: unknown[] = [];
+    const replies = new ChannelReplies(engine, sink, { daemonStopped: false, channelManager: null }, {
+      sendChannelMessage: async (_channelId, message) => {
+        said.push(message);
+        return { pluginId: 'p', id: 'c', surface: 'p', result: undefined };
+      },
+    }, () => false);
+    replies.start();
+    await replies.allSent();
+    expect(said).toEqual([]);
+    expect(sink.listNotes(sessionId).filter(({ text }) => text.endsWith('It is done.'))).toHaveLength(mode === 'migrate' ? 1 : 0);
     engine.dispose();
     sink.close();
   }

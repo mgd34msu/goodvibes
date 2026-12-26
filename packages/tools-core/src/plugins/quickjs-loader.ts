@@ -33,12 +33,12 @@ import {
   VALID_GATEWAY_TRANSPORTS,
   VALID_HOOK_ACTIONS,
   extractPluginToolMetadata,
-  hookTimeout,
   isInvalidPluginSelectorIdentifier,
   isPluginEventSubscriptionAllowed,
   normalizePanelRenderOutput,
   normalizePanelSlot,
   normalizePluginCommandName,
+  timeLimit,
   validatePluginChannelWebhookPath,
   validatePluginProviderRegistration,
   validatePluginVirtualModelRegistration,
@@ -155,16 +155,15 @@ export async function loadLimitedPluginInSandbox(
     if (nextDepth > MAX_SANDBOX_EVENT_DEPTH) {
       throw new Error(`Plugin "${options.pluginId}" event dispatch depth limit (${MAX_SANDBOX_EVENT_DEPTH}) exceeded`);
     }
-    await localEventDepthStore.run(nextDepth, async () => {
-      for (const listener of listeners) {
-        if (vm.isDisposed() || !listener.alive) continue;
-        const stillSubscribed =
-          eventListeners.get(eventName)?.has(listener) === true
-          || (eventName !== '*' && eventListeners.get('*')?.has(listener) === true);
-        if (!stillSubscribed) continue;
-        await vm.callVmFunction(listener, [payload]);
-      }
-    });
+    // None waits until another is done with it: that can take as long as a program or a request does
+    const heard = await localEventDepthStore.run(nextDepth, () => Promise.allSettled(listeners.map(async (listener) => {
+      if (vm.isDisposed() || !listener.alive) return;
+      const stillSubscribed =
+        eventListeners.get(eventName)?.has(listener) === true
+        || (eventName !== '*' && eventListeners.get('*')?.has(listener) === true);
+      if (stillSubscribed) await vm.callVmFunction(listener, [payload]);
+    })));
+    for (const one of heard) if (one.status === 'rejected') throw one.reason;
   };
 
   const requireCap = (
@@ -750,7 +749,7 @@ export async function loadLimitedPluginInSandbox(
     let retained: QuickJSHandle | undefined;
     let commandStr: string | undefined;
     let promptStr: string | undefined;
-    let timeout: ReturnType<typeof hookTimeout> = {};
+    let timeout: ReturnType<typeof timeLimit> = {};
 
     if (hookType === 'callback') {
       const cbH = ctx.getProp(defH, 'callback');
@@ -776,7 +775,7 @@ export async function loadLimitedPluginInSandbox(
       }
       const timeoutH = ctx.getProp(defH, 'timeoutMs');
       try {
-        timeout = hookTimeout(vm.dumpVm(timeoutH));
+        timeout = timeLimit(vm.dumpVm(timeoutH));
       } finally {
         timeoutH.dispose();
       }
@@ -1075,6 +1074,7 @@ export async function loadLimitedPluginInSandbox(
       await dispatchLocalEvent(eventName, payload);
     },
     deactivate: async () => {
+      vm.ended.abort(new Error(`Plugin "${options.pluginId}" is unloaded.`));
       if (deactivateHandle && !vm.isDisposed()) {
         try {
           await vm.callVmFunction(deactivateHandle, []);

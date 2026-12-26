@@ -1,7 +1,7 @@
 /** The usage history on disk: every request once, and how far each file of the programs was read. */
 import { Database } from 'bun:sqlite';
 import { chmodSync } from 'node:fs';
-import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { keepTextsWhole, runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 import type { UsageEntry } from './entry.ts';
 
 /**
@@ -95,7 +95,7 @@ export const USAGE_HISTORY_MIGRATIONS: readonly SchemaMigrationSpec[] = [
 
 /** Opens the database, made anew or brought up to date. */
 export function openUsageDatabase(path: string): Database {
-  const db = new Database(path, { create: true });
+  const db = keepTextsWhole(new Database(path, { create: true }));
   if (path !== ':memory:') chmodSync(path, 0o600);
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA synchronous = NORMAL');

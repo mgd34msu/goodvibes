@@ -1151,7 +1151,7 @@ const readText = (path) => {
   return text;
 };
 const all = readText("/proc/self/cmdline").split("\0").slice(0, -1);
-const START = 4;
+const START = all.indexOf("--") + 1;
 const environment = () => readText("/proc/self/environ").split("\0").filter(Boolean);
 const readNumber = (from) => { const number = new Int32Array(1); return call("read", from, number, 4) === 4 ? number[0] : null; };
 /** Starts a second Bun with the same program and other arguments. */

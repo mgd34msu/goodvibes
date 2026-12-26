@@ -16,7 +16,7 @@ import { clickSecretPrompt, handleTuiSessionControlEvent, handleTuiSecretPromptI
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { deleteLastCodePoint } from './width.ts';
 import { trackPasteFloodGuard } from './composer.ts';
-import type { TerminalEvent } from './compositor.ts';
+import type { ModalScreenHitTarget, ScreenFrame, TerminalEvent } from './compositor.ts';
 import { clickChannel, typeInChannel } from './channel-screen.ts';
 import { refreshDecisionModel } from './decision-model-screen.ts';
 import { clickContractChange, typeInContractChange } from './contract-change.ts';
@@ -24,6 +24,7 @@ import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
   getSettingsTopics,
+  goToListedChat,
   handleHostsModalHit,
   handleWorkspaceModalKey,
   showSelectedChange,
@@ -166,7 +167,7 @@ function showSession(tui: TuiSessionState, actions: TuiSessionActions, sessionId
   void tui.client.loadSessionDetail(sessionId).then((detail) => {
     if (isStale()) return;
     if (tui.deps.sshActive && detail?.session?.driverId !== 'native') {
-      actions.setTransientStatus('This agent cannot be opened while --ssh is active');
+      actions.setTransientStatus('With --ssh only chats with GoodVibes’ own agent can be opened');
       return;
     }
     actions.setSessionId(sessionId);
@@ -267,22 +268,54 @@ interface InputOptions {
   readonly isTypedAhead?: boolean | undefined;
 }
 
+/** What was clicked in the open window, in the list above the message box or in a question. */
+function clickedOn(frame: ScreenFrame, { col, row }: { readonly col: number; readonly row: number }): ModalScreenHitTarget | undefined {
+  return frame.modalHitTargets?.find(({ x, y, width, height }) => col >= x && col < x + width && row >= y && row < y + height);
+}
+
+/** The keys that do something with the selected row of a window at once. Those that delete ask again, and name what they delete. */
+const actsOnRow = ({ name, ctrl }: { readonly name: string; readonly ctrl?: boolean | undefined }): boolean =>
+  name === 'return' || (ctrl === true && /^[atx]$/.test(name));
+
+function sayItJustCame(tui: TuiSessionState, actions: TuiSessionActions, how: 'Click' | 'Press Enter' | 'Press the key'): void {
+  const text = `${how} again: this just came up`;
+  const { activeWorkspaceModal: open } = tui;
+  actions.setTransientStatus(text);
+  // A line in the window would move its rows once more, away from under the pointer.
+  if (how === 'Click') return;
+  if (open?.kind === 'pages') open.say(text);
+  else if (open) Object.assign(open, { statusNotice: text });
+}
+
 export function handleTerminalEvent(tui: TuiSessionState, actions: TuiSessionActions, ev: TerminalEvent, opts?: InputOptions): void {
-  const act = (): void => handleInput(tui, actions, ev, opts);
   if (ev.kind === 'mouse_down' && ev.button === 0) {
-    if (tui.onePress.admitsClick(`click:${ev.row}`)) act();
+    if (!tui.onePress.admitsClick(`click:${ev.row}`)) return;
+    const frame = tui.compositor.getLastFrame();
+    const clicked = frame && clickedOn(frame, ev);
+    if (clicked && tui.rowsOnScreen.hasJustChanged(clicked)) sayItJustCame(tui, actions, 'Click');
+    else handleInput(tui, actions, ev, opts);
     return;
   }
+  const act = (): void => {
+    const isInWindow = tui.modal !== null || tui.activeWorkspaceModal !== null;
+    if (ev.kind === 'key' && isInWindow && actsOnRow(ev) && tui.rowsOnScreen.hasJustChanged()) {
+      tui.onePress.spend(PRESS_AGAIN_MS);
+      sayItJustCame(tui, actions, ev.name === 'return' ? 'Press Enter' : 'Press the key');
+    } else {
+      handleInput(tui, actions, ev, opts);
+    }
+  };
   if (ev.kind !== 'key' || opts?.isTypedAhead) {
     act();
     return;
   }
+  const later = (run: () => void) => (): void => tui.rowsOnScreen.byPerson(run);
   if (ev.name === 'escape') {
     const leave = (): void => {
       act();
       tui.onePress.spend(0);
     };
-    if (tui.onePress.admits('escape', leave)) leave();
+    if (tui.onePress.admits('escape', later(leave))) leave();
     return;
   }
   const { name, char, ctrl, alt, shift } = ev;
@@ -290,7 +323,7 @@ export function handleTerminalEvent(tui: TuiSessionState, actions: TuiSessionAct
   const isWriting = Boolean(char) && !ctrl && !alt && !tui.modal && !tui.activeWorkspaceModal
     && !tui.client.getState().approvals.some(({ id, sessionId }) => sessionId === tui.activeSessionId && !tui.resolvingApprovalIds.has(id));
   if (isWriting) tui.onePress.begin(key);
-  if (isWriting || tui.onePress.admits(key, act)) act();
+  if (isWriting || tui.onePress.admits(key, later(act))) act();
 }
 
 function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: TerminalEvent, opts: InputOptions | undefined): void {
@@ -347,10 +380,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
 
     // Handle clicks inside ALL active modals (`esc`, topics, settings rows, tabs, list rows, form fields)
     if (tui.modal) {
-      if (ev.kind === 'mouse_down' && ev.button === 0 && frame.modalHitTargets) {
-        const hit = frame.modalHitTargets.find((h) =>
-          ev.col >= h.x && ev.col < h.x + h.width && ev.row >= h.y && ev.row < h.y + h.height,
-        );
+      if (ev.kind === 'mouse_down' && ev.button === 0) {
+        const hit = clickedOn(frame, ev);
         if (hit) {
           if (hit.id === 'escape') {
             if (tui.activeWorkspaceModal?.kind === 'theme') {
@@ -431,26 +462,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             const target = Number.isFinite(idx) ? shownSessions(tui.activeWorkspaceModal)[idx] : undefined;
             if (target) {
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
-                if (tui.deps.sshActive && target.driverId !== 'native') {
-                  actions.setTransientStatus(`Refused switching to "${target.title}" (driver "${target.driverId}") while --ssh is active`);
-                  return;
-                }
-                actions.closeModal(null);
-                const hostGen = tui.hostGen;
-                const switchGen = ++tui.sessionSwitchGen;
-                void tui.client.loadSessionDetail(target.id).then((detail) => {
-                  if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-                  if (tui.deps.sshActive && (!detail?.session || detail.session.driverId !== 'native')) {
-                    actions.setTransientStatus(`Refused switching to "${target.title}" while --ssh is active (non-native or unknown driver)`);
-                    return;
-                  }
-                  tui.activeModeOverride = undefined;
-                  actions.setSessionId(target.id);
-                  actions.setTransientStatus(`Switched to "${target.title}"`);
-                }).catch((err) => {
-                  if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-                  actions.setTransientStatus(`Switch session error: ${err instanceof Error ? err.message : String(err)}`);
-                });
+                goToListedChat(tui, actions, target);
               } else {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 actions.renderNow();
@@ -693,10 +705,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
 
     // Handle clicks on floating composer popup rows (`popup:<idx>`) & inline approval buttons (`approval:y|a|w|n`)
-    if (ev.kind === 'mouse_down' && ev.button === 0 && frame.modalHitTargets && frame.modalHitTargets.length > 0) {
-      const hit = frame.modalHitTargets.find((h) =>
-        ev.col >= h.x && ev.col < h.x + h.width && ev.row >= h.y && ev.row < h.y + h.height,
-      );
+    if (ev.kind === 'mouse_down' && ev.button === 0) {
+      const hit = clickedOn(frame, ev);
       if (hit?.id.startsWith('popup:')) {
         const idx = Number.parseInt(hit.id.slice('popup:'.length), 10);
         const activeSlash = getActiveSlashCompletions(tui);
@@ -1200,7 +1210,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (ev.name === 'escape') {
     if (tui.pendingYoloConfirmUntil > 0) {
       tui.pendingYoloConfirmUntil = 0;
-      actions.setTransientStatus('Cancelled YOLO! autonomy confirmation');
+      actions.setTransientStatus('YOLO! is not switched on');
       actions.renderNow();
       return;
     }
@@ -1313,7 +1323,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (nextLevel === 'yolo' && Date.now() > tui.pendingYoloConfirmUntil) {
       tui.pendingYoloConfirmUntil = Date.now() + 5_000;
       tui.onePress.spend(PRESS_AGAIN_MS);
-      actions.setTransientStatus('Press Shift+Tab again within 5s to confirm YOLO! autonomy', 5_000);
+      actions.setTransientStatus('Press Shift+Tab again within 5s to switch YOLO! on', 5_000);
       return;
     }
     tui.pendingYoloConfirmUntil = 0;

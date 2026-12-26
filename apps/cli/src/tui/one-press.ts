@@ -103,3 +103,65 @@ export class OnePress {
     this.waiting = undefined;
   }
 }
+
+/** Something on the screen that can be clicked. */
+export interface PlaceOnScreen {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+  /** What stands there, for telling whether it is still the same. */
+  readonly what?: string | undefined;
+  readonly isSelected?: boolean | undefined;
+}
+
+interface Standing {
+  readonly what: string;
+  readonly since: number;
+}
+
+/**
+ * Lists are read again by themselves when something changes elsewhere, and another row can come to stand under the
+ * selection or the pointer. A key or a click that comes right then was meant for the one before.
+ */
+export class RowsOnScreen {
+  private places = new Map<string, Standing>();
+  private selected: Standing | undefined;
+  private isByPerson = false;
+
+  /** What changes on the screen while this runs is what the person wanted. */
+  byPerson(act: () => void): void {
+    this.isByPerson = true;
+    try {
+      act();
+    } finally {
+      this.isByPerson = false;
+    }
+  }
+
+  /** To be called with each frame that is drawn. */
+  drawn(targets: readonly PlaceOnScreen[]): void {
+    const since = this.isByPerson ? -Infinity : Date.now();
+    const now = (before: Standing | undefined, what: string): Standing =>
+      (before?.what === what ? before : { what, since: before ? since : -Infinity });
+    const places = new Map<string, Standing>();
+    let selected = '';
+    for (const { id, x, y, what = id, isSelected } of targets) {
+      const place = `${x}:${y}`;
+      places.set(place, now(this.places.get(place), what));
+      if (isSelected) selected += `${what}\n`;
+    }
+    this.places = places;
+    this.selected = selected ? now(this.selected, selected) : undefined;
+  }
+
+  /** Whether something else has only just come to stand on the selected row, or where the click was. Asked once, it is known. */
+  hasJustChanged(clicked?: PlaceOnScreen): boolean {
+    const place = `${clicked?.x}:${clicked?.y}`;
+    const standing = clicked ? this.places.get(place) : this.selected;
+    if (!standing || Date.now() - standing.since >= JUST_SHOWN_MS) return false;
+    const known = { ...standing, since: -Infinity };
+    if (clicked) this.places.set(place, known);
+    if (!clicked || clicked.isSelected) this.selected &&= { ...this.selected, since: -Infinity };
+    return true;
+  }
+}

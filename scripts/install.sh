@@ -152,7 +152,8 @@ EOF
 
   STAGE_DIR="${WORK_DIR}/stage"
   mkdir "$STAGE_DIR"
-  tar -xzf "$ARCHIVE" -C "$STAGE_DIR"
+  # For root, tar would otherwise hand the files to the user of the computer that packed them.
+  tar -xzof "$ARCHIVE" -C "$STAGE_DIR"
   rm -f "$ARCHIVE"
 
   # Post-extraction defense-in-depth: refuse any symlink inside the staged tree
@@ -168,6 +169,8 @@ EOF
     fi
     chmod 0755 "${STAGE_DIR}/${bin_name}"
   done
+  # The programs up to 4.4.0 run what a `bunfig.toml` names in the folder they are started in, which may be a project's.
+  cd /
   if ! NEW_VERSION="$("${STAGE_DIR}/goodvibes" --version </dev/null | version_in)" || [ -z "$NEW_VERSION" ]; then
     echo "The new GoodVibes does not run on this computer. Nothing was changed." >&2
     exit 1

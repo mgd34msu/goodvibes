@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { RiskClass } from '@goodvibes/contracts';
+import { firstChars, type RiskClass } from '@goodvibes/contracts';
 import { assertSafeServiceBaseUrl, isCloudMetadataHost } from '@goodvibes/sandbox';
 import type { QuickJSHandle } from 'quickjs-emscripten-core';
 import type { JsonSchemaObject } from '../json-schema.ts';
@@ -219,7 +219,7 @@ export async function loadLimitedPluginInSandbox(
     const rawName = nameH ? vm.dumpVm(nameH) : undefined;
     const name = typeof rawName === 'string' ? normalizePluginCommandName(rawName) : null;
     const rawDesc = descH ? vm.dumpVm(descH) : '';
-    const description = typeof rawDesc === 'string' ? rawDesc.slice(0, MAX_SANDBOX_DESCRIPTION_CHARS) : '';
+    const description = typeof rawDesc === 'string' ? firstChars(rawDesc, MAX_SANDBOX_DESCRIPTION_CHARS) : '';
     if (!name || !handlerH || ctx.typeof(handlerH) !== 'function') {
       return vm.returnSafeError(
         !handlerH || ctx.typeof(handlerH) !== 'function'
@@ -299,7 +299,7 @@ export async function loadLimitedPluginInSandbox(
     let registeredOnHost = false;
     const tool: BridgedPluginTool = {
       name,
-      description: meta.description.slice(0, MAX_SANDBOX_DESCRIPTION_CHARS),
+      description: firstChars(meta.description, MAX_SANDBOX_DESCRIPTION_CHARS),
       riskClass: meta.riskClass,
       schema,
       inputSchema: meta.inputSchema,
@@ -904,7 +904,7 @@ export async function loadLimitedPluginInSandbox(
     try {
       const rawDesc = vm.readTrimmedString(descH);
       if (rawDesc) {
-        description = rawDesc.slice(0, MAX_PANEL_DESCRIPTION_CHARS);
+        description = firstChars(rawDesc, MAX_PANEL_DESCRIPTION_CHARS);
       }
     } finally {
       descH.dispose();
@@ -925,7 +925,7 @@ export async function loadLimitedPluginInSandbox(
       if (isInvalidPluginSelectorIdentifier(id)) {
         return vm.returnSafeError('registerPanel id must not contain whitespace, ":", "/", or control characters');
       }
-      title = title.slice(0, MAX_SANDBOX_PANEL_TITLE_CHARS);
+      title = firstChars(title, MAX_SANDBOX_PANEL_TITLE_CHARS);
       const onActionKind = ctx.typeof(onActionH);
       if (onActionKind !== 'undefined' && !ctx.sameValue(onActionH, ctx.null)) {
         if (onActionKind !== 'function') {

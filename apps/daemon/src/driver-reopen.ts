@@ -130,8 +130,10 @@ function parseWork(value: unknown): DriverBackgroundWork[] {
 
 function parseTurn(value: unknown): DriverTurnPoint[] {
   if (!value || typeof value !== 'object') return [];
-  const { messageId, nativeId } = value as Record<string, unknown>;
-  return typeof messageId === 'string' && typeof nativeId === 'string' ? [{ messageId, nativeId }] : [];
+  const { messageId, nativeId, writtenIds } = value as Record<string, unknown>;
+  if (typeof messageId !== 'string' || typeof nativeId !== 'string') return [];
+  const written = Array.isArray(writtenIds) ? writtenIds.filter((id) => typeof id === 'string') : [];
+  return [{ messageId, nativeId, ...(written.length > 0 ? { writtenIds: written } : {}) }];
 }
 
 /**
@@ -261,7 +263,9 @@ export class DriverConversations {
     lastTurn: string | undefined,
   ): void {
     const { lastMessageId, resume, ...scope } = conversation;
-    const turns = (resume.turns ?? []).slice(-MAX_KEPT_TURNS).map(({ messageId, nativeId }) => ({ messageId, nativeId }));
+    const turns = (resume.turns ?? []).slice(-MAX_KEPT_TURNS).map(({ messageId, nativeId, writtenIds }) => (
+      { messageId, nativeId, ...(writtenIds?.length ? { writtenIds } : {}) }
+    ));
     const known = turns.length > 0 ? this.get(sessionId, program)?.turnEnds : undefined;
     const turnEnds: Record<string, string> = {};
     for (const { messageId } of turns) {

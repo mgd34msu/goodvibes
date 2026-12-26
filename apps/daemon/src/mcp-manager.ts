@@ -1,12 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { isAtServerOf, unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, isAtServerOf, unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
   mcpPromptAnswer,
   orAborted,
   type DriverMcpServerSpec,
   type McpPrompt,
+  type NotEnded,
 } from '@goodvibes/driver-core';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl, ensurePrivateSafeTmpCwd, isRestrictedHost, resolveSafeServiceDestination, sessionFolder } from '@goodvibes/sandbox';
@@ -383,6 +384,7 @@ export interface DaemonMcpManager {
   readonly useMcpServer: DaemonContext['useMcpServer'];
   /** Stops a connection that is not used any more, once its calls have ended. */
   readonly stopMcpClient: (client: McpClient) => Promise<void>;
+  readonly whyMcpProgramIsLeft: DaemonContext['whyMcpProgramIsLeft'];
   readonly cancelMcpReconnect: (id: string) => void;
   /**
    * Settles once no server of these tools is still being connected, or the limit is reached; one that was
@@ -561,6 +563,17 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     await untilServersAre(() => !isBeingStarted(id), signal);
   };
 
+  /** Programs that were stopped and are still there, by the server they belong to. */
+  const programsLeft = new Map<string, NotEnded>();
+  const programIsLeft = (id: string, left: NotEnded): void => {
+    programsLeft.set(id, left);
+    void left.whenGone.then(() => {
+      if (programsLeft.get(id) === left) programsLeft.delete(id);
+    });
+  };
+  const whyMcpProgramIsLeft = (id: string): string | undefined => programsLeft.get(id)?.text;
+  const stoppedText = (id: string, more: string): string => ['Stopped.', more, whyMcpProgramIsLeft(id)].filter(Boolean).join(' ');
+
   /** A person has had enough of a start: its program is ended, and it isn't started again by itself before the service is. */
   const stopStarting = (id: string): Promise<void> => runWithMcpServerLock(mcpServerLocks, id, async () => {
     if (isStopping() || !isBeingStarted(id)) return;
@@ -574,7 +587,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     if (isStopping()) throw new Error('Daemon shutting down');
     if (stop?.aborted && isBeingStarted(id)) {
       await stopStarting(id);
-      throw new Error(`Stopped. The MCP server "${id}" is saved, but it was not started.`);
+      throw new Error(stoppedText(id, `The MCP server "${id}" is saved, but it was not started.`));
     }
     const entry = mcpClients.get(id);
     if (entry && isUsable(entry.client)) return { id, toolNames: entry.toolNames, digest: entry.client.getToolsDigest() };
@@ -773,7 +786,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             callId: `elicit_${req.serverName}_${String(req.requestId)}_${Date.now().toString(36)}`,
             toolName: mcpElicitationGateToolName(req.serverName),
             riskClass: 'admin',
-            summary: `MCP elicitation from ${req.serverName}: ${req.message.slice(0, 200)}`,
+            summary: `MCP elicitation from ${req.serverName}: ${firstChars(req.message, 200)}`,
             workspaceRoot: activeCall.workspaceRoot,
             ...(gateParty ? { turnInputParty: gateParty } : {}),
             goodvibesHomes: [dataDir],
@@ -1149,6 +1162,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             onElicitation: serverElicitationHandler,
             onToolsChanged: () => readToolsAgain(cfg.id, client),
             onEnded: (why) => serverEnded(cfg.id, client, why),
+            onLeft: (left) => programIsLeft(cfg.id, left),
           });
       const notKept: McpNotKept[] = [];
 
@@ -1350,7 +1364,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         if (isStopping()) throw new Error('Daemon shutting down', { cause: err });
         isWanted.throwIfAborted();
         if (cfg.stop?.aborted) {
-          throw new Error(goesOnMeanwhile ? `Stopped. The MCP server "${cfg.renames ?? cfg.id}" runs on as before.` : 'Stopped.', { cause: err });
+          throw new Error(stoppedText(cfg.id, goesOnMeanwhile ? `The MCP server "${cfg.renames ?? cfg.id}" runs on as before.` : ''), { cause: err });
         }
         const needs = await orAborted(needsOf(err, client.config, sendsKey(client.config, sentKeyHeader)), end);
         if (!needs || isStopping()) {
@@ -1720,6 +1734,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     signOutOfMcpServer,
     useMcpServer,
     stopMcpClient,
+    whyMcpProgramIsLeft,
     cancelMcpReconnect,
     whenToolsReady,
     mcpServersInFirstTry,

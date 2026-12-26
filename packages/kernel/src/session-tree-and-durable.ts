@@ -764,10 +764,17 @@ function shownMessageRows(db: Database, sessionId: string): RawMessageRowWithTre
   return chain;
 }
 
-export function getSessionTreeInDb(db: Database, sessionId: string): SessionMessageTree {
-  const allMessages = db.query<RawMessageRowWithTree, [string]>(
-    'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
-  ).all(sessionId).map(rowToMessageWithTree);
+/** With `previewChars` a message comes with the beginning of its text and without its tools, thoughts and files. */
+export function getSessionTreeInDb(db: Database, sessionId: string, previewChars?: number): SessionMessageTree {
+  const rows = previewChars === undefined
+    ? db.query<RawMessageRowWithTree, [string]>(
+      'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
+    ).all(sessionId)
+    : db.query<RawMessageRowWithTree, [number, string]>(`
+      SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, created_at, updated_at
+      FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC
+    `).all(previewChars, sessionId);
+  const allMessages = rows.map(rowToMessageWithTree);
 
   const sessRow = db.query<{ active_leaf_id: string | null }, [string]>(
     'SELECT active_leaf_id FROM sessions WHERE id = ?',
@@ -788,18 +795,21 @@ export function getSessionTreeInDb(db: Database, sessionId: string): SessionMess
     }
   }
 
+  // Counted from the nearest message above whose depth is known, so that a long chat is not walked for each message.
+  const depths = new Map<string, number>();
   const computeDepth = (msg: MessageRecord): number => {
-    let depth = 0;
-    const seen = new Set<string>([msg.id]);
-    let pid = msg.parentId;
-    while (pid && !seen.has(pid)) {
-      seen.add(pid);
-      const parent = byId.get(pid);
-      if (!parent) break;
-      depth += 1;
-      pid = parent.parentId;
+    const unknown = new Set<string>();
+    let at: MessageRecord | undefined = msg;
+    while (at && !depths.has(at.id) && !unknown.has(at.id)) {
+      unknown.add(at.id);
+      at = at.parentId ? byId.get(at.parentId) : undefined;
     }
-    return depth;
+    let depth = at ? (depths.get(at.id) ?? -1) : -1;
+    for (const id of [...unknown].reverse()) {
+      depth += 1;
+      depths.set(id, depth);
+    }
+    return depths.get(msg.id) ?? 0;
   };
 
   const nodes: SessionTreeNode[] = [];

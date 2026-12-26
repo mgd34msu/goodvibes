@@ -19,7 +19,7 @@ import {
   type ToolRegistry,
   type ToolRunOutput,
 } from '@goodvibes/tools-core';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, lastChars, unrefTimer } from '@goodvibes/contracts';
 import { createRemoteReader, PYTHON_SSH_FILES, throughLinks, type JudgedCall } from './ssh-files.ts';
 import {
   PYTHON_SSH_COMMANDS,
@@ -1129,7 +1129,7 @@ export class SshToolShimClient {
       if (runId !== undefined && pid !== undefined) line.run = { runId, pid };
     } catch (err) {
       await this.leave(line);
-      const suffix = this.stderrTail.trim() ? ` (${this.stderrTail.trim().slice(0, 300)})` : '';
+      const suffix = this.stderrTail.trim() ? ` (${firstChars(this.stderrTail.trim(), 300)})` : '';
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`${msg}${suffix}`);
     }
@@ -1180,7 +1180,7 @@ export class SshToolShimClient {
         if (!value) continue;
         this.stderrTail += decoder.decode(value, { stream: true });
         if (this.stderrTail.length > MAX_SSH_STDERR_CAPTURE_BYTES) {
-          this.stderrTail = this.stderrTail.slice(-MAX_SSH_STDERR_CAPTURE_BYTES);
+          this.stderrTail = lastChars(this.stderrTail, MAX_SSH_STDERR_CAPTURE_BYTES);
         }
       }
     } catch { /* ignore */ } finally {
@@ -1212,7 +1212,7 @@ export class SshToolShimClient {
       }
     } catch { /* stream closed */ } finally {
       try { reader.releaseLock(); } catch { /* ignore */ }
-      const lastWords = this.stderrTail.trim().slice(0, 240);
+      const lastWords = firstChars(this.stderrTail.trim(), 240);
       const detail = `SSH transport to "${this.target.destination}" disconnected${lastWords ? `: ${lastWords}` : ''}`;
       if (this.line === line) this.line = undefined;
       const calls = [...this.pending].filter(([, call]) => call.line === line);

@@ -44,6 +44,7 @@ function openStandIn(answers: {
       stops.push(isForced);
       exited.abort();
     },
+    moveTo: async () => {},
     systemAppend: '',
     handoffPrefix: '',
     startedAnew: false,

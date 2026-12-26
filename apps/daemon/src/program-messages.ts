@@ -1,0 +1,251 @@
+/**
+ * What other programs send in their messages, over the OpenAI-compatible API and A2A: text, and pictures and other files,
+ * which stand in the message itself or at an address. Nothing of it is left out without an error.
+ */
+import { randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import type { AttachmentRecord } from '@goodvibes/contracts';
+import { fetchPublicFile } from '@goodvibes/sandbox';
+import { storedFiles, writeLoose, type LooseFile } from './arriving-files.ts';
+import { keepWholeFile } from './seen-files.ts';
+
+type Kind = 'picture' | 'sound' | 'file';
+
+interface SentFile {
+  readonly kind: Kind;
+  /** The content in Base64 or as a `data:` address, or the address it is at. */
+  readonly source: string;
+  readonly name?: string | undefined;
+  readonly mimeType?: string | undefined;
+}
+
+/** One message, in the order it was written. */
+export interface SentMessage {
+  /** Missing for the only message of the user. */
+  readonly role?: string | undefined;
+  readonly parts: readonly (string | SentFile)[];
+}
+
+/** The program sent something that can't be taken. The sentence is for whoever wrote or uses it. */
+export class NotTakenError extends Error {}
+
+type Fields = Readonly<Record<string, unknown>>;
+
+const fieldsOf = (value: unknown): Fields =>
+  (value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {});
+
+const textIn = (fields: Fields, ...names: readonly string[]): string | undefined => {
+  for (const name of names) {
+    const value = fields[name];
+    if (typeof value === 'string' && value.trim() !== '') return value;
+  }
+  return undefined;
+};
+
+/** What a model thought, which programs send back with its answers. It is not for the next one. */
+const THOUGHTS: ReadonlySet<string> = new Set(['thinking', 'redacted_thinking', 'reasoning', 'reasoning_content']);
+
+const notTaken = (kind: string): NotTakenError =>
+  new NotTakenError(`GoodVibes can't take a part of ${kind ? `the kind "${kind}"` : 'an unknown kind'} in a message. It takes text, pictures, sound and other files.`);
+
+function openAiPart(value: unknown): string | SentFile | undefined {
+  if (typeof value === 'string') return value;
+  const part = fieldsOf(value);
+  const kind = textIn(part, 'type') ?? '';
+  switch (kind) {
+    case 'image_url':
+    case 'input_image': {
+      const source = textIn(part, 'image_url') ?? textIn(fieldsOf(part['image_url']), 'url');
+      if (source !== undefined) return { kind: 'picture', source };
+      break;
+    }
+    case 'input_audio': {
+      const audio = fieldsOf(part['input_audio']);
+      const source = textIn(audio, 'data');
+      const format = textIn(audio, 'format');
+      if (source !== undefined) return { kind: 'sound', source, ...(format ? { mimeType: `audio/${format}` } : {}) };
+      break;
+    }
+    case 'file':
+    case 'input_file': {
+      const file = kind === 'file' ? fieldsOf(part['file']) : part;
+      const source = textIn(file, 'file_data', 'file_url');
+      if (source !== undefined) return { kind: 'file', source, name: textIn(file, 'filename') };
+      break;
+    }
+    default:
+      if (typeof part['text'] === 'string') return part['text'];
+      if (typeof part['refusal'] === 'string') return part['refusal'];
+      if (THOUGHTS.has(kind)) return undefined;
+      throw notTaken(kind);
+  }
+  if (textIn(part, 'file_id') ?? textIn(fieldsOf(part['file']), 'file_id')) {
+    throw new NotTakenError('A message names a file only by a "file_id". GoodVibes keeps no files under such names: send the content of the file, or an address it is at.');
+  }
+  throw new NotTakenError(`A part of the kind "${kind}" in a message has no content and no address.`);
+}
+
+/** The messages of a request to `/v1/chat/completions`. */
+export function openAiMessages(messages: readonly unknown[]): SentMessage[] {
+  return messages.map((value) => {
+    const message = fieldsOf(value);
+    const role = textIn(message, 'role') ?? 'user';
+    const { content } = message;
+    const parts = (Array.isArray(content) ? content : [content ?? '']).flatMap((part) => openAiPart(part) ?? []);
+    return { ...(messages.length === 1 && role === 'user' ? {} : { role }), parts };
+  });
+}
+
+function a2aPart(value: unknown): string | SentFile {
+  const part = fieldsOf(value);
+  if (typeof part['text'] === 'string') return part['text'];
+  if (part['data'] !== undefined) return JSON.stringify(part['data']);
+  // The first versions keep a file in a field of its own, the newer ones in the part itself.
+  const file = part['file'] === undefined ? part : fieldsOf(part['file']);
+  const source = textIn(file, 'bytes', 'uri', 'raw', 'url');
+  if (source === undefined) throw notTaken(textIn(part, 'kind', 'type') ?? '');
+  const mimeType = textIn(file, 'mimeType', 'mediaType');
+  return { kind: 'file', source, name: textIn(file, 'name', 'filename'), mimeType };
+}
+
+/** The message of an A2A task. */
+export function a2aMessage(value: unknown): SentMessage {
+  const message = fieldsOf(value);
+  if (typeof message['text'] === 'string') return { parts: [message['text']] };
+  return { parts: Array.isArray(message['parts']) ? message['parts'].map(a2aPart) : [] };
+}
+
+const ENDINGS: Readonly<Record<string, string>> = {
+  'image/jpeg': 'jpg',
+  'image/svg+xml': 'svg',
+  'image/x-icon': 'ico',
+  'audio/mpeg': 'mp3',
+  'audio/x-wav': 'wav',
+  'text/plain': 'txt',
+  'text/markdown': 'md',
+};
+
+const endingOf = (mimeType: string): string =>
+  ENDINGS[mimeType] ?? /^[a-z0-9]+$/.exec(mimeType.split('/')[1] ?? '')?.[0] ?? 'bin';
+
+/** The name of a file at the end of its address, if it has one there. */
+function nameAt(address: string): string | undefined {
+  const last = new URL(address).pathname.split('/').at(-1) ?? '';
+  try {
+    const name = decodeURIComponent(last);
+    return /[^/\\]\.[a-z0-9]{1,8}$/i.test(name) ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A name as it can stand in a message and in a folder. */
+const plainName = (name: string): string => name.replace(/[\p{Cc}/\\[\]]+/gu, '_').slice(-200);
+
+const plainType = (type = ''): string | undefined => /^[\w.+-]{1,100}\/[\w.+-]{1,100}$/.exec(type.trim().toLowerCase())?.[0];
+
+/** An address as it can stand in a sentence. */
+const shortened = (address: string): string => (address.length > 200 ? `${address.slice(0, 199)}…` : address);
+
+interface Content {
+  readonly mimeType: string;
+  readonly pieces: Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
+}
+
+const PIECE_CHARS = 4 * 1024 * 1024;
+
+/** The bytes of a text in Base64, a piece at a time. */
+function* fromBase64(text: string): Generator<Uint8Array> {
+  for (let at = 0; at < text.length; at += PIECE_CHARS) yield Buffer.from(text.slice(at, at + PIECE_CHARS), 'base64');
+}
+
+function contentOfBase64(text: string, mimeType: string): Content {
+  const plain = /\s/.test(text) ? text.replace(/\s+/g, '') : text;
+  if (plain === '' || /[^A-Za-z0-9+/_=-]/.test(plain)) throw new Error('Its content is not valid Base64.');
+  return { mimeType, pieces: fromBase64(plain) };
+}
+
+function contentOfDataAddress(address: string): Content {
+  const comma = address.indexOf(',');
+  if (comma === -1) throw new Error('Its "data:" address holds no content.');
+  const about = address.slice('data:'.length, comma);
+  const mimeType = about.split(';', 1)[0]!.trim().toLowerCase();
+  const data = address.slice(comma + 1);
+  if (!/;\s*base64\s*$/i.test(about)) return { mimeType: mimeType || 'text/plain', pieces: [Buffer.from(decodeURIComponent(data))] };
+  return contentOfBase64(data.includes('%') ? decodeURIComponent(data) : data, mimeType);
+}
+
+async function contentOf({ kind, source, mimeType = '' }: SentFile, stop: AbortSignal): Promise<Content> {
+  if (/^data:/i.test(source)) return contentOfDataAddress(source);
+  if (/^https?:\/\//i.test(source)) return fetchPublicFile(source, stop);
+  // Only a picture is always named by an address.
+  if (kind === 'picture' || /^[a-z][a-z0-9+.-]*:\/\//i.test(source)) throw new Error('It is neither an address on the internet nor the content itself.');
+  return contentOfBase64(source, mimeType);
+}
+
+interface ReadyFile extends LooseFile {
+  readonly name: string;
+  readonly mimeType: string;
+}
+
+async function readFile(dataDir: string, file: SentFile, number: number, stop: AbortSignal): Promise<ReadyFile> {
+  const isAtAddress = /^https?:\/\//i.test(file.source);
+  const place = file.name ?? (isAtAddress ? shortened(file.source) : `${file.kind} ${number}`);
+  try {
+    const { mimeType: named, pieces } = await contentOf(file, stop);
+    const said = plainType(named) ?? plainType(file.mimeType);
+    const loose = await writeLoose(dataDir, place, pieces);
+    const mimeType = loose.mediaType ?? said ?? 'application/octet-stream';
+    if (file.kind === 'picture' && loose.mediaType === undefined && mimeType !== 'image/svg+xml') {
+      await rm(loose.path, { force: true });
+      throw new Error(said ? `It is no picture that GoodVibes knows, but "${said}".` : 'It is no picture that GoodVibes knows.');
+    }
+    const name = file.name ?? (isAtAddress ? nameAt(file.source) : undefined) ?? `${file.kind}-${number}.${endingOf(mimeType)}`;
+    return { ...loose, name: plainName(name), mimeType };
+  } catch (err) {
+    if (stop.aborted) throw err;
+    throw new NotTakenError(`The ${file.kind} "${place}" can't be taken: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** What a program sent, ready to be given to a conversation. */
+export interface ReadyMessage {
+  /** The text, which names each file where it belongs when there is more than one message. */
+  readonly prompt: string;
+  readonly files: readonly ReadyFile[];
+}
+
+const isFile = (part: string | SentFile): part is SentFile => typeof part !== 'string';
+
+/** Gets the files and puts the text together. Ends with an error of its own when something can't be taken. */
+export async function readyMessage(dataDir: string, messages: readonly SentMessage[], stop: AbortSignal): Promise<ReadyMessage> {
+  const sent = messages.flatMap(({ parts }) => parts.filter(isFile));
+  const read = await Promise.allSettled(sent.map((file, i) => readFile(dataDir, file, i + 1, stop)));
+  const files = read.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
+  const failed = read.find((result) => result.status === 'rejected');
+  if (failed) {
+    await removeFiles(files);
+    throw failed.reason;
+  }
+  const names = new Map(sent.map((file, i) => [file, files[i]!.name]));
+  const isOne = messages.length === 1;
+  const lines = messages.flatMap(({ role, parts }) => {
+    const text = parts.flatMap((part) => (isFile(part) ? (isOne ? [] : [`[${names.get(part)}]`]) : [part])).join('\n').trim();
+    return text === '' ? [] : [role === undefined ? text : `[${role}] ${text}`];
+  });
+  return { prompt: lines.join('\n') || (files.length > 0 ? `Attached ${files.map(({ name }) => name).join(', ')}` : ''), files };
+}
+
+/** Gives the files to the conversation the message is for. */
+export async function attachFiles(dataDir: string, sessionId: string, files: readonly ReadyFile[]): Promise<readonly AttachmentRecord[]> {
+  const attachments = files.map(({ path, storedAs, name, mimeType }): AttachmentRecord => {
+    keepWholeFile(dataDir, sessionId, path, storedAs);
+    return { id: randomUUID(), name, mimeType, sizeBytes: 0, storedAs };
+  });
+  return await storedFiles(dataDir, sessionId, attachments, false) ?? [];
+}
+
+/** Removes the files that no conversation got. */
+export async function removeFiles(files: readonly ReadyFile[]): Promise<void> {
+  await Promise.all(files.map(({ path }) => rm(path, { force: true })));
+}

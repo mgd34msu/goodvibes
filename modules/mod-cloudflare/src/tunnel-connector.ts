@@ -21,7 +21,7 @@ import {
 import { redactLocalText } from '@goodvibes/redaction';
 import { cleanString } from './hostnames.ts';
 import type { CloudflareTunnelConnectorState, CloudflareTunnelConnectorStatus } from './types.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 const CONNECTED_LINE_RE = /Registered tunnel connection/i;
 const ERROR_LINE_RE = /\b(ERR|error|failed)\b/i;
@@ -897,7 +897,7 @@ export class CloudflareTunnelConnector {
           });
         }
       } else if (ERROR_LINE_RE.test(safeLine)) {
-        lastError = safeLine.slice(0, 300);
+        lastError = firstChars(safeLine, 300);
       }
     };
 
@@ -930,7 +930,7 @@ export class CloudflareTunnelConnector {
               if (line) processLine(line);
             }
             if (buffered.length > MAX_STDERR_LINE_CHARS) {
-              const prefix = buffered.slice(0, MAX_STDERR_LINE_CHARS).trim();
+              const prefix = firstChars(buffered, MAX_STDERR_LINE_CHARS).trim();
               buffered = '';
               discarding = true;
               if (prefix) processLine(prefix);

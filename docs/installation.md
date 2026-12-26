@@ -117,6 +117,10 @@ goodvibes service stop       # Stop the service
 goodvibes service uninstall  # Remove the user service
 ```
 
+Before it ends, GoodVibes stores everything and ends the commands, shells and servers it has started. One that still works then, like a database that writes what it has in memory, gets up to 90 seconds for it. One that does nothing for 5 seconds is ended by force. A program that hangs in the system, for example on a network folder that doesn't answer, can't be ended: it is left behind and does not keep the service from stopping or starting again. `stop`, `restart` and `refresh` say what they wait for when it takes longer than a moment. After a crash the same happens before systemd starts GoodVibes again.
+
+For this the systemd unit has the line `TimeoutStopSec=infinity`, and the lines `KillMode=process` and `ExecStopPost=`, which leave the ending to GoodVibes also after a crash. A unit that lacks them, from an earlier version or written by hand, gets them at the next start. If you have set `TimeoutStopSec=` or `KillMode=` yourself, yours stays, and with your own `KillMode=process` the programs GoodVibes has started go on without it.
+
 ---
 
 ## Building the WebUI & Desktop App
@@ -174,7 +178,7 @@ goodvibes doctor --strict
 
 ## Uninstalling
 
-Remove installed shims and binaries without touching your v3 or v4 user data:
+Stop GoodVibes and remove its commands, its programs and the background service, without touching your v3 or v4 user data:
 
 ```sh
 ./scripts/uninstall.sh

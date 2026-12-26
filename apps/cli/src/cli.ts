@@ -188,6 +188,5 @@ export {
 export {
   completeAtFileCandidates,
   expandAtFileMentions,
-  loadCliHistory,
-  saveCliHistory,
 } from './tui-helpers.ts';
+export { loadCliHistory, saveCliHistory } from './prompt-history.ts';

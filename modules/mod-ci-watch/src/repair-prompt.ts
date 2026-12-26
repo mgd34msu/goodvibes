@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { firstChars, lastChars } from '@goodvibes/contracts';
 
 export interface CiRepairBrief {
   readonly repo: string;
@@ -30,14 +31,13 @@ export function stripUntrustedLogControls(raw: string): string {
 }
 
 function sanitizeSingleLineText(raw: string, maxChars: number): string {
-  return stripUntrustedLogControls(raw.slice(0, maxChars * 4))
+  return firstChars(stripUntrustedLogControls(raw.slice(0, maxChars * 4))
     .replace(/[\r\n\u2028\u2029\t]+/g, ' ')
-    .trim()
-    .slice(0, maxChars);
+    .trim(), maxChars);
 }
 
 function sanitizeTrustedBlockText(raw: string): string {
-  return stripUntrustedLogControls(raw.slice(0, 16_384)).trim();
+  return stripUntrustedLogControls(firstChars(raw, 16_384)).trim();
 }
 
 function boundLogs(raw: string): string {
@@ -45,7 +45,7 @@ function boundLogs(raw: string): string {
   if (logs.length <= MAX_REPAIR_LOG_CHARS) return logs;
   const head = Math.floor(MAX_REPAIR_LOG_CHARS * 0.4);
   const tail = MAX_REPAIR_LOG_CHARS - head;
-  return `${logs.slice(0, head)}\n... [${logs.length - MAX_REPAIR_LOG_CHARS} chars omitted] ...\n${logs.slice(-tail)}`;
+  return `${firstChars(logs, head)}\n... [${logs.length - MAX_REPAIR_LOG_CHARS} chars omitted] ...\n${lastChars(logs, tail)}`;
 }
 
 /**

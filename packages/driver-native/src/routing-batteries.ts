@@ -1,3 +1,4 @@
+import { firstChars } from '@goodvibes/contracts';
 import { defineBattery, oneOf, STAKES_BANDS, yesNo, type JudgmentPort, type Outcome } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -192,7 +193,7 @@ const MAX_BATTERY_SUMMARY_CHARS = 4_000;
 const MAX_BATTERY_ERROR_BODY_CHARS = 4_000;
 
 function clipText(text: string, maxChars: number): string {
-  return text.length <= maxChars ? text : `${text.slice(0, maxChars)}…`;
+  return text.length <= maxChars ? text : `${firstChars(text, maxChars)}…`;
 }
 
 /**

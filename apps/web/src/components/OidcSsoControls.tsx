@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, KeyRound, RotateCcw, ShieldCheck, UserX } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { firstChars } from '@goodvibes/contracts';
 import { validateDaemonWsUrl } from '../lib/desktop-bridge.ts';
 import { useReadings } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -290,7 +291,7 @@ export function OidcAdminPanel(props: {
       opts?.onDone?.();
       if (opts?.refreshStatus) await readStatus();
       if (!hostGuard.isCurrent(req)) return;
-      setStatusJson(JSON.stringify(res, null, 2).slice(0, 3000));
+      setStatusJson(firstChars(JSON.stringify(res, null, 2), 3000));
       let warning: string | undefined;
       if (res && typeof res === 'object' && !Array.isArray(res) && 'warning' in res) {
         const rawWarning = (res as { readonly warning?: unknown }).warning;

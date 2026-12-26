@@ -1,5 +1,6 @@
 import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  firstChars,
   permissionModeToAutonomyLevel,
   type ApprovalScope,
   type AttachmentRecord,
@@ -31,6 +32,7 @@ import {
 } from '../commands.ts';
 import { sendMessage, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-outputs.ts';
+import { loadCliHistory } from '../prompt-history.ts';
 import {
   installSshToolOverrides,
   parseSshTarget,
@@ -50,7 +52,7 @@ import { sanitizeDisplayText, stripAllAnsi } from '../tui/ansi-sanitize.ts';
 import { runFullScreenTuiSession } from '../tui/session-loop.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
-import { attachedFilesNotice, expandAtFileMentions, loadCliHistory } from '../tui-helpers.ts';
+import { attachedFilesNotice, expandAtFileMentions } from '../tui-helpers.ts';
 import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
@@ -410,7 +412,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           if (curMode === 'plan') {
             throw new Error('SSH policy denied exec: Blocked in read-only plan mode');
           }
-          const approved = await confirmDirectSshExec(`Remote exec "${rawCmd.slice(0, 80)}" on ${sshTargetDestination}`);
+          const approved = await confirmDirectSshExec(`Remote exec "${firstChars(rawCmd, 80)}" on ${sshTargetDestination}`);
           if (!approved) {
             throw new Error('SSH policy denied exec: Owner declined remote SSH execution in ask mode');
           }
@@ -479,7 +481,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           return;
         }
       } else {
-        await cmd.run(rest, hooks.buildContext());
+        await cmd.run(rest, { ...hooks.buildContext(), commandView: hooks.commandView });
         return;
       }
     }

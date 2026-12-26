@@ -85,7 +85,8 @@ export interface RelayTunnelSocketPort {
 }
 
 export interface RelayTunnelStreamCallbacks {
-  readonly onOpen?: ((status: number, headers: Readonly<Record<string, string>>) => void) | undefined;
+  /** `hold` keeps the rest back at the service, or lets it go on. Missing where the service doesn't know that. */
+  readonly onOpen?: ((status: number, headers: Readonly<Record<string, string>>, hold?: (isHeld: boolean) => void) => void) | undefined;
   readonly onData?: ((chunk: Uint8Array) => void) | undefined;
   readonly onOverflow?: ((droppedChunks: number) => void) | undefined;
   readonly onClose?: ((error?: string) => void) | undefined;
@@ -111,6 +112,8 @@ export const DEFAULT_CLIENT_RECV_QUEUE_FRAMES = 256;
 export const DEFAULT_CLIENT_RECV_QUEUE_BYTES = DEFAULT_MAX_TUNNEL_MESSAGE_BYTES;
 const PRE_CHANNEL_RECV_QUEUE_FRAMES = 8;
 const PRE_CHANNEL_RECV_QUEUE_BYTES = 1024;
+/** Once so much of an answer waits for the one who reads it, the service keeps the rest back until half of that is read. */
+const HOLD_FROM_UNREAD_BYTES = 4 * 1024 * 1024;
 
 export interface RelayTunnelSessionOptions {
   readonly rendezvousId: string;
@@ -623,7 +626,8 @@ export class RelayTunnelSession {
       throw new Error(`${this.clientLabel} is not connected`);
     }
     const accept = Object.entries(headers).find(([k]) => k.toLowerCase() === 'accept')?.[1] ?? '';
-    const wantsStream = accept.toLowerCase().includes('text/event-stream') || path.startsWith('/api/events');
+    // A page of a dev server may be of any size, and stay open for as long as that one writes it.
+    const wantsStream = accept.toLowerCase().includes('text/event-stream') || path.startsWith('/api/events') || path.startsWith('/api/preview/http');
     const reqId = generateTunnelRequestId();
 
     if (!wantsStream) {
@@ -685,10 +689,21 @@ export class RelayTunnelSession {
         MIN_TUNNEL_FRAGMENT_CHARGE_BYTES,
         Math.max(1, Math.floor(this.maxBufferedStreamBytes / 16)),
       );
+      let hold: ((isHeld: boolean) => void) | undefined;
+      let isHeld = false;
+      /** What has arrived and waits for the reader. */
+      const unreadBytes = (): number => this.maxBufferedStreamBytes - (streamController?.desiredSize ?? this.maxBufferedStreamBytes);
+      const holdFrom = Math.min(HOLD_FROM_UNREAD_BYTES, this.maxBufferedStreamBytes / 4);
       const readable = new ReadableStream<Uint8Array>(
         {
           start(controller): void {
             streamController = controller;
+          },
+          // Called whenever something has been read
+          pull: (): void => {
+            if (!isHeld || streamClosed || unreadBytes() > holdFrom / 2) return;
+            isHeld = false;
+            hold?.(false);
           },
           cancel: (): void => {
             cleanupAbort();
@@ -727,6 +742,9 @@ export class RelayTunnelSession {
         } catch {
           /* ignore */
         }
+        if (!hold || isHeld || unreadBytes() < holdFrom) return;
+        isHeld = true;
+        hold(true);
       };
 
       let isEventStream = true;
@@ -737,8 +755,9 @@ export class RelayTunnelSession {
         headers,
         ...(body ? { body } : {}),
         stream: {
-          onOpen: (status, respHeaders) => {
+          onOpen: (status, respHeaders, holdAnswer) => {
             if (opened) return;
+            hold = holdAnswer;
             const nullBody = isNullBodyHttpStatus(status);
             let response: Response;
             try {
@@ -1088,7 +1107,11 @@ export class RelayTunnelSession {
     if (inner.kind === 'stream-open') {
       pending.streamStatus = inner.status;
       pending.streamHeaders = inner.headers;
-      try { pending.stream?.onOpen?.(inner.status, inner.headers); } catch { /* observer error */ }
+      const { id } = inner;
+      const hold = (isHeld: boolean): void => {
+        if (this.pendingRequests.get(id) === pending) void this.sendTunnelMessage(id, { kind: 'stream-hold', id, isHeld }).catch(() => {});
+      };
+      try { pending.stream?.onOpen?.(inner.status, inner.headers, inner.canHold ? hold : undefined); } catch { /* observer error */ }
       return;
     }
     if (inner.kind === 'stream-data') {

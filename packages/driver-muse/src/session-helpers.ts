@@ -1,3 +1,4 @@
+import { firstChars } from '@goodvibes/contracts';
 import {
   sanitizeMcpServers,
   type DriverMcpServerSpec,
@@ -8,7 +9,7 @@ const MAX_MUSE_ERROR_CHARS = 512;
 
 export function sanitizeMuseErrorText(raw: unknown): string {
   const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
-  return str.length <= MAX_MUSE_ERROR_CHARS ? str : `${str.slice(0, MAX_MUSE_ERROR_CHARS - 3)}...`;
+  return str.length <= MAX_MUSE_ERROR_CHARS ? str : `${firstChars(str, MAX_MUSE_ERROR_CHARS - 3)}...`;
 }
 
 export function getEnvCaseInsensitive(

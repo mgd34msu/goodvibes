@@ -135,7 +135,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
       'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send', 'email.thread.get',
       'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.drafts.gone', 'email.attachments.list',
       'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
-      'email.accounts.sync', 'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
+      'email.accounts.sync', 'email.expectations.add', 'email.expectations.list', 'email.expectations.remove', 'email.diagnoseRefusal', 'email.styleProfile',
     ],
   },
   'mod-calendar': {
@@ -279,7 +279,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.4.0',
     kind: 'tool-pack',
     description: 'Registry and contained command runner for remote SSH hosts with strict option-injection protection',
-    capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec'],
+    capabilities: ['ssh.hosts.upsert', 'ssh.hosts.list', 'ssh.hosts.delete', 'ssh.exec', 'ssh.runs', 'ssh.output', 'ssh.stop', 'ssh.forget'],
   },
   'mod-peer-links': {
     id: 'mod-peer-links',

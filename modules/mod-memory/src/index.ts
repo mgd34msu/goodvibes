@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type RpcCall, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule, type RpcCall, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_MEMORY_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
@@ -565,14 +565,14 @@ export class MemoryStore {
     const id = (input.id?.trim() || `mem_${randomUUID().slice(0, 10)}`).slice(0, 128);
     const scope = input.scope ?? 'global';
     const safeScopeId = input.scopeId?.trim().slice(0, 256) || undefined;
-    const safeTitle = input.title.trim().slice(0, MAX_MEMORY_TITLE_CHARS);
-    const safeContent = input.content.trim().slice(0, MAX_MEMORY_CONTENT_CHARS);
+    const safeTitle = firstChars(input.title.trim(), MAX_MEMORY_TITLE_CHARS);
+    const safeContent = firstChars(input.content.trim(), MAX_MEMORY_CONTENT_CHARS);
     if (!safeTitle || !safeContent) {
       throw new Error('Memory title and content cannot be empty');
     }
     const tags = [...new Set(
       (input.tags ?? [])
-        .map((t) => t.trim().slice(0, MAX_MEMORY_TAG_CHARS).toLowerCase())
+        .map((t) => firstChars(t.trim(), MAX_MEMORY_TAG_CHARS).toLowerCase())
         .filter(Boolean),
     )].slice(0, MAX_MEMORY_TAGS);
     const cls: MemoryClass = input.cls ?? 'fact';
@@ -587,13 +587,13 @@ export class MemoryStore {
       ? Math.floor(input.validUntil)
       : null;
     const reviewState: MemoryReviewState = input.reviewState ?? 'fresh';
-    const staleReason = input.staleReason ? input.staleReason.trim().slice(0, 512) : undefined;
+    const staleReason = input.staleReason ? firstChars(input.staleReason.trim(), 512) : undefined;
     const provenance = [...new Set(
       (input.provenance ?? [])
-        .map((p) => p.trim().slice(0, MAX_MEMORY_PROVENANCE_CHARS))
+        .map((p) => firstChars(p.trim(), MAX_MEMORY_PROVENANCE_CHARS))
         .filter(Boolean),
     )].slice(0, MAX_MEMORY_PROVENANCE);
-    const writtenBy = input.writtenBy ? input.writtenBy.trim().slice(0, 128) : undefined;
+    const writtenBy = input.writtenBy ? firstChars(input.writtenBy.trim(), 128) : undefined;
     const revision = computeContentRevision(safeTitle, safeContent, tags);
     const updatedAt = Date.now();
     const lamportRev = scope === 'session' ? 0 : nextMemoryLamportRev(this.db);
@@ -1207,7 +1207,7 @@ export class MemoryStore {
           trimmed,
           hits.slice(0, 10).map((h) => ({
             id: h.record.id,
-            content: `${h.record.title}: ${h.record.content.slice(0, 400)}`,
+            content: `${h.record.title}: ${firstChars(h.record.content, 400)}`,
           })),
           { site: 'mod-memory.hybrid-search', signal: controller.signal },
         );
@@ -1435,7 +1435,7 @@ export class MemoryStore {
           {
             record: {
               title: rec.title,
-              content: rec.content.slice(0, 300),
+              content: firstChars(rec.content, 300),
               reviewState: rec.reviewState,
               confidence: rec.confidence,
             },
@@ -2427,7 +2427,7 @@ export function createMemoryModule(
           tags: z.array(z.string().max(MAX_MEMORY_TAG_CHARS)).max(MAX_MEMORY_TAGS).optional(),
           cls: z.enum(['preference', 'fact', 'procedure', 'project', 'decision', 'constraint', 'incident']).optional(),
         }),
-        activityLabel: (i) => `Saving memory "${String((i as { title?: unknown })?.title ?? '').slice(0, 120)}"`,
+        activityLabel: (i) => `Saving memory "${firstChars(String((i as { title?: unknown })?.title ?? ''), 120)}"`,
         execute: async (input, toolCtx) => {
           const activeStore = assertActive();
           const parsed = input as {
@@ -2531,7 +2531,7 @@ export function createMemoryModule(
         }).refine((i) => i.query !== undefined || i.id, 'Give a query, or the id of a memory'),
         activityLabel: (i) => ((i as { id?: unknown })?.id
           ? 'Reading a memory'
-          : `Searching memories for "${String((i as { query?: unknown })?.query ?? '').slice(0, 120)}"`),
+          : `Searching memories for "${firstChars(String((i as { query?: unknown })?.query ?? ''), 120)}"`),
         execute: async (input, toolCtx) => {
           const activeStore = assertActive();
           const parsed = input as { query?: string; limit?: number; offset?: number; id?: string };

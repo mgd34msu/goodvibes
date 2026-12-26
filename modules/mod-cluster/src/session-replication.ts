@@ -1,5 +1,6 @@
 import {
   autonomyLevelToPermissionMode,
+  firstChars,
   type AutonomyLevel,
   type DriverId,
   type PermissionMode,
@@ -324,7 +325,7 @@ export function mergeTaintLedgerMonotonic(
     if (!trimmed) return;
     let text = trimmed;
     if (text.length > MAX_REPLICATED_TAINT_CHARS) {
-      text = text.slice(0, MAX_REPLICATED_TAINT_CHARS);
+      text = firstChars(text, MAX_REPLICATED_TAINT_CHARS);
       incomplete = true;
     }
     const dedupKey = src.id.trim() || `${src.surface}\0${src.origin}\0${text.slice(0, 128)}`;

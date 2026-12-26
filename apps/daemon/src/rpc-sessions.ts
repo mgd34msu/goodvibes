@@ -11,6 +11,7 @@ import {
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   foldedSearchTerms,
+  firstChars,
   foldSearchText,
   HandoffSecurityStateSchema,
   PDF_QUESTION,
@@ -103,7 +104,7 @@ import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-
 import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
-import { peerOutboundTokenCandidateKeys, peerOutboundTokenSecretKey } from './opt-in-catalog.ts';
+import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
 import { programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
@@ -1516,6 +1517,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           safetyCheckpoints: multiRes.safetyCheckpoints,
           leftAlone: multiRes.leftAlone,
           notRemoved: multiRes.notRemoved,
+          unreadable: multiRes.unreadable,
         };
       } else {
         const result = await restoreHiddenCheckpoint({
@@ -1616,7 +1618,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     inputSchema: z.object({
       sessionId: z.string().min(1),
       maxChars: z.number().int().min(200).max(500_000).optional(),
-      focus: z.string().max(4000).optional(),
+      focus: z.string().optional(),
     }),
     handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -1795,7 +1797,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             tokensAfterEstimate: compactedTokens,
             before: sourceMsgs,
             lineage: {
-              originalTask: sourceMsgs.find((m) => m.role === 'user')?.content.slice(0, 200) ?? null,
+              originalTask: sourceMsgs.filter((m) => m.role === 'user').slice(0, 1).map((m) => firstChars(m.content, 200))[0] ?? null,
               entries: [],
             },
           });
@@ -1891,7 +1893,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       targetMessageId: z.string().min(1).optional(),
       targetIndex: z.number().int().min(0).optional(),
       replacementContent: z.string().optional(),
-      reason: z.string().max(400).optional(),
+      reason: z.string().optional(),
     }),
     handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
@@ -2084,7 +2086,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           }
           if (!resolvedToken) {
             throw new Error(
-              `No stored outbound credential found in vault for peer link "${matchedLink.id}". Store it via secrets.set ("${peerOutboundTokenSecretKey(matchedLink.id)}") or peers.setOutboundToken, or provide bearerToken explicitly.`,
+              `No token for "${matchedLink.label}" is stored here. Give the one that computer made for this one.`,
             );
           }
         }
@@ -2157,7 +2159,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           });
           gitDiff = {
             diffStat: redactExportText(d.diffStat, handoffExportCtx),
-            unifiedDiff: redactExportText(d.unifiedDiff.slice(0, 64 * 1024), handoffExportCtx),
+            unifiedDiff: redactExportText(firstChars(d.unifiedDiff, 64 * 1024), handoffExportCtx),
             changedFiles: d.changedFiles,
           };
         } catch {
@@ -2356,7 +2358,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           p.gitDiff && p.gitDiff.changedFiles.length > 0 ? `Changed files: ${p.gitDiff.changedFiles.join(', ')}` : '',
           p.gitDiff && p.gitDiff.diffStat.trim() ? `Diff stat:\n${p.gitDiff.diffStat.trim()}` : '',
           p.gitDiff && p.gitDiff.unifiedDiff.trim()
-            ? `Unified diff:\n\`\`\`diff\n${p.gitDiff.unifiedDiff.slice(0, 32 * 1024)}\n\`\`\``
+            ? `Unified diff:\n\`\`\`diff\n${firstChars(p.gitDiff.unifiedDiff, 32 * 1024)}\n\`\`\``
             : '',
         ].filter(Boolean).join('\n');
         batch.push({
@@ -2527,8 +2529,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               status: restoredStatus,
               label: m.toolName || `Tool result (${callId})`,
               ...(storeAsError
-                ? { error: m.content.slice(0, 2000) }
-                : { detail: m.content.slice(0, 2000) }),
+                ? { error: firstChars(m.content, 2000) }
+                : { detail: firstChars(m.content, 2000) }),
               startedAt: ts,
               finishedAt: ts,
             }],
@@ -2542,7 +2544,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const toolsList: ToolActivitySummary[] | undefined = m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0
           ? m.toolCalls.map((tc) => {
               const out = toolResultsByCallId.get(tc.id);
-              const text = out?.content.slice(0, 2000);
+              const text = out ? firstChars(out.content, 2000) : undefined;
               const restoredStatus = resolveRestoredToolStatus(tc.id, Boolean(out?.isError), text);
               const storeAsError = restoredStatus === 'error' || restoredStatus === 'cancelled';
               return {

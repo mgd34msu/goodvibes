@@ -371,7 +371,8 @@ describe('Subcommand Safety, Journal Validation & Plugin RPC Parity (M9, M12, M1
       out: (s) => { setupOut += s; },
       errOut: () => {},
     });
-    expect(setupOut).toContain('--stdin');
+    // A key on the command line would stay in the shell's history.
+    expect(setupOut).toMatch(/goodvibes auth set OPENAI_API_KEY(?! <)/);
     expect(setupOut).not.toContain('<key>');
 
     let authWarn = '';

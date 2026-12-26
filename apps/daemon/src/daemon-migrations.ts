@@ -888,6 +888,15 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: DAEMON_ONE_OWNER_V3_CHECKSUM_SOURCE,
     up: makeEverythingTheOwners,
   },
+  {
+    version: 16,
+    name: 'daemon_channel_texts_tried_v16',
+    checksumSource: 'A text to a chat keeps since when its beginning may have arrived, and whether it tells of a missing message.',
+    up(db) {
+      db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN tried_at INTEGER');
+      db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN is_notice INTEGER NOT NULL DEFAULT 0');
+    },
+  },
 ];
 
 export function runDaemonMigrations(sink: EventSink): SchemaMigrationResult {

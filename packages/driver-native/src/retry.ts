@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomInt } from 'node:crypto';
 import { redactKnownValues } from '@goodvibes/redaction';
 import { NoAnswerError } from '@goodvibes/sandbox';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Structured provider failure classification, Retry-After + jitter retry policy,
@@ -482,7 +482,7 @@ export class ProviderHealthTracker {
   }
 
   private sanitizeReason(raw: string): string {
-    return redactKnownValues(raw, this.secretValuesProvider?.() ?? []).slice(0, 400);
+    return firstChars(redactKnownValues(raw, this.secretValuesProvider?.() ?? []), 400);
   }
 
   private notifyWaiters(): void {

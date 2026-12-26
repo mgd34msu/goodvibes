@@ -547,7 +547,7 @@ describe('intake dispatch claims', () => {
 
   test('#3: `--accessible` inline modal picker consumes selection lines exclusively without leaking to outer readline / turn.send, handles EOF cleanly, and runs openInlineWorkspaceSummary("model") paused via invokePicker', async () => {
     // (A) Live `--accessible` inline session using the REAL `runInteractivePicker` (NO `pickerImpl` override):
-    //     `/menu` -> `"1"` (Model Workspace -> `openInlineWorkspaceSummary('model')`) -> `"1"` (first model) -> real prompt -> `/menu` + EOF
+    //     `/menu` -> `"1"` (Models ->`openInlineWorkspaceSummary('model')`) -> `"1"` (first model) -> real prompt -> `/menu` + EOF
     {
       const dataDir = makeTmpDir('gv-r10-acc-data-');
       const wsDir = makeTmpDir('gv-r10-acc-ws-');
@@ -561,16 +561,16 @@ describe('intake dispatch claims', () => {
         if (stage === 0 && stdoutBuf.includes('gv> ')) {
           stage = 1;
           queueMicrotask(() => { stdin.write('/menu\n'); });
-        } else if (stage === 1 && stdoutBuf.includes('GoodVibes Command Palette & Modals') && stdoutBuf.includes('Enter number or filter text (blank to cancel): ')) {
+        } else if (stage === 1 && stdoutBuf.includes('Command Palette') && stdoutBuf.includes('Enter number or filter text (blank to cancel): ')) {
           stage = 2;
           // Schedule via microtask so `readAccessibleLine()` has already installed `pendingAccessibleLineResolver`
-          // Select item 1 (`Model Workspace`) -> calls `openInlineWorkspaceSummary('model')`
+          // Select item 1 (`Models`) -> calls `openInlineWorkspaceSummary('model')`
           queueMicrotask(() => { stdin.write('1\n'); });
-        } else if (stage === 2 && stdoutBuf.includes('Model Workspace\n') && stdoutBuf.split('Enter number or filter text (blank to cancel): ').length >= 3) {
+        } else if (stage === 2 && stdoutBuf.includes('Models\n') && stdoutBuf.split('Enter number or filter text (blank to cancel): ').length >= 3) {
           stage = 3;
-          // Select item 1 in Model Workspace while picker is actively waiting on `pendingAccessibleLineResolver`
+          // Select its item 1 while picker is actively waiting on `pendingAccessibleLineResolver`
           queueMicrotask(() => { stdin.write('1\n'); });
-        } else if (stage === 3 && stdoutBuf.includes('Session model set to "')) {
+        } else if (stage === 3 && stdoutBuf.includes('" answers from now on.')) {
           stage = 4;
           // Send a real prompt afterwards to prove outer `rl` still works and only this prompt hits `turn.send`
           queueMicrotask(() => { stdin.write('after-picker prompt\n'); });
@@ -596,9 +596,7 @@ describe('intake dispatch claims', () => {
 
       expect(code).toBe(0);
       expect(stage).toBe(6);
-      expect(stdoutBuf).toContain('GoodVibes Command Palette & Modals');
-      expect(stdoutBuf).toContain('Model Workspace');
-      expect(stdoutBuf).toContain('Session model set to "');
+      expect(stdoutBuf).toContain('" answers from now on.');
       // Zero ANSI escape sequences in `--accessible` output
       expect(stdoutBuf).not.toContain('\x1b[');
       // Selection lines ("1") NEVER leaked to `turn.send`; only the genuine prompt was dispatched!
@@ -632,7 +630,7 @@ describe('intake dispatch claims', () => {
       });
 
       expect(code).toBe(0);
-      expect(stdoutBuf).toContain('Session model set to "');
+      expect(stdoutBuf).toContain('" answers from now on.');
       expect(sentPrompts).toEqual([]);
     }
 
@@ -656,7 +654,7 @@ describe('intake dispatch claims', () => {
           if (!started && stdoutBuf.includes('gv> ')) {
             started = true;
             stdin.write('/menu\n');
-          } else if (stdoutBuf.includes('Session model set to "')) {
+          } else if (stdoutBuf.includes('" answers from now on.')) {
             stdin.end();
           }
         },
@@ -667,10 +665,10 @@ describe('intake dispatch claims', () => {
             hasReadLine: typeof opts.readLine === 'function',
             hasStdin: opts.stdin === stdin,
           });
-          if (opts.title === 'GoodVibes Command Palette & Modals') {
+          if (opts.title === 'Command Palette') {
             return opts.items.find((item) => item.id === '__modal:model') ?? null;
           }
-          if (opts.title === 'Model Workspace') {
+          if (opts.title === 'Models') {
             return opts.items[0] ?? null;
           }
           return null;
@@ -680,10 +678,10 @@ describe('intake dispatch claims', () => {
 
       expect(code).toBe(0);
       expect(pickerCalls).toEqual([
-        { title: 'GoodVibes Command Palette & Modals', hasReadLine: true, hasStdin: true },
-        { title: 'Model Workspace', hasReadLine: true, hasStdin: true },
+        { title: 'Command Palette', hasReadLine: true, hasStdin: true },
+        { title: 'Models', hasReadLine: true, hasStdin: true },
       ]);
-      expect(stdoutBuf).toContain('Session model set to "');
+      expect(stdoutBuf).toContain('" answers from now on.');
       expect(sentPrompts).toEqual([]);
     }
   });

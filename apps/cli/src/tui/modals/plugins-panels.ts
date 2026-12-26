@@ -159,20 +159,20 @@ export function buildPluginsManagerModal(input: {
   const hints: KitHint[] = input.confirmAction
     ? trustChoice
       ? [['↑↓', 'choose'], ['⏎', 'set'], ['esc', 'cancel']]
-      : [['y/⏎', 'confirm'], ['n/esc', 'cancel']]
+      : [['y/⏎', 'stop'], ['n/esc', 'keep']]
     : [
         ['↑↓', 'move'],
         ['⏎', 'log'],
         ['ctrl+t', 'trust'],
-        ['ctrl+d', 'unload'],
-        ['ctrl+r', 'reload'],
-        ['ctrl+p', 'panels'],
+        ['ctrl+d', 'stop'],
+        ['ctrl+r', 'load again'],
+        ['ctrl+p', 'pages'],
         ['esc', 'close'],
       ];
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Plugins',
-    sub: `${activeCount}/${input.plugins.length} active · ${input.bundles.length} bundle${input.bundles.length === 1 ? '' : 's'}`,
+    sub: `${activeCount} of ${input.plugins.length} running · ${input.bundles.length} bundle${input.bundles.length === 1 ? '' : 's'}`,
     hints,
     height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
@@ -181,15 +181,15 @@ export function buildPluginsManagerModal(input: {
   });
 
   const safeQuery = sanitizeDisplayText(input.query);
-  searchRow(frame, frame.top, safeQuery, 'Filter plugins or bundles by id, tier, or state', `${filtered.length} items`);
+  searchRow(frame, frame.top, safeQuery, 'Search the plugins', `${filtered.length} found`);
 
   const bodyTop = frame.top + 2;
   const rows: KitRow[] = [];
   if (filtered.length === 0) {
     rows.push({
       label: input.plugins.length === 0 && input.bundles.length === 0
-        ? 'No plugins or bundles installed. Run `goodvibes plugin init` to create one.'
-        : 'No matching plugins or bundles.',
+        ? 'There are no plugins yet. `goodvibes plugin init` makes one.'
+        : 'No plugin like that.',
       muted: true,
     });
   } else {
@@ -198,7 +198,7 @@ export function buildPluginsManagerModal(input: {
     filtered.forEach((item, idx) => {
       if (item.entryKind === 'plugin') {
         if (!addedPluginsHeader) {
-          rows.push({ header: 'runtime plugins' });
+          rows.push({ header: 'plugins' });
           addedPluginsHeader = true;
         }
         const p = item.plugin;
@@ -261,7 +261,7 @@ export function buildPluginsManagerModal(input: {
       lines.push({ text: '' });
     } else if (input.confirmAction) {
       const targetId = sanitizeDisplayText(input.confirmAction.pluginId);
-      lines.push({ text: `Confirm unload plugin "${targetId}"? (y/Enter to unload, n/Esc to cancel)`, style: { fg: tokens.warning, bold: true } });
+      lines.push({ text: `Stop the plugin "${targetId}"? (y/⏎ stop · n/esc keep)`, style: { fg: tokens.warning, bold: true } });
       lines.push({ text: '' });
     } else if (input.statusNotice) {
       lines.push(noticeLine(input.statusNotice, tokens), { text: '' });
@@ -275,7 +275,7 @@ export function buildPluginsManagerModal(input: {
       const safeTier = sanitizeDisplayText(pl.trustTier);
       lines.push({ text: safeName, style: { fg: tokens.text, bold: true } });
       lines.push({
-        text: `${safeId}${pl.version ? `@${sanitizeDisplayText(pl.version)}` : ''} · tier: ${safeTier}`,
+        text: `${safeId}${pl.version ? `@${sanitizeDisplayText(pl.version)}` : ''} · ${safeTier}`,
         style: { fg: trustTierColor(safeTier, tokens) },
       });
       lines.push({ text: `State: ${safeState}`, style: { fg: pluginStatusGlyph(safeState, tokens).fg } });
@@ -284,43 +284,42 @@ export function buildPluginsManagerModal(input: {
       }
       lines.push({ text: '' });
       const counts = [
-        typeof pl.toolCount === 'number' ? `tools:${pl.toolCount}` : '',
-        typeof pl.commandCount === 'number' ? `cmds:${pl.commandCount}` : '',
-        typeof pl.panelCount === 'number' ? `panels:${pl.panelCount}` : '',
-        typeof pl.hookCount === 'number' ? `hooks:${pl.hookCount}` : '',
-        typeof pl.providerCount === 'number' ? `providers:${pl.providerCount}` : '',
-        typeof pl.channelCount === 'number' ? `channels:${pl.channelCount}` : '',
+        pl.toolCount ? `tools (${pl.toolCount})` : '',
+        pl.commandCount ? `commands (${pl.commandCount})` : '',
+        pl.panelCount ? `pages (${pl.panelCount})` : '',
+        pl.hookCount ? `hooks (${pl.hookCount})` : '',
+        pl.providerCount ? `providers (${pl.providerCount})` : '',
+        pl.channelCount ? `channels (${pl.channelCount})` : '',
       ].filter(Boolean);
       if (counts.length > 0) {
-        lines.push({ text: `Surfaces: ${counts.join(' · ')}`, style: { fg: tokens.textMuted } });
+        lines.push({ text: `It adds: ${counts.join(', ')}`, style: { fg: tokens.textMuted } });
       }
       if (pl.capabilities && pl.capabilities.length > 0) {
         lines.push({
-          text: `Caps: ${pl.capabilities.map((c) => sanitizeDisplayText(c)).join(', ')}`,
+          text: `It asks for: ${pl.capabilities.map((c) => sanitizeDisplayText(c)).join(', ')}`,
           style: { fg: tokens.textFaint },
         });
       }
       lines.push({ text: '' });
-      lines.push({ text: 'Actions: Enter log · Ctrl+T trust · Ctrl+D unload · Ctrl+R reload · Ctrl+P panels', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Enter: log · Ctrl+T: trust · Ctrl+D: stop · Ctrl+R: load all again · Ctrl+P: pages of plugins', style: { fg: tokens.textFaint } });
     } else if (focused?.entryKind === 'bundle') {
       const b = focused.bundle;
       const safeId = sanitizeDisplayText(b.id);
       const safeKind = sanitizeDisplayText(b.kind);
       const safeTier = sanitizeDisplayText(b.trustTier);
       lines.push({ text: `${safeId}@${sanitizeDisplayText(b.version)}`, style: { fg: tokens.text, bold: true } });
-      lines.push({ text: `Kind: ${safeKind} · Tier: ${safeTier}`, style: { fg: trustTierColor(safeTier, tokens) } });
+      lines.push({ text: `${safeKind} · ${safeTier}`, style: { fg: trustTierColor(safeTier, tokens) } });
       if (b.quarantined) {
-        lines.push({ text: 'Quarantined: it runs once it is limited or trusted.', style: { fg: tokens.warning } });
+        lines.push({ text: 'It runs once its trust is limited or trusted.', style: { fg: tokens.warning } });
       }
       if (b.description) {
         lines.push({ text: '' });
         lines.push({ text: sanitizeDisplayText(b.description), style: { fg: tokens.textMuted } });
       }
       lines.push({ text: '' });
-      lines.push({ text: 'Actions: Enter log · Ctrl+T trust · Ctrl+R reload', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Enter: log · Ctrl+T: trust · Ctrl+R: load all again', style: { fg: tokens.textFaint } });
     } else {
-      lines.push({ text: 'Sandboxed QuickJS-WASM plugins & capability bundles.', style: { fg: tokens.textMuted } });
-      lines.push({ text: 'Press Ctrl+R to reload, or Ctrl+P to open Plugin Panels.', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'A plugin adds tools, commands or pages to GoodVibes. It runs shut off from your files and the network until you trust it.', style: { fg: tokens.textMuted } });
     }
     const next = insetLines(frame.canvas, p, p.l, linesTop, lines);
     if (input.log) drawLogEnd(frame.canvas, p, next + 1, input.log);
@@ -329,7 +328,7 @@ export function buildPluginsManagerModal(input: {
     const innerW = Math.max(1, frame.r - frame.l + 1);
     const banner = input.confirmAction
       ? {
-          text: `Confirm unload "${sanitizeDisplayText(input.confirmAction.pluginId)}"? [y/n]`,
+          text: `Stop "${sanitizeDisplayText(input.confirmAction.pluginId)}"? y/n`,
           style: { fg: tokens.warning, bold: true },
         }
       : input.statusNotice
@@ -427,17 +426,17 @@ function buildRenderedPanelContentLines(input: {
   const lines: InsetLine[] = [];
 
   if (loading && !rendered) {
-    lines.push({ text: 'Rendering plugin panel…', style: { fg: tokens.textMuted } });
+    lines.push({ text: 'Loading…', style: { fg: tokens.textMuted } });
     return lines;
   }
   if (error) {
-    for (const seg of wrapSanitizedText(`Error: ${error}`, w)) {
+    for (const seg of wrapSanitizedText(`The page could not be loaded: ${error}`, w)) {
       lines.push({ text: seg, style: { fg: tokens.error, bold: true } });
     }
     return lines;
   }
   if (!rendered) {
-    lines.push({ text: 'Select a panel on the left to inspect its live content.', style: { fg: tokens.textMuted } });
+    lines.push({ text: 'Choose a page on the left.', style: { fg: tokens.textMuted } });
     return lines;
   }
 
@@ -669,7 +668,7 @@ function buildRenderedPanelContentLines(input: {
       }
     }
   } else if (!renderedAnyWidget) {
-    lines.push({ text: '(empty panel)', style: { fg: tokens.textFaint } });
+    lines.push({ text: 'This page is empty.', style: { fg: tokens.textFaint } });
   }
 
   return lines;
@@ -702,17 +701,17 @@ export function buildPanelsModal(input: {
   const hints: KitHint[] = formEditing
     ? [['⏎', 'done'], ['esc', 'cancel edit']]
     : [
-        ['↑↓', 'panel'],
-        ['tab', 'action/field'],
-        ['⏎', 'run'],
+        ['↑↓', 'page'],
+        ['tab', 'button or field'],
+        ['⏎', 'press'],
         ['pgup/dn', 'scroll'],
         ['ctrl+r', 'refresh'],
         ['esc', 'close'],
       ];
 
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Plugin Panels',
-    sub: `${input.panels.length} panel${input.panels.length === 1 ? '' : 's'}`,
+    title: 'Pages of Plugins',
+    sub: `${input.panels.length} page${input.panels.length === 1 ? '' : 's'}`,
     hints,
     height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
@@ -725,7 +724,7 @@ export function buildPanelsModal(input: {
   const twoCol = !frame.canvas.compact && innerW >= 72;
 
   const panelRows: KitRow[] = input.panels.length === 0
-    ? [{ label: 'No plugin panels registered.', muted: true }]
+    ? [{ label: 'No plugin has a page.', muted: true }]
     : input.panels.map((panel, idx) => ({
         mark: panel.hasActions ? '⚡' : '◈',
         markFg: panel.hasActions ? tokens.brand : tokens.info,
@@ -733,6 +732,7 @@ export function buildPanelsModal(input: {
         desc: sanitizeDisplayText(panel.pluginId),
         selected: idx === clampedPanelIdx,
         hitId: `panel:${idx}`,
+        of: `${panel.pluginId} ${panel.id}`,
       }));
 
   if (twoCol) {
@@ -783,7 +783,7 @@ export function buildPanelsModal(input: {
       curTop += 1;
     }
     const allLines = input.panels.length === 0
-      ? [{ text: 'No plugin panels registered.', style: { fg: tokens.textMuted } }]
+      ? [{ text: 'No plugin has a page.', style: { fg: tokens.textMuted } }]
       : buildRenderedPanelContentLines({
           rendered: input.renderedPanel,
           loading: input.loading,

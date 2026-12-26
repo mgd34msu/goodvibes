@@ -1,5 +1,5 @@
-/** The chats in the list of sessions whose messages hold the typed words. They come page by page, while the list is scrolled. */
-import { foundText, searchChats, searchProblem } from '@goodvibes/client-runtime';
+/** The list of sessions. Those whose messages hold the typed words come page by page, while the list is scrolled. */
+import { foundText, searchChats, searchProblem, type ClientRuntimeState } from '@goodvibes/client-runtime';
 import { unrefTimer, type FoundChat } from '@goodvibes/contracts';
 import { filterSessionModalEntries, type SessionModalEntry } from './modals.ts';
 import { failure } from './modals/notice.ts';
@@ -21,6 +21,31 @@ export interface FoundInMessages {
   isReading: boolean;
   problem?: string | undefined;
   readonly ending: AbortController;
+}
+
+type Known = Pick<ClientRuntimeState, 'sessions' | 'loadedSessions' | 'olderMessagesBySession' | 'messagesBySession'>;
+
+export const sessionEntries = ({ sessions, loadedSessions, olderMessagesBySession, messagesBySession }: Known): SessionModalEntry[] =>
+  sessions.map((s) => ({
+    id: s.id,
+    title: s.title,
+    driverId: s.driverId,
+    model: s.model,
+    status: s.status,
+    branchName: s.branchName,
+    // Known once it was loaded
+    messageCount: loadedSessions?.[s.id] ? (olderMessagesBySession?.[s.id] ?? 0) + (messagesBySession[s.id] ?? []).length : undefined,
+    updatedAt: s.updatedAt,
+  }));
+
+/** Shows in the open list what was made, renamed, moved up or deleted since. The selection stays on its session. */
+export function followSessions({ activeWorkspaceModal: wm }: Pick<TuiSessionState, 'activeWorkspaceModal'>, now: Known, before: Known): void {
+  if (wm?.kind !== 'sessions' || now.sessions === before.sessions) return;
+  const selected = shownSessions(wm)[wm.selectedIndex]?.id;
+  wm.sessions = sessionEntries(now);
+  const shown = shownSessions(wm);
+  const at = shown.findIndex(({ id }) => id === selected);
+  wm.selectedIndex = at >= 0 ? at : Math.max(0, Math.min(wm.selectedIndex, shown.length - 1));
 }
 
 /** The sessions whose title, model or branch fits, and behind them the ones whose messages do. */

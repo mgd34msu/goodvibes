@@ -1,6 +1,6 @@
 /** Runs a command typed with `!` until it ends or is stopped, and shows what it writes as it comes. */
 import { join } from 'node:path';
-import { formatElapsed } from '@goodvibes/client-runtime';
+import { formatElapsed, linesAsDrawn } from '@goodvibes/client-runtime';
 import { JoinedOutput, newLinesIn, sessionFolder } from '@goodvibes/sandbox';
 import type { ShellOutputs } from './shell-outputs.ts';
 import { RemoteCommandError } from './ssh-commands.ts';
@@ -35,19 +35,16 @@ export interface CommandView {
 export type CommandStarter = (
   onPiece: (piece: Uint8Array, stream: number) => Promise<void>,
   signal: AbortSignal,
-) => Promise<{ readonly exitCode: number | null }>;
-
-/** What a terminal shows in the end of a line that a command draws over itself, such as the bar of a download. */
-export function asDrawn(line: string): string {
-  let end = line.length;
-  while (line[end - 1] === '\r') end -= 1;
-  return line.slice(end === 0 ? 0 : line.lastIndexOf('\r', end - 1) + 1, end);
-}
+) => Promise<{
+  readonly exitCode: number | null;
+  /** How it ended, where there are words for that. */
+  readonly ending?: string | undefined;
+}>;
 
 const BEGUN_SEQUENCE = /\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]{0,4096}\x1b?)?$/;
 
 /** Makes text of what comes in pieces: a character or an escape sequence that has only begun waits for the rest of it. */
-class PieceText {
+export class PieceText {
   private readonly decoder = new TextDecoder();
   private begun = '';
 
@@ -64,7 +61,8 @@ class PieceText {
 export async function runTypedCommand(options: {
   readonly command: string;
   readonly sessionId: string;
-  readonly dataDir: string;
+  /** Without it, a long output is not kept as a file. */
+  readonly dataDir: string | undefined;
   /** What another computer writes is shown without its colors. */
   readonly isRemote: boolean;
   readonly start: CommandStarter;
@@ -78,12 +76,12 @@ export async function runTypedCommand(options: {
   } | undefined;
 }): Promise<void> {
   const { command, sessionId, dataDir, isRemote, start, view, nextMessage } = options;
-  const folder = sessionFolder(sessionId, dataDir);
+  const folder = dataDir === undefined ? undefined : sessionFolder(sessionId, dataDir);
   const tmp = folder && join(folder, 'tmp');
   const output = new JoinedOutput(SHOWN_ON_SCREEN, tmp === undefined ? undefined : { folder: tmp, shownAs: tmp, from: LINES_ON_SCREEN });
   const stopper = new AbortController();
   const clean = isRemote ? stripAllAnsi : stripDangerousAnsi;
-  const asText = (text: string): string => clean(text.includes('\r') ? text.split('\n').map(asDrawn).join('\n') : text);
+  const asText = (text: string): string => clean(linesAsDrawn(text));
   /** As many bytes as had no more lines than that the last time. */
   let fits = SHOWN_ON_SCREEN;
   const running: RunningCommand = {
@@ -114,7 +112,7 @@ export async function runTypedCommand(options: {
       return;
     }
     try {
-      const { exitCode } = await start((piece, stream) => {
+      const { exitCode, ending } = await start((piece, stream) => {
         const text = view.onText && pieces[stream]?.add(piece);
         if (text) view.onText?.(text, stream);
         const written = output.addFrom(stream, piece);
@@ -122,7 +120,7 @@ export async function runTypedCommand(options: {
         return written;
       }, stopper.signal);
       exit = String(exitCode);
-      if (exitCode !== 0 && !stopper.signal.aborted) notes.push(`[exit ${exit}]`);
+      if (exitCode !== 0 && !stopper.signal.aborted) notes.push(`[${ending ?? `exit ${exit}`}]`);
     } catch (err) {
       const mayStillRun = err instanceof RemoteCommandError && err.hasEnded !== true;
       if (!stopper.signal.aborted || mayStillRun) {

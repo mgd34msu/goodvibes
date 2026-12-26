@@ -6,10 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EventEnvelope } from '@goodvibes/contracts';
 import type { AgentDriver, DriverMcpServerSpec } from '@goodvibes/driver-core';
-import {
-  MAX_MCP_SSE_PENDING_EVENTS,
-  MAX_MCP_SSE_STREAMS_PER_SESSION,
-} from './mcp-gateway.ts';
+import { MAX_MCP_SSE_STREAMS_PER_SESSION } from './mcp-gateway.ts';
 import { startDaemon, type RunningDaemon } from './server.ts';
 
 const activeDaemons: RunningDaemon[] = [];
@@ -211,7 +208,7 @@ describe('Daemon plugin trust confirmation & MCP gateway SSE bounds', () => {
     });
   });
 
-  test('MCP gateway SSE stream enforces bounded pending queue and per-session stream cap, evicting slow/stalled subscribers', async () => {
+  test('MCP gateway SSE stream keeps what a slow reader has not taken yet, and enforces the per-session stream cap', async () => {
     const root = makeTempDir('gv-mcpgw-sse-bound-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');
@@ -317,8 +314,9 @@ describe('Daemon plugin trust confirmation & MCP gateway SSE bounds', () => {
     expect(sidMatch?.[1]).toBeDefined();
     const streamId = sidMatch![1]!;
 
-    // Flood `/messages?sessionId=<streamId>` past MAX_MCP_SSE_PENDING_EVENTS while reader is stalled
-    for (let i = 0; i < MAX_MCP_SSE_PENDING_EVENTS + 8; i += 1) {
+    // Many answers come while the reader takes nothing
+    const count = 300;
+    for (let i = 0; i < count; i += 1) {
       const msgResp = await daemon.dispatchHttp(
         new Request(`${daemon.url}/mcp/up/sse-mcp/messages?sessionId=${streamId}`, {
           method: 'POST',
@@ -333,16 +331,14 @@ describe('Daemon plugin trust confirmation & MCP gateway SSE bounds', () => {
       expect(msgResp.status).toBe(200);
     }
 
-    // Stalled SSE stream MUST have been closed and evicted on queue overflow!
-    let closedAfterOverflow = false;
-    for (let i = 0; i < MAX_MCP_SSE_PENDING_EVENTS + 16; i += 1) {
+    // None of them is lost
+    let answers = '';
+    for (let i = 0; i < count; i += 1) {
       const next = await reader.read();
-      if (next.done) {
-        closedAfterOverflow = true;
-        break;
-      }
+      expect(next.done).toBe(false);
+      answers += new TextDecoder().decode(next.value);
     }
-    expect(closedAfterOverflow).toBe(true);
+    expect([...answers.matchAll(/"id":\d+/g)].map(([id]) => id)).toEqual(Array.from({ length: count }, (_, i) => `"id":${i + 1}`));
 
     // 2. Opening more than MAX_MCP_SSE_STREAMS_PER_SESSION evicts the oldest stream immediately
     const readers: Array<ReadableStreamDefaultReader<Uint8Array>> = [];

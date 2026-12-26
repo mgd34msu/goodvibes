@@ -3,7 +3,7 @@
  * and the files that are kept in the conversation.
  */
 import { isDeepStrictEqual } from 'node:util';
-import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
 import { mediaTypeOf } from '@goodvibes/documents/pictures';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import type { ReadImage, ToolFile } from '../index.ts';
@@ -49,9 +49,9 @@ function textIn(bytes: Buffer): string | undefined {
 function nameIn(uri: string): string {
   const last = uri.split(/[?#]/, 1)[0]!.split('/').filter(Boolean).at(-1) ?? '';
   try {
-    return decodeURIComponent(last).slice(0, 200);
+    return firstChars(decodeURIComponent(last), 200);
   } catch {
-    return last.slice(0, 200);
+    return firstChars(last, 200);
   }
 }
 

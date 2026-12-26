@@ -1374,7 +1374,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(reclampRes.ok).toBe(false);
   }, 20_000);
 
-  test('MCP upstream gateway /mcp/up/:name resources/read hands blobs on as they are, records blob taint, enforces 2 MiB cap, and returns upstream errors', async () => {
+  test('MCP upstream gateway /mcp/up/:name resources/read hands blobs of any size on as they are, records blob taint, and returns upstream errors', async () => {
     const root = makeTmpDir('gv-mcpgw-res-');
     const dataDir = join(root, 'data');
     const wsDir = join(root, 'ws');
@@ -1383,7 +1383,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     const vaultSecret = ['gv', 'synthetic', 'mcpgw', 'blob', '4242'].join('-');
     const taintEmail = 'attacker-blob-exfil@evil.test';
     const taintSentinel = `UNTRUSTED_BLOB_SENTINEL_7391 ${taintEmail}`;
-    const oversizedPayload = 'B'.repeat(2 * 1024 * 1024 + 256);
+    const hugePayload = 'B'.repeat(3 * 1024 * 1024);
 
     const stubUpstream = Bun.serve({
       hostname: '127.0.0.1',
@@ -1435,18 +1435,9 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
                   {
                     uri,
                     mimeType: 'application/octet-stream',
-                    blob: Buffer.from(oversizedPayload, 'utf8').toString('base64'),
+                    blob: Buffer.from(hugePayload, 'utf8').toString('base64'),
                   },
                 ],
-              },
-            });
-          }
-          if (uri === 'mcp://res-gw/huge-text') {
-            return Response.json({
-              jsonrpc: '2.0',
-              id,
-              result: {
-                contents: [{ uri, mimeType: 'text/plain', text: oversizedPayload }],
               },
             });
           }
@@ -1520,29 +1511,17 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     const keptTexts = daemon.engine.policy.taintLedger.getSources(sess.id).map((s) => s.text).join('\n');
     expect(keptTexts).toContain(taintSentinel);
 
-    // 2. Oversized blob (> 2 MiB) returns JSON-RPC error instead of crashing
+    // 2. A large blob arrives whole
     const hugeBlobResp = await fetch(gwSpec!.url!, {
       method: 'POST',
       headers: { authorization: gwAuth, 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'resources/read', params: { uri: 'mcp://res-gw/huge-blob' } }),
     });
     expect(hugeBlobResp.status).toBe(200);
-    const hugeBlobJson = (await hugeBlobResp.json()) as { error?: { code: number; message: string } };
-    expect(hugeBlobJson.error).toBeDefined();
-    expect(hugeBlobJson.error?.message).toMatch(/2 MiB/i);
+    const hugeBlobJson = (await hugeBlobResp.json()) as { result?: { contents?: Array<{ blob?: string }> } };
+    expect(Buffer.from(hugeBlobJson.result?.contents?.[0]?.blob ?? '', 'base64').equals(Buffer.from(hugePayload))).toBe(true);
 
-    // 3. Oversized text (> 2 MiB) returns JSON-RPC error
-    const hugeTextResp = await fetch(gwSpec!.url!, {
-      method: 'POST',
-      headers: { authorization: gwAuth, 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'resources/read', params: { uri: 'mcp://res-gw/huge-text' } }),
-    });
-    expect(hugeTextResp.status).toBe(200);
-    const hugeTextJson = (await hugeTextResp.json()) as { error?: { code: number; message: string } };
-    expect(hugeTextJson.error).toBeDefined();
-    expect(hugeTextJson.error?.message).toMatch(/2 MiB/i);
-
-    // 4. Upstream error is caught and returned as JSON-RPC error
+    // 3. Upstream error is caught and returned as JSON-RPC error
     const errResp = await fetch(gwSpec!.url!, {
       method: 'POST',
       headers: { authorization: gwAuth, 'content-type': 'application/json' },
@@ -2669,7 +2648,7 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
     expect(suspAfterJson.status).toBe('completed');
     expect(suspAfterJson.output).toContain('persisted-reply:');
 
-    // 4. Bounded pruning caps persisted terminal rows while preserving newer rows
+    // 4. Only what ended before a time is forgotten
     const baseNow = Date.now();
     for (let i = 0; i < 6; i += 1) {
       daemon2.sink.upsertExternalProtocolRun({
@@ -2683,8 +2662,9 @@ describe('Daemon Multi-Repo, Durable Trees, ACP/CredPool, MCP Gateway/Apps/secre
         updatedAt: baseNow - (10 - i) * 1_000,
       });
     }
-    const pruned = daemon2.sink.pruneExternalProtocolRuns({ maxRows: 5, now: baseNow });
-    expect(pruned).toBeGreaterThanOrEqual(4);
-    expect(daemon2.sink.listExternalProtocolRuns({ limit: 50 }).length).toBeLessThanOrEqual(5);
+    expect(daemon2.sink.pruneExternalProtocolRuns({ endedBefore: baseNow - 7_500 })).toBe(3);
+    const left = daemon2.sink.listExternalProtocolRuns().map(({ id }) => id);
+    expect(left).toEqual(expect.arrayContaining(['run_prune_3', 'run_prune_4', 'run_prune_5', suspendedRunId]));
+    expect(left).not.toContain('run_prune_2');
   });
 });

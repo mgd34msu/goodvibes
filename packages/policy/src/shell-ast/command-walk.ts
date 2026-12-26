@@ -1,4 +1,5 @@
 import { accessSync, constants } from 'node:fs';
+import { firstChars } from '@goodvibes/contracts';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
 import {
@@ -202,7 +203,7 @@ export function walkShellCommand(
     }
     const parsed = parseCommandASTBounded(text);
     if (!parsed.ok) {
-      if (parsed.reason === 'too-deep') noteTooDeep(`Shell AST depth exceeded while parsing: ${text.slice(0, 80)}`);
+      if (parsed.reason === 'too-deep') noteTooDeep(`Shell AST depth exceeded while parsing: ${firstChars(text, 80)}`);
       else noteUnread(`Shell AST parser refused command (${parsed.reason})`);
       return;
     }
@@ -402,7 +403,7 @@ export function walkShellCommand(
           if (arithWords.some((w) => w.built) || arithAssigns.some((w) => w.built)) {
             markDynamicVarMutation(state);
             const arithRaw = [...arithAssigns, ...arithWords].map((w) => w.raw).join(' ');
-            noteUnread(`Dynamic arithmetic expression "${arithRaw.slice(0, 80)}"`);
+            noteUnread(`Dynamic arithmetic expression "${firstChars(arithRaw, 80)}"`);
           }
         }
         const subState = cloneWalkState(state);
@@ -430,7 +431,7 @@ export function walkShellCommand(
               if (node.headerWords.some((w) => w.built)) {
                 markDynamicVarMutation(state);
                 const headerRaw = node.headerWords.map((w) => w.raw).join(' ');
-                noteUnread(`Dynamic arithmetic expression in for-loop header "${headerRaw.slice(0, 80)}"`);
+                noteUnread(`Dynamic arithmetic expression in for-loop header "${firstChars(headerRaw, 80)}"`);
               }
             } else {
               const loopVar = node.headerWords[0]!;
@@ -561,7 +562,7 @@ export function walkShellCommand(
                 inspectArithmeticExpr(hw.value, state, depth);
                 if (hasArithCondOp && (hw.built || hw.value.includes('$') || hw.value.includes('`'))) {
                   markDynamicVarMutation(state);
-                  noteUnread(`Dynamic arithmetic operand "${hw.value.slice(0, 80)}" in [[ ... ]]`);
+                  noteUnread(`Dynamic arithmetic operand "${firstChars(hw.value, 80)}" in [[ ... ]]`);
                 }
               }
             }
@@ -859,7 +860,7 @@ export function walkShellCommand(
         inspectArithmeticExpr(expr, state, depth);
         if (expr.includes('$') || expr.includes('`')) {
           markDynamicVarMutation(state);
-          noteUnread(`Dynamic arithmetic expression in "${expr.trim().slice(0, 80)}"`);
+          noteUnread(`Dynamic arithmetic expression in "${firstChars(expr.trim(), 80)}"`);
         }
       }
     }
@@ -1082,7 +1083,7 @@ export function walkShellCommand(
           const overflow = { truncated: false };
           extractEmbeddedSubstitutions(subWord.value, subs, 0, false, overflow, currentSubs);
           if (overflow.truncated) {
-            noteUnread(`Named-FD subscript "${namedFd.rawSubscript.slice(0, 80)}" exceeded substitution scan limit`);
+            noteUnread(`Named-FD subscript "${firstChars(namedFd.rawSubscript, 80)}" exceeded substitution scan limit`);
           }
           for (const csub of currentSubs) {
             walkText(csub, state, depth + 1);
@@ -1096,7 +1097,7 @@ export function walkShellCommand(
           scanArraySubscripts(`${fdVar}[${subWord.value}]`, `${fdVar}[${namedFd.rawSubscript}]`, state, depth);
           if (subWord.built || subWord.value.includes('$') || subWord.value.includes('`')) {
             markDynamicVarMutation(state);
-            noteUnread(`Dynamic named-FD array subscript "${r.operator.slice(0, 80)}"`);
+            noteUnread(`Dynamic named-FD array subscript "${firstChars(r.operator, 80)}"`);
           }
         }
       }
@@ -1152,7 +1153,7 @@ export function walkShellCommand(
         if (expandedWords.length >= MAX_BRACE_EXPANDED_WORDS && braceTruncated) break;
       }
       if (braceTruncated) {
-        noteUnread(`Brace-expanded command "${words.map((w) => w.raw).join(' ').slice(0, 80)}" exceeded expansion cap`);
+        noteUnread(`Brace-expanded command "${firstChars(words.map((w) => w.raw).join(' '), 80)}" exceeded expansion cap`);
       }
       if (expandedWords.length > 0) {
         effectiveWords = expandedWords;
@@ -1390,7 +1391,7 @@ export function walkShellCommand(
                   }
                 }
                 markDynamicVarMutation(state);
-                noteUnread(`Dynamic variable/subscript operand "${operand.value.slice(0, 80)}" in ${rawProgram} ${tw.value}`);
+                noteUnread(`Dynamic variable/subscript operand "${firstChars(operand.value, 80)}" in ${rawProgram} ${tw.value}`);
               }
             }
           } else if (hasBuiltFlag && !TEST_LOGIC_OPS.has(tw.value) && tw.value.includes('[')) {
@@ -1653,7 +1654,7 @@ export function walkShellCommand(
               inspectArithmeticExpr(sub, state, depth);
               if (sub.includes('$') || sub.includes('`')) {
                 markDynamicVarMutation(state);
-                noteUnread(`Dynamic compound array subscript in "${a.value.slice(0, 80)}"`);
+                noteUnread(`Dynamic compound array subscript in "${firstChars(a.value, 80)}"`);
               }
             }
           }

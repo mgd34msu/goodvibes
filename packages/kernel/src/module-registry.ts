@@ -1268,6 +1268,13 @@ export class KernelWsHub {
     }, {}).catch(() => this.dropClient(client));
   }
 
+  /** What is stored has changed without an event: every client loads what it shows anew. */
+  startAllOver(): void {
+    for (const client of [...this.clients]) {
+      if (client.subscribed || client.replayBuffer) this.startOver(client, this.sink.getCurrentSeq());
+    }
+  }
+
   getMetrics(): KernelWsHubMetrics {
     let subscribedClients = 0;
     for (const c of this.clients) {

@@ -5,11 +5,12 @@ import { dirname, join } from 'node:path';
 import { Pace } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import type { StoredNotes } from './checkpoint-notes.ts';
-import type { OwnBytes } from './exact-files.ts';
+import { OwnBytesSchema, type OwnBytes } from './exact-files.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { execHardenedGit, isGitContained, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
 import { indexEntries, PIECE, type HashSize, type IndexEntry } from './index-file.ts';
 import { canBeSparse } from './sparse-checkout.ts';
+import { SUBMODULE, type Differences } from './tree-files.ts';
 
 /**
  * The index of the last checkpoint stays in the Git folder of the worktree, so that the next one reads only the files
@@ -25,7 +26,8 @@ function placeOfIndex(cwd: string, c: VcsContainmentOptions): string | undefined
 const KeptSchema = z.object({
   /** The hash at its end, which says that the two belong together. */
   index: z.string().regex(/^[0-9a-f]+$/),
-  own: z.object({ raw: z.string(), lfs: z.array(z.string()) }),
+  own: OwnBytesSchema,
+  repositories: z.array(z.string()),
   keptAt: z.number(),
   /** When the computer was started, by the clock of that time. */
   upSince: z.number(),
@@ -56,9 +58,6 @@ function readAtEnd(file: string, bytes: number): string {
   }
 }
 
-/** Files that are not in a checkpoint as they are in the last commit, both as `mode sha`. Null where there is none. */
-export type Differences = ReadonlyMap<string, { readonly head: string | null; readonly now: string | null }>;
-
 /** The last checkpoint of a worktree. It is remembered as long as GoodVibes runs. */
 export interface LastCheckpoint {
   readonly ref: string;
@@ -72,7 +71,7 @@ export interface LastCheckpoint {
   /** Files that Git tracks although they are ignored, and which of them were not there. */
   readonly ignoredFiles: readonly string[];
   readonly absent: readonly string[];
-  /** Undefined when the next one can't go on from it, since it holds files that only it was to hold. */
+  /** From the last commit. Undefined when the next one can't go on from it, since it holds files that only it was to hold. */
   readonly differences: Differences | undefined;
 }
 
@@ -91,6 +90,8 @@ export interface LastIndex {
   /** What stands at its end, by which it is known. */
   readonly hash: string;
   readonly own: OwnBytes;
+  /** Where in it are other repositories. */
+  readonly repositories: readonly string[];
   readonly checkpoint: LastCheckpoint | undefined;
 }
 
@@ -110,7 +111,7 @@ export async function takeLastIndex(cwd: string, tmpDir: string, c: VcsContainme
     const known = lastCheckpoints.get(place);
     const checkpoint = mayGoOn && known?.index === kept.index ? known.checkpoint : undefined;
     if (kept.own.raw && !checkpoint && !(await execHardenedGit(cwd, ['cat-file', '-e', kept.own.raw], c)).ok) return undefined;
-    return { file, hash: kept.index, own: kept.own, checkpoint };
+    return { file, hash: kept.index, own: kept.own, repositories: kept.repositories, checkpoint };
   } catch {
     // This is the first checkpoint.
     return undefined;
@@ -199,6 +200,13 @@ export async function compareIndexes(
   return { changed, gone, hasAttributes, tooNew, absent: [...absent] };
 }
 
+/** Where other repositories are in the project, after what has changed since. */
+export function repositoriesAfter(before: readonly string[], { changed, gone }: Pick<ChangedFiles, 'changed' | 'gone'>): readonly string[] {
+  const come = changed.flatMap(({ name, mode }) => (mode === 0o160000 ? [name] : []));
+  const touched = new Set([...come, ...[...gone, ...changed].flatMap(({ name, before: was }) => (was?.startsWith(SUBMODULE) ? [name] : []))]);
+  return touched.size === 0 ? before : [...before.filter((name) => !touched.has(name)), ...come].sort();
+}
+
 /** Whether Git has not written the index anew that began as the last one: then nothing at all has changed. */
 export const isStillLast = (index: string, last: LastIndex | undefined): boolean => last !== undefined && lstatSync(last.file).ino === lstatSync(index).ino;
 
@@ -211,7 +219,7 @@ export function keepIndex(
   cwd: string,
   index: string,
   last: LastIndex | undefined,
-  { own, tooNew, hashSize }: { readonly own: OwnBytes; readonly tooNew: readonly number[]; readonly hashSize: HashSize },
+  { own, repositories, tooNew, hashSize }: Pick<LastIndex, 'own' | 'repositories'> & { readonly tooNew: readonly number[]; readonly hashSize: HashSize },
   c: VcsContainmentOptions,
 ): string | undefined {
   const place = placeOfIndex(cwd, c);
@@ -220,11 +228,11 @@ export function keepIndex(
     if (isStillLast(index, last)) return last?.hash;
     if (tooNew.length > 0) forgetTimes(index, tooNew, hashSize);
     const now = Date.now();
-    const kept: z.infer<typeof KeptSchema> = { index: readAtEnd(index, hashSize), own: { raw: own.raw, lfs: [...own.lfs] }, keptAt: now, upSince: upSince(now) };
-    writeFileSync(`${index}.json`, JSON.stringify(kept));
+    const known = { index: readAtEnd(index, hashSize), own, repositories, keptAt: now, upSince: upSince(now) };
+    writeFileSync(`${index}.json`, JSON.stringify(known));
     renameSync(`${index}.json`, `${place}.json`);
     renameSync(index, place);
-    return kept.index;
+    return known.index;
   } catch {
     // The next checkpoint reads all files again.
     return undefined;

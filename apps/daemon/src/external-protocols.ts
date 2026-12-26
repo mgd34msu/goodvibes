@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { unrefTimer, type DriverId, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
+import { firstChars, unrefTimer, type AttachmentRecord, type DriverId, type ProjectRecord, type SessionRecord, type TurnSuspensionRecord } from '@goodvibes/contracts';
 import type { ExternalProtocolRunRecord } from '@goodvibes/kernel';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from './opt-in-ports.ts';
 import { redactExportText } from '@goodvibes/redaction';
@@ -23,8 +23,11 @@ import { getPrincipalRedactionContext } from './principal-isolation.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { promptOfSignal } from './execution-runtime.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
-import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
+import { BodyTooLargeError, readRequestText, type HttpRequestHelpers } from './http/shared.ts';
+import { UnreadReply } from './http/unread-reply.ts';
+import { AnswerPortions } from './http/unsent.ts';
 import { OwnReply, type OwnReplyListeners } from './own-reply.ts';
+import { a2aMessage, attachFiles, NotTakenError, openAiMessages, readyMessage, removeFiles, type ReadyMessage, type SentMessage } from './program-messages.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 
 // ---------------------------------------------------------------------------
@@ -34,15 +37,16 @@ import { resolveTurnDriver } from './turn-driver.ts';
 // - A2A `GET /.well-known/agent.json` & `POST /a2a` (`tasks/{send,get,cancel,sendSubscribe}`)
 // ---------------------------------------------------------------------------
 
-const MAX_PROTOCOL_BODY_BYTES = 1024 * 1024;
-const RATE_LIMIT_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX_REQUESTS = 60;
+/** How many runs that have ended stay in memory. The others are read again when somebody asks for them. */
 const MAX_TRACKED_RUNS = 500;
-const MAX_PERSISTED_RUNS = 2_000;
-const RUN_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-export const MAX_OPENAI_SSE_PENDING_BYTES = 4 * 1024 * 1024;
-export const MAX_OPENAI_SSE_PENDING_EVENTS = 512;
+/** How long somebody can ask what became of a run. */
+const RUN_RETENTION_DAYS = 7;
+const RUN_RETENTION_MS = RUN_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+/** For whoever asks for a run that is not there. */
+const HOW_LONG_KEPT = `GoodVibes keeps what became of one for ${RUN_RETENTION_DAYS} days after its end.`;
 const KEEP_ALIVE_MS = 15_000;
+/** What an A2A program is told it can send. Other files are taken too. */
+const A2A_INPUT_MODES = ['text', 'text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf'];
 
 interface TrackedExternalRun {
   readonly id: string;
@@ -78,6 +82,7 @@ interface TurnCompletionOutcome {
 }
 
 const RESTARTED = 'GoodVibes was restarted before the reply was finished.';
+const STOPPED_WITH_SERVICE = 'GoodVibes was stopped before the reply was finished.';
 
 const MAY_HAVE_FREED_THE_SESSION: ReadonlySet<string> = new Set([
   'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.resumed', 'queue.deleted', 'session.updated',
@@ -94,41 +99,6 @@ function runIdOfWait(suspension: TurnSuspensionRecord): string | undefined {
   const payload: unknown = JSON.parse(suspension.payloadJson);
   const runId: unknown = payload && typeof payload === 'object' ? Reflect.get(payload, 'runId') : undefined;
   return typeof runId === 'string' ? runId : undefined;
-}
-
-function extractTextFromMessageContent(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    const parts: string[] = [];
-    for (const part of content) {
-      if (typeof part === 'string') {
-        parts.push(part);
-      } else if (part && typeof part === 'object') {
-        const rec = part as Record<string, unknown>;
-        if (typeof rec['text'] === 'string') parts.push(rec['text']);
-      }
-    }
-    return parts.join('\n');
-  }
-  return '';
-}
-
-function extractA2aMessageText(message: unknown): string {
-  if (!message || typeof message !== 'object' || Array.isArray(message)) return '';
-  const rec = message as Record<string, unknown>;
-  if (typeof rec['text'] === 'string') return rec['text'];
-  const parts = rec['parts'];
-  if (Array.isArray(parts)) {
-    const texts: string[] = [];
-    for (const p of parts) {
-      if (p && typeof p === 'object' && !Array.isArray(p)) {
-        const pr = p as Record<string, unknown>;
-        if (typeof pr['text'] === 'string') texts.push(pr['text']);
-      }
-    }
-    return texts.join('\n');
-  }
-  return '';
 }
 
 function mapRunStatusToA2aState(
@@ -151,7 +121,6 @@ function mapRunStatusToA2aState(
 }
 
 export class ExternalProtocolsHandler {
-  private readonly rateBuckets = new Map<string, number[]>();
   private readonly runsById = new Map<string, TrackedExternalRun>();
   private readonly sessionScopeLookup: ReturnType<typeof createSessionScopeLookup>;
 
@@ -196,22 +165,14 @@ export class ExternalProtocolsHandler {
   private forgetOldestRuns(except: string): void {
     for (const [id, run] of this.runsById) {
       if (this.runsById.size <= MAX_TRACKED_RUNS) return;
-      if (id !== except && run.unsub === undefined) this.runsById.delete(id);
+      if (id !== except && run.unsub === undefined && run.wait === undefined) this.runsById.delete(id);
     }
   }
 
   private reconcilePersistedRunsOnBoot(): void {
     if (this.daemon.sink.isClosed()) return;
-    const now = this.daemon.clockNow();
-    this.daemon.sink.pruneExternalProtocolRuns({
-      maxRows: MAX_PERSISTED_RUNS,
-      maxAgeMs: RUN_RETENTION_MS,
-      now,
-    });
-    const activeRows = this.daemon.sink.listExternalProtocolRuns({
-      statuses: ['queued', 'running', 'suspended'],
-      limit: MAX_TRACKED_RUNS,
-    });
+    this.daemon.sink.pruneExternalProtocolRuns({ endedBefore: this.daemon.clockNow() - RUN_RETENTION_MS });
+    const activeRows = this.daemon.sink.listExternalProtocolRuns({ statuses: ['queued', 'running', 'suspended'] });
     for (const row of activeRows) {
       const run = runFromRecord(row);
       const session = this.daemon.sink.getSession(run.sessionId);
@@ -373,26 +334,6 @@ export class ExternalProtocolsHandler {
     return false;
   }
 
-  private checkRateLimit(principalKey: string): { readonly ok: true } | { readonly ok: false; readonly retryAfterSec: number } {
-    const now = this.daemon.clockNow();
-    const cutoff = now - RATE_LIMIT_WINDOW_MS;
-    const timestamps = (this.rateBuckets.get(principalKey) ?? []).filter((ts) => ts > cutoff);
-    if (timestamps.length >= RATE_LIMIT_MAX_REQUESTS) {
-      const oldest = timestamps[0] ?? now;
-      const retryAfterSec = Math.max(1, Math.ceil((oldest + RATE_LIMIT_WINDOW_MS - now) / 1000));
-      this.rateBuckets.set(principalKey, timestamps);
-      return { ok: false, retryAfterSec };
-    }
-    timestamps.push(now);
-    this.rateBuckets.set(principalKey, timestamps);
-    if (this.rateBuckets.size > 512) {
-      for (const [k, v] of [...this.rateBuckets.entries()]) {
-        if (v.every((ts) => ts <= cutoff)) this.rateBuckets.delete(k);
-      }
-    }
-    return { ok: true };
-  }
-
   dispose(): void {
     for (const run of this.runsById.values()) {
       try { run.unsub?.(); } catch { /* ignore */ }
@@ -440,11 +381,7 @@ export class ExternalProtocolsHandler {
   private trackRun(run: TrackedExternalRun): void {
     this.runsById.set(run.id, run);
     this.persistRun(run);
-    this.daemon.sink.pruneExternalProtocolRuns({
-      maxRows: MAX_PERSISTED_RUNS,
-      maxAgeMs: RUN_RETENTION_MS,
-      now: this.daemon.clockNow(),
-    });
+    this.daemon.sink.pruneExternalProtocolRuns({ endedBefore: this.daemon.clockNow() - RUN_RETENTION_MS });
     this.forgetOldestRuns(run.id);
   }
 
@@ -494,7 +431,7 @@ export class ExternalProtocolsHandler {
     }
     const created = this.daemon.engine.createSession({
       projectId: project.id,
-      title: opts.title.slice(0, 120),
+      title: firstChars(opts.title, 120),
       ...(opts.model ? { model: opts.model } : {}),
       ...(opts.driverId ? { driverId: opts.driverId } : {}),
     });
@@ -575,13 +512,13 @@ export class ExternalProtocolsHandler {
     return { ok: true, auth: rechecked };
   }
 
-  private async authenticateAndRateLimit(
+  private async authenticate(
     req: Request,
     httpCtx: HttpRequestContext,
     helpers: HttpRequestHelpers,
     opts?: { readonly allowSameOriginGet?: boolean | undefined; readonly requireMutatingStepUp?: boolean | undefined },
   ): Promise<
-    | { readonly ok: true; readonly authRes: ResolvedRequestAuth; readonly principal: AuthPrincipal; readonly principalKey: string }
+    | { readonly ok: true; readonly authRes: ResolvedRequestAuth; readonly principal: AuthPrincipal }
     | { readonly ok: false; readonly response: Response }
   > {
     let liveAuth = await this.daemon.auth.resolveRequestAuthAsync(req);
@@ -599,19 +536,6 @@ export class ExternalProtocolsHandler {
     const badRelay = this.daemon.auth.rejectInvalidPresentedRelayCode(req.headers);
     if (badRelay) {
       return { ok: false, response: helpers.withCors(badRelay) };
-    }
-    const principalKey = toPrincipalKey(liveAuth.principal);
-    const rl = this.checkRateLimit(principalKey);
-    if (!rl.ok) {
-      return {
-        ok: false,
-        response: helpers.withCors(
-          Response.json(
-            { ok: false, code: 'RATE_LIMITED', message: 'Rate limit exceeded for external protocol endpoint' },
-            { status: 429, headers: { 'retry-after': String(rl.retryAfterSec) } },
-          ),
-        ),
-      };
     }
     if (opts?.requireMutatingStepUp) {
       const reqTransport = helpers.classifyRequestTransport(liveAuth);
@@ -638,7 +562,7 @@ export class ExternalProtocolsHandler {
         liveAuth = postStepUp.auth;
       }
     }
-    return { ok: true, authRes: liveAuth, principal: liveAuth.principal, principalKey: toPrincipalKey(liveAuth.principal) };
+    return { ok: true, authRes: liveAuth, principal: liveAuth.principal };
   }
 
   private async readJsonBody(
@@ -648,12 +572,12 @@ export class ExternalProtocolsHandler {
   ): Promise<{ readonly ok: true; readonly body: Record<string, unknown>; readonly authRes?: ResolvedRequestAuth | undefined } | { readonly ok: false; readonly response: Response }> {
     let raw: string;
     try {
-      raw = await readBoundedRequestText(req, MAX_PROTOCOL_BODY_BYTES);
+      raw = await readRequestText(req);
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
         return {
           ok: false,
-          response: helpers.withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'Body exceeds limit' }, { status: 413, headers: { connection: 'close' } })),
+          response: helpers.withCors(Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: err.message }, { status: 413, headers: { connection: 'close' } })),
         };
       }
       if (req.signal.aborted) {
@@ -688,17 +612,44 @@ export class ExternalProtocolsHandler {
     return { ok: true, body: parsed as Record<string, unknown>, ...(liveAuth ? { authRes: liveAuth } : {}) };
   }
 
+  /** Gets the files of a message. That can take a while, so what the caller may do is looked up again after it. */
+  private async takeMessage(
+    req: Request,
+    helpers: HttpRequestHelpers,
+    initialAuth: ResolvedRequestAuth,
+    messages: () => readonly SentMessage[],
+  ): Promise<
+    | { readonly ok: true; readonly message: ReadyMessage; readonly authRes: ResolvedRequestAuth }
+    | { readonly ok: false; readonly refusal: string }
+    | { readonly ok: false; readonly response: Response }
+  > {
+    let message: ReadyMessage;
+    try {
+      message = await readyMessage(this.daemon.dataDir, messages(), req.signal);
+    } catch (err) {
+      if (err instanceof NotTakenError) return { ok: false, refusal: err.message };
+      if (req.signal.aborted) return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
+      throw err;
+    }
+    if (message.files.length === 0) return { ok: true, message, authRes: initialAuth };
+    const rechecked = await this.verifyPostAwaitContinuity(req, initialAuth, helpers);
+    if (rechecked.ok) return { ok: true, message, authRes: rechecked.auth };
+    await removeFiles(message.files);
+    return rechecked;
+  }
+
   private createManagedAuthHandle(input: {
     readonly req: Request;
     readonly liveAuth: ResolvedRequestAuth;
     readonly isInactive: () => boolean;
     readonly onRevoke: () => void;
+    readonly onServiceStops: () => void;
     readonly authorizePrincipal?: ((principal: AuthPrincipal) => boolean) | undefined;
   }): {
     readonly clientHandle: ActiveSseClient;
     readonly revalidate: () => AuthPrincipal | null;
   } {
-    const { req, liveAuth, isInactive, onRevoke, authorizePrincipal } = input;
+    const { req, liveAuth, isInactive, onRevoke, onServiceStops, authorizePrincipal } = input;
     const presentedRelayCode = req.headers.get(RELAY_CODE_HEADER)?.trim() || undefined;
     let currentPrincipal: AuthPrincipal = liveAuth.principal;
 
@@ -741,7 +692,8 @@ export class ExternalProtocolsHandler {
       principal: currentPrincipal,
       revalidatePrincipal: revalidate,
       close: () => {
-        onRevoke();
+        if (this.daemon.live.daemonStopped) onServiceStops();
+        else onRevoke();
       },
     };
     return { clientHandle, revalidate };
@@ -749,146 +701,111 @@ export class ExternalProtocolsHandler {
 
   private createManagedSseResponse(input: {
     readonly req: Request;
+    readonly httpCtx: HttpRequestContext;
     readonly helpers: HttpRequestHelpers;
     readonly liveAuth: ResolvedRequestAuth;
     readonly authorizePrincipal?: ((principal: AuthPrincipal) => boolean) | undefined;
-    readonly maxPendingBytes?: number | undefined;
-    readonly maxPendingEvents?: number | undefined;
+    /** How a piece of the reply is sent. */
+    readonly partOf: (text: string) => Record<string, unknown>;
+    /** How it is sent that nothing more comes, and why. */
+    readonly refusalOf: (why: string) => Record<string, unknown>;
     readonly run: (ctx: {
       readonly signal: AbortSignal;
       readonly revalidate: () => AuthPrincipal | null;
-      readonly sendJson: (payload: Record<string, unknown>) => boolean;
-      readonly closeNormal: (trailingLine?: string) => void;
+      readonly sendText: (piece: string, reply: OwnReply) => void;
+      /** Sends something after all text that has been written so far. It is made when it goes out. */
+      readonly send: (payload: (principal: AuthPrincipal) => Record<string, unknown>) => void;
+      readonly closeNormal: (lastLine?: string) => void;
     }) => void;
   }): Response {
-    const { req, helpers, liveAuth, authorizePrincipal, run } = input;
-    const maxPendingBytes = input.maxPendingBytes ?? MAX_OPENAI_SSE_PENDING_BYTES;
-    const maxPendingEvents = input.maxPendingEvents ?? MAX_OPENAI_SSE_PENDING_EVENTS;
+    const { req, httpCtx, helpers, liveAuth, authorizePrincipal, partOf, refusalOf, run } = input;
     const encoder = new TextEncoder();
-    let abortAndClose: () => void = () => {};
-    let flushPending: () => void = () => {};
+    const dataLine = (payload: Record<string, unknown>): Uint8Array => encoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
+    /** Whether the program reads and gets what comes next at once. */
+    let isReading = false;
+    let handOver: () => void = () => {};
+    let clientHasGone: () => void = () => {};
 
     const stream = new ReadableStream<Uint8Array>(
       {
         start: (controller) => {
           let closed = false;
-          let normalClosing = false;
+          let isEnding = false;
           let keepAlive: ReturnType<typeof setInterval> | undefined;
-          const pendingChunks: Uint8Array[] = [];
-          let pendingBytes = 0;
+          const unread = new UnreadReply<string | ((principal: AuthPrincipal) => Record<string, unknown>)>();
+          const portions = new AnswerPortions(httpCtx, () => handOver());
           const streamAbort = new AbortController();
           const combinedSignal = AbortSignal.any([req.signal, streamAbort.signal]);
 
-          const cleanup = (): void => {
+          const close = (lastWords?: Uint8Array): void => {
             if (closed) return;
             closed = true;
             clearInterval(keepAlive);
-            pendingChunks.length = 0;
-            pendingBytes = 0;
+            portions.end();
+            unread.clear();
             this.daemon.auth.activeSseClients.delete(clientHandle);
-            req.signal.removeEventListener('abort', onReqAbort);
+            req.signal.removeEventListener('abort', clientHasGone);
+            try {
+              if (lastWords) controller.enqueue(lastWords);
+              controller.close();
+            } catch { /* already closed */ }
           };
 
-          abortAndClose = (): void => {
-            const wasClosed = closed;
-            cleanup();
-            if (!streamAbort.signal.aborted) {
-              streamAbort.abort();
-            }
-            if (!wasClosed) {
-              try { controller.close(); } catch { /* already closed */ }
-            }
+          clientHasGone = (): void => {
+            close();
+            streamAbort.abort();
           };
 
-          const onReqAbort = (): void => {
-            abortAndClose();
-          };
-
-          flushPending = (): void => {
-            if (closed) return;
-            while (
-              pendingChunks.length > 0
-              && (controller.desiredSize === null || controller.desiredSize > 0)
-            ) {
-              const next = pendingChunks.shift()!;
-              pendingBytes = Math.max(0, pendingBytes - next.byteLength);
-              try {
-                controller.enqueue(next);
-              } catch {
-                abortAndClose();
-                return;
-              }
-            }
-            if (normalClosing && pendingChunks.length === 0) {
-              cleanup();
-              try { controller.close(); } catch { /* already closed */ }
-            }
-          };
-
-          const enqueueChunk = (chunk: Uint8Array): boolean => {
-            if (closed) return false;
-            flushPending();
-            if (closed) return false;
-            if (chunk.byteLength > maxPendingBytes) {
-              abortAndClose();
-              return false;
-            }
-            if (pendingChunks.length === 0 && (controller.desiredSize === null || controller.desiredSize > 0)) {
-              try {
-                controller.enqueue(chunk);
-                return true;
-              } catch {
-                abortAndClose();
-                return false;
-              }
-            }
-            // Enforce strict per-stream pending event count and byte caps; close and abort
-            // stalled readers on overflow so slow SSE consumers cannot exhaust daemon memory.
-            if (
-              pendingChunks.length >= maxPendingEvents
-              || pendingBytes + chunk.byteLength > maxPendingBytes
-            ) {
-              abortAndClose();
-              return false;
-            }
-            pendingChunks.push(chunk);
-            pendingBytes += chunk.byteLength;
-            return true;
+          const rightsAreGone = (): void => {
+            // Nothing of the reply, but why it ends here: otherwise what the program has would look like all of it.
+            const why = this.daemon.live.daemonStopped
+              ? STOPPED_WITH_SERVICE
+              : 'What this program signed in with no longer works, or no longer reaches this session.';
+            close(dataLine(refusalOf(why)));
+            streamAbort.abort();
           };
 
           const { clientHandle, revalidate } = this.createManagedAuthHandle({
             req,
             liveAuth,
-            isInactive: () => closed || req.signal.aborted || streamAbort.signal.aborted,
-            onRevoke: abortAndClose,
+            isInactive: () => closed || req.signal.aborted,
+            onRevoke: rightsAreGone,
+            // The reply ends then, and the program hears why.
+            onServiceStops: () => streamAbort.abort(),
             authorizePrincipal,
           });
 
-          const sendJson = (payload: Record<string, unknown>): boolean => {
-            if (closed || normalClosing) return false;
-            return enqueueChunk(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+          const lineFor = (next: NonNullable<ReturnType<typeof unread.take>>, principal: AuthPrincipal): Uint8Array | undefined => {
+            if ('line' in next) return typeof next.line === 'string' ? encoder.encode(next.line) : dataLine(next.line(principal));
+            const text = this.redactForExternal(next.text, principal);
+            return text ? dataLine(partOf(text)) : undefined;
           };
 
-          const closeNormal = (trailingLine?: string): void => {
-            if (closed || normalClosing) return;
-            if (trailingLine !== undefined) {
-              if (!revalidate()) return;
-              if (!enqueueChunk(encoder.encode(trailingLine))) {
+          handOver = (): void => {
+            const principal = revalidate();
+            while (principal && isReading && !unread.isEmpty && portions.hasRoom()) {
+              const next = unread.take();
+              const line = next && lineFor(next, principal);
+              if (!line) continue;
+              isReading = false;
+              portions.give(line.byteLength);
+              try {
+                controller.enqueue(line);
+              } catch {
+                clientHasGone();
                 return;
               }
             }
-            normalClosing = true;
-            flushPending();
+            if (isEnding && unread.isEmpty) close();
           };
 
           if (req.signal.aborted) {
-            cleanup();
-            try { controller.close(); } catch { /* already closed */ }
+            close();
             return;
           }
 
           this.daemon.auth.activeSseClients.add(clientHandle);
-          req.signal.addEventListener('abort', onReqAbort, { once: true });
+          req.signal.addEventListener('abort', clientHasGone, { once: true });
 
           if (!revalidate()) {
             return;
@@ -896,25 +813,42 @@ export class ExternalProtocolsHandler {
 
           // While the model thinks, nothing else tells the caller, or a proxy in between, that the answer is still coming.
           keepAlive = setInterval(() => {
-            if (pendingChunks.length === 0) enqueueChunk(encoder.encode(': keepalive\n\n'));
+            if (unread.isEmpty) unread.addLine(': keepalive\n\n');
+            handOver();
           }, KEEP_ALIVE_MS);
           unrefTimer(keepAlive);
 
           run({
             signal: combinedSignal,
             revalidate,
-            sendJson,
-            closeNormal,
+            sendText: (piece, reply) => {
+              if (closed) return;
+              unread.addText(piece, () => reply.written);
+              handOver();
+            },
+            send: (payload) => {
+              if (closed) return;
+              unread.addLine(payload);
+              handOver();
+            },
+            closeNormal: (lastLine) => {
+              if (closed) return;
+              if (lastLine !== undefined) unread.addLine(lastLine);
+              isEnding = true;
+              handOver();
+            },
           });
         },
         pull: () => {
-          flushPending();
+          isReading = true;
+          handOver();
         },
         cancel: () => {
-          abortAndClose();
+          clientHasGone();
         },
       },
-      new ByteLengthQueuingStrategy({ highWaterMark: 1 }),
+      // Nothing waits in the stream itself, so that nothing more of a reply goes out once the rights are gone.
+      new ByteLengthQueuingStrategy({ highWaterMark: 0 }),
     );
 
     return helpers.withCors(
@@ -935,12 +869,13 @@ export class ExternalProtocolsHandler {
     readonly liveAuth: ResolvedRequestAuth;
     readonly sessionId: string;
     readonly prompt: string;
+    readonly attachments: readonly AttachmentRecord[];
     readonly onChange?: OwnReplyListeners['onChange'];
   }): Promise<
     | { readonly ok: true; readonly outcome: TurnCompletionOutcome; readonly principal: AuthPrincipal }
     | { readonly ok: false; readonly response: Response }
   > {
-    const { req, helpers, liveAuth, sessionId, prompt } = input;
+    const { req, helpers, liveAuth, sessionId, prompt, attachments, onChange } = input;
     if (req.signal.aborted) {
       return { ok: false, response: helpers.withCors(new Response('Client Closed Request', { status: 499 })) };
     }
@@ -968,8 +903,9 @@ export class ExternalProtocolsHandler {
     const { clientHandle, revalidate } = this.createManagedAuthHandle({
       req,
       liveAuth,
-      isInactive: () => revoked || authAbort.signal.aborted,
+      isInactive: () => revoked,
       onRevoke: revokeAndAbort,
+      onServiceStops: () => authAbort.abort(),
       authorizePrincipal: (p) => {
         const ok = this.canStartTurns(p) && this.canReadSession(p, sessionId);
         if (!ok) scopeLost = true;
@@ -1002,7 +938,7 @@ export class ExternalProtocolsHandler {
     try {
       const prePrincipal = revalidate();
       if (!prePrincipal) return { ok: false, response: scopeLost ? forbiddenResponse() : unauthorizedResponse() };
-      outcome = await this.executeTurnAndAwait(sessionId, prompt, combinedSignal, { onChange: input.onChange });
+      outcome = await this.executeTurnAndAwait(sessionId, prompt, combinedSignal, { attachments, onChange });
     } finally {
       cleanup();
     }
@@ -1020,7 +956,7 @@ export class ExternalProtocolsHandler {
     sessionId: string,
     prompt: string,
     signal: AbortSignal,
-    listeners: OwnReplyListeners = {},
+    { attachments, ...listeners }: OwnReplyListeners & { readonly attachments: readonly AttachmentRecord[] },
   ): Promise<TurnCompletionOutcome> {
     return new Promise<TurnCompletionOutcome>((resolvePromise) => {
       if (signal.aborted) {
@@ -1029,8 +965,9 @@ export class ExternalProtocolsHandler {
       }
       let reply: OwnReply | undefined;
       const onAbort = (): void => {
+        const error = this.daemon.live.daemonStopped ? STOPPED_WITH_SERVICE : undefined;
+        resolvePromise({ status: 'canceled', content: reply?.content ?? '', error });
         reply?.stop();
-        resolvePromise({ status: 'canceled', content: reply?.content ?? '' });
       };
       const onChange = (changed: OwnReply): void => {
         listeners.onChange?.(changed);
@@ -1041,7 +978,7 @@ export class ExternalProtocolsHandler {
       };
       signal.addEventListener('abort', onAbort, { once: true });
       try {
-        reply = OwnReply.send(this.daemon, sessionId, prompt, { ...listeners, onChange });
+        reply = OwnReply.send(this.daemon, sessionId, prompt, { ...listeners, attachments, onChange });
         if (!reply.isOver) listeners.onChange?.(reply);
       } catch (err) {
         signal.removeEventListener('abort', onAbort);
@@ -1061,10 +998,11 @@ export class ExternalProtocolsHandler {
     return [this.redactForExternal(outcome.content, principal), this.failureText(outcome, principal)].filter(Boolean).join('\n\n');
   }
 
-  private chatError(outcome: TurnCompletionOutcome, principal: AuthPrincipal): Record<string, string> {
+  private chatError(outcome: TurnCompletionOutcome, principal: AuthPrincipal): Record<string, string | null> {
     return {
       message: this.failureText(outcome, principal),
       type: 'server_error',
+      param: null,
       code: outcome.status === 'canceled' ? 'reply_stopped' : 'reply_failed',
     };
   }
@@ -1081,7 +1019,7 @@ export class ExternalProtocolsHandler {
     if (req.method !== 'POST') {
       return helpers.withCors(new Response('Method Not Allowed', { status: 405, headers: { allow: 'POST' } }));
     }
-    const auth = await this.authenticateAndRateLimit(req, httpCtx, helpers, { requireMutatingStepUp: true });
+    const auth = await this.authenticate(req, httpCtx, helpers, { requireMutatingStepUp: true });
     if (!auth.ok) return auth.response;
     if (!this.canStartTurns(auth.principal)) {
       return helpers.withCors(
@@ -1090,19 +1028,25 @@ export class ExternalProtocolsHandler {
     }
     const parsed = await this.readJsonBody(req, helpers, auth.authRes);
     if (!parsed.ok) return parsed.response;
-    const liveAuth = parsed.authRes ?? auth.authRes;
-    const livePrincipal = liveAuth.principal;
-    if (!this.canStartTurns(livePrincipal)) {
-      return helpers.withCors(
-        Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/chat/completions' }, { status: 403 }),
-      );
-    }
-    return requestPrincipalStorage.run(livePrincipal, async () => {
-    const body = parsed.body;
+    const { body } = parsed;
     const rawMessages = body['messages'];
     if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
       return helpers.withCors(
         Response.json({ error: { message: 'messages must be a non-empty array', type: 'invalid_request_error' } }, { status: 400 }),
+      );
+    }
+    const taken = await this.takeMessage(req, helpers, parsed.authRes ?? auth.authRes, () => openAiMessages(rawMessages));
+    if (!taken.ok) {
+      return 'response' in taken ? taken.response : helpers.withCors(
+        Response.json({ error: { message: taken.refusal, type: 'invalid_request_error' } }, { status: 400 }),
+      );
+    }
+    const { authRes: liveAuth, message: { prompt, files } } = taken;
+    const livePrincipal = liveAuth.principal;
+    const answer = requestPrincipalStorage.run(livePrincipal, async () => {
+    if (!this.canStartTurns(livePrincipal)) {
+      return helpers.withCors(
+        Response.json({ ok: false, code: 'FORBIDDEN', message: 'Caller lacks write scope for /v1/chat/completions' }, { status: 403 }),
       );
     }
     const model = typeof body['model'] === 'string' && body['model'].trim() ? body['model'].trim() : undefined;
@@ -1110,20 +1054,6 @@ export class ExternalProtocolsHandler {
     const sessionIdParam = typeof body['session_id'] === 'string' && body['session_id'].trim() ? body['session_id'].trim() : undefined;
     const projectIdParam = typeof body['project_id'] === 'string' && body['project_id'].trim() ? body['project_id'].trim() : undefined;
 
-    const lines: string[] = [];
-    for (const msg of rawMessages) {
-      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) continue;
-      const mRec = msg as Record<string, unknown>;
-      const role = typeof mRec['role'] === 'string' ? mRec['role'] : 'user';
-      const text = extractTextFromMessageContent(mRec['content']).trim();
-      if (!text) continue;
-      if (rawMessages.length === 1 && role === 'user') {
-        lines.push(text);
-      } else {
-        lines.push(`[${role}] ${text}`);
-      }
-    }
-    const prompt = lines.join('\n').trim();
     if (!prompt) {
       return helpers.withCors(
         Response.json({ error: { message: 'messages contained no text content', type: 'invalid_request_error' } }, { status: 400 }),
@@ -1146,7 +1076,7 @@ export class ExternalProtocolsHandler {
       sessionId: sessionIdParam,
       projectId: projectIdParam,
       model,
-      title: `API Chat: ${prompt.slice(0, 48)}`,
+      title: `API Chat: ${firstChars(prompt, 48)}`,
       driverId: 'native',
     });
     if (!sessionRes.ok) {
@@ -1155,75 +1085,38 @@ export class ExternalProtocolsHandler {
       );
     }
     const session = sessionRes.session;
+    const attachments = await attachFiles(this.daemon.dataDir, session.id, files);
     const completionId = `chatcmpl_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
     const createdSec = Math.floor(this.daemon.clockNow() / 1000);
     const effectiveModel = model ?? session.model ?? 'goodvibes-default';
 
     if (streamRequested) {
+      const chunkOf = (delta: Record<string, string>, finishReason: 'stop' | null = null): Record<string, unknown> => ({
+        id: completionId,
+        object: 'chat.completion.chunk',
+        created: createdSec,
+        model: effectiveModel,
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      });
       return this.createManagedSseResponse({
         req,
+        httpCtx,
         helpers,
         liveAuth,
         authorizePrincipal: (p) => this.canStartTurns(p) && this.canReadSession(p, session.id),
-        run: ({ signal, revalidate, sendJson, closeNormal }) => {
-          sendJson({
-            id: completionId,
-            object: 'chat.completion.chunk',
-            created: createdSec,
-            model: effectiveModel,
-            choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }],
-          });
-
-          let streamedAnyDelta = false;
-          void this.executeTurnAndAwait(
-            session.id,
-            prompt,
-            signal,
-            {
-              onDelta: (delta) => {
-                const activePrincipal = revalidate();
-                if (!activePrincipal) return;
-                streamedAnyDelta = true;
-                const safeDelta = this.redactForExternal(delta, activePrincipal);
-                if (safeDelta.length > 0) {
-                  sendJson({
-                    id: completionId,
-                    object: 'chat.completion.chunk',
-                    created: createdSec,
-                    model: effectiveModel,
-                    choices: [{ index: 0, delta: { content: safeDelta }, finish_reason: null }],
-                  });
-                }
-              },
-            },
-          ).then((outcome) => {
-            const activePrincipal = revalidate();
-            if (!activePrincipal) return;
-            if (!streamedAnyDelta && outcome.content) {
-              const safeContent = this.redactForExternal(outcome.content, activePrincipal);
-              sendJson({
-                id: completionId,
-                object: 'chat.completion.chunk',
-                created: createdSec,
-                model: effectiveModel,
-                choices: [{ index: 0, delta: { content: safeContent }, finish_reason: null }],
-              });
+        partOf: (text) => chunkOf({ content: text }),
+        refusalOf: (why) => ({ error: { message: why, type: 'authentication_error', param: null, code: 'signed_out' } }),
+        run: ({ signal, sendText, send, closeNormal }) => {
+          send(() => chunkOf({ role: 'assistant' }));
+          void this.executeTurnAndAwait(session.id, prompt, signal, { attachments, onDelta: sendText }).then((outcome) => {
+            if (outcome.status === 'completed') {
+              send(() => chunkOf({}, 'stop'));
+              closeNormal('data: [DONE]\n\n');
+              return;
             }
-            sendJson({
-              id: completionId,
-              object: 'chat.completion.chunk',
-              created: createdSec,
-              model: effectiveModel,
-              ...(outcome.status === 'completed' ? {} : { error: this.chatError(outcome, activePrincipal) }),
-              choices: [
-                {
-                  index: 0,
-                  delta: {},
-                  finish_reason: outcome.status === 'completed' ? 'stop' : 'error',
-                },
-              ],
-            });
-            closeNormal('data: [DONE]\n\n');
+            // Without `[DONE]`, which says that the reply is whole.
+            send((principal) => ({ error: this.chatError(outcome, principal) }));
+            closeNormal();
           });
         },
       });
@@ -1235,6 +1128,7 @@ export class ExternalProtocolsHandler {
       liveAuth,
       sessionId: session.id,
       prompt,
+      attachments,
     });
     if (!managed.ok) return managed.response;
     const { outcome, principal: activePrincipal } = managed;
@@ -1273,6 +1167,7 @@ export class ExternalProtocolsHandler {
       ),
     );
     });
+    return answer.finally(() => removeFiles(files));
   }
 
   // -------------------------------------------------------------------------
@@ -1287,7 +1182,7 @@ export class ExternalProtocolsHandler {
     const pathname = helpers.url.pathname;
     const isMutatingRun = pathname === '/v1/runs' && req.method === 'POST';
     const isGetRun = pathname.startsWith('/v1/runs/') && req.method === 'GET';
-    const auth = await this.authenticateAndRateLimit(req, httpCtx, helpers, {
+    const auth = await this.authenticate(req, httpCtx, helpers, {
       allowSameOriginGet: isGetRun,
       requireMutatingStepUp: isMutatingRun,
     });
@@ -1331,7 +1226,7 @@ export class ExternalProtocolsHandler {
         sessionId: sessionIdParam,
         projectId: projectIdParam,
         model,
-        title: `Run: ${(prompt || waitForSignal || 'scheduled').slice(0, 48)}`,
+        title: `Run: ${firstChars(prompt || waitForSignal || 'scheduled', 48)}`,
       });
       if (!sessionRes.ok) {
         return helpers.withCors(
@@ -1398,7 +1293,7 @@ export class ExternalProtocolsHandler {
       }
       const run = this.getRunById(runId);
       if (!run) {
-        return helpers.withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `Run not found: ${runId}` }, { status: 404 }));
+        return helpers.withCors(Response.json({ ok: false, code: 'NOT_FOUND', message: `There is no run "${runId}". ${HOW_LONG_KEPT}` }, { status: 404 }));
       }
       if (!this.canReadSession(auth.principal, run.sessionId)) {
         return helpers.withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Forbidden: caller lacks scope for run session' }, { status: 403 }));
@@ -1459,14 +1354,14 @@ export class ExternalProtocolsHandler {
       authentication: {
         schemes: ['bearer'],
       },
-      defaultInputModes: ['text'],
+      defaultInputModes: A2A_INPUT_MODES,
       defaultOutputModes: ['text'],
       skills: [
         {
           id: 'general-engineering',
           name: 'Engineering & Operations',
           description: 'Execute policy-governed software engineering and operational tasks.',
-          inputModes: ['text'],
+          inputModes: A2A_INPUT_MODES,
           outputModes: ['text'],
         },
       ],
@@ -1490,16 +1385,10 @@ export class ExternalProtocolsHandler {
     if (req.method !== 'POST') {
       return helpers.withCors(new Response('Method Not Allowed', { status: 405, headers: { allow: 'POST' } }));
     }
-    const auth = await this.authenticateAndRateLimit(req, httpCtx, helpers, { requireMutatingStepUp: true });
+    const auth = await this.authenticate(req, httpCtx, helpers, { requireMutatingStepUp: true });
     if (!auth.ok) return auth.response;
     const parsed = await this.readJsonBody(req, helpers, auth.authRes);
     if (!parsed.ok) return parsed.response;
-    const liveAuth = parsed.authRes ?? auth.authRes;
-    const livePrincipal = liveAuth.principal;
-    const livePrincipalKey = toPrincipalKey(livePrincipal);
-
-    return requestPrincipalStorage.run(livePrincipal, async () => {
-
     const rpcBody = parsed.body;
     const rpcId = (typeof rpcBody['id'] === 'string' || typeof rpcBody['id'] === 'number')
       ? rpcBody['id']
@@ -1517,11 +1406,24 @@ export class ExternalProtocolsHandler {
         ),
       );
 
+    const authAfterBody = parsed.authRes ?? auth.authRes;
+    const mayNotStart = (): Response => a2aError(-32003, 'Forbidden: caller lacks write scope for A2A tasks', 403);
+    const isNewTask = method === 'tasks/send' || method === 'tasks/sendSubscribe';
+    if (isNewTask && !this.canStartTurns(authAfterBody.principal)) return mayNotStart();
+    const taken = isNewTask
+      ? await this.takeMessage(req, helpers, authAfterBody, () => [a2aMessage(params['message'])])
+      : { ok: true as const, message: { prompt: '', files: [] }, authRes: authAfterBody };
+    if (!taken.ok) return 'response' in taken ? taken.response : a2aError(-32602, taken.refusal);
+    const { authRes: liveAuth, message: { prompt, files } } = taken;
+    const livePrincipal = liveAuth.principal;
+    const livePrincipalKey = toPrincipalKey(livePrincipal);
+
+    const answer = requestPrincipalStorage.run(livePrincipal, async () => {
     if (method === 'tasks/get') {
       const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
       if (!taskId) return a2aError(-32602, 'tasks/get requires string params.id');
       const task = this.getRunById(taskId);
-      if (!task || task.kind !== 'a2a') return a2aError(-32004, `Task not found: ${taskId}`);
+      if (!task || task.kind !== 'a2a') return a2aError(-32004, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
       }
@@ -1558,7 +1460,7 @@ export class ExternalProtocolsHandler {
       const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
       if (!taskId) return a2aError(-32602, 'tasks/cancel requires string params.id');
       const task = this.getRunById(taskId);
-      if (!task || task.kind !== 'a2a') return a2aError(-32004, `Task not found: ${taskId}`);
+      if (!task || task.kind !== 'a2a') return a2aError(-32004, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
       }
@@ -1585,13 +1487,10 @@ export class ExternalProtocolsHandler {
       );
     }
 
-    if (method === 'tasks/send' || method === 'tasks/sendSubscribe') {
-      if (!this.canStartTurns(livePrincipal)) {
-        return a2aError(-32003, 'Forbidden: caller lacks write scope for A2A tasks', 403);
-      }
-      const prompt = extractA2aMessageText(params['message']).trim();
+    if (isNewTask) {
+      if (!this.canStartTurns(livePrincipal)) return mayNotStart();
       if (!prompt) {
-        return a2aError(-32602, `${method} requires params.message with non-empty text part`);
+        return a2aError(-32602, `${method} requires params.message with a text or a file`);
       }
       const taskId = typeof params['id'] === 'string' && params['id'].trim()
         ? params['id'].trim()
@@ -1613,12 +1512,13 @@ export class ExternalProtocolsHandler {
         sessionId: sessionIdParam,
         projectId: projectIdParam,
         model: modelParam,
-        title: `A2A Task: ${prompt.slice(0, 48)}`,
+        title: `A2A Task: ${firstChars(prompt, 48)}`,
       });
       if (!sessionRes.ok) {
         return a2aError(-32000, sessionRes.message, sessionRes.status);
       }
       const session = sessionRes.session;
+      const attachments = await attachFiles(this.daemon.dataDir, session.id, files);
       const now = this.daemon.clockNow();
       const task: TrackedExternalRun = {
         id: taskId,
@@ -1633,50 +1533,26 @@ export class ExternalProtocolsHandler {
       const followTask = (reply: OwnReply): void => this.updateRun(task, reply);
 
       if (method === 'tasks/sendSubscribe') {
+        const answerOf = (result: Record<string, unknown>): Record<string, unknown> => ({ jsonrpc: '2.0', id: rpcId, result: { id: task.id, ...result } });
+        const { sessionId } = task;
         return this.createManagedSseResponse({
           req,
+          httpCtx,
           helpers,
           liveAuth,
           authorizePrincipal: (p) => this.canStartTurns(p) && this.canReadSession(p, session.id),
-          run: ({ signal, revalidate, sendJson, closeNormal }) => {
-            sendJson({
-              jsonrpc: '2.0',
-              id: rpcId,
-              result: {
-                id: task.id,
-                sessionId: task.sessionId,
-                status: { state: 'working', timestamp: new Date(this.daemon.clockNow()).toISOString() },
-                final: false,
-              },
-            });
-
+          partOf: (text) => answerOf({ artifact: { parts: [{ type: 'text', text }], append: true } }),
+          refusalOf: (why) => ({ jsonrpc: '2.0', id: rpcId, error: { code: -32003, message: why } }),
+          run: ({ signal, revalidate, sendText, send, closeNormal }) => {
+            const startedAt = new Date(this.daemon.clockNow()).toISOString();
+            send(() => answerOf({ sessionId, status: { state: 'working', timestamp: startedAt }, final: false }));
             void this.executeTurnAndAwait(
               session.id,
               prompt,
               signal,
-              {
-                onChange: followTask,
-                onDelta: (delta) => {
-                  const activePrincipal = revalidate();
-                  if (!activePrincipal) return;
-                  const safeDelta = this.redactForExternal(delta, activePrincipal);
-                  if (!safeDelta) return;
-                  sendJson({
-                    jsonrpc: '2.0',
-                    id: rpcId,
-                    result: {
-                      id: task.id,
-                      artifact: {
-                        parts: [{ type: 'text', text: safeDelta }],
-                        append: true,
-                      },
-                    },
-                  });
-                },
-              },
+              { attachments, onChange: followTask, onDelta: sendText },
             ).then((outcome) => {
-              const activePrincipal = revalidate();
-              if (!activePrincipal) {
+              if (!revalidate()) {
                 this.withholdReply(task);
                 return;
               }
@@ -1685,21 +1561,13 @@ export class ExternalProtocolsHandler {
               task.error = outcome.error;
               task.updatedAt = this.daemon.clockNow();
               this.persistRun(task);
-              const safeFinal = this.taskText(outcome, activePrincipal);
-              sendJson({
-                jsonrpc: '2.0',
-                id: rpcId,
-                result: {
-                  id: task.id,
-                  sessionId: task.sessionId,
-                  status: {
-                    state: mapRunStatusToA2aState(task.status),
-                    timestamp: new Date(task.updatedAt).toISOString(),
-                    message: { role: 'agent', parts: [{ type: 'text', text: safeFinal }] },
-                  },
-                  final: true,
-                },
-              });
+              const state = mapRunStatusToA2aState(task.status);
+              const timestamp = new Date(task.updatedAt).toISOString();
+              send((principal) => answerOf({
+                sessionId,
+                status: { state, timestamp, message: { role: 'agent', parts: [{ type: 'text', text: this.taskText(outcome, principal) }] } },
+                final: true,
+              }));
               closeNormal();
             });
           },
@@ -1712,6 +1580,7 @@ export class ExternalProtocolsHandler {
         liveAuth,
         sessionId: session.id,
         prompt,
+        attachments,
         onChange: followTask,
       });
       if (!managed.ok) {
@@ -1752,5 +1621,6 @@ export class ExternalProtocolsHandler {
 
     return a2aError(-32601, `Unknown A2A method "${method}"`);
     });
+    return answer.finally(() => removeFiles(files));
   }
 }

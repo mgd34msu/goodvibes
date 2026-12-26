@@ -252,7 +252,7 @@ export function buildChangesModal(input: {
     ? `${input.files.length} file${input.files.length === 1 ? '' : 's'} · +${totalAdded}/-${totalRemoved}`
     : input.problem || input.isLoading ? '' : 'clean';
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Changes & Diff Review',
+    title: 'Changes',
     sub: subLabel,
     hints: changesHints(input.scope, selected, input.commit),
     height: fitModalPresetHeight(input.rows, 'workspace'),
@@ -400,25 +400,26 @@ export function buildBookmarksModal(input: {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const filtered = filterBookmarks(input.items, input.query);
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Bookmarks & Saved Blocks',
+    title: 'Bookmarks',
     hints: [['↑↓', 'move'], ['⏎', 'copy'], ['ctrl+d', 'remove'], ['ctrl+u', 'clear'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
     isLight: input.isLight,
   });
-  searchRow(frame, frame.top, input.query, 'Filter bookmarks by label or key', `${filtered.length} saved`);
+  searchRow(frame, frame.top, input.query, 'Search the bookmarks', `${filtered.length} saved`);
 
   const bodyTop = frame.top + 2;
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
   const rows: KitRow[] = filtered.length === 0
-    ? [{ label: 'No bookmarks yet. Press b on a Work Tree block or use Block Actions.', muted: true }]
+    ? [{ label: 'No bookmarks yet. "Copy, Save or Bookmark" in the menu (Ctrl+K) makes one of a reply.', muted: true }]
     : filtered.map((b, idx) => ({
         label: b.label,
         right: b.key,
         selected: idx === clamped,
         hitId: `bookmark:${idx}`,
+        of: b.key,
       }));
 
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;

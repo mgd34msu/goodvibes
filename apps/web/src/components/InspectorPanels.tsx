@@ -60,6 +60,7 @@ import { McpServerPages } from './McpServerPages.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { FramedPreview, RelayedPreview } from './PreviewPage.tsx';
 import { RemoveWorktreeDialog, type WorktreeToRemove } from './RemoveWorktreeDialog.tsx';
+import { Tab } from './Tab.tsx';
 import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';
 
 const BranchCompareDrawer = lazy(() =>
@@ -1638,11 +1639,11 @@ export function InspectorPanels(props: {
           </>
         )}
 
-        {activeTab === 'ops' && (
+        <Tab id="ops" shown={activeTab}>
           <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
             <SessionOpsPanel client={client} state={state} activeSessionId={activeSessionId} onSelectSession={onSelectSession} onNotify={onNotify} />
           </Suspense>
-        )}
+        </Tab>
       </div>
 
       <ConfirmDialog

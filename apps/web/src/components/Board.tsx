@@ -72,8 +72,6 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
     return () => clearTimeout(timer);
   }, [cards, nextFree]);
 
-  useEffect(() => () => { reads.current.shown = Number.POSITIVE_INFINITY; }, []);
-
   const { act: actOnce, isBusy } = useAct(client, onNotify);
   const act: Act = (run) => actOnce(run).finally(read);
 

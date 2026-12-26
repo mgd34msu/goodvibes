@@ -8,6 +8,7 @@ import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { Board } from './Board.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import { SkillProposals } from './SkillProposals.tsx';
+import { Tab } from './Tab.tsx';
 
 export interface EcosystemOpsPanelProps {
   readonly client: GoodVibesClient | null;
@@ -44,8 +45,10 @@ export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
           ))}
         </div>
       )}
-      {tab === 'board' && !isBoardOff && <Board key={host} {...shared} activeProjectId={activeProjectId} activeSessionId={activeSessionId} />}
-      {tab === 'skills' && <SkillProposals {...shared} />}
+      <Tab id="board" shown={isBoardOff ? undefined : tab}>
+        <Board key={host} {...shared} activeProjectId={activeProjectId} activeSessionId={activeSessionId} />
+      </Tab>
+      <Tab id="skills" shown={tab}><SkillProposals {...shared} /></Tab>
       <StepUpVerificationModal
         open={pendingPrompt !== null}
         prompt={pendingPrompt}

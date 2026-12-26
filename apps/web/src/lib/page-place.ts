@@ -2,7 +2,7 @@
  * What is open on the page, so that it opens at the same place when it is loaded again for a new version of GoodVibes.
  * How that is kept, and what was typed, is in `page-keep.ts`, which isn't needed before.
  */
-import { useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+import { useInsertionEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { NOTICES_ID } from './modal-portal.ts';
 import { safeGetSessionStorage, safeRemoveSessionStorage, safeSetSessionStorage } from './safe-browser.ts';
 
@@ -18,17 +18,19 @@ function read(): Readonly<Record<string, unknown>> | undefined {
 
 /** What the page before this one held, when this one was loaded for a new version. */
 export const pageBefore = read();
-/** What was open there, until somebody does something here. What was typed stays until it is on the page again. */
+/** What was open there, until it is on this page and somebody does something. What was on a hidden tab waits for that tab. */
 export const wasOpen = new Map(Object.entries(pageBefore?.['open'] ?? {}));
-const isTyped = (name: string): boolean => name.startsWith('typed.');
 /** Asks for what is open now. */
 export const isOpen = new Map<string, () => unknown>();
 
-/** Has `now` asked for what is open under `name` when the page is about to be loaded again. Never a key or a password. */
+/**
+ * Has `now` asked for what is open under `name` when the page is about to be loaded again, also on a tab that isn't shown.
+ * Never a key or a password.
+ */
 export function useKeptPlace(name: string, now: () => unknown): void {
   const latest = useRef(now);
   latest.current = now;
-  useEffect(() => {
+  useInsertionEffect(() => {
     const ask = (): unknown => latest.current();
     isOpen.set(name, ask);
     return () => {
@@ -74,11 +76,11 @@ export function forgetOpen(): void {
 
 export const holds = new Map<symbol, () => boolean>();
 
-/** While `isBusy`, the page isn't loaded again by itself. */
+/** While `isBusy`, the page isn't loaded again by itself, also when it stands on a tab that isn't shown. */
 export function useHoldPage(isBusy: () => boolean): void {
   const latest = useRef(isBusy);
   latest.current = isBusy;
-  useEffect(() => {
+  useInsertionEffect(() => {
     const hold = Symbol('hold');
     holds.set(hold, () => latest.current());
     return () => { holds.delete(hold); };
@@ -123,7 +125,7 @@ export function watchTyping(): void {
   const onDone = ({ isTrusted, target }: Event): void => {
     if (!isTrusted || (target instanceof Element && target.closest(`#${NOTICES_ID}`))) return;
     actedAt = performance.now();
-    for (const name of wasOpen.keys()) if (!isTyped(name) || isOpen.has(name)) wasOpen.delete(name);
+    for (const name of wasOpen.keys()) if (isOpen.has(name)) wasOpen.delete(name);
   };
   for (const name of ['pointerdown', 'keydown', 'wheel']) document.addEventListener(name, onDone, { capture: true, passive: true });
 }

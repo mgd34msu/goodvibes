@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { HISTORY_AS_TEXT, isHistoryTokens, isSwitchOn, type ProgramSwitch } from '@goodvibes/contracts/programs';
 import { useReadings, type Reading } from '../lib/readings.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { ReadingLine } from './ReadingLine.tsx';
 
 interface StoredSettings {
@@ -28,7 +29,7 @@ function useStored(settings: readonly { readonly key: string }[], { client, isCo
     });
   };
 
-  useEffect(() => () => setStored({}), [client]);
+  useOnChange([client], () => setStored({}));
   useEffect(() => {
     const known = newest.current;
     if (client && isConnected) for (const { key } of settings) read(key);

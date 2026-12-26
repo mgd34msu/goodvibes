@@ -1,9 +1,10 @@
 import { begunMention, mentionOf } from '@goodvibes/client-runtime';
-import type { ApprovalRecord } from '@goodvibes/contracts';
+import type { ApprovalRecord, LimitedRights } from '@goodvibes/contracts';
 import {
   CORE_SLASH_COMMANDS,
   type SlashCommandDef,
 } from './commands.ts';
+import { hasCommand } from './limited-rights.ts';
 import { UNSAFE_COMPLETION_CHARS_RE, type FilePage } from './mentioned-files.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 
@@ -23,8 +24,10 @@ export function createInlineLineCompleter(options: {
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
   /** The open approval cards, so `/approve` completes only the answers a card offers. */
   readonly getApprovals?: (() => readonly ApprovalRecord[]) | undefined;
+  /** What this connection may do, so that only commands are completed that it may use. */
+  readonly getRights?: (() => LimitedRights | undefined) | undefined;
 }): (line: string, done: (err: null, completed: Completed) => void) => void {
-  const { findFiles, commands, slashMap, getApprovals } = options;
+  const { findFiles, commands, slashMap, getApprovals, getRights } = options;
   const completeFile = async (typed: string): Promise<Completed> => {
     if (!findFiles) return [[], typed];
     const { files, total = files.length } = await findFiles(typed.replace(/^"/, ''));
@@ -38,8 +41,9 @@ export function createInlineLineCompleter(options: {
     if (!line.startsWith('/')) return [[], line];
     const spaceIdx = line.indexOf(' ');
     if (spaceIdx === -1) {
-      const coreNames = commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name)).map((c) => `/${c.name}`);
-      const allKeys = [...slashMap.keys()].map((k) => `/${k}`);
+      const rights = getRights?.();
+      const coreNames = commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name) && hasCommand(rights, c.name)).map((c) => `/${c.name}`);
+      const allKeys = [...slashMap].filter(([, { name }]) => hasCommand(rights, name)).map(([k]) => `/${k}`);
       const coreHits = coreNames.filter((n) => n.startsWith(line));
       if (coreHits.length > 0) return [coreHits, line];
       const allHits = allKeys.filter((n) => n.startsWith(line));

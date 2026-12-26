@@ -502,6 +502,8 @@ export function buildModelWorkspaceModal(input: {
   readonly statusNotice?: string | undefined;
   /** Where the models are from, and which lists are missing. */
   readonly lists?: ModelLists | undefined;
+  /** This connection may choose a model for the chat, and not ask the providers anew or sign in to them. */
+  readonly isLimited?: boolean | undefined;
   readonly cols: number;
   readonly rows: number;
   readonly isLight?: boolean | undefined;
@@ -631,11 +633,10 @@ export function buildModelWorkspaceModal(input: {
           ? `${providersText(view.providerMatches.length)} · ${modelsText(view.syntheticMatches.length + view.modelMatches.length)}`
           : modelsText(view.modelMatches.length);
 
+  const providerHints: readonly KitHint[] = input.isLimited ? [] : [['ctrl+r', 'refresh'], ['ctrl+p', 'auth']];
   const hints: KitHint[] = input.selectedProvider
-    ? [['↑↓', 'move'], ['⏎', 'use'], ['esc', 'back'], ['ctrl+r', 'refresh'], ['ctrl+p', 'auth']]
-    : focused?.kind === 'provider'
-      ? [['↑↓', 'move'], ['⏎', 'open provider'], ['ctrl+r', 'refresh'], ['ctrl+p', 'auth'], ['esc', 'close']]
-      : [['↑↓', 'move'], ['⏎', 'use model'], ['ctrl+r', 'refresh'], ['ctrl+p', 'auth'], ['esc', 'close']];
+    ? [['↑↓', 'move'], ['⏎', 'use'], ['esc', 'back'], ...providerHints]
+    : [['↑↓', 'move'], ['⏎', focused?.kind === 'provider' ? 'open provider' : 'use model'], ...providerHints, ['esc', 'close']];
 
   const frame = beginModal(input.cols, input.rows, {
     title,
@@ -663,7 +664,7 @@ export function buildModelWorkspaceModal(input: {
         ...cats.map((c) => ({ id: `cat:${c}`, label: c, active: c === input.categoryFilter })),
         { id: 'avail', label: input.availableOnly ? '● ready only' : '○ all providers', active: input.availableOnly },
         { id: 'group', label: `group: ${input.groupBy}`, active: input.groupBy !== 'provider' },
-        { id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) },
+        ...(input.isLimited ? [] : [{ id: 'refresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) }]),
       ],
       frame.r,
     );
@@ -706,7 +707,7 @@ export function buildModelWorkspaceModal(input: {
       lines.push(
         { text: '' },
         {
-          text: prov.available || prov.isSyntheticPool
+          text: prov.available || prov.isSyntheticPool || input.isLimited
             ? 'Press Enter to see the models.'
             : 'Press Enter to see the models, or Ctrl+P to sign in or enter a key.',
           style: { fg: tokens.brand },
@@ -759,7 +760,7 @@ export function buildModelWorkspaceModal(input: {
           : []),
         { text: `Source: ${sourceLabel}${ageSuffix ? ` (${ageSuffix})` : ''}`, style: { fg: tokens.textFaint } },
         ...missingLines,
-        ...(!fm.available && !fm.synthetic
+        ...(!fm.available && !fm.synthetic && !input.isLimited
           ? [
               { text: '' },
               { text: 'Press Ctrl+P to sign in or enter a key.', style: { fg: tokens.brand } },

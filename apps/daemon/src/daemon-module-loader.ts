@@ -82,6 +82,7 @@ import { createRepositoryFinder, forgeAddresses, serverOfToken } from './forge-a
 import { MailNotices } from './mail-notices.ts';
 import { isOutside, ModuleStartError, thrownText } from './module-start.ts';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
+import { passkeyHolder } from './passkey-gate.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import { folderInWorktree } from './project-places.ts';
 import { createPurchaseHost } from './purchase-host.ts';
@@ -598,7 +599,7 @@ export function populateOptInCatalog(deps: {
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
-      changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }); },
+      changed: () => { auth.broadcastCustomEvent({ type: 'purchases.updated' }, { adminOnly: true }); },
     }),
     onScheduleDue: channelBridge.handleScheduleDue,
     getTimeZone: () => live.ownerProfileStore?.get()?.timezone,
@@ -682,12 +683,12 @@ export function populateOptInCatalog(deps: {
     onContractsReady: (eng) => {
       live.contractsEngine = eng;
       if (!eng) return;
-      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }); };
+      eng.onChanged = (contractId) => { auth.broadcastCustomEvent({ type: 'contract.updated', contractId }, { adminOnly: true }); };
       eng.onRefused = ({ sessionId, note }) => {
         if (!sink.isClosed() && sink.getSession(sessionId)) engine.addNote({ sessionId, id: `refused_${randomUUID()}`, text: note, tone: 'error' });
       };
     },
-    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }); },
+    onBoardChanged: (projectId) => { auth.broadcastCustomEvent({ type: 'board.updated', projectId }, { adminOnly: true }); },
     onSkillProposalsChanged: () => { auth.broadcastCustomEvent({ type: 'skill-proposals.updated' }, { adminOnly: true }); },
     workflowStepRunner: (step, priorOutputs, signal, context) =>
       turnPipeline.runWorkflowStepInDaemon(
@@ -745,7 +746,7 @@ export function populateOptInCatalog(deps: {
     onChannelsReady: (mgr) => {
       live.channelManager = mgr;
       if (!mgr) return;
-      mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }); };
+      mgr.onChanged = () => { auth.broadcastCustomEvent({ type: 'channels.updated' }, { adminOnly: true }); };
       channelReplies.sendWaiting();
     },
     onWatchersReady: (reg) => { live.watchersRegistry = reg; },
@@ -754,9 +755,13 @@ export function populateOptInCatalog(deps: {
       if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
     },
     onHookRun: daemonCtx.runningHooks.watch,
-    onRecordings: (recordings) => {
-      // Also for a device that may only chat: it dictates, and reads this list
-      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings });
+    onRecordings: () => {
+      if (live.daemonStopped) return;
+      // A device that may only chat dictates too, and gets what is its own
+      auth.broadcastCustomEvent((principal) => ({
+        type: RECORDINGS_CHANGED,
+        recordings: live.voice?.recordings.listOf(isRestrictedDevicePrincipal(principal) ? passkeyHolder(principal) : undefined) ?? [],
+      }));
     },
     onVoiceReady: (voice) => { live.voice = voice; },
     onSshRuns: (areRunning) => {

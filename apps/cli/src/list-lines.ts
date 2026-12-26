@@ -2,6 +2,7 @@
 import { stateWords } from '@goodvibes/client-runtime';
 import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import { firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
+import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
 import { sanitizeDisplayText as clean, stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 const SHOWN_OF_A_MEMORY = 100;
@@ -28,6 +29,26 @@ export const changedLine = (what: string, id: string, isDone: boolean | undefine
 export const withProject = <T extends { readonly projectId?: string | undefined }>(
   rows: readonly T[], projects: ReadonlyArray<{ readonly id: string; readonly name: string }>,
 ): Array<T & InProject> => rows.map((row) => ({ ...row, project: projects.find(({ id }) => id === row.projectId)?.name }));
+
+/** How it is started is left out on a connection that may not set it up. */
+type ListedAcpAgent = Pick<DiscoveredAcpPreset, 'id' | 'displayName' | 'installed'> & Partial<Pick<DiscoveredAcpPreset, 'binary' | 'args'>>;
+
+/** What `acp.agents.list` gives. */
+export interface AcpAgentsAnswer {
+  readonly agents?: readonly ListedAcpAgent[] | undefined;
+  /** Missing on a connection that may not set them up. */
+  readonly presets?: readonly ListedAcpAgent[] | undefined;
+}
+
+/** Null: a service that doesn't know the call. It has the agents this version knows, on this computer. */
+export const shownAcpAgents = (answer: AcpAgentsAnswer | null): readonly ListedAcpAgent[] =>
+  answer?.presets ?? answer?.agents ?? discoverAcpPresets();
+
+export const acpAgentLines = (answer: AcpAgentsAnswer | null): string[] =>
+  shownAcpAgents(answer).map(({ id, displayName, installed, binary, args = [] }) => {
+    const command = binary ? ` (${clean([binary, ...args].join(' '))})` : '';
+    return `${installed ? '✓' : '·'} ${clean(id).padEnd(16)} ${clean(displayName)}${command} [${installed ? 'installed' : 'not installed'}]`;
+  });
 
 export interface ListedMemory { readonly id: string; readonly title: string; readonly content: string }
 

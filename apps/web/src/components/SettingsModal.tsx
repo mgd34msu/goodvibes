@@ -34,6 +34,7 @@ import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '..
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from '../lib/permission-mode-guard.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { isRead, useReadings } from '../lib/readings.ts';
+import { hasSettings, mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -41,11 +42,6 @@ import { emptiedSince } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import { useWantedRow } from '../lib/use-wanted-row.ts';
-import {
-  getStoredWakePhrase,
-  isWakeEnabledInStorage,
-  setWakeSettingsInStorage,
-} from '../lib/voice/wake-settings.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
 import { Connections } from './Connections.tsx';
 import { DecisionModel, useDecisionModel } from './DecisionModel.tsx';
@@ -60,6 +56,7 @@ import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SecretInput } from './SecretInput.tsx';
 import {
+  LIMITED_SECTION_META,
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
   type DriverUsageEntry,
@@ -73,6 +70,7 @@ import { SpeechServices } from './SpeechServices.tsx';
 import { SubscriptionCard } from './SubscriptionCard.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import { Tab } from './Tab.tsx';
+import { WakeWord } from './WakeWord.tsx';
 
 export type { SettingsSection };
 
@@ -145,7 +143,11 @@ export function SettingsModal(props: {
     onOpenPhoneNode,
   } = props;
 
-  const [section, setSection] = useState<SettingsSection>(props.initialSection ?? 'harnesses');
+  const [wantedSection, setSection] = useState<SettingsSection>(props.initialSection ?? 'harnesses');
+  const { rights } = state;
+  const isEverythingHere = mayDoEverything(rights);
+  const section = hasSettings(rights, wantedSection) ? wantedSection : 'appearance';
+  const sectionMeta = isEverythingHere ? SETTINGS_SECTION_META : LIMITED_SECTION_META;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -194,8 +196,6 @@ export function SettingsModal(props: {
   const voiceChoices = useRef(0);
   const [voiceLanguage, setVoiceLanguage] = useState('');
   const [savingVoice, setSavingVoice] = useState(false);
-  const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(isWakeEnabledInStorage);
-  const [wakeWordPhrase, setWakeWordPhrase] = useState<string>(getStoredWakePhrase);
   const [showMemProvenance, setShowMemProvenance] = useState<boolean>(() => safeGetLocalStorage('gv_show_memory_provenance') === '1');
   const usageReqGenRef = useRef(0);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -347,13 +347,13 @@ export function SettingsModal(props: {
 
   // The snapshot holds the drivers' status from when this client connected; ask again on opening.
   useEffect(() => {
-    if (!open || !client || state.connection !== 'connected') return;
+    if (!open || !client || state.connection !== 'connected' || !isEverythingHere) return;
     const reqHostGen = hostGenRef.current;
     void client.openDrivers().then(
       () => { if (isCurrentHost(client, reqHostGen)) noteReading('programs'); },
       (err: unknown) => { if (isCurrentHost(client, reqHostGen)) noteReading('programs', err); },
     );
-  }, [open, client, state.connection]);
+  }, [open, client, state.connection, isEverythingHere]);
 
   const readModules = (): void => {
     void read<{ modules: ModuleEntry[] }>('modules', 'modules.list', {}, (r) => setModules(r.modules));
@@ -401,7 +401,7 @@ export function SettingsModal(props: {
     void getDesktopInfo().then((info) => {
       if (!cancelled) setDesktopInfo(info);
     });
-    if (!client || state.connection !== 'connected') {
+    if (!client || state.connection !== 'connected' || !isEverythingHere) {
       return () => {
         cancelled = true;
       };
@@ -434,19 +434,19 @@ export function SettingsModal(props: {
       unsubPlugins();
       usageReqGenRef.current += 1;
     };
-  }, [open, client, state.connection]);
+  }, [open, client, state.connection, isEverythingHere]);
 
   // Again when one does not start, or was switched off or repaired somewhere else.
   useEffect(() => {
-    if (open && client && state.connection === 'connected') readModules();
-  }, [open, client, state.connection, state.failedModules]);
+    if (open && client && state.connection === 'connected' && isEverythingHere) readModules();
+  }, [open, client, state.connection, state.failedModules, isEverythingHere]);
 
   useEffect(() => {
-    if (!open || state.connection !== 'connected' || !activeSessionId) return;
+    if (!open || state.connection !== 'connected' || !activeSessionId || !isEverythingHere) return;
     void read<{ exposures: Exposure[] }>(exposuresOf(activeSessionId), 'exposure.list', { sessionId: activeSessionId }, (r) => {
       setSessionExposuresBySession((prev) => ({ ...prev, [activeSessionId]: r.exposures }));
     });
-  }, [open, client, state.connection, activeSessionId]);
+  }, [open, client, state.connection, activeSessionId, isEverythingHere]);
 
   if (!open) return null;
   const activeProjectId = state.sessions.find(({ id }) => id === activeSessionId)?.projectId;
@@ -470,7 +470,8 @@ export function SettingsModal(props: {
       || (p.defaultModels ?? []).some((m) => m.toLowerCase().includes(q))),
   );
 
-  const activeMeta = SETTINGS_SECTION_META[section];
+  const activeMeta = sectionMeta[section];
+  const searchable = SETTINGS_SEARCH_INDEX.filter((entry) => hasSettings(rights, entry.section));
 
   const settingsBackdrop = (
     <div ref={backdropRef} className="gv-modal-backdrop gv-settings-backdrop" onClick={onClose}>
@@ -497,14 +498,14 @@ export function SettingsModal(props: {
               ['appearance', Palette],
               ['diagnostics', Activity],
               ['migration', Upload],
-            ] as const).map(([id, Icon]) => {
+            ] as const).filter(([id]) => hasSettings(rights, id)).map(([id, Icon]) => {
               const count = id === 'providers' ? providers.length : modules.length;
               const label = (id === 'providers' || id === 'modules') && isRead(readings[id])
-                ? `${SETTINGS_SECTION_META[id].title} (${count})`
-                : SETTINGS_SECTION_META[id].title;
+                ? `${sectionMeta[id].title} (${count})`
+                : sectionMeta[id].title;
               const hasSearchHit = Boolean(q) && (
                 label.toLowerCase().includes(q)
-                || SETTINGS_SEARCH_INDEX.some((entry) => entry.section === id && (entry.title.toLowerCase().includes(q) || entry.keywords.includes(q)))
+                || searchable.some((entry) => entry.section === id && (entry.title.toLowerCase().includes(q) || entry.keywords.includes(q)))
                 || (id === 'modules' && filteredModules.length > 0)
                 || (id === 'providers' && filteredProviders.length > 0)
               );
@@ -552,7 +553,7 @@ export function SettingsModal(props: {
               <div className="gv-card" style={{ marginBottom: 12 }}>
                 <strong>Go to</strong>
                 <div className="gv-row-wrap">
-                  {SETTINGS_SEARCH_INDEX.filter(
+                  {searchable.filter(
                     (e) => e.title.toLowerCase().includes(q) || e.keywords.includes(q),
                   ).map((e) => (
                     <button
@@ -561,7 +562,7 @@ export function SettingsModal(props: {
                       className={`gv-btn ${section === e.section ? 'gv-btn-accent' : ''}`}
                       onClick={() => setSection(e.section)}
                     >
-                      {e.title}
+                      {isEverythingHere ? e.title : sectionMeta[e.section].title}
                     </button>
                   ))}
                 </div>
@@ -1196,7 +1197,7 @@ export function SettingsModal(props: {
               </div>
             )}
 
-            <Tab id="voice" shown={section}>{section === 'voice' && (
+            <Tab id="voice" shown={section}>{section === 'voice' && isEverythingHere && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
                   <div className="gv-row-between">
@@ -1333,47 +1334,18 @@ export function SettingsModal(props: {
                     </button>
                   </div>
                 </div>
-                <div className="gv-card">
-                  <strong>Wake Word</strong>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Say the wake word and then your message, without touching the page. This browser listens for it with its own speech recognition while GoodVibes is open, in one tab at a time. A speech service from above writes down what you say after it.
-                  </div>
-                  <label className="gv-check-label">
-                    <input
-                      type="checkbox"
-                      checked={wakeWordEnabled}
-                      onChange={(e) => {
-                        const next = e.target.checked;
-                        setWakeWordEnabled(next);
-                        setWakeSettingsInStorage(next, wakeWordPhrase);
-                        void callWithStepUp('settings.set', { key: 'voice.wake.enabled', value: next }).catch(() => {});
-                      }}
-                    />
-                    Listen for the wake word in this browser
-                  </label>
-                  <div className="gv-row">
-                    <input
-                      className="gv-input"
-                      style={{ flex: 1 }}
-                      placeholder="hey goodvibes"
-                      aria-label="Wake word"
-                      value={wakeWordPhrase}
-                      onChange={(e) => setWakeWordPhrase(e.target.value)}
-                    />
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      onClick={() => {
-                        setWakeSettingsInStorage(wakeWordEnabled, wakeWordPhrase);
-                        onNotify(`The wake word is "${wakeWordPhrase.trim() || 'hey goodvibes'}" now`, 'success');
-                      }}
-                    >
-                      Save Wake Word
-                    </button>
-                  </div>
-                </div>
+                <WakeWord
+                  writer="A speech service from above"
+                  onSwitched={(isOn) => void callWithStepUp('settings.set', { key: 'voice.wake.enabled', value: isOn }).catch(() => {})}
+                  onNotify={onNotify}
+                />
               </div>
             )}</Tab>
+            {section === 'voice' && !isEverythingHere && (
+              <div className="gv-dest-stack">
+                <WakeWord writer="The speech service GoodVibes uses" onNotify={onNotify} />
+              </div>
+            )}
 
             {section === 'remote' && isPairingOff && (
               <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-remote-access" onOn={readModules} onError={notifyRpcErr}>
@@ -1466,47 +1438,49 @@ export function SettingsModal(props: {
 
             {section === 'migration' && (
               <div className="gv-dest-stack">
-                <div className="gv-card">
-                  <strong>Import from GoodVibes 3</strong>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Copies your settings, projects, chats, memories and calendar from <code>~/.goodvibes</code>. Version 3 keeps its own data.
+                {isEverythingHere && (
+                  <div className="gv-card">
+                    <strong>Import from GoodVibes 3</strong>
+                    <div className="gv-muted" style={{ fontSize: 12 }}>
+                      Copies your settings, projects, chats, memories and calendar from <code>~/.goodvibes</code>. Version 3 keeps its own data.
+                    </div>
+                    <label className="gv-row" style={{ gap: 8, fontSize: 12, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={archiveV3AfterImport}
+                        onChange={(e) => setArchiveV3AfterImport(e.target.checked)}
+                      />
+                      <span>Then move the files of version 3 into <code>~/.goodvibes/v3</code></span>
+                    </label>
+                    <button
+                      type="button"
+                      className="gv-btn gv-btn-accent"
+                      onClick={async () => {
+                        const reqClient = client;
+                        if (!reqClient) return;
+                        const reqHostGen = hostGenRef.current;
+                        try {
+                          const rep = await callWithStepUp<{
+                            projectsImported: number;
+                            sessionsImported: number;
+                            memoriesImported: number;
+                            archived?: { archivedEntries: string[] };
+                          }>('v3.import', archiveV3AfterImport ? { archiveV3: true } : {});
+                          if (!isCurrentHost(reqClient, reqHostGen)) return;
+                          const copied = `Copied: projects ${rep.projectsImported}, chats ${rep.sessionsImported}, memories ${rep.memoriesImported}.`;
+                          const moved = rep.archived?.archivedEntries.length ? ` Files and folders moved: ${rep.archived.archivedEntries.length}.` : '';
+                          setImportStatus(copied + moved);
+                          onNotify('The import from GoodVibes 3 is done.', 'success');
+                        } catch (err) {
+                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                        }
+                      }}
+                    >
+                      Import
+                    </button>
+                    {importStatus && <div className="gv-pill">{importStatus}</div>}
                   </div>
-                  <label className="gv-row" style={{ gap: 8, fontSize: 12, cursor: 'pointer' }}>
-                    <input
-                      type="checkbox"
-                      checked={archiveV3AfterImport}
-                      onChange={(e) => setArchiveV3AfterImport(e.target.checked)}
-                    />
-                    <span>Then move the files of version 3 into <code>~/.goodvibes/v3</code></span>
-                  </label>
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-accent"
-                    onClick={async () => {
-                      const reqClient = client;
-                      if (!reqClient) return;
-                      const reqHostGen = hostGenRef.current;
-                      try {
-                        const rep = await callWithStepUp<{
-                          projectsImported: number;
-                          sessionsImported: number;
-                          memoriesImported: number;
-                          archived?: { archivedEntries: string[] };
-                        }>('v3.import', archiveV3AfterImport ? { archiveV3: true } : {});
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        const copied = `Copied: projects ${rep.projectsImported}, chats ${rep.sessionsImported}, memories ${rep.memoriesImported}.`;
-                        const moved = rep.archived?.archivedEntries.length ? ` Files and folders moved: ${rep.archived.archivedEntries.length}.` : '';
-                        setImportStatus(copied + moved);
-                        onNotify('The import from GoodVibes 3 is done.', 'success');
-                      } catch (err) {
-                        if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                      }
-                    }}
-                  >
-                    Import
-                  </button>
-                  {importStatus && <div className="gv-pill">{importStatus}</div>}
-                </div>
+                )}
 
                 {isDesktopShell() ? (
                   <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>

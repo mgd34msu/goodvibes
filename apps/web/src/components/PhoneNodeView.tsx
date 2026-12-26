@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { getSharedPhoneNodeExecutor, type PhoneNodeExecutor } from '../lib/phone-node.ts';
 import { getSavedPushDeviceId, savePushDeviceId } from '../lib/push-client.ts';
 import { isRead } from '../lib/readings.ts';
+import { mayDoEverything, useRights } from '../lib/rights.ts';
 import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
 import { AgentOnDevice } from './AgentOnDevice.tsx';
 import { DeviceNotifications } from './DeviceNotifications.tsx';
@@ -22,9 +23,20 @@ export function PhoneNodeView({ client, call, isConnected, changes, executor, is
   readonly executor?: PhoneNodeExecutor | undefined;
   readonly isPrimaryHost: boolean;
 }) {
-  const list = usePairedDevices(client, isConnected, changes);
+  const isEverythingHere = mayDoEverything(useRights());
+  const list = usePairedDevices(client, isConnected && isEverythingHere, changes);
   const [savedId, setSavedId] = useState(() => getSavedPushDeviceId(client));
   useEffect(() => setSavedId(getSavedPushDeviceId(client)), [client]);
+  // The list of devices is for a connection that may do everything. The others are told which one they are.
+  const isAsked = client !== null && isConnected && !isEverythingHere && !savedId;
+  useEffect(() => {
+    if (!isAsked) return undefined;
+    let isOver = false;
+    client?.call<{ readonly deviceId?: string }>('phone.lent', {}).then(({ deviceId: own }) => {
+      if (!isOver && own) choose(own);
+    }, () => {});
+    return () => { isOver = true; };
+  }, [client, isAsked]);
   const { tellError } = useClientCalls(client, onNotify);
   const { devices, reading, load } = list;
   const deviceId = deviceOfBrowser(list, savedId);
@@ -33,7 +45,9 @@ export function PhoneNodeView({ client, call, isConnected, changes, executor, is
     setSavedId(id);
   };
   const isOff = reading?.isOff === true;
-  const mayPair = !isOff && reading?.isRefused !== true;
+  const mayPair = isEverythingHere && !isOff && reading?.isRefused !== true;
+  // Somebody who only signed in here has no paired device, and only a paired one is told anything or lent to the agent.
+  if (!isEverythingHere && !deviceId) return <div className="gv-dest-stack"><ThisDevice onNotify={onNotify} /></div>;
   // This computer's own browser can be lent without the way in for other devices.
   const agent = (
     <AgentOnDevice

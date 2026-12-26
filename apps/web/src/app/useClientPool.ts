@@ -13,6 +13,7 @@ import {
   MultiEnvironmentConnectionPool,
   createInitialClientState,
   isWithCookie,
+  whenLoaded,
   type ClientAccess,
   type ClientRelayOptions,
   type ClientRoute,
@@ -78,6 +79,7 @@ import {
   type DirectPairing,
   type Pairing,
 } from '../lib/relay-pairings.ts';
+import { mayDoEverything } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import {
   safeGetSessionStorage,
@@ -703,8 +705,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     /** Known once the service has told its cluster. */
     let isAlone = false;
     const knowsOtherServices = (): boolean => !isAlone || listMachines(poolRef.current?.listEnvironments() ?? [], activeEnvIdRef.current).length > 1;
-    const refreshClusterMembership = (): Promise<void> =>
-      loadPart(() => import('../lib/cluster-routes.ts'))
+    const refreshClusterMembership = async (): Promise<void> => {
+      const { rights } = await whenLoaded(activeClient);
+      if (cancelled || !mayDoEverything(rights)) return;
+      await loadPart(() => import('../lib/cluster-routes.ts'))
         .then(({ fetchClusterNodeRoutes }) => fetchClusterNodeRoutes(unwrapStepUpRawClient(activeClient)))
         .then((res) => {
           isAlone = new Set(res.routes.map(({ nodeId }) => nodeId)).size <= 1;
@@ -713,6 +717,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           }
         })
         .catch(() => {});
+    };
     void refreshClusterMembership()
       .then(() => loadPart(() => import('../lib/drafts.ts')))
       .then(({ forgetDeletedDrafts }) => (cancelled ? undefined : forgetDeletedDrafts(activeClient, knowsOtherServices())));

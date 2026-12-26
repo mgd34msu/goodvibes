@@ -4,7 +4,7 @@ import type { ResourceInspectorItem } from '../modals.ts';
 import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { sessionFolder, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
 import { showItems, shownItems, type InspectorModal } from './inspector-items.ts';
-import { isModalInFlight, loadResourceInspector, setModalInFlight } from './loaders.ts';
+import { isModalInFlight, loadResourceInspector, MAIN_WORKTREE, setModalInFlight } from './loaders.ts';
 
 /** The worktree whose loss stands in the open item. It goes with the next key press for it. */
 const shownLoss = new WeakMap<InspectorModal, WorktreeLoss>();
@@ -33,7 +33,7 @@ export async function removeWorktree(
 ): Promise<void> {
   const opKey = `worktree:remove:${item.id}`;
   if (isModalInFlight(wm, opKey)) return;
-  if (item.right === 'main') {
+  if (item.right === MAIN_WORKTREE) {
     wm.statusNotice = failedNotice('This is the main folder of the project. Only the other worktrees can be removed.');
     actions.renderNow();
     return;

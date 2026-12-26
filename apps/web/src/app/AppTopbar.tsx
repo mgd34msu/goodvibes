@@ -16,6 +16,7 @@ import { isDesktopShell, isTauriDesktop, openNewDesktopWindow } from '../lib/des
 import { lazy } from '../lib/lazy-part.ts';
 import type { PluginStatusEntry } from '../lib/plugin-ui-state.ts';
 import { applyPwaUpdate, promptPwaInstall, usePwaState } from '../lib/pwa.ts';
+import { mayDoEverything, type Rights } from '../lib/rights.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
@@ -28,6 +29,7 @@ const DesktopHostSwitcher = lazy(() =>
 
 export interface AppTopbarProps {
   readonly hostMountKey: string;
+  readonly rights?: Rights;
   readonly destination: Destination;
   readonly activeSession: SessionRecord | undefined;
   readonly activeProject: ProjectRecord | undefined;
@@ -48,6 +50,7 @@ export interface AppTopbarProps {
 export function AppTopbar(props: AppTopbarProps) {
   const {
     hostMountKey,
+    rights,
     destination,
     activeSession,
     activeProject,
@@ -137,7 +140,7 @@ export function AppTopbar(props: AppTopbarProps) {
             hostEpoch={hostMountKey}
             value={autonomyLevel}
             variant="compact"
-            disabled={connection !== 'connected'}
+            disabled={connection !== 'connected' || !mayDoEverything(rights)}
             onChange={onChangeAutonomy}
           />
         </Suspense>

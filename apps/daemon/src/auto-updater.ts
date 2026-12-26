@@ -9,12 +9,12 @@ import {
   readBoundedTextStrict,
   removeTreeSync,
   resolveSafePublicDestination,
+  STUCK_AFTER_MS,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { RELEASE_PROGRAMS, unpackedSize, unpackedSizeIn, unpackReleaseArchive } from './archive-extract.ts';
 import {
   compareVersions,
-  CRASH_LOOP_WINDOW_MS,
   formatReceiptTimestamp,
   normalizeVersion,
   parseSemver,
@@ -618,7 +618,7 @@ export class DaemonAutoUpdater {
       const { exitCode, stdout, stderr, stopped } = await runCommand([path, '--version'], {
         env,
         signal: this.stopAbortController.signal,
-        stuckAfterMs: CRASH_LOOP_WINDOW_MS,
+        stuckAfterMs: STUCK_AFTER_MS,
       });
       const answer = stdout.trim();
       if (stopped || exitCode !== 0) {

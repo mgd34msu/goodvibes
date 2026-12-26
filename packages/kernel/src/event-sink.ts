@@ -870,8 +870,9 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return this.readWorker !== null && !this.closed;
   }
 
+  /** Whether one of the threads that read has started. Each starts with the first request for it. */
   isReadWorkerRunning(): boolean {
-    return this.readWorker !== null && !this.closed && this.readWorker.isRunning();
+    return !this.closed && [this.readWorker, this.longWorker].some((worker) => worker?.isRunning() === true);
   }
 
   setRetentionPolicy(policy: Partial<EventRetentionPolicy>): EventRetentionPolicy {

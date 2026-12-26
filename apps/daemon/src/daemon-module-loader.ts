@@ -523,7 +523,7 @@ export function populateOptInCatalog(deps: {
   };
 
   const messageSharing = daemonCtx.clusterBridges?.messages;
-  const mailNotices = new MailNotices(sink, channelBridge.dispatchScopedPush, () => messageSharing);
+  const mailNotices = new MailNotices(sink, channelBridge, () => messageSharing);
   messageSharing?.addTaker(() => live.channelManager);
   messageSharing?.addTaker(() => mailNotices);
 
@@ -779,6 +779,7 @@ export function populateOptInCatalog(deps: {
     },
     isIdle: isDaemonIdle,
     onObserveReady: (svc) => { live.observeService = svc; },
+    noticeHooks: daemonCtx.deviceNotices,
     onRemoteAccessReady: (svc) => {
       live.remoteAccessService = svc;
       if (live.relayReachabilityController) {
@@ -791,6 +792,8 @@ export function populateOptInCatalog(deps: {
         auth.disconnectSseDevice(undefined, 'device');
         auth.severRevokedRelayPipes('module-disabled');
       } else {
+        // Only then it can be said whether what a notification tells about is still so.
+        void daemonCtx.whenToolsReady([]).then(() => svc.resumeNotices()).catch(() => {});
         setRelayReachabilityController(createRelayReachabilityForService(svc));
         authoritySync.applyClusterStateToLocal();
         authoritySync.syncClusterDevices();
@@ -1059,6 +1062,7 @@ export function populateOptInCatalog(deps: {
       channelBridge.dispatchScopedPush({
         title: 'Memories put in order',
         body: formatted,
+        about: 'memories',
         requiredAnyScopes: ['admin'],
       });
     },
@@ -1097,6 +1101,7 @@ export function populateOptInCatalog(deps: {
         title: due.length === 1 ? 'A date is coming up' : `${due.length} dates are coming up`,
         body: lines.join(' '),
         data: { kind: 'occasion-due' },
+        about: `dates:${due.map(({ id }) => id).join(',')}`,
         requiredAnyScopes: ['admin'],
       });
     },
@@ -1119,24 +1124,28 @@ export function populateOptInCatalog(deps: {
         channelBridge.dispatchScopedPush({
           title: 'The decision model is asked more often than you set',
           body: alert.breaches.map((b) => `${b.budget}: ${b.actual} instead of at most ${b.maximum}`).join('; '),
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       } else if (alert.kind === 'incomplete-window') {
         channelBridge.dispatchScopedPush({
           title: 'Not all decisions could be counted',
           body: `There were more than ${alert.limit}, so it can't be said whether they are more than you set.`,
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       } else if (alert.kind === 'unavailable') {
         channelBridge.dispatchScopedPush({
           title: 'The decisions could not be counted',
           body: `The record of them can't be read (${alert.reason}).`,
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       } else {
         channelBridge.dispatchScopedPush({
           title: 'The decision model is asked less again',
           body: 'It is back within what you set.',
+          about: 'decisions',
           requiredAnyScopes: ['admin'],
         });
       }

@@ -34,7 +34,9 @@ import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, r
 import { isDesktopShell, isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { fenced } from '../lib/fenced.ts';
 import { folderCommits } from '../lib/folder-commits.ts';
+import { useFollowing } from '../lib/following.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import {
   buildPreviewTunnelWsUrl,
@@ -100,11 +102,26 @@ interface WorktreeView {
   readonly isMain: boolean;
 }
 
-interface PtyTabEntry {
+/** What `pty.list` says of a terminal, and `pty.create` of a new one. */
+interface PtySessionView {
   readonly ptyId: string;
-  readonly label: string;
+  readonly number: number;
   readonly isNativePty: boolean;
+  readonly running: boolean;
+  /** Once it has ended by itself. */
+  readonly exitCode?: number;
 }
+
+interface PtyTabEntry extends PtySessionView {
+  readonly label: string;
+}
+const terminalTab = (terminal: PtySessionView): PtyTabEntry => ({ ...terminal, label: `Shell ${terminal.number}` });
+
+/** So many lines of a part go along with a comment on it. The agent reads the rest itself: a new file is one part. */
+const COMMENTED_LINES = 200;
+
+/** Keeps what is shown when the same comes again, so that nothing is drawn anew. */
+const unlessSame = <T,>(next: T) => (shown: T | null): T => (shown !== null && JSON.stringify(shown) === JSON.stringify(next) ? shown : next);
 
 export function InspectorPanels(props: {
   readonly client: GoodVibesClient;
@@ -180,6 +197,8 @@ export function InspectorPanels(props: {
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<{ readonly filePath: string; readonly oldPath?: string; readonly cwd: string } | null>(null);
   const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk; readonly cwd: string } | null>(null);
+  /** How many of the changed files have a comment being written. */
+  const [commentsOpen, setCommentsOpen] = useState(0);
   const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState<WorktreeToRemove | null>(null);
   const [confirmRestoreCheckpoint, setConfirmRestoreCheckpoint] = useState<{
     readonly checkpoint: ClientRuntimeState['checkpointsBySession'][string][number];
@@ -200,6 +219,7 @@ export function InspectorPanels(props: {
   const ptyTabsRef = useRef<PtyTabEntry[]>(ptyTabs);
   ptyTabsRef.current = ptyTabs;
   const [activePtyId, setActivePtyId] = useState<string | null>(null);
+  const [ptyProblem, setPtyProblem] = useState('');
   const [creatingPty, setCreatingPty] = useState(false);
   const creatingPtyRef = useRef(false);
   const [confirmKillPty, setConfirmKillPty] = useState<{ readonly ptyId: string; readonly label: string } | null>(null);
@@ -330,7 +350,7 @@ export function InspectorPanels(props: {
     setConfirmPluginAction(null);
   }, [selectedPluginPanelKey]);
 
-  const refreshGit = async (modeOverride?: 'head' | 'unstaged' | 'staged'): Promise<void> => {
+  const readGit = async (mode: 'head' | 'unstaged' | 'staged', isByItself: boolean): Promise<void> => {
     const reqCwd = activeCwd;
     if (!reqCwd) {
       setGitStatus(null);
@@ -341,29 +361,29 @@ export function InspectorPanels(props: {
     }
     const reqClient = client;
     const reqHostGen = panelHostGenRef.current;
-    const mode = modeOverride ?? diffMode;
-    const reqGen = ++gitReqGenRef.current;
-    if (mayWork) void folderCommits(reqClient, reqCwd).load();
+    const reqGen = isByItself ? gitReqGenRef.current : ++gitReqGenRef.current;
+    if (mayWork && !isByItself) void folderCommits(reqClient, reqCwd).load();
+    const from: Pick<GoodVibesClient, 'call'> = isByItself ? unwrapStepUpRawClient(reqClient) : reqClient;
     try {
       const [s, d, wt] = await Promise.all([
-        reqClient.call<GitStatusView>('git.status', { cwd: reqCwd }),
-        reqClient.call<GitChanges>('git.diff', { cwd: reqCwd, mode, newFiles: true }),
-        reqClient.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: reqCwd }),
+        from.call<GitStatusView>('git.status', { cwd: reqCwd }),
+        from.call<GitChanges>('git.diff', { cwd: reqCwd, mode, newFiles: true }),
+        from.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: reqCwd }),
       ]);
       if (reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen || activeCwdRef.current !== reqCwd) return;
       const status = s && typeof s === 'object' ? s : null;
       setGitStatus(status);
-      setGitChanges({
+      setGitChanges(unlessSame<GitChangesView>({
         mode,
         diff: typeof d?.diff === 'string' ? d.diff : '',
         ...(Array.isArray(d?.counts) ? { counts: d.counts } : {}),
         ...(Array.isArray(d?.unreadable) ? { unreadable: d.unreadable } : {}),
         status: Array.isArray(status?.files) ? status.files : [],
-      });
+      }));
       setGitChangesError('');
       setWorktrees(Array.isArray(wt?.worktrees) ? wt.worktrees : []);
     } catch (err) {
-      if (reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen || activeCwdRef.current !== reqCwd) return;
+      if (isByItself || reqGen !== gitReqGenRef.current || activeClientRef.current !== reqClient || panelHostGenRef.current !== reqHostGen || activeCwdRef.current !== reqCwd) return;
       const text = errMsg(err);
       setGitStatus(null);
       setGitChanges(null);
@@ -371,35 +391,53 @@ export function InspectorPanels(props: {
       setWorktrees([]);
     }
   };
+  const diffModeRef = useRef(diffMode);
+  diffModeRef.current = diffMode;
+  const askedGitRef = useRef(Promise.resolve());
+  const refreshGit = (mode = diffMode): Promise<void> => {
+    askedGitRef.current = readGit(mode, false);
+    return askedGitRef.current;
+  };
+  const isConnected = state.connection === 'connected';
+  // What an agent has done in this folder since. The apps tell of what they did in Git themselves.
+  const workHere = useMemo(() => {
+    const folderOf = new Map(state.projects.map(({ id, path }) => [id, path]));
+    return state.sessions.filter((s) => (s.worktreePath ?? folderOf.get(s.projectId)) === activeCwd).map(({ id, status }) => {
+      const tools = state.messagesBySession[id]?.at(-1)?.tools ?? [];
+      return `${id} ${status} ${tools.filter(({ finishedAt }) => finishedAt).length}`;
+    }).join();
+  }, [activeCwd, state.messagesBySession, state.projects, state.sessions]);
+  useFollowing(`${workHere} ${state.listChanges?.git}`, {
+    isShown: activeTab === 'git' && isConnected,
+    // What is being written about a part, or asked about it, stays beside that part.
+    isHeld: commentsOpen > 0 || confirmRevertHunk !== null || confirmRevertFilePath !== null,
+  }, async () => {
+    await askedGitRef.current;
+    await readGit(diffModeRef.current, true);
+  });
+
+  const listTerminals = async (from: Pick<GoodVibesClient, 'call'>): Promise<void> => {
+    const { sessions } = await from.call<{ readonly sessions: readonly PtySessionView[] }>('pty.list', {});
+    if (activeClientRef.current !== client) return;
+    setPtyTabs(sessions.map(terminalTab));
+    setPtyProblem('');
+    setActivePtyId((prev) => (sessions.some(({ ptyId }) => ptyId === prev) ? prev : (sessions[0]?.ptyId ?? null)));
+  };
+  useFollowing(String(state.listChanges?.terminals), { isShown: activeTab === 'terminal' && isConnected }, () => listTerminals(unwrapStepUpRawClient(client)));
 
   useEffect(() => {
-    if (state.connection !== 'connected') return undefined;
-    let cancelled = false;
+    if (!isConnected) return undefined;
     if (activeTab === 'git') void refreshGit();
     if (activeTab === 'terminal') {
-      void client.call<{ sessions?: Array<{ ptyId?: string; shell?: string; isNativePty?: boolean }> }>('pty.list', {})
-        .then((res) => {
-          if (cancelled) return;
-          const rawSessions = Array.isArray(res?.sessions) ? res.sessions : [];
-          const mapped = rawSessions
-            .filter((s): s is { ptyId: string; shell?: string; isNativePty?: boolean } => Boolean(s && typeof s.ptyId === 'string' && s.ptyId))
-            .map((s, i) => ({
-              ptyId: s.ptyId,
-              label: `Shell ${i + 1}`,
-              isNativePty: Boolean(s.isNativePty),
-            }));
-          setPtyTabs(mapped);
-          setActivePtyId((prev) =>
-            prev && mapped.some((t) => t.ptyId === prev) ? prev : (mapped[0]?.ptyId ?? null),
-          );
-        })
-        .catch(() => {});
+      void listTerminals(client).catch((err: unknown) => {
+        if (activeClientRef.current !== client) return;
+        setPtyProblem(isStepUpCancelledError(err) ? 'The open terminals are shown once you have used your passkey.' : errMsg(err));
+      });
     }
     return () => {
-      cancelled = true;
       gitReqGenRef.current += 1;
     };
-  }, [activeTab, activeCwd, state.connection, client]);
+  }, [activeTab, activeCwd, isConnected, client]);
 
   /** Looks for dev servers. Those found come with the state. */
   const lookForServers = useCallback(async (from: Pick<GoodVibesClient, 'call'>): Promise<void> => {
@@ -447,8 +485,11 @@ export function InspectorPanels(props: {
   gitChangesRef.current = gitChanges;
   const [drawnFiles, setDrawnFiles] = useState(LIST_PAGE_ROWS);
   useEffect(() => setDrawnFiles(LIST_PAGE_ROWS), [activeCwd, diffMode]);
-  /** Files of `of` that did not fit in with the others and were asked for by themselves. */
-  const [loadedFiles, setLoadedFiles] = useState<{ readonly of: GitChangesView | null; readonly files: ReadonlyMap<string, ChangedFile> }>({ of: null, files: new Map() });
+  /** The files that did not fit in with the others and were asked for by themselves. */
+  const [loadedFiles, setLoadedFiles] = useState<ReadonlyMap<string, ChangedFile>>(new Map());
+  const loadedFilesRef = useRef(loadedFiles);
+  loadedFilesRef.current = loadedFiles;
+  useEffect(() => setLoadedFiles(new Map()), [client, activeCwd, gitChanges?.mode]);
   const refreshGitRef = useRef(refreshGit);
   refreshGitRef.current = refreshGit;
   const onSendToChatRef = useRef(onSendToChat);
@@ -500,26 +541,29 @@ export function InspectorPanels(props: {
     })();
   }, []);
 
-  const handleLoadDiffFile = useCallback((filePath: string) => {
+  const loadDiffFile = useCallback((filePath: string, isByItself: boolean) => {
     const reqClient = activeClientRef.current;
     const reqHostGen = panelHostGenRef.current;
     const of = gitChangesRef.current;
     const file = changedFilesRef.current.find((f) => f.path === filePath);
     if (!of || !file) return;
-    void reqClient.call<GitChanges>('git.diff', {
+    const from: Pick<GoodVibesClient, 'call'> = isByItself ? unwrapStepUpRawClient(reqClient) : reqClient;
+    void from.call<GitChanges>('git.diff', {
       cwd: activeCwdRef.current, mode: of.mode, newFiles: true, filePath, ...(file.oldPath ? { oldPath: file.oldPath } : {}),
     })
       .then((changes) => {
         if (!isCurrentHost(reqClient, reqHostGen) || gitChangesRef.current !== of) return;
-        setLoadedFiles((prev) => ({
-          of,
-          files: new Map<string, ChangedFile>([...(prev.of === of ? prev.files : []), [filePath, withAllLines(file, changes)]]),
-        }));
+        setLoadedFiles((prev) => new Map(prev).set(filePath, withAllLines(file, changes)));
       })
       .catch((err: unknown) => {
-        if (isCurrentHost(reqClient, reqHostGen)) onNotifyRef.current(errMsg(err), 'error');
+        if (!isByItself && isCurrentHost(reqClient, reqHostGen) && !isStepUpCancelledError(err)) onNotifyRef.current(errMsg(err), 'error');
       });
   }, []);
+  const handleLoadDiffFile = useCallback((filePath: string) => loadDiffFile(filePath, false), [loadDiffFile]);
+  // Those that are open stay open when the changes are others, and get their new lines a moment later.
+  useEffect(() => {
+    for (const path of loadedFilesRef.current.keys()) loadDiffFile(path, true);
+  }, [gitChanges, loadDiffFile]);
 
   const handleRequestRevertDiffFile = useCallback((filePath: string) => {
     const cwd = activeCwdRef.current;
@@ -575,10 +619,14 @@ export function InspectorPanels(props: {
   }, []);
 
   const handleSendHunkComment = useCallback((filePath: string, hunk: ParsedDiffHunk, comment: string) => {
-    const excerpt = hunk.lines.slice(0, 8).map((l) => l.text).join('\n');
-    onSendToChatRef.current?.(
-      `Review comment on \`${filePath}:${hunk.newStart}\` (${hunk.header}):\n\`\`\`diff\n${excerpt}\n\`\`\`\n${comment}`,
-    );
+    const lines = hunk.lines.slice(0, COMMENTED_LINES).map((l) => l.text).join('\n');
+    const left = hunk.lines.length - COMMENTED_LINES;
+    onSendToChatRef.current?.([
+      `Review comment on \`${filePath}:${hunk.newStart}\` (${hunk.header}):`,
+      fenced(lines, 'diff'),
+      ...(left > 0 ? [`(The first ${COMMENTED_LINES} lines of this part. The file has the other ${left.toLocaleString('en-US')}.)`] : []),
+      comment,
+    ].join('\n'));
   }, []);
   const visibleFleet = showBgServices ? state.fleet : state.fleet.filter((n) => !n.isBackgroundService);
   const checkpoints = activeSessionId ? (state.checkpointsBySession[activeSessionId] ?? []) : [];
@@ -683,20 +731,14 @@ export function InspectorPanels(props: {
     creatingPtyRef.current = true;
     setCreatingPty(true);
     try {
-      const res = await reqClient.call<{ ptyId: string; isNativePty: boolean }>('pty.create', {
+      const res = await reqClient.call<PtySessionView>('pty.create', {
         cwd: activeCwd || '.',
         cols: 100,
         rows: 28,
       });
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      setPtyTabs((prev) => [
-        ...prev,
-        {
-          ptyId: res.ptyId,
-          label: `Shell ${prev.length + 1}`,
-          isNativePty: res.isNativePty,
-        },
-      ]);
+      setPtyTabs((prev) => [...prev.filter(({ ptyId }) => ptyId !== res.ptyId), terminalTab(res)]);
+      setPtyProblem('');
       setActivePtyId(res.ptyId);
     } catch (err) {
       if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -709,6 +751,7 @@ export function InspectorPanels(props: {
     }
   };
 
+  const activePty = ptyTabs.find((t) => t.ptyId === activePtyId);
   const killPtyTab = async (id: string): Promise<void> => {
     const reqClient = client;
     const reqHostGen = panelHostGenRef.current;
@@ -1172,7 +1215,7 @@ export function InspectorPanels(props: {
                 </div>
               ) : (
                 changedFiles.slice(0, drawnFiles).map((changed) => {
-                  const file = (loadedFiles.of === gitChanges ? loadedFiles.files.get(changed.path) : undefined) ?? changed;
+                  const file = (changed.isCut ? loadedFiles.get(changed.path) : undefined) ?? changed;
                   return (
                     <DiffFileCard
                       key={file.path}
@@ -1184,6 +1227,7 @@ export function InspectorPanels(props: {
                       isNew={file.isNew}
                       isCut={file.isCut}
                       onLoadLines={handleLoadDiffFile}
+                      onCommenting={setCommentsOpen}
                       hasSendToChat={Boolean(onSendToChat)}
                       workspaceRoot={activeCwd}
                       onNotify={onNotify}
@@ -1343,7 +1387,7 @@ export function InspectorPanels(props: {
                   className={`gv-pill ${t.ptyId === activePtyId ? 'active' : ''}`}
                   onClick={() => setActivePtyId(t.ptyId)}
                 >
-                  {t.label}
+                  {t.label}{t.running ? '' : ' (ended)'}
                 </button>
               ))}
             </div>
@@ -1354,18 +1398,19 @@ export function InspectorPanels(props: {
                   key={`${clientHostKey}:${activePtyId}`}
                   client={client}
                   ptyId={activePtyId}
-                  isNativePty={ptyTabs.find((t) => t.ptyId === activePtyId)?.isNativePty}
+                  isNativePty={activePty?.isNativePty}
+                  exitCode={activePty?.exitCode}
                   onNotify={onNotify}
                   onSendToChat={onSendToChat}
-                  onKill={(id) => {
-                    const tab = ptyTabsRef.current.find((t) => t.ptyId === id);
-                    setConfirmKillPty({ ptyId: id, label: tab?.label ?? id });
+                  onKill={(ptyId) => {
+                    if (activePty?.running) setConfirmKillPty({ ptyId, label: activePty.label });
+                    else void killPtyTab(ptyId);
                   }}
                 />
               </Suspense>
             ) : (
               <div className="gv-card gv-muted">
-                No terminal is open. &ldquo;New Terminal&rdquo; opens one in the folder of this project.
+                {ptyProblem || 'No terminal is open. “New Terminal” opens one in the folder of this project.'}
               </div>
             )}
           </>

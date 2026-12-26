@@ -109,6 +109,8 @@ interface RawSessionRow {
   last_usage_json: string | null;
   created_at: number;
   updated_at: number;
+  pinned: number | null;
+  archived: number | null;
 }
 
 interface RawSearchMsgRow extends RawMessageRowWithTree {
@@ -132,6 +134,8 @@ function rowToSession(
     projectId: r.project_id,
     ...(r.parent_session_id ? { parentSessionId: r.parent_session_id } : {}),
     title: r.title,
+    ...(r.pinned ? { pinned: true } : {}),
+    ...(r.archived ? { archived: true } : {}),
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),
     ...(r.options_json ? { options: JSON.parse(r.options_json) as SessionRecord['options'] } : {}),

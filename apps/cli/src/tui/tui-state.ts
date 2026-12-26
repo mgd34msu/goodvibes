@@ -377,6 +377,8 @@ export type ActiveWorkspaceModal =
   | {
       readonly kind: 'sessions';
       sessions: SessionModalEntry[];
+      /** The archived ones are shown instead of the others. */
+      isArchive?: boolean | undefined;
       query: string;
       selectedIndex: number;
       /** The chats whose messages hold the words of the search. */

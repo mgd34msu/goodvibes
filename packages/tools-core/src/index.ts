@@ -33,6 +33,7 @@ import {
   startMarked,
   temporaryPath,
   watchMemory,
+  whenWhole,
   wrapContainedCommand,
   type DnsLookupFn,
   type GitPush,
@@ -86,7 +87,7 @@ export {
   type ResolvedWorkspaceRoots,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
+export { isSensitiveByOtherName, isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { allFilesIn } from './all-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
@@ -322,6 +323,8 @@ export type ToolExposure = 'direct' | 'codemode';
 export interface CoreToolDefinition<TInput = unknown> {
   readonly name: string;
   readonly riskClass: RiskClass;
+  /** A call that a restart cut off can simply be made again. Every tool of the class `read` counts as one. */
+  readonly isRepeatable?: boolean | undefined;
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
   /** Optional explicit JSON Schema (e.g. from MCP servers) overriding Zod conversion. */
@@ -633,16 +636,17 @@ export function createBuiltinCoreTools(options?: {
     | { readonly ok: true; readonly bytes: Buffer }
     | { readonly ok: false; readonly reason: 'missing' | 'symlink' | 'directory' | 'not-regular-file' | 'too-large' | 'io'; readonly error: string };
 
-  const readRegularFileNoFollowBounded = (
+  const readRegularFileNoFollowBounded = async (
     at: PlaceOfFile,
     maxBytes: number,
     label: string,
     actionLabel = 'read',
-  ): BoundedNoFollowReadResult => {
+  ): Promise<BoundedNoFollowReadResult> => {
     const opened = openRegularFile(at, label, actionLabel);
     if (!opened.ok) return opened;
-    const { fd, stat: st } = opened;
+    const { fd } = opened;
     try {
+      const st = await whenWhole(fd, at.realPath);
       if (st.size > maxBytes) {
         return {
           ok: false,
@@ -766,7 +770,7 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: notOpened(input.path, err) };
       }
       if (!inspected.ok) return { ok: false, output: '', error: inspected.error };
-      const textRead = readRegularFileNoFollowBounded(inspected, wholeSize(input.path), input.path, 'read');
+      const textRead = await readRegularFileNoFollowBounded(inspected, wholeSize(input.path), input.path, 'read');
       if (textRead.ok) return readBytes(input, textRead.bytes, ctx.signal);
       return textRead.reason === 'too-large'
         ? showFile(input, largeFile({ file: inspected.realPath }, rangeOf(input), ctx.signal), ctx.signal)
@@ -1124,6 +1128,7 @@ export function createBuiltinCoreTools(options?: {
   const fetchTool: CoreToolDefinition<{ url: string; offset?: number | undefined; raw?: boolean | undefined; timeoutMs?: number | undefined }> = {
     name: 'fetch',
     riskClass: 'network',
+    isRepeatable: true,
     description: 'Fetch the text of a page or another text from a public HTTP/HTTPS URL. Long ones come in pieces (SSRF-protected, marks session exposed).',
     inputSchema: z.object({
       url: z.string().url().describe('Public HTTP or HTTPS URL'),
@@ -1171,6 +1176,7 @@ export function createBuiltinCoreTools(options?: {
   const webSearchTool: CoreToolDefinition<{ query: string; maxResults?: number | undefined }> = {
     name: 'web_search',
     riskClass: 'network',
+    isRepeatable: true,
     description: 'Search the web using configured Brave, Tavily, Exa, Firecrawl, Perplexity, SearXNG, or DuckDuckGo search (cached 5m, marks session exposed).',
     inputSchema: z.object({
       query: z.string().trim().min(1).describe('Search query'),
@@ -1315,7 +1321,7 @@ export function createBuiltinCoreTools(options?: {
           }
           return { ok: false, output: '', error: `Artifact "${safeName}" exceeds ${MAX_TEXT_READ_BYTES} byte read limit.` };
         }
-        const artRead = readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, safeName, 'read');
+        const artRead = await readRegularFileNoFollowBounded(inspected, MAX_TEXT_READ_BYTES, safeName, 'read');
         if (!artRead.ok) {
           return { ok: false, output: '', error: artRead.error };
         }
@@ -1684,6 +1690,8 @@ export class ToolRegistry {
   private readonly tools = new Map<string, CoreToolDefinition>();
   /** For the tools of modules that open files. */
   sessionFiles: SessionFiles | undefined;
+  /** What the next conversation that goes on has to say of the files the tools change. */
+  notes: string[] = [];
 
   /**
    * `projectOf` tells the folder of a session's project, for tools that belong to one, `folderOf` that of the session
@@ -1723,6 +1731,7 @@ export class ToolRegistry {
       riskClass: reg.riskClass,
       description: reg.description,
       inputSchema: reg.inputSchema,
+      ...(reg.isRepeatable ? { isRepeatable: true } : {}),
       ...(reg.writesPath ? { writesPath: true } : {}),
       ...(reg.whyWithheld ? { whyWithheld: reg.whyWithheld } : {}),
       describeActivity: (input, { sessionId, workspaceRoot } = {}) => {

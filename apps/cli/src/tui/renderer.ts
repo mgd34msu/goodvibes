@@ -14,6 +14,7 @@ import {
 import { AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvalNetworkText, nameOfProgram, stateWords } from '@goodvibes/client-runtime';
 import { formatQuestionLines, QUESTION_HINT } from '../plugin-ui-events.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
+import { approvalDetailLines } from './approval-details.ts';
 import {
   detectRasterImageMagicFromBase64,
   MAX_INLINE_IMAGE_BASE64_BYTES,
@@ -142,7 +143,7 @@ export function renderStatusBar(info: TuiStatusBarInfo, theme: TuiThemePalette =
   ];
   const bar = parts.join(ansiWrap(theme.border, ' │ '));
   const hints = info.pendingApprovals > 0
-    ? ansiWrap(theme.warning, 'Keys: y once · a this chat · w this project · n deny · Ctrl+K search and actions')
+    ? ansiWrap(theme.warning, 'Keys: y once · a this chat · w this project · n deny · d details · Ctrl+K search and actions')
     : ansiWrap(theme.muted, 'Ctrl+K search and actions · Ctrl+R what you wrote · Shift+Tab autonomy · Ctrl+O fleet · /help');
   return `${ansiWrap(theme.border, '─'.repeat(width))}\n${bar}\n${hints}\n${ansiWrap(theme.border, '─'.repeat(width))}\n`;
 }
@@ -183,7 +184,7 @@ function wrapApprovalTextLines(raw: string, maxWidth: number, maxLines: number):
   return { lines: out, truncated };
 }
 
-/** Render an inline terminal approval prompt with single-key shortcuts (`y`/`a`/`w`/`n`). */
+/** Render an inline terminal approval prompt with single-key shortcuts (`y`/`a`/`w`/`n`/`d`). */
 export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme(), questionHint = QUESTION_HINT): string {
   const width = getTerminalWidth();
   const innerW = Math.max(24, width - 4);
@@ -231,16 +232,27 @@ export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePale
   const coversBlock = approval.covers
     ? `${wrapApprovalTextLines(`Longer answers cover: ${approval.covers}`, innerW, 4).lines.map((line) => `│ ${ansiWrap(theme.muted, line)}`).join('\n')}\n`
     : '';
-  const onceLabel = approval.networkIsolated ? 'once (offline)' : 'once';
+  const keys = `│ ${question ? questionHint : approvalKeys(approval, theme)}`;
+  return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${coversBlock}${keys}\n${footer}\n`;
+}
+
+/** The keys that answer it, and the one for all that it says. */
+function approvalKeys(approval: ApprovalRecord, theme: TuiThemePalette): string {
   const choices = approvalChoices(approval);
-  const keys = question ? `│ ${questionHint}` : `│ ${[
+  const onceLabel = approval.networkIsolated ? 'once (offline)' : 'once';
+  return [
     ...(choices.includes('once') ? [`[${ansiWrap(theme.success, 'y')}] ${onceLabel}`] : []),
     ...(choices.includes('session') ? [`[${ansiWrap(theme.accent, 'a')}] this chat`] : []),
     ...(choices.includes('workspace') ? [`[${ansiWrap(theme.accent, 'w')}] this project`] : []),
     ...(choices.includes('always') ? [`[${ansiWrap(theme.accent, 'A')}] always`] : []),
     `[${ansiWrap(theme.danger, 'n')}] deny`,
-  ].join('  ')}`;
-  return `\n${border}\n${headerLine}\n${summaryBlock ? `${summaryBlock}\n` : ''}${detailBlock}${networkBlock}${coversBlock}${keys}\n${footer}\n`;
+    `[${ansiWrap(theme.muted, 'd')}] details`,
+  ].join('  ');
+}
+
+/** All that an approval says, and its keys once more, because the card has scrolled away by then. */
+export function renderApprovalDetails(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme()): string {
+  return `\n${approvalDetailLines(approval).join('\n')}\n\n${approvalKeys(approval, theme)}\n`;
 }
 
 /** Render live queued follow-up messages visibly below the stream. */

@@ -1157,6 +1157,7 @@ export function createHomeAssistantModule(
       });
       ctx.registerTool?.({
         name: 'ha_list_states',
+        isRepeatable: true,
         description: `List Home Assistant entities with name, room and state, ${AGENT_DEVICE_ROWS} at a time. Without a search it also tells how many there are of each kind and in each room.`,
         riskClass: 'network',
         inputSchema: z.object({

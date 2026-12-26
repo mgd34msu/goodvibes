@@ -150,7 +150,7 @@ class ArrivingSession {
   }
 
   record(now: number, attached: SessionRecord['workspaceRoots']): SessionRecord {
-    const { session: { title, driverId, model, options, lastUsage, createdAt, activeLeafId: sentLeaf } } = this.sent;
+    const { session: { title, pinned, archived, driverId, model, options, lastUsage, createdAt, activeLeafId: sentLeaf } } = this.sent;
     const activeLeafId = sentLeaf === undefined ? undefined : this.messageIds.get(sentLeaf);
     const { projectId, worktreePath, branchName } = this.place;
     return {
@@ -158,6 +158,8 @@ class ArrivingSession {
       projectId: projectId!,
       ...(this.parentId ? { parentSessionId: this.parentId } : {}),
       title,
+      ...(pinned ? { pinned } : {}),
+      ...(archived ? { archived } : {}),
       driverId,
       ...(model ? { model } : {}),
       ...(options ? { options } : {}),

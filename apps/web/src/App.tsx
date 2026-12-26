@@ -15,7 +15,7 @@ import {
   useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
-  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, sendDesktopNotification, subscribeDesktopMenuEvents,
+  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, subscribeDesktopMenuEvents,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
@@ -27,9 +27,10 @@ import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { hasDestination, mayDoEverything } from './lib/rights.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
-import { isMobileViewport, safeGetLocalStorage,safeSetLocalStorage } from './lib/safe-browser.ts';
+import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
+import { sayWhatIsShown } from './lib/shown-here.ts';
 import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
@@ -40,6 +41,7 @@ import {
   buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl,
   readHashDestination, resolveClusterPeerEnvironmentId, type Destination,
 } from './app/routes-and-cluster.ts';
+import { useChatPlaces } from './app/use-chat-places.ts';
 import { useClientPool, type PendingPairInfo } from './app/useClientPool.ts';
 import { useDeepLinks, type ConfirmDenyApprovalState, type PendingApprovalActionState } from './app/useDeepLinks.ts';
 import { useStepUpQueue } from './app/useStepUpQueue.ts';
@@ -259,7 +261,7 @@ export function App() {
   const clientRef = useRef<GoodVibesClient | null>(null);
   const activeEnvIdRef = useRef<string>('default');
   const hostEpochRef = useRef<number>(1);
-  const prevApprovalsRef = useRef<number>(0);
+  const toldApprovalsRef = useRef(new Set<string>());
   const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const deepLinkSeqRef = useRef<number>(1);
   const initialPairPendingRef = useRef<boolean>(false);
@@ -345,12 +347,6 @@ export function App() {
   const [selectedProjectId, setSelectedProjectId] = usePlaceState<string>('chats.project', 'all');
   const [filterText, setFilterText] = useState('');
   const [showArchived, setShowArchived] = usePlaceState('chats.archived', false);
-  const [pinnedIds, setPinnedIds] = useState<string[]>(() => {
-    try { return JSON.parse(safeGetLocalStorage('gv_pinned_sessions') ?? '[]') as string[]; } catch { return []; }
-  });
-  const [archivedIds, setArchivedIds] = useState<string[]>(() => {
-    try { return JSON.parse(safeGetLocalStorage('gv_archived_sessions') ?? '[]') as string[]; } catch { return []; }
-  });
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [preservedWorktreeConfirm, setPreservedWorktreeConfirm] = useState<{
     readonly sessionId: string;
@@ -546,7 +542,6 @@ export function App() {
     setActiveEnvId,
     setHostEpoch,
     recentlyCreatedSessionRef,
-    prevApprovalsRef,
     initialPairPendingRef,
     pendingPair,
     setPendingPair,
@@ -585,19 +580,11 @@ export function App() {
   const hasCursor = useHasCursor(clientStore);
   const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
 
-  const togglePin = (id: string): void => {
-    setPinnedIds((prev) => {
-      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
-      safeSetLocalStorage('gv_pinned_sessions', JSON.stringify(next));
-      return next;
-    });
-  };
-
-  const toggleArchive = (id: string): void => {
-    setArchivedIds((prev) => {
-      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
-      safeSetLocalStorage('gv_archived_sessions', JSON.stringify(next));
-      return next;
+  const { pinned: pinnedSet, archived: archivedSet, toggle } = useChatPlaces(sessions, callWithStepUp, connection === 'connected' ? activeClientState : null);
+  const togglePlace = (place: 'pinned' | 'archived', id: string): void => {
+    const reqEpoch = hostEpochRef.current;
+    void toggle(place, id).catch((err: unknown) => {
+      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     });
   };
 
@@ -886,15 +873,29 @@ export function App() {
     }
   }, [activeSessionId, connection, sessions]);
 
-  // Trigger desktop notification when a new approval arrives
   useEffect(() => {
-    if (approvals.length > prevApprovalsRef.current) {
-      const latest = approvals[0];
-      if (latest) {
-        void sendDesktopNotification('GoodVibes Asks for Your Approval', latest.summary);
-      }
+    const say = (): void => sayWhatIsShown({
+      scope: resolvePushHostScope(clientRef.current),
+      sessionId: destination === 'chat' ? activeSessionId : undefined,
+      hasFocus: document.hasFocus(),
+    });
+    say();
+    window.addEventListener('focus', say);
+    window.addEventListener('blur', say);
+    return () => {
+      window.removeEventListener('focus', say);
+      window.removeEventListener('blur', say);
+    };
+  }, [activeClientState, activeSessionId, connection, destination]);
+
+  useEffect(() => {
+    for (const approval of approvals) {
+      if (toldApprovalsRef.current.has(approval.id)) continue;
+      toldApprovalsRef.current.add(approval.id);
+      if (document.hasFocus()) continue;
+      const scope = resolvePushHostScope(clientRef.current);
+      void loadPart(() => import('./lib/notes.ts')).then(({ tellOfApproval }) => tellOfApproval(approval, scope)).catch(() => {});
     }
-    prevApprovalsRef.current = approvals.length;
   }, [approvals]);
 
   useEffect(() => {
@@ -1438,8 +1439,6 @@ export function App() {
     }
   }, [callWithStepUp, notify]);
 
-  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
-  const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
   const filteredSessions = useMemo(() => {
     const words = foldedSearchTerms(filterText);
     return sessions
@@ -1602,7 +1601,7 @@ export function App() {
             onAddProject={handleAddProject}
             showArchived={showArchived}
             onToggleShowArchived={() => setShowArchived((v) => !v)}
-            archivedCount={archivedIds.length}
+            archivedCount={archivedSet.size}
             showFilterInput={showFilterInput}
             onToggleShowFilterInput={() => setShowFilterInput((v) => !v)}
             filterText={filterText}
@@ -1625,9 +1624,9 @@ export function App() {
             }}
             pinnedSet={pinnedSet}
             archivedSet={archivedSet}
-            onTogglePin={togglePin}
+            onTogglePin={(id) => togglePlace('pinned', id)}
             onForkSession={handleForkSession}
-            onToggleArchive={toggleArchive}
+            onToggleArchive={(id) => togglePlace('archived', id)}
             onRequestDeleteSession={setConfirmDeleteId}
             onToggleSidebar={toggleSidebar}
             onNewChat={() => void handleNewChat()}

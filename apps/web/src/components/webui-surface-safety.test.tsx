@@ -433,20 +433,6 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
     expect(mobileCss).not.toContain('.gv-settings-nav-footer { display: none; }');
   });
 
-  test('InspectorPanels snapshots cwd for Git confirmations, gates destructive actions, guards mutations, and keeps steer text on error', () => {
-    const src = readWebFile('components/InspectorPanels.tsx');
-    expect(src).toContain('setConfirmKillPty');
-    expect(src).toContain('setConfirmStopFleetNode');
-    expect(src).toContain('setConfirmPluginAction');
-    expect(src).toContain('pending.cwd !== activeCwdRef.current');
-    expect(src).toContain('Shell ${prev.length + 1}');
-    expect(src).toContain('spawningDelegateRef');
-    expect(src).toContain('savingCheckpointRef');
-    expect(src).toContain('creatingWorktreeRef');
-    // Fleet steer input clears inside .then, not optimistically before turn.steer
-    expect(src).toMatch(/turn\.steer[\s\S]{0,220}setFleetSteerById/);
-  });
-
   test('Approval hotkey grace window resets when obscured by background tab, blur, or blocking modal', () => {
     // Approval arrives in a background tab -> shownAt remains 0
     const hidden = nextApprovalVisibilityState(

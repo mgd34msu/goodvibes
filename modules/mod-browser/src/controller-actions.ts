@@ -45,6 +45,8 @@ import {
 export const KEPT_TEXT_CHARS = 32 * 1024;
 /** How often each character of a page is in memory while the page is read, in the browser and here. */
 const COPIES_OF_A_PAGE = 16;
+/** So many fields that don't say what they are for the decision model is asked about, for one snapshot. */
+const FIELDS_ASKED_ABOUT = 6;
 
 /** A control keeps its ref while it has its name and its place in the page, and its ref never goes to another control. */
 function giveRefs(host: BrowserControllerHost, pageId: string, controls: readonly { readonly control: RawDomControl; readonly frame?: FrameAddress | undefined }[]): string[] {
@@ -149,44 +151,28 @@ export async function snapshotControlsInternalImpl(
       || host.hasActiveSecretContainment(pageId)
       || host.secretContainmentEpochByPage.get(pageId) !== startEpoch;
     const port = isContainedOrEpochChanged() ? undefined : host.judgmentPort?.();
-    const enrichedControls: RawDomControl[] = [];
-    let judgedCount = 0;
-    for (const ctrl of controls) {
-      if (
-        port
-        && !isContainedOrEpochChanged()
-        && host.pages.has(pageId)
-        && host.cdpClients.get(pageId) === cdp
-        && judgedCount < 6
-        && ctrl.tag === 'input'
-        && !ctrl.autocomplete
-        && ctrl.inputType !== 'password'
-        && ctrl.name
-      ) {
-        judgedCount += 1;
+    const kinds = new Map<RawDomControl, string>();
+    if (port) {
+      const unclear = controls.filter(({ tag, autocomplete, inputType, name }) => tag === 'input' && !autocomplete && inputType !== 'password' && name);
+      // None of them depends on another, so the snapshot waits only as long as for one.
+      await Promise.all(unclear.slice(0, FIELDS_ASKED_ABOUT).map(async (ctrl) => {
         try {
-          const scrubbedName = host.scrubForPage(ctrl.name, pageId, page.sessionId);
-          const idRun = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserControlIdentityBattery.run(
+          const name = host.scrubForPage(ctrl.name, pageId, page.sessionId);
+          const { readings: { field_kind: kind } } = await withCallLimit(port, CALL_LIMIT_MS, undefined, (signal) => browserControlIdentityBattery.run(
             port,
-            { tag: ctrl.tag, name: scrubbedName, inputType: ctrl.inputType ?? 'text', autocomplete: ctrl.autocomplete ?? '' },
+            { tag: ctrl.tag, name, inputType: ctrl.inputType ?? 'text', autocomplete: ctrl.autocomplete ?? '' },
             { site: 'mod-browser.control-identity', signal },
           ));
-          if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp) {
-            throw new Error(`Browser page "${pageId}" was closed while capturing control snapshot.`);
-          }
-          if (idRun.readings.field_kind.outcome === 'act' && idRun.readings.field_kind.choice !== 'normal') {
-            enrichedControls.push({ ...ctrl, autocomplete: idRun.readings.field_kind.choice });
-            continue;
-          }
-        } catch (err) {
-          if (err instanceof Error && err.message.includes('was closed while capturing control snapshot')) {
-            throw err;
-          }
-          /* fall back to deterministic detector */
+          if (kind.outcome === 'act' && kind.choice !== 'normal') kinds.set(ctrl, kind.choice);
+        } catch {
+          // What the page itself says of the field counts then.
         }
-      }
-      enrichedControls.push(ctrl);
+      }));
     }
+    const enrichedControls = controls.map((ctrl): RawDomControl => {
+      const kind = kinds.get(ctrl);
+      return kind === undefined ? ctrl : { ...ctrl, autocomplete: kind };
+    });
 
     if (!host.pages.has(pageId) || host.cdpClients.get(pageId) !== cdp) {
       throw new Error(`Browser page "${pageId}" was closed while capturing control snapshot.`);

@@ -45,6 +45,8 @@ export { fileAsItWas } from './file-as-it-was.ts';
 export {
   openFolder, openInPlace, openOrMakeFolder, putWholeIn, removeInPlace, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type EntryName, type HeldFolder,
 } from './held-folder.ts';
+export { finishChanges, notesOnChanges, saveIn, textOnChange, whenWhole, type UnfinishedChange } from './several-names.ts';
+export { hasSeveralNames, otherNamesIn, otherNamesOf } from './other-names.ts';
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
@@ -231,6 +233,7 @@ export { unsentTo } from './connection-checks.ts';
 export { computingTime } from './computing-time.ts';
 export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
+export { pinnedHttp2Request } from './http2-request.ts';
 export { isRefused } from './rights.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export { mayHaveArrived, requestFromService, requestsToOther, whyServiceFailed } from './service-request.ts';

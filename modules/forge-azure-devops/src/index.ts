@@ -558,6 +558,7 @@ export function createAzureDevOpsForgeModule(
 
       ctx.registerTool?.({
         name: 'azdo_prs',
+        isRepeatable: true,
         description: 'List Azure DevOps pull requests, 100 at a time: of the repository you work in, or of another one with organization, project and repository.',
         riskClass: 'network',
         inputSchema: z.object({
@@ -583,6 +584,7 @@ export function createAzureDevOpsForgeModule(
 
       ctx.registerTool?.({
         name: 'azdo_work_items',
+        isRepeatable: true,
         description: 'List Azure DevOps work items, the latest changes first, top (default 50) at a time: of the project you work in, or of another one with organization and project.',
         riskClass: 'network',
         inputSchema: z.object({

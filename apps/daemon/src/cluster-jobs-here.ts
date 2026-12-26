@@ -194,7 +194,7 @@ export class JobsHere {
     this.followAgent(job, sessionId);
   }
 
-  /** A step goes on as in a workflow of this machine: in the session it was in, or it is begun again when it is only a tool. */
+  /** A step goes on as in a workflow of this machine: in the session it was in. A tool is called again only when that does no harm. */
   private async goOnWithStep(job: JobHere): Promise<void> {
     job.isCutOff = false;
     const toolName = textOf(paramsOf(job.frame)['toolName']);

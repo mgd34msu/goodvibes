@@ -14,6 +14,7 @@ import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { ArrivedFile } from '@goodvibes/mod-channels';
 import type { CiFailure, CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
+import type { Notice, RemoteAccessService } from '@goodvibes/mod-remote-access';
 import type { CardMaterialRedactor } from '@goodvibes/redaction';
 import type { ScheduleRecord, ScheduleRunContext } from '@goodvibes/mod-schedules';
 import type { SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
@@ -43,6 +44,7 @@ import type {
   DaemonLiveServices,
   NarrowSessionCeilingOverrides,
 } from './daemon-context.ts';
+import type { NoticeAbout } from './device-notices.ts';
 import type { FinishedTurn } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
@@ -66,15 +68,20 @@ interface Taken extends Pick<GotFiles, 'files' | 'missing'> {
   readonly holdReason: string | undefined;
 }
 
+/** What devices are told. Of a long text they get the beginning, and those with limited rights without the owner's details. */
+export interface DeviceNews {
+  readonly title: string;
+  readonly body: string;
+  readonly data?: Readonly<Record<string, unknown>> | undefined;
+  readonly about: NoticeAbout;
+  readonly requiredAnyScopes: readonly ('admin' | 'session:read')[];
+}
+
 export interface DaemonChannelBridge {
-  /** Tells devices something. Of a long text they get the beginning, and those with limited rights without the owner's details. */
-  readonly dispatchScopedPush: (input: {
-    readonly title: string;
-    readonly body: string;
-    readonly data?: Readonly<Record<string, unknown>> | undefined;
-    readonly requiredAnyScopes: readonly ('admin' | 'session:read')[];
-    /** Settles with how many devices were told. */
-  }) => Promise<number>;
+  /** Tells devices something, and goes on trying where that is not possible now. Gives back how many devices there are to tell. */
+  readonly dispatchScopedPush: (news: DeviceNews) => number;
+  /** One try, while something else can tell them otherwise. Settles with how many devices were told. */
+  readonly tellDevicesOnce: (news: DeviceNews) => Promise<number>;
   /** Tells the devices of the user's that a conversation is done. */
   readonly announceFinished: (turn: FinishedTurn) => void;
   readonly screenUntrustedContent: (
@@ -286,38 +293,48 @@ export function createDaemonChannelBridge(deps: {
     }
   };
 
-  const sendScopedPush: DaemonChannelBridge['dispatchScopedPush'] = async (input) => {
-    const remote = live.remoteAccessService;
-    if (!remote || live.daemonStopped || sink.isClosed()) return 0;
+  /** What each device that may know of it is told. */
+  const noticesOf = (remote: RemoteAccessService, { title, body, data, about, requiredAnyScopes }: DeviceNews): readonly Notice[] => {
     const exportCtx = buildDefaultExportRedactionContext({
       profileValues: live.ownerProfileStore?.exportMaskValues() ?? [],
     });
-    const { data } = input;
     const safeData = data && (redactValue(data, 'export', exportCtx) as typeof data);
-    const authorizedDevices = remote.listDevices({ includeRevoked: false }).filter((d) => {
-      if (d.revokedAt !== undefined) return false;
-      return input.requiredAnyScopes.some((scope) => d.scopes.includes(scope));
+    return remote.listDevices({ includeRevoked: false }).flatMap((d) => {
+      if (d.revokedAt !== undefined || !requiredAnyScopes.some((scope) => d.scopes.includes(scope))) return [];
+      // One with all rights sees the same in the app, too.
+      const hasAllRights = d.scopes.includes('admin');
+      const shown = (text: string, maxChars: number): string => {
+        const start = firstChars(text.trim(), PUSH_READ_CHARS);
+        return shortTitle(hasAllRights ? start : redactExportText(start, exportCtx), maxChars);
+      };
+      const sentData = hasAllRights ? data : safeData;
+      return [{
+        deviceId: d.id,
+        title: shown(title, PUSH_TITLE_CHARS),
+        body: shown(body, PUSH_BODY_CHARS),
+        ...(sentData ? { data: sentData } : {}),
+        about,
+        // Should it lose its rights while this waits, it doesn't get what only those with all of them see.
+        scopes: hasAllRights ? ['admin'] : requiredAnyScopes,
+      }];
     });
-    const sent = await Promise.all(
-      authorizedDevices.map((d) => {
-        // One with all rights sees the same in the app, too.
-        const hasAllRights = d.scopes.includes('admin');
-        const shown = (text: string, maxChars: number): string => {
-          const start = firstChars(text.trim(), PUSH_READ_CHARS);
-          return shortTitle(hasAllRights ? start : redactExportText(start, exportCtx), maxChars);
-        };
-        const sentData = hasAllRights ? data : safeData;
-        return remote.dispatchPush({
-          deviceId: d.id,
-          title: shown(input.title, PUSH_TITLE_CHARS),
-          body: shown(input.body, PUSH_BODY_CHARS),
-          ...(sentData ? { data: sentData } : {}),
-        }).then((r) => r.sent, () => 0);
-      }),
-    );
-    return sent.reduce((sum, n) => sum + n, 0);
   };
-  const dispatchScopedPush: DaemonChannelBridge['dispatchScopedPush'] = (input) => sendScopedPush(input).catch(() => 0);
+  const deviceTeller = (): RemoteAccessService | null => (live.daemonStopped || sink.isClosed() ? null : live.remoteAccessService);
+  const dispatchScopedPush: DaemonChannelBridge['dispatchScopedPush'] = (news) => {
+    const remote = deviceTeller();
+    if (!remote) return 0;
+    try {
+      return noticesOf(remote, news).filter((notice) => remote.notify(notice) > 0).length;
+    } catch {
+      return 0;
+    }
+  };
+  const tellDevicesOnce: DaemonChannelBridge['tellDevicesOnce'] = async (news) => {
+    const remote = deviceTeller();
+    if (!remote) return 0;
+    const told = await Promise.all(noticesOf(remote, news).map((notice) => remote.dispatchPush(notice).then(({ sent }) => sent > 0, () => false)));
+    return told.filter(Boolean).length;
+  };
 
   /** The names of the failed checks, cleaned; undefined when one of them is held back. */
   const screenCheckNames = async (target: CiWatchTarget): Promise<string[] | undefined> => {
@@ -344,6 +361,7 @@ export function createDaemonChannelBridge(deps: {
       dispatchScopedPush({
         title: `CI failed: ${repo}@${target.ref}`,
         body,
+        about: `ci:${target.id}`,
         requiredAnyScopes: ['admin'],
       });
     };
@@ -1233,6 +1251,7 @@ export function createDaemonChannelBridge(deps: {
               toolName: ev.approval.toolName,
               riskClass: ev.approval.riskClass,
             },
+            about: `approval:${ev.approval.id}`,
             requiredAnyScopes: ['admin'],
           });
         } else if (ev.type === 'turn.failed') {
@@ -1244,6 +1263,7 @@ export function createDaemonChannelBridge(deps: {
               sessionId: ev.sessionId,
               turnId: ev.turnId,
             },
+            about: `chat:${ev.sessionId}`,
             requiredAnyScopes: ['admin', 'session:read'],
           });
         }
@@ -1257,12 +1277,14 @@ export function createDaemonChannelBridge(deps: {
       title: 'The agent is done',
       body: content.trim() || 'Open the chat to see what it did.',
       data: { kind: 'completion', sessionId, turnId },
+      about: `chat:${sessionId}`,
       requiredAnyScopes: ['admin', 'session:read'],
     });
   };
 
   return {
     dispatchScopedPush,
+    tellDevicesOnce,
     announceFinished,
     screenUntrustedContent,
     handleCiFailure,

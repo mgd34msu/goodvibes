@@ -178,6 +178,10 @@ export function CommandPalette(props: {
     movedByKey.current = true;
     setActiveIndex((i) => (i + by + totalItems) % totalItems);
   };
+  // The browser says that the pointer moved also when the list was scrolled under it
+  const pointedAt = (idx: number) => ({ movementX, movementY }: { readonly movementX: number; readonly movementY: number }): void => {
+    if (movementX !== 0 || movementY !== 0) setActiveIndex(idx);
+  };
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={() => props.onClose()}>
@@ -223,7 +227,7 @@ export function CommandPalette(props: {
                   type="button"
                   className={`gv-palette-item ${activeIndex === idx ? 'active' : ''}`}
                   style={activeIndex === idx ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
-                  onMouseEnter={() => setActiveIndex(idx)}
+                  onPointerMove={pointedAt(idx)}
                   onClick={() => executeIndex(idx)}
                 >
                   <span><strong>{r.title || r.sessionId}</strong>{r.excerpt && <> — <span className="gv-muted">{r.excerpt}</span></>}</span>
@@ -235,7 +239,7 @@ export function CommandPalette(props: {
                   type="button"
                   className={`gv-palette-item ${activeIndex === chats.length ? 'active' : ''}`}
                   style={activeIndex === chats.length ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
-                  onMouseEnter={() => setActiveIndex(chats.length)}
+                  onPointerMove={pointedAt(chats.length)}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => executeIndex(chats.length)}
                 >
@@ -254,7 +258,7 @@ export function CommandPalette(props: {
                 type="button"
                 className={`gv-palette-item ${activeIndex === globalIdx ? 'active' : ''}`}
                 style={activeIndex === globalIdx ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
-                onMouseEnter={() => setActiveIndex(globalIdx)}
+                onPointerMove={pointedAt(globalIdx)}
                 onClick={() => executeIndex(globalIdx)}
               >
                 <span>{a.label} <span className="gv-muted">· {a.group}</span></span>

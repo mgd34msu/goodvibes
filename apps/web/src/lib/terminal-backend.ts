@@ -42,8 +42,15 @@ export interface TerminalBackend extends PtyWriteTarget {
   setTheme(theme: TerminalThemePalette): void;
   setConvertEol(convertEol: boolean): void;
   onData(listener: (data: string) => void): TerminalDisposable;
-  extractRecentText(maxLines?: number, maxChars?: number): string;
+  /** What is marked, otherwise the last lines. */
+  extractRecentText(maxLines: number): TerminalText;
   dispose(): void;
+}
+
+export interface TerminalText {
+  readonly text: string;
+  /** So many lines stand before it. None is counted for what was marked. */
+  readonly linesBefore: number;
 }
 
 export interface GhosttyWasmRuntime {

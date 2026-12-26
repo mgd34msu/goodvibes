@@ -3,20 +3,14 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, ran
 import { hostname } from 'node:os';
 import { z } from 'zod';
 import { defineModule, RefusedError, type GoodVibesModule } from '@goodvibes/contracts';
-import { redactLocalText } from '@goodvibes/redaction';
-import { pinnedHttpRequestAnyAddress, resolveSafePublicDestination, runStatements, type DnsLookupFn } from '@goodvibes/sandbox';
+import { runStatements } from '@goodvibes/sandbox';
 import {
   canonicalNativePushEndpoint,
   decodeAndValidateWebPushKeys,
-  DEFAULT_VAPID_SUBJECT,
-  dispatchNativePlatformPush,
-  encryptWebPushPayload,
   ensurePushSubscriptionPlatformColumns,
   isPushPlatform,
-  isValidVapidSubject,
   MAX_PUSH_ENDPOINT_LENGTH,
   registerNativePushConfigRpcs,
-  signVapidJwt,
   validateNativePushDeviceToken,
   validateNativePushTopic,
   validatePushEndpoint,
@@ -38,6 +32,8 @@ import {
   CompanionTokenManager, expandEffectiveScopeSet, MOD_REMOTE_ACCESS_OWNED_TABLES,
   NativeContinuationStore, PairingAuthorityStore, type PairingAuthoritySnapshot,
 } from './pairing-authority.ts';
+import { PushNotifier, type Notice, type NoticeHooks, type PushDispatcherFn, type PushMessage } from './push-notifier.ts';
+import type { PushRequestOptions } from './push-service.ts';
 import { RelayCodeStore, type RelayCodeRecord } from './relay-codes.ts';
 import { base64UrlDecode, RelayIdentityStore, type RelaySecretStorePort } from './relay-crypto.ts';
 import { encodeRelayPairingPayload, validateRelayUrl, type RelayPairingPayload } from './relay-protocol.ts';
@@ -53,6 +49,7 @@ export * from './handoff-posture.ts';
 export * from './native-push.ts';
 export * from './oidc-sso.ts';
 export * from './pairing-authority.ts';
+export type { Notice, NoticeHooks, PushDispatcherFn, UndeliveredNotice } from './push-notifier.ts';
 export * from './relay-codes.ts';
 export * from './relay-crypto.ts';
 export * from './relay-handshake.ts';
@@ -102,20 +99,11 @@ export const DEFAULT_PAIRING_SCOPES = ['session:read', 'session:write', 'admin']
 export const SIGNED_OUT = 'signed out';
 
 export class VapidKeypairUnreadableError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor() {
+    super(`The saved key for notifications to browsers is damaged. Delete ${VAPID_KEYPAIR_SECRET_KEY} under Keys and Passwords, and switch notifications on again on each device.`);
     this.name = 'VapidKeypairUnreadableError';
   }
 }
-
-export type PushDispatcherFn = (
-  endpoint: string,
-  payload: {
-    readonly title: string;
-    readonly body: string;
-    readonly data?: Readonly<Record<string, unknown>> | undefined;
-  },
-) => Promise<{ readonly delivered: boolean }>;
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -129,9 +117,7 @@ export class RemoteAccessService {
   readonly companionTokens: CompanionTokenManager;
   readonly continuations: NativeContinuationStore;
   private readonly secretStore?: RelaySecretStorePort | undefined;
-  private readonly getExtraSecrets?: (() => readonly string[]) | undefined;
-  private readonly pushDnsLookupFn?: DnsLookupFn | undefined;
-  private readonly pushRequestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
+  private readonly notifier: PushNotifier;
   private cachedVapidKeys: { readonly publicKeyBase64Url: string; readonly publicKeyPem: string; readonly privateKeyPem: string } | null = null;
   private readonly attemptCache = new Map<string, { readonly offer: PairingOffer; readonly scopesKey: string; readonly offersKey: string; readonly mintedBy?: string | undefined }>();
   private readonly handoffAttemptCache = new Map<string, {
@@ -155,20 +141,17 @@ export class RemoteAccessService {
   constructor(
     private readonly db: Database,
     private readonly nowFn: () => number = () => Date.now(),
-    private readonly pushDispatcher?: PushDispatcherFn,
-    options?: {
+    pushDispatcher?: PushDispatcherFn,
+    options?: NoticeHooks & {
       readonly secretStore?: RelaySecretStorePort | undefined;
       readonly getExtraSecrets?: (() => readonly string[]) | undefined;
       readonly isStepUpRequired?: (() => boolean) | undefined;
-      readonly pushDnsLookupFn?: DnsLookupFn | undefined;
-      readonly pushRequestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
+      readonly pushDnsLookupFn?: PushRequestOptions['dnsLookupFn'];
+      readonly pushRequestFn?: PushRequestOptions['requestFn'];
       readonly authoritySigningKey?: Uint8Array | string | undefined;
     },
   ) {
     this.secretStore = options?.secretStore;
-    this.getExtraSecrets = options?.getExtraSecrets;
-    this.pushDnsLookupFn = options?.pushDnsLookupFn;
-    this.pushRequestFn = options?.pushRequestFn;
     runStatements(this.db, `
       CREATE TABLE IF NOT EXISTS mod_pairing_codes (
         id TEXT PRIMARY KEY,
@@ -211,6 +194,17 @@ export class RemoteAccessService {
       );
     `);
     ensurePushSubscriptionPlatformColumns(this.db);
+    this.notifier = new PushNotifier(this.db, {
+      now: this.nowFn,
+      vapidKeys: () => this.getOrCreateVapidKeys(),
+      secrets: options?.secretStore,
+      extraSecrets: options?.getExtraSecrets ?? (() => []),
+      dispatcher: pushDispatcher,
+      dnsLookupFn: options?.pushDnsLookupFn,
+      requestFn: options?.pushRequestFn,
+      isStillSo: options?.isStillSo,
+      onUndelivered: options?.onUndelivered,
+    });
     this.relayIdentity = new RelayIdentityStore(options?.secretStore);
     this.relayCodes = new RelayCodeStore(this.db, this.nowFn, {
       beforeQuery: (now) => {
@@ -291,6 +285,7 @@ export class RemoteAccessService {
   }
 
   dispose(): void {
+    this.notifier.dispose();
     this.cachedVapidKeys = null;
     this.attemptCache.clear();
     this.handoffAttemptCache.clear();
@@ -309,9 +304,7 @@ export class RemoteAccessService {
         try {
           parsed = JSON.parse(raw);
         } catch {
-          throw new VapidKeypairUnreadableError(
-            'Corrupt persisted VAPID keypair in secret store (invalid JSON)',
-          );
+          throw new VapidKeypairUnreadableError();
         }
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const obj = parsed as {
@@ -353,7 +346,7 @@ export class RemoteAccessService {
               }
               storedSpkiDer = storedPub.export({ type: 'spki', format: 'der' }) as Buffer;
             } catch {
-              throw new VapidKeypairUnreadableError('Corrupt persisted VAPID keypair in secret store (invalid P-256 key material)');
+              throw new VapidKeypairUnreadableError();
             }
             const normalizedStoredPem = obj.publicKeyPem.replace(/\r\n/g, '\n').trim();
             const normalizedDerivedPem = derivedPublicKeyPem.replace(/\r\n/g, '\n').trim();
@@ -362,7 +355,7 @@ export class RemoteAccessService {
               || derivedPublicKeyBase64Url !== obj.publicKeyBase64Url
               || normalizedStoredPem !== normalizedDerivedPem
             ) {
-              throw new VapidKeypairUnreadableError('Corrupt persisted VAPID keypair in secret store (public/private key mismatch)');
+              throw new VapidKeypairUnreadableError();
             }
             this.cachedVapidKeys = {
               publicKeyBase64Url: obj.publicKeyBase64Url,
@@ -372,7 +365,7 @@ export class RemoteAccessService {
             return this.cachedVapidKeys;
           }
         }
-        throw new VapidKeypairUnreadableError('Invalid persisted VAPID keypair schema in secret store');
+        throw new VapidKeypairUnreadableError();
       }
     }
     const pair = generateKeyPairSync('ec', {
@@ -1130,7 +1123,10 @@ export class RemoteAccessService {
     readonly platform?: PushPlatform | undefined;
     readonly deviceToken?: string | undefined;
     readonly topic?: string | undefined;
-  }): PushSubscriptionRecord {
+  }): PushSubscriptionRecord & {
+    /** Also for one that had been here and was forgotten, as its service said that it is gone. */
+    readonly isNew: boolean;
+  } {
     const dev = this.db.query<{ id: string; revoked_at: number | null }, [string]>(
       'SELECT id, revoked_at FROM mod_paired_devices WHERE id = ?',
     ).get(input.deviceId);
@@ -1167,7 +1163,7 @@ export class RemoteAccessService {
       ).run(p256dh ?? null, auth ?? null, platform, deviceToken ?? null, topic ?? null, now, existing.id);
       return {
         id: existing.id, deviceId: dev.id, endpoint, platform,
-        ...(deviceToken ? { deviceToken } : {}), ...(topic ? { topic } : {}), createdAt: now,
+        ...(deviceToken ? { deviceToken } : {}), ...(topic ? { topic } : {}), createdAt: now, isNew: false,
       };
     }
     const existingCount = this.db.query<{ c: number }, [string]>(
@@ -1182,7 +1178,7 @@ export class RemoteAccessService {
     ).run(id, dev.id, endpoint, p256dh ?? null, auth ?? null, platform, deviceToken ?? null, topic ?? null, now);
     return {
       id, deviceId: dev.id, endpoint, platform,
-      ...(deviceToken ? { deviceToken } : {}), ...(topic ? { topic } : {}), createdAt: now,
+      ...(deviceToken ? { deviceToken } : {}), ...(topic ? { topic } : {}), createdAt: now, isNew: true,
     };
   }
 
@@ -1213,141 +1209,21 @@ export class RemoteAccessService {
     return { removed: res.changes };
   }
 
-  async dispatchPush(input: {
-    readonly deviceId: string;
-    readonly title: string;
-    readonly body: string;
-    readonly data?: Readonly<Record<string, unknown>> | undefined;
-  }): Promise<{ readonly sent: number }> {
+  /** One try, for whoever waits to hear how it went. */
+  async dispatchPush(input: PushMessage & { readonly deviceId: string }): Promise<{ readonly sent: number }> {
     const dev = this.db.query<{ revoked_at: number | null }, [string]>('SELECT revoked_at FROM mod_paired_devices WHERE id = ?').get(input.deviceId);
     if (!dev || dev.revoked_at !== null) throw new Error(`Active paired device not found: ${input.deviceId}`);
-    const subs = this.db.query<
-      { id: string; endpoint: string; p256dh: string | null; auth: string | null; platform: string | null; device_token: string | null; topic: string | null },
-      [string]
-    >(
-      'SELECT id, endpoint, p256dh, auth, platform, device_token, topic FROM mod_push_subscriptions WHERE device_id = ? LIMIT 16',
-    ).all(input.deviceId);
-    const secretValues = this.getExtraSecrets?.() ?? [];
-    const title = input.title.trim();
-    let sent = 0;
-    const errors: string[] = [];
-    const isSubActive = (subId: string): boolean => {
-      const row = this.db.query<{ id: string }, [string, string]>(
-        'SELECT id FROM mod_push_subscriptions WHERE id = ? AND device_id = ?',
-      ).get(subId, input.deviceId);
-      return row !== null && row !== undefined;
-    };
-    const hasEncryptedSub = !this.pushDispatcher && subs.some((sub) => (sub.platform ?? 'webpush') === 'webpush' && Boolean(sub.p256dh && sub.auth));
-    const vapidKeys = hasEncryptedSub ? this.getOrCreateVapidKeys() : undefined;
-    for (const sub of subs) {
-      if (!this.isDeviceActive(input.deviceId)) break;
-      if (!isSubActive(sub.id)) continue;
-      try {
-        const subPlatform: PushPlatform = isPushPlatform(sub.platform ?? undefined) ? (sub.platform as PushPlatform) : 'webpush';
-        if (subPlatform === 'apns' || subPlatform === 'fcm') {
-          if (!sub.device_token) throw new Error(`Missing device_token for ${subPlatform} push subscription ${sub.id}`);
-          const res = await dispatchNativePlatformPush({
-            platform: subPlatform,
-            deviceToken: sub.device_token,
-            ...(sub.topic ? { topic: sub.topic } : {}),
-            title,
-            body: input.body,
-            ...(input.data ? { data: input.data } : {}),
-            secrets: this.secretStore,
-            dnsLookupFn: this.pushDnsLookupFn,
-            requestFn: this.pushRequestFn,
-            extraSecrets: secretValues,
-          });
-          if (res.deadToken) {
-            this.db.query('DELETE FROM mod_push_subscriptions WHERE id = ?').run(sub.id);
-          } else if (res.delivered) {
-            sent++;
-          } else {
-            errors.push(`${subPlatform.toUpperCase()} push failed: HTTP ${res.status}${res.reason ? ` (${res.reason})` : ''}`);
-          }
-          continue;
-        }
-        const safeEndpoint = validatePushEndpoint(sub.endpoint);
-        if (this.pushDispatcher) {
-          if (!this.isDeviceActive(input.deviceId)) break;
-          if (!isSubActive(sub.id)) continue;
-          const res = await this.pushDispatcher(safeEndpoint, {
-            title,
-            body: input.body,
-            ...(input.data ? { data: input.data } : {}),
-          });
-          if (res.delivered) sent++;
-        } else {
-          const dest = await resolveSafePublicDestination(safeEndpoint, this.pushDnsLookupFn, { requireHttps: true });
-          if (!this.isDeviceActive(input.deviceId)) break;
-          if (!isSubActive(sub.id)) continue;
-          const requester = this.pushRequestFn ?? pinnedHttpRequestAnyAddress;
-          const payloadJson = JSON.stringify({
-            title,
-            body: input.body,
-            ...(input.data ? { data: input.data } : {}),
-          });
-          let resp: Response;
-          if (sub.p256dh && sub.auth) {
-            const vapid = vapidKeys ?? this.getOrCreateVapidKeys();
-            const enc = encryptWebPushPayload({
-              plaintext: payloadJson,
-              clientPublicKeyBase64Url: sub.p256dh,
-              authSecretBase64Url: sub.auth,
-            });
-            const origin = dest.url.origin;
-            const envSubject = process.env['GOODVIBES_VAPID_SUBJECT']?.trim();
-            const subject = envSubject && isValidVapidSubject(envSubject)
-              ? envSubject
-              : DEFAULT_VAPID_SUBJECT;
-            const signed = signVapidJwt({
-              audience: origin,
-              subject,
-              privateKeyPem: vapid.privateKeyPem,
-            });
-            resp = await requester(dest.url, dest.addresses, {
-              method: 'POST',
-              headers: {
-                'content-type': 'application/octet-stream',
-                'content-encoding': 'aes128gcm',
-                ttl: '86400',
-                urgency: 'normal',
-                authorization: `vapid t=${signed.jwt}, k=${vapid.publicKeyBase64Url}`,
-              },
-              signal: AbortSignal.timeout(15_000),
-              body: new Uint8Array(enc.ciphertext),
-            });
-          } else {
-            resp = await requester(dest.url, dest.addresses, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json', ttl: '86400' },
-              signal: AbortSignal.timeout(15_000),
-              body: payloadJson,
-            });
-          }
-          if (resp.status >= 300 && resp.status < 400) {
-            await resp.body?.cancel().catch(() => {});
-            throw new Error(`Refused HTTP ${resp.status} redirect from Web Push endpoint`);
-          }
-          await resp.body?.cancel().catch(() => {});
-          if (resp.status === 404 || resp.status === 410) {
-            // Prune dead browser push subscription per RFC 8030
-            this.db.query('DELETE FROM mod_push_subscriptions WHERE id = ?').run(sub.id);
-          } else if (resp.ok) {
-            sent++;
-          } else {
-            errors.push(`Web Push endpoint returned HTTP ${resp.status}`);
-          }
-        }
-      } catch (err) {
-        if (err instanceof VapidKeypairUnreadableError) throw err;
-        errors.push(redactLocalText(err instanceof Error ? err.message : String(err), secretValues));
-      }
-    }
-    if (sent === 0 && errors.length > 0) {
-      throw new Error(`Push dispatch failed: ${errors[0]}`);
-    }
-    return { sent };
+    return this.notifier.sendOnce(input.deviceId, input);
+  }
+
+  /** Tells a device, and goes on trying for a day when it can't be told now. Gives back how many places of it are told. */
+  notify(notice: Notice): number {
+    return this.notifier.notify(notice);
+  }
+
+  /** Goes on with the notifications that an earlier run has left. */
+  resumeNotices(): void {
+    this.notifier.resume();
   }
 
   verifyAnyDeviceToken(bearerToken: string): { readonly valid: boolean; readonly deviceId?: string | undefined; readonly scopes?: readonly string[] | undefined } {
@@ -1364,22 +1240,6 @@ export class RemoteAccessService {
       }
     }
     return { valid: false };
-  }
-
-  dispatchPushToAll(input: {
-    readonly title: string;
-    readonly body: string;
-    readonly data?: Readonly<Record<string, unknown>> | undefined;
-  }): Promise<number> {
-    const devices = this.listDevices({ includeRevoked: false });
-    return Promise.all(
-      devices.map((d) => this.dispatchPush({
-        deviceId: d.id,
-        title: input.title,
-        body: input.body,
-        ...(input.data ? { data: input.data } : {}),
-      }).then((r) => r.sent).catch(() => 0)),
-    ).then((counts) => counts.reduce((a, b) => a + b, 0));
   }
 }
 
@@ -1694,7 +1554,7 @@ export function createRemoteAccessModule(
   onServiceReady?: (svc: RemoteAccessService | null) => void,
   onDeviceRevoked?: (deviceId: string) => void,
   getCallerPrincipal?: () => RemoteAccessCallerPrincipal | undefined,
-  options?: {
+  options?: NoticeHooks & {
     readonly secretStore?: RelaySecretStorePort | undefined;
     readonly defaultRelayUrl?: (() => string | undefined) | undefined;
     readonly isRelayedCaller?: (() => boolean) | undefined;
@@ -1719,6 +1579,8 @@ export function createRemoteAccessModule(
         getExtraSecrets: options?.getExtraSecrets,
         isStepUpRequired: options?.isStepUpRequired,
         authoritySigningKey: options?.authoritySigningKey,
+        isStillSo: options?.isStillSo,
+        onUndelivered: options?.onUndelivered,
       });
     }
     return service;

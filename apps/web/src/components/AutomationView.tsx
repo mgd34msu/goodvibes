@@ -730,9 +730,7 @@ export function AutomationView(props: {
                   client={client}
                   isConnected={state.connection === 'connected'}
                   workflows={workflows}
-                  fleet={state.fleet}
-                  started={startedRuns}
-                  listChanges={state.listChanges?.workflows}
+                  changes={`${startedRuns} ${state.listChanges?.workflows} ${state.listChanges?.workflowRuns}`}
                   onNotify={onNotify}
                 />
               </div>

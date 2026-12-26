@@ -3,7 +3,7 @@
  * this computer, and only what is new in it is sent. The program there makes the whole file of that beside the old one and
  * puts it in its place, as long as nothing else has written to it. A file with several names has to stay the same one: when
  * the old and the new content are whole on the disk there, it is written into, and whoever looks at a file next finishes
- * that when the program was ended in the middle.
+ * that when the program was ended in the middle. If it isn't found any more, the session says so, and both contents stay there.
  */
 import { randomUUID } from 'node:crypto';
 import { fileSizeText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
@@ -26,6 +26,8 @@ export const PYTHON_SSH_CHANGES = String.raw`
 # The changes that are under way, and those that were given up before they had begun here
 CHANGES = {}
 DROPPED = set()
+# What is put aside for files that were not found to finish them, by their number: whoever opens one under another name finds it
+LOST = {}
 NO_LINK = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 HELD_FOLDER = os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_PATH", os.O_RDONLY)
 OVER = "The connection was lost meanwhile. Nothing was changed."
@@ -56,6 +58,26 @@ def folder_of(full, make=False):
   except BaseException:
     os.close(at)
     raise
+
+def why_not_saved(err, folder, needed=None):
+  # In the words of the computer of the session, within a sentence.
+  if err.errno == errno.EDQUOT:
+    return "your share of the disk with " + folder + " is used up"
+  if err.errno != errno.ENOSPC:
+    return os.strerror(err.errno).lower() if err.errno else str(err)
+  try:
+    st = os.statvfs(folder)
+  except OSError:
+    st = None
+  if st is None or not st.f_blocks:
+    return "the disk with " + folder + " is full"
+  free = st.f_bavail * st.f_frsize
+  text = "%d MB" % (free // 10 ** 6) if free < 10 ** 9 else "%.1f GB" % (free // 10 ** 8 / 10)
+  if needed is not None and free <= needed:
+    return "there is not enough space on the disk: it needs %d MB in %s, and %s are free" % (-(-needed // 10 ** 6), folder, text)
+  if st.f_files and not st.f_favail:
+    return "the disk with %s takes no more files, although %s are free, because its list of files is full. Deleting files makes room" % (folder, text)
+  return "there is not enough space on the disk: %s are free in %s" % (text, folder)
 
 def write_at(fd, data, at):
   left = memoryview(data)
@@ -168,9 +190,17 @@ def writing_alone():
   finally:
     os.close(fd)
 
-def settled(fd):
-  # A file and what it is like, when no other session is just writing into it. Only one with several names is written into.
+def settled(fd, path):
+  # What the file opened from this path is like when no other session is just writing into it. Only one with several names is written into.
   st = os.fstat(fd)
+  aside = LOST.pop(st.st_ino, None)
+  if aside:
+    try:
+      clear_up(aside, path)
+    except (OSError, ValueError):
+      # There is no room for it yet.
+      pass
+    st = os.fstat(fd)
   if st.st_nlink > 1 and OUTPUTS["folder"]:
     with writing_alone():
       st = os.fstat(fd)
@@ -215,7 +245,7 @@ class Change:
         if not overwrites:
           raise
         return
-      self.st = settled(self.old)
+      self.st = settled(self.old, full)
       if not stat.S_ISREG(self.st.st_mode):
         raise NotRead(called(params) + " is not a regular file.")
     except BaseException:
@@ -311,7 +341,7 @@ class Change:
     except FileNotFoundError:
       raise WrittenTo()
     try:
-      st = settled(there)
+      st = settled(there, self.full)
       if not stat.S_ISREG(st.st_mode) or (not is_anyway and state_of(st) != state_of(self.st)):
         raise WrittenTo()
       try:
@@ -354,8 +384,8 @@ class Change:
         try:
           put_content(fd, self.new, size)
         except OSError as err:
-          self.put_back(fd, old, os.strerror(err.errno).lower())
-          raise
+          if not self.put_back(fd, old, why_not_saved(err, os.path.dirname(self.full))):
+            raise
         return state_of(os.fstat(fd))
     finally:
       for one in (there, fd, old):
@@ -363,12 +393,15 @@ class Change:
           os.close(one)
 
   def put_back(self, fd, old, why):
+    # True when it has the new content nevertheless
     os.rename(os.path.join(self.aside, "new"), os.path.join(self.aside, "refused"))
     try:
       put_content(fd, old, os.fstat(old).st_size)
     except OSError:
-      if not is_in_part(fd, old, self.new):
-        return
+      has = what_is_in(fd, old, self.new)
+      # It was only cut off, and nothing else had to be written.
+      if has in ("old", "new"):
+        return has == "new"
       # It stays aside, and whoever looks at a file next puts it back if there is room again.
       left, self.aside = self.aside, None
       raise NotRead("%s could not be saved: %s. Only a part of it is there now. It is put back as soon as that can be done; until then, what it was before is in %s/old." % (called(self.params), why, left))
@@ -390,64 +423,112 @@ class Change:
       if fd is not None:
         os.close(fd)
 
-def is_in_part(fd, old, new):
-  # Whether a file has some of the old and some of the new content, and nothing else.
+def what_is_in(fd, old, new):
+  # Whether a file has the "old" or the "new" content, "some" of both and nothing else, or something "other".
   size, was, will = (os.fstat(one).st_size for one in (fd, old, new))
   if not min(was, will) <= size <= max(was, will):
-    return False
+    return "other"
   is_old = size == was
   is_new = size == will
-  at = 0
-  while at < size:
-    # A disk takes one of these pages as a whole. Where the shorter content ends, the longer one goes on, or nothing yet.
-    length = 4096 - at % 4096
-    if at < min(was, will):
-      length = min(length, min(was, will) - at)
-    now = bytes_at(fd, at, length)
-    as_old, as_new = (now == bytes_at(one, at, len(now)).ljust(len(now), b"\0") for one in (old, new))
-    if not now or (not as_old and not as_new):
-      return False
-    is_old = is_old and as_old
-    is_new = is_new and as_new
-    at += len(now)
-  return not is_old and not is_new
+  for start in range(0, size, PIECE):
+    now = bytes_at(fd, start, PIECE)
+    as_old, as_new = (bytes_at(one, start, len(now)).ljust(len(now), b"\0") for one in (old, new))
+    at = 0
+    while at < len(now):
+      # A disk takes a sector of 512 bytes as a whole. Where the shorter content ends, the longer one goes on in it, or nothing yet.
+      end = at + 512 - at % 512
+      if start + at < min(was, will):
+        end = min(end, min(was, will) - start)
+      part = now[at:end]
+      has_old = part == as_old[at:end]
+      has_new = part == as_new[at:end]
+      if not has_old and not has_new:
+        return "other"
+      is_old = is_old and has_old
+      is_new = is_new and has_new
+      at = end
+  return "new" if is_new else "old" if is_old else "some"
 
-def finish(at):
-  # Saves a file to the end of which a part is still the old one, or puts it back if the new one could not be saved.
+def place_of_number(path, number):
+  # Where the file with this number is: there, or under another name in the same folder.
+  try:
+    if os.lstat(path).st_ino == number:
+      return path
+  except (FileNotFoundError, NotADirectoryError):
+    pass
+  try:
+    with os.scandir(os.path.dirname(path)) as entries:
+      return next((entry.path for entry in entries if entry.inode() == number), None)
+  except (FileNotFoundError, NotADirectoryError):
+    return None
+
+def finish(at, path=None):
+  # Saves a file to the end of which a part is still the old one, or puts it back if the new one could not be saved. False
+  # when it isn't found where it was, or at this path, or when something else has changed it since: the session says that, and
+  # what is put aside stays.
   held = []
   try:
     with open(os.path.join(at, "note")) as note:
       file = json.load(note)
-    held.append(os.open(file["path"], os.O_RDONLY | NO_LINK))
-    st = os.fstat(held[0])
-    if st.st_ino != file["ino"]:
-      return
-    for name in os.listdir(at):
-      if name.startswith("closed-"):
-        mode = int(name[7:], 8)
-        if stat.S_IMODE(st.st_mode) == mode | stat.S_IWUSR:
-          os.fchmod(held[0], mode)
-        os.rmdir(os.path.join(at, name))
     is_refused = os.path.exists(os.path.join(at, "refused"))
     for name in ("old", "refused" if is_refused else "new"):
       held.append(os.open(os.path.join(at, name), os.O_RDONLY | NO_LINK))
-    if is_in_part(*held):
-      try:
-        fd = os.open(file["path"], os.O_RDWR | NO_LINK)
-      except PermissionError:
-        fd = open_closed(file["path"], None, at)
-      held.append(fd)
-      if os.path.samestat(os.fstat(fd), st):
-        whole = held[1 if is_refused else 2]
-        put_content(fd, whole, os.fstat(whole).st_size)
   except (FileNotFoundError, ValueError):
-    # Nothing was written yet, or the file is gone.
-    pass
+    # Nothing was written yet, or all of it was.
+    for fd in held:
+      os.close(fd)
+    return True
+  old, new = held
+  how = "gone"
+  try:
+    place = place_of_number(path or file["path"], file["ino"])
+    if place is not None:
+      there = os.open(place, os.O_RDONLY | NO_LINK)
+      held.append(there)
+      st = os.fstat(there)
+      if st.st_ino == file["ino"]:
+        for name in os.listdir(at):
+          if name.startswith("closed-"):
+            mode = int(name[7:], 8)
+            if stat.S_IMODE(st.st_mode) == mode | stat.S_IWUSR:
+              os.fchmod(there, mode)
+            os.rmdir(os.path.join(at, name))
+        has = what_is_in(there, old, new)
+        how = "changed" if has == "other" else "whole"
+        if has == "some":
+          try:
+            fd = os.open(place, os.O_RDWR | NO_LINK)
+          except PermissionError:
+            fd = open_closed(place, None, at)
+          held.append(fd)
+          if os.path.samestat(os.fstat(fd), st):
+            whole = old if is_refused else new
+            put_content(fd, whole, os.fstat(whole).st_size)
+          else:
+            how = "gone"
+  except FileNotFoundError:
+    # It has just gone.
+    how = "gone"
   finally:
     for fd in held:
       os.close(fd)
+  if how == "whole" and not os.path.exists(os.path.join(at, "said")):
+    return True
+  # Said once, and once more when it is whole again
+  try:
+    if how != "whole":
+      os.mkdir(os.path.join(at, "said"))
+    send({"jsonrpc": "2.0", "method": "file/unfinished", "params": {
+      "path": place if how == "whole" else file["path"], "how": how, "isRefused": is_refused,
+      "old": os.path.join(at, "old"), "next": os.path.join(at, "refused" if is_refused else "new"),
+    }})
+  except FileExistsError:
+    pass
+  if how != "whole":
+    LOST[file["ino"]] = at
+  return how == "whole"
 
-def clear_up(at):
+def clear_up(at, path=None):
   # When a program was ended while it saved a file, what it made beside that goes, and one that is saved in its place is made whole.
   kind, pid, _ = os.path.basename(at).split("-", 2)
   if kind == "unfinished":
@@ -473,8 +554,9 @@ def clear_up(at):
     return
   try:
     with writing_alone():
-      finish(at)
-    shutil.rmtree(at, ignore_errors=True)
+      is_whole = finish(at, path)
+    if is_whole:
+      shutil.rmtree(at, ignore_errors=True)
   finally:
     os.close(mark)
 
@@ -487,8 +569,9 @@ def finish_left():
     names = os.listdir(folder)
   except OSError:
     return
+  known = {os.path.basename(at) for at in list(LOST.values())}
   for name in names:
-    if name.startswith(("change-", "unfinished-")):
+    if name.startswith(("change-", "unfinished-")) and name not in known:
       try:
         clear_up(os.path.join(folder, name))
       except (OSError, ValueError):
@@ -506,10 +589,12 @@ def going_on(params, what):
     try:
       yield change
     except OSError as err:
-      why = os.strerror(err.errno).lower() if err.errno else str(err)
+      name = called(change.params)
       if err.errno in (errno.ENOSPC, errno.EDQUOT) and change.aside and not change.is_writing:
-        why = "there is no room for a copy of it in " + os.path.dirname(change.aside)
-      raise NotRead("%s could not be %s: %s. Nothing was changed." % (called(change.params), what, why))
+        # It has several names, or nothing else may take its place.
+        why = "It can only be written into, so GoodVibes first keeps a copy of it, and there is no room for that: " + why_not_saved(err, os.path.dirname(change.aside))
+        raise NotRead("%s could not be saved. %s. Nothing was changed." % (name, why))
+      raise NotRead("%s could not be %s: %s. Nothing was changed." % (name, what, why_not_saved(err, os.path.dirname(change.full))))
 
 def begin_change(params, overwrites=False):
   finish_left()
@@ -598,8 +683,8 @@ CHANGERS = {
 export type ChangeMethod = 'change_piece' | 'change_put' | 'change_save' | 'change_drop';
 
 /** What the program there needs to begin a change: not what it is, except for a small file, which it can make at once if it isn't there. */
-export function readyChange({ path, calledAs, asksBehindLinks, change, content }: Record<string, unknown>): Record<string, unknown> {
-  const opened = { path, calledAs, asksBehindLinks, change, length: SMALLEST_PIECE };
+export function readyChange({ path, calledAs, asksBehindLinks, alsoCalled, change, content }: Record<string, unknown>): Record<string, unknown> {
+  const opened = { path, calledAs, asksBehindLinks, alsoCalled, change, length: SMALLEST_PIECE };
   if (typeof content !== 'string') return opened;
   return {
     ...opened,

@@ -247,9 +247,9 @@ export async function subscribeDevicePush(
     }
   }
 
-  if (!sub) {
+  const subscribe = async (): Promise<PushSubscription> => {
     try {
-      sub = await reg.pushManager.subscribe({
+      return await reg.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: vapidBytes,
       });
@@ -259,19 +259,28 @@ export async function subscribeDevicePush(
       }
       throw err;
     }
-  }
-
-  const json = sub.toJSON();
-  const p256dh = json.keys?.['p256dh'];
-  const auth = json.keys?.['auth'];
-
-  try {
-    await client.call('remote.registerPush', {
+  };
+  const register = (of: PushSubscription): Promise<{ readonly isNew?: boolean } | undefined> => {
+    const { p256dh, auth } = of.toJSON().keys ?? {};
+    return client.call<{ readonly isNew?: boolean } | undefined>('remote.registerPush', {
       deviceId,
-      endpoint: sub.endpoint,
+      endpoint: of.endpoint,
       ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
       ...(auth && auth.length >= 8 ? { auth } : {}),
     });
+  };
+  sub ??= await subscribe();
+
+  try {
+    const wasKnownThere = savedEndpoint === sub.endpoint && savedDeviceId === deviceId;
+    // The computer had forgotten this address, as nothing arrives there any more: only a new one helps.
+    if ((await register(sub))?.isNew && wasKnownThere) {
+      await sub.unsubscribe().catch(() => {});
+      rotated = true;
+      unsubscribedPriorSub = true;
+      sub = await subscribe();
+      await register(sub);
+    }
   } catch (err) {
     // If registration on the new host failed after rotating/replacing a browser subscription,
     // clean up the orphaned subscription so PUSH_OWNER_SCOPE_KEY never misreports ownership.
@@ -339,11 +348,12 @@ export async function sendTestPush(client: GoodVibesClient, deviceId: string): P
   if (!deviceId.trim()) {
     throw new Error('Pair this device first, so that the computer knows where to send notifications.');
   }
-  await client.call('remote.dispatchPush', {
+  const { sent } = await client.call<{ readonly sent: number }>('remote.dispatchPush', {
     deviceId,
     title: 'A test from GoodVibes',
     body: 'Notifications reach this device.',
   });
+  if (sent === 0) throw new Error('Nothing arrives at this browser\'s address for notifications any more. Press "Set them up again", and it gets a new one.');
 }
 
 /**

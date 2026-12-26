@@ -53,7 +53,7 @@ import {
 import { textColumns, type FullTable, type OfferedWay } from './cell-grid.ts';
 import { MAX_ROWS_TO_OPEN, searchedClosedRow } from './closed-matches.ts';
 import { shownContextUse } from './context-use.ts';
-import { firstRow, listRows, searchMessages } from './found-chats.ts';
+import { firstRow, listRows, searchMessages, showArchive } from './found-chats.ts';
 import { openWithDesktop, writeFullTable } from './full-table.ts';
 import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
@@ -505,6 +505,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
                 actions.renderNow();
               }
             }
+          } else if ((hit.id === 'tab:chats' || hit.id === 'tab:archived') && tui.activeWorkspaceModal?.kind === 'sessions') {
+            showArchive(tui, actions, tui.activeWorkspaceModal, hit.id === 'tab:archived');
           } else if (hit.id.startsWith('session:') && tui.activeWorkspaceModal?.kind === 'sessions') {
             const idx = Number.parseInt(hit.id.slice('session:'.length), 10);
             const target = Number.isFinite(idx) ? listRows(tui.activeWorkspaceModal)[idx] : undefined;

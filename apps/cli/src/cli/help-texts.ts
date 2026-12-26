@@ -516,8 +516,8 @@ export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'su
     'How to use one of them: goodvibes <command> --help. For the terminal app: goodvibes tui --help',
     'Many of them print JSON with --json. --autonomy <level> says how much runs without asking you.',
     '',
-    'It ends with 0 when all went well, 1 after a failure, 2 when the command was written wrong, 3 when the answer or the',
-    'money ran out before the end, 124 when the time was over and 130 when it was stopped.',
+    'It ends with 0 when all went well, 1 after a failure, 2 when the command was written wrong, 3 when the connection was',
+    'lost before the end or the money ran out, 124 when the time was over and 130 when it was stopped.',
     '',
   ].join('\n');
 }

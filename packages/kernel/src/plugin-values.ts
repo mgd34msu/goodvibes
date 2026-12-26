@@ -74,7 +74,7 @@ export class PluginValues implements PluginValueStore {
     if (this.isClosed()) return undefined;
     const id = pluginIdOf(pluginId);
     assertKey(key);
-    return this.inTurn(id, key, () => {
+    return this.inTurn<PluginValue | undefined>(id, key, () => {
       const row = this.db.query<{ value_json: string; size_bytes: number; value_id: number | null }, [string, string]>(
         'SELECT value_json, size_bytes, value_id FROM plugin_kv_storage WHERE plugin_id = ? AND key = ?',
       ).get(id, key);

@@ -810,7 +810,7 @@ export function openExternalEditor(
   const rawEditor = (env['VISUAL'] || env['EDITOR'] || 'vi').trim();
   const argv = splitCommandLine(rawEditor);
   if (argv.length === 0 || !argv[0]) {
-    return { ok: false, text: initialText, error: 'No $VISUAL or $EDITOR configured' };
+    return { ok: false, text: initialText, error: 'No editor is set. VISUAL or EDITOR says which one opens.' };
   }
   let tmpDir: string | undefined;
   try {
@@ -821,7 +821,7 @@ export function openExternalEditor(
     try { chmodSync(tmpPath, 0o600); } catch { /* ignore */ }
     const exitCode = runInteractiveTtyCommand([...argv, tmpPath], { env });
     if (exitCode !== 0) {
-      return { ok: false, text: initialText, error: `Editor "${argv[0]}" exited with code ${exitCode}` };
+      return { ok: false, text: initialText, error: `"${argv[0]}" ended with an error (${exitCode}). Your text is as it was before.` };
     }
     const edited = readFileSync(tmpPath, 'utf8').replace(/\r\n?/g, '\n');
     return { ok: true, text: edited };

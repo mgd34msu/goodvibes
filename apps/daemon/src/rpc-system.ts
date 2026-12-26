@@ -205,7 +205,6 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     autoUpdater,
     updates,
     live,
-    auth,
     containment,
     activeDriverSessions,
     pausedFleetSessions,
@@ -877,7 +876,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     description: 'Tell the agent why a device did not do what it was asked for',
     inputSchema: z.object({
       commandId: z.string().min(1),
-      why: z.enum(['never', 'notAllowed', 'notPossible', 'notSent', 'gone', 'unknown'] satisfies readonly WhyNotDone[]),
+      why: z.enum(['never', 'notAllowed', 'notPossible', 'notSent', 'gone', 'unknown'] as const satisfies readonly WhyNotDone[]),
       deviceId: z.string().min(1).optional(),
     }),
     handler: async ({ why, ...request }) => handlePhoneCommandResult({ ...request, ok: false, error: NOT_DONE_ON_DEVICE[why] }),

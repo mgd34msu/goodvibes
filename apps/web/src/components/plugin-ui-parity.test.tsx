@@ -896,6 +896,7 @@ describe('Plugin pageSlot persistence, sign-out/host-switch clearing, setStatus/
         onOpenArtifacts={() => {}}
         onOpenInspector={() => {}}
         onToggleInspector={() => {}}
+        onNotify={() => {}}
       />,
     );
     expect(topbarHtml).toContain('data-plugin-status-slot="true"');

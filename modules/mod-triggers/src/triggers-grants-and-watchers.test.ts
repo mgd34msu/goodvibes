@@ -12,7 +12,7 @@ import {
   verifyActionGrant,
   type ExtractorSpec,
   type TriggerApprovedAction,
-  type TriggerEvaluationOutcome,
+  type TriggeredChat,
   type TriggerRuleOperator,
 } from './index.ts';
 
@@ -254,7 +254,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
     try {
       // 1. RPC riskClass audit + stream prompt dispatch
       const rpcs = new Map<string, { riskClass: string; handler: (input: unknown) => Promise<unknown> }>();
-      const promptDispatches: TriggerEvaluationOutcome[] = [];
+      const promptDispatches: TriggeredChat[] = [];
       const mod = createTriggersModule(db, undefined, {
         onPromptTrigger: (outcome) => { promptDispatches.push(outcome); },
       });
@@ -995,7 +995,7 @@ describe('mod-triggers grants, extractors, stateful operators, and stream watche
         confirmedBy: 'owner',
       })).toThrow(/disposed/i);
       expect(() => eng.revokeGrant(grant.id)).toThrow(/disposed/i);
-      const grantRes = await eng.executeGrant(grant.id, grant.digest, undefined, grant.approvedAction);
+      const grantRes = await eng.executeGrant(grant.id, grant.digest, grant.approvedAction);
       expect(grantRes.ok).toBe(false);
       expect(grantRes.refused).toBe(true);
       expect(grantRes.stderr).toContain('disposed');

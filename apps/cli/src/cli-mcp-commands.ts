@@ -215,7 +215,7 @@ export function repinMcpServerOffline(dataDir: string, serverName: string): Offl
           parsed = JSON.parse(readFileSync(pinFilePath, 'utf8'));
         } catch (err) {
           throw new Error(
-            `Corrupt MCP tool pin file at "${pinFilePath}": ${err instanceof Error ? err.message : String(err)}. Refusing to fail open.`,
+            `The list of the tools you know of your MCP servers is damaged, so nothing was changed: ${pinFilePath} (${err instanceof Error ? err.message : String(err)})`,
           );
         }
         if (
@@ -227,7 +227,7 @@ export function repinMcpServerOffline(dataDir: string, serverName: string): Offl
           || (parsed as { servers?: unknown }).servers === null
           || Array.isArray((parsed as { servers?: unknown }).servers)
         ) {
-          throw new Error(`Invalid MCP tool pin file structure at "${pinFilePath}". Refusing to fail open.`);
+          throw new Error(`The list of the tools you know of your MCP servers is damaged, so nothing was changed: ${pinFilePath}`);
         }
 
         const rawServers = (parsed as { servers: Record<string, unknown> }).servers;
@@ -322,16 +322,31 @@ export interface BoundedStdioLineReader {
   readonly close: () => void;
 }
 
+/** So much is kept of both ends of a line that is too long. The id of a request stands at one of them. */
+const KEPT_END_CHARS = 4_096;
+const JSON_TEXT = String.raw`"(?:[^"\\]|\\.)*"`;
+const JSON_ID = String.raw`(${JSON_TEXT}|-?\d+)`;
+const REQUEST_START = new RegExp(String.raw`^\s*\{(?:\s*"(?:jsonrpc|id)"\s*:\s*(?:${JSON_TEXT}|-?\d+)\s*,)*\s*"method"\s*:`);
+const ID_AT_START = new RegExp(String.raw`^\s*\{(?:\s*"(?:jsonrpc|method)"\s*:\s*${JSON_TEXT}\s*,)*\s*"id"\s*:\s*${JSON_ID}`);
+const ID_AT_END = new RegExp(String.raw`"id"\s*:\s*${JSON_ID}\s*(?:,\s*"jsonrpc"\s*:\s*${JSON_TEXT}\s*)?\}\s*$`);
+
+/** The id a refusal has to carry, so that whoever asked doesn't wait for ever. None when the line is an answer itself. */
+function requestIdOf(start: string, end: string): string | number | null {
+  if (!REQUEST_START.test(start)) return null;
+  const id = (ID_AT_START.exec(start) ?? ID_AT_END.exec(end))?.[1];
+  return id === undefined ? null : JSON.parse(id) as string | number;
+}
+
 /**
  * Reads the lines that another program writes to `mcp serve` and `acp`, one message each. Of a line longer than
- * `maxLineChars` nothing is kept, and what follows it is read again.
+ * `maxLineChars` only the id is read, and what follows it is read again.
  */
 export function createBoundedStdioLineReader(
   stream: NodeJS.ReadableStream,
   opts: {
     readonly maxLineChars?: number | undefined;
     readonly onLine: (line: string) => void;
-    readonly onOversizedLine: (maxLineChars: number) => void;
+    readonly onOversizedLine: (requestId: string | number | null) => void;
     readonly onClose: () => void;
   },
 ): BoundedStdioLineReader {
@@ -340,25 +355,33 @@ export function createBoundedStdioLineReader(
   /** What has come of a line that isn't complete yet. */
   let parts: string[] = [];
   let partsChars = 0;
-  /** The rest of a line that is too long is thrown away. */
-  let isTooLong = false;
+  /** Both ends of a line that is too long. The rest of it is thrown away. */
+  let tooLong: { readonly start: string; end: string } | undefined;
   let closed = false;
 
   const add = (text: string): void => {
-    if (isTooLong) return;
+    if (tooLong) {
+      tooLong.end = (tooLong.end + text).slice(-KEPT_END_CHARS);
+      return;
+    }
     parts.push(text);
     partsChars += text.length;
-  };
-  const endLine = (): void => {
-    const rawLine = parts.join('');
-    const wasTooLong = isTooLong;
+    if (partsChars <= maxLineChars) return;
+    const line = parts.join('');
+    // Copies: a piece cut out of the line would keep all of it in memory.
+    const copyOf = (piece: string): string => Buffer.from(piece).toString();
+    tooLong = { start: copyOf(line.slice(0, KEPT_END_CHARS)), end: copyOf(line.slice(-KEPT_END_CHARS)) };
     parts = [];
     partsChars = 0;
-    isTooLong = false;
-    if (wasTooLong) return;
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-    if (line.length > maxLineChars) opts.onOversizedLine(maxLineChars);
-    else opts.onLine(line);
+  };
+  const endLine = (): void => {
+    const line = parts.join('');
+    const refused = tooLong;
+    parts = [];
+    partsChars = 0;
+    tooLong = undefined;
+    if (refused) opts.onOversizedLine(requestIdOf(refused.start, refused.end));
+    else opts.onLine(line.endsWith('\r') ? line.slice(0, -1) : line);
   };
 
   const finish = (flushTrailing: boolean): void => {
@@ -370,7 +393,7 @@ export function createBoundedStdioLineReader(
     stream.off('error', onError);
     if (flushTrailing) {
       add(decoder.end());
-      if (partsChars > 0) endLine();
+      if (partsChars > 0 || tooLong) endLine();
     }
     parts = [];
     opts.onClose();
@@ -387,11 +410,6 @@ export function createBoundedStdioLineReader(
       if (closed) return;
     }
     add(text.slice(from));
-    if (partsChars <= maxLineChars) return;
-    parts = [];
-    partsChars = 0;
-    isTooLong = true;
-    opts.onOversizedLine(maxLineChars);
   };
 
   const onEnd = (): void => finish(true);
@@ -590,11 +608,11 @@ export async function handleMcpServeCommand(input: {
           });
           inflightLines.add(p);
         },
-        onOversizedLine: () => {
+        onOversizedLine: (id) => {
           if (shuttingDown) return;
           out(`${JSON.stringify({
             jsonrpc: '2.0',
-            id: null,
+            id,
             error: { code: -32600, message: CALL_TOO_LARGE },
           })}\n`);
         },

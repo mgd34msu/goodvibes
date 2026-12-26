@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync } from
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { isUnknownMethod, nameOfProgram, readWholeList, stateWords, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { isUnknownMethod, nameOfProgram, readWholeList, stateWords, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { TailscaleState } from '@goodvibes/client-runtime/tailscale';
 import {
   aboutDeletingWorkflow,
@@ -567,7 +567,7 @@ export async function handleServiceSubcommand(
   return 2;
 }
 
-async function ensureModuleRpc<T>(
+export async function ensureModuleRpc<T>(
   client: GoodVibesClient,
   moduleId: string,
   method: string,
@@ -1105,13 +1105,17 @@ export async function handleExtendedSubcommand(input: {
     renderFleetOnce(res.nodes);
 
     if (watch) {
-      await new Promise<void>((resolveWatch) => {
+      return await new Promise<number>((resolveWatch) => {
         let done = false;
+        const complain = (error: string, stopReason: string): void => {
+          if (output === 'text') errOut(`${sanitizeDisplayText(error)}\n`);
+          else out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason, error })}\n`);
+        };
         let timer: ReturnType<typeof setTimeout> | null = null;
         let debounceTimer: ReturnType<typeof setTimeout> | null = null;
         let refreshInFlight = false;
         let refreshPending = false;
-        const finishWatch = (): void => {
+        const endWatch = (code: number): void => {
           if (done) return;
           done = true;
           if (timer) clearTimeout(timer);
@@ -1119,8 +1123,9 @@ export async function handleExtendedSubcommand(input: {
           unsub();
           unsubState();
           for (const signal of endSignals()) process.off(signal, finishWatch);
-          resolveWatch();
+          resolveWatch(code);
         };
+        const finishWatch = (): void => endWatch(0);
         const runRefresh = (): void => {
           if (done) return;
           if (refreshInFlight) {
@@ -1136,7 +1141,9 @@ export async function handleExtendedSubcommand(input: {
                 renderFleetOnce(next.nodes);
               }
             })
-            .catch(() => {})
+            .catch((err: unknown) => {
+              if (!done) complain(whyNotDone('The agents could not be read', err), 'failed');
+            })
             .finally(() => {
               refreshInFlight = false;
               if (!done && refreshPending) {
@@ -1158,8 +1165,19 @@ export async function handleExtendedSubcommand(input: {
             scheduleRefresh();
           }
         });
-        const unsubState = client.subscribeState((st) => {
-          if (st.connection === 'disconnected') finishWatch();
+        let isAway = false;
+        const unsubState = client.subscribeState(({ connection, isRemoved, lastError }) => {
+          if (done) return;
+          if (isRemoved) {
+            complain(lastError ?? 'The connection to GoodVibes was lost while watching.', 'disconnected');
+            endWatch(3);
+          } else if (connection === 'connected') {
+            if (isAway) scheduleRefresh();
+            isAway = false;
+          } else if (!isAway) {
+            isAway = true;
+            complain('The connection to GoodVibes is lost. The list comes again when it is back.', 'disconnected');
+          }
         });
         for (const signal of endSignals()) process.on(signal, finishWatch);
         if (timeoutMs && timeoutMs > 0) {

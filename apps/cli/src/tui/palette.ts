@@ -139,6 +139,8 @@ export async function runInteractivePicker(options: {
   readonly items: readonly PickerItem[];
   /** The same items with more to search in, once that is read. */
   readonly later?: Promise<readonly PickerItem[]> | undefined;
+  /** What is said instead of an empty list. */
+  readonly whenEmpty?: string | undefined;
   readonly placeholder?: string | undefined;
   readonly theme?: TuiThemePalette | undefined;
   readonly out: (s: string) => void;
@@ -148,6 +150,10 @@ export async function runInteractivePicker(options: {
   readonly onAbort?: (() => void) | undefined;
 }): Promise<PickerItem | null> {
   const effectiveAccessible = Boolean(options.accessible || process.env['TERM'] === 'dumb');
+  if (options.items.length === 0) {
+    options.out(`${options.whenEmpty ?? 'There is nothing to choose from.'}\n`);
+    return null;
+  }
   if (effectiveAccessible) {
     if (!options.readLine && !options.stdin && (!process.stdin.isTTY || !process.stdout.isTTY)) {
       return null;
@@ -172,8 +178,9 @@ export async function runInteractivePicker(options: {
       if (/^\d+$/.test(trimmed) && num >= 1 && num <= shown.length) {
         return shown[num - 1] ?? null;
       }
-      const hits = filterPickerItems(await (options.later ?? options.items), trimmed);
-      return hits[0] ?? null;
+      const [hit] = filterPickerItems(await (options.later ?? options.items), trimmed);
+      if (!hit) options.out(`Nothing matches "${sanitizeDisplayText(trimmed)}".\n`);
+      return hit ?? null;
     };
     if (options.readLine) {
       const line = await options.readLine();

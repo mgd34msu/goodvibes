@@ -336,7 +336,7 @@ async function finishOne(aside: string, place: string | undefined): Promise<void
   if (!note || typeof how !== 'string') {
     await rm(aside, { recursive: true, force: true });
     unsaid.delete(aside);
-    if (how && wasSaid) unsaid.set(aside, textOnChange({ ...note, how: 'whole', path: how.wholeAt }));
+    if (note && how && typeof how === 'object' && wasSaid) unsaid.set(aside, textOnChange({ ...note, how: 'whole', path: how.wholeAt }));
     return;
   }
   lost.set(note.ino, aside);

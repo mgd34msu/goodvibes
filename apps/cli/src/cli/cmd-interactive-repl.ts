@@ -10,6 +10,7 @@ import {
   SECRET_WANTED,
   secretEndText,
   secretPromptIn,
+  stateWords,
   unofferedApprovalText,
   whyNotDone,
   type GoodVibesClient,
@@ -1170,6 +1171,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           const picked = await invokePicker({
             title: 'Models',
             items: modelItems,
+            whenEmpty: 'There are no models to choose from.',
             placeholder: 'Search by name…',
             theme: getEffectiveTheme(),
             out: writeInline,
@@ -1620,6 +1622,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           const effPicked = await invokePicker({
             title: 'Reasoning Effort',
             items: await effortItems(activeClient, activeSession()),
+            whenEmpty: 'This model has no thinking levels to choose from.',
             theme: getEffectiveTheme(),
             out: writeInline,
             accessible: inlineAccessible,
@@ -1642,7 +1645,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           const sessions = activeClient.getState().sessions;
           const sPicked = await invokePicker({
             title: 'Chats',
-            items: sessions.map((s) => ({ id: s.id, label: s.title, category: nameOfProgram(s.driverId), detail: `${s.id} (${s.status})` })),
+            items: sessions.map((s) => ({ id: s.id, label: s.title, category: nameOfProgram(s.driverId), detail: `${s.id} (${stateWords(s.status)})` })),
+            whenEmpty: 'There are no chats yet.',
             theme: getEffectiveTheme(),
             out: writeInline,
             accessible: inlineAccessible,
@@ -1750,6 +1754,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         const picked = await invokePicker({
           title: 'What You Wrote Before (Ctrl+R)',
           ...promptsToPick(prompts),
+          whenEmpty: 'You have not written anything here yet.',
           placeholder: 'Search what you wrote',
           theme: getEffectiveTheme(),
           out: writeInline,
@@ -2340,7 +2345,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (canGoBack) lineChain = leaveHost().catch(say).then(safePrompt);
       else safePrompt();
     });
-    safePrompt();
+    if (parsed.screen) {
+      lineChain = openInlineWorkspaceSummary(parsed.screen)
+        .catch((err: unknown) => writeInlineErr(`${failureText(err)}\n`))
+        .then(safePrompt);
+    } else {
+      safePrompt();
+    }
     if (input.typedLines) {
       const { messages, pasted } = input.typedLines;
       typedForChat.push(...messages.map((line) => ({ line, enteredIn: stay })));

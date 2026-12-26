@@ -123,8 +123,8 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     title: 'Something Waits for Your Answer',
     actions: [
       { id: 'approval.once', label: 'Approve once', defaultBindings: ['y'] },
-      { id: 'approval.session', label: 'Approve for session', defaultBindings: ['a'] },
-      { id: 'approval.workspace', label: 'Approve for workspace', defaultBindings: ['w'] },
+      { id: 'approval.session', label: 'Approve for this chat', defaultBindings: ['a'] },
+      { id: 'approval.workspace', label: 'Approve for this project', defaultBindings: ['w'] },
       { id: 'approval.always', label: 'Approve always', defaultBindings: ['shift+a'] },
       { id: 'approval.deny', label: 'Deny action', defaultBindings: ['n'] },
       { id: 'approval.detail', label: 'Inspect approval details', defaultBindings: ['d', 'alt+d'] },
@@ -135,14 +135,14 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     id: 'modal.sessions',
     title: 'Chats',
     actions: [
-      { id: 'sessions.switch', label: 'Switch to session', defaultBindings: ['enter'] },
+      { id: 'sessions.switch', label: 'Open the selected chat', defaultBindings: ['enter'] },
       { id: 'sessions.pin', label: 'Pin the chat, or take that back', defaultBindings: ['ctrl+p'] },
       { id: 'sessions.archive', label: 'Archive the chat, or take that back', defaultBindings: ['ctrl+a'] },
       { id: 'sessions.archived', label: 'Archived chats and back', defaultBindings: ['tab'] },
-      { id: 'sessions.new', label: 'Create new session', defaultBindings: ['ctrl+n'] },
+      { id: 'sessions.new', label: 'Begin a new chat', defaultBindings: ['ctrl+n'] },
       { id: 'sessions.import', label: 'Import conversations', defaultBindings: ['ctrl+o'] },
       { id: 'sessions.clear-query', label: 'Clear search query', defaultBindings: ['ctrl+u'] },
-      { id: 'sessions.close', label: 'Close Sessions', defaultBindings: ['escape'] },
+      { id: 'sessions.close', label: 'Close Chats', defaultBindings: ['escape'] },
     ],
   },
   {
@@ -264,7 +264,7 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
   },
   {
     id: 'modal.pages',
-    title: 'Schedule',
+    title: 'Windows With Several Pages',
     actions: [
       { id: 'pages.choose', label: 'Do what is selected / save what is typed', defaultBindings: ['enter'] },
       { id: 'pages.clear', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'] },

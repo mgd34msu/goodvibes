@@ -1,4 +1,5 @@
 import { types as nodeTypes } from 'node:util';
+import { firstChars, lastChars } from '@goodvibes/contracts';
 import {
   composeBatteries,
   isJudgmentFailureReason,
@@ -159,7 +160,7 @@ export function describeModelUnavailableReason(
     return err.kind;
   }
   if (err instanceof Error) {
-    const cleaned = redactLocalText(err.message, options?.secretValues ?? []).trim().slice(0, 160);
+    const cleaned = firstChars(redactLocalText(err.message, options?.secretValues ?? []).trim(), 160);
     return cleaned || err.name || 'decision-model-error';
   }
   return 'decision-model-error';
@@ -584,7 +585,7 @@ export const MAX_GATE_RAW_INPUT_CHARS = 12_000;
 function clipForModel(text: string): string {
   if (text.length <= MAX_GATE_RAW_INPUT_CHARS) return text;
   const [head, tail] = [8_000, 4_000];
-  return `${text.slice(0, head)}\n[… ${text.length - head - tail} characters left out …]\n${text.slice(-tail)}`;
+  return `${firstChars(text, head)}\n[… ${text.length - head - tail} characters left out …]\n${lastChars(text, tail)}`;
 }
 
 /** The model's side counts with JavaScript's numbers, so a number that is too long for them goes to it as text. */

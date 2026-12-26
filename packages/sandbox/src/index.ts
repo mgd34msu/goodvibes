@@ -40,7 +40,7 @@ export {
   writeFileAtomic,
 } from './fs-safety.ts';
 export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
-export { isLeftBehind, isMakerRunning, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
+export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, roomForGrowing } from './free-memory.ts';
 export { fetchPublicFile } from './public-file.ts';
@@ -169,6 +169,7 @@ export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse,type GitFilte
 export {
   CommitHookRun, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
+export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder } from './private-folder.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, processName } from './process-start.ts';
@@ -176,6 +177,8 @@ export { withoutHook, withoutPersonalHooks } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { Pace, rest, STEP_MS } from './pace.ts';
+export { unsentTo } from './connection-checks.ts';
+export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export {
   hasRoom,
@@ -188,11 +191,14 @@ export {
   type TooLargeMessage,
 } from './messages.ts';
 export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { listenForPushes } from './git-pushes.ts';
+export type { GitPush } from './git-reports.ts';
 export {
-  commandsEnded,
   endCommand,
+  endingGroups,
   keepLauncher,
   launchDetachedCommand,
+  letCommandsFinish,
   readPieces,
   readStreamBounded,
   runContained,
@@ -208,6 +214,7 @@ export {
   type SpawnSandboxPolicy,
   type StopChildOptions,
 } from './spawn.ts';
+export { byProgram, endToldPrograms, processesOfGroups, programName, waitingFor, type SayWaiting } from './told-to-end.ts';
 export {
   createContainedKeychainRunner,
   KEYCHAIN_ALLOWED_EXECUTABLES,

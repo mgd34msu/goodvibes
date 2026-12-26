@@ -3,7 +3,7 @@
  * model reads and has room for. When its provider turns a request down because of one, the request goes out again
  * with a simpler form of it.
  */
-import type { AttachmentRecord } from '@goodvibes/contracts';
+import { firstChars, type AttachmentRecord } from '@goodvibes/contracts';
 import type { PdfPage } from '@goodvibes/documents/pdf';
 import { pictureTypeOf, type EncodedPicture, type PictureLimits } from '@goodvibes/documents/pictures';
 import {
@@ -452,7 +452,7 @@ export class ModelFiles {
     const toChange = meant.length > 0 ? meant : candidates;
     if (!isAboutSize && !isAboutKind && toChange.some((file) => isPicture(file) || formOf(file) === 'pages')) target.onPictures?.(false);
     const inputs = await target.inputs();
-    const why = `The provider of the model turned the request down: ${err.message.replace(/\s+/g, ' ').slice(0, 300)}`;
+    const why = `The provider of the model turned the request down: ${firstChars(err.message.replace(/\s+/g, ' '), 300)}`;
     await Promise.all(toChange.map(async (file) => {
       const { isTaken: _isTaken, ...before } = sent.get(file)!;
       const form = simpler(before.form, isPdf(file), isAboutSize || isAboutKind, inputs);

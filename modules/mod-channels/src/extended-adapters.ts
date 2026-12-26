@@ -1,6 +1,4 @@
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { isIP } from 'node:net';
-import * as tls from 'node:tls';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import type { ModuleContext } from '@goodvibes/contracts';
 import {
@@ -9,11 +7,16 @@ import {
   isCloudMetadataHost,
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
+  readBoundedJsonStrict,
+  requestUntilSilent,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
-import { movedText, refusalOf, refusalSaid, serviceName, unreachableText } from './refusals.ts';
+import { notAmong, sinceThere } from './arrived.ts';
+import { ircLines, sayOnIrc, type IrcSent, type IrcTransportFn } from './irc.ts';
+import type { Route, Sent } from './outgoing.ts';
+import { movedText, refusalOf, serviceName } from './refusals.ts';
 
 export const EXTENDED_CHANNEL_KINDS = ['matrix', 'teams', 'mattermost', 'irc'] as const;
 export type ExtendedChannelKind = (typeof EXTENDED_CHANNEL_KINDS)[number];
@@ -32,23 +35,9 @@ export interface ExtendedChannelSecretStorePort {
   set(key: string, value: string, scope?: 'daemon-needed' | 'surface-local'): void;
 }
 
-export interface IrcSendFrameInput {
-  readonly host: string;
-  readonly port: number;
-  readonly resolvedAddress: string;
-  readonly channel: string;
-  readonly nick: string;
-  readonly password?: string | undefined;
-  readonly frames: readonly string[];
-  readonly timeoutMs: number;
-}
-
-export type IrcTransportFn = (input: IrcSendFrameInput) => Promise<ExtendedSendResult>;
-
-export interface ExtendedSendContext {
+export interface ExtendedChannel {
   readonly kind: ExtendedChannelKind;
   readonly target: string;
-  readonly text: string;
   readonly lookupSecretAsync: (key: string) => Promise<string | undefined>;
   readonly lookupVaultSecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly lookupLegacySecretAsync?: ((key: string) => Promise<string | undefined>) | undefined;
@@ -57,12 +46,8 @@ export interface ExtendedSendContext {
   readonly fetchImpl: typeof fetch;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly ircTransport?: IrcTransportFn | undefined;
-}
-
-export interface ExtendedSendResult {
-  readonly delivered: boolean;
-  readonly error?: string | undefined;
-  readonly protocolRejected?: boolean | undefined;
+  /** Sends JSON to a public address, over https only. */
+  readonly post: (url: string, headers: Readonly<Record<string, string>>, body: string, stop: AbortSignal | undefined) => Promise<Response>;
 }
 
 const MATRIX_ROOM_ID_RE = /^![A-Za-z0-9._~+-]+:[A-Za-z0-9.-]+(?::\d{1,5})?$/;
@@ -71,45 +56,36 @@ const IRC_CHANNEL_RE = /^[#&][A-Za-z0-9._-]{1,128}$/;
 const IRC_NICK_RE = /^[A-Za-z_][A-Za-z0-9_[\]\\`^{}|-]{0,31}$/;
 const IRC_CONTROL_RE = /[\r\n\0\x01-\x1f\x7f]/;
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
-const MAX_IRC_MESSAGE_BYTES = 400;
-const IRC = serviceName('irc');
-const IRC_LEFT = `${IRC} ended the connection before the message was sent`;
+/** The most that a post holds there, and what a longer one of a webhook is split into. */
+const MATTERMOST_CHARS = 16_383;
+/** An event may have 65,536 bytes with everything the server adds. */
+const MATRIX_BYTES = 60_000;
+/** Teams takes 28 KB with everything around the text. */
+const TEAMS_BYTES = 25_000;
+/** Homeservers keep the number of a message for longer. */
+const MATRIX_ONCE_FOR_MS = 30 * 60_000;
+/** How many of the newest messages are looked through, and more than they can have. */
+const NEWEST = 100;
+const PAGE_BYTES = 16 * 1024 * 1024;
+/** Under it stands the number of a message in what is sent with it. */
+const MATRIX_ID = 'goodvibes.id';
+const MATTERMOST_ID = 'goodvibes_id';
+
+const MatrixPageSchema = z.object({
+  chunk: z.array(z.object({ origin_server_ts: z.number(), content: z.record(z.string(), z.unknown()).optional() })),
+  end: z.string().optional(),
+});
+const MattermostPageSchema = z.object({
+  posts: z.record(z.string(), z.object({ create_at: z.number(), props: z.record(z.string(), z.unknown()).nullish() })),
+});
+
+const jsonBytes = (text: string): number => Buffer.byteLength(JSON.stringify(text));
 
 function assertNoIrcControlChars(value: string, label: string): string {
   if (IRC_CONTROL_RE.test(value)) {
     throw new Error(`IRC ${label} contains forbidden CRLF or control characters`);
   }
   return value;
-}
-
-function truncateUtf8ByBytes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
-  let bytes = 0;
-  let endIdx = 0;
-  for (const cp of text) {
-    const cpBytes = Buffer.byteLength(cp, 'utf8');
-    if (bytes + cpBytes > maxBytes) break;
-    bytes += cpBytes;
-    endIdx += cp.length;
-  }
-  return text.slice(0, endIdx);
-}
-
-/**
- * Format a single IRC PRIVMSG protocol frame while failing closed on any CRLF/NUL/control injection
- * and truncating at a valid UTF-8 codepoint boundary within 400 bytes.
- */
-export function formatIrcPrivmsgFrame(channel: string, message: string): string {
-  const cleanChannel = assertNoIrcControlChars(channel.trim(), 'channel');
-  if (!IRC_CHANNEL_RE.test(cleanChannel)) {
-    throw new Error(`Invalid IRC channel name: expected #channel or &channel`);
-  }
-  assertNoIrcControlChars(message, 'message');
-  if (message.trim().length === 0) {
-    throw new Error('IRC message cannot be empty');
-  }
-  const bounded = truncateUtf8ByBytes(message, MAX_IRC_MESSAGE_BYTES);
-  return `PRIVMSG ${cleanChannel} :${bounded}\r\n`;
 }
 
 export interface ParsedIrcTarget {
@@ -337,136 +313,6 @@ export function verifyMattermostWebhookSignature(input: {
   return false;
 }
 
-const MAX_IRC_RX_BUFFER_BYTES = 64 * 1024;
-
-export async function defaultIrcTlsTransport(
-  input: IrcSendFrameInput,
-  tlsOpts?: { readonly ca?: string | Buffer | undefined },
-): Promise<ExtendedSendResult> {
-  const registrationFrames: string[] = [];
-  const postWelcomeFrames: string[] = [];
-  for (const frame of input.frames) {
-    if (/^(?:PASS|NICK|USER)\s/i.test(frame)) {
-      registrationFrames.push(frame);
-    } else {
-      postWelcomeFrames.push(frame);
-    }
-  }
-
-  return new Promise<ExtendedSendResult>((resolve) => {
-    let settled = false;
-    let welcomed = false;
-    let sentPostWelcome = false;
-    let rxBuffer = '';
-    const finish = (res: ExtendedSendResult): void => {
-      if (settled) return;
-      settled = true;
-      resolve(res);
-    };
-
-    const bareHost = input.host.replace(/^\[|\]$/g, '');
-    const bareResolvedAddress = input.resolvedAddress.replace(/^\[|\]$/g, '');
-    const socket = tls.connect({
-      host: bareResolvedAddress,
-      port: input.port,
-      ...(isIP(bareHost) === 0 ? { servername: bareHost } : {}),
-      ...(tlsOpts?.ca !== undefined ? { ca: tlsOpts.ca } : {}),
-      rejectUnauthorized: true,
-      timeout: input.timeoutMs,
-    }, () => {
-      for (const frame of registrationFrames) {
-        socket.write(frame, 'utf8');
-      }
-    });
-
-    const handleLine = (rawLine: string): void => {
-      const line = rawLine.replace(/\r$/, '');
-      if (!line) return;
-      const pingMatch = /^PING\s+:?(.+)$/i.exec(line);
-      if (pingMatch) {
-        const token = pingMatch[1]!.replace(/[\r\n\0]/g, '');
-        socket.write(`PONG :${token}\r\n`, 'utf8');
-        return;
-      }
-      if (/^ERROR\b/i.test(line)) {
-        if (!sentPostWelcome) {
-          socket.destroy();
-          finish({ delivered: false, protocolRejected: true, error: refusalSaid(IRC, line.replace(/^ERROR\s*:?/i, '')) });
-        }
-        return;
-      }
-      const numMatch = /^(?::[^\s]+\s+)?(\d{3})\b(.*)$/.exec(line);
-      if (!numMatch) return;
-      const code = numMatch[1]!;
-      const detail = numMatch[2]!.trim();
-      if (code === '001' && !welcomed) {
-        welcomed = true;
-        sentPostWelcome = true;
-        for (const frame of postWelcomeFrames) {
-          socket.write(frame, 'utf8');
-        }
-        socket.end();
-        return;
-      }
-      if (code.startsWith('4') || code.startsWith('5')) {
-        socket.destroy();
-        finish({ delivered: false, protocolRejected: true, error: refusalSaid(IRC, `${code} ${detail}`) });
-      }
-    };
-
-    socket.on('data', (chunk: Buffer | string) => {
-      if (settled) return;
-      rxBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      if (Buffer.byteLength(rxBuffer, 'utf8') > MAX_IRC_RX_BUFFER_BYTES) {
-        socket.destroy();
-        finish({ delivered: false, protocolRejected: true, error: `${IRC} sent more than it should, so the message was not sent` });
-        return;
-      }
-      let nlIdx = rxBuffer.indexOf('\n');
-      while (nlIdx !== -1 && !settled) {
-        const line = rxBuffer.slice(0, nlIdx);
-        rxBuffer = rxBuffer.slice(nlIdx + 1);
-        handleLine(line);
-        nlIdx = rxBuffer.indexOf('\n');
-      }
-    });
-
-    socket.on('end', () => {
-      if (rxBuffer.length > 0 && !settled) {
-        handleLine(rxBuffer);
-        rxBuffer = '';
-      }
-      if (!settled) {
-        if (welcomed && sentPostWelcome) {
-          finish({ delivered: true });
-        } else {
-          finish({ delivered: false, error: IRC_LEFT });
-        }
-      }
-    });
-
-    socket.on('close', () => {
-      if (!settled) {
-        if (welcomed && sentPostWelcome) {
-          finish({ delivered: true });
-        } else {
-          finish({ delivered: false, error: IRC_LEFT });
-        }
-      }
-    });
-
-    socket.on('timeout', () => {
-      socket.destroy();
-      finish({ delivered: false, error: `${IRC} did not answer in time` });
-    });
-
-    socket.on('error', (err) => {
-      socket.destroy();
-      finish({ delivered: false, error: unreachableText(IRC, err) });
-    });
-  });
-}
-
 function isAllowedTeamsBotFrameworkHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   return (
@@ -477,7 +323,7 @@ function isAllowedTeamsBotFrameworkHost(hostname: string): boolean {
 }
 
 async function resolveTieredTokenAndOrigin(
-  ctx: ExtendedSendContext,
+  ctx: ExtendedChannel,
   tokenKey: string,
   originSecretKey: string,
   originEnvKey: string,
@@ -545,12 +391,15 @@ function assertServiceOriginPinned(
 }
 
 async function executePinnedServiceRequest(opts: {
-  readonly method: 'POST' | 'PUT';
+  readonly method: 'GET' | 'POST' | 'PUT';
   readonly baseUrl: string;
   readonly path: string;
   readonly label: string;
+  /** As the user knows it. */
+  readonly service: string;
   readonly headers: Record<string, string>;
-  readonly body: string;
+  readonly body?: string | undefined;
+  readonly stop?: AbortSignal | undefined;
   readonly fetchImpl: typeof fetch;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
 }): Promise<Response> {
@@ -568,21 +417,10 @@ async function executePinnedServiceRequest(opts: {
     }
   }
   const fullUrl = new URL(`${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}${opts.path}`);
-  const signal = AbortSignal.timeout(15_000);
-  const resp = opts.fetchImpl === fetch && dest.addresses.length > 0
-    ? await pinnedHttpRequestAnyAddress(fullUrl, dest.addresses, {
-        method: opts.method,
-        headers: opts.headers,
-        body: opts.body,
-        signal,
-      })
-    : await opts.fetchImpl(fullUrl.toString(), {
-        method: opts.method,
-        redirect: 'error',
-        headers: opts.headers,
-        body: opts.body,
-        signal,
-      });
+  const init = { method: opts.method, headers: opts.headers, ...(opts.body === undefined ? {} : { body: opts.body }) };
+  const resp = await requestUntilSilent(opts.service, (signal) => (opts.fetchImpl === fetch && dest.addresses.length > 0
+    ? pinnedHttpRequestAnyAddress(fullUrl, dest.addresses, { ...init, signal })
+    : opts.fetchImpl(fullUrl.toString(), { ...init, redirect: 'error', signal })), opts.stop);
   if (resp.status >= 300 && resp.status < 400) {
     await resp.body?.cancel().catch(() => {});
     throw new Error(movedText(`The ${opts.label}`, resp.status));
@@ -590,13 +428,14 @@ async function executePinnedServiceRequest(opts: {
   return resp;
 }
 
-async function resultOf(service: string, resp: Response): Promise<ExtendedSendResult> {
-  if (!resp.ok) return { delivered: false, error: (await refusalOf(service, resp)).text };
+async function sentOf(service: string, resp: Response): Promise<Sent> {
+  if (!resp.ok) return { refusal: await refusalOf(service, resp) };
   await resp.body?.cancel().catch(() => {});
-  return { delivered: true };
+  return {};
 }
 
-export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Promise<ExtendedSendResult> {
+export async function extendedRoute(ctx: ExtendedChannel): Promise<Route> {
+  const service = serviceName(ctx.kind);
   if (ctx.kind === 'matrix') {
     const { homeserverUrl, roomId } = parseMatrixTarget(ctx.target);
     const { token: accessToken, pinnedOriginUrl } = await resolveTieredTokenAndOrigin(
@@ -608,21 +447,33 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
     ctx.addErrorSecret(accessToken);
     if (!accessToken) throw new Error('MATRIX_ACCESS_TOKEN is missing');
     assertServiceOriginPinned(homeserverUrl, pinnedOriginUrl, 'Matrix homeserver', 'Matrix token', 'MATRIX_HOMESERVER_URL');
-    const txnId = `gv_${randomUUID().replace(/-/g, '')}`;
-    const resp = await executePinnedServiceRequest({
-      method: 'PUT',
+    const ask = (method: 'GET' | 'PUT', path: string, body?: string, stop?: AbortSignal): Promise<Response> => executePinnedServiceRequest({
+      method,
       baseUrl: homeserverUrl,
-      path: `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(txnId)}`,
+      path: `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}${path}`,
       label: 'Matrix homeserver',
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({ msgtype: 'm.text', body: ctx.text }),
+      service,
+      headers: { authorization: `Bearer ${accessToken}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      body,
+      stop,
       fetchImpl: ctx.fetchImpl,
       dnsLookupFn: ctx.dnsLookupFn,
     });
-    return resultOf('Matrix', resp);
+    return {
+      service,
+      limit: MATRIX_BYTES,
+      sizeOf: jsonBytes,
+      onceForMs: MATRIX_ONCE_FOR_MS,
+      send: async (body, id, stop) =>
+        sentOf(service, await ask('PUT', `/send/m.room.message/${id}`, JSON.stringify({ msgtype: 'm.text', body, [MATRIX_ID]: id }), stop)),
+      isThere: async (_body, id, since) => {
+        const resp = await ask('GET', `/messages?dir=b&limit=${NEWEST}`);
+        const page = MatrixPageSchema.safeParse(await readBoundedJsonStrict(resp, PAGE_BYTES, service)).data;
+        if (!page) return undefined;
+        return page.chunk.some(({ content }) => content?.[MATRIX_ID] === id)
+          || notAmong(page.chunk.map((event) => event.origin_server_ts), page.end !== undefined, sinceThere(resp, since));
+      },
+    };
   }
 
   if (ctx.kind === 'teams') {
@@ -643,34 +494,16 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
         attachBotToken = isAllowedTeamsBotFrameworkHost(parsedUrl.hostname);
       }
     }
-    const dest = ctx.fetchImpl === fetch || ctx.dnsLookupFn
-      ? await resolveSafePublicDestination(parsedUrl.toString(), ctx.dnsLookupFn, { requireHttps: true })
-      : { url: parsedUrl, addresses: [] as readonly string[] };
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       ...(attachBotToken && botToken ? { authorization: `Bearer ${botToken}` } : {}),
     };
-    const body = JSON.stringify({ type: 'message', text: ctx.text });
-    const signal = AbortSignal.timeout(15_000);
-    const resp = ctx.fetchImpl === fetch && dest.addresses.length > 0
-      ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-          method: 'POST',
-          headers,
-          body,
-          signal,
-        })
-      : await ctx.fetchImpl(dest.url.toString(), {
-          method: 'POST',
-          redirect: 'error',
-          headers,
-          body,
-          signal,
-        });
-    if (resp.status >= 300 && resp.status < 400) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(movedText('Teams', resp.status));
-    }
-    return resultOf('Teams', resp);
+    return {
+      service,
+      limit: TEAMS_BYTES,
+      sizeOf: jsonBytes,
+      send: async (text, _id, stop) => sentOf(service, await ctx.post(parsedUrl.toString(), headers, JSON.stringify({ type: 'message', text }), stop)),
+    };
   }
 
   if (ctx.kind === 'mattermost') {
@@ -685,45 +518,41 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
       ctx.addErrorSecret(token);
       if (!token) throw new Error('MATTERMOST_TOKEN is missing');
       assertServiceOriginPinned(parsed.baseUrl, pinnedOriginUrl, 'Mattermost server', 'Mattermost token', 'MATTERMOST_SERVER_URL');
-      const resp = await executePinnedServiceRequest({
-        method: 'POST',
+      const ask = (method: 'GET' | 'POST', path: string, body?: string, stop?: AbortSignal): Promise<Response> => executePinnedServiceRequest({
+        method,
         baseUrl: parsed.baseUrl,
-        path: '/api/v4/posts',
+        path,
         label: 'Mattermost server',
-        headers: {
-          authorization: `Bearer ${token}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({ channel_id: parsed.channelId, message: ctx.text }),
+        service,
+        headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+        body,
+        stop,
         fetchImpl: ctx.fetchImpl,
         dnsLookupFn: ctx.dnsLookupFn,
       });
-      return resultOf('Mattermost', resp);
+      return {
+        service,
+        limit: MATTERMOST_CHARS,
+        send: async (message, id, stop) => sentOf(service, await ask('POST', '/api/v4/posts', JSON.stringify({
+          // While Mattermost still works on a post, it makes no second one with the same number.
+          channel_id: parsed.channelId, message, pending_post_id: id, props: { [MATTERMOST_ID]: id },
+        }), stop)),
+        isThere: async (_message, id, since) => {
+          const resp = await ask('GET', `/api/v4/channels/${parsed.channelId}/posts?per_page=${NEWEST}`);
+          const page = MattermostPageSchema.safeParse(await readBoundedJsonStrict(resp, PAGE_BYTES, service)).data;
+          if (!page) return undefined;
+          const posts = Object.values(page.posts);
+          return posts.some(({ props }) => props?.[MATTERMOST_ID] === id)
+            || notAmong(posts.map((post) => post.create_at), posts.length >= NEWEST, sinceThere(resp, since));
+        },
+      };
     }
-    const parsedUrl = assertSafePublicHttpsUrl(parsed.webhookUrl);
-    const dest = ctx.fetchImpl === fetch || ctx.dnsLookupFn
-      ? await resolveSafePublicDestination(parsedUrl.toString(), ctx.dnsLookupFn, { requireHttps: true })
-      : { url: parsedUrl, addresses: [] as readonly string[] };
-    const signal = AbortSignal.timeout(15_000);
-    const resp = ctx.fetchImpl === fetch && dest.addresses.length > 0
-      ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ text: ctx.text }),
-          signal,
-        })
-      : await ctx.fetchImpl(dest.url.toString(), {
-          method: 'POST',
-          redirect: 'error',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ text: ctx.text }),
-          signal,
-        });
-    if (resp.status >= 300 && resp.status < 400) {
-      await resp.body?.cancel().catch(() => {});
-      throw new Error(movedText('Mattermost', resp.status));
-    }
-    return resultOf('Mattermost', resp);
+    return {
+      service,
+      limit: MATTERMOST_CHARS,
+      send: async (text, _id, stop) =>
+        sentOf(service, await ctx.post(parsed.webhookUrl, { 'content-type': 'application/json' }, JSON.stringify({ text }), stop)),
+    };
   }
 
   // IRC over TLS with strict CRLF injection rejection, host/port credential pinning & SSRF/DNS pinning across all resolved addresses
@@ -743,39 +572,35 @@ export async function sendExtendedChannelMessage(ctx: ExtendedSendContext): Prom
       throw otherServer('IRC password', pinnedIrc.canonicalOrigin, `ircs://${parsedIrc.host}:${parsedIrc.port}`);
     }
   }
-  const privmsgFrame = formatIrcPrivmsgFrame(parsedIrc.channel, ctx.text);
-  const frames: string[] = [];
-  if (password) frames.push(`PASS ${password}\r\n`);
-  frames.push(`NICK ${parsedIrc.nick}\r\n`);
-  frames.push(`USER ${parsedIrc.nick} 0 * :GoodVibes\r\n`);
-  frames.push(`JOIN ${parsedIrc.channel}\r\n`);
-  frames.push(privmsgFrame);
-  frames.push('QUIT :done\r\n');
-
   const bareIrcHost = parsedIrc.host.replace(/^\[|\]$/g, '');
-  const resolved = !ctx.ircTransport || ctx.dnsLookupFn
-    ? await resolveSafePublicDestination(`https://${parsedIrc.host}:${parsedIrc.port}/`, ctx.dnsLookupFn, { requireHttps: true })
-    : { url: new URL(`https://${parsedIrc.host}:${parsedIrc.port}/`), addresses: [bareIrcHost] as readonly string[] };
-  const addresses = resolved.addresses.length > 0 ? resolved.addresses : [bareIrcHost];
-  const transport = ctx.ircTransport ?? defaultIrcTlsTransport;
-  let lastResult: ExtendedSendResult = { delivered: false, error: `${IRC} could not be reached` };
-  for (const resolvedAddress of addresses) {
-    const res = await transport({
-      host: parsedIrc.host,
-      port: parsedIrc.port,
-      resolvedAddress,
-      channel: parsedIrc.channel,
-      nick: parsedIrc.nick,
-      ...(password ? { password } : {}),
-      frames,
-      timeoutMs: 15_000,
-    });
-    if (res.delivered || res.protocolRejected) {
-      return { delivered: res.delivered, ...(res.error !== undefined ? { error: res.error } : {}) };
-    }
-    lastResult = res;
-  }
-  return { delivered: false, ...(lastResult.error !== undefined ? { error: lastResult.error } : {}) };
+  const transport = ctx.ircTransport ?? sayOnIrc;
+  return {
+    service,
+    send: async (text, _id, stop, end) => {
+      const resolved = !ctx.ircTransport || ctx.dnsLookupFn
+        ? await resolveSafePublicDestination(`https://${parsedIrc.host}:${parsedIrc.port}/`, ctx.dnsLookupFn, { requireHttps: true })
+        : { addresses: [bareIrcHost] as readonly string[] };
+      const lines = ircLines(text, parsedIrc.channel, parsedIrc.nick);
+      if (lines.length === 0) throw new Error('There is nothing to say in this message');
+      let sent: IrcSent = { taken: 0 };
+      for (const resolvedAddress of resolved.addresses.length > 0 ? resolved.addresses : [bareIrcHost]) {
+        sent = await transport({
+          host: parsedIrc.host,
+          port: parsedIrc.port,
+          resolvedAddress,
+          channel: parsedIrc.channel,
+          nick: parsedIrc.nick,
+          password,
+          lines: lines.map((line) => line.text),
+          stops: [stop, end],
+        });
+        const wasNotReached = sent.noAnswer !== undefined && !sent.isEndUnknown && sent.taken === 0;
+        if (!wasNotReached || stop?.aborted || end.aborted) break;
+      }
+      const { taken, ...how } = sent;
+      return { ...how, left: lines[taken - 1]?.after };
+    },
+  };
 }
 
 export interface ConfigureExtendedChannelsInput {

@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, fileSizeText, MAIL_IS_INCOMPLETE, mailTextWithFiles, PDF_QUESTION, textPiece, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, fileSizeText, firstChars, MAIL_IS_INCOMPLETE, mailTextWithFiles, PDF_QUESTION, textPiece, type GoodVibesModule } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
 import type {
   EmailAccountCredentials,
@@ -59,6 +59,7 @@ export function createEmailModule(
         'mod_emails',
         'mod_emails_fts',
         'mod_email_attachments',
+        'mod_email_file_pieces',
         'mod_email_accounts',
         'mod_email_former_accounts',
         'mod_email_cursors',
@@ -214,7 +215,7 @@ export function createEmailModule(
         }),
         activityLabel: (input) => {
           const { folder, query } = input as { folder?: string; query?: string };
-          return query ? `Searching ${folder ?? 'all'} emails for "${query.slice(0, 120)}"` : `Listing ${folder ?? 'all'} emails`;
+          return query ? `Searching ${folder ?? 'all'} emails for "${firstChars(query, 120)}"` : `Listing ${folder ?? 'all'} emails`;
         },
         execute: async (input, toolCtx) => {
           const { sessionId, refused } = toolSession('email_list', toolCtx);

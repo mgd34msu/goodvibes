@@ -1,6 +1,6 @@
 import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { PluginLog, PluginLogLine } from '@goodvibes/contracts';
+import { firstChars, type PluginLog, type PluginLogLine } from '@goodvibes/contracts';
 import { ensurePrivateDir } from '@goodvibes/sandbox';
 import { pluginLogFile } from '@goodvibes/tools-core';
 
@@ -19,7 +19,7 @@ interface KeptLog {
 }
 
 function cut(text: string): string {
-  return text.length <= LONGEST_TEXT ? text : `${text.slice(0, LONGEST_TEXT)}… (${text.length - LONGEST_TEXT} more characters)`;
+  return text.length <= LONGEST_TEXT ? text : `${firstChars(text, LONGEST_TEXT)}… (${text.length - LONGEST_TEXT} more characters)`;
 }
 
 function asRow(value: PluginLogLine | Pick<PluginLog, 'dropped'>): string {

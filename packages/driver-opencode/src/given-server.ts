@@ -38,6 +38,17 @@ function isOlder(version: string, first: readonly [number, number, number]): boo
   return false;
 }
 
+/** Whether the OpenCode 2 there is older than this version. */
+export async function isOpenCodeV2Before(server: OpenCodeServer, first: readonly [number, number, number], signal?: AbortSignal): Promise<boolean> {
+  const answer = await requestOpenCode(server, 'GET', '/api/info', { signal: signal && withAnswerLimit(signal) });
+  if (!answer.ok) {
+    await discardBody(answer);
+    return false;
+  }
+  const version = versionIn(await readBoundedJsonStrict(answer, MAX_ANSWER_BYTES, 'OpenCode answer'));
+  return version !== undefined && isOlder(version, first);
+}
+
 /** Which OpenCode answers there. Throws with what is wrong. */
 export async function checkGivenServer(server: OpenCodeServer, signal?: AbortSignal): Promise<OpenCodeGeneration> {
   let isRefused = false;

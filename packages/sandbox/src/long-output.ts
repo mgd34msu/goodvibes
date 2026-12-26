@@ -186,15 +186,23 @@ export class LongOutput {
     return { bytes, lines: linesOf({ newLines, isInLine }), path };
   }
 
-  /** All of it, or its beginning and its end, and between them what is missing there and where it can be read. */
-  text(shown = this.shown): string {
+  /** How much of it can be read in the file by now. */
+  get bytesInFile(): number {
+    return this.inFile;
+  }
+
+  /**
+   * All of it, or its beginning and its end, and between them what is missing there and where it can be read: in the file,
+   * or as `elsewhere` says.
+   */
+  text(shown = this.shown, elsewhere?: string): string {
     const kept = Buffer.concat(this.start);
     if (this.bytes <= Math.min(shown, this.shown)) return kept.toString('utf8');
     const startSize = Math.min(startSizeOf(shown), this.startSize);
     const start = kept.subarray(0, startSize);
     const end = (this.end ? Buffer.concat(this.end) : kept).subarray(-Math.min(shown - startSize, this.endSize));
     const { bytes, newLines, isInLine, inFile } = this;
-    return shownOutput({ start, end, bytes, newLines, isInLine, inFile, path: this.all.path });
+    return shownOutput({ start, end, bytes, newLines, isInLine, inFile, path: this.all.path, elsewhere });
   }
 }
 
@@ -210,6 +218,8 @@ export interface OutputParts {
   /** The file with all of it, and how much of it is in there. */
   readonly path?: string | undefined;
   readonly inFile: number;
+  /** A sentence about where all of it is, when that isn't a file. */
+  readonly elsewhere?: string | undefined;
 }
 
 const linesOf = ({ newLines, isInLine }: Pick<OutputParts, 'newLines' | 'isInLine'>): number => newLines + (isInLine ? 1 : 0);
@@ -231,7 +241,7 @@ export function shownOutput(output: OutputParts): string {
   const to = Math.max(from, newLines - newLinesIn(last) + (beginsLine ? 0 : 1));
   const missing = `${amount(bytes - first.length - last.length)} of ${amount(bytes)}`;
   const what = lines === 1 ? `${missing}, all in one line` : `lines ${from} to ${to} of ${lines}, ${missing}`;
-  const where = !path ? 'The rest could not be kept'
+  const where = !path ? output.elsewhere ?? 'The rest could not be kept'
     : inFile < bytes ? `Only the first ${amount(inFile)} of it are in ${path}, because the disk has no room for more`
     : `All of it is in ${path}${lines === 1 ? '' : `, which goes on from line ${from}`}`;
   return `${first.toString('utf8').replace(/\n$/, '')}\n[Left out here: ${what}. ${where}.]\n${last.toString('utf8')}`;

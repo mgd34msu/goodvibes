@@ -1107,21 +1107,21 @@ export class WorkTreeFocusController {
       if (current) return { handled: true, copyBlock: current };
       return {
         handled: true,
-        statusNotice: 'Focused Work Tree bead was evicted — press ↑/↓ to select another bead or Esc to exit',
+        statusNotice: 'This step is no longer in the chat. Go to another one with ↑/↓, or back with Esc',
       };
     }
     if (key.name === 's' && !key.ctrl && !key.alt) {
       if (current) return { handled: true, saveBlock: current };
       return {
         handled: true,
-        statusNotice: 'Focused Work Tree bead was evicted — press ↑/↓ to select another bead or Esc to exit',
+        statusNotice: 'This step is no longer in the chat. Go to another one with ↑/↓, or back with Esc',
       };
     }
     if (key.name === 'b' && !key.ctrl && !key.alt) {
       if (current) return { handled: true, bookmarkBlock: current };
       return {
         handled: true,
-        statusNotice: 'Focused Work Tree bead was evicted — press ↑/↓ to select another bead or Esc to exit',
+        statusNotice: 'This step is no longer in the chat. Go to another one with ↑/↓, or back with Esc',
       };
     }
 

@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import type { ModuleContext } from '@goodvibes/contracts';
+import { firstChars, type ModuleContext } from '@goodvibes/contracts';
 import { BOARD_COLUMN_NAMES, BOARD_COLUMNS, heldBackLine } from '@goodvibes/contracts/board';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -324,12 +324,12 @@ export class KanbanBoardStore {
     const quarantined = Boolean(input.quarantined);
     const status: KanbanCardStatus = quarantined ? 'blocked' : (input.status ?? 'backlog');
     const priority = Math.max(-100, Math.min(100, Math.floor(input.priority ?? 0)));
-    const wipGroup = (input.wipGroup?.trim() || 'default').slice(0, 128);
+    const wipGroup = firstChars(input.wipGroup?.trim() || 'default', 128);
     const contractId = input.contractId?.trim() || null;
     const sourceRef = input.sourceRef?.trim().slice(0, 512) || null;
     const tainted = Boolean(input.tainted || quarantined);
     const exposed = Boolean(input.exposed || quarantined);
-    const quarantineReason = input.quarantineReason?.trim().slice(0, 512) || null;
+    const quarantineReason = firstChars(input.quarantineReason?.trim() ?? '', 512) || null;
     const turnInputParty = input.turnInputParty ?? (tainted ? 'other' : null);
     const id = `kcard_${randomUUID().slice(0, 12)}`;
     const now = this.nowFn();
@@ -430,7 +430,7 @@ export class KanbanBoardStore {
           currentVersion: existing.version,
         };
       }
-      const nextWipGroup = input.wipGroup?.trim() ? input.wipGroup.trim().slice(0, 128) : existing.wip_group;
+      const nextWipGroup = input.wipGroup?.trim() ? firstChars(input.wipGroup.trim(), 128) : existing.wip_group;
       const hasActiveLease = Boolean(
         existing.lease_owner
         && existing.lease_expires_at !== null

@@ -76,7 +76,8 @@ export async function officeText(kind: OfficeKind, bytes: Uint8Array, inBackgrou
   if (!text.trim()) throw new Error('There is no text in this file.');
   const isLong = text.length > MAX_OUTPUT_CHARS;
   return [
-    isLong ? text.slice(0, MAX_OUTPUT_CHARS) : text,
+    // Without the first half of an emoji at the end.
+    isLong ? text.slice(0, MAX_OUTPUT_CHARS).replace(/[\ud800-\udbff]$/, '') : text,
     ...remarks,
     ...(isCut || isLong ? ['[The file goes on. This is only the first part of its text.]'] : []),
   ].join('\n\n');

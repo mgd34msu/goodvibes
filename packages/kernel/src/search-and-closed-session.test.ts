@@ -750,8 +750,7 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
         sessionId: string;
         turnId: string;
         toolName: string;
-        rawCommand?: string | undefined;
-        toolCwd?: string | undefined;
+        rawInput?: Readonly<Record<string, unknown>> | undefined;
         callDetail?: string | undefined;
       }> = [];
       engine.setLifecycleHooks({
@@ -760,8 +759,7 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
             sessionId: hctx.sessionId,
             turnId: hctx.turnId,
             toolName: hctx.toolName,
-            rawCommand: hctx.rawCommand,
-            toolCwd: hctx.toolCwd,
+            rawInput: hctx.rawInput,
             callDetail: hctx.callDetail,
           });
         },
@@ -816,16 +814,14 @@ describe('FTS5 surrogate safety and closed-session lifecycle invariants', () => 
           sessionId: sessB.id,
           turnId: 'turn-B',
           toolName: 'read',
-          rawCommand: undefined,
-          toolCwd: '/ws/beta',
+          rawInput: { cwd: '/ws/beta' },
           callDetail: 'beta detail',
         },
         {
           sessionId: sessA.id,
           turnId: 'turn-A',
           toolName: 'exec',
-          rawCommand: 'echo alpha',
-          toolCwd: '/ws/alpha',
+          rawInput: { command: 'echo alpha', cwd: '/ws/alpha' },
           callDetail: 'alpha detail',
         },
       ]);

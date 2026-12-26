@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   defineModule,
+  firstChars,
   foldSearchText,
   type GoodVibesModule,
   shortTitle,
@@ -198,7 +199,7 @@ function sanitizeUntrustedToolText(raw: string): string {
 
 /** What the vector of an entry is made from. */
 function embeddedText(node: KnowledgeNode): string {
-  return `${node.title}\n${node.slug}\n${node.body.slice(0, 2000)}`;
+  return `${node.title}\n${node.slug}\n${firstChars(node.body, 2000)}`;
 }
 
 function sanitizeToolProvenanceToken(raw: string): string {
@@ -484,12 +485,12 @@ export class KnowledgeGraphStore {
     readonly sourceUri?: string | undefined;
     readonly writtenBy?: string | undefined;
   }): KnowledgeNode {
-    const space = (input.space?.trim() || 'default').slice(0, MAX_KNOWLEDGE_SPACE_CHARS);
-    const title = input.title.trim().slice(0, MAX_KNOWLEDGE_TITLE_CHARS);
+    const space = firstChars(input.space?.trim() || 'default', MAX_KNOWLEDGE_SPACE_CHARS);
+    const title = firstChars(input.title.trim(), MAX_KNOWLEDGE_TITLE_CHARS);
     const slug = input.slug !== undefined
       ? toSlug(input.slug.slice(0, MAX_KNOWLEDGE_SLUG_CHARS)).slice(0, MAX_KNOWLEDGE_SLUG_CHARS)
       : this.slugForTitle(space, title, title);
-    const body = input.body.slice(0, MAX_KNOWLEDGE_BODY_CHARS);
+    const body = firstChars(input.body, MAX_KNOWLEDGE_BODY_CHARS);
     const sourceUri = input.sourceUri?.trim();
     const writtenBy = input.writtenBy?.trim().slice(0, 128) || undefined;
     const updatedAt = Date.now();
@@ -943,7 +944,7 @@ export class KnowledgeGraphStore {
     readonly canonicalNodeId: string;
     readonly confidence?: number | undefined;
   }): KnowledgeAlias {
-    const space = (input.space?.trim() || 'default').slice(0, MAX_KNOWLEDGE_SPACE_CHARS);
+    const space = firstChars(input.space?.trim() || 'default', MAX_KNOWLEDGE_SPACE_CHARS);
     const node = this.getNode(input.canonicalNodeId)?.node;
     if (!node) throw new Error(`Canonical knowledge node not found: ${input.canonicalNodeId}`);
     if (node.space !== space) {
@@ -951,7 +952,7 @@ export class KnowledgeGraphStore {
         `Cannot bind alias in space "${space}" to canonical node "${node.id}" in different space "${node.space}"`,
       );
     }
-    const aliasDisplay = input.alias.trim().slice(0, MAX_KNOWLEDGE_ALIAS_CHARS);
+    const aliasDisplay = firstChars(input.alias.trim(), MAX_KNOWLEDGE_ALIAS_CHARS);
     const aliasNorm = normalizeAlias(aliasDisplay);
     if (!aliasNorm) throw new Error('Alias cannot be empty');
     const rawConf = typeof input.confidence === 'number' && Number.isFinite(input.confidence) ? input.confidence : 1;
@@ -1023,7 +1024,7 @@ export class KnowledgeGraphStore {
     readonly confidence: number;
   }> {
     if (input.signal?.aborted) return { resolved: false, via: 'none', confidence: 0 };
-    const space = (input.space?.trim() || 'default').slice(0, MAX_KNOWLEDGE_SPACE_CHARS);
+    const space = firstChars(input.space?.trim() || 'default', MAX_KNOWLEDGE_SPACE_CHARS);
     const norm = normalizeAlias(input.name);
     if (!norm) return { resolved: false, via: 'none', confidence: 0 };
 
@@ -1073,7 +1074,7 @@ export class KnowledgeGraphStore {
             input.judgmentPort,
             {
               entityA: { name: input.name, context: input.context ?? '' },
-              entityB: { name: c.title, context: c.body.slice(0, 260) },
+              entityB: { name: c.title, context: firstChars(c.body, 260) },
             },
             { site: 'mod-knowledge.entity-alias', signal: controller.signal },
           );
@@ -1457,7 +1458,7 @@ export class KnowledgeGraphStore {
       const isUntrusted = isUntrustedKnowledgeSpace(node.space) || Boolean(nonOwnerWriter);
       const trustTier: 'owner' | 'external-agent' = isUntrusted ? 'external-agent' : 'owner';
       const writtenBy = node.writtenBy ?? (isUntrusted ? `knowledge:${node.space}` : undefined);
-      const snippet = node.body.length > 1200 ? `${node.body.slice(0, 1199).trimEnd()}…` : node.body;
+      const snippet = node.body.length > 1200 ? `${firstChars(node.body, 1199).trimEnd()}…` : node.body;
       const est = Math.max(1, Math.ceil((node.title.length + snippet.length) / 4));
       if (usedTokens + est > budget) {
         droppedCount += 1;
@@ -2243,7 +2244,7 @@ export function createKnowledgeModule(
           const items: Array<{ readonly text: string; readonly node?: KnowledgeNode | undefined }> =
             p.candidates && p.candidates.length > 0
               ? p.candidates.map((text) => ({ text }))
-              : storeNodes.map((node) => ({ text: `${node.title}: ${node.body.slice(0, 400)}`, node }));
+              : storeNodes.map((node) => ({ text: `${node.title}: ${firstChars(node.body, 400)}`, node }));
           const port = options?.judgmentPort?.();
           const scoreLimit = p.limit ?? 8;
           if (!port || items.length === 0) {
@@ -2324,7 +2325,7 @@ export function createKnowledgeModule(
         }).refine((i) => i.query !== undefined || i.id, 'Give a query, or the id of an entry'),
         activityLabel: (i) => ((i as { id?: unknown })?.id
           ? 'Reading a knowledge entry'
-          : `Searching knowledge graph for "${String((i as { query?: unknown })?.query ?? '').slice(0, 120)}"`),
+          : `Searching knowledge graph for "${firstChars(String((i as { query?: unknown })?.query ?? ''), 120)}"`),
         execute: async (input, toolCtx) => {
           const activeStore = assertActive();
           const parsed = input as { query?: string; space?: string; limit?: number; offset?: number; id?: string };
@@ -2443,7 +2444,7 @@ export function createKnowledgeModule(
         description: 'Resolve an entity name or alias to its canonical node in the Knowledge Graph.',
         riskClass: 'read',
         inputSchema: z.object({ name: z.string().min(1), context: z.string().optional(), space: z.string().optional() }),
-        activityLabel: (i) => `Resolving knowledge alias "${String((i as { name?: unknown })?.name ?? '').slice(0, 120)}"`,
+        activityLabel: (i) => `Resolving knowledge alias "${firstChars(String((i as { name?: unknown })?.name ?? ''), 120)}"`,
         execute: async (input, toolCtx) => {
           const activeStore = assertActive();
           const parsed = input as { name: string; context?: string; space?: string };

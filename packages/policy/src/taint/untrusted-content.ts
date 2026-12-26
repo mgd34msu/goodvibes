@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 import { captureOwnedJson } from '../judgment-input.ts';
 
 export type UntrustedSurface =
@@ -123,7 +124,7 @@ export class UntrustedContentLedger {
     if (!trimmed) return null;
     let bounded = trimmed;
     if (trimmed.length > MAX_RETAINED_SOURCE_CHARS) {
-      bounded = trimmed.slice(0, MAX_RETAINED_SOURCE_CHARS);
+      bounded = firstChars(trimmed, MAX_RETAINED_SOURCE_CHARS);
       this.incomplete.add(sessionId);
     }
     const list = this.bySession.get(sessionId) ?? [];

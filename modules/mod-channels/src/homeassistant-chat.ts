@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 
 /**
  * Home Assistant conversation/chat runtime lifted from v3 `platform/channels/homeassistant-chat.ts`.
@@ -115,7 +116,7 @@ export class HomeAssistantChatRuntime {
     }
 
     const area = input.area ?? existing?.area;
-    const text = input.text.trim().slice(0, MAX_HA_TURN_TEXT_CHARS);
+    const text = firstChars(input.text.trim(), MAX_HA_TURN_TEXT_CHARS);
     // Refresh Map insertion order on active turns so size-cap eviction removes least-recently-used sessions.
     this.sessions.delete(conversationId);
     this.sessions.set(conversationId, {
@@ -145,7 +146,7 @@ export class HomeAssistantChatRuntime {
     return {
       conversationId,
       deduplicated: false,
-      reply: reply.slice(0, MAX_HA_TURN_TEXT_CHARS),
+      reply: firstChars(reply, MAX_HA_TURN_TEXT_CHARS),
     };
   }
 

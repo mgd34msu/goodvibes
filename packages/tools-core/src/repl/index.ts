@@ -8,10 +8,13 @@ import {
   type SelectionSetNode,
 } from 'graphql';
 import { z } from 'zod';
+import { firstChars } from '@goodvibes/contracts';
 import {
   assertWithinWorkspace,
   ContainmentUnavailableError,
   hasOsContainmentBackend,
+  LEAVING_BUN_ARGS,
+  OWN_BUN_ARGS,
   runContained,
   sessionFolder,
 } from '@goodvibes/sandbox';
@@ -48,7 +51,7 @@ export const MAX_REPL_HISTORY_ERROR_CHARS = 4_096;
 function truncateHistoryField(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
   const omitted = value.length - maxChars;
-  return `${value.slice(0, maxChars)}… [truncated ${omitted} chars]`;
+  return `${firstChars(value, maxChars)}… [truncated ${omitted} chars]`;
 }
 
 function estimateJsonBytesWithinLimit(value: unknown, limitBytes: number): boolean {
@@ -835,7 +838,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
   let script: string;
   if (req.runtime === 'javascript' || req.runtime === 'typescript') {
     script = await instrumentJsTsScript(req.expression, req.runtime, bindings);
-    cmd = ['bun', '--no-env-file', '-e', script];
+    cmd = ['bun', ...OWN_BUN_ARGS, '-e', script];
   } else if (req.runtime === 'python') {
     script = buildPythonReplScript(req.expression, bindings);
     cmd = ['python3', '-I', '-c', script];
@@ -845,7 +848,7 @@ export async function runReplEval(req: ReplEvalRequest): Promise<{ readonly ok: 
     } catch (err) {
       return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
     }
-    cmd = ['bun', '--no-env-file', '-e', script];
+    cmd = ['bun', ...LEAVING_BUN_ARGS, '-e', script];
   }
 
   if (Buffer.byteLength(script, 'utf8') > MAX_REPL_SCRIPT_BYTES) {
@@ -934,7 +937,7 @@ export function createReplTool(
       if (input.mode === 'history') return { label: 'Reading REPL history' };
       const rt = input.runtime ?? 'javascript';
       const expr = input.expression ?? '';
-      const preview = expr.replace(/\s+/g, ' ').trim().slice(0, 60);
+      const preview = firstChars(expr.replace(/\s+/g, ' ').trim(), 60);
       let command: string | undefined;
       if (rt !== 'graphql' && expr.length > 0) {
         if (rt === 'python') {

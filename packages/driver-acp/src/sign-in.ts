@@ -6,6 +6,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
+  firstChars,
+  lastChars,
   MAX_SIGN_IN_FIELDS,
   type SignInAnswer,
   type SignInField,
@@ -91,7 +93,7 @@ function readFields(method: Readonly<Record<string, unknown>>): readonly SignInF
     if (!name || name.length > 256 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return [];
     return [{
       name,
-      label: words(variable?.['label'])?.slice(0, 200) ?? name,
+      label: firstChars(words(variable?.['label']) ?? name, 200),
       isSecret: variable?.['secret'] !== false,
       ...(variable?.['optional'] === true ? { isOptional: true } : {}),
     }];
@@ -104,8 +106,8 @@ export function readAcpSignInMethods(raw: unknown): readonly AcpSignInMethod[] {
     const method = asRecord(entry);
     const id = words(method?.['id']);
     if (!method || !id || id.length > 128) return [];
-    const description = words(method['description'])?.slice(0, 500);
-    const shown = { id, label: words(method['name'])?.slice(0, 200) ?? id, ...(description ? { description } : {}) };
+    const description = firstChars(words(method['description']) ?? '', 500);
+    const shown = { id, label: firstChars(words(method['name']) ?? id, 200), ...(description ? { description } : {}) };
     switch (method['type'] ?? 'agent') {
       case 'agent':
         return [{ ...shown, type: 'agent' }];
@@ -123,7 +125,7 @@ export function readAcpSignInMethods(raw: unknown): readonly AcpSignInMethod[] {
 }
 
 function lastWords(printed: string): string {
-  return printed.split('\n').map((line) => line.trim()).filter(Boolean).slice(-TOLD_LINES).join('\n').slice(-TOLD_CHARS);
+  return lastChars(printed.split('\n').map((line) => line.trim()).filter(Boolean).slice(-TOLD_LINES).join('\n'), TOLD_CHARS);
 }
 
 export class AcpAccounts {

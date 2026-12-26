@@ -26,6 +26,15 @@ export interface PublicFile {
   readonly pieces: AsyncIterable<Uint8Array>;
 }
 
+async function* piecesOf(body: ReadableStream<Uint8Array>): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
+  try {
+    for (let read = await reader.read(); !read.done; read = await reader.read()) yield read.value;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
 /** Gets a file from a public address, for as long as something still comes. */
 export async function fetchPublicFile(address: string, stop?: AbortSignal): Promise<PublicFile> {
   const resp = await requestUntilSilent('Its server', (signal) => answerOf(address, signal), stop);
@@ -33,5 +42,5 @@ export async function fetchPublicFile(address: string, stop?: AbortSignal): Prom
     await resp.body?.cancel().catch(() => {});
     throw new Error(`Its server answered with HTTP ${resp.status}.`);
   }
-  return { mimeType: resp.headers.get('content-type')?.split(';', 1)[0]!.trim().toLowerCase() ?? '', pieces: resp.body };
+  return { mimeType: resp.headers.get('content-type')?.split(';', 1)[0]!.trim().toLowerCase() ?? '', pieces: piecesOf(resp.body) };
 }

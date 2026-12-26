@@ -1,5 +1,5 @@
 /** The search over all chats, as every client asks for it and says what came. */
-import type { FoundChat, FoundChats, MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { firstChars, type FoundChat, type FoundChats, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { StoppedCallError } from './answered-call.ts';
 import type { GoodVibesClient } from './client.ts';
 
@@ -26,8 +26,8 @@ export async function searchChats(
   for (const { sessionId, sessionTitle, message } of found.messages) {
     const known = chats.get(sessionId);
     chats.set(sessionId, known
-      ? { ...known, hits: known.hits + 1, excerpt: known.excerpt ?? message.content.slice(0, 160) }
-      : { sessionId, title: sessionTitle, updatedAt: message.createdAt, isTitle: false, hits: 1, excerpt: message.content.slice(0, 160) });
+      ? { ...known, hits: known.hits + 1, excerpt: known.excerpt ?? firstChars(message.content, 160) }
+      : { sessionId, title: sessionTitle, updatedAt: message.createdAt, isTitle: false, hits: 1, excerpt: firstChars(message.content, 160) });
   }
   return { chats: [...chats.values()].slice(offset, offset + limit), total: chats.size };
 }

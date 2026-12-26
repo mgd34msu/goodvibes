@@ -335,7 +335,7 @@ describe('CLI/TUI Multi-Host Chrome, hosts.json (0600), and Hosts Modal', () => 
       const modalPlain = modalFrame
         ? modalFrame.grid.cells.map((row) => row.map((c) => c.char).join('')).join('\n')
         : '';
-      expect(modalPlain).toContain('Hosts & Remote Daemons');
+      expect(modalPlain).toContain('✦ Hosts');
       expect(modalPlain).toContain('Prod GPU');
       expect(modalPlain).toContain('Lab Box');
       expect(modalPlain).toContain('tailscale');

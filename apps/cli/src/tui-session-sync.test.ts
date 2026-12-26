@@ -195,7 +195,7 @@ describe('tui session sync', () => {
 
     // 2. Command Palette -> `__modal:mode` -> switch to read-only `plan`
     ctrl!.feedInput('\x0b'); // Ctrl+K
-    ctrl!.feedInput('Switch Permission Mode\r');
+    ctrl!.feedInput('Permission Mode\r');
     await flushMicrotasks();
     ctrl!.feedInput('plan\r');
     await flushMicrotasks();
@@ -224,7 +224,7 @@ describe('tui session sync', () => {
 
     // 5. Command Palette -> `__modal:sessions` -> switch to `sess-r6-2`
     ctrl!.feedInput('\x0b');
-    ctrl!.feedInput('Switch Session\r');
+    ctrl!.feedInput('Chats\r');
     await flushMicrotasks();
     ctrl!.feedInput('Secondary Branch\r');
     await flushMicrotasks();

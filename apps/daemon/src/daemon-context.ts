@@ -439,6 +439,8 @@ export interface DaemonLiveServices {
   activePaymentsHandle: PaymentsRuntimeHandle | null;
   /** The dictations that are kept, while the voice module is on. */
   recordings: Recordings | null;
+  /** On registered SSH hosts. */
+  areSshCommandsRunning: boolean;
   readonly optInRuntimes: DaemonOptInRuntimes;
   /** Called with the name of each secret that is stored or deleted. */
   readonly secretListeners: Set<(key: string) => void>;

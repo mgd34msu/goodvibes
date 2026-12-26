@@ -10,9 +10,10 @@ import {
   quoteImapString,
 } from './imap-protocol.ts';
 import { mailDate, parseHeaderBlock, readSectionPiece, shownHeaders, type ImapMailbox } from './imap.ts';
+import { decodeFile, joinPieces } from './large-answers.ts';
 import { isOnlyText, readMailContent } from './mail-content.ts';
 import { MAX_TEXT_BYTES } from './mail-text.ts';
-import { decodeMimeBody, decodeTransferEncoding, parseBodyStructure, type ImapPart } from './mime.ts';
+import { decodeMimeBody, parseBodyStructure, type ImapPart } from './mime.ts';
 import type { FoundMail, MailAnswer } from './old-mails.ts';
 import {
   connectPinnedMailSocket,
@@ -226,17 +227,17 @@ async function readSection({ send, answerTo }: Connection, uid: number, section:
       throw new NotSentError(status);
     }
     const sent = readSectionPiece(chunks, section);
-    if (!sent) return pieces.length === 0 ? undefined : Buffer.concat(pieces);
+    if (!sent) return pieces.length === 0 ? undefined : joinPieces(pieces);
     // Some servers send all of it, whatever they were asked for
     if (sent.origin === undefined) return sent.bytes;
     if (sent.origin !== piece.from) throw new Error('The mail server sent the wrong part of the file');
     pieces.push(sent.bytes);
-    if (sent.bytes.length < PIECE_BYTES) return Buffer.concat(pieces);
+    if (sent.bytes.length < PIECE_BYTES) return joinPieces(pieces);
     // Bun closes an encrypted connection that is written to while it still hands over what came in, so that ends first.
     await new Promise<void>((resolve) => { setImmediate(resolve); });
     while (asked.length < PIECES_AHEAD && next <= enough) askForNext();
   }
-  return Buffer.concat(pieces);
+  return joinPieces(pieces);
 }
 
 /** A file attached to a mail; undefined when it is not in the mail account any more. */
@@ -247,7 +248,7 @@ export async function fetchImapFile(
 ): Promise<Buffer | undefined> {
   const { found, refused, lost } = await readKnownMails(mailbox, [mail], async (connection, uid) => {
     const raw = await readSection(connection, uid, place.section);
-    return raw && decodeTransferEncoding(raw, place.encoding);
+    return raw && decodeFile(raw, place.encoding);
   });
   if (lost) throw lost.why;
   const reason = refused.get(mail);

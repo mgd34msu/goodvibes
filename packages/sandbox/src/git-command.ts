@@ -1,6 +1,6 @@
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { BY_NAME, REPORTS, type GitReports } from './git-reports.ts';
+import { BY_NAME, REPORTS, type GitPush, type GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
 import { moveEntry } from './move-entry.ts';
 import { openForOwner, OWNER } from './rights.ts';
@@ -31,6 +31,8 @@ export interface GitCommand {
   readonly env: Readonly<Record<string, string>>;
   /** Where every Git says that it starts. */
   readonly socket?: string | undefined;
+  /** What it has pushed. All of it is there once the command has ended. */
+  readonly pushes: readonly GitPush[];
 }
 
 /** The text of a command for a shell, with a function for each Git that it names by its full path. */
@@ -333,5 +335,6 @@ export function writeGitCommand(dir: string, copies: readonly GitFolderCopy[], r
     writable: [...copies.map((copy) => copy.folder), ...writable],
     env: { ...env, GIT_CONFIG_GLOBAL: join(folder, SETTINGS) },
     socket,
+    pushes: reports.pushes,
   };
 }

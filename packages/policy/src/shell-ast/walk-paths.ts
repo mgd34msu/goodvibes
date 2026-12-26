@@ -1,4 +1,5 @@
 import { closeSync, lstatSync, openSync, readlinkSync, readSync, statSync } from 'node:fs';
+import { firstChars } from '@goodvibes/contracts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import {
@@ -1562,7 +1563,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     const overflow = { truncated: false };
     extractEmbeddedSubstitutions(expr, subs, 0, false, overflow, currentShellSubs);
     if (overflow.truncated) {
-      noteUnread(`Arithmetic expression nesting exceeded cap in "${expr.slice(0, 80)}"`);
+      noteUnread(`Arithmetic expression nesting exceeded cap in "${firstChars(expr, 80)}"`);
     }
     for (const csub of currentShellSubs) {
       walkText(csub, targetState, depth + 1);
@@ -1590,7 +1591,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
         const inner = end >= 0 ? expr.slice(pos + 1, end) : expr.slice(pos + 1);
         if (inner.includes('$') || inner.includes('`')) {
           markDynamicVarMutation(targetState);
-          noteUnread(`Dynamic array subscript in arithmetic expression "${expr.slice(0, 80)}"`);
+          noteUnread(`Dynamic array subscript in arithmetic expression "${firstChars(expr, 80)}"`);
         }
         if (end < 0) break;
         pos = expr.indexOf('[', end + 1);
@@ -1762,7 +1763,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           inspectArithmeticExpr(sub, targetState, depth);
           if (sub.includes('$') || sub.includes('`')) {
             markDynamicVarMutation(targetState);
-            noteUnread(`Dynamic compound array subscript in "${a.value.slice(0, 80)}"`);
+            noteUnread(`Dynamic compound array subscript in "${firstChars(a.value, 80)}"`);
           }
         }
       }

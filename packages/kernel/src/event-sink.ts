@@ -91,6 +91,7 @@ import {
   type TurnSignalRecord,
   type TurnSuspensionRecord,
   type TurnUsage,
+  firstChars,
 } from '@goodvibes/contracts';
 
 export { buildFts5MatchQuery };
@@ -2282,7 +2283,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const text = content.trim();
       if (!text) continue;
       if (left <= 0) break;
-      kept.unshift(text.length > left ? `${text.slice(0, left)} …` : text);
+      kept.unshift(text.length > left ? `${firstChars(text, left)} …` : text);
       left -= text.length;
     }
     return kept;
@@ -2390,6 +2391,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** One write of a very long text into a table of another package. */
   writeLarge(write: () => void): void {
     this.stepwise.runLarge(write);
+  }
+
+  /** Many writes into a table of another package. `writes` does one small piece each time it is asked. */
+  writeInSteps(writes: Iterator<void>): Promise<void> {
+    return this.stepwise.run(writes);
   }
 
   /** Takes away what `storeAhead` has written for a session that was never added. */

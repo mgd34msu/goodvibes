@@ -287,7 +287,7 @@ function connectionView(connection: Connection, isTesting: boolean): View {
 function formatView(connection: Connection): View {
   return {
     title: `${connection.name}: format`,
-    lines: [{ text: 'It is recognised when you save an address. Choose another one if that went wrong.' }],
+    lines: [{ text: 'GoodVibes finds it out when you save an address. Choose another one if that went wrong.' }],
     rows: CONNECTION_FORMATS.map((format): Row => ({
       id: format,
       label: CONNECTION_FORMAT_NAMES[format],

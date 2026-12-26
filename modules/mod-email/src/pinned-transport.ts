@@ -4,6 +4,7 @@ import * as tls from 'node:tls';
 import { readCharacters, unrefTimer } from '@goodvibes/contracts';
 import {
   assertSafePublicHttpsUrl,
+  Pace,
   pinnedHttpRequestAnyAddress,
   requestUntilSilent,
   resolveSafePublicDestination,
@@ -498,8 +499,10 @@ export function createLineSocketReader(
     async sendAll(pieces: Iterable<string>) {
       const onDrain = (): void => notify();
       sock.on('drain', onDrain);
+      const pace = new Pace();
       try {
         for (const piece of pieces) {
+          if (pace.isDue()) await pace.rest();
           const bytes = Buffer.from(piece);
           for (let at = 0; at < bytes.length; at += SEND_BYTES) {
             if (aborted) throw new Error('Mail operation aborted');

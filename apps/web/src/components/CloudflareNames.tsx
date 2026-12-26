@@ -19,7 +19,7 @@ const NEW: Typed = { type: 'CNAME', name: '', content: '', isProxied: true };
 
 export function CloudflareNames({ client, call, act, isOff, changes, zone }: CloudflarePart & { readonly zone: Named }) {
   const zoneId = zone.id;
-  const list = useCloudflareRead<DnsRecord>({ client, changes },'cloudflare.dns.list', { zoneId }, ({ records }: { readonly records: readonly DnsRecord[] }) => records);
+  const list = useCloudflareRead<DnsRecord>({ client, changes }, 'cloudflare.dns.list', { zoneId }, ({ records }: { readonly records: readonly DnsRecord[] }) => records);
   const [typed, setTyped] = useState<Typed>(NEW);
   const [leaving, setLeaving] = useState<DnsRecord>();
   const { recordId, type, name, content, isProxied } = typed;

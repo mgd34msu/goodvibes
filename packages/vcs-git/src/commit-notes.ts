@@ -3,7 +3,8 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, wri
 import { dirname, join } from 'node:path';
 import type { CommitOutcome } from '@goodvibes/contracts';
 import { inDataFolder, isProcessRunning, type CommitHooks } from '@goodvibes/sandbox';
-import { execHardenedGit, type VcsContainmentOptions } from './index.ts';
+import { listGit, nameText } from './file-names.ts';
+import type { VcsContainmentOptions } from './index.ts';
 
 /** What is written down about the last commit in a worktree, for the service that comes after this one if it ends meanwhile. */
 export interface CommitNote {
@@ -75,11 +76,15 @@ export async function findCommitOf(
   c: VcsContainmentOptions,
 ): Promise<{ readonly sha: string; readonly summary: string } | undefined> {
   const seconds = String(Math.floor(startedAt / 1000));
-  const res = await execHardenedGit(cwd, ['log', '--reflog', `--max-age=${seconds}`, '--format=%H%x00%P%x00%ct%x00[%h] %s', 'HEAD'], c);
-  if (!res.ok) return undefined;
-  for (const line of res.stdout.split('\n')) {
-    const [sha = '', parents = '', date, summary = ''] = line.split('\0');
-    if (date === seconds && parents.split(' ')[0] === (parent ?? '')) return { sha, summary };
+  let found: { readonly sha: string; readonly summary: string } | undefined;
+  try {
+    await listGit(cwd, ['log', '--reflog', `--max-age=${seconds}`, '--format=%H%x00%P%x00%ct%x00[%h] %s', 'HEAD'], c, (line) => {
+      const [sha = '', parents = '', date, summary = ''] = line.split('\0');
+      if (!found && date === seconds && parents.split(' ')[0] === (parent ?? '')) found = { sha, summary: nameText(summary) };
+    }, '\n');
+  } catch (err) {
+    // Without a commit before it there may be none at all.
+    if (parent) throw err;
   }
-  return undefined;
+  return found;
 }

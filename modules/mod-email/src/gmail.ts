@@ -301,19 +301,26 @@ export async function* gmailIdPages(
 }
 
 /**
- * Deletes a draft in Gmail, which names it by another id than the mail that is in it. When it isn't there any more, or
- * was changed there and so holds another mail, nothing happens.
+ * Deletes a draft in Gmail, which names it by another id than the mail that is in it. False when it isn't there: it was
+ * deleted, or changed there and so holds another mail.
  */
-export async function deleteGmailDraft(request: AccountRequest, isItsMail: (gmailId: string) => boolean, signal: AbortSignal): Promise<void> {
-  const pages = gmailPages<{ drafts?: Array<{ id?: string; message?: { id?: string } }> }>((url) => request(url, signal), 'drafts');
-  for await (const { drafts } of pages) {
-    const id = drafts?.find(({ message }) => message?.id && isItsMail(message.id))?.id;
-    if (!id) continue;
-    const resp = await request(buildContainedUrl('https://gmail.googleapis.com/gmail/v1/users/me/drafts/', id, '', 'Gmail draft id'), signal, 'DELETE');
-    await resp.body?.cancel().catch(() => {});
-    if (!resp.ok && resp.status !== 404) throw new Error(`Gmail did not delete the draft: HTTP ${resp.status}`);
-    return;
+export async function deleteGmailDraft(
+  request: AccountRequest, draft: { readonly messageId?: string | undefined; readonly isItsMail: (gmailId: string) => boolean }, signal: AbortSignal,
+): Promise<boolean> {
+  const messageId = draft.messageId?.trim().replace(/^<|>$/g, '');
+  // Gmail finds it at once by the id in its header, and goes through all the drafts only when that leads nowhere
+  for (const list of [...(messageId && !/[\s<>"]/.test(messageId) ? [{ q: `rfc822msgid:${messageId}` }] : []), {}]) {
+    const pages = gmailPages<{ drafts?: Array<{ id?: string; message?: { id?: string } }> }>((url) => request(url, signal), 'drafts', list);
+    for await (const { drafts } of pages) {
+      const id = drafts?.find(({ message }) => message?.id && draft.isItsMail(message.id))?.id;
+      if (!id) continue;
+      const resp = await request(buildContainedUrl('https://gmail.googleapis.com/gmail/v1/users/me/drafts/', id, '', 'Gmail draft id'), signal, 'DELETE');
+      await resp.body?.cancel().catch(() => {});
+      if (!resp.ok && resp.status !== 404) throw new Error(`Gmail did not delete the draft: HTTP ${resp.status}`);
+      return true;
+    }
   }
+  return false;
 }
 
 /** The ids of all mails with a label, newest first; for sent mail also those thrown away since. */

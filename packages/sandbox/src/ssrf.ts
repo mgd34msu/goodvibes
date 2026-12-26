@@ -2,7 +2,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { pipeline, type Readable } from 'node:stream';
-import { createGunzip } from 'node:zlib';
+import { createGunzip, type Gunzip } from 'node:zlib';
 import { isNeverSentCode, whyNoAnswer } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { checkConnectionsTo } from './connection-checks.ts';
@@ -753,8 +753,10 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
           return;
         }
         let content: Readable = res;
+        let unpacker: Gunzip | undefined;
         if (init?.isPacked && /^(?:x-)?gzip$/i.test(respHeaders.get('content-encoding') ?? '')) {
-          content = pipeline(res, createGunzip(), () => { /* the stream below hears of it */ });
+          unpacker = createGunzip();
+          content = pipeline(res, unpacker, () => { /* the stream below hears of it */ });
           respHeaders.delete('content-encoding');
           respHeaders.delete('content-length');
         }
@@ -802,6 +804,8 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
               streamClosed = true;
               if (init?.signal?.aborted) controller.error(makeAbortError());
               else if (content === res) controller.error(inWords(err, targetUrl));
+              // An answer without content, as to HEAD, says all the same how the content would be packed.
+              else if (res.complete && unpacker?.bytesWritten === 0) controller.close();
               else controller.error('code' in err && String(err.code).startsWith('Z_')
                 ? new Error(`${targetUrl.hostname} sent a compressed answer that is damaged`, { cause: err })
                 : new NoAnswerError(targetUrl, 'ECONNRESET', err));

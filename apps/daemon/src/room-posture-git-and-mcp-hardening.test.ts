@@ -590,7 +590,7 @@ describe('Daemon room isolation, fleet ownership, non-owner posture, git and bra
     expect(rwRes.body.ok).toBe(true);
     assertUserLevelKept(sRewind.id);
 
-    // 3. compaction.restore on default-native daemon (with active compactionSnapshots store)
+    // 3. compaction.restore on default-native daemon
     const compactDir = makeTempDir('gv-compact-restore-');
     const compactDataDir = join(compactDir, 'data');
     const compactWsDir = join(compactDir, 'ws');

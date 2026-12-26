@@ -46,6 +46,8 @@ interface WaitingText extends Chat {
   readonly triedAt: number | null;
   /** It tells the chat that a message may be missing. */
   readonly isNotice: number;
+  /** A version up to 4.4.0 was to send it: whether that one had noted that something was sent there since. */
+  readonly earlierNoted: number | null;
 }
 
 /** `later`: it can go out when there is something else to say. `stays`: GoodVibes ends, or the channels are turned off. */
@@ -111,7 +113,7 @@ export class ChannelReplies {
   /** The texts a backup brought here may have arrived since: they are kept where the user can send them again. */
   private keepTextsOfBackup(): void {
     const { channelManager } = this.live;
-    const texts = this.sink.db.query<Omit<WaitingText, 'triedAt'>, []>(`
+    const texts = this.sink.db.query<Omit<WaitingText, 'triedAt' | 'earlierNoted'>, []>(`
       SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text, is_notice AS isNotice
       FROM daemon_channel_texts WHERE from_backup = 1 ORDER BY id
     `).all();
@@ -340,6 +342,10 @@ export class ChannelReplies {
     let after = 0;
     try {
       for (let text = this.nextText(channelId, after); text; text = this.nextText(channelId, after)) {
+        if (text.earlierNoted !== null) {
+          if (await this.settleEarlier(channelId)) continue;
+          return;
+        }
         const outcome = channelId.startsWith(PLUGIN) ? await this.sendToPlugin(text) : await this.sendToChannel(text);
         if (outcome === 'stays' || this.sink.isClosed()) return;
         if (outcome === 'later') after = text.id;
@@ -350,10 +356,43 @@ export class ChannelReplies {
     }
   }
 
+  /**
+   * The last replies of a version up to 4.4.0: the chat shows which of them it has. The others go out now. Where it
+   * can't be asked, one that may be missing is kept in the app, and nothing is said in the chat. False when GoodVibes
+   * ends before that.
+   */
+  private async settleEarlier(channelId: string): Promise<boolean> {
+    const { channelManager } = this.live;
+    // After an update that was undone and made again, what was still to be sent then waits here as well.
+    this.sink.db.query(`
+      DELETE FROM daemon_channel_texts AS found WHERE channel_id = ? AND earlier_noted IS NOT NULL AND EXISTS (
+        SELECT 1 FROM daemon_channel_texts WHERE session_id = found.session_id AND turn_id = found.turn_id AND earlier_noted IS NULL
+      )
+    `).run(channelId);
+    const texts = this.sink.db.query<Pick<WaitingText, 'id' | 'text' | 'triedAt' | 'earlierNoted'>, [string]>(`
+      SELECT id, text, tried_at AS triedAt, earlier_noted AS earlierNoted
+      FROM daemon_channel_texts WHERE channel_id = ? AND earlier_noted IS NOT NULL AND from_backup = 0 ORDER BY id
+    `).all(channelId);
+    if (texts.length === 0) return true;
+    const areThere = await channelManager?.whichSaid(channelId, texts.map(({ text }) => text), texts[0]?.triedAt ?? 0);
+    if (!channelManager || this.live.channelManager !== channelManager || this.live.daemonStopped || this.sink.isClosed()) return false;
+    this.sink.db.transaction(() => {
+      texts.forEach(({ id, text, earlierNoted }, at) => {
+        if (areThere?.[at] === false) {
+          this.sink.db.query('UPDATE daemon_channel_texts SET tried_at = NULL, earlier_noted = NULL WHERE id = ?').run(id);
+          return;
+        }
+        if (areThere?.[at] === undefined && !earlierNoted) channelManager.keepUndelivered(channelId, text, 'GoodVibes ended for an update before it knew whether this had arrived.');
+        this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(id);
+      });
+    })();
+    return true;
+  }
+
   private nextText(channelId: string, after: number): WaitingText | undefined {
     if (this.live.daemonStopped || this.sink.isClosed()) return undefined;
     return this.sink.db.query<WaitingText, [string, number]>(`
-      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text, tried_at AS triedAt, is_notice AS isNotice
+      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text, tried_at AS triedAt, is_notice AS isNotice, earlier_noted AS earlierNoted
       FROM daemon_channel_texts WHERE channel_id = ? AND id > ? AND from_backup = 0 ORDER BY id LIMIT 1
     `).get(channelId, after) ?? undefined;
   }

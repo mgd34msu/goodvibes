@@ -13,6 +13,8 @@ export interface UnsentMail {
   readonly answers?: { readonly id?: string | undefined; readonly subject: string } | undefined;
   /** The stored draft that is gone on with. */
   readonly draftId?: string | undefined;
+  /** When that draft was saved as it is gone on with here. */
+  readonly draftSavedAt?: number | undefined;
   /** The files that were added to it. The service has them. */
   readonly files?: readonly MailFile[] | undefined;
   /** The ids of files of the stored draft that are not to go along any more. */
@@ -31,6 +33,7 @@ export interface MailDraft {
   readonly toAddr?: string | undefined;
   readonly subject: string;
   readonly body: string;
+  readonly receivedAt: number;
   readonly accountId?: string | undefined;
   readonly inReplyTo?: string | undefined;
   readonly attachments?: ReadonlyArray<{ readonly id: string; readonly filename: string; readonly sizeBytes: number }> | undefined;
@@ -73,7 +76,7 @@ export function replyStart(mail: AnsweredMail): { readonly to: string; readonly 
 }
 
 /** A draft as it is gone on with. */
-export function draftToWrite({ id, toAddr, subject, body, accountId, inReplyTo }: MailDraft): UnsentMail {
+export function draftToWrite({ id, toAddr, subject, body, receivedAt, accountId, inReplyTo }: MailDraft): UnsentMail {
   return {
     to: toAddr ?? '',
     subject,
@@ -81,6 +84,7 @@ export function draftToWrite({ id, toAddr, subject, body, accountId, inReplyTo }
     ...(accountId ? { from: accountId === 'default' ? '' : accountId } : {}),
     ...(inReplyTo ? { answers: { subject: subject.replace(/^re:\s*/i, '') } } : {}),
     draftId: id,
+    draftSavedAt: receivedAt,
   };
 }
 
@@ -109,21 +113,23 @@ function threadOf<None>({ answers, draftId }: UnsentMail, none: None): { readonl
 
 /** A mail that was sent or saved. */
 export interface MailHandedIn {
-  /** What is to be said of the draft it was sent from, once that is known. Nothing when it is gone. */
+  /** What is to be said of the draft it was sent from, once that is known. Nothing when that is gone. */
   readonly remark?: Promise<string | undefined> | undefined;
 }
 
 export async function sendMail(client: GoodVibesClient, mail: UnsentMail, from: MailSender | undefined): Promise<MailHandedIn> {
-  const { draftId } = mail;
-  const { stillIn } = await client.call<{ stillIn?: string }>('email.send', {
+  const { draftId, draftSavedAt } = mail;
+  const { stillIn, draftStays } = await client.call<{ stillIn?: string; draftStays?: boolean }>('email.send', {
     to: mail.to.trim(),
     subject: mail.subject.trim(),
     body: mail.body,
     ...(from?.id ? { accountId: from.id } : {}),
     ...(draftId ? { draftId } : {}),
+    ...(draftId && draftSavedAt !== undefined ? { draftSavedAt } : {}),
     ...changedFiles(mail),
     ...threadOf(mail, []),
   });
+  if (draftStays) return { remark: Promise.resolve('The mail was sent. Its draft was changed in the meantime, so it is still in Drafts.') };
   if (!stillIn || !draftId) return {};
   // The mail is out. Deleting its draft at the mail service can take longer, and is tried again by itself.
   return {

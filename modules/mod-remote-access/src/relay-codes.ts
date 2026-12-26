@@ -112,6 +112,12 @@ export class RelayCodeStore {
     return false;
   }
 
+  /** The device a code was made for, also when it is not accepted any more. */
+  deviceOf(rawCode: string): string | undefined {
+    return this.db.query<{ device_id: string }, [string]>('SELECT device_id FROM mod_relay_codes WHERE code_hash = ?')
+      .get(hashRelayCode(rawCode.trim()))?.device_id;
+  }
+
   verify(rawCode: string): { readonly valid: boolean; readonly record?: RelayCodeRecord | undefined } {
     const trimmed = rawCode.trim();
     if (!trimmed) return { valid: false };

@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import {
+  failureInWords,
   firstChars,
   sentParts,
   type AcpAgentRecord,
@@ -23,7 +24,7 @@ import {
   type TurnSuspensionStatus,
   type TurnUsage,
 } from '@goodvibes/contracts';
-import { failureInWords, firstChars } from '@goodvibes/contracts';
+import { deleteChatSummaries } from './chat-summaries.ts';
 import { deleteModelConversation, deleteOrphanModelConversation } from './model-conversation.ts';
 import { deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
 
@@ -1005,6 +1006,7 @@ export function deleteDurableSessionRowsInDb(db: Database, sessionId: string): v
   db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
   deleteModelConversation(db, sessionId);
   deleteNotes(db, sessionId);
+  deleteChatSummaries(db, sessionId);
 }
 
 // ---------------------------------------------------------------------------

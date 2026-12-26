@@ -39,7 +39,6 @@ import {
 import {
   CompactionManager,
   CompactionQualityError,
-  CompactionSnapshotStore,
   estimateConversationTokens,
   estimateTextTokens,
   extractCumulativeTrackedFiles,
@@ -50,6 +49,7 @@ import {
   shortenResults,
   shouldAutoCompact,
   type CompactableMessage,
+  type CompactionSnapshot,
   type CompactionStrategy,
   type ContextEditEntry,
   type ContextEditInput,
@@ -215,12 +215,16 @@ export interface NativeDriverTurnCallbacks extends DriverTurnCallbacks {
   readonly userText?: string | undefined;
   /**
    * What the model's conversation got since the last call: before every request after the first, and
-   * when the turn has ended in any way. With `summaryId` it is the whole conversation, which a
-   * summary has just made shorter; the id is that of its snapshot, or empty.
+   * when the turn has ended in any way. With `shortened` it is the whole conversation, which has just
+   * been made shorter: with this summary, or only cut.
    */
-  readonly onConversation?: ((messages: readonly ConversationMessage[], summaryId?: string) => void) | undefined;
+  readonly onConversation?: ((messages: readonly ConversationMessage[], shortened?: Shortened) => void) | undefined;
   /** The model that gave the reply before this one, as it was chosen; missing when that is not kept. */
   readonly lastModel?: string | undefined;
+}
+
+export interface Shortened {
+  readonly summary?: CompactionSnapshot | undefined;
 }
 
 export interface NativeDriverOptions {
@@ -251,7 +255,6 @@ export interface NativeDriverOptions {
   readonly retryBaseDelayMs?: number | undefined;
   readonly fallbackModels?: readonly string[] | (() => readonly string[]) | undefined;
   readonly customProvidersPath?: string | undefined;
-  readonly compactionSnapshotDir?: string | undefined;
   readonly contextWindowOverridesPath?: string | undefined;
   readonly modelCatalogCacheDir?: string | undefined;
   readonly modelsDevUrl?: string | undefined;
@@ -366,7 +369,6 @@ export class NativeAgentDriver implements AgentDriver {
 
   readonly providerHealth: ProviderHealthTracker;
   readonly contextWindows: ContextWindowRegistry;
-  readonly compactionSnapshots: CompactionSnapshotStore;
   readonly modelCatalog: ModelCatalogService;
   private readonly modelFiles = new ModelFiles();
   readonly cacheHits = new CacheHitTracker();
@@ -391,9 +393,6 @@ export class NativeAgentDriver implements AgentDriver {
     this.contextWindows = new ContextWindowRegistry({
       persistPath: options.contextWindowOverridesPath,
       listed: (model) => this.modelCatalog.listedLimits(model),
-    });
-    this.compactionSnapshots = new CompactionSnapshotStore({
-      snapshotDir: options.compactionSnapshotDir,
     });
     this.modelCatalog = new ModelCatalogService({
       cacheDir: options.modelCatalogCacheDir,
@@ -842,7 +841,6 @@ export class NativeAgentDriver implements AgentDriver {
     const compactionManager = new CompactionManager({
       sessionId: sessionOpts.sessionId,
       contextWindow: () => this.contextWindows.resolve(currentResolvedModel).tokens,
-      snapshotStore: this.compactionSnapshots,
     });
     const cumulativeTracked = extractCumulativeTrackedFiles(history as readonly CompactableMessage[]);
     const trackedReadFiles = new Set<string>(cumulativeTracked.read);
@@ -966,8 +964,8 @@ export class NativeAgentDriver implements AgentDriver {
             ? callbacks.assistantMessageId.trim()
             : nextMessageId();
         let toldUpTo = history.length;
-        /** The summary the conversation was made shorter with since it was last told. */
-        let summaryId: string | undefined;
+        /** When the conversation was made shorter since it was last told. */
+        let shortened: Shortened | undefined;
         history.push({
           id: turnUserMessageId,
           role: 'user',
@@ -1003,15 +1001,14 @@ export class NativeAgentDriver implements AgentDriver {
         };
         const tellConversation = (): void => {
           // A prompt for a repair can still be taken back.
-          if (pendingRepairUserMessageId || (summaryId === undefined && toldUpTo >= history.length)) return;
-          const isWhole = summaryId !== undefined;
-          const news = isWhole ? history.filter((m) => m.id !== 'sys_0') : history.slice(toldUpTo);
-          callbacks.onConversation?.(news, summaryId);
-          summaryId = undefined;
+          if (pendingRepairUserMessageId || (!shortened && toldUpTo >= history.length)) return;
+          const news = shortened ? history.filter((m) => m.id !== 'sys_0') : history.slice(toldUpTo);
+          callbacks.onConversation?.(news, shortened);
+          shortened = undefined;
           toldUpTo = history.length;
         };
-        const afterCompaction = (snapshotId: string | undefined): void => {
-          summaryId = snapshotId ?? '';
+        const afterCompaction = (summary?: CompactionSnapshot): void => {
+          shortened = { summary };
           if (preservePrefixCache && turnOneCompleted) {
             const postCompactTools = listDirectWireTools();
             pinnedWireTools = [...postCompactTools];
@@ -1652,7 +1649,7 @@ export class NativeAgentDriver implements AgentDriver {
                     // Undoing the summary leaves what came before it.
                     tellConversation();
                     history.splice(0, history.length, ...(outcome.messages as ConversationMessage[]));
-                    afterCompaction(outcome.snapshot?.snapshotId);
+                    afterCompaction(outcome.snapshot);
                     // If post-compaction tokens STILL exceed the proactive threshold, suppress further
                     // proactive compaction this turn so tool rounds don't thrash the handoff repeatedly.
                     const postCompactTokens = compactionManager.getEffectiveTokens(history as readonly CompactableMessage[]).tokens;
@@ -1673,7 +1670,7 @@ export class NativeAgentDriver implements AgentDriver {
                           trigger: routed.trigger,
                           messagesBefore,
                           messagesAfter: history.length,
-                          ...(outcome.snapshot?.snapshotId ? { snapshotId: outcome.snapshot.snapshotId } : {}),
+                          snapshotId: outcome.snapshot.snapshotId,
                           signal: localAbort.signal,
                         })).catch(() => {}),
                         localAbort.signal,
@@ -1704,7 +1701,7 @@ export class NativeAgentDriver implements AgentDriver {
                       history.splice(0, history.length, ...fallbackCompacted);
                       compactionManager.clearContextEdits();
                       compactionManager.invalidateCachedUsage('compaction');
-                      afterCompaction(undefined);
+                      afterCompaction();
                       if (this.options.onPostCompact) {
                         await raceHookWithAbort(
                           Promise.resolve(this.options.onPostCompact({
@@ -1956,7 +1953,7 @@ export class NativeAgentDriver implements AgentDriver {
                     history.splice(0, history.length, ...compactedMessages);
                     activeWireMessageCount = compactedMessages.length;
                     preCallMutationSeq = compactionManager.getMutationSeq();
-                    afterCompaction(reactiveOutcome.snapshot?.snapshotId);
+                    afterCompaction(reactiveOutcome.snapshot);
                     noteOutcome(primaryProv);
                     if (retryResponse?.usage) {
                       accountRoundUsage(retryResponse.usage, resolvedModel, activeWireMessageCount, preCallMutationSeq);
@@ -1970,7 +1967,7 @@ export class NativeAgentDriver implements AgentDriver {
                           trigger: 'prompt_too_long',
                           messagesBefore,
                           messagesAfter: history.length,
-                          ...(reactiveOutcome.snapshot?.snapshotId ? { snapshotId: reactiveOutcome.snapshot.snapshotId } : {}),
+                          snapshotId: reactiveOutcome.snapshot.snapshotId,
                           signal: localAbort.signal,
                         })).catch(() => {}),
                         localAbort.signal,

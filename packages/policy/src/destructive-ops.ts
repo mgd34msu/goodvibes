@@ -5,7 +5,6 @@
 
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
-import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import {
   checkContainerUnrecoverableArgs,
   checkDbClientUnrecoverableExpanded,
@@ -33,8 +32,8 @@ import {
   type ShellWord,
   type WalkedProgram,
 } from './shell-ast/index.ts';
-import { resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
-
+import { remembered } from './shell-ast/remembered.ts';
+import { resolvePathFollowSymlinks, resolvePathThroughSymlinks } from './shell-ast/walk-paths.ts';
 
 /**
  * Catastrophic never-run patterns enforced EVEN in `yolo` mode.
@@ -66,10 +65,14 @@ const CATASTROPHIC_RM_TARGETS = new Set([
   '${HOME}/**',
 ]);
 
-export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeDir: string): boolean {
-  const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
-  if (!cleaned) return false;
-  if (CATASTROPHIC_RM_TARGETS.has(cleaned)) return true;
+interface HomePlaces {
+  /** The home folder as it is named, and where it really is. */
+  readonly normHomes: ReadonlySet<string>;
+  /** Each of them, every folder above it, and the root. */
+  readonly homeAncestorsSet: ReadonlySet<string>;
+}
+
+function homePlaces(homeDir: string): HomePlaces {
   const normHomes = new Set<string>();
   const addHomeVariant = (h: string): void => {
     const cleanedHome = h.length > 1 ? h.replace(/\/+$/, '') : h;
@@ -89,6 +92,20 @@ export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeD
       acc += `/${part}`;
       homeAncestorsSet.add(acc);
     }
+  }
+  return { normHomes, homeAncestorsSet };
+}
+
+/** Nothing in it that would be more than the name itself. */
+const PLAIN_PATH_RE = /^[\w@%+:.,=/-]+$/;
+
+export function isCatastrophicRmTargetPath(rawTarget: string, cwd: string, homeDir: string): boolean {
+  const cleaned = rawTarget.trim().replace(/^["']|["']$/g, '');
+  if (!cleaned) return false;
+  if (CATASTROPHIC_RM_TARGETS.has(cleaned)) return true;
+  const { normHomes, homeAncestorsSet } = remembered('places of home', homeDir, () => homePlaces(homeDir));
+  if (PLAIN_PATH_RE.test(cleaned) && cwd.startsWith('/') && PLAIN_PATH_RE.test(cwd)) {
+    return homeAncestorsSet.has(resolve(cwd, cleaned)) || homeAncestorsSet.has(resolvePathFollowSymlinks(cwd, cleaned));
   }
   const homeAncestors = [...homeAncestorsSet];
   const homeBasename = basename(homeDir.length > 1 ? homeDir.replace(/\/+$/, '') : homeDir);
@@ -910,6 +927,50 @@ export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()
   return undefined;
 }
 
+/** `find` may not delete what is in them. */
+const CATASTROPHIC_FIND_SYSTEM_DIRS: ReadonlySet<string> = new Set([
+  '/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/var', '/opt', '/root',
+  '/System', '/Library', '/Applications', '/private/etc', '/private/var', '/dev', '/proc', '/sys',
+]);
+
+/** Words that are looked at as they stand: paths, options and wildcards, and what belongs to `find`. */
+const SIMPLE_WORD_RE = /^(?:(?:~\/)?[\w@%+:.,=/ *?[\]-]*|\{\}|;|\(|\)|!)$/;
+const FIND_ACTION_RE = /^-(?:delete|exec|execdir|ok|okdir)$/;
+const GLOB_IN_FRONT_RE = /^[*?[]/;
+
+/**
+ * Whether a command whose words are known is clearly none of those that are never run, so that it doesn't have to be read as a whole:
+ * it names neither root nor home nor a system folder nor a device, from wherever a path in it may start.
+ */
+export function namesNothingBig([first = '', ...args]: readonly string[], cwd: string): boolean {
+  if (first.includes('mkfs') || !args.every((word) => SIMPLE_WORD_RE.test(word) && !word.includes('mkfs'))) return false;
+  const homeDir = process.env['HOME']?.trim() || homedir();
+  const words = args.flatMap((word) => word.split(' ')).map((word) => (word.startsWith('~/') ? `${homeDir}${word.slice(1)}` : word));
+  // The same words come again and again: in a loop, or in a list that grows.
+  const [rootOrHomeFrom, bigFrom] = [`root or home from ${cwd}`, `big from ${cwd}`];
+  const isRootOrHome = (path: string): boolean =>
+    !/^-[^/]*$/.test(path) && remembered(rootOrHomeFrom, path, () => isCatastrophicRmTargetPath(path, cwd, homeDir));
+  const isSystemFolder = (path: string, from: string): boolean =>
+    CATASTROPHIC_FIND_SYSTEM_DIRS.has(resolve(from, path)) || CATASTROPHIC_FIND_SYSTEM_DIRS.has(resolvePathFollowSymlinks(from, path));
+  switch (first.slice(first.lastIndexOf('/') + 1).toLowerCase()) {
+    case 'rm': return !words.some(isRootOrHome);
+    case 'chmod': return !words.some((word) => /^-.*R|^--rec|^[*?[]/.test(word)) || !words.some(isRootOrHome);
+    case 'tee': return !words.some((word) => isRawBlockDeviceTarget(word, cwd));
+    case 'dd': return !words.some((word) => word.startsWith('of=') && isRawBlockDeviceTarget(word.slice(3), cwd));
+    case 'find': {
+      if (words.some((word) => GLOB_IN_FRONT_RE.test(word))) return false;
+      const action = words.findIndex((word) => FIND_ACTION_RE.test(word));
+      return action < 0 || !['.', ...words].some((word, i) =>
+        isRootOrHome(word) || isSystemFolder(word, cwd) || /^\/.*[*?[]/.test(word) || (i > action + 1 && WHOLE_FOLDER_RE.test(word)));
+    }
+    default:
+      return !isRootOrHome('.') && !isSystemFolder('.', cwd) && !words.some((word) => remembered(bigFrom, word, () =>
+        [word, ...word.split(/[=:]/).slice(1)].some((part) =>
+          /\.\.|[*?[]|\/dev(?!\/(?:null|std\w+|tty)$)/.test(part) || WHOLE_FOLDER_RE.test(part)
+          || [cwd, '/', homeDir].some((from) => isCatastrophicRmTargetPath(part, from, homeDir) || isSystemFolder(part, from)))));
+  }
+}
+
 export function hasCatastrophicSystemOpInPrograms(
   programs: readonly WalkedProgram[],
   defaultCwd: string,
@@ -1140,10 +1201,6 @@ export function hasCatastrophicSystemOpInPrograms(
       }
     }
     if (p === 'find') {
-      const CATASTROPHIC_FIND_SYSTEM_DIRS = new Set([
-        '/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64', '/boot', '/var', '/opt', '/root',
-        '/System', '/Library', '/Applications', '/private/etc', '/private/var', '/dev', '/proc', '/sys',
-      ]);
       const FIND_VALUE_PREDS = new Set([
         '-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename', '-lname', '-ilname',
         '-regex', '-iregex', '-printf', '-fprintf', '-fprint', '-fprint0', '-fls', '-type',

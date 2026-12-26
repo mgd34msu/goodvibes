@@ -10,11 +10,10 @@ import {
   SENT_PREFIX,
   SERVICE_PREFIX,
   serviceOf,
-  storedIn,
   TEXT_PREFIX,
   withFiles,
 } from './kept-drafts.ts';
-import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
+import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage, storedIn } from './safe-browser.ts';
 
 export interface DraftFile {
   readonly id: string;
@@ -334,7 +333,8 @@ export function dropArrived(sessionId: string, { messages, queued }: Conversatio
   })));
 }
 
-alsoForget((sessionId) => {
+alsoForget((sessionId, serviceId) => {
+  if (sessionId === undefined && serviceId !== undefined) return;
   if (sessionId === undefined) {
     loads.clear();
     unanswered.clear();

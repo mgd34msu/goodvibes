@@ -1,5 +1,5 @@
-import { GoodVibesClient, type ClientAccess, type ClientRoute } from '@goodvibes/client-runtime';
-import { accessWith, connectOrFail, neverPaired, whyNoConnection, type HostAccess } from '@goodvibes/client-runtime/hosts';
+import { GoodVibesClient, type ClientAccess, type ClientRoute, type DeviceRemovedError } from '@goodvibes/client-runtime';
+import { accessWith, connectOrFail, HostNotPairedError, neverPaired, whyNoConnection, type HostAccess } from '@goodvibes/client-runtime/hosts';
 import type { ShellSnapshot } from '@goodvibes/contracts';
 import type { SavedHostProfile } from './cli-hosts.ts';
 import { readHostKey } from './host-keys.ts';
@@ -31,8 +31,12 @@ export interface OpenHost {
   readonly snapshot: ShellSnapshot;
 }
 
-/** Connects to a saved host. */
-export async function openHost(dataDir: string, host: SavedHostProfile): Promise<OpenHost> {
+/** Connects to a saved host. `forget` is called when that says that it has removed this computer, with the key it refused. */
+export async function openHost(
+  dataDir: string,
+  host: SavedHostProfile,
+  forget: (token: string | undefined, removal: DeviceRemovedError) => Promise<void>,
+): Promise<OpenHost> {
   const access = await readHostAccess(dataDir, host);
   if (access.routes.length === 0) throw neverPaired(host);
   const client = createHostClient({ environmentId: host.id, ...access });
@@ -41,6 +45,8 @@ export async function openHost(dataDir: string, host: SavedHostProfile): Promise
     return { host, access, client, snapshot: await client.call<ShellSnapshot>('shell.snapshot', {}) };
   } catch (err) {
     client.dispose();
-    throw await whyNoConnection(err, host, access);
+    const why = await whyNoConnection(err, host, access);
+    if (why instanceof HostNotPairedError && why.removal) await forget(access.token, why.removal);
+    throw why;
   }
 }

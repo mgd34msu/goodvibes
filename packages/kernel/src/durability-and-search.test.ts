@@ -11,6 +11,7 @@ import {
   isWalUnsafeFilesystem,
   parseProcMountInfo,
   SessionEngine,
+  SqliteReadWorkerClient,
   TableReads,
   type OutboxRow,
 } from './index.ts';
@@ -128,6 +129,26 @@ describe('Section 10 kernel durability, outbox fencing, attachments, tree forks 
         darwinSink.close();
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a message stored before the database is looked at is not taken for damage', async () => {
+    const dir = createTempDir('gv-durability-check-');
+    const dbPath = join(dir, 'written.db');
+    const sink = new EventSink(dbPath);
+    const thread = new SqliteReadWorkerClient(dbPath);
+    try {
+      const engine = new SessionEngine(sink);
+      const session = engine.createSession({ projectId: engine.upsertProject({ name: 'p', path: dir }).id, title: 't' });
+      sink.appendMessage({ id: 'before', sessionId: session.id, role: 'user', content: 'one', deliveryState: 'sent' });
+      await thread.tornTexts();
+      sink.appendMessage({ id: 'since', sessionId: session.id, role: 'user', content: 'two', deliveryState: 'sent' });
+      expect(await thread.quickCheck()).toBe('ok');
+      engine.dispose();
+    } finally {
+      thread.close();
+      sink.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

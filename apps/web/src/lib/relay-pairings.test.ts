@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { relayBase64UrlEncode } from '@goodvibes/client-runtime';
-import { forgetAllRelayPairings, keepRelayPairing, readRelayPairings, type RelayPairing } from './relay-pairings.ts';
+import { forgetAllPairings, keepPairing, readPairings, type Pairing } from './relay-pairings.ts';
 
 /** As much of the browser's database as one store needs. */
 function databaseOf(kept: Map<IDBValidKey, unknown>) {
@@ -44,9 +44,9 @@ afterEach(() => {
   else Reflect.deleteProperty(globalThis, 'indexedDB');
 });
 
-test('a pairing over the relay is kept unreadable, comes back whole and is gone after a sign-out', async () => {
+test('what signs in to another computer is kept unreadable, comes back whole and is gone after a sign-out', async () => {
   const daemonStaticPub = new Uint8Array(32).fill(7);
-  const pairing: RelayPairing = {
+  const pairings: readonly Pairing[] = [{
     environmentId: 'relay:relay.example.com:room',
     routeId: 'relay:relay.example.com:room',
     label: 'Work computer',
@@ -58,18 +58,23 @@ test('a pairing over the relay is kept unreadable, comes back whole and is gone 
       daemonStaticPubBase64Url: relayBase64UrlEncode(daemonStaticPub),
       relayCode: 'code-of-this-browser',
     },
-  };
-  expect(await keepRelayPairing(pairing)).toBe(true);
+  }, {
+    environmentId: 'direct:http://192.0.2.7:4100',
+    label: 'Computer in the study',
+    token: 'typed-token-of-this-browser',
+    wsUrl: 'ws://192.0.2.7:4100/ws',
+  }];
+  for (const pairing of pairings) expect(await keepPairing(pairing)).toBe(true);
 
   const key = [...kept.values()].find((value) => value instanceof CryptoKey);
   expect(key?.extractable).toBe(false);
   const stored = [...kept.values()].filter((value) => value !== key).map((value) => Bun.inspect(value, { depth: 9 })
     + Object.values(value as object).map((part) => part instanceof ArrayBuffer ? Buffer.from(part).toString('latin1') : '').join());
-  expect(stored).toHaveLength(1);
-  expect(stored[0]).not.toContain('of-this-browser');
+  expect(stored).toHaveLength(2);
+  expect(stored.join()).not.toContain('of-this-browser');
 
-  expect(await readRelayPairings()).toEqual([pairing]);
-  forgetAllRelayPairings();
-  expect(await readRelayPairings()).toEqual([]);
+  expect(await readPairings()).toEqual(pairings);
+  forgetAllPairings();
+  expect(await readPairings()).toEqual([]);
   expect(kept.size).toBe(0);
 });

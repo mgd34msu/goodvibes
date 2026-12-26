@@ -31,17 +31,17 @@ export type PdfWords = [text: string, x: number, y: number, length: number, heig
 /**
  * What a viewer gets of the PDF in this file: a page drawn as a picture, or the words on the pages from `first` to `last`,
  * which can be fewer pages when they hold very much. Without either: how wide and high each page is, in points. Fails
- * with the reason when the file or the page cannot be read.
+ * with the reason when the file or the page cannot be read, and as soon as `signal` says that nobody waits any more.
  */
 export async function answerAboutPdf(path: string, { draw, words }: {
   readonly draw?: PdfPagePart | undefined;
   readonly words?: { readonly first: number; readonly last: number } | undefined;
-}): Promise<object> {
+}, signal?: AbortSignal): Promise<object> {
   if (draw) {
-    const { mimeType, bytes } = await inMediaWorker('pdfPart', { path, ...draw });
+    const { mimeType, bytes } = await inMediaWorker('pdfPart', { path, ...draw }, signal);
     return { mimeType, dataBase64: Buffer.from(bytes).toString('base64') };
   }
-  return { pages: words ? await inMediaWorker('pdfWords', { path, ...words }) : await inMediaWorker('pdfSizes', { path }) };
+  return { pages: words ? await inMediaWorker('pdfWords', { path, ...words }, signal) : await inMediaWorker('pdfSizes', { path }, signal) };
 }
 
 export const countPdfPages = async (bytes: Uint8Array, signal?: AbortSignal): Promise<number> => (await inMediaWorker('pdfSizes', { bytes }, signal)).length;

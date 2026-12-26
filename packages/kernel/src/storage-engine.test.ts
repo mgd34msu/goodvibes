@@ -143,6 +143,17 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
           computeMigrationChecksum('ALTERED CHECKSUM SOURCE'),
         );
 
+        // One that came into the list after a later one had run is made up for, once
+        const step = (version: number): SchemaMigrationSpec => ({
+          version,
+          name: `step_${version}`,
+          checksumSource: `step ${version}`,
+          up: (db) => db.exec(`CREATE TABLE mod_late_${version} (id TEXT PRIMARY KEY);`),
+        });
+        modSink.runMigrations('mod_late', [step(1), step(3)]);
+        expect(modSink.runMigrations('mod_late', [step(1), step(2), step(3)])).toMatchObject({ appliedVersions: [2], currentVersion: 3 });
+        expect(modSink.runMigrations('mod_late', [step(1), step(2), step(3)]).appliedVersions).toEqual([]);
+
         // Forward-version guard fails closed when DB version > latestVersion
         modSink.db.query(
           'INSERT INTO schema_migrations (namespace, version, name, checksum, applied_at) VALUES (?, ?, ?, ?, ?)',

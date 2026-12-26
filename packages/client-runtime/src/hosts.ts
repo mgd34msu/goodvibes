@@ -1,6 +1,7 @@
 /** GoodVibes on other computers, as a person saves it: signing in there, connecting, and calling until it answers. */
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { GoodVibesClient } from './client.ts';
+import { askWhyRefused, DeviceRemovedError } from './device-removed.ts';
 import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere } from './host-address.ts';
 import { whyNotDone } from './not-reached.ts';
 import { PairingRefusedError, refusedCode } from './pairing-refused.ts';
@@ -33,7 +34,12 @@ export interface HostKey {
 
 /** A host that doesn't let this computer in. A new pairing code from there puts it right. */
 export class HostNotPairedError extends Error {
-  constructor(readonly host: NamedHost, message: string) {
+  constructor(
+    readonly host: NamedHost,
+    message: string,
+    /** Set when it says itself that it removed this computer. Nothing of it may stay here then. */
+    readonly removal?: DeviceRemovedError | undefined,
+  ) {
     super(message);
     this.name = 'HostNotPairedError';
   }
@@ -46,6 +52,10 @@ export const neverPaired = (host: NamedHost): HostNotPairedError =>
 
 export const noLongerPaired = (host: NamedHost): HostNotPairedError =>
   new HostNotPairedError(host, `${quoted(host)} no longer lets this computer in. It needs a new pairing code from there.`);
+
+/** What is said when a host has removed this computer. */
+export const removedBy = (host: Pick<SavedHost, 'label'>): string =>
+  `${quoted(host)} has removed this computer. What was kept here of its chats is deleted. To go there again, it needs a new pairing code from there.`;
 
 /** The key without its address, as long as the host is still at that one. */
 export function keyForAddress(host: NamedHost, { address, ...key }: HostKey & { readonly address?: string | undefined }): HostKey {
@@ -158,8 +168,9 @@ export async function connectOrFail(client: GoodVibesClient, hostId: string): Pr
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
-      stopListening = client.subscribeState(({ connection, lastError }) => {
-        if (connection === 'reconnecting' || (connection === 'disconnected' && lastError)) reject(new Error(lastError || 'Host connection failed'));
+      stopListening = client.subscribeState(({ connection, lastError, isRemoved, serviceId }) => {
+        if (isRemoved) reject(new DeviceRemovedError(serviceId));
+        else if (connection === 'reconnecting' || (connection === 'disconnected' && lastError)) reject(new Error(lastError || 'Host connection failed'));
       });
       timer = setTimeout(() => {
         answerWithin.set(hostId, Math.min(withinMs * 2, LONGEST_ANSWER_MS));
@@ -183,21 +194,19 @@ function whyNotOverRelay(said: Error): Error {
 
 /** A connection that isn't made gives no reason. This asks for it: the key may have been refused. */
 export async function whyNoConnection(err: unknown, host: NamedHost, { routes, token }: Pick<HostAccess, 'routes' | 'token'>): Promise<Error> {
-  const refused = (): HostNotPairedError => (token ? noLongerPaired(host) : neverPaired(host));
+  const refused = (removal?: DeviceRemovedError): HostNotPairedError => {
+    if (removal) return new HostNotPairedError(host, removedBy(host), removal);
+    return token ? noLongerPaired(host) : neverPaired(host);
+  };
   const said = err instanceof Error ? err : new Error(String(err));
   if (said instanceof HostNotPairedError || said instanceof NoAnswerError) return said;
+  if (said instanceof DeviceRemovedError) return refused(said);
   if (routes.length === 0 || /\b401\b|unauthorized|relay-code-revoked/i.test(said.message)) return refused();
   const address = routes.find(({ kind }) => kind !== 'relay')?.httpBaseUrl;
   if (address === undefined) return whyNotOverRelay(said);
   try {
-    const { status } = await fetch(`${address}/api/rpc`, {
-      method: 'POST',
-      redirect: 'error',
-      headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify({ method: 'remote.listDevices', params: {} }),
-      signal: AbortSignal.timeout(ANSWER_WITHIN_MS),
-    });
-    if (status === 401) return refused();
+    const { status, removal } = await askWhyRefused(fetch, address, token, AbortSignal.timeout(ANSWER_WITHIN_MS));
+    if (status === 401) return refused(removal);
     return status >= 500 ? new Error(`its address answers with HTTP ${status}`, { cause: err }) : said;
   } catch (reason) {
     return new Error(whyNobodyThere(reason), { cause: err });
@@ -217,8 +226,9 @@ export async function takeBackPairing(host: SavedHost, key: HostKey): Promise<bo
     } finally {
       client.dispose();
     }
-  } catch {
-    return false;
+  } catch (err) {
+    // The connection ends with it, which can be here before the answer
+    return err instanceof DeviceRemovedError;
   }
 }
 

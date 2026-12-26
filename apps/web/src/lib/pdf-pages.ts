@@ -16,6 +16,8 @@ const MAX_RUNNING = 2;
 const KEPT_AROUND = 12;
 /** A picture made for a little more room is still sharp. */
 const MAX_SHRINKING = 1.5;
+/** A picture that takes longer makes room for others once nobody looks at its page any more. Most are there much sooner. */
+const SLOW_MS = 1_000;
 
 export interface Part {
   readonly x: number;
@@ -41,7 +43,22 @@ export interface PagePicture {
 const holds = (whole: Part, part: Part): boolean =>
   part.x >= whole.x && part.y >= whole.y && part.x + part.width <= whole.x + whole.width && part.y + part.height <= whole.y + whole.height;
 
+/** Whether a picture that is so wide, or of this part of the page, is sharp and shows what is in view. */
+const fits = (want: PageWant, width: number, part: Part | undefined): boolean => (want.part
+  ? part !== undefined && width === want.width && holds(part, want.part.inView)
+  : width >= want.width && width <= want.width * MAX_SHRINKING);
+
+const nameOf = ({ page, part }: PageWant): string => `page ${page}${part ? ' part' : ''}`;
+
 const problemOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** What the service is asked for at the moment. */
+interface Run {
+  readonly since: number;
+  readonly stop: AbortController;
+  /** The picture that is drawn. */
+  readonly want?: PageWant | undefined;
+}
 
 /** What is known of a file, whoever looks at it. */
 export interface ReadPdf {
@@ -67,7 +84,8 @@ export class PdfPages {
   private inView: readonly [number, number] = [1, 1];
   /** Pages whose words could not be read. */
   private readonly unreadable = new Set<number>();
-  private readonly running = new Set<string>();
+  private readonly running = new Map<string, Run>();
+  private nextLook: ReturnType<typeof setTimeout> | undefined;
   private readonly listeners = new Set<() => void>();
   private ask: AskAboutPdf | undefined;
   /** Whom to ask for what somebody pressed for, until all that is in view is there. */
@@ -94,6 +112,13 @@ export class PdfPages {
     this.next();
   }
 
+  /** It is shown no longer: the service does nothing more for it. */
+  close(): void {
+    this.ask = undefined;
+    clearTimeout(this.nextLook);
+    for (const { stop } of this.running.values()) stop.abort();
+  }
+
   /** Somebody pressed to see what is in view. */
   press(ask: AskAboutPdf): void {
     this.pressed = ask;
@@ -117,14 +142,24 @@ export class PdfPages {
     for (const listener of this.listeners) listener();
   }
 
-  private isThere({ page, width, part }: PageWant): boolean {
+  private isThere(want: PageWant): boolean {
+    const { page, part } = want;
     if (this.problems.has(page)) return true;
-    if (!part) {
-      const picture = this.pictures.get(page);
-      return picture !== undefined && picture.width >= width && picture.width <= width * MAX_SHRINKING;
+    const kept = (part ? this.parts : this.pictures).get(page);
+    return kept !== undefined && fits(want, kept.width, kept.part);
+  }
+
+  /** Ends the slow pictures that nobody waits for any more. */
+  private makeRoom(): void {
+    clearTimeout(this.nextLook);
+    let soonest = Infinity;
+    for (const [name, { since, stop, want }] of this.running) {
+      if (!want || this.wanted.some((one) => nameOf(one) === name && fits(one, want.width, want.part?.drawn))) continue;
+      const left = since + SLOW_MS - performance.now();
+      if (left <= 0) stop.abort();
+      else soonest = Math.min(soonest, left);
     }
-    const kept = this.parts.get(page);
-    return kept?.part !== undefined && kept.width === width && holds(kept.part, part.inView);
+    if (soonest < Infinity) this.nextLook = setTimeout(() => this.next(), soonest);
   }
 
   private next(): void {
@@ -133,8 +168,8 @@ export class PdfPages {
     if (this.waits && !this.pressed) return;
     const count = this.read.sizes?.length;
     if (count === undefined) {
-      this.run('sizes', async (ask) => {
-        this.read.sizes = (await ask<{ pages: ReadonlyArray<readonly [number, number]> }>({})).pages;
+      this.run('sizes', async (ask, signal) => {
+        this.read.sizes = (await ask<{ pages: ReadonlyArray<readonly [number, number]> }>({}, signal)).pages;
       }, (problem) => { this.problem = problem; }, true);
       return;
     }
@@ -146,22 +181,26 @@ export class PdfPages {
     this.fetchWords(this.inView[0], this.inView[1], count, PAGES_IN_VIEW);
     this.draw(this.wanted.filter((want) => !isInView(want)));
     // The words of all pages are fetched, so that the browser finds them.
-    if (![...this.running].some((name) => name.startsWith('page'))) this.fetchWords(1, count, count, PAGES_AT_ONCE);
+    if (![...this.running.values()].some(({ want }) => want)) this.fetchWords(1, count, count, PAGES_AT_ONCE);
   }
 
   private draw(wants: readonly PageWant[], isPressedFor = false): void {
     for (const want of wants) {
-      if (this.running.size >= MAX_RUNNING) return;
       if (this.isThere(want)) continue;
       const { page, width, part } = want;
-      this.run(`page ${page}${part ? ' part' : ''}`, async (ask) => {
+      if (this.running.has(nameOf(want)) || this.running.size >= MAX_RUNNING) {
+        this.makeRoom();
+        if (this.running.size >= MAX_RUNNING) return;
+        continue;
+      }
+      this.run(nameOf(want), async (ask, signal) => {
         const { mimeType, dataBase64 } = await ask<{ mimeType: string; dataBase64: string }>({
           draw: { page, width, ...(part ? { part: part.drawn } : {}) },
-        });
+        }, signal);
         const url = `data:${mimeType};base64,${dataBase64}`;
         if (part) this.parts.set(page, { url, width, part: part.drawn });
         else this.pictures.set(page, { url, width });
-      }, (problem) => { this.problems.set(page, problem); }, isPressedFor);
+      }, (problem) => { this.problems.set(page, problem); }, isPressedFor, want);
     }
   }
 
@@ -176,8 +215,8 @@ export class PdfPages {
     let last = first;
     const most = Math.min(count, first + atOnce - 1);
     while (last < most && isMissing(last + 1)) last += 1;
-    this.run('words', async (ask) => {
-      const { pages } = await ask<{ pages: ReadonlyArray<readonly PdfWords[]> }>({ words: { first, last } });
+    this.run('words', async (ask, signal) => {
+      const { pages } = await ask<{ pages: ReadonlyArray<readonly PdfWords[]> }>({ words: { first, last } }, signal);
       for (const [i, words] of pages.entries()) known.set(first + i, words);
       if (pages.length === 0) known.set(first, []);
     }, () => {
@@ -188,20 +227,22 @@ export class PdfPages {
 
   private run(
     name: string,
-    work: (ask: AskAboutPdf) => Promise<void>,
+    work: (ask: AskAboutPdf, signal: AbortSignal) => Promise<void>,
     failed: (problem: string) => void,
     isPressedFor = false,
+    want?: PageWant,
   ): void {
     const { ask } = this;
     if (!ask || this.running.has(name)) return;
-    this.running.add(name);
+    const stop = new AbortController();
+    this.running.set(name, { since: performance.now(), stop, want });
     const pressed = isPressedFor ? this.pressed : undefined;
-    work(pressed ?? ask).then(() => {
+    work(pressed ?? ask, stop.signal).then(() => {
       // The passkey counts for the whole file, so the rest is asked for as well.
       if (pressed) this.waits = false;
     }).catch((err: unknown) => {
       // What failed because the connection ended is asked for again.
-      if (this.ask !== ask) return;
+      if (stop.signal.aborted || this.ask !== ask) return;
       if (isPasskeyMissing(err)) {
         this.waits = true;
         if (pressed === this.pressed) this.pressed = undefined;

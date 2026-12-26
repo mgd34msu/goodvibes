@@ -11,7 +11,6 @@ import {
   DriverIdSchema,
   failureInWords,
   foldedSearchTerms,
-  firstChars,
   foldSearchText,
   HandoffSecurityStateSchema,
   PDF_QUESTION,
@@ -29,12 +28,10 @@ import {
   withValue,
   type AttachmentRecord,
   type DriverId,
-  type MessageRecord,
   type ModuleContext,
   type PermissionMode,
   type SessionEvent,
   type SessionRecord,
-  type ToolActivitySummary,
 } from '@goodvibes/contracts';
 import { answerAboutPdf } from '@goodvibes/documents/pdf';
 import {
@@ -50,10 +47,12 @@ import {
   CompactionQualityError,
   compactConversationHistory,
   createContextEdit,
+  describeSummary,
   estimateConversationTokens,
   NothingToCompactError,
   withoutStopped,
   type CompactableMessage,
+  type CompactionSnapshot,
   type ContextEditEntry,
   type NativeDriverSession,
 } from '@goodvibes/driver-native';
@@ -96,7 +95,7 @@ import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { cleanValue } from './clean-messages.ts';
-import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
+import { NOT_KEPT, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
@@ -222,16 +221,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   const evictCachedDriver = async (sessionId: string): Promise<void> => {
     await idleDriverSessions.closeOf(sessionId);
     await nativeDriver?.evictSession(sessionId).catch(() => {});
-  };
-
-  const extractValidAttachments = (raw: readonly unknown[] | undefined): AttachmentRecord[] | undefined => {
-    if (!raw || raw.length === 0) return undefined;
-    const valid: AttachmentRecord[] = [];
-    for (const item of raw) {
-      const parsed = AttachmentRecordSchema.safeParse(item);
-      if (parsed.success) valid.push(parsed.data);
-    }
-    return valid.length > 0 ? valid : undefined;
   };
 
   const resolveSessionWorktreePath = (projectId: string, rawWorktreePath: string): string => {
@@ -1078,9 +1067,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     riskClass: 'read',
     description: 'Say how large the pages of a PDF attached to a message are, or draw one of them, or fetch the words on some with their places',
     inputSchema: attachmentInput.extend(PDF_QUESTION),
-    handler: async (p) => {
+    handler: async (p, call) => {
       assertSessionScope(p.sessionId);
-      return answerAboutPdf(await shownFile(dataDir, p.sessionId, `${p.messageId}\n${p.attachmentId}`, () => attachmentOf(p)), p);
+      return answerAboutPdf(await shownFile(dataDir, p.sessionId, `${p.messageId}\n${p.attachmentId}`, () => attachmentOf(p)), p, call?.signal);
     },
   });
 
@@ -1695,7 +1684,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         effectiveModel ?? '',
       );
       const maxChars = p.maxChars ?? 16_000;
-      const now = Date.now();
       // An edit that names its message by position counts the messages on screen, and can be about one still to come.
       const counted = stored.filter((m) => m.role !== 'system' && (m.content.trim() || m.tools?.length || m.attachments?.length));
       const resolvedEdits = (pendingContextEdits.get(p.sessionId) ?? []).flatMap((edit): ContextEditEntry[] => {
@@ -1709,7 +1697,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const focusText = p.focus?.trim() || undefined;
       const focusNote = focusText ? `[Compaction Focus]: ${focusText}` : undefined;
       let compacted: CompactableMessage[] = projected;
-      let snapshotId: string | undefined;
+      let made: CompactionSnapshot | undefined;
       let strategyUsed = 'manual';
       let focusApplied = false;
       if (nativeDriver && sess.driverId === 'native') {
@@ -1719,7 +1707,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const cm = new CompactionManager({
           sessionId: p.sessionId,
           contextWindow: targetWindow,
-          snapshotStore: nativeDriver.compactionSnapshots,
         });
         for (const edit of resolvedEdits) {
           cm.recordContextEdit(edit);
@@ -1770,7 +1757,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               : {}),
           });
           compacted = outcome.messages;
-          snapshotId = outcome.snapshot?.snapshotId;
+          made = outcome.snapshot;
           strategyUsed = outcome.strategy;
           if (focusNote) {
             focusApplied = true;
@@ -1806,24 +1793,16 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
       if (didCompact) {
-        if (nativeDriver && !snapshotId) {
-          const snap = nativeDriver.compactionSnapshots.save({
-            sessionId: p.sessionId,
-            timestamp: now,
-            trigger: 'manual',
-            strategy: 'autocompact',
-            messagesBefore: sourceMsgs.length,
-            messagesAfter: compacted.length,
-            tokensBeforeEstimate: projectedTokens,
-            tokensAfterEstimate: compactedTokens,
-            before: sourceMsgs,
-            lineage: {
-              originalTask: sourceMsgs.filter((m) => m.role === 'user').slice(0, 1).map((m) => firstChars(sentParts(m.content).text, 200))[0] ?? null,
-              entries: [],
-            },
-          });
-          snapshotId = snap.snapshotId;
-        }
+        made ??= describeSummary({
+          sessionId: p.sessionId,
+          timestamp: Date.now(),
+          trigger: 'manual',
+          strategy: 'autocompact',
+          messagesAfter: compacted.length,
+          tokensBeforeEstimate: projectedTokens,
+          tokensAfterEstimate: compactedTokens,
+        }, sourceMsgs);
+        const { snapshotId } = made;
         if (live.daemonStopped || sink.isClosed()) {
           throw new Error('Daemon is shutting down');
         }
@@ -1844,8 +1823,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ) {
           throw new Error(`Cannot commit compaction: session "${p.sessionId}" transcript changed concurrently`);
         }
-        if (snapshotId) nativeDriver?.compactionSnapshots.keepTranscript(snapshotId, packTranscript(sink, p.sessionId));
-        storeSummary(sink, dataDir, p.sessionId, stored, compacted, snapshotId ?? `cmp_${now}`);
+        storeSummary(sink, dataDir, made, stored, compacted);
         await evictCachedDriver(p.sessionId);
         if (live.hooksEngine) {
           await live.hooksEngine.dispatchAsync('post-compact', 'manual', {
@@ -1857,7 +1835,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               trigger: 'manual',
               messagesBefore: sourceMsgs.length,
               messagesAfter: compacted.length,
-              ...(snapshotId ? { snapshotId } : {}),
+              snapshotId,
             },
             eventPath: 'post:compact:manual',
             signal: daemon.daemonShutdownAbort.signal,
@@ -1871,7 +1849,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           trigger: 'manual',
           messagesBefore: sourceMsgs.length,
           messagesAfter: compacted.length,
-          ...(snapshotId ? { snapshotId } : {}),
+          snapshotId,
         }, daemon.daemonShutdownAbort.signal).catch(() => {});
       }
       return {
@@ -1880,7 +1858,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         messagesAfter: didCompact ? compacted.length : sourceMsgs.length,
         compacted: didCompact,
         strategy: strategyUsed,
-        ...(snapshotId ? { snapshotId } : {}),
+        ...(made ? { snapshotId: made.snapshotId } : {}),
       };
     }),
   });
@@ -2352,7 +2330,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         assertSessionScope(p.sessionId);
       }
       const effectiveSessionId = p?.sessionId ?? caller?.sessionId;
-      const rawSnapshots = (nativeDriver?.compactionSnapshots.list(effectiveSessionId) ?? []).filter((s) => {
+      await daemon.formerSummaries.takeOver();
+      const rawSnapshots = summariesOf(sink, effectiveSessionId).filter((s) => {
         if (!caller || (caller.kind === 'owner' && !caller.sessionId)) return true;
         const sess = sink.getSession(s.sessionId);
         return Boolean(sess && isPrincipalAllowedSession(caller, sess));
@@ -2385,158 +2364,19 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (live.daemonStopped || sink.isClosed()) {
         throw new Error('Daemon is shutting down');
       }
-      if (!nativeDriver) throw new Error('Native driver is not active');
+      await daemon.formerSummaries.takeOver();
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
       if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
         throw new Error(`Cannot restore compaction snapshot while session "${p.sessionId}" is ${sess.status}`);
       }
-      const snap = nativeDriver.compactionSnapshots.get(p.snapshotRef, p.sessionId);
-      if (!snap) throw new Error(`Compaction snapshot not found: ${p.snapshotRef}`);
+      const all = summariesOf(sink, p.sessionId);
+      const snap = summaryCalled(p.snapshotRef, all);
+      if (!snap) throw new Error(daemon.formerSummaries.whyNotAll() ?? NOT_KEPT);
       sink.flushStreamingDeltas();
-      const restoredMessageCount = undoSummary(sink, p.sessionId, snap, nativeDriver.compactionSnapshots.list(p.sessionId));
-      if (restoredMessageCount !== undefined) {
-        await evictCachedDriver(p.sessionId);
-        return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredMessageCount };
-      }
-      // Of a summary made by version 4.3.0 or older only what the model had before is there.
-      const prevMessages = sink.listMessages(p.sessionId);
-      const existingToolsByCallId = new Map<string, ToolActivitySummary>();
-      for (const prevMsg of prevMessages) {
-        for (const t of prevMsg.tools ?? []) {
-          existingToolsByCallId.set(t.callId, t);
-        }
-      }
-      const resolveRestoredToolStatus = (
-        callId: string,
-        isToolError: boolean,
-        text: string | undefined,
-      ): 'done' | 'error' | 'cancelled' => {
-        const existingStatus = existingToolsByCallId.get(callId)?.status;
-        if (isToolError) {
-          if (
-            existingStatus === 'cancelled'
-            || (text !== undefined && /^(?:Error:\s*)?(?:Denied:|Turn aborted(?:\b|$))/i.test(text.trim()))
-          ) {
-            return 'cancelled';
-          }
-          return 'error';
-        }
-        if (existingStatus === 'cancelled' || existingStatus === 'error') {
-          return existingStatus;
-        }
-        return 'done';
-      };
-      const now = Date.now();
-      let restoredCount = 0;
-      // Index tool results by toolCallId so assistant toolCalls reconstruct tools faithfully (including `isError`)
-      // AND preserve standalone/unmatched `role: 'tool'` messages instead of silently dropping them.
-      const toolResultsByCallId = new Map<
-        string,
-        { readonly content: string; readonly isError: boolean; readonly toolName?: string | undefined }
-      >();
-      const matchedToolCallIds = new Set<string>();
-      for (const m of snap.before) {
-        if (m.role === 'tool' && m.toolCallId) {
-          toolResultsByCallId.set(m.toolCallId, {
-            content: m.content,
-            isError: Boolean(m.isError),
-            ...(m.toolName ? { toolName: m.toolName } : {}),
-          });
-        }
-      }
-      for (const m of snap.before) {
-        if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-          for (const tc of m.toolCalls) {
-            matchedToolCallIds.add(tc.id);
-          }
-        }
-      }
-      const restoredMessages: MessageRecord[] = [];
-      for (const m of snap.before) {
-        if (m.role === 'system') continue;
-        if (m.role === 'tool') {
-          if (m.toolCallId && matchedToolCallIds.has(m.toolCallId)) {
-            // Already folded cleanly into the owning assistant message's `tools[]` summary
-            continue;
-          }
-          // Standalone `role: 'tool'` message with no matching assistant `toolCalls`: preserve it!
-          const ts = now + restoredCount;
-          const callId = m.toolCallId ?? `tool_${restoredCount}`;
-          const restoredStatus = resolveRestoredToolStatus(callId, Boolean(m.isError), m.content);
-          const storeAsError = restoredStatus === 'error' || restoredStatus === 'cancelled';
-          restoredMessages.push({
-            id: `restored_${snap.snapshotId}_${restoredCount}`,
-            sessionId: p.sessionId,
-            role: 'system',
-            content: m.content,
-            deliveryState: 'sent',
-            tools: [{
-              callId,
-              toolName: m.toolName ?? 'tool_result',
-              status: restoredStatus,
-              label: m.toolName || `Tool result (${callId})`,
-              ...(storeAsError
-                ? { error: firstChars(m.content, 2000) }
-                : { detail: firstChars(m.content, 2000) }),
-              startedAt: ts,
-              finishedAt: ts,
-            }],
-            createdAt: ts,
-            updatedAt: ts,
-          });
-          restoredCount += 1;
-          continue;
-        }
-        const ts = now + restoredCount;
-        const toolsList: ToolActivitySummary[] | undefined = m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0
-          ? m.toolCalls.map((tc) => {
-              const out = toolResultsByCallId.get(tc.id);
-              const text = out ? firstChars(out.content, 2000) : undefined;
-              const restoredStatus = resolveRestoredToolStatus(tc.id, Boolean(out?.isError), text);
-              const storeAsError = restoredStatus === 'error' || restoredStatus === 'cancelled';
-              return {
-                callId: tc.id,
-                toolName: tc.name,
-                status: restoredStatus,
-                label: existingToolsByCallId.get(tc.id)?.label ?? tc.name,
-                ...(text !== undefined
-                  ? (storeAsError ? { error: text } : { detail: text })
-                  : {}),
-                startedAt: ts,
-                finishedAt: ts,
-              };
-            })
-          : undefined;
-        const preservedAttachments = extractValidAttachments(m.attachments);
-        restoredMessages.push({
-          id: `restored_${snap.snapshotId}_${restoredCount}`,
-          sessionId: p.sessionId,
-          role: m.role,
-          content: m.content,
-          deliveryState: 'sent',
-          ...(preservedAttachments ? { attachments: preservedAttachments } : {}),
-          ...(toolsList ? { tools: toolsList } : {}),
-          createdAt: ts,
-          updatedAt: ts,
-        });
-        restoredCount += 1;
-      }
-      if (live.daemonStopped || sink.isClosed()) {
-        throw new Error('Daemon is shutting down');
-      }
-      const liveSess = sink.getSession(p.sessionId);
-      if (!liveSess) {
-        throw new Error(`Session "${p.sessionId}" was deleted during compaction restore`);
-      }
-      if (liveSess.status !== 'idle' || Boolean(liveSess.activeTurnId)) {
-        throw new Error(`Cannot commit compaction restore for session "${p.sessionId}": status changed to "${liveSess.status}"`);
-      }
-      const closing = idleDriverSessions.closeOf(p.sessionId);
-      storeRestored(sink, dataDir, p.sessionId, restoredMessages, snap.before.filter((m) => m.role !== 'system'), snap.snapshotId);
-      await closing;
-      await nativeDriver.evictSession(p.sessionId).catch(() => {});
-      return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredCount };
+      const restoredMessages = undoSummaries(sink, dataDir, p.sessionId, all.slice(all.indexOf(snap)));
+      await evictCachedDriver(p.sessionId);
+      return { ok: true, snapshotId: snap.snapshotId, restoredMessages };
     }),
   });
 }

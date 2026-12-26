@@ -6,6 +6,7 @@ import {
   addressForDevices,
   CODE_SHOWN_MS,
   endRelayCode,
+  isRefused,
   lentLine,
   makePairingCode,
   makeRelayCode,
@@ -27,6 +28,21 @@ import {
   type RelayCode,
   type RelayStatus,
 } from '@goodvibes/client-runtime';
+import {
+  aboutEndingAccessKey,
+  aboutRemovingPasskey,
+  ACCESS_KEY_WORDS,
+  endAccessKey,
+  makeAccessKey,
+  PASSKEY_WORDS,
+  readAccessKeys,
+  readPasskeys,
+  removePasskey,
+  replaceAccessKey,
+  sinceDay,
+  type AccessKey,
+  type Passkey,
+} from '@goodvibes/client-runtime/own-keys';
 import { unrefTimer, type LentDevice } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
@@ -35,17 +51,21 @@ import { PagesScreen, type ChangeKind, type Row as PagesRow, type View as PagesV
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 type Page =
-  | { readonly at: 'start' | 'pair' | 'made' }
+  | { readonly at: 'start' | 'pair' | 'passkeys' | 'keys' }
+  /** `gone` stands there once the code or key is no longer shown. */
+  | { readonly at: 'made'; readonly title: string; readonly gone: string }
   | { readonly at: 'device' | 'remove'; readonly device: PairedDevice }
   | { readonly at: 'takeBack'; readonly lent: LentDevice }
-  | { readonly at: 'endCode'; readonly code: RelayCode };
+  | { readonly at: 'endCode'; readonly code: RelayCode }
+  | { readonly at: 'removePasskey'; readonly passkey: Passkey }
+  | { readonly at: 'key' | 'newKey' | 'endKey'; readonly key: AccessKey };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 interface Made {
   readonly text: string;
-  readonly picture: string;
+  readonly picture?: string | undefined;
   readonly about: string;
   readonly what: string;
 }
@@ -70,7 +90,14 @@ class RemoteScreen extends PagesScreen<Page> {
   private address: string;
   private mayDoAll = true;
   private made: Made | undefined;
-  private readonly turns = { devices: 0, relay: 0, lent: 0 };
+  private passkeys: readonly Passkey[] | undefined;
+  private passkeysProblem: string | undefined;
+  /** The keys other programs reach GoodVibes with. */
+  private keys: readonly AccessKey[] | undefined;
+  private keysProblem: string | undefined;
+  /** Only the computer GoodVibes runs on shows them. */
+  private areKeysElsewhere = false;
+  private readonly turns = { devices: 0, relay: 0, lent: 0, passkeys: 0, keys: 0 };
   private relayTimer: ReturnType<typeof setTimeout> | undefined;
   private madeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -83,10 +110,17 @@ class RemoteScreen extends PagesScreen<Page> {
 
   begin(): void {
     this.show();
+    this.loadAll();
+    void this.findAddress();
+  }
+
+  private loadAll(): void {
     void this.loadDevices();
     void this.loadLent();
+    // The codes and the passkeys of a device end with it.
     void this.loadRelay();
-    void this.findAddress();
+    void this.loadPasskeys();
+    void this.loadKeys();
   }
 
   protected leave(): void {
@@ -96,18 +130,35 @@ class RemoteScreen extends PagesScreen<Page> {
   }
 
   override onChanges(kind?: ChangeKind): void {
-    if (kind !== undefined && kind !== 'devices') return;
-    void this.loadDevices();
-    void this.loadLent();
-    // The codes of a device end with it.
-    void this.loadRelay();
+    if (kind === undefined || kind === 'devices') this.loadAll();
   }
 
-  private async read<T>(part: 'devices' | 'relay' | 'lent', ask: () => Promise<T>, put: (answer: T | undefined, problem: string | undefined) => void): Promise<void> {
+  private async read<T>(
+    part: keyof typeof this.turns,
+    ask: () => Promise<T>,
+    put: (answer: T | undefined, problem: string | undefined, err?: unknown) => void,
+  ): Promise<void> {
     const turn = ++this.turns[part];
-    const { answer, problem } = await withModule(this.tui, REMOTE_ACCESS_MODULE, ask)
-      .then((found) => ({ answer: found, problem: undefined }), (err: unknown) => ({ answer: undefined, problem: whyNotLoaded(err) }));
-    if (turn === this.turns[part]) this.keepingRows(() => put(answer, problem));
+    const { answer, problem, err } = await withModule(this.tui, REMOTE_ACCESS_MODULE, ask).then(
+      (found) => ({ answer: found, problem: undefined, err: undefined }),
+      (why: unknown) => ({ answer: undefined, problem: whyNotLoaded(why), err: why }),
+    );
+    if (turn === this.turns[part]) this.keepingRows(() => put(answer, problem, err));
+  }
+
+  private loadPasskeys(): Promise<void> {
+    return this.read('passkeys', () => readPasskeys(this.call), (answer, problem) => {
+      this.passkeysProblem = problem;
+      this.passkeys = answer ?? this.passkeys;
+    });
+  }
+
+  private loadKeys(): Promise<void> {
+    return this.read('keys', () => readAccessKeys(this.call), (answer, problem, err) => {
+      this.areKeysElsewhere = isRefused(err, 'FORBIDDEN');
+      this.keysProblem = this.areKeysElsewhere ? undefined : problem;
+      this.keys = answer ?? this.keys;
+    });
   }
 
   private loadDevices(): Promise<void> {
@@ -149,9 +200,7 @@ class RemoteScreen extends PagesScreen<Page> {
       try {
         return await withModule(this.tui, REMOTE_ACCESS_MODULE, act);
       } finally {
-        void this.loadDevices();
-        void this.loadLent();
-        void this.loadRelay();
+        this.loadAll();
       }
     });
   }
@@ -161,11 +210,18 @@ class RemoteScreen extends PagesScreen<Page> {
     if (!this.isOver() && pages > 0) this.back(pages);
   }
 
+  /** Back to the list that was changed. */
+  private toList(at: 'passkeys' | 'keys'): void {
+    const { path } = this.screen;
+    const pages = path.length - 1 - path.findIndex(({ page }) => page.at === at);
+    if (!this.isOver() && pages > 0 && pages < path.length) this.back(pages);
+  }
+
   protected view(page: Page): View {
     switch (page.at) {
       case 'start': return this.startView();
       case 'pair': return this.pairView();
-      case 'made': return this.madeView();
+      case 'made': return this.madeView(page.title, page.gone);
       case 'device': return this.deviceView(page.device);
       case 'remove': return askFirst({
         title: `Remove "${page.device.name}"?`,
@@ -200,19 +256,122 @@ class RemoteScreen extends PagesScreen<Page> {
           return said;
         }),
       });
+      case 'passkeys': return this.passkeysView();
+      case 'removePasskey': return askFirst({
+        title: `Remove the passkey "${page.passkey.label}"?`,
+        about: aboutRemovingPasskey(page.passkey),
+        label: 'Remove it',
+        back: () => this.back(),
+        act: () => this.change('Removing it', async () => {
+          const said = await removePasskey(this.call, page.passkey);
+          this.toList('passkeys');
+          return said;
+        }),
+      });
+      case 'keys': return this.keysView();
+      case 'key': return this.keyView(page.key);
+      case 'newKey': return askFirst({
+        title: `Make a new key for ${page.key.surface}?`,
+        about: aboutEndingAccessKey(page.key, true),
+        label: 'Make it',
+        back: () => this.back(),
+        act: () => this.change('Making it', async () => {
+          const { key, said } = await replaceAccessKey(this.call, page.key);
+          this.toList('keys');
+          this.showKey(key, page.key.surface);
+          return said;
+        }),
+      });
+      case 'endKey': return askFirst({
+        title: `End the key for ${page.key.surface}?`,
+        about: aboutEndingAccessKey(page.key, false),
+        label: 'End it',
+        back: () => this.back(),
+        act: () => this.change('Ending it', async () => {
+          const said = await endAccessKey(this.call, page.key);
+          this.toList('keys');
+          return said;
+        }),
+      });
     }
+  }
+
+  private passkeysView(): View {
+    return {
+      title: 'Passkeys',
+      lines: [{ text: PASSKEY_WORDS.about }, { text: 'You make a new one in the web app, under Places, Remote Access.' }],
+      rows: (this.passkeys ?? []).map((passkey) => ({
+        id: `passkey:${passkey.credentialId}`,
+        label: `Remove "${passkey.label}"`,
+        detail: passkey.createdAt === undefined ? undefined : sinceDay(passkey.createdAt),
+        isDanger: true,
+        run: () => this.open({ at: 'removePasskey', passkey }),
+      })),
+    };
+  }
+
+  private keysView(): View {
+    if (this.areKeysElsewhere) return { title: 'Keys for other programs', lines: [{ text: ACCESS_KEY_WORDS.onlyThere }], rows: [] };
+    return {
+      title: 'Keys for other programs',
+      lines: [{ text: ACCESS_KEY_WORDS.about }],
+      rows: [
+        ...(this.keys ?? []).map((key) => ({
+          id: `key:${key.id}`, label: key.surface, detail: sinceDay(key.createdAt), run: () => this.open({ at: 'key', key }),
+        })),
+        {
+          id: 'make',
+          label: 'Make a key…',
+          run: () => this.edit({
+            label: ACCESS_KEY_WORDS.isFor,
+            help: 'Such as the name of the program.',
+            before: '',
+            enter: 'make it',
+            save: (_, text) => {
+              const isFor = text.trim();
+              if (!isFor) return;
+              this.screen.editor = undefined;
+              this.change('Making it', async () => {
+                const { key, said } = await makeAccessKey(this.call, isFor);
+                this.showKey(key, isFor);
+                return said;
+              });
+            },
+          }),
+        },
+      ],
+    };
+  }
+
+  private keyView(key: AccessKey): View {
+    if (this.keys && !this.keys.some(({ id }) => id === key.id)) return { title: key.surface, lines: [{ text: 'This key no longer works.', isWarning: true }], rows: [] };
+    return {
+      title: `Key for ${key.surface}`,
+      lines: [{ text: `Made ${new Date(key.createdAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}.` }],
+      rows: [
+        { id: 'new', label: 'Make a new key in its place', isDanger: true, run: () => this.open({ at: 'newKey', key }) },
+        { id: 'end', label: 'End it', isDanger: true, run: () => this.open({ at: 'endKey', key }) },
+      ],
+    };
+  }
+
+  private showKey(text: string, isFor: string): void {
+    this.showMade({ text, about: ACCESS_KEY_WORDS.shownOnce, what: 'the key' }, `Key for ${isFor}`, 'The key is no longer shown. If you have not copied it, make a new one.');
   }
 
   private readonly nameOf = ({ deviceId, name }: RelayCode): string => this.devices?.find(({ id }) => id === deviceId)?.name ?? name;
 
   private startView(): View {
-    const { devices, devicesProblem, lent, lentProblem, relay, relayProblem } = this;
+    const { devices, devicesProblem, lent, lentProblem, relay, relayProblem, passkeys, passkeysProblem, keys, keysProblem } = this;
     const { enabled: isOn = false, relayUrl = '', words } = relay?.status ?? {};
     const reads = [
       [devices, devicesProblem, 'The paired devices', () => this.loadDevices()],
       [lent, lentProblem, 'The devices the agent may use', () => this.loadLent()],
       [relay, relayProblem, 'The relay', () => this.loadRelay()],
+      [passkeys, passkeysProblem, 'Your passkeys', () => this.loadPasskeys()],
+      [keys ?? this.areKeysElsewhere, keysProblem, 'The keys for other programs', () => this.loadKeys()],
     ] as const;
+    const countOf = (list: readonly unknown[] | undefined): string | undefined => list && (list.length === 0 ? 'none' : String(list.length));
     return {
       title: '',
       lines: [
@@ -249,6 +408,10 @@ class RemoteScreen extends PagesScreen<Page> {
         ...headed('Codes for the relay', (relay?.codes ?? []).map((code) => ({
           id: `code:${code.id}`, label: `End the code of "${this.nameOf(code)}"`, isDanger: true, run: () => this.open({ at: 'endCode', code }),
         }))),
+        ...headed('Passkeys and keys', [
+          { id: 'passkeys', label: 'Passkeys…', right: countOf(passkeys), run: () => this.open({ at: 'passkeys' }) },
+          { id: 'keys', label: 'Keys for other programs…', right: countOf(keys), run: () => this.open({ at: 'keys' }) },
+        ]),
       ],
     };
   }
@@ -293,12 +456,12 @@ class RemoteScreen extends PagesScreen<Page> {
     });
   }
 
-  private showMade(made: Made): void {
+  private showMade(made: Made, title = 'Code', gone = 'The code no longer works. Go back and make a new one.'): void {
     clearTimeout(this.madeTimer);
     this.made = made;
     this.madeTimer = setTimeout(() => this.keepingRows(() => { this.made = undefined; }), CODE_SHOWN_MS);
     unrefTimer(this.madeTimer);
-    if (!this.isOver() && this.page.at !== 'made') this.open({ at: 'made' });
+    if (!this.isOver() && this.page.at !== 'made') this.open({ at: 'made', title, gone });
   }
 
   private pairView(): View {
@@ -345,11 +508,11 @@ class RemoteScreen extends PagesScreen<Page> {
     };
   }
 
-  private madeView(): View {
+  private madeView(title: string, gone: string): View {
     const { made } = this;
-    if (!made) return { title: 'Code', lines: [{ text: 'The code no longer works. Go back and make a new one.', isWarning: true }], rows: [] };
+    if (!made) return { title, lines: [{ text: gone, isWarning: true }], rows: [] };
     return {
-      title: 'Code',
+      title,
       lines: [{ text: made.about }],
       written: made,
       rows: [{ id: 'copy', label: `Copy ${made.what}`, run: () => copyText(this.tui, made.text, made.what, (notice) => this.say(notice)) }],

@@ -82,7 +82,7 @@ const WAITING_PUSHES_DDL = `
     title TEXT NOT NULL,
     body TEXT NOT NULL,
     data_json TEXT,
-    about TEXT,
+    about TEXT NOT NULL,
     scopes_json TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     not_before INTEGER NOT NULL DEFAULT 0,
@@ -348,7 +348,7 @@ export async function dispatchApnsNotification(input: NativePushInput & {
     'apns-expiration': String(now + lastsSeconds(input)),
     ...(input.id ? { 'apns-id': asUuid(input.id), 'apns-collapse-id': input.id } : {}),
     'content-type': 'application/json',
-  }, apnsPayload, input);
+  }, apnsPayload, { ...input, isHttp2: true });
   if (!answer) return undefined;
   const { status } = answer;
   if (answer.isTaken) return { delivered: true, status };

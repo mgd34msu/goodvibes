@@ -604,6 +604,8 @@ self.addEventListener('push', (event) => {
               : hasSession && data.kind === 'needs-input'
                 ? `needs-input-${data.sessionId}`
                 : undefined;
+  // One that comes twice, because no answer reached GoodVibes the first time, stands there once.
+  const shownTag = tag ?? (typeof payload.id === 'string' && payload.id ? payload.id : undefined);
   const escalated = data.escalated === true && tag !== undefined;
 
   const basePath = getScopeBasePath();
@@ -626,7 +628,7 @@ self.addEventListener('push', (event) => {
     data: scopedData,
     icon: iconUrl,
     badge: iconUrl,
-    ...(tag !== undefined ? { tag } : {}),
+    ...(shownTag !== undefined ? { tag: shownTag } : {}),
     ...(escalated ? { renotify: true, requireInteraction: true } : {}),
     ...(isApproval
       ? {

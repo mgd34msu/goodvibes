@@ -16,8 +16,8 @@ const VEC0_TABLE_NAME_RE = /_vec0(?:_.*)?$/i;
 /** A setting that an imported home has until its first start: the sessions whose work the backup cut off. */
 export const CUT_OFF_BY_BACKUP_SETTING = 'backup.cutOffSessions';
 
-/** What is on its way to and from the chats of channels. */
-const CHAT_QUEUE_TABLES = ['daemon_channel_texts', 'mod_channel_waiting_messages', 'mod_channel_fetched_updates'] as const;
+/** What is on its way to and from the chats of channels, and to the user's devices. */
+const CHAT_QUEUE_TABLES = ['daemon_channel_texts', 'mod_channel_waiting_messages', 'mod_channel_fetched_updates', 'mod_waiting_pushes'] as const;
 
 export const CLONE_MODE_HOST_BOUND_TABLES: readonly string[] = [
   'mod_paired_devices', 'mod_pairing_codes', 'mod_pairing_authority_meta', 'mod_pairing_revocations',

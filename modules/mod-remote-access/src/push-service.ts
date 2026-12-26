@@ -2,7 +2,7 @@
 import { firstChars } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
-  pinnedHttpRequestAnyAddress, readBoundedTextStrict, requestUntilSilent, resolveSafePublicDestination, type DnsLookupFn,
+  pinnedHttp2Request, pinnedHttpRequestAnyAddress, readBoundedTextStrict, requestUntilSilent, resolveSafePublicDestination, type DnsLookupFn,
 } from '@goodvibes/sandbox';
 
 /** How long a service keeps a notification for a device that can't be reached, and how long GoodVibes tries to hand it over. */
@@ -86,7 +86,11 @@ export async function askPushService(
   address: string,
   headers: Readonly<Record<string, string>>,
   body: string | Uint8Array,
-  options: PushRequestOptions & { readonly reads?: ((resp: Response) => Promise<void>) | undefined },
+  options: PushRequestOptions & {
+    readonly reads?: ((resp: Response) => Promise<void>) | undefined;
+    /** The service takes nothing else. */
+    readonly isHttp2?: boolean | undefined;
+  },
 ): Promise<PushAnswer | undefined> {
   const { stop, extraSecrets } = options;
   const { host } = new URL(address);
@@ -100,7 +104,7 @@ export async function askPushService(
   };
   const { url, addresses } = await whileAsked(resolveSafePublicDestination(address, options.dnsLookupFn, { requireHttps: true, signal: stop }));
   if (options.isWanted?.() === false) return undefined;
-  const send = options.requestFn ?? pinnedHttpRequestAnyAddress;
+  const send = options.requestFn ?? (options.isHttp2 ? pinnedHttp2Request : pinnedHttpRequestAnyAddress);
   const resp = await whileAsked(requestUntilSilent(
     `The notification service ${host}`,
     (signal) => send(url, addresses, { method: 'POST', headers: { ...headers }, body, signal }),

@@ -53,6 +53,7 @@ function nameOf({ kind, payload }: OutboxRow): string {
     case 'run_turn': return 'A reply';
     case 'turn.suspension.wakeup': return 'Going on with a reply that was waiting';
     case 'channels.outbound': return `A message to ${typeof payload['channelId'] === 'string' ? payload['channelId'] : 'a channel'}`;
+    case 'push.notify': return `A notification to ${typeof payload['deviceName'] === 'string' ? payload['deviceName'] : 'a device'}`;
     case 'ci_watch.notify': return 'Acting on a failed check';
     case 'skills.curate': return 'Writing down a proposal for a skill';
     default: return kind;

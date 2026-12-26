@@ -121,7 +121,7 @@ Every modal with a live search box routes **all printable characters directly in
 - **All search modals:** `Ctrl+U` clears search · `Esc` clears/steps back/closes · `↑/↓` / `PgUp/PgDn` / `Home/End` navigate · `Enter` activates
 - **Model Workspace:** `Tab` / `Shift+Tab` cycle tier (`all`/`free`/`paid`/`subscription`) · `Ctrl+G` cycle grouping · `Ctrl+A` toggle ready-only · `Ctrl+R` force live refresh · `Ctrl+P` jump to Providers & Auth
 - **Providers & Auth:** `Tab` cycle tabs (`all`/`subscriptions`/`ready`/`off`) · `Ctrl+O` jump to Model Workspace · `Ctrl+R` refresh · `Ctrl+X` sign out / remove key · `Ctrl+Y` copy OAuth URL or device code
-- **MCP Workspace:** `Enter` sign in to the server, give it the key it needs, or reconnect it · `Ctrl+X` sign out · `Ctrl+Y` copy the link of a sign-in · `Ctrl+N` add · `Ctrl+E` edit, with its key or variables · `Ctrl+D`/`Del` remove, also a key or variable in the form · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
+- **MCP Workspace:** `Enter` sign in to the server, give it the key it needs, reconnect it, or try again to start it · `Ctrl+X` sign out · `Ctrl+Y` copy the link of a sign-in · `Ctrl+N` add · `Ctrl+E` edit, with its key or variables · `Ctrl+D`/`Del` remove, also a key or variable in the form · `Ctrl+O` import `.mcp.json` · `Ctrl+R` reload · `Ctrl+T` use new or changed tools of a server
 - **Bookmarks & Resource Inspectors:** `Ctrl+D`/`Del` remove · `Ctrl+R` refresh
 
 ---

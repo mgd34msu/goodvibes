@@ -16,7 +16,6 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
-  mcpServerNeedLabel,
   MISSING_OWN_TURN_NOTE,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
@@ -25,7 +24,6 @@ import {
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
-  type McpServerSignIn,
   type OneUseSecretPromptRecord,
   type PermissionMode,
   type ProgramModels,
@@ -47,6 +45,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
+import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
 import {
   formatPluginNotifyLine,
   formatPluginPromptLines,
@@ -923,17 +922,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline('Local MCP servers are disabled while --ssh remote-only isolation is active.\n');
           return;
         }
-        const mcpRes = await activeClient.call<{
-          servers?: Array<McpServerSignIn & { id: string; transport?: string; status?: string; lastError?: string; toolCount?: number }>;
-        }>('mcp.servers.list', {}).catch(() => ({ servers: [] }));
-        const list = mcpRes.servers ?? [];
-        writeInline(list.length === 0
-          ? 'MCP Workspace: no servers configured.\n'
-          : `MCP Workspace (${list.length}):\n${list.map((s) => {
-              const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
-              const errSuffix = status !== 'connected' && s.lastError ? ` — ${sanitizeDisplayText(s.lastError)}` : '';
-              return `  - ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport ?? 'stdio')}) [${sanitizeDisplayText(status)}] · ${s.toolCount ?? 0} tools${errSuffix}`;
-            }).join('\n')}\n`);
+        try {
+          const { servers } = await activeClient.call<{ servers: readonly ListedMcpServer[] }>('mcp.servers.list', {});
+          writeInline(mcpServerListText(servers));
+        } catch (err) {
+          writeInline(`The MCP servers could not be read: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+        }
       } else if (kind === 'model') {
         await runWithModalPaused(async () => {
           const program = programOf(activeSession());

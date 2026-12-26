@@ -383,7 +383,7 @@ describe('regressions', () => {
 
       const secondRes = await secondPromise;
       expect(secondRes.ok).toBe(false);
-      expect(secondRes.message ?? '').toMatch(/already connected/i);
+      expect(secondRes.message ?? '').toMatch(/already configured/i);
       // Second call rejected before starting a client, so no spurious DELETE on the first client
       expect(deleteCount).toBe(deletesBeforeRelease);
 

@@ -718,8 +718,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
   const goneOnWithout = new Map<string, ReadonlySet<string>>();
 
   /**
-   * Right after the start the servers of a project may still be being connected. A message of the user waits for them
-   * as a call to a restarting server does; work that goes on by itself waits until each has come up or failed.
+   * Right after the start the servers of a project may still be being connected. A message of the user waits a little
+   * for them; work that goes on by itself waits until each has come up or failed, unless one hangs.
    */
   const waitForServersAfterStart = async (ctx: TurnExecutionContext): Promise<void> => {
     const { id: sessionId, parentSessionId } = ctx.session;
@@ -732,14 +732,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const awaited = connecting.filter((id) => !doneWithout.has(id));
     if (awaited.length > 0) {
       const isAskedByUser = ctx.explicitOwnerTurn && !ctx.continuation;
-      const limit = isAskedByUser ? AbortSignal.any([ctx.signal, AbortSignal.timeout(MCP_RESTART_WAIT_MS)]) : ctx.signal;
       const named = (ids: readonly string[]): string => `the MCP server${ids.length === 1 ? '' : 's'} ${ids.join(', ')}`;
       const left = (): string[] => daemon.mcpServersInFirstTry({ sessionId }).filter((id) => awaited.includes(id));
       await showWait(
         { sessionId, turnId: ctx.turnId, signal: ctx.signal },
         'mcp-servers',
         `Waits for ${named(awaited)}`,
-        daemon.whenFirstTriesAreOver(awaited, limit),
+        daemon.whenFirstTriesAreOver(awaited, ctx.signal, isAskedByUser ? MCP_RESTART_WAIT_MS : undefined),
         () => (left().length > 0 ? `Goes on without ${named(left())}: no answer yet` : `Waited for ${named(awaited)}`),
       );
       for (const id of left()) doneWithout.add(id);

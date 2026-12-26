@@ -28,21 +28,19 @@ import {
   eachListPage,
   keyHoldLine,
   mcpServerAfterCallsLine,
-  mcpServerNeedLabel,
-  mcpServerSignInLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   shownMessage,
+  toolCountText,
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
   type KeyHold,
   type ListedSchedule,
-  type McpServerSignIn,
   type MessageRecord,
   type PermissionMode,
   type ProgramRef,
@@ -61,6 +59,7 @@ import {
   type CliHostSwitchResult,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
+import { mcpImportText, mcpServerListText, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
 import {
 runPluginsSlashCommand,
   summarizePluginsReloadResponse,
@@ -263,6 +262,8 @@ async function sendFrom(
 function projectFolder(ctx: SlashCommandContext): string {
   return ctx.client.getState().projects?.find((project) => project.id === ctx.projectId)?.path ?? ctx.cwd;
 }
+
+const SEE_STARTS = 'See how it goes in /mcp.';
 
 /** The session a command works on, with the program that answers it. */
 function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'> {
@@ -1489,8 +1490,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write('Refused /mcp import while --ssh is active: local MCP server import would spawn local processes outside the remote SSH workspace.\n');
             return;
           }
-          const res = await ctx.client.call<{ imported: string[]; warnings: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: ctx.cwd });
-          ctx.write(`Imported ${res.imported.length} MCP server(s) from .mcp.json.${res.warnings.length ? ` Warnings: ${res.warnings.map(sanitizeDisplayText).join('; ')}` : ''}\n`);
+          const res = await ctx.client.call<McpImport>('mcp.servers.importProjectConfig', { workspaceRoot: ctx.cwd, waitForStart: false });
+          ctx.write(`${mcpImportText(res)}\n${res.imported.length > 0 ? `${SEE_STARTS}\n` : ''}`);
           return;
         }
         if (args[0] === 'reconnect' && args[1]) {
@@ -1498,9 +1499,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write('Refused /mcp reconnect while --ssh is active: local MCP server management is disabled under remote-only SSH isolation.\n');
             return;
           }
-          const res = await ctx.client.call<{ id: string; toolNames: string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id: args[1] });
+          const res = await ctx.client.call<{ id: string; toolNames: string[]; afterCalls?: boolean; isStarting?: boolean }>('mcp.servers.reconnect', {
+            id: args[1],
+            waitForStart: false,
+          });
           const name = `MCP server "${sanitizeDisplayText(res.id)}"`;
-          ctx.write(res.afterCalls ? `${name}: ${mcpServerAfterCallsLine('reconnect')}\n` : `Reconnected ${name} (${res.toolNames.length} tools).\n`);
+          ctx.write(
+            res.isStarting ? `Starting ${name}… ${SEE_STARTS}\n`
+              : res.afterCalls ? `${name}: ${mcpServerAfterCallsLine('reconnect')}\n`
+              : `Reconnected ${name} (${toolCountText(res.toolNames.length)}).\n`,
+          );
           return;
         }
         if (args[0] === 'remove' && args[1]) {
@@ -1519,13 +1527,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           const isHttp = /^https?:\/\//i.test(args[2]);
           const project = projectFolder(ctx);
-          const need = mcpServerSignInLine(await ctx.client.call<McpServerSignIn>('mcp.servers.add', {
+          await ctx.client.call('mcp.servers.add', {
             id: args[1],
             project,
             ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: project }),
-          }));
-          const name = `MCP server "${sanitizeDisplayText(args[1])}"`;
-          ctx.write(need ? `Saved ${name} for this project. ${need} Press Enter at it in /mcp.\n` : `Connected ${name} for this project.\n`);
+            waitForStart: false,
+          });
+          ctx.write(`Saved MCP server "${sanitizeDisplayText(args[1])}" for this project. Starting… ${SEE_STARTS}\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1536,24 +1544,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('mcp');
           return;
         }
-        const res = await ctx.client.call<{
-          servers: Array<McpServerSignIn & {
-            id: string;
-            transport: string;
-            project?: string;
-            toolCount: number;
-            status?: string;
-            lastError?: string;
-          }>;
-        }>('mcp.servers.list', {});
-        if (res.servers.length === 0) { ctx.write('No MCP servers configured.\n'); return; }
-        for (const s of res.servers) {
-          const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
-          const detail = status === 'connected'
-            ? `${s.toolCount} tools`
-            : `${sanitizeDisplayText(status)}${s.lastError ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
-          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)},${sanitizeDisplayText(s.project ?? 'all projects')}) — ${detail}\n`);
-        }
+        const { servers } = await ctx.client.call<{ servers: readonly ListedMcpServer[] }>('mcp.servers.list', {});
+        ctx.write(mcpServerListText(servers));
       },
     }),
     defineCommand({

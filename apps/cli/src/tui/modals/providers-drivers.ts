@@ -258,7 +258,7 @@ export function buildMcpWorkspaceModal(input: {
   };
   const nothing = input.servers.length > 0
     ? `Nothing matches "${sanitizeModalInput(input.query)}".`
-    : input.problem ? 'Press Ctrl+R to read them again.' : 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.';
+    : input.problem ? 'Press Ctrl+R to read them again.' : 'None is added yet. Press Ctrl+N to add one, or Ctrl+O to add those in .mcp.json.';
   const notices = [...(input.problem ? [failedNotice(input.problem)] : []), ...(input.statusNotice ? [input.statusNotice] : [])];
   const rows: KitRow[] = filtered.length === 0
     ? [{ label: nothing, muted: true }]

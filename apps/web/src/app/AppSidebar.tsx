@@ -182,7 +182,7 @@ const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionR
               ? <span className="gv-session-waiting" title={SECRET_WANTED}><KeyRound size={11} role="img" aria-label={SECRET_WANTED} /></span>
               : s.status === 'running' && <span className="gv-session-running-dot" title="Running" />}
           </button>
-          <div className="gv-session-hover-actions" onClickCapture={handleActionTap}>
+          <div className="gv-session-hover-actions" role="group" aria-label={`Actions for ${s.title}`} onClickCapture={handleActionTap}>
             <button
               type="button"
               className="gv-icon-btn"

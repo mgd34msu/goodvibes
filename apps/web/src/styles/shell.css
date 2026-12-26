@@ -242,19 +242,32 @@
   color: var(--warn);
 }
 
+/* Out of sight they can still be reached with Tab, but not with the pointer. */
 .gv-session-hover-actions {
-  display: none;
+  position: absolute;
+  right: 4px;
+  opacity: 0;
+  pointer-events: none;
+  display: flex;
   flex: none;
   align-items: center;
   gap: 0;
   padding-right: 2px;
 }
 
+.gv-session-row:has(:focus-visible) .gv-session-hover-actions {
+  position: static;
+  opacity: 1;
+  pointer-events: auto;
+}
+
 /* Not on a touch screen: there a finger would first meet these buttons with the tap that is to open the chat. */
 @media (any-hover: hover), (any-pointer: none) {
   .gv-session-row:hover .gv-session-hover-actions,
   .gv-session-row:focus-within .gv-session-hover-actions {
-    display: flex;
+    position: static;
+    opacity: 1;
+    pointer-events: auto;
   }
 }
 

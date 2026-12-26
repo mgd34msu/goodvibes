@@ -1,12 +1,14 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
 import {
+  deletedKeyNote,
   isSigningIn,
   mcpServerAfterCallsLine,
   mcpServerNeedLabel,
   mcpServerSignInLine,
   splitCommandLine,
   variableChanges,
+  type DeletedKey,
   type McpServerAfterCalls,
   type McpServerSignIn as McpServerSignInState,
   type McpServerVariable,
@@ -1301,8 +1303,10 @@ export function PlacesView(props: {
                           if (!reqClient) return;
                           const reqHostGen = hostGenRef.current;
                           try {
-                            await callWithStepUp('secrets.delete', { key: k.key });
-                            if (isCurrentHost(reqClient, reqHostGen)) await loadTab();
+                            const note = deletedKeyNote(k.key, await callWithStepUp<DeletedKey>('secrets.delete', { key: k.key }));
+                            if (!isCurrentHost(reqClient, reqHostGen)) return;
+                            if (note) onNotify(note, 'info');
+                            await loadTab();
                           } catch (err) {
                             if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                           }

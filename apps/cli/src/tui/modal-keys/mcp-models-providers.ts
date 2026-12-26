@@ -1,4 +1,4 @@
-import { mcpServerSignInLine, offersSignIn, splitCommandLine, type DriverId, type McpServerSignIn } from '@goodvibes/contracts';
+import { deletedKeyNote, mcpServerSignInLine, offersSignIn, splitCommandLine, type DeletedKey, type DriverId, type McpServerSignIn } from '@goodvibes/contracts';
 import { setSessionModel } from '../../program-models.ts';
 import {
   driverSetupKeys,
@@ -821,8 +821,8 @@ export function handleProvidersModalKey(
     wm.loadTicket = ticket;
     setModalInFlight(wm, opKey, true);
     if (focused.subscriptionProvider) {
-      void tui.client.call('auth.subscription.logout', { provider: focused.subscriptionProvider })
-        .then(async () => {
+      void tui.client.call<{ inEnvironment?: string } | null>('auth.subscription.logout', { provider: focused.subscriptionProvider })
+        .then(async (res) => {
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
           const updated = await actions.loadProvidersForModal();
           if (tui.closed || tui.hostGen !== hostGen || tui.activeWorkspaceModal !== wm || wm.loadTicket !== ticket) return;
@@ -830,7 +830,9 @@ export function handleProvidersModalKey(
           wm.providers = updated;
           reconcileProviderSelection(wm, currentFocusedId ?? targetId);
           wm.refreshing = false;
-          wm.statusNotice = doneNotice(`Signed out of ${focused.displayName}`);
+          wm.statusNotice = res?.inEnvironment
+            ? deletedKeyNote(res.inEnvironment, { deleted: false, inEnvironment: true })
+            : doneNotice(`Signed out of ${focused.displayName}`);
           actions.renderNow();
         })
         .catch((err) => {
@@ -851,8 +853,8 @@ export function handleProvidersModalKey(
       ];
       void Promise.all(
         keysToDelete.map(async (k) => {
-          const res = await tui.client.call<{ deleted?: boolean } | null>('secrets.delete', { key: k });
-          return { key: k, deleted: Boolean(res?.deleted) };
+          const res = await tui.client.call<Partial<DeletedKey> | null>('secrets.delete', { key: k });
+          return { key: k, deleted: Boolean(res?.deleted), inEnvironment: Boolean(res?.inEnvironment) };
         }),
       )
         .then(async (results) => {
@@ -864,7 +866,10 @@ export function handleProvidersModalKey(
           reconcileProviderSelection(wm, currentFocusedId ?? targetId);
           wm.refreshing = false;
           const removedKeys = results.filter((r) => r.deleted).map((r) => r.key);
-          wm.statusNotice = doneNotice(`Removed ${(removedKeys.length > 0 ? removedKeys : keysToDelete).join(', ')}`);
+          const inEnvironment = results.filter((r) => r.inEnvironment).map((r) => deletedKeyNote(r.key, r)).join(' ');
+          wm.statusNotice = removedKeys.length > 0
+            ? doneNotice([`Removed ${removedKeys.join(', ')}`, inEnvironment].filter(Boolean).join('. '))
+            : inEnvironment || `No key is stored for ${focused.displayName}`;
           actions.renderNow();
         })
         .catch((err) => {

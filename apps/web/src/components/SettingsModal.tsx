@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, ShieldAlert, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  deletedKeyNote,
   DRIVER_IDS,
   KEEPS_CONVERSATIONS,
   PERMISSION_MODES,
@@ -221,6 +222,20 @@ export function SettingsModal(props: {
         onNotify('Cancelled OpenAI sign-in flow and closed localhost callback listener.', 'info');
       }
     }
+  };
+
+  const signOutOfSubscription = async (provider: 'openai-codex' | 'github-copilot', name: string): Promise<void> => {
+    const reqClient = client;
+    if (!reqClient) return;
+    const reqHostGen = hostGenRef.current;
+    try {
+      const { inEnvironment } = await callWithStepUp<{ inEnvironment?: string }>('auth.subscription.logout', { provider });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
+      if (!isCurrentHost(reqClient, reqHostGen)) return;
+      setProviders(refreshed.providers);
+      onNotify((inEnvironment && deletedKeyNote(inEnvironment, { deleted: false, inEnvironment: true })) || `Signed out of ${name}.`, 'info');
+    } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
   };
 
   const programSetups = useProgramSetups({
@@ -794,19 +809,7 @@ export function SettingsModal(props: {
                   description="Apart from the sign-in of the program Codex. Returns to localhost:1455, or paste the address or code."
                   signedIn={providers.some((p) => p.id === 'openai-codex' && p.configured)}
                   signInLabel="Sign In with OpenAI"
-                  onSignOut={async () => {
-                    const reqClient = client;
-                    if (!reqClient) return;
-                    const reqHostGen = hostGenRef.current;
-                    try {
-                      await callWithStepUp('auth.subscription.logout', { provider: 'openai-codex' });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setProviders(refreshed.providers);
-                      onNotify('Signed out of OpenAI Codex subscription.', 'info');
-                    } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                  }}
+                  onSignOut={() => void signOutOfSubscription('openai-codex', 'OpenAI Codex subscription')}
                   onSignIn={async () => {
                     const reqClient = client;
                     if (!reqClient) return;
@@ -889,23 +892,30 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <div className="gv-row-between">
                     <strong>GitHub Copilot OAuth Sign-In</strong>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      onClick={async () => {
-                        const reqClient = client;
-                        if (!reqClient) return;
-                        const reqHostGen = hostGenRef.current;
-                        try {
-                          const flow = await reqClient.call<{ deviceCode: string; userCode: string; verificationUri: string }>('auth.deviceFlow.start', { provider: 'github-copilot' });
-                          if (!isCurrentHost(reqClient, reqHostGen)) return;
-                          setCopilotFlow(flow);
-                          onNotify(`Enter code ${flow.userCode} at ${flow.verificationUri}`, 'info');
-                        } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                      }}
-                    >
-                      Start Device Sign-In
-                    </button>
+                    <div className="gv-row-wrap">
+                      {providers.some((p) => p.id === 'github-copilot' && p.configured) && (
+                        <button type="button" className="gv-btn" onClick={() => void signOutOfSubscription('github-copilot', 'GitHub Copilot')}>
+                          Sign Out
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-accent"
+                        onClick={async () => {
+                          const reqClient = client;
+                          if (!reqClient) return;
+                          const reqHostGen = hostGenRef.current;
+                          try {
+                            const flow = await reqClient.call<{ deviceCode: string; userCode: string; verificationUri: string }>('auth.deviceFlow.start', { provider: 'github-copilot' });
+                            if (!isCurrentHost(reqClient, reqHostGen)) return;
+                            setCopilotFlow(flow);
+                            onNotify(`Enter code ${flow.userCode} at ${flow.verificationUri}`, 'info');
+                          } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
+                        }}
+                      >
+                        Start Device Sign-In
+                      </button>
+                    </div>
                   </div>
                   {copilotFlow && (
                     <div className="gv-row-between" style={{ fontSize: 12 }}>

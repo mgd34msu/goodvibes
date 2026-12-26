@@ -158,7 +158,12 @@ export class Updates {
   private noteFailure(version: string, reason: string, stayed: string | undefined, more = ''): void {
     // Of a version that is not installed again it stays known why.
     if (this.host.bootRollback.getRejectedVersion() === version) return;
-    this.host.bootRollback.appendReceipt({ at: Date.now(), kind: 'update-error', message: `The update to ${version} failed: ${reason}.${more}`, failed: { version, reason, stayed } });
+    try {
+      this.host.bootRollback.appendReceipt({ at: Date.now(), kind: 'update-error', message: `The update to ${version} failed: ${reason}.${more}`, failed: { version, reason, stayed } });
+    } catch (err) {
+      // A full disk, say, which may be why it has failed.
+      console.warn(`[goodvibes-daemon] The update to ${version} failed: ${reason}. That could not be written down: ${reasonOf(err)}`);
+    }
   }
 
   private know(newest: string, isNewer: boolean): void {
@@ -249,6 +254,7 @@ export class Updates {
         await this.untilIdle();
         await checkout.expectUntouched(newest);
       } while (!this.host.isIdle());
+      checkout.expectRoom(this.host.dataDir, this.host.bootRollback.dbBackupNeeds(this.host.dataDir));
     } catch (err) {
       await checkout.cleanUp();
       throw err;

@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'nod
 import { open, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { freeSpaceIn, isDiskFull, isMakerRunning, liesInMemory, removeTreeSync, sizeText, syncDirectoryBestEffort } from '@goodvibes/sandbox';
+import { freeSpaceIn, freeText, isDiskFull, isMakerRunning, liesInMemory, removeTreeSync, sizeText, syncDirectoryBestEffort } from '@goodvibes/sandbox';
 import { assertNotSymlinkIfExists } from './backup-archive.ts';
 import { processOfStage, stageFolderName } from './backup-content.ts';
 
@@ -54,7 +54,7 @@ export function clearBackupLeftovers(dataDir: string): void {
 
 /** `where` begins with a word like "in". */
 export const notEnoughSpace = (what: string, where: string, needed: number, free: number): Error => new Error(
-  `There is not enough space on the disk: ${what} needs ${sizeText(needed)} ${where}, and ${sizeText(free)} are free, so ${sizeText(needed - free)} are missing.`,
+  `There is not enough space on the disk: ${what} needs ${sizeText(needed)} ${where}, and ${freeText(free)} are free, so ${sizeText(needed - free)} are missing.`,
 );
 
 /** Throws when there is less space than is needed for something. */
@@ -67,7 +67,7 @@ export function expectSpace(folder: string, needed: number, what: string): void 
 export function saidPlainly(err: unknown, folder: string): unknown {
   if (!isDiskFull(err)) return err;
   const free = freeSpaceIn(folder);
-  return new Error(`The disk with "${folder}" got full${free === undefined ? '' : `: ${sizeText(free)} are free now`}. Make some space and try again.`);
+  return new Error(`The disk with "${folder}" got full${free === undefined ? '' : `: ${freeText(free)} are free now`}. Make some space and try again.`);
 }
 
 /** Makes a folder for `what`, so many bytes that only the user can read, where there is space for them. */

@@ -1,4 +1,10 @@
-import { statfsSync } from 'node:fs';
+import { closeSync, existsSync, openSync, statfsSync, unlinkSync } from 'node:fs';
+import { constants } from 'node:os';
+import { dirname, join } from 'node:path';
+import { dlopen, FFIType } from 'bun:ffi';
+import { LIBRARIES } from './connection-checks.ts';
+import { writeAllSync } from './held-folder.ts';
+import { unfinishedName } from './unfinished-files.ts';
 
 /** The numbers Linux gives file systems that lie in memory: tmpfs and ramfs. */
 const IN_MEMORY: ReadonlySet<number> = new Set([0x01021994, 0x858458f6]);
@@ -13,9 +19,119 @@ export function freeSpaceIn(folder: string): number | undefined {
   }
 }
 
-/** Whether something failed because the disk, or the user's share of it, is full. SQLite says it in its own way. */
+/** More than GoodVibes consists of with all of its packages. */
+const MANY_FILES = 100_000;
+
+/** How many files more the disk of a folder can keep. btrfs and some others don't tell. */
+function filesFreeIn(folder: string): number | undefined {
+  try {
+    const { files, ffree } = statfsSync(folder);
+    return files > 0 ? ffree : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether something failed because the disk, or the user's share of it, is full. SQLite says it in its own way, and so do the commands. */
 export const isDiskFull = (err: unknown): boolean =>
-  /ENOSPC|EDQUOT|SQLITE_FULL|database or disk is full/.test(`${(err as { readonly code?: unknown } | undefined)?.code} ${String(err)}`);
+  /ENOSPC|EDQUOT|SQLITE_FULL|database or disk is full|no space left on device|disk quota exceeded/i.test(`${(err as { readonly code?: unknown } | undefined)?.code} ${String(err)}`);
+
+/** So much is written at most by whoever doesn't say how much it is. */
+const SMALL_FILES = 1e6;
+
+/** Opens a file nobody sees. It takes up its place for as long as it is open. */
+function openUnseen(folder: string): number {
+  const path = join(folder, unfinishedName('.room'));
+  const file = openSync(path, 'wx', 0o600);
+  unlinkSync(path);
+  return file;
+}
+
+/** More files than an update or a start makes before it could say itself that there is no room. */
+const FILES_TO_TRY = 32;
+
+/** Throws when the folder doesn't take a few files more. `job` gets one of them, open for writing. */
+function withNewFiles<T>(folder: string, job: (file: number) => T): T {
+  const tried = [openUnseen(folder)];
+  try {
+    while (tried.length < FILES_TO_TRY) tried.push(openUnseen(folder));
+    return job(tried[0]!);
+  } finally {
+    for (const file of tried) closeSync(file);
+  }
+}
+
+function takesFiles(folder: string): boolean {
+  try {
+    return withNewFiles(folder, () => true);
+  } catch (err) {
+    return !isDiskFull(err);
+  }
+}
+
+/**
+ * Why something could not be written into a folder, for the user, within a sentence. `needed` are the bytes of it, if they
+ * are known. A disk can take no more files while there is a lot of space on it: file systems keep the names of all files in
+ * a part of its own.
+ */
+export function whyDiskFull(err: unknown, folder: string, needed?: number): string {
+  if (/EDQUOT|disk quota exceeded/i.test(`${(err as { readonly code?: unknown } | undefined)?.code} ${String(err)}`)) {
+    return `your share of the disk with ${folder} is used up`;
+  }
+  const free = freeSpaceIn(folder);
+  if (free === undefined) return `the disk with ${folder} is full`;
+  if (needed !== undefined && free <= needed) {
+    return `there is not enough space on the disk: that needs ${sizeText(needed)} in ${folder}, and ${freeText(free)} are free`;
+  }
+  if (free > SMALL_FILES && !takesFiles(folder)) {
+    return `the disk with ${folder} takes no more files, although ${freeText(free)} are free: its list of files is full. Deleting files makes room`;
+  }
+  // Whatever was written may be deleted again already, so either of the two can have been too little.
+  const files = free > SMALL_FILES ? filesFreeIn(folder) : MANY_FILES;
+  const more = files === undefined ? '. It may take only a few files more' : files < MANY_FILES ? `, and no more than ${files} files can be added` : '';
+  return `there is not enough space on the disk: ${freeText(free)} are free in ${folder}${more}`;
+}
+
+/** Linux: has the disk keep room for a file without writing it. Gives the number of what is wrong. */
+let reserve: ((file: number, bytes: number) => number) | null | undefined;
+
+function reserveCall(): typeof reserve {
+  if (reserve !== undefined) return reserve;
+  reserve = null;
+  for (const library of process.platform === 'linux' ? LIBRARIES : []) {
+    try {
+      const { posix_fallocate } = dlopen(library, {
+        posix_fallocate: { args: [FFIType.i32, FFIType.i64, FFIType.i64], returns: FFIType.i32 },
+      }).symbols;
+      reserve = (file, bytes) => posix_fallocate(file, 0, bytes);
+      break;
+    } catch {
+      // Not the library of this system.
+    }
+  }
+  return reserve;
+}
+
+/**
+ * Why a folder doesn't take `bytes` and a few files more at the moment, within a sentence. It is tried, as no file system
+ * tells what is left of the user's share of it, and some don't tell how many files more they can keep. Nothing of that stays.
+ */
+export function whyNoRoom(folder: string, bytes = SMALL_FILES): string | undefined {
+  // One that could not even be made would lie on the disk of the one above it.
+  if (!existsSync(folder) && dirname(folder) !== folder) return whyNoRoom(dirname(folder), bytes);
+  try {
+    return withNewFiles(folder, (file) => {
+      if ((freeSpaceIn(folder) ?? bytes) < bytes) return whyDiskFull('ENOSPC', folder, bytes);
+      const problem = reserveCall()?.(file, bytes);
+      if (problem === constants.errno.EDQUOT) return whyDiskFull('EDQUOT', folder, bytes);
+      if (problem === constants.errno.ENOSPC) return whyDiskFull('ENOSPC', folder, bytes);
+      if (problem !== 0) writeAllSync(file, Buffer.alloc(Math.min(bytes, SMALL_FILES)));
+      return undefined;
+    });
+  } catch (err) {
+    return isDiskFull(err) ? whyDiskFull(err, folder, bytes) : undefined;
+  }
+}
 
 /** Whether a folder, as `/tmp` often does, takes up memory instead of a disk. */
 export function liesInMemory(folder: string): boolean {
@@ -27,6 +143,11 @@ export function liesInMemory(folder: string): boolean {
   }
 }
 
+const textOf = (bytes: number, round: (value: number) => number): string =>
+  (bytes < 1e9 ? `${round(bytes / 1e6)} MB` : `${(round(bytes / 1e8) / 10).toFixed(1)} GB`);
+
 /** Rounded up, so that something never reads as nothing. */
-export const sizeText = (bytes: number): string =>
-  (bytes < 1e9 ? `${Math.ceil(bytes / 1e6)} MB` : `${(Math.ceil(bytes / 1e8) / 10).toFixed(1)} GB`);
+export const sizeText = (bytes: number): string => textOf(bytes, Math.ceil);
+
+/** What is free, rounded down, so that it never reads as enough when it isn't. */
+export const freeText = (bytes: number): string => textOf(bytes, Math.floor);

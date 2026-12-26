@@ -186,11 +186,7 @@ import {
   type MimeAttachmentSpec,
 } from './mime.ts';
 import { incompleteMail, keepAnswers, lookAtOldMails, type FoundMail, type MailAnswer, type OldMail, type OldMailLookUp } from './old-mails.ts';
-import {
-  combineEmailSignals,
-  MAIL_SESSION_DEADLINE_MS,
-  pinnedEmailHttpsFetch,
-} from './pinned-transport.ts';
+import { pinnedEmailHttpsFetch } from './pinned-transport.ts';
 import {
   attachmentsOfMails,
   keepReceivedAttachments,
@@ -254,7 +250,7 @@ export class EmailService {
   private readonly openedFiles = new Map<string, {
     readonly bytes: Buffer; readonly isSentWhole: boolean; readonly timer: ReturnType<typeof setTimeout>;
   }>();
-  private autoSyncCursor = 0;
+  private readonly pollingAccounts = new Set<string>();
   private disposed = false;
   private isChangeOnItsWay = false;
 
@@ -335,72 +331,35 @@ export class EmailService {
   startAutoSync(intervalMs = 60_000): void {
     if (this.disposed) return;
     const clampedInterval = Math.max(15_000, Number.isFinite(intervalMs) ? Math.floor(intervalMs) : 60_000);
-    const perAccountTimeoutMs = MAIL_SESSION_DEADLINE_MS + 5_000;
-    const MAX_CONCURRENT_ACCOUNT_SYNCS = 3;
-    this.supervisor.startPolling(clampedInterval, async (tickSignal) => {
+    // Every account goes on for as long as its server answers. Nothing waits for it, and none is asked twice at a time.
+    this.supervisor.startPolling(clampedInterval, async () => {
       const allAccounts = this.accounts.listAccounts();
-      if (allAccounts.length === 0) return;
       // Clean backoff entries for removed accounts
       const liveIds = new Set(allAccounts.map((a) => a.id));
       for (const staleId of this.accountPollBackoff.keys()) {
         if (!liveIds.has(staleId)) this.accountPollBackoff.delete(staleId);
       }
-      // Rotate starting offset every tick so hanging accounts can never starve later accounts
-      const startOffset = this.autoSyncCursor % allAccounts.length;
-      this.autoSyncCursor = (startOffset + 1) % allAccounts.length;
-      const rotated = [
-        ...allAccounts.slice(startOffset),
-        ...allAccounts.slice(0, startOffset),
-      ];
       const now = Date.now();
-      // Prioritize healthy/due accounts before backed-off failing accounts
-      const eligible = rotated.filter((acc) => {
-        const st = this.accountPollBackoff.get(acc.id);
-        return !st || now >= st.nextEligibleAt;
-      });
-      const queue = eligible.length > 0 ? eligible : rotated;
-      let nextIdx = 0;
-      const workerCount = Math.min(MAX_CONCURRENT_ACCOUNT_SYNCS, queue.length);
-      const runWorker = async (): Promise<void> => {
-        while (!this.disposed && !tickSignal.aborted) {
-          const idx = nextIdx;
-          nextIdx += 1;
-          if (idx >= queue.length) break;
-          const acc = queue[idx]!;
-          const accAc = new AbortController();
-          const onTickAbort = (): void => {
-            try { accAc.abort(tickSignal.reason ?? new Error('Inbound mail tick aborted')); } catch { /* ignore */ }
-          };
-          if (tickSignal.aborted) break;
-          tickSignal.addEventListener('abort', onTickAbort, { once: true });
-          const timer = setTimeout(() => {
-            try { accAc.abort(new Error(`Account "${acc.id}" sync exceeded overall deadline (${perAccountTimeoutMs}ms)`)); } catch { /* ignore */ }
-          }, perAccountTimeoutMs);
-          unrefTimer(timer);
-          try {
-            await this.syncAccount(acc.id, 20, accAc.signal);
-            this.accountPollBackoff.delete(acc.id);
-          } catch {
-            // Isolate per-account timeouts/errors and back off repeatedly failing accounts so healthy accounts never starve
-            const prev = this.accountPollBackoff.get(acc.id);
-            const failures = (prev?.consecutiveFailures ?? 0) + 1;
-            const backoffMs = Math.min(15 * 60_000, clampedInterval * (2 ** Math.min(failures - 1, 4)));
-            this.accountPollBackoff.set(acc.id, {
-              consecutiveFailures: failures,
-              nextEligibleAt: Date.now() + backoffMs,
-            });
-          } finally {
-            clearTimeout(timer);
-            tickSignal.removeEventListener('abort', onTickAbort);
-          }
-        }
-      };
-      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      const due = allAccounts.filter((acc) => now >= (this.accountPollBackoff.get(acc.id)?.nextEligibleAt ?? 0));
+      for (const { id } of due.length > 0 ? due : allAccounts) {
+        if (!this.pollingAccounts.has(id)) void this.pollAccount(id, clampedInterval);
+      }
     });
   }
 
-  stopAutoSync(): void {
-    this.supervisor.stop();
+  private async pollAccount(accountId: string, intervalMs: number): Promise<void> {
+    this.pollingAccounts.add(accountId);
+    try {
+      await this.syncAccount(accountId, 20);
+      this.accountPollBackoff.delete(accountId);
+    } catch {
+      // Back off repeatedly failing accounts
+      const failures = (this.accountPollBackoff.get(accountId)?.consecutiveFailures ?? 0) + 1;
+      const backoffMs = Math.min(15 * 60_000, intervalMs * (2 ** Math.min(failures - 1, 4)));
+      this.accountPollBackoff.set(accountId, { consecutiveFailures: failures, nextEligibleAt: Date.now() + backoffMs });
+    } finally {
+      this.pollingAccounts.delete(accountId);
+    }
   }
 
   private mapEmailRow(r: {
@@ -1242,7 +1201,7 @@ export class EmailService {
     if (input.isStale()) return;
     const found = new Map<string, string[]>();
     lists.forEach((list, i) => {
-      for (const gmailId of list.ids) {
+      for (const gmailId of list) {
         const id = externalMailId(input.externalId(gmailId));
         const known = found.get(id);
         if (known) known.push(labels[i]!);
@@ -1255,7 +1214,6 @@ export class EmailService {
     }
     own.delete('');
     const isOwn = (row: { readonly from_addr: string }): boolean => own.has(extractCanonicalEmailAddress(row.from_addr));
-    const complete = lists.every((list) => list.complete);
     this.db.transaction(() => {
       for (const row of rows) {
         const before = this.storedGmailLabels(row.flags_json);
@@ -1263,7 +1221,7 @@ export class EmailService {
         const now = found.get(row.id);
         if (now) {
           this.placeGmailMail(row, now);
-        } else if (!complete || row.folder === 'sent') {
+        } else if (row.folder === 'sent') {
           continue;
         } else if (before?.includes('DRAFT')) {
           if (isOwn(row)) this.deleteDraft(row.id);
@@ -1531,7 +1489,7 @@ export class EmailService {
       isIt: (gmailId) => names.some((name) => externalMailId(gmailExternalId(name, gmailId)) === mail.id),
     });
     if (id === undefined) return undefined;
-    const now = await fetchGmailMail((url, maxMs = 15_000) => request(url, combineEmailSignals(maxMs, signal)), id, { mayWait: true });
+    const now = await fetchGmailMail((url) => request(url, signal), id, { mayWait: true });
     if (now === 'gone') return undefined;
     if (now === 'failed') throw new Error('Gmail did not send the mail');
     const address = (name: string): string => formatDecodedAddressHeader(now.header(name) ?? '');
@@ -1701,7 +1659,7 @@ export class EmailService {
     const gmail = await this.configuredGmail();
     if (this.disposed) return { synced: 0, provider: 'none' };
     if (gmail) {
-      const request: GmailRequest = (url, maxMs = 15_000) => gmail(url, combineEmailSignals(maxMs, this.disposeController.signal));
+      const request: GmailRequest = (url) => gmail(url, this.disposeController.signal);
       const listResp = await request(
         `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(25, Math.max(1, limit))}`,
       );
@@ -2007,7 +1965,7 @@ export class EmailService {
       {
         method: 'POST',
         headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
-        signal: combineEmailSignals(15_000, this.disposeController.signal),
+        signal: this.disposeController.signal,
         body: JSON.stringify({ raw: Buffer.from(raw, 'utf8').toString('base64url'), ...conversation }),
       },
     );

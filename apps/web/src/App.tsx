@@ -28,7 +28,7 @@ import { errMsg } from './lib/rpc-helpers.ts';
 import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
-import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
+import { isStepUpCancelledError } from './lib/step-up-rpc.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
 import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
@@ -40,7 +40,7 @@ import {
 } from './app/routes-and-cluster.ts';
 import { useClientPool, type PendingPairInfo } from './app/useClientPool.ts';
 import { useDeepLinks, type ConfirmDenyApprovalState, type PendingApprovalActionState } from './app/useDeepLinks.ts';
-import { performWebAuthnStepUpAssertion, useStepUpQueue, type WebAuthnStepUpRequest } from './app/useStepUpQueue.ts';
+import { useStepUpQueue } from './app/useStepUpQueue.ts';
 import { checkForPwaUpdate } from './lib/pwa.ts';
 
 export interface ExtractedShareLocation {
@@ -228,8 +228,7 @@ export function formatSessionDeleteOutcome(
 
 export {
   buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl, performSignOutReset,
-  performWebAuthnStepUpAssertion, resolveClusterPeerEnvironmentId,
-  type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks, type WebAuthnStepUpRequest,
+  resolveClusterPeerEnvironmentId, type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks,
 };
 
 const AfterStart = lazy(() => import('./components/AfterStart.tsx').then((m) => ({ default: m.AfterStart })));
@@ -1707,6 +1706,7 @@ export function App() {
                     throw new Error('The connection is gone. Connect again, then use the passkey.');
                   }
                   const reqEpoch = hostEpochRef.current;
+                  const { submitConnectionStepUpAssertion } = await loadPart(() => import('./lib/step-up-answer.ts'));
                   await submitConnectionStepUpAssertion(targetClient, prompt, assertion);
                   if (hostEpochRef.current !== reqEpoch || (rawClientRef.current ?? clientRef.current) !== targetClient) {
                     return;

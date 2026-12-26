@@ -23,6 +23,7 @@ export function createPurchaseHost(deps: {
   readonly channelReplies: ChannelReplies;
   readonly cutOffWork: Pick<CutOffWork, 'addResult' | 'sayFirst'>;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
+  readonly worksByItself: (sessionId: string) => boolean;
   readonly subscribeSetting: (key: string, listener: () => void) => () => void;
   readonly started: () => Promise<void>;
   /** Whether a purchase on another machine waits for an answer from the same chat. */
@@ -106,7 +107,10 @@ export function createPurchaseHost(deps: {
       if (isStopped() || !sink.getSession(sessionId)) return;
       const isUsersOwn = !deps.isTriggerOrigin(sessionId) || engine.isSessionInteractiveOwner(sessionId);
       try {
-        deps.channelReplies.goOn(sessionId, undefined, () => engine.sendMessage(sessionId, text, { explicitOwnerTurn: isUsersOwn }));
+        deps.channelReplies.goOn(sessionId, undefined, () => engine.sendMessage(sessionId, text, {
+          explicitOwnerTurn: isUsersOwn,
+          beganByItself: deps.worksByItself(sessionId),
+        }));
       } catch {
         // The session was closed in the meantime; the purchase keeps its state on the Payments page.
       }

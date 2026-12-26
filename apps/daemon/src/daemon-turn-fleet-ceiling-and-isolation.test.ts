@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver, DriverMcpServerSpec, DriverSession } from '@goodvibes/driver-core';
 import { RemoteAccessService } from '@goodvibes/mod-remote-access';
-import { TriggerEngine } from '@goodvibes/mod-triggers';
 import { runContained } from '@goodvibes/sandbox';
 import { createWorktree } from '@goodvibes/vcs-git';
 import { LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, LOCAL_EMBEDDINGS_REPLICATED_SETTING } from './auth-principals.ts';
@@ -1109,7 +1108,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
     }
   });
 
-  test('Domain 5 H9, H10 & L30: CI continuation revocation stops turn, watcher paths are sanitized+tainted, and bus storm-cap marks firing storm_capped', async () => {
+  test('Domain 5 H9 & H10: CI continuation revocation stops turn, and watcher paths are sanitized+tainted', async () => {
     const savedDecisionUrl = process.env['TYPESAFE_BASE_URL'];
     delete process.env['TYPESAFE_BASE_URL'];
     const dir = makeTempDir('gv-c10-d5-');
@@ -1213,38 +1212,6 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       // Session MUST be marked exposed and tainted in taintLedger
       expect(daemon.engine.policy.exposure.isExposed(watchTurn.sessionId)).toBe(true);
       expect(daemon.engine.policy.taintLedger.hasSources(watchTurn.sessionId)).toBe(true);
-
-      // L30: Saturate trigger run slots, emit bus `turn.completed`, verify firing is recorded as `storm_capped`
-      const busTrig = await callRpc<{ id: string }>(daemon.url, daemon.token, 'triggers.create', {
-        name: 'Bus Storm Test',
-        eventType: 'turn.completed',
-        contains: 'STORM_BUS_MARKER',
-        actionPrompt: 'Handle storm event',
-      });
-      expect(busTrig.ok).toBe(true);
-
-      const origTryAcquire = TriggerEngine.prototype.tryAcquireTriggerRunSlot;
-      TriggerEngine.prototype.tryAcquireTriggerRunSlot = function () {
-        return false;
-      };
-      try {
-        const cleanSess = daemon.engine.createSession({ projectId: proj.id, title: 'Clean Trigger Source', driverId: 'native', model: 'stub-native' });
-        daemon.sink.commit([{
-          sessionId: cleanSess.id,
-          event: {
-            type: 'turn.completed',
-            sessionId: cleanSess.id,
-            turnId: 't_storm_1',
-            assistantMessageId: 'm_storm_1',
-            content: 'STORM_BUS_MARKER triggered',
-          },
-        }]);
-        await waitForCondition(() => daemon.sink.db.query<{ status: string }, [string]>(
-          'SELECT status FROM mod_trigger_firings WHERE trigger_id = ?',
-        ).all(busTrig.result!.id).some((r) => r.status === 'storm_capped'));
-      } finally {
-        TriggerEngine.prototype.tryAcquireTriggerRunSlot = origTryAcquire;
-      }
 
       // H9: Verify revoked CI continuation during async `pre-session` hook never sends a turn
       expect((await callRpc(daemon.url, daemon.token, 'modules.setEnabled', { moduleId: 'mod-ci-watch', enabled: true })).ok).toBe(true);

@@ -16,12 +16,12 @@ import { databaseMounts } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
 import { explainClosedSettings, GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
 import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles, openGitSettings } from './git-identity.ts';
-import { buildLandlockWrappedCommand } from './landlock.ts';
+import { buildLandlockWrappedCommand, submoduleLines } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { setUpLfsHooks } from './lfs-hooks.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { withCheckedMounts } from './mount-check.ts';
-import { behindShell, detectMountHelper, helperArgs, helperList, type LaterCovers, mountArgs, mountsOf, type Mount } from './mounts.ts';
+import { behindShell, detectMountHelper, helperArgs, helperList, type LaterCovers, mountArgs, mountsOf, type Mount, submoduleText } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
 import { linksInOwnHome } from './own-home.ts';
@@ -51,6 +51,7 @@ import {
 } from './paths.ts';
 import { withNamedGits } from './git-command.ts';
 import type { GitPush } from './git-reports.ts';
+import type { GitSettingsCopy } from './git-settings.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { runLaterPlaces } from './run-later.ts';
@@ -61,7 +62,7 @@ import {
   normalizeContainmentResourceLimits,
 } from './resource-limits.ts';
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
-import { closedIn, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, worktreesOf } from './worktree-git.ts';
+import { closedIn, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, worktreesOf } from './worktree-git.ts';
 import { filesOfWorktree, type KnownWorktree, openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
 
 /** Where bubblewrap shows the program of `isOwnBun`. */
@@ -335,7 +336,12 @@ export function wrapContainedCommand(
       mayShow: options.ownFolderOnly ? undefined : mayShowRepository,
       hidden: expandedDeniedTargets,
       open: ownFolders,
+      asksAboutSubmodules: () => (bwrap ? detectMountHelper(bwrap)?.canWatch === true : landlockHelper !== null) && StandInFolders.areUsable(rawHome),
     });
+    const closedByCaller = (options.extraRoBinds ?? []).filter((path) => path.trim() !== '').map((path) => resolveRealOrParent(path));
+    /** What to tell the helper about a submodule, unless the caller has closed it. */
+    const unlessClosed = (tell: (git: GitFolder, settings: GitSettingsCopy | undefined) => string) => (git: GitFolder, settings: GitSettingsCopy | undefined): string =>
+      (closedByCaller.some((folder) => isPathAtOrInside(git.path, folder)) ? '' : tell(git, settings));
     if (gitFolders.length > 0) {
       const pointers = landlock && !landlockHelper ? [] : gitFolders.flatMap((git) => (git.writable && git.pointer ? [git.pointer] : []));
       options = {
@@ -1289,8 +1295,13 @@ export function wrapContainedCommand(
         ...(options.settingsFolder ? ['HOME', 'XDG_CONFIG_HOME'].flatMap((name) => ['--setenv', name, '/run/goodvibes-settings']) : []),
       ];
 
-      const settingsFiles = helper && isOfSession ? boundGitFolders.map(settingsFileOf) : [];
-      const gitSettings = standIns?.showGitSettings(settingsFiles) ?? [];
+      const questions = helper?.canWatch
+        ? standIns?.answerAbout(boundGitFolders, isOfSession, unlessClosed((git, settings) => submoduleText(
+            gitFolderView(git).watched.map((one) => (one.target === git.path ? { ...one, settings: settings?.folder } : one)), settings?.mounts() ?? [],
+          )))
+        : undefined;
+      const { mounts: gitSettings, folders: settingsFolders } = standIns?.showGitSettings(helper && isOfSession ? boundGitFolders.map(({ path }) => path) : [], isOfSession && questions !== undefined)
+        ?? { mounts: [], folders: undefined };
       const replacedFiles = new Set(gitSettings.map(({ path }) => path));
 
       const databases = options.isolateNetwork ? [] : databaseMounts(sessionFolder ? join(sessionFolder, 'tmp') : undefined);
@@ -1354,7 +1365,13 @@ export function wrapContainedCommand(
         '--die-with-parent',
         ...(options.isolateNetwork ? ['--unshare-net'] : []),
       ];
-      const watched = helper?.canWatch && standIns ? [...gitViews.flatMap((view) => view.watched), ...standIns.watched()] : [];
+      const withSubmodules = new Set(boundGitFolders.flatMap((git) => (git.submoduleAt ? [git.path] : [])));
+      const watched = helper?.canWatch && standIns
+        ? [
+            ...gitViews.flatMap((view) => view.watched).map((one) => ({ ...one, settings: settingsFolders?.get(one.target), questions: withSubmodules.has(one.target) ? questions : undefined })),
+            ...standIns.watched(),
+          ]
+        : [];
       const sharedCovers = helper?.canWatch
         ? [
             // A cover in a folder that is replaced stays: no other program gets at that folder.
@@ -1429,7 +1446,8 @@ export function wrapContainedCommand(
     const writableGitFolders = (isOfSession || isAlone) && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable) : [];
     // Where no helper decides what a command does with the worktrees of its repositories, GoodVibes looks after them.
     const worktrees = !hasHelper && gitFolders.some((git) => git.writable) ? findWorktrees() : null;
-    const gitCopies = writableGitFolders.length > 0 || (worktrees && !options.noOtherPrograms) ? StandInFolders.open(rawHome, []) : null;
+    const withSubmodules = hasHelper ? gitFolders.filter((git) => git.submoduleAt) : [];
+    const gitCopies = writableGitFolders.length > 0 || withSubmodules.length > 0 || (worktrees && !options.noOtherPrograms) ? StandInFolders.open(rawHome, []) : null;
     const check = worktrees && !options.noOtherPrograms
       ? new WorktreeCheck(worktrees, ({ isOwn, isOfAnother }) => (!seatbelt ? 'nothing' : isOwn || isOfAnother ? 'all' : 'settings'))
       : null;
@@ -1437,6 +1455,7 @@ export function wrapContainedCommand(
     const decided = hasHelper && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable).map(worktreesOf) : [];
     const rightsBefore = rightsOfWorktrees(decided);
     const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
+    const questions = gitCopies?.answerAbout(withSubmodules, isOfSession, unlessClosed((git, settings) => submoduleLines(git, settings?.folder)));
     // Nothing can stand in the place of a closed file here. So what holds nothing that a command isn't told anyway stays open for
     // reading, and a Git that is started without the variables finds other settings by a script.
     const needsSettings = !hasHelper && !options.noOtherPrograms && realHome !== '';
@@ -1550,6 +1569,7 @@ export function wrapContainedCommand(
         gitFoldersInFixed: gitFolders.flatMap((git) => (git.writable && git.isInFixed ? [{ path: git.path, fixed: closedIn(git) }] : [])),
         gitCommand,
         gitSettings,
+        questions: questions === undefined ? undefined : new Map(withSubmodules.map((git) => [git.path, questions] as const)),
         shared,
         extraRwBinds: options.extraRwBinds,
         ownFolders,

@@ -59,12 +59,13 @@ export function resolveDaemonWebDistDir(opts?: ResolveDaemonWebDistDirOptions): 
  */
 export function formatDaemonStartupLines(input: {
   readonly url: string;
+  readonly localUrl: string;
   readonly wsUrl: string;
   readonly webDistDir?: string | undefined;
 }): readonly string[] {
   const lines = [`GoodVibes runs at ${input.url} (${input.wsUrl})`];
   if (input.webDistDir) {
-    lines.push(`The web app: ${input.url}. In a browser on this computer you are signed in; another device connects with a code: goodvibes pair`);
+    lines.push(`The web app: ${input.localUrl}. In a browser on this computer you are signed in; another device connects with a code: goodvibes pair`);
   }
   return lines;
 }
@@ -154,7 +155,7 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
     endProgram(0);
   }
 
-  for (const line of formatDaemonStartupLines({ url: daemon.url, wsUrl: daemon.wsUrl, webDistDir })) {
+  for (const line of formatDaemonStartupLines({ url: daemon.url, localUrl: daemon.localUrl, wsUrl: daemon.wsUrl, webDistDir })) {
     console.log(line);
   }
 

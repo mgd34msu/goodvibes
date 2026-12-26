@@ -1,10 +1,10 @@
 /** Where the files of received mails go on this computer: into the Downloads folder, or to the desktop's own app for them. */
-import { existsSync, readFileSync, renameSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { mkdir, open, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, parse, resolve } from 'node:path';
 import { dlopen, FFIType } from 'bun:ffi';
-import { unfinishedName } from '@goodvibes/sandbox';
+import { removeUnfinishedFiles, unfinishedName } from '@goodvibes/sandbox';
 
 /** What a file system takes as one name, with some room for a number. */
 const MAX_NAME_BYTES = 240;
@@ -18,7 +18,7 @@ function fileName(name: string, number = 0): string {
 }
 
 /** The Downloads folder, which has another name on a desktop in another language. */
-function downloadsFolder(): string {
+export function downloadsFolder(): string {
   const home = homedir();
   try {
     const known = readFileSync(join(process.env['XDG_CONFIG_HOME'] || join(home, '.config'), 'user-dirs.dirs'), 'utf8');
@@ -61,6 +61,54 @@ export async function saveToDownloads(name: string, bytes: Uint8Array): Promise<
     }
     return path;
   }
+}
+
+/** A file that comes into the Downloads folder piece by piece. It stands there under its name once it is whole. */
+export interface ComingFile {
+  readonly write: (bytes: Uint8Array) => Promise<void>;
+  /** Gives its path, under a name that was still free. */
+  readonly finish: () => Promise<string>;
+  /** Nothing of it stays. */
+  readonly drop: () => Promise<void>;
+}
+
+/** Only this user can read it. */
+export async function beginDownload(name: string): Promise<ComingFile> {
+  const folder = downloadsFolder();
+  await mkdir(folder, { recursive: true });
+  // What an app that was ended by force has left
+  removeUnfinishedFiles(folder, 'project');
+  const arriving = join(folder, unfinishedName(fileName(name)));
+  const file = await open(arriving, 'wx', 0o600);
+  const removeAtExit = (): void => rmSync(arriving, { force: true });
+  process.once('exit', removeAtExit);
+  const drop = async (): Promise<void> => {
+    await file.close().catch(() => {});
+    await rm(arriving, { force: true });
+    process.off('exit', removeAtExit);
+  };
+  return {
+    write: async (bytes) => {
+      for (let written = 0; written < bytes.length;) written += (await file.write(bytes, written)).bytesWritten;
+    },
+    finish: async () => {
+      await file.close();
+      for (let number = 0; ; number += 1) {
+        const path = join(folder, fileName(name, number));
+        try {
+          // Takes the name, which nothing else can take then
+          await writeFile(path, '', { flag: 'wx' });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
+          throw err;
+        }
+        renameSync(arriving, path);
+        process.off('exit', removeAtExit);
+        return path;
+      }
+    },
+    drop,
+  };
 }
 
 /**

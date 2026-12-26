@@ -34,6 +34,7 @@ import {
   PLUGIN_WORKER_SYNC_PAYLOAD_BYTES,
   type AsyncHostCallPayload,
   type MainToWorkerMessage,
+  type SentByThread,
   type SerializedTierRefusal,
   type SyncBridgeOp,
   type SyncBridgeResponse,
@@ -61,7 +62,9 @@ function resolveWorkerWorkspaceRoot(): string | undefined {
 }
 
 function post(msg: WorkerToMainMessage): void {
-  self.postMessage(toScriptValue(msg));
+  const given = toScriptValue(msg) as WorkerToMainMessage;
+  // It is a copy only when there are some.
+  self.postMessage({ msg: given, hasBigInts: given !== msg } satisfies SentByThread);
 }
 
 function serializeError(err: unknown): { readonly error: string; readonly refusal?: SerializedTierRefusal | undefined } {
@@ -647,6 +650,7 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
           grantedCapabilities: loaded.grantedCapabilities,
           css: loaded.css,
           leftOut: loaded.leftOut,
+          hasDeactivate: loaded.hasDeactivate,
         });
       })
       .catch((err: unknown) => {
@@ -687,12 +691,26 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
           case 'commandExecute': {
             const cmd = commandByHandle.get(call.handleId);
             if (!cmd) throw new Error('Command handle not found or unregistered');
-            const value = await cmd.execute(
-              call.args,
-              (line) => post({ type: 'cmd-print', callId, line }),
-              call.cmdCtx,
-            );
-            post({ type: 'vm-res', callId, ok: true, value });
+            let lines: string[] = [];
+            const give = (): void => {
+              if (lines.length === 0) return;
+              post({ type: 'cmd-print', callId, lines });
+              lines = [];
+            };
+            try {
+              const value = await cmd.execute(
+                call.args,
+                (line) => {
+                  // What the script prints without a pause goes as one message
+                  if (lines.push(line) === 1) setImmediate(give);
+                },
+                call.cmdCtx,
+              );
+              give();
+              post({ type: 'vm-res', callId, ok: true, value });
+            } finally {
+              give();
+            }
             return;
           }
           case 'virtualModelRoute': {

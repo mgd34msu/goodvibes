@@ -48,7 +48,7 @@ import type {
 } from '@goodvibes/mod-remote-access';
 import type { SkillRegistry, SkillsIndexDeltaTracker } from '@goodvibes/mod-skills';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
-import type { Recordings } from '@goodvibes/mod-voice';
+import type { VoiceService } from '@goodvibes/mod-voice';
 import type { WatcherRegistry } from '@goodvibes/mod-watchers';
 import type { WorkflowEngine } from '@goodvibes/mod-workflows';
 import type {
@@ -89,6 +89,7 @@ import type { DaemonOidcAuthService } from './oidc-routes.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { CutOffWork } from './cut-off-work.ts';
 import type { DeviceRequests } from './device-requests.ts';
+import type { FormerSummaries } from './former-summaries.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { LentDevices } from './lent-devices.ts';
 import type { ModelChoices } from './model-choices.ts';
@@ -178,6 +179,8 @@ export interface RunningDaemon {
   readonly port: number;
   readonly host: string;
   readonly url: string;
+  /** For the browser and the apps on this computer. The same as `url`, unless it listens at an address in the network. */
+  readonly localUrl: string;
   readonly wsUrl: string;
   readonly token: string;
   readonly dataDir: string;
@@ -438,8 +441,8 @@ export interface DaemonLiveServices {
   powerManager: PowerManager | null;
   activeBrowserHandle: BrowserController | null;
   activePaymentsHandle: PaymentsRuntimeHandle | null;
-  /** The dictations that are kept, while the voice module is on. */
-  recordings: Recordings | null;
+  /** Speech and the dictations that are kept; null when the voice module has not been on yet. */
+  voice: VoiceService | null;
   /** Which files of mails are open on which device, while the email module is on. */
   mailFiles: FileOpenings | null;
   /** On registered SSH hosts. */
@@ -551,6 +554,7 @@ export interface DaemonContext {
   readonly idleDriverSessions: IdleDriverSessions;
   readonly programActivities: ProgramActivities;
   readonly cutOffWork: CutOffWork;
+  readonly formerSummaries: FormerSummaries;
   readonly sharedChats: SharedChats;
   readonly ownTurns: OwnTurns;
   readonly programConversations: ProgramConversations;
@@ -587,7 +591,6 @@ export interface DaemonContext {
   readonly delegatedChildSessions: Set<string>;
   readonly delegationDepth: Map<string, number>;
   readonly triggerOriginSessions: Set<string>;
-  readonly activeTriggerSlotSessions: Set<string>;
   readonly codeIndexStores: Map<string, CodeIndexStore>;
   readonly codeIndexSchedulers: Map<string, CodeIndexReindexScheduler>;
   readonly optInMap: Map<string, OptInModuleEntry>;
@@ -646,11 +649,10 @@ export interface DaemonContext {
   readonly isSurfaceLeader: (surface: string) => boolean;
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
+  readonly worksByItself: (sessionId: string) => boolean;
   readonly markDelegatedChild: (sessionId: string, depth: number) => void;
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly deleteSessionProvenance: (sessionId: string) => void;
-  readonly tryAcquireTriggerSlotForSession: (sessionId: string) => boolean;
-  readonly releaseTriggerSlotForSession: (sessionId: string) => void;
   readonly resolveTargetProject: (
     explicitProjectId: string | undefined,
     contextLabel: string,

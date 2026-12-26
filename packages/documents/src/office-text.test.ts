@@ -43,17 +43,17 @@ test('Word: the text as it reads with its changes accepted, and what was noted o
   const p = (inner: string, style = ''): string => `<w:p><w:pPr>${style}</w:pPr>${inner}</w:p>`;
   const text = await officeText('docx', archive({
     '_rels/.rels': relations({ r1: ['officeDocument', '/word/document2.xml'] }),
-    'word/_rels/document2.xml.rels': relations({ r1: ['footnotes', 'footnotes.xml'], r2: ['comments', 'comments.xml'] }),
+    'word/_rels/document2.xml.rels': relations({ r1: ['footnotes', 'footnotes.xml'], r2: ['comments', 'comments.xml'], r3: ['hyperlink', 'https://shop.example/test'] }),
     'word/document2.xml': `<w:document><w:body>${[
       p('<w:r><w:t>Plan</w:t></w:r>', '<w:pStyle w:val="Heading2"/>'),
       p('<w:r><w:t xml:space="preserve">Ship </w:t></w:r><w:del><w:r><w:delText>never</w:delText></w:r></w:del><w:ins><w:r><w:t>soon</w:t><w:footnoteReference w:id="2"/></w:r></w:ins>'),
-      p('<w:r><w:t>test</w:t><w:commentReference w:id="0"/></w:r>', '<w:numPr><w:ilvl w:val="1"/></w:numPr>'),
+      p('<w:hyperlink r:id="r3"><w:r><w:t>test</w:t></w:r></w:hyperlink><w:r><w:commentReference w:id="0"/></w:r>', '<w:numPr><w:ilvl w:val="1"/></w:numPr>'),
       `<w:tbl><w:tr><w:tc>${p('<w:r><w:t>a|b</w:t></w:r>')}</w:tc><w:tc>${p('<w:r><w:t>c</w:t></w:r>')}</w:tc></w:tr></w:tbl>`,
     ].join('')}</w:body></w:document>`,
     'word/footnotes.xml': `<w:footnotes><w:footnote w:type="separator" w:id="0">${p('<w:r><w:t>-</w:t></w:r>')}</w:footnote><w:footnote w:id="2">${p('<w:r><w:t>In May.</w:t></w:r>')}</w:footnote></w:footnotes>`,
     'word/comments.xml': `<w:comments><w:comment w:id="0" w:author="Kim">${p('<w:r><w:t>How?</w:t></w:r>')}</w:comment></w:comments>`,
   }));
-  expect(text).toBe('## Plan\n\nShip soon[^2]\n\n  - test[^comment-0]\n\n| a\\|b | c |\n| --- | --- |\n\n[^2]: In May.\n\n[^comment-0]: Kim: How?');
+  expect(text).toBe('## Plan\n\nShip soon[^2]\n\n  - test <https://shop.example/test>[^comment-0]\n\n| a\\|b | c |\n| --- | --- |\n\n[^2]: In May.\n\n[^comment-0]: Kim: How?');
 });
 
 test('Excel: the sheets in their order, numbers as Excel shows them, and formulas without a result named', async () => {

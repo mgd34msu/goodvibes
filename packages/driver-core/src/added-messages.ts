@@ -2,7 +2,7 @@
  * What stands in a program's conversation and did not come from GoodVibes: the user can go on with the same conversation in
  * the program itself. A driver reads that, and GoodVibes shows it in the conversation it belongs to.
  */
-import type { DriverResumeState, DriverTurnPoint } from './index.ts';
+import type { DriverCallResult, DriverResumeState, DriverTurnPoint } from './index.ts';
 import type { StoredMessage } from './stored-conversations.ts';
 
 /** How far GoodVibes knows a conversation of a program. */
@@ -25,6 +25,8 @@ export interface AddedMessages {
   readonly unfinished: readonly string[];
   /** Where to go on the next time. */
   readonly position: KnownPosition;
+  /** What became of the `openCalls` the conversation was left with. */
+  readonly results?: readonly DriverCallResult[] | undefined;
 }
 
 /** A turn that came to the conversation in the program itself. */
@@ -58,7 +60,7 @@ export interface AddedMessagesQuestion {
   readonly sessionId: string;
   readonly cwd: string;
   /** The conversation as GoodVibes left it. */
-  readonly left: Pick<DriverResumeState, 'sessionId' | 'turns' | 'headId'>;
+  readonly left: Pick<DriverResumeState, 'sessionId' | 'turns' | 'headId' | 'openCalls'>;
   readonly known: KnownPosition;
 }
 

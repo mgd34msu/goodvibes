@@ -8,8 +8,9 @@ import { CODE_VECTOR_DIMS, loadSqliteVecOrFallback, type VectorBackend } from '.
 /**
  * 6: every file by its name, also without text, and the words of the pieces. An earlier version leaves both out when it
  * works on the same index, and sets its own number, so that they are made again.
+ * 7: the comments above functions and at the top of files, see `chunkedRevision`.
  */
-export const CODE_INDEX_SCHEMA_VERSION = 6;
+export const CODE_INDEX_SCHEMA_VERSION = 7;
 
 /** So many pieces are deleted in one step. */
 export const PIECES_AT_ONCE = 32;

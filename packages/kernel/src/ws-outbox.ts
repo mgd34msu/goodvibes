@@ -56,7 +56,7 @@ interface Waiting {
   readonly message?: Message | LongAnswer | undefined;
   readonly chars: number;
   readonly mostChars: number;
-  /** What the message is made of. As long as it waits, others that want the same share it (`EventSink.sharedEvent`). */
+  /** What the message is made of. As long as it waits, others that want the same share it (`LongEvents.shared`). */
   readonly of?: object | undefined;
 }
 

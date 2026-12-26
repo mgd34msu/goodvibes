@@ -35,12 +35,17 @@
       "types": "./src/picture-files.ts",
       "default": "./src/picture-files.ts"
     },
+    "./safe-pages": {
+      "types": "./src/safe-pages.ts",
+      "default": "./src/safe-pages.ts"
+    },
     "./whole-files": {
       "types": "./src/whole-files.ts",
       "default": "./src/whole-files.ts"
     }
   },
   "dependencies": {
+    "@goodvibes/client-runtime": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",
     "@hyzyla/pdfium": "3.0.1",
     "@jsquash/avif": "2.1.1",

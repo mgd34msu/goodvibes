@@ -374,12 +374,9 @@ export function filterBookmarks(items: readonly BookmarkRecord[], query: string)
   if (!q) return [...items];
   const score = (b: BookmarkRecord): number => {
     const lbl = b.label.toLowerCase();
-    const key = b.key.toLowerCase();
-    if (key === q || lbl === q) return 100;
-    if (lbl.startsWith(q) || key.startsWith(q)) return 80;
-    if (lbl.includes(q)) return 60;
-    if (key.includes(q)) return 50;
-    return 0;
+    if (lbl === q) return 100;
+    if (lbl.startsWith(q)) return 80;
+    return lbl.includes(q) ? 60 : 0;
   };
   return items
     .map((b) => ({ b, s: score(b) }))
@@ -418,7 +415,7 @@ export function buildBookmarksModal(input: {
     ? [{ label: 'No bookmarks yet. "Copy, Save or Bookmark" in the menu (Ctrl+K) makes one of a reply.', muted: true }]
     : filtered.map((b, idx) => ({
         label: b.label,
-        right: b.key,
+        right: new Date(b.createdAt).toLocaleDateString(),
         selected: idx === clamped,
         hitId: `bookmark:${idx}`,
         of: b.key,
@@ -438,7 +435,6 @@ export function buildBookmarksModal(input: {
     const lines: InsetLine[] = focused
       ? [
           { text: focused.label, style: { fg: tokens.text, bold: true } },
-          { text: focused.key, style: { fg: tokens.brand } },
           { text: '' },
           ...(focused.savedPath ? [{ text: `Saved file: ${focused.savedPath}`, style: { fg: tokens.textMuted } }] : []),
           { text: `Saved: ${new Date(focused.createdAt).toLocaleString()}`, style: { fg: tokens.textFaint } },

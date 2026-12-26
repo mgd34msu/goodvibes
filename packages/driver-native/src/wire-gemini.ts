@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ReasoningEffort } from '@goodvibes/contracts';
+import { stoppedByRules, type ReasoningEffort } from '@goodvibes/contracts';
 import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import {
@@ -10,12 +10,14 @@ import {
 import { REASONING_BUDGET_TOKENS } from './provider-catalog.ts';
 import { encodeSafePathSegment } from './cloud-auth.ts';
 import type { GeminiExplicitCacheManager } from './prompt-cache.ts';
+import { endOfAnswer, reasonInWords, StoppedByRules } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
   asRecord,
   classifyResponseStream,
   collectEndpointSecrets,
+  countedWhenBrokenOff,
   errorInAnswer,
   fetchProviderOnce,
   nonNegativeFiniteNumber,
@@ -211,7 +213,7 @@ export async function callGemini(
   const who = providerName(endpoint);
 
   return withRetry(
-    async (): Promise<ParsedLlmResponse> => {
+    () => countedWhenBrokenOff(async (usesNow): Promise<ParsedLlmResponse> => {
       let resp: Response;
       try {
         resp = await fetchProviderOnce(
@@ -263,7 +265,16 @@ export async function callGemini(
       let lastThoughtsTokens = 0;
       let cacheReadTokens = 0;
       let finishReason: string | undefined;
+      let whyStopped: string | undefined;
       let sawTerminalResponse = false;
+      const usage = (): NonNullable<ParsedLlmResponse['usage']> => ({
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        ...(lastThoughtsTokens > 0 ? { thinkingTokens: lastThoughtsTokens } : {}),
+      });
+      // Every piece says what was used up to it.
+      usesNow(() => ({ said: usage(), uncounted: inputTokens > 0 ? 0 : kept.length }));
       const consumeChunk = (chunk: Record<string, unknown>, strictNonSse: boolean): void => {
         const rawErr = chunk['error'];
         if (rawErr) {
@@ -274,6 +285,24 @@ export async function callGemini(
             errorCode: nonEmptyString(errRec?.['status']),
             secrets: allSecrets,
           });
+        }
+        const usageMetadata = asRecord(chunk['usageMetadata']);
+        if (usageMetadata) {
+          const promptTokens = nonNegativeFiniteNumber(usageMetadata['promptTokenCount']);
+          if (promptTokens !== undefined) {
+            inputTokens = promptTokens;
+          }
+          const candTokens = nonNegativeFiniteNumber(usageMetadata['candidatesTokenCount']);
+          const thoughtTokens = nonNegativeFiniteNumber(usageMetadata['thoughtsTokenCount']);
+          if (candTokens !== undefined) lastCandidatesTokens = candTokens;
+          if (thoughtTokens !== undefined) lastThoughtsTokens = thoughtTokens;
+          if (candTokens !== undefined || thoughtTokens !== undefined) {
+            outputTokens = lastCandidatesTokens + lastThoughtsTokens;
+          }
+          const cachedTokens = nonNegativeFiniteNumber(usageMetadata['cachedContentTokenCount']);
+          if (cachedTokens !== undefined) {
+            cacheReadTokens = cachedTokens;
+          }
         }
         const rawCandidates = chunk['candidates'];
         if (rawCandidates !== undefined && rawCandidates !== null && !Array.isArray(rawCandidates)) {
@@ -288,12 +317,13 @@ export async function callGemini(
           && (!Array.isArray(rawCandidates) || rawCandidates.length === 0)
         ) {
           sawTerminalResponse = true;
-          const why = nonEmptyString(promptFeedback?.['blockReasonMessage']);
-          throw new ProviderHttpError(
-            redactKnownValues(`${who} blocked the request by its own rules (${blockReason})${why ? `: ${why}` : '.'}`, allSecrets),
-            { statusCode: 400, errorCode: blockReason, body: redactKnownValues(JSON.stringify(promptFeedback), allSecrets) },
+          const why = nonEmptyString(promptFeedback?.['blockReasonMessage']) ?? reasonInWords(blockReason);
+          throw new StoppedByRules(
+            redactKnownValues(stoppedByRules(who, 'blocked the request', why), allSecrets),
+            { isOfMessage: true, errorCode: blockReason, body: redactKnownValues(JSON.stringify(promptFeedback), allSecrets) },
           );
         }
+        whyStopped = nonEmptyString(asRecord(Array.isArray(rawCandidates) ? rawCandidates[0] : undefined)?.['finishMessage']) ?? whyStopped;
         const firstCandidate = Array.isArray(rawCandidates) ? asRecord(rawCandidates[0]) : null;
         const chunkFinishReason = typeof firstCandidate?.['finishReason'] === 'string' ? firstCandidate['finishReason'] : undefined;
         if (chunkFinishReason && chunkFinishReason !== 'FINISH_REASON_UNSPECIFIED') {
@@ -339,24 +369,6 @@ export async function callGemini(
             }
           }
         }
-        const usageMetadata = asRecord(chunk['usageMetadata']);
-        if (usageMetadata) {
-          const promptTokens = nonNegativeFiniteNumber(usageMetadata['promptTokenCount']);
-          if (promptTokens !== undefined) {
-            inputTokens = promptTokens;
-          }
-          const candTokens = nonNegativeFiniteNumber(usageMetadata['candidatesTokenCount']);
-          const thoughtTokens = nonNegativeFiniteNumber(usageMetadata['thoughtsTokenCount']);
-          if (candTokens !== undefined) lastCandidatesTokens = candTokens;
-          if (thoughtTokens !== undefined) lastThoughtsTokens = thoughtTokens;
-          if (candTokens !== undefined || thoughtTokens !== undefined) {
-            outputTokens = lastCandidatesTokens + lastThoughtsTokens;
-          }
-          const cachedTokens = nonNegativeFiniteNumber(usageMetadata['cachedContentTokenCount']);
-          if (cachedTokens !== undefined) {
-            cacheReadTokens = cachedTokens;
-          }
-        }
       };
       const classified = await classifyResponseStream(resp);
       if (classified.kind === 'sse' && classified.stream) {
@@ -387,18 +399,13 @@ export async function callGemini(
           throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(who, 'there is no reply in it');
         }
       }
-      return {
+      return endOfAnswer(endpoint, messages, {
         text,
         toolCalls,
         ...(finishReason ? { finishReason } : {}),
-        usage: {
-          inputTokens,
-          outputTokens,
-          cacheReadTokens,
-          ...(lastThoughtsTokens > 0 ? { thinkingTokens: lastThoughtsTokens } : {}),
-        },
-      };
-    },
+        usage: usage(),
+      }, { said: whyStopped, secrets: allSecrets, canAskAgain: canRetryAttempt() });
+    }),
     {
       maxRetries: retryOpts.maxRetries,
       initialDelayMs: retryOpts.baseDelayMs,

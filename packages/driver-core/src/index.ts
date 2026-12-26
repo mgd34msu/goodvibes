@@ -327,6 +327,15 @@ export interface DriverTurnCallbacks {
   readonly onServerNeedsSignIn?: ((name: string) => void) | undefined;
 }
 
+/** How a call has ended whose reply was over before. */
+export interface DriverCallResult {
+  readonly callId: string;
+  readonly status: 'done' | 'error' | 'cancelled';
+  readonly detail?: string | undefined;
+  readonly error?: string | undefined;
+  readonly output?: ToolOutput | undefined;
+}
+
 export interface DriverMcpCall {
   /** `mcp:<server>:<tool>`, or the name the program gives that tool. */
   readonly toolName: string;
@@ -392,10 +401,14 @@ export interface DriverSessionOptions extends DriverChoice {
   readonly resumeBackgroundWork?: readonly DriverBackgroundWork[] | undefined;
   /** GoodVibes ended the last reply of a reopened conversation; the next prompt says so. */
   readonly resumeStoppedOnFailure?: boolean | undefined;
+  /** Calls of a reopened conversation that went on after their reply. `readAdded` says what became of them. */
+  readonly resumeOpenCalls?: readonly string[] | undefined;
   /** Told when `resumeState()` has changed during a turn: the program has another conversation, or got a message of GoodVibes. */
   readonly onConversationNamed?: (() => void) | undefined;
-  /** Told when `resumeState().backgroundWork` has changed. */
+  /** Told when `resumeState().backgroundWork` or `openCalls` has changed. */
   readonly onBackgroundWork?: (() => void) | undefined;
+  /** Told when a call has ended that went on after its reply, whether or not a turn runs now. */
+  readonly onLateResult?: ((result: DriverCallResult) => void) | undefined;
   /** Told when the program has ended by itself while no turn ran. */
   readonly onProgramGone?: (() => void) | undefined;
   /** Asks for a turn nobody typed a message for. The program has asked for no other that still waits. */
@@ -541,6 +554,8 @@ export interface DriverResumeState {
   readonly backgroundWork?: readonly DriverBackgroundWork[] | undefined;
   /** Passed back as `resumeStoppedOnFailure`. */
   readonly stoppedOnFailure?: boolean | undefined;
+  /** Passed back as `resumeOpenCalls`: calls that go on after their reply, whose rows wait for a result. */
+  readonly openCalls?: readonly string[] | undefined;
 }
 
 /** Bytes and document pages; a request to a model carries those of the whole conversation. */

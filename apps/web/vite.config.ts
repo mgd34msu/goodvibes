@@ -13,10 +13,21 @@ const partFiles: Plugin = {
   },
 };
 
+/** The names of all files, for `src/lib/keep-parts.ts`. */
+const fileList: Plugin = {
+  name: 'goodvibes:file-list',
+  apply: 'build',
+  enforce: 'post',
+  generateBundle(_options, bundle) {
+    const files = Object.keys(bundle).filter((name) => /^assets\/.+\.(?!map$)\w+$/.test(name));
+    this.emitFile({ type: 'asset', fileName: 'files.json', source: JSON.stringify(files) });
+  },
+};
+
 export default defineConfig({
   // The page finds its files next to it, so that it also opens under an address with a path.
   base: './',
-  plugins: [partFiles, react()],
+  plugins: [partFiles, react(), fileList],
   server: {
     host: '127.0.0.1',
     port: 4879,

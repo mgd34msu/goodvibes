@@ -27,7 +27,7 @@ import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readRequestText, type HttpRequestHelpers } from './http/shared.ts';
 import { UnreadReply } from './http/unread-reply.ts';
 import { AnswerPortions } from './http/unsent.ts';
-import { OwnReply, type OwnReplyListeners } from './own-reply.ts';
+import { OwnReply, type OwnReplyListeners, type ReplyTokens } from './own-reply.ts';
 import { a2aMessage, attachFiles, NotTakenError, openAiMessages, readyMessage, removeFiles, type ReadyMessage, type SentMessage } from './program-messages.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 
@@ -45,6 +45,9 @@ const RUN_RETENTION_DAYS = 7;
 const RUN_RETENTION_MS = RUN_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 /** For whoever asks for a run that is not there. */
 const HOW_LONG_KEPT = `GoodVibes keeps what became of one for ${RUN_RETENTION_DAYS} days after its end.`;
+/** How A2A numbers a task that isn't there, and one that has ended and can't be cancelled any more. */
+const TASK_NOT_FOUND = -32001;
+const TASK_HAS_ENDED = -32002;
 const KEEP_ALIVE_MS = 15_000;
 /** What an A2A program is told it can send. Other files are taken too. */
 const A2A_INPUT_MODES = ['text', 'text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf'];
@@ -80,6 +83,7 @@ interface TurnCompletionOutcome {
   readonly status: 'completed' | 'failed' | 'canceled';
   readonly content: string;
   readonly error?: string | undefined;
+  readonly tokens?: ReplyTokens | undefined;
 }
 
 const RESTARTED = 'GoodVibes was restarted before the reply was finished.';
@@ -88,6 +92,16 @@ const STOPPED_WITH_SERVICE = 'GoodVibes was stopped before the reply was finishe
 const MAY_HAVE_FREED_THE_SESSION: ReadonlySet<string> = new Set([
   'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.resumed', 'queue.deleted', 'session.updated',
 ]);
+
+/** What a reply has used, as OpenAI says it. */
+function chatUsage({ input, output, cached }: ReplyTokens): Record<string, unknown> {
+  return {
+    prompt_tokens: input,
+    completion_tokens: output,
+    total_tokens: input + output,
+    ...(cached !== undefined ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
+  };
+}
 
 /** A run as it is stored. While its message waits in the queue, the turn's place holds the id of that message. */
 function runFromRecord({ turnId, ...rest }: ExternalProtocolRunRecord): TrackedExternalRun {
@@ -988,10 +1002,10 @@ export class ExternalProtocolsHandler {
       };
       const onChange = (changed: OwnReply): void => {
         listeners.onChange?.(changed);
-        const { status, content, error } = changed;
+        const { status, content, error, tokens } = changed;
         if (status === 'queued' || status === 'running') return;
         signal.removeEventListener('abort', onAbort);
-        resolvePromise({ status, content, error });
+        resolvePromise({ status, content, error, tokens });
       };
       signal.addEventListener('abort', onAbort, { once: true });
       try {
@@ -1108,13 +1122,20 @@ export class ExternalProtocolsHandler {
     const effectiveModel = model ?? session.model ?? 'goodvibes-default';
 
     if (streamRequested) {
-      const chunkOf = (delta: Record<string, string>, finishReason: 'stop' | null = null): Record<string, unknown> => ({
+      const streamOptions = body['stream_options'];
+      const asksForUsage = typeof streamOptions === 'object' && streamOptions !== null
+        && 'include_usage' in streamOptions && streamOptions.include_usage === true;
+      const pieceOf = (choices: readonly Record<string, unknown>[], usage: Record<string, unknown> | null = null): Record<string, unknown> => ({
         id: completionId,
         object: 'chat.completion.chunk',
         created: createdSec,
         model: effectiveModel,
-        choices: [{ index: 0, delta, finish_reason: finishReason }],
+        choices,
+        ...(asksForUsage ? { usage } : {}),
       });
+      const chunkOf = (delta: Record<string, string>, finishReason: 'stop' | null = null): Record<string, unknown> => (
+        pieceOf([{ index: 0, delta, finish_reason: finishReason }])
+      );
       return this.createManagedSseResponse({
         req,
         httpCtx,
@@ -1127,7 +1148,9 @@ export class ExternalProtocolsHandler {
           send(() => chunkOf({ role: 'assistant' }));
           void this.executeTurnAndAwait(session.id, prompt, signal, { attachments, onDelta: sendText }).then((outcome) => {
             if (outcome.status === 'completed') {
+              const { tokens } = outcome;
               send(() => chunkOf({}, 'stop'));
+              if (asksForUsage && tokens) send(() => pieceOf([], chatUsage(tokens)));
               closeNormal('data: [DONE]\n\n');
               return;
             }
@@ -1159,6 +1182,7 @@ export class ExternalProtocolsHandler {
       );
     }
     const safeContent = this.textFor(activePrincipal, outcome.content);
+    const { tokens } = outcome;
     return helpers.withCors(
       Response.json(
         {
@@ -1174,11 +1198,7 @@ export class ExternalProtocolsHandler {
               finish_reason: 'stop',
             },
           ],
-          usage: {
-            prompt_tokens: Math.ceil(prompt.length / 4),
-            completion_tokens: Math.ceil(safeContent.length / 4),
-            total_tokens: Math.ceil((prompt.length + safeContent.length) / 4),
-          },
+          ...(tokens ? { usage: chatUsage(tokens) } : {}),
         },
         { status: 200, headers: { 'cache-control': 'no-store' } },
       ),
@@ -1440,7 +1460,7 @@ export class ExternalProtocolsHandler {
       const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
       if (!taskId) return a2aError(-32602, 'tasks/get requires string params.id');
       const task = this.getRunById(taskId);
-      if (!task || task.kind !== 'a2a') return a2aError(-32004, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
+      if (!task || task.kind !== 'a2a') return a2aError(TASK_NOT_FOUND, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
       }
@@ -1477,9 +1497,12 @@ export class ExternalProtocolsHandler {
       const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
       if (!taskId) return a2aError(-32602, 'tasks/cancel requires string params.id');
       const task = this.getRunById(taskId);
-      if (!task || task.kind !== 'a2a') return a2aError(-32004, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
+      if (!task || task.kind !== 'a2a') return a2aError(TASK_NOT_FOUND, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
+      }
+      if (task.status === 'completed' || task.status === 'failed' || task.status === 'canceled') {
+        return a2aError(TASK_HAS_ENDED, `The task "${taskId}" has ended, so it can't be cancelled any more.`);
       }
       task.reply?.stop();
       task.status = 'canceled';

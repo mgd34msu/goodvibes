@@ -3,17 +3,32 @@ import { keptOfDeleted, newIdempotencyKey, type GoodVibesClient } from '@goodvib
 import type { MessageRecord, QueuedMessageRecord } from '@goodvibes/contracts';
 import {
   alsoForget,
+  BEFORE_SESSION,
+  changeKeptFiles,
   EDITED_PREFIX,
   FILES_PREFIX,
-  forgetDraft,
+  forgetDeletedDraft,
   hasSignedOutSince,
+  ownFilesOf,
   SENT_PREFIX,
-  SERVICE_PREFIX,
   serviceOf,
-  storedIn,
+  sharedServiceOf,
   TEXT_PREFIX,
   withFiles,
 } from './kept-drafts.ts';
+import {
+  fieldsOf,
+  forgetText,
+  hearWindows,
+  keepFields,
+  keepText,
+  keptIn,
+  keptText,
+  ownCopy,
+  SERVICE_PREFIX,
+  setOwnCopy,
+  tellWindows,
+} from './own-copies.ts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 
 export interface DraftFile {
@@ -93,8 +108,6 @@ interface Conversation {
   readonly queued: readonly Pick<QueuedMessageRecord, 'id' | 'content'>[];
 }
 
-/** Begins the key of what is typed while there is no session yet. */
-const BEFORE_SESSION = 'new:';
 const NOTHING: Draft = { text: '', files: [], edited: {}, sending: [] };
 
 const joined = (texts: readonly string[]): string => texts.filter(Boolean).join('\n');
@@ -119,55 +132,71 @@ function put(key: string, draft: Draft): void {
 
 /** Nothing is under way any more on a page that has just been loaded. */
 function editedIn(key: string): Draft['edited'] {
-  const kept = JSON.parse(safeGetLocalStorage(EDITED_PREFIX + key) ?? '{}') as Draft['edited'];
+  const kept = fieldsOf(keptText(EDITED_PREFIX + key)) as Draft['edited'];
   return Object.fromEntries(Object.entries(kept).map(([id, { isBusy: _isBusy, ...one }]) => [id, one]));
 }
 
 function draftOf(key: string): Draft {
   const known = drafts.get(key);
   if (known) return known;
+  const own = ownFilesOf(key);
   const draft: Draft = {
     ...NOTHING,
-    text: safeGetLocalStorage(TEXT_PREFIX + key) ?? '',
+    text: (own ? ownCopy(TEXT_PREFIX + key) : safeGetLocalStorage(TEXT_PREFIX + key)) ?? '',
     edited: editedIn(key),
   };
   drafts.set(key, draft);
-  const load = withFiles<readonly DraftFile[] | undefined>('readonly', (store) => store.get(key)).then((files = []) => {
+  const load = withFiles<readonly DraftFile[] | undefined>('readonly', (store) => store.get(key)).then((kept = []) => {
     if (loads.get(key) !== load) return;
-    const failure = missingOf(key, files);
+    const files = own ? kept.filter(({ id }) => own.includes(id)) : kept;
+    const failure = missingOf(key, kept, own);
     if (files.length === 0 && failure === undefined) return;
     const withThem = (now: Draft): Draft => ({ ...now, files: [...files, ...now.files], failure: failure ?? now.failure });
     // They need not be written again.
     if (allFiles(draftOf(key)).length === 0) put(key, withThem(draftOf(key)));
     else change(key, withThem);
+    if (ownFilesOf(key)) noteOwn(key, draftOf(key));
   });
   loads.set(key, load);
   return draft;
 }
 
-/** Nothing is left of what was kept before when it can't be written. */
-function keep(name: string, text: string): void {
-  if (text === '' || !safeSetLocalStorage(name, text)) safeRemoveLocalStorage(name);
-}
-
 const areSame = (some: readonly DraftFile[], others: readonly DraftFile[]): boolean =>
   some.length === others.length && some.every((file, i) => file === others[i]);
 
+type FileName = Pick<DraftFile, 'id' | 'name'>;
+function noteOwn(key: string, draft: Draft): void {
+  const files = allFiles(draft);
+  setOwnCopy(FILES_PREFIX + key, files.length === 0 && allText(draft) === '' ? '' : JSON.stringify(files.map(({ id }) => id)));
+}
+const isWrittenHere = (key: string): boolean => ownFilesOf(key) !== undefined || ownCopy(EDITED_PREFIX + key) !== null;
+/** The files that a window has given to the browser and that are not kept yet. */
+const notKeptOf = (key: string): readonly FileName[] => JSON.parse(safeGetLocalStorage(FILES_PREFIX + key) ?? '[]');
+function noteNotKept(key: string, files: readonly FileName[]): void {
+  if (files.length === 0 || !safeSetLocalStorage(FILES_PREFIX + key, JSON.stringify(files))) safeRemoveLocalStorage(FILES_PREFIX + key);
+}
+
 /** Their names stay noted until the browser has kept them, as there may be no room, or the page may be closed before that. */
-function keepFiles(key: string, files: readonly DraftFile[]): void {
-  keep(FILES_PREFIX + key, files.length > 0 ? JSON.stringify(files.map(({ id, name }) => ({ id, name }))) : '');
-  if (files.length === 0) return void withFiles('readwrite', (store) => store.delete(key));
-  void withFiles('readwrite', (store) => store.put(files, key)).then((kept) => {
-    if (kept !== undefined && areSame(files, allFiles(drafts.get(key) ?? NOTHING))) keep(FILES_PREFIX + key, '');
+function keepFiles(key: string, files: readonly DraftFile[], before: readonly DraftFile[]): void {
+  const isHere = ({ id }: FileName): boolean => files.some((file) => file.id === id);
+  const gone = before.filter((file) => !isHere(file)).map(({ id }) => id);
+  noteNotKept(key, [
+    ...notKeptOf(key).filter((file) => !isHere(file) && !gone.includes(file.id)),
+    ...files.map(({ id, name }) => ({ id, name })),
+  ]);
+  void changeKeptFiles(key, ({ id }) => !gone.includes(id), files).then((isKept) => {
+    if (isKept) noteNotKept(key, notKeptOf(key).filter((file) => !isHere(file)));
+    if (gone.length > 0) tellWindows(FILES_PREFIX + key);
   });
 }
 
 /** Says once which files of a draft are not among those that were kept. */
-function missingOf(key: string, kept: readonly DraftFile[]): string | undefined {
+function missingOf(key: string, kept: readonly DraftFile[], own: readonly string[] | undefined): string | undefined {
   const there = [...kept, ...allFiles(draftOf(key))];
-  const noted = JSON.parse(safeGetLocalStorage(FILES_PREFIX + key) ?? '[]') as readonly Pick<DraftFile, 'id' | 'name'>[];
-  const missing = noted.filter(({ id }) => !there.some((file) => file.id === id)).map(({ name }) => `"${name}"`);
-  if (noted.length > 0) keep(FILES_PREFIX + key, '');
+  const noted = notKeptOf(key);
+  const mine = noted.filter(({ id }) => !own || own.includes(id));
+  const missing = mine.filter(({ id }) => !there.some((file) => file.id === id)).map(({ name }) => `"${name}"`);
+  if (mine.length > 0) noteNotKept(key, noted.filter((file) => !mine.includes(file)));
   return missing.length > 0 ? `${missing.join(', ')} could not be kept. Attach ${missing.length === 1 ? 'it' : 'them'} again.` : undefined;
 }
 
@@ -175,11 +204,14 @@ function change(key: string, next: (now: Draft) => Draft): void {
   const before = draftOf(key);
   const draft = next(before);
   const text = allText(draft);
-  if (text !== allText(before)) keep(TEXT_PREFIX + key, text);
-  if (draft.edited !== before.edited) keep(EDITED_PREFIX + key, Object.keys(draft.edited).length > 0 ? JSON.stringify(draft.edited) : '');
+  const was = allText(before);
+  if (text !== was) keepText(TEXT_PREFIX + key, text, was);
+  if (draft.edited !== before.edited) keepFields(EDITED_PREFIX + key, draft.edited, before.edited);
   const files = allFiles(draft);
   const kept = allFiles(before);
-  if (!areSame(files, kept)) keepFiles(key, files);
+  if (!areSame(files, kept)) keepFiles(key, files, kept);
+  if (text !== was || !areSame(files, kept)) noteOwn(key, draft);
+  if (!isWrittenHere(key)) setOwnCopy(SERVICE_PREFIX + key, '');
   // With another text in the box, the same words typed later are a message of their own
   if (draft.sending.length === 0 && !draft.text.startsWith(unanswered.get(key)?.text ?? '')) forgetUnanswered(key);
   put(key, draft);
@@ -272,17 +304,20 @@ export function endSending(sending: Sending, done: 'message' | 'command' | undef
 
 function unansweredIn(sessionId: string): Unanswered | undefined {
   if (!unanswered.has(sessionId)) {
-    const kept = safeGetLocalStorage(SENT_PREFIX + sessionId);
+    const kept = keptText(SENT_PREFIX + sessionId);
     unanswered.set(sessionId, kept === null ? undefined : (JSON.parse(kept) as Unanswered));
   }
   return unanswered.get(sessionId);
 }
 
-/** The service has answered a message, or refused it. */
-export function forgetUnanswered(sessionId: string): void {
-  if (unanswered.get(sessionId)) safeRemoveLocalStorage(SENT_PREFIX + sessionId);
-  unanswered.set(sessionId, undefined);
+function noteUnanswered(sessionId: string, sent: Unanswered | undefined): void {
+  const before = unanswered.get(sessionId);
+  unanswered.set(sessionId, sent);
+  if (sent ?? before) keepText(SENT_PREFIX + sessionId, sent ? JSON.stringify(sent) : '', before ? JSON.stringify(before) : '');
 }
+
+/** The service has answered a message, or refused it. */
+export const forgetUnanswered = (sessionId: string): void => noteUnanswered(sessionId, undefined);
 
 /**
  * The key to send a message with. The same message has the key of its first try for as long as that got no answer,
@@ -302,14 +337,20 @@ export function keyOfSending(sessionId: string, content: string, { text, files }
     after: there ? there.messages.at(-1)?.id : null,
     queued: [...there?.queued.map(({ id }) => id) ?? [], ...notShown],
   };
-  unanswered.set(sessionId, sent);
-  safeSetLocalStorage(SENT_PREFIX + sessionId, JSON.stringify(sent));
+  noteUnanswered(sessionId, sent);
   return sent.key;
+}
+
+/** The message is in the conversation, so it doesn't stay in the box of another window that shows it too. */
+function noteArrived(sessionId: string): void {
+  const sent = unansweredIn(sessionId);
+  if (sent) tellWindows(TEXT_PREFIX + sessionId, sent);
+  forgetUnanswered(sessionId);
 }
 
 /** The service has this message. */
 export function noteAnswered(sessionId: string, messageId: string | undefined): void {
-  forgetUnanswered(sessionId);
+  noteArrived(sessionId);
   if (messageId !== undefined) notShownIn.set(sessionId, [...notShownIn.get(sessionId) ?? [], messageId]);
 }
 
@@ -326,15 +367,47 @@ export function dropArrived(sessionId: string, { messages, queued }: Conversatio
   const written = writtenIn(sent);
   const isIt = (message: Conversation['queued'][number]): boolean => writtenIn(message) === written && !sent.queued.includes(message.id);
   if (!messages.slice(from).some((message) => message.role === 'user' && isIt(message)) && !queued.some(isIt)) return;
-  forgetUnanswered(sessionId);
+  noteArrived(sessionId);
+  takeOut(sessionId, sent);
+}
+
+function takeOut(sessionId: string, sent: Pick<Unanswered, 'text' | 'files'>): void {
   void (loads.get(sessionId) ?? Promise.resolve()).then(() => change(sessionId, ({ text, files, ...rest }) => ({
     ...rest,
-    text: text.startsWith(sent.text) ? text.slice(sent.text.length).trimStart() : text,
+    text: sent.text !== '' && text.startsWith(sent.text) ? text.slice(sent.text.length).trimStart() : text,
     files: files.filter(({ id }) => !sent.files.includes(id)),
   })));
 }
 
-alsoForget((sessionId) => {
+/** Whether what was sent in another window is all that stands in the box here, or the beginning of it. */
+const beginsWith = (text: string, sent: string): boolean => sent !== '' && (text === sent || text.startsWith(`${sent}\n`));
+
+hearWindows(TEXT_PREFIX, (name, arrived) => {
+  const key = name.slice(TEXT_PREFIX.length);
+  if (!drafts.has(key) && !ownFilesOf(key)) return;
+  const mine = draftOf(key);
+  if (mine.sending.length > 0) return;
+  const { text, files } = arrived as Unanswered;
+  takeOut(key, { text: beginsWith(mine.text, text) ? text : '', files });
+});
+
+// Another window has taken files away. Those that belong to what is written here stay.
+hearWindows(FILES_PREFIX, (name) => {
+  const key = name.slice(FILES_PREFIX.length);
+  const files = allFiles(drafts.get(key) ?? NOTHING);
+  if (files.length > 0 && ownFilesOf(key) && !key.startsWith(BEFORE_SESSION)) void changeKeptFiles(key, () => true, files);
+});
+
+hearWindows(EDITED_PREFIX, (name, done) => {
+  const key = name.slice(EDITED_PREFIX.length);
+  if (!drafts.has(key) && ownCopy(name) === null) return;
+  const [messageId, text] = done as readonly [string, string];
+  const { [messageId]: one, ...others } = draftOf(key).edited;
+  if (one?.text === text) change(key, (now) => ({ ...now, edited: others }));
+});
+
+alsoForget((sessionId, serviceId) => {
+  if (sessionId === undefined && serviceId !== undefined) return;
   if (sessionId === undefined) {
     loads.clear();
     unanswered.clear();
@@ -348,19 +421,21 @@ alsoForget((sessionId) => {
 
 /** Notes the service whose session something was written in. */
 function noteService(sessionId: string, service: string | undefined): void {
-  if (serviceOf(sessionId) === service) return;
-  if (service === undefined) safeRemoveLocalStorage(SERVICE_PREFIX + sessionId);
-  else safeSetLocalStorage(SERVICE_PREFIX + sessionId, service);
+  const key = SERVICE_PREFIX + sessionId;
+  if (isWrittenHere(sessionId) && ownCopy(key) !== service) setOwnCopy(key, service ?? '');
+  if (sharedServiceOf(sessionId) === service) return;
+  if (service === undefined) safeRemoveLocalStorage(key);
+  else safeSetLocalStorage(key, service);
 }
 
 /** For the sessions that were deleted while this page was not there to hear of it. */
 export async function forgetDeletedDrafts(client: Pick<GoodVibesClient, 'call' | 'getState'>, hasOthers: boolean): Promise<void> {
   const withFile = (await withFiles('readonly', (store) => store.getAllKeys()) ?? []).map(String);
-  const kept = new Set([TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, FILES_PREFIX].flatMap(storedIn).concat(withFile).filter((key) => !key.startsWith(BEFORE_SESSION)));
-  for (const sessionId of storedIn(SERVICE_PREFIX)) if (!kept.has(sessionId)) noteService(sessionId, undefined);
+  const kept = new Set([TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, FILES_PREFIX].flatMap(keptIn).concat(withFile).filter((key) => !key.startsWith(BEFORE_SESSION)));
+  for (const sessionId of keptIn(SERVICE_PREFIX)) if (!kept.has(sessionId)) forgetText(SERVICE_PREFIX + sessionId);
   try {
-    const all = [...kept].map((sessionId) => ({ sessionId, service: serviceOf(sessionId) }));
-    for (const { sessionId } of await keptOfDeleted(client, all, hasOthers)) forgetDraft(sessionId);
+    const all = [...kept].flatMap((sessionId) => [serviceOf(sessionId), sharedServiceOf(sessionId)].map((service) => ({ sessionId, service })));
+    for (const { sessionId } of await keptOfDeleted(client, all, hasOthers)) forgetDeletedDraft(client, sessionId, hasOthers);
   } catch {
     // An older service can't say.
   }
@@ -459,6 +534,7 @@ export function useDraft(sessionId: string | undefined, hostId: string, client: 
       endEdited: (messageId: string, sent?: string): void => {
         const { [messageId]: one, ...others } = draftOf(key).edited;
         if (one && (sent === undefined || one.text === sent)) write((now) => ({ ...now, edited: others }));
+        if (sent !== undefined) tellWindows(EDITED_PREFIX + key, [messageId, sent]);
       },
     };
   }, [key, sessionId, service]);

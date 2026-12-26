@@ -49,11 +49,9 @@ import {
   tryDecodeMcpRoutingHeaderValue,
   validateMcpSessionId,
 } from './mcp/protocol.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { CALL_TOO_LARGE, MAX_RPC_CALL_BYTES, unrefTimer } from '@goodvibes/contracts';
 
-export const DEFAULT_MAX_MCP_LINE_CHARS = 16 * 1024 * 1024;
-export const MAX_HTTP_MCP_BODY_BYTES = 1024 * 1024;
-export const MAX_HTTP_MCP_BATCH_SIZE = 64;
+const MAX_HTTP_MCP_BATCH_SIZE = 64;
 
 const idText = (id: unknown): string => (isLongNumber(id) ? id.rawJSON : String(id));
 
@@ -674,7 +672,7 @@ export class McpStdioServer {
 
   constructor(private readonly options: McpStdioServerOptions) {
     this.core = new OperatorMcpServer(options);
-    this.maxLineChars = options.maxLineChars ?? DEFAULT_MAX_MCP_LINE_CHARS;
+    this.maxLineChars = options.maxLineChars ?? MAX_RPC_CALL_BYTES;
   }
 
   async handleLine(rawLine: string): Promise<void> {
@@ -683,7 +681,7 @@ export class McpStdioServer {
         JSON.stringify({
           jsonrpc: '2.0',
           id: null,
-          error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: `Line exceeds ${this.maxLineChars} character limit` },
+          error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: CALL_TOO_LARGE },
         }),
       );
       return;
@@ -714,7 +712,7 @@ export async function serveOperatorMcp(
   options: McpStdioServerOptions,
 ): Promise<void> {
   const server = new McpStdioServer(options);
-  const maxChars = options.maxLineChars ?? DEFAULT_MAX_MCP_LINE_CHARS;
+  const maxChars = options.maxLineChars ?? MAX_RPC_CALL_BYTES;
   const reader = input.getReader();
   const decoder = new TextDecoder();
   let buf = '';
@@ -760,7 +758,7 @@ export async function serveOperatorMcp(
               JSON.stringify({
                 jsonrpc: '2.0',
                 id: null,
-                error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: `Line exceeds ${maxChars} character limit` },
+                error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: CALL_TOO_LARGE },
               }),
             );
             buf = '';
@@ -837,6 +835,8 @@ interface HttpMcpSession {
   readonly isLegacy: boolean;
   protocolVersion: McpProtocolVersion;
   lastActiveAt: number;
+  /** Messages it is being answered right now. */
+  running: number;
   pinnedWorkspaceRoot?: string | undefined;
   pinnedProjectId?: string | undefined;
   readonly streams: Set<SseStreamHandle>;
@@ -951,7 +951,7 @@ export interface UniversalHttpMcpHandler {
  */
 export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions): UniversalHttpMcpHandler {
   const core = new OperatorMcpServer(options);
-  const maxBodyBytes = options.maxBodyBytes ?? MAX_HTTP_MCP_BODY_BYTES;
+  const maxBodyBytes = options.maxBodyBytes ?? MAX_RPC_CALL_BYTES;
   const maxBatchSize = options.maxBatchSize ?? MAX_HTTP_MCP_BATCH_SIZE;
   const maxSessions = options.maxSessions ?? 256;
   const maxStreams = options.maxStreams ?? 256;
@@ -974,12 +974,29 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     return `mcp-stateless:${ownerHash}`;
   };
 
+  /** A session with a running call or an open stream is in use, however quiet it is. */
+  const isExpired = (session: HttpMcpSession): boolean =>
+    session.running === 0 && session.streams.size === 0 && nowFn() - session.lastActiveAt > sessionTtlMs;
+
+  const answer = async (
+    session: HttpMcpSession | undefined,
+    message: unknown,
+    ctx: McpRequestContext,
+  ): Promise<JsonRpcResponse | undefined> => {
+    if (!session) return core.handleMessage(message, ctx);
+    session.running += 1;
+    try {
+      return await core.handleMessage(message, ctx);
+    } finally {
+      session.running -= 1;
+      session.lastActiveAt = nowFn();
+    }
+  };
+
   const evictExpiredSessions = (): void => {
-    const now = nowFn();
     for (const [id, session] of sessions.entries()) {
-      if (now - session.lastActiveAt > sessionTtlMs) {
+      if (isExpired(session)) {
         core.abortSession(id);
-        for (const s of [...session.streams]) s.close();
         sessions.delete(id);
       }
     }
@@ -993,9 +1010,8 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     if (!sid) return undefined;
     const session = sessions.get(sid);
     if (!session) return undefined;
-    if (nowFn() - session.lastActiveAt > sessionTtlMs) {
+    if (isExpired(session)) {
       core.abortSession(sid);
-      for (const s of [...session.streams]) s.close();
       sessions.delete(sid);
       return undefined;
     }
@@ -1014,6 +1030,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       isLegacy,
       protocolVersion,
       lastActiveAt: nowFn(),
+      running: 0,
       streams: new Set(),
       replayByPrefix: new Map(),
       nextEventSeq: 1,
@@ -1107,6 +1124,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         if (keepaliveTimer) clearInterval(keepaliveTimer);
         reqSignal?.removeEventListener('abort', onReqAbort);
         session.streams.delete(handle);
+        session.lastActiveAt = nowFn();
         allStreams.delete(handle);
         if (session.isLegacy) {
           core.abortSession(session.id);
@@ -1143,7 +1161,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
           if (closed) return;
           keepaliveTimer = setInterval(() => {
             evictExpiredSessions();
-            if (closed || !sessions.has(session.id) || nowFn() - session.lastActiveAt > sessionTtlMs) {
+            if (closed || !sessions.has(session.id)) {
               handle.close();
               return;
             }
@@ -1259,7 +1277,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       session.lastActiveAt = nowFn();
       const bodyResult = await readBoundedRequestBody(req, maxBodyBytes);
       if (bodyResult.status === 'aborted') return new Response('Client Closed Request', { status: 499 });
-      if (bodyResult.status === 'too-large') return new Response('Payload Too Large', { status: 413 });
+      if (bodyResult.status === 'too-large') return new Response(CALL_TOO_LARGE, { status: 413 });
       if (bodyResult.status === 'error') {
         return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Failed to read request body' } }, { status: 400 });
       }
@@ -1296,7 +1314,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
           },
           recheckAuth: recheckRequestAuthorization,
           resolveHttpWorkspaceRoot: options.resolveHttpWorkspaceRoot,
-          handleMessage: (item, ctx) => core.handleMessage(item, ctx),
+          handleMessage: (item, ctx) => answer(liveSession, item, ctx),
           sessionMissingResponse: () => new Response('Unknown session', { status: 404 }),
         });
         if (batchResult.status === 'response') return batchResult.response;
@@ -1310,7 +1328,8 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       if (wsOutcome.action === 'reject') {
         return buildWorkspaceRejectionResponse(extractJsonRpcId(parsed), wsOutcome.code, wsOutcome.message, wsOutcome.httpStatus);
       }
-      const reply = await core.handleMessage(
+      const reply = await answer(
+        liveSession,
         parsed,
         withResolvedWorkspaceContext({ sessionId: liveSession.id, signal: req.signal }, wsOutcome),
       );
@@ -1447,7 +1466,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
       return new Response('Client Closed Request', { status: 499 });
     }
     if (bodyResult.status === 'too-large') {
-      return new Response('Payload Too Large', { status: 413 });
+      return new Response(CALL_TOO_LARGE, { status: 413 });
     }
     if (bodyResult.status === 'error') {
       return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Failed to read request body' } }, { status: 400 });
@@ -1539,7 +1558,7 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
         touchSession: () => { if (session) session.lastActiveAt = nowFn(); },
         recheckAuth: recheckRequestAuthorization,
         resolveHttpWorkspaceRoot: options.resolveHttpWorkspaceRoot,
-        handleMessage: (item, ctx) => core.handleMessage(item, ctx),
+        handleMessage: (item, ctx) => answer(session, item, ctx),
         sessionMissingResponse: () => new Response('Session Not Found', { status: 404 }),
         includeSessionIdOnReject: true,
       });
@@ -1571,7 +1590,8 @@ export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions):
     }
 
     const effectiveSessionId = session?.id ?? resolveStatelessSessionId(ownerKey);
-    const reply = await core.handleMessage(
+    const reply = await answer(
+      session,
       parsed,
       withResolvedWorkspaceContext(
         {

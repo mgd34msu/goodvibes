@@ -59,6 +59,12 @@ function isWritten(file: string, text: string): boolean {
   }
 }
 
+/** Puts the rules for one command into a file where no command can write. Nothing when that isn't possible. */
+export function rulesInFile(homeDir: string, rules: string): string | undefined {
+  const file = nextFile(homeDir, RULES);
+  return file !== undefined && isWritten(file, rules) ? file : undefined;
+}
+
 /**
  * Makes these folders, and gives back the ones that it couldn't make. What is to be made is noted before, so that the empty ones
  * don't stay for ever, whenever GoodVibes or the computer stops. Without a note none is made.
@@ -108,8 +114,8 @@ export function startSeatbelt(homeDir: string, { rules, missingAbove }: Seatbelt
   const missing = missingAbove.filter((folder) => !pathEntryLstat(folder)).sort((a, b) => a.length - b.length);
   const closed = missing.length > 0 ? makeFolders(homeDir, missing) : [];
   const all = [rules, ...closed.map((folder) => `(deny file-write* (subpath "${escapeSbplString(folder)}"))`), ...denyInAnySpelling(closed)].join('\n');
-  const file = nextFile(homeDir, RULES);
-  if (file === undefined || !isWritten(file, all)) return { args: ['-p', all], end: () => {} };
+  const file = rulesInFile(homeDir, all);
+  if (file === undefined) return { args: ['-p', all], end: () => {} };
   return {
     args: ['-f', file],
     end: () => {

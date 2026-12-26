@@ -1,3 +1,5 @@
+import { AsyncResource } from 'node:async_hooks';
+
 /** Gives the place back. Only the first call counts. */
 export type LeavePlace = () => void;
 
@@ -38,7 +40,8 @@ export class RunPlaces {
 
   /** `begin` is called once there is a place for it, at once if there is one now. The answer takes it out of the line again. */
   enter(begin: (leave: LeavePlace) => void, group?: RunGroup): () => void {
-    const run: WaitingRun = { begin, group };
+    // Whoever ends the run before it, it begins on behalf of the one that asked for it.
+    const run: WaitingRun = { begin: AsyncResource.bind(begin), group };
     this.line.add(run);
     this.serve();
     return () => { this.line.delete(run); };

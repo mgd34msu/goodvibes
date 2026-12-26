@@ -1,3 +1,4 @@
+import { remembered } from './remembered.ts';
 import {
   COMPOUND_CONTINUATION_KEYWORDS,
   isEnvAssignmentToken,
@@ -88,10 +89,18 @@ export const MAX_SHELL_AST_NODES = 2_048;
 
 type ListItem = ListNode['items'][number];
 
-export function parseCommandASTBounded(
-  input: string,
-  options?: { readonly maxDepth?: number | undefined; readonly maxNodes?: number | undefined; readonly readsWhatRuns?: boolean | undefined },
-): ParseShellResult | ParseShellFailure {
+interface ParseOptions {
+  readonly maxDepth?: number | undefined;
+  readonly maxNodes?: number | undefined;
+  readonly readsWhatRuns?: boolean | undefined;
+}
+
+export function parseCommandASTBounded(input: string, options?: ParseOptions): ParseShellResult | ParseShellFailure {
+  const question = `tree ${options?.maxDepth ?? ''} ${options?.maxNodes ?? ''} ${options?.readsWhatRuns === true}`;
+  return remembered(question, input, () => parse(input, options));
+}
+
+function parse(input: string, options: ParseOptions | undefined): ParseShellResult | ParseShellFailure {
   const maxDepth = Math.max(4, options?.maxDepth ?? MAX_SHELL_AST_DEPTH);
   const maxNodes = Math.max(32, options?.maxNodes ?? MAX_SHELL_AST_NODES);
   const { tokens: allTokens, truncated, readable, text } = tokenizeShell(input, maxNodes * 4);

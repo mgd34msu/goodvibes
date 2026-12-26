@@ -2,8 +2,19 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRightLeft, Download, Square } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { fileSizeText, type SessionRecord } from '@goodvibes/contracts';
-import { saveChatFile, takeInChatFile, useChatFile, type ChatFileNow } from '../lib/chat-files.ts';
+import {
+  HANDOVER_WORDS as WORDS,
+  howFarMoved,
+  howFarOfFile,
+  keepChatHere,
+  moveChat,
+  MOVES_SETTING,
+  type ChatFileNow,
+  type MoveNow,
+  type MovesNow,
+} from '@goodvibes/client-runtime/chat-handover';
+import type { SessionRecord } from '@goodvibes/contracts';
+import { saveChatFile, takeInChatFile, useChatFile } from '../lib/chat-files.ts';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -18,46 +29,18 @@ interface LinkedComputer {
   readonly enabled: boolean;
 }
 
-/** How far a move is, as the service says it. */
-interface MoveNow {
-  readonly to: string;
-  /** The work in the chat has to be finished first. */
-  readonly isWaiting?: boolean;
-  readonly sentBytes?: number;
-  readonly totalBytes?: number;
-  /** All of it has gone, and the other computer is taking it in. */
-  readonly isTakenIn?: boolean;
-  readonly isLost?: boolean;
-}
-
 /** Stands for a computer that is not linked. */
 const BY_ADDRESS = '';
 const READ_EVERY_MS = 2_000;
-const STAYS = 'The chat stays here.';
 
 const SMALL = { fontSize: 12 } as const;
 
-const share = (sentBytes: number, totalBytes: number): string =>
-  `${Math.floor((Math.min(sentBytes, totalBytes) / Math.max(1, totalBytes)) * 100)}% of ${fileSizeText(totalBytes)}`;
-
-function howFar({ to, isWaiting, isTakenIn, isLost, sentBytes, totalBytes }: MoveNow): string {
-  if (isWaiting) return `It moves to ${to} as soon as nothing runs in it.`;
-  if (isTakenIn) return `All of it has gone to ${to}, which is taking it in now.`;
-  const sent = sentBytes !== undefined && totalBytes !== undefined ? `: ${share(sentBytes, totalBytes)}` : '';
-  return `It is on its way to ${to}${sent}.${isLost ? ' There is no connection right now. It goes on by itself when there is one again.' : ''}`;
-}
-
 /** How much of a file is there, with what stops it. */
-function FileLine({ file: { name = '', doneBytes, totalBytes, stop }, does, before }: {
-  readonly file: ChatFileNow;
-  readonly does: string;
-  /** Shown as long as nothing is known of the file. */
-  readonly before?: string;
-}) {
+function FileLine({ file, does }: { readonly file: ChatFileNow; readonly does: 'Saving' | 'Taking in' }) {
   return (
     <div className="gv-row-wrap" role="status" style={{ ...SMALL, overflowWrap: 'anywhere' }}>
-      <span>{totalBytes === undefined ? before : `${does} ${name}: ${share(doneBytes, totalBytes)}`}</span>
-      <button type="button" className="gv-icon-btn" aria-label={`Stop ${does.toLowerCase()} ${name || 'the chat'}`} title="Stop" onClick={stop}>
+      <span>{howFarOfFile(file, does)}</span>
+      <button type="button" className="gv-icon-btn" aria-label={`Stop ${does.toLowerCase()} ${file.name || 'the chat'}`} title="Stop" onClick={file.stop}>
         <Square size={11} />
       </button>
     </div>
@@ -96,8 +79,8 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
   const loadLinks = (why?: WhyRead): Promise<void> => read<{ readonly links: readonly LinkedComputer[] }>(
     'links', 'peers.listLinks', {}, (answer) => setLinks(answer.links.filter(({ enabled }) => enabled)), why,
   );
-  const loadMove = (): Promise<void> => read<{ readonly value: Readonly<Record<string, MoveNow>> | null }>(
-    'move', 'settings.get', { key: 'handoff.waiting' }, ({ value }) => setMoveNow(value?.[sessionId]),
+  const loadMove = (): Promise<void> => read<{ readonly value: MovesNow | null }>(
+    'move', 'settings.get', { key: MOVES_SETTING }, ({ value }) => setMoveNow(value?.[sessionId]),
   );
   useEffect(() => {
     if (isConnected) void loadLinks();
@@ -118,17 +101,9 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
     wasKept.current = false;
     const isMoved = await act(async () => {
       try {
-        const { waiting, warnings = [] } = await call('session.handoff', {
-          sessionId,
-          ...(chosen ? { peerId: chosen.id } : { targetUrl: address.trim() }),
-          ...(token.trim() ? { targetBearerToken: token.trim() } : {}),
-          includeDiff: withFiles,
-          includeGit: withFiles,
-          version: 2,
-        }, { isShown: true }) as { readonly waiting?: boolean; readonly warnings?: readonly string[] };
-        return waiting ? 'The chat moves as soon as nothing runs in it.' : ['The chat moved.', ...warnings].join(' ');
+        return (await moveChat(call, { sessionId, to: chosen ? { linkId: chosen.id } : { address }, token, withChanges: withFiles })).said;
       } catch (err) {
-        if (wasKept.current) return STAYS;
+        if (wasKept.current) return WORDS.stays;
         throw err;
       }
     });
@@ -137,74 +112,72 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
   };
   const stay = async (): Promise<void> => {
     wasKept.current = true;
-    await run(() => call('session.handoff', { sessionId, stay: true }), (answer) => {
-      const { ok } = answer as { readonly ok: boolean };
-      wasKept.current = ok;
-      if (!ok) onNotify('It is there already.', 'info');
-      else if (!isBusy) onNotify(STAYS, 'success');
+    const isAnswered = await run(() => keepChatHere(call, sessionId), (isKept) => {
+      wasKept.current = isKept;
+      if (!isKept) onNotify(WORDS.isThere, 'info');
+      else if (!isBusy) onNotify(WORDS.stays, 'success');
     });
+    if (!isAnswered) wasKept.current = false;
     void loadMove();
   };
 
   return (
     <div className="gv-dest-stack" data-testid="chat-move">
       <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
-        <strong className="gv-row"><ArrowRightLeft size={13} /> Move this chat to another computer</strong>
-        <div className="gv-muted" style={SMALL}>GoodVibes has to run there. The chat goes on there, and here it can only be read.</div>
+        <strong className="gv-row"><ArrowRightLeft size={13} /> {WORDS.move}</strong>
+        <div className="gv-muted" style={SMALL}>{WORDS.aboutMoving}</div>
         {!readings['links']?.isOff && <ReadingLine reading={readings['links']} what="Your linked computers" onLoad={() => void loadLinks({ isByPerson: true })} />}
         {(readings['links']?.isOff || isRead(readings['links'])) && links.length === 0 && (
           <div className="gv-muted" style={SMALL}>No computer is linked. You can link one in Places, under Machines, Linked Computers, or give its address here.</div>
         )}
         {links.length > 0 && (
-          <Field label="Where to">
+          <Field label={WORDS.to}>
             <select className="gv-select" value={chosen?.id ?? BY_ADDRESS} onChange={(event) => setLinkId(event.target.value)}>
               {links.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
-              <option value={BY_ADDRESS}>A computer that isn&apos;t linked</option>
+              <option value={BY_ADDRESS}>{WORDS.notLinked}</option>
             </select>
           </Field>
         )}
         {!chosen && (
-          <Field label="Its address">
-            <input {...AS_TYPED} className="gv-input" placeholder="https://laptop.example:4878" value={address} onChange={(event) => setAddress(event.target.value)} />
+          <Field label={WORDS.address}>
+            <input {...AS_TYPED} className="gv-input" placeholder={WORDS.example} value={address} onChange={(event) => setAddress(event.target.value)} />
           </Field>
         )}
-        <Field label="Token of that computer" help={chosen ? 'Only when none is stored here yet.' : undefined}>
+        <Field label={WORDS.token} help={chosen ? WORDS.aboutToken : undefined}>
           <SecretInput className="gv-input gv-mono" autoComplete="new-password" value={token} onText={setToken} />
         </Field>
         <label className="gv-check-label">
           <input type="checkbox" checked={withFiles} onChange={(event) => setWithFiles(event.target.checked)} />
-          With its branch and the changed files
+          {WORDS.withChanges}
         </label>
         <span>
           <button type="button" className="gv-btn gv-btn-accent" disabled={!isConnected || !isReady || isOnTheWay || status === 'closed'} onClick={() => void move()}>
-            <ArrowRightLeft size={12} /> {isBusy ? 'Moving…' : 'Move it'}
+            <ArrowRightLeft size={12} /> {isBusy ? 'Moving…' : WORDS.moveIt}
           </button>
         </span>
         {moveNow !== undefined && (
           <div className="gv-row-wrap" role="status" style={SMALL}>
-            <span>{howFar(moveNow)}</span>
-            <button type="button" className="gv-btn" disabled={!isConnected} onClick={() => void stay()}>Keep it here</button>
+            <span>{howFarMoved(moveNow)}</span>
+            <button type="button" className="gv-btn" disabled={!isConnected} onClick={() => void stay()}>{WORDS.keep}</button>
           </div>
         )}
       </div>
       <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
-        <strong className="gv-row"><Download size={13} /> Save this chat as a file</strong>
-        <div className="gv-muted" style={SMALL}>
-          All of it, with its agents and attached files, to keep it or to take it in again, here or on another computer. Your home folder, user name and profile are left out of what was written. Passwords in the chat stay readable in the file.
-        </div>
+        <strong className="gv-row"><Download size={13} /> {WORDS.save}</strong>
+        <div className="gv-muted" style={SMALL}>{WORDS.aboutSaving}</div>
         <label className="gv-check-label">
           <input type="checkbox" checked={savesFiles} onChange={(event) => setSavesFiles(event.target.checked)} />
-          With the files and the Git history of its folders
+          {WORDS.withHistory}
         </label>
         <span>
           <button type="button" className="gv-btn" disabled={!isConnected || !client || saved?.stop !== undefined} onClick={() => { if (client) void saveChatFile(client, sessionId, savesFiles, onNotify); }}>
-            <Download size={12} /> {saved?.stop ? 'Saving…' : 'Save it'}
+            <Download size={12} /> {saved?.stop ? 'Saving…' : WORDS.saveIt}
           </button>
         </span>
-        {saved?.stop && <FileLine file={saved} does="Saving" before="The chat is put together." />}
+        {saved?.stop && <FileLine file={saved} does="Saving" />}
         {saved && !saved.stop && (
           <div style={SMALL}>
-            Not in the file:
+            {WORDS.leftOut}
             <ul style={{ margin: 0, paddingLeft: 18, overflowWrap: 'anywhere' }}>
               {saved.leftOut.map((what) => <li key={what}>{what}</li>)}
             </ul>
@@ -212,8 +185,8 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
         )}
       </div>
       <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
-        <strong>Take in a chat from a file</strong>
-        <div className="gv-muted" style={SMALL}>For a chat that was saved here or on another computer, or exported as JSON.</div>
+        <strong>{WORDS.takeIn}</strong>
+        <div className="gv-muted" style={SMALL}>{WORDS.aboutTakingIn}</div>
         <input
           type="file"
           aria-label="File with the chat"

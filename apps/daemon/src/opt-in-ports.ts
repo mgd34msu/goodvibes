@@ -1,5 +1,4 @@
 import {
-  DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
   isLoopbackRelayHost,
   RELAY_CODE_HEADER,
   RELAY_VIA_HEADER,
@@ -16,7 +15,6 @@ import type * as ModSkills from '@goodvibes/mod-skills';
 import type * as ModWorkflows from '@goodvibes/mod-workflows';
 
 export {
-  DEFAULT_MAX_TUNNEL_MESSAGE_BYTES,
   RELAY_CODE_HEADER,
   RELAY_VIA_HEADER,
 };

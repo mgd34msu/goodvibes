@@ -46,6 +46,7 @@ export {
   normalizePanelRenderOutput,
   normalizePanelSlot,
   normalizePluginCommandName,
+  pluginIsEnding,
   sanitizePanelMarkdown,
   validatePluginChannelWebhookPath,
   validatePluginProviderRegistration,

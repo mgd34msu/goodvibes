@@ -10,7 +10,7 @@ import { shownContextUse } from './context-use.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
 import { filesFound } from './file-search.ts';
-import { isSearching, sessionsCount, shownSessions } from './found-chats.ts';
+import { hasHandoverRow, isSearching, sessionsCount, shownSessions } from './found-chats.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
 import {
@@ -617,6 +617,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       sessions: shownSessions(wm),
+      hasHandoverRow: hasHandoverRow(wm),
       count: sessionsCount(wm),
       isSearching: isSearching(wm),
       secretPrompts: s.client.getState().pendingSecretPrompts,

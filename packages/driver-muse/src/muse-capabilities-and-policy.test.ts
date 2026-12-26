@@ -359,15 +359,28 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
           send({ jsonrpc: '2.0', id, result: { turnId: 't_msp_1' } });
           send({ jsonrpc: '2.0', method: 'session/tokenUsage', params: { promptTokens: 80, usage: { inputTokens: 80, outputTokens: 20, cachedTokens: 10 } } });
           send({ jsonrpc: '2.0', method: 'item/started', params: { item: { itemId: 'u_skip', kind: 'userMessage' } } });
-          const toolItem = { itemId: 'tool_1', kind: 'toolCall', tool: 'shell', callId: 'call_1', args: '{"command":"ls","description":"List the files"}' };
-          send({ jsonrpc: '2.0', method: 'item/started', params: { item: { ...toolItem, status: 'inProgress' } } });
+          const command = { itemId: 'tool_1', kind: 'toolCall', tool: 'bash', args: '{"command":"ls","description":"List the files"}' };
+          const report = JSON.stringify({ chunk_id: 'exec-1-1', command: 'ls', exit_code: 0, output: '<persisted-output>\na.ts\n…', truncated: true });
+          send({ jsonrpc: '2.0', method: 'item/started', params: { item: { ...command, status: 'inProgress' } } });
           send({
             jsonrpc: '2.0',
             method: 'item/completed',
-            params: { item: { ...toolItem, status: 'completed', visibleOutput: 'a.ts', truncated: true, outputRef: { id: 'out_1', byteLen: 9, availability: 'available' } } },
+            params: { item: { ...command, status: 'completed', visibleOutput: report, outputRef: { id: 'out_1', byteLen: 9, availability: 'available' } } },
           });
-          send({ jsonrpc: '2.0', method: 'item/updated', params: { item: { itemId: 'am_1', kind: 'agentMessage', text: 'Hello' } } });
-          send({ jsonrpc: '2.0', method: 'item/updated', params: { item: { itemId: 'am_1', kind: 'agentMessage', text: 'Hello world' } } });
+          const edit = { itemId: 'tool_2', kind: 'toolCall', tool: 'edit_file', args: '{"path":"a.ts","find":"b","replace":"c"}' };
+          send({
+            jsonrpc: '2.0',
+            method: 'item/completed',
+            params: { item: { ...edit, status: 'completed', visibleOutput: 'edited 1 block', patchRef: { id: 'patch_1', byteLen: 90, availability: 'available' } } },
+          });
+          const message = { itemId: 'am_1', kind: 'agentMessage' };
+          send({ jsonrpc: '2.0', method: 'item/started', params: { item: { ...message, status: 'inProgress', text: '' } } });
+          send({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'am_1', field: 'text', delta: 'Hello wo…' } });
+          send({
+            jsonrpc: '2.0',
+            method: 'item/completed',
+            params: { item: { ...message, status: 'completed', text: 'Hello wo…', truncated: true, outputRef: { id: 'am_1', byteLen: 11, availability: 'available' } } },
+          });
           send({
             jsonrpc: '2.0',
             method: 'turn/completed',
@@ -378,8 +391,15 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
             },
           });
         } else if (method === 'item/readOutput') {
-          const isFirst = (msg['params'] as Record<string, unknown>)['offsetBytes'] === 0;
-          send({ jsonrpc: '2.0', id, result: { content: isFirst ? 'a.ts\n' : 'b.ts', encoding: 'utf8', byteLen: isFirst ? 5 : 4, eof: !isFirst } });
+          const { outputRef, offsetBytes } = msg['params'] as Record<string, unknown>;
+          if (outputRef === 'out_1') {
+            const part = offsetBytes === 0 ? 'a.ts\n' : 'b.ts';
+            send({ jsonrpc: '2.0', id, result: { content: btoa(part), encoding: 'base64', byteLen: part.length, eof: part === 'b.ts' } });
+          } else {
+            const patch = { files: [{ path: '/tmp/a.ts', hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-b', '+c'] }] }] };
+            const content = outputRef === 'patch_1' ? JSON.stringify(patch) : 'Hello world';
+            send({ jsonrpc: '2.0', id, result: { content, encoding: 'utf8', byteLen: content.length, eof: true } });
+          }
         }
       }),
     });
@@ -398,10 +418,11 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
       ),
     ).rejects.toThrow(/Muse quota limit reached.*429 usage limit exceeded/i);
     expect(sawNestedTokens).toBe(100);
+    // Muse sends the beginning of a long message or output; the rest is read before the turn ends.
     expect(sawAgentText).toBe('Hello world');
-    expect(sawTools).toEqual([['tool_1', 'shell', 'List the files']]);
-    // Muse sends the beginning of a long output; the rest is read before the turn ends.
-    expect(sawResults).toEqual([['tool_1', 'done', 'a.ts\nb.ts']]);
+    expect(sawTools).toEqual([['tool_1', 'bash', 'List the files'], ['tool_2', 'edit_file', 'edit_file a.ts']]);
+    expect(sawResults).toContainEqual(['tool_1', 'done', 'a.ts\nb.ts']);
+    expect(sawResults).toContainEqual(['tool_2', 'done', '@@ -1,1 +1,1 @@\n-b\n+c']);
     await realMspSess.stop();
 
     // probeMuseModels parses real MSP modelId/displayLabel, startSession sends initialize & reasoningEffort, stop() rejects in-flight turn even if stdout stays open
@@ -559,7 +580,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
           send({ jsonrpc: '2.0', id, result: {} });
         } else if (method === 'turn/start') {
           send({ jsonrpc: '2.0', id, result: { turnId: 't_r8' } });
-          send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { itemId: 'm_dec', kind: 'toolCall', tool: 'shell', args: '{"command":"rm x"}', status: 'rejected', failureReason: 'The user declined.' } } });
+          send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { itemId: 'm_dec', kind: 'toolCall', tool: 'bash', args: '{"command":"rm x"}', status: 'rejected', failureReason: 'The user declined.' } } });
           send({ jsonrpc: '2.0', method: 'turn/completed', params: { status: 'completed' } });
         }
         // Intentionally never reply to turn/steer or session/setModel to prove post-stop() rejects immediately!
@@ -807,7 +828,7 @@ describe('Muse Code Capabilities, Meta-Only Model Probe, Approval Choices & Poli
             send({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'r_1', field: 'summary.1', delta: 'Step 2' } });
             send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { itemId: 'r_1', kind: 'reasoning', revision: 2, summary: ['Step 1 think', 'Step 2'] } } });
             // A command emits tool call/result, but its item/delta MUST NOT leak into assistant prose
-            const command = { itemId: 'cmd_1', kind: 'toolCall', tool: 'shell', args: '{"command":"ls -la"}' };
+            const command = { itemId: 'cmd_1', kind: 'toolCall', tool: 'bash', args: '{"command":"ls -la"}' };
             send({ jsonrpc: '2.0', method: 'item/started', params: { item: { ...command, status: 'inProgress', revision: 1 } } });
             send({ jsonrpc: '2.0', method: 'item/delta', params: { itemId: 'cmd_1', field: 'output', delta: 'COMMAND_STDOUT_SECRET_LEAK' } });
             send({ jsonrpc: '2.0', method: 'item/completed', params: { item: { ...command, status: 'completed', visibleOutput: 'COMMAND_STDOUT_SECRET_LEAK', revision: 2 } } });

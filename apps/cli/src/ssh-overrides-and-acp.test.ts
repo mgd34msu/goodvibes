@@ -19,7 +19,7 @@ import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts'
 import {
   installSshToolOverrides,
   parseSshTarget,
-  PYTHON_SSH_TOOL_SHIM,
+  sshToolProgram,
   SshToolShimClient,
 } from './ssh-remote.ts';
 import { followEvent } from './test-live-state.ts';
@@ -160,7 +160,7 @@ describe('ssh overrides and acp', () => {
       {
         cwd: remoteDir,
         spawnImpl: () =>
-          spawnContainedProcess(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+          spawnContainedProcess(['python3', '-u', '-c', sshToolProgram()], {
             cwd: remoteDir,
             sandboxPolicy: 'host',
             stdin: 'pipe',

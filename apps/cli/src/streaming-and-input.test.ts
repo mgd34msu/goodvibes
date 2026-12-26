@@ -23,7 +23,7 @@ import {
 import {
   installSshToolOverrides,
   parseSshTarget,
-  PYTHON_SSH_TOOL_SHIM,
+  sshToolProgram,
   SshToolShimClient,
   type SshNotification,
 } from './ssh-remote.ts';
@@ -207,7 +207,7 @@ describe('P0 Critical Fixes', () => {
         cwd: remoteDir,
         onNotification: (n) => notifications.push(n),
         spawnImpl: () =>
-          spawnContainedProcess(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+          spawnContainedProcess(['python3', '-u', '-c', sshToolProgram()], {
             cwd: remoteDir,
             sandboxPolicy: 'host',
             stdin: 'pipe',

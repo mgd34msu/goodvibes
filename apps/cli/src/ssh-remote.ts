@@ -854,10 +854,13 @@ finally:
   os._exit(0)
 `.trim();
 
+/** The same for `python3 -c`: one argument can have 128 KB, and it doesn't fit into that as it is. */
+export function sshToolProgram(): string {
+  return `import base64, zlib; exec(zlib.decompress(base64.b64decode('${deflateSync(PYTHON_SSH_TOOL_SHIM).toString('base64')}')))`;
+}
+
 export function buildSshToolShimRemoteCommand(remoteCwd?: string): string {
-  // One argument can have 128 KB, which the program would soon not fit into as it is.
-  const packed = deflateSync(PYTHON_SSH_TOOL_SHIM).toString('base64');
-  const pyCmd = `python3 -u -c "import base64, zlib; exec(zlib.decompress(base64.b64decode('${packed}')))"`;
+  const pyCmd = `python3 -u -c "${sshToolProgram()}"`;
   if (remoteCwd) {
     return `cd -- ${posixSingleQuote(remoteCwd)} && ${pyCmd}`;
   }

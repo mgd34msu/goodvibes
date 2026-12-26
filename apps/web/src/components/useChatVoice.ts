@@ -336,15 +336,18 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     if (speakingActive) void bargeInSpeech();
     const { done, ...task } = beginRecording('dictation');
     let isLoaded = false;
-    let isAway = false;
+    let hasSaid = false;
     // Nothing is recorded until then, and whoever speaks already has to know that
-    const sayAway = (): void => {
-      if (isLoaded || isAway || task.stop.aborted || client?.getState().connection === 'connected') return;
-      isAway = true;
-      task.onNotice(`${NOT_REACHED}. The dictation begins as soon as it can.`, 'info');
+    const sayWaits = (ms: number): void => {
+      const isConnected = client?.getState().connection === 'connected';
+      if (isLoaded || hasSaid || task.stop.aborted || (isConnected && ms === 0)) return;
+      hasSaid = true;
+      task.onNotice(isConnected
+        ? 'The dictation is still loading and begins as soon as it can.'
+        : `${NOT_REACHED}. The dictation begins as soon as it can.`, 'info');
     };
-    const waiting = [0, 1_000].map((ms) => setTimeout(sayAway, ms));
-    task.stop.addEventListener('abort', () => { if (isAway && !isLoaded) task.onNotice('The dictation was not begun', 'info'); }, { once: true });
+    const waiting = [0, 1_000].map((ms) => setTimeout(sayWaits, ms, ms));
+    task.stop.addEventListener('abort', () => { if (hasSaid && !isLoaded) task.onNotice('The dictation was not begun', 'info'); }, { once: true });
     void loadDictation().then(async ({ dictate }) => {
       isLoaded = true;
       if (!task.stop.aborted) await dictate({ ...task, client });

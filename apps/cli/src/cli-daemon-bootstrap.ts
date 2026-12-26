@@ -1,12 +1,14 @@
 import { Database } from 'bun:sqlite';
 import { spawn as spawnChildProcess } from 'node:child_process';
+import { lookup } from 'node:dns/promises';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { GoodVibesClient, nameOfProgram } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
+  isThisComputer,
   PERMISSION_MODES,
   type AutonomyLevel,
   type PermissionMode,
@@ -50,6 +52,8 @@ export interface DiscoveryFile {
   readonly pid?: number | undefined;
   readonly host?: string | undefined;
   readonly port?: number | undefined;
+  /** The address it was started with, when that is one in the network. It is reached at `host` beside it. */
+  readonly listensAt?: string | undefined;
   readonly url?: string | undefined;
   readonly wsUrl: string;
   readonly token: string;
@@ -59,15 +63,26 @@ export interface DiscoveryFile {
 
 const MAX_HEALTH_BODY_BYTES = 64 * 1024;
 
-function normalizeLoopbackHost(rawHost: string): string | null {
-  let h = rawHost.trim().toLowerCase();
-  if (h.startsWith('[') && h.endsWith(']')) {
-    h = h.slice(1, -1);
-  }
-  if (h === '0.0.0.0') return '127.0.0.1';
-  if (h === '::') return '::1';
-  if (h === '127.0.0.1' || h === 'localhost' || h === '::1') return h;
-  return null;
+const bareHost = (host: string): string => host.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1');
+
+const isEveryAddress = (host: string): boolean => ['0.0.0.0', '::'].includes(bareHost(host));
+
+/** Where a service is reached that listens at this host: one that listens at every address, at 127.0.0.1 or ::1. */
+function plainHost(rawHost: string): string {
+  const host = bareHost(rawHost);
+  if (host === '0.0.0.0') return '127.0.0.1';
+  return host === '::' ? '::1' : host;
+}
+
+/**
+ * Whether what goes to this host stays on this computer, also when it is an address of it in the network. A service up to 4.4.0
+ * that was started with --hostname has only that one.
+ */
+async function isHere(host: string): Promise<boolean> {
+  if (isThisComputer(host)) return true;
+  const own = new Set(Object.values(networkInterfaces()).flatMap((all) => all?.map(({ address }) => address) ?? []));
+  const named = await lookup(host, { all: true }).catch(() => []);
+  return named.length > 0 && named.every(({ address }) => own.has(address) || isThisComputer(address));
 }
 
 function parseExplicitUrlPort(u: URL): number | null {
@@ -85,7 +100,7 @@ function isLoopbackHttpUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    return normalizeLoopbackHost(u.hostname) !== null;
+    return isThisComputer(plainHost(u.hostname));
   } catch {
     return false;
   }
@@ -183,15 +198,15 @@ export async function readLiveDiscovery(dataDir: string): Promise<DiscoveryFile 
     if (wsParsed.protocol !== 'ws:' && wsParsed.protocol !== 'wss:') return null;
     if (wsParsed.username || wsParsed.password || wsParsed.search || wsParsed.hash) return null;
     if (wsParsed.pathname !== '/ws' && wsParsed.pathname !== '/' && wsParsed.pathname !== '') return null;
-    const wsHost = normalizeLoopbackHost(wsParsed.hostname);
+    const wsHost = plainHost(wsParsed.hostname);
     const wsPort = parseExplicitUrlPort(wsParsed);
     if (!wsHost || wsPort === null) return null;
 
     if (parsed.host !== undefined) {
       if (typeof parsed.host !== 'string') return null;
-      const expectedHost = normalizeLoopbackHost(parsed.host);
-      if (!expectedHost || expectedHost !== wsHost) return null;
+      if (plainHost(parsed.host) !== wsHost) return null;
     }
+    if (parsed.listensAt !== undefined && typeof parsed.listensAt !== 'string') return null;
     if (parsed.port !== undefined) {
       if (typeof parsed.port !== 'number' || !Number.isInteger(parsed.port) || parsed.port < 1 || parsed.port > 65535) {
         return null;
@@ -207,11 +222,11 @@ export async function readLiveDiscovery(dataDir: string): Promise<DiscoveryFile 
       if (httpParsed.protocol !== expectedHttpProto) return null;
       if (httpParsed.username || httpParsed.password || httpParsed.search || httpParsed.hash) return null;
       if (httpParsed.pathname !== '' && httpParsed.pathname !== '/') return null;
-      const httpHost = normalizeLoopbackHost(httpParsed.hostname);
       const httpPort = parseExplicitUrlPort(httpParsed);
-      if (!httpHost || httpHost !== wsHost || httpPort !== wsPort) return null;
+      if (plainHost(httpParsed.hostname) !== wsHost || httpPort !== wsPort) return null;
       canonicalHttpOrigin = httpParsed.origin;
     }
+    if (!await isHere(wsHost)) return null;
 
     const healthUrl = `${canonicalHttpOrigin}/health`;
     const resp = await fetch(healthUrl, {
@@ -238,6 +253,7 @@ export async function readLiveDiscovery(dataDir: string): Promise<DiscoveryFile 
       pid: parsed.pid,
       ...(parsed.host !== undefined ? { host: parsed.host } : {}),
       ...(parsed.port !== undefined ? { port: parsed.port } : {}),
+      ...(parsed.listensAt !== undefined ? { listensAt: parsed.listensAt } : {}),
       url: parsed.url ?? canonicalHttpOrigin,
       wsUrl: parsed.wsUrl,
       token: parsed.token,
@@ -833,18 +849,19 @@ export async function handleDaemonOrWebCommand(input: {
   if (parsed.command === 'web' && !parsed.standalone && !isStartCheck() && !input.start) {
     const existing = await runningService(dataDir);
     if (existing?.url) {
-      const cleanWebUrl = existing.url.replace(/\/$/, '');
-      out(`GoodVibes runs already, at ${cleanWebUrl}\n`);
-      const asked = new URL(cleanWebUrl);
-      if (parsed.port) asked.port = String(parsed.port);
-      if (parsed.hostname && parsed.hostname !== 'localhost') asked.hostname = formatHostForUrl(parsed.hostname);
-      if (asked.origin !== new URL(cleanWebUrl).origin) {
+      const at = new URL(existing.url);
+      if (existing.listensAt !== undefined) at.hostname = formatHostForUrl(existing.listensAt);
+      out(`GoodVibes runs already, at ${at.origin}\n`);
+      const listensAt = existing.listensAt ?? existing.host ?? at.hostname;
+      const isElsewhere = parsed.hostname !== undefined && !isThisComputer(parsed.hostname)
+        && bareHost(parsed.hostname) !== bareHost(listensAt) && !isEveryAddress(listensAt);
+      if (isElsewhere || (parsed.port && parsed.port !== parseExplicitUrlPort(at))) {
         out('It keeps this address. To use the one you named, end GoodVibes first, then run this again.\n');
       }
-      out(`The web app: ${webUiUrl(cleanWebUrl)}\n`);
-      if (!isLoopbackHttpUrl(cleanWebUrl)) out(howToSignIn(dataDir));
+      out(`The web app: ${webUiUrl(existing.url)}\n`);
+      if (isEveryAddress(listensAt) || !isLoopbackHttpUrl(at.origin)) out(howToSignIn(dataDir));
       if (parsed.openBrowser) {
-        openCleanWebUrl(cleanWebUrl);
+        openCleanWebUrl(existing.url);
       }
       return 0;
     }
@@ -936,15 +953,16 @@ export async function handleDaemonOrWebCommand(input: {
       return 0;
     }
     const cleanRunningUrl = activeRunning.url.replace(/\/$/, '');
-    out(`GoodVibes runs at ${cleanRunningUrl}${parsed.hostname && parsed.hostname !== activeRunning.host ? ` (listens on ${parsed.hostname})` : ''}\n`);
+    const isAtEveryAddress = isEveryAddress(activeRunning.host);
+    out(`GoodVibes runs at ${cleanRunningUrl}${isAtEveryAddress ? ' and at the other addresses of this computer' : ''}\n`);
     if (resolvedWebDistDir) {
       // Never emit the raw owner bearer token on stdout (persisted to systemd/launchd logs)
       // or pass `?token=...` in browser launcher argv (`/proc/<pid>/cmdline`).
       // Local loopback browsers bootstrap an HttpOnly session automatically via POST /api/local-session.
-      out(`The web app: ${webUiUrl(cleanRunningUrl)}\n`);
-      if (parsed.command === 'web' && !isLoopbackHttpUrl(cleanRunningUrl)) out(howToSignIn(effectiveDataDir));
+      out(`The web app: ${webUiUrl(activeRunning.localUrl)}\n`);
+      if (parsed.command === 'web' && (isAtEveryAddress || !isLoopbackHttpUrl(cleanRunningUrl))) out(howToSignIn(effectiveDataDir));
       if (parsed.command === 'web' && parsed.openBrowser) {
-        openCleanWebUrl(cleanRunningUrl);
+        openCleanWebUrl(activeRunning.localUrl);
       }
     } else if (parsed.command === 'web') {
       out(

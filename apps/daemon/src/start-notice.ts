@@ -1,3 +1,5 @@
+import { needsLocalAddress } from './auth-principals.ts';
+
 /** What the service writes down as `copying`, for whoever waits for it. */
 export const KEEPS_COPY = 'Keeping a copy of your data before the update…';
 
@@ -26,27 +28,29 @@ setTimeout(look, 1000);
  * web pages, open ones and new ones, say what it is.
  */
 export class StartNotice {
-  private readonly server: ReturnType<typeof Bun.serve> | undefined;
+  private readonly servers: ReturnType<typeof Bun.serve>[] = [];
 
   constructor(host: string, port: number, public message: string) {
     if (port === 0) return;
-    try {
-      this.server = Bun.serve({
-        hostname: host,
-        port,
-        fetch: (request) => {
-          const headers = { 'cache-control': 'no-store', 'retry-after': '1' };
-          return request.headers.get('accept')?.includes('text/html')
-            ? new Response(page(this.message), { status: 503, headers: { ...headers, 'content-type': 'text/html; charset=utf-8' } })
-            : Response.json({ ok: false, code: 'STARTING', message: this.message }, { status: 503, headers });
-        },
-      });
-    } catch {
-      // Another program has the address. The start says so when it gets that far.
+    for (const hostname of needsLocalAddress(host) ? [host, '127.0.0.1'] : [host]) {
+      try {
+        this.servers.push(Bun.serve({
+          hostname,
+          port,
+          fetch: (request) => {
+            const headers = { 'cache-control': 'no-store', 'retry-after': '1' };
+            return request.headers.get('accept')?.includes('text/html')
+              ? new Response(page(this.message), { status: 503, headers: { ...headers, 'content-type': 'text/html; charset=utf-8' } })
+              : Response.json({ ok: false, code: 'STARTING', message: this.message }, { status: 503, headers });
+          },
+        }));
+      } catch {
+        // Another program has the address. The start says so when it gets that far.
+      }
     }
   }
 
   async stop(): Promise<void> {
-    await this.server?.stop(true);
+    await Promise.all(this.servers.map((server) => server.stop(true)));
   }
 }

@@ -178,6 +178,8 @@ export interface RunningDaemon {
   readonly port: number;
   readonly host: string;
   readonly url: string;
+  /** For the browser and the apps on this computer. The same as `url`, unless it listens at an address in the network. */
+  readonly localUrl: string;
   readonly wsUrl: string;
   readonly token: string;
   readonly dataDir: string;

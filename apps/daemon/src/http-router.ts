@@ -53,7 +53,7 @@ export interface DaemonHttpRouter {
     req: Request,
     httpCtx: HttpRequestContext,
   ) => Response | Promise<Response | undefined> | undefined;
-  readonly createBunServer: () => ReturnType<typeof Bun.serve<WsData>>;
+  readonly createBunServer: (hostname: string, port: number) => ReturnType<typeof Bun.serve<WsData>>;
 }
 
 function escapeHtml(raw: string): string {
@@ -129,8 +129,6 @@ function assetBeforeUpdate(webDistDir: string, rel: string): string | null {
 export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter {
   const {
     version: DAEMON_VERSION,
-    host,
-    requestedPort,
     options,
     sink,
     registry,
@@ -626,10 +624,10 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       .then((page) => page ?? new Response('Not Found', { status: 404 }));
   };
 
-  const createBunServer = (): ReturnType<typeof Bun.serve<WsData>> =>
+  const createBunServer = (hostname: string, port: number): ReturnType<typeof Bun.serve<WsData>> =>
     Bun.serve<WsData>({
-      hostname: host,
-      port: requestedPort,
+      hostname,
+      port,
       // Every route reads its body itself, piece by piece, and says why when it is too much (`http/shared.ts`).
       maxRequestBodySize: Number.MAX_SAFE_INTEGER,
       idleTimeout: IDLE_SECONDS,
@@ -640,7 +638,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const hasBody = req.headers.has('transfer-encoding') || Number(req.headers.get('content-length') ?? 0) > 0;
         if (!hasBody) srv.timeout(req, 0);
         const httpCtx: HttpRequestContext = {
-          boundPort: srv.port ?? requestedPort,
+          boundPort: srv.port ?? port,
           remoteAddress: reqIp?.address ?? '',
           remotePort: reqIp?.port,
           upgradeWs: (r, opts) => srv.upgrade(r, {

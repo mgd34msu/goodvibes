@@ -35,9 +35,10 @@ import {
   MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
   pageQuery,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestFromService,
   resolveSafeServiceDestination,
+  whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -156,6 +157,7 @@ export interface BitbucketForgeServiceOptions {
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
   readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly secretStore?: BitbucketSecretStorePort | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 /** Which Bitbucket is asked, and with which token. */
@@ -169,6 +171,11 @@ export class BitbucketForgeService {
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: BitbucketForgeServiceOptions,
   ) {}
+
+  /** The same service for one call, whose requests end with `stop`. */
+  until(stop: AbortSignal | undefined): BitbucketForgeService {
+    return stop ? new BitbucketForgeService(this.fetchImpl, this.env, { ...this.options, stop }) : this;
+  }
 
   configure(input: {
     readonly token?: string | undefined;
@@ -228,22 +235,14 @@ export class BitbucketForgeService {
         'content-type': 'application/json',
         accept: 'application/json',
       };
-      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
-      const signal = AbortSignal.timeout(15_000);
-      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
-            method: init?.method ?? 'GET',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          })
-        : await this.fetchImpl(targetUrl.toString(), {
-            method: init?.method ?? 'GET',
-            redirect: 'error',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          });
+      const resp = await requestFromService('Bitbucket', targetUrl, {
+        method: init?.method ?? 'GET',
+        headers,
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+        addresses: dest.addresses,
+        fetchImpl: this.fetchImpl,
+        stop: this.options?.stop,
+      });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Bitbucket', resp.status));
@@ -256,7 +255,7 @@ export class BitbucketForgeService {
       return readPage ? readPage(json) : json as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
+      throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST'), [token]));
     }
   }
 
@@ -478,9 +477,9 @@ export function createBitbucketForgeModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('bitbucket.prs.list', p.sessionId);
-          const { items: pullRequests, nextCursor } = await service.pageOfPullRequests(p.workspace, p.repoSlug, p.state ?? 'OPEN', p.cursor);
+          const { items: pullRequests, nextCursor } = await service.until(call?.signal).pageOfPullRequests(p.workspace, p.repoSlug, p.state ?? 'OPEN', p.cursor);
           if (pullRequests.length > 0) {
             const summary = pullRequests
               .map((pr) => `#${pr.id} [${pr.state}] ${pr.title} (${pr.sourceBranch}->${pr.targetBranch}) ${pr.webUrl}`)
@@ -520,9 +519,9 @@ export function createBitbucketForgeModule(
           ref: z.string().min(1).max(256).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('bitbucket.checks.get', p.sessionId);
-          const checks = await service.getChecks(p.workspace, p.repoSlug, p.ref);
+          const checks = await service.until(call?.signal).getChecks(p.workspace, p.repoSlug, p.ref);
           recordRead(sid, `bitbucket:checks:${p.workspace.trim()}/${p.repoSlug.trim()}`, checks.map(sayCheck).join('\n'));
           return { checks };
         },
@@ -539,9 +538,9 @@ export function createBitbucketForgeModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('bitbucket.issues.list', p.sessionId);
-          const { items: issues, nextCursor } = await service.pageOfIssues(p.workspace, p.repoSlug, p.state ?? 'open', p.cursor);
+          const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p.workspace, p.repoSlug, p.state ?? 'open', p.cursor);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `#${iss.id} [${iss.state}] ${iss.title} ${iss.webUrl}`)
@@ -598,7 +597,7 @@ export function createBitbucketForgeModule(
           if ('refusal' in from) return { output: from.refusal, isError: true };
           const p = i as { workspace?: string; repoSlug?: string; state?: BitbucketPullRequestState; cursor?: string };
           const { workspace, repoSlug } = await nameRepository('bitbucket', p, ['workspace', 'repoSlug'], toolCtx.cwd, options?.findRepository);
-          const page = await service.pageOfPullRequests(workspace, repoSlug, p.state ?? 'OPEN', p.cursor ?? '');
+          const page = await service.until(toolCtx.signal).pageOfPullRequests(workspace, repoSlug, p.state ?? 'OPEN', p.cursor ?? '');
           const prs = page.items;
           const output = (prs.map((x) => `- #${x.id} [${x.state}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
           recordRead(from.sessionId, `bitbucket:${workspace.trim()}/${repoSlug.trim()}`, output);
@@ -621,7 +620,7 @@ export function createBitbucketForgeModule(
           if ('refusal' in from) return { output: from.refusal, isError: true };
           const p = i as { workspace?: string; repoSlug?: string; ref?: string };
           const { workspace, repoSlug } = await nameRepository('bitbucket', p, ['workspace', 'repoSlug'], toolCtx.cwd, options?.findRepository);
-          const checks = await service.getChecks(workspace, repoSlug, p.ref);
+          const checks = await service.until(toolCtx.signal).getChecks(workspace, repoSlug, p.ref);
           const output = checks.map((check) => `- ${sayCheck(check)}`).join('\n') || '(no checks)';
           recordRead(from.sessionId, `bitbucket:checks:${workspace.trim()}/${repoSlug.trim()}`, output);
           return { output, detail: `${checks.length} checks` };
@@ -644,7 +643,7 @@ export function createBitbucketForgeModule(
           if ('refusal' in from) return { output: from.refusal, isError: true };
           const p = i as { workspace?: string; repoSlug?: string; state?: string; cursor?: string };
           const { workspace, repoSlug } = await nameRepository('bitbucket', p, ['workspace', 'repoSlug'], toolCtx.cwd, options?.findRepository);
-          const page = await service.pageOfIssues(workspace, repoSlug, p.state ?? 'open', p.cursor ?? '');
+          const page = await service.until(toolCtx.signal).pageOfIssues(workspace, repoSlug, p.state ?? 'open', p.cursor ?? '');
           const issues = page.items;
           const output = (issues.map((x) => `- #${x.id} [${x.state}] ${x.title}`).join('\n') || '(no issues)') + sayMorePages(page);
           recordRead(from.sessionId, `bitbucket:issues:${workspace.trim()}/${repoSlug.trim()}`, output);

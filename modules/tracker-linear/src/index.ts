@@ -22,9 +22,10 @@ import {
   isCloudMetadataHost,
   isRestrictedHost,
   MAX_LIST_CURSOR_CHARS,
-  pinnedHttpRequestAnyAddress,
   readBoundedTextStrict,
+  requestFromService,
   resolveSafeServiceDestination,
+  whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -72,6 +73,7 @@ export interface LinearTrackerServiceOptions {
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
   readonly savedFor?: ((key: string) => string | undefined) | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 export class LinearTrackerService {
@@ -80,6 +82,11 @@ export class LinearTrackerService {
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: LinearTrackerServiceOptions,
   ) {}
+
+  /** The same service for one call, whose requests end with `stop`. */
+  until(stop: AbortSignal | undefined): LinearTrackerService {
+    return stop ? new LinearTrackerService(this.fetchImpl, this.env, { ...this.options, stop }) : this;
+  }
 
   private async resolveDestination(rawUrl: string): Promise<ResolvedDestination> {
     const safeUrl = validateLinearUrl(rawUrl);
@@ -113,22 +120,14 @@ export class LinearTrackerService {
         authorization: apiKey,
         'content-type': 'application/json',
       };
-      const bodyStr = JSON.stringify({ query, variables });
-      const signal = AbortSignal.timeout(15_000);
-      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-            method: 'POST',
-            headers,
-            signal,
-            body: bodyStr,
-          })
-        : await this.fetchImpl(dest.url.toString(), {
-            method: 'POST',
-            redirect: 'error',
-            headers,
-            signal,
-            body: bodyStr,
-          });
+      const resp = await requestFromService('Linear', dest.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ query, variables }),
+        addresses: dest.addresses,
+        fetchImpl: this.fetchImpl,
+        stop: this.options?.stop,
+      });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Linear', resp.status));
@@ -161,7 +160,7 @@ export class LinearTrackerService {
       return (parsed.data ?? {}) as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [apiKey]));
+      throw new Error(redactKnownValues(whyServiceFailed(err, query.startsWith('mutation')), [apiKey]));
     }
   }
 
@@ -345,9 +344,9 @@ export function createLinearTrackerModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }).optional(),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('linear.issues.list', p?.sessionId);
-          const { items: issues, nextCursor } = await service.pageOfIssues(p ?? {});
+          const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p ?? {});
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `${iss.identifier} [${iss.state}] ${iss.title} ${iss.url}`)
@@ -425,7 +424,7 @@ export function createLinearTrackerModule(
             };
           }
           const p = i as { teamKey?: string; limit?: number; cursor?: string };
-          const page = await service.pageOfIssues({ ...p, limit: p.limit ?? 25 });
+          const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, limit: p.limit ?? 25 });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.identifier} [${x.state}]: ${x.title}`).join('\n') || '(no issues)') + sayMorePages(page);
           if (effectiveSessionId) {

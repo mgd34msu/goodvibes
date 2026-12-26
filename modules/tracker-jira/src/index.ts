@@ -23,9 +23,10 @@ import {
   isCloudMetadataHost,
   isRestrictedHost,
   MAX_LIST_CURSOR_CHARS,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestFromService,
   resolveSafeServiceDestination,
+  whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -73,6 +74,7 @@ export interface JiraTrackerServiceOptions {
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
   readonly savedFor?: ((key: string) => string | undefined) | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 export class JiraTrackerService {
@@ -81,6 +83,11 @@ export class JiraTrackerService {
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: JiraTrackerServiceOptions,
   ) {}
+
+  /** The same service for one call, whose requests end with `stop`. */
+  until(stop: AbortSignal | undefined): JiraTrackerService {
+    return stop ? new JiraTrackerService(this.fetchImpl, this.env, { ...this.options, stop }) : this;
+  }
 
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
     const safeBase = validateJiraBaseUrl(rawBase);
@@ -92,7 +99,7 @@ export class JiraTrackerService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown; readonly onlyReads?: boolean }): Promise<T> {
     const entered = {
       env: this.env,
       saved: this.options?.vaultSecretResolver,
@@ -127,22 +134,14 @@ export class JiraTrackerService {
         'content-type': 'application/json',
         accept: 'application/json',
       };
-      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
-      const signal = AbortSignal.timeout(15_000);
-      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
-            method: init?.method ?? 'GET',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          })
-        : await this.fetchImpl(targetUrl.toString(), {
-            method: init?.method ?? 'GET',
-            redirect: 'error',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          });
+      const resp = await requestFromService('Jira', targetUrl, {
+        method: init?.method ?? 'GET',
+        headers,
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+        addresses: dest.addresses,
+        fetchImpl: this.fetchImpl,
+        stop: this.options?.stop,
+      });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Jira', resp.status));
@@ -158,7 +157,7 @@ export class JiraTrackerService {
       return await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira response') as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), secrets));
+      throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST' && !init.onlyReads), secrets));
     }
   }
 
@@ -176,6 +175,7 @@ export class JiraTrackerService {
     return readListPage(input.cursor ?? (input.maxResults === undefined ? undefined : ''), async (cursor) => {
       const data = await this.request<unknown>('/rest/api/3/search/jql', {
         method: 'POST',
+        onlyReads: true,
         body: { jql: input.jql.trim(), maxResults, fields: ['summary', 'status'], ...(cursor ? { nextPageToken: cursor } : {}) },
       });
       const answer = isRecord(data) ? data : {};
@@ -309,9 +309,9 @@ export function createJiraTrackerModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('jira.issues.search', p.sessionId);
-          const { items: issues, nextCursor } = await service.pageOfIssues(p);
+          const { items: issues, nextCursor } = await service.until(call?.signal).pageOfIssues(p);
           if (issues.length > 0) {
             const summary = issues
               .map((iss) => `${iss.key} [${iss.status}] ${iss.summary}`)
@@ -384,7 +384,7 @@ export function createJiraTrackerModule(
             };
           }
           const p = i as { jql: string; maxResults?: number; cursor?: string };
-          const page = await service.pageOfIssues({ ...p, maxResults: p.maxResults ?? 20 });
+          const page = await service.until(toolCtx.signal).pageOfIssues({ ...p, maxResults: p.maxResults ?? 20 });
           const issues = page.items;
           const output = (issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)') + sayMorePages(page);
           if (effectiveSessionId) {

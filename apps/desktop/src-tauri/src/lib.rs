@@ -74,8 +74,8 @@ use tauri::webview::PageLoadEvent;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use daemon::{
-    ensure_local_daemon_and_notify, get_last_boot_error, restart_local_daemon_and_notify,
-    DaemonBootTracker,
+    ask_to_start_without_secrets, ensure_local_daemon_and_notify, get_last_boot_error,
+    restart_local_daemon_and_notify, DaemonBootTracker,
 };
 use dictation::{
     end_last_recording, end_recording, transcribe_desktop_speech_blocking,
@@ -547,6 +547,13 @@ async fn restart_local_daemon(app: tauri::AppHandle) -> Result<DaemonRestartResu
     .map_err(|e| format!("Failed to join daemon restart task: {e}"))
 }
 
+#[tauri::command]
+async fn start_without_secrets() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| ask_to_start_without_secrets(&resolve_v4_home()))
+        .await
+        .map_err(|e| format!("GoodVibes could not be told to start without them: {e}"))?
+}
+
 fn build_hosts_submenu(
     app: &tauri::AppHandle,
     store: &DesktopHostsStore,
@@ -972,6 +979,7 @@ pub fn run() {
             start_local_daemon,
             get_daemon_boot_diagnostics,
             restart_local_daemon,
+            start_without_secrets,
             list_desktop_hosts,
             save_desktop_host,
             remove_desktop_host,

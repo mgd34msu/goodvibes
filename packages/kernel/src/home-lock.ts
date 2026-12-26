@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
-import { ensurePrivateDir, finishHomeReplacement, isDiskFull, lockHolder, stopCommand, verifyHomeCustody, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
+import { asTyped, ensurePrivateDir, finishHomeReplacement, isDiskFull, lockHolder, stopCommand, verifyHomeCustody, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
 
 // ---------------------------------------------------------------------------
 // OS Filesystem Detection (Pure-Node `/proc/self/mountinfo` Inspector)
@@ -158,12 +158,22 @@ export interface HomeOwnerClaim {
   readonly service?: ServiceState | undefined;
   /** For `waiting`: for what, as a sentence. */
   readonly why?: string | undefined;
+  /** For `waiting`, when that may never come: how the person can go on without it. */
+  readonly wayOut?: WayOut | undefined;
+}
+
+/** `without-secrets`: the service starts without the stored passwords and API keys, which it can't open. */
+export type WayOut = 'without-secrets';
+
+/** All of it for someone at a terminal, with the command that goes on without what is waited for. */
+export function whyItWaits(dataDir: string, { why, wayOut }: Pick<HomeOwnerClaim, 'why' | 'wayOut'>): string | undefined {
+  return why !== undefined && wayOut === 'without-secrets' ? `${why} To start without them: ${asTyped('goodvibes secrets reset', dataDir)}` : why;
 }
 
 export interface HeldHomeLock {
   readonly lockPath: string;
   readonly claimPath: string;
-  noteService(state: ServiceState, why?: string): void;
+  noteService(state: ServiceState, why?: string, wayOut?: WayOut): void;
   release(): void;
 }
 
@@ -199,6 +209,7 @@ function readAdvisoryClaim(claimPath: string): HomeOwnerClaim | null {
         claimedAt: typeof parsed.claimedAt === 'number' && Number.isFinite(parsed.claimedAt) ? parsed.claimedAt : 0,
         ...(service ? { service } : {}),
         ...(typeof parsed.why === 'string' ? { why: parsed.why } : {}),
+        ...(parsed.wayOut === 'without-secrets' ? { wayOut: parsed.wayOut } : {}),
       };
     }
   } catch {
@@ -377,8 +388,8 @@ function holdOf(lockPath: string, record: ActiveLocalClaim): HeldHomeLock {
   return {
     lockPath,
     claimPath: record.claimPath,
-    noteService(service, why) {
-      if (!released) writeAdvisoryClaimAtomic(record.claimPath, { pid: process.pid, claimedAt: record.claimedAt, service, ...(why === undefined ? {} : { why }) });
+    noteService(service, why, wayOut) {
+      if (!released) writeAdvisoryClaimAtomic(record.claimPath, { pid: process.pid, claimedAt: record.claimedAt, service, why, wayOut });
     },
     release() {
       if (released) return;

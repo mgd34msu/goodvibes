@@ -11,6 +11,7 @@ import { runCommand } from '@goodvibes/driver-core';
 import { homeHolder } from '@goodvibes/kernel';
 import { programOnMac, whyNoRoom } from '@goodvibes/sandbox';
 import {
+  isEnding,
   isSpawnedPidAlive,
   keyBringer,
   readLiveDiscovery,
@@ -148,8 +149,7 @@ export async function untilNewRuns(dataDir: string, oldPid: number, isComing: ()
       if (!await isComing()) return undefined;
       const holder = homeHolder(dataDir);
       if (holder) {
-        if (holder.pid !== oldPid) bringKey(holder);
-        tell(whyWaiting(holder));
+        tell(holder.pid === oldPid ? whyWaiting(dataDir, holder) : bringKey(holder));
       }
       await pause(lookMs);
     }
@@ -181,7 +181,7 @@ export async function endProcess(pid: number, say: Say): Promise<void> {
   const tell = waitingLines(say);
   if (isSpawnedPidAlive(pid)) process.kill(pid, 'SIGTERM');
   while (isSpawnedPidAlive(pid)) {
-    tell(whyWaiting({ pid, claimedAt: 0, service: 'ending' }));
+    tell(isEnding(pid));
     await pause(LOOK_MS);
   }
 }

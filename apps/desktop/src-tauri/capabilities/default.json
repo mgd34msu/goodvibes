@@ -18,6 +18,7 @@
     "allow-start-local-daemon",
     "allow-get-daemon-boot-diagnostics",
     "allow-restart-local-daemon",
+    "allow-start-without-secrets",
     "allow-list-desktop-hosts",
     "allow-save-desktop-host",
     "allow-remove-desktop-host",

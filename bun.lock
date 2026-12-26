@@ -768,6 +768,7 @@
         "@ast-grep/napi": "0.42.1",
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/documents": "workspace:*",
+        "@goodvibes/driver-core": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
         "@goodvibes/plugin-sdk": "workspace:*",
         "@goodvibes/policy": "workspace:*",

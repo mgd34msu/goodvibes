@@ -55,7 +55,7 @@ import {
   deltaKindFromEventType,
 } from './delta-coalescer.ts';
 import { RpcLatencyTracker, type RpcLatencySnapshot } from './rpc-latency.ts';
-import { WebSocketMessageAssembler } from './ws-transport.ts';
+import { lengthOf, WebSocketMessageAssembler } from './ws-transport.ts';
 
 const IDEMPOTENCY_DENIED_METHOD_PREFIXES: readonly string[] = [
   'remote.',
@@ -1080,7 +1080,12 @@ interface ClientSubState {
   feed?: EventFeed | undefined;
   /** The session it loaded or sent a message in last, which is the one it shows. */
   openSessionId?: string | undefined;
+  /** How long the answers are that wait until it has read the events before them. */
+  charsHeld: number;
 }
+
+/** So much may wait for a client in memory. With more, a call that only reads is worked on later. */
+const MOST_CHARS_HELD = 4 * 1024 * 1024;
 
 export interface KernelWsHubMetrics {
   readonly connectedClients: number;
@@ -1298,6 +1303,7 @@ export class KernelWsHub {
       adapter,
       assembler: new WebSocketMessageAssembler(),
       liveDeltas: new ClientLiveDeltaTracker(),
+      charsHeld: 0,
     };
     this.clients.add(state);
 
@@ -1458,8 +1464,7 @@ export class KernelWsHub {
           const base = client.adapter.deviceId ? `device:${client.adapter.deviceId}` : 'owner';
           return client.adapter.sessionId ? `${base}:session:${client.adapter.sessionId}` : base;
         };
-        // Its answer would have to be kept until then
-        if (this.registry.onlyReads(frame.method)) await client.feed?.givenAll();
+        if (client.charsHeld > MOST_CHARS_HELD && this.registry.onlyReads(frame.method)) await client.feed?.givenAll();
         const invokeRpc = () => this.registry.invoke(
           frame.method,
           rpcParams,
@@ -1483,7 +1488,12 @@ export class KernelWsHub {
         }
         // An answer that is newer than events still to come would be undone by them
         const givenAll = client.feed?.givenAll();
-        if (givenAll) await givenAll;
+        if (givenAll) {
+          const chars = res.ok ? lengthOf(jsonOf(res.result ?? null)) : 0;
+          client.charsHeld += chars;
+          await givenAll;
+          client.charsHeld -= chars;
+        }
         if (!this.clients.has(client)) break;
         if (res.ok) {
           if (frame.method === 'session.detail' || frame.method === 'turn.send') {

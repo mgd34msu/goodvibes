@@ -634,6 +634,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly onEmailTriageNotice?: ((notice: import('@goodvibes/mod-email').InboundTriageNotice) => Promise<void> | void) | undefined;
   readonly onEmailAccounts?: ((accounts: readonly import('@goodvibes/mod-email').EmailAccountRecord[]) => void) | undefined;
   readonly onMailsChanged?: (() => void) | undefined;
+  readonly onMailFilesReady?: ((openings: import('@goodvibes/mod-email').FileOpenings) => void) | undefined;
   readonly onCalendarChanged?: (() => void) | undefined;
   readonly onOccasionsChanged?: (() => void) | undefined;
   /** Resolves when the start is over. */
@@ -1302,6 +1303,8 @@ export function createDefaultOptInCatalog(deps: {
         } : {}),
         onAccounts: deps.onEmailAccounts,
         onMailsChanged: deps.onMailsChanged,
+        device: () => passkeyHolder(requestPrincipalStorage.getStore()),
+        onOpenings: deps.onMailFilesReady,
         writeLarge: deps.writeLarge,
         writeInSteps: deps.writeInSteps,
       }));

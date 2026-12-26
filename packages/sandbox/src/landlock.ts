@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { ContainmentUnavailableError } from './backends.ts';
 import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS, databaseSockets } from './database-sockets.ts';
+import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import { landlockArgs, type LandlockEntry, type LandlockHelper } from './landlock-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
@@ -216,6 +217,7 @@ export function buildLandlockWrappedCommand(
     readonly gitIdentity?: string | undefined;
     /** Another folder with settings, see `wrapContainedCommand`. */
     readonly settingsFolder?: string | undefined;
+    readonly forGit?: ForGit | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
     readonly ownFolders?: readonly string[] | undefined;
     /** The home folder a program has for itself. It lies in GoodVibes' own folder, which stays closed otherwise. */
@@ -646,10 +648,10 @@ export function buildLandlockWrappedCommand(
   if (options.ownProgram) roSet.add(options.ownProgram);
   if (options.gitIdentity) roSet.add(options.gitIdentity);
   if (options.settingsFolder) roSet.add(options.settingsFolder);
-  for (const path of options.gitCommand?.readable ?? []) roSet.add(path);
-  for (const path of [...(options.gitCommand?.writable ?? []), ...(options.gitCommand?.socket ? [options.gitCommand.socket] : [])]) rwSet.add(path);
+  for (const path of [...(options.gitCommand?.readable ?? []), ...(options.forGit?.reads ?? [])]) roSet.add(path);
+  for (const path of [...(options.gitCommand?.writable ?? []), ...(options.gitCommand?.socket ? [options.gitCommand.socket] : []), ...(options.forGit?.writes ?? [])]) rwSet.add(path);
   // Git gives up when it can't open the person's own settings, so it gets others in their place.
-  const globalGitSettings = options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null';
+  const globalGitSettings = options.forGit?.settings ?? (options.gitIdentity ? join(options.gitIdentity, '0') : '/dev/null');
   const config = (): string => JSON.stringify({
     ro: [...roSet],
     rw: [...rwSet],
@@ -660,7 +662,18 @@ export function buildLandlockWrappedCommand(
     env: { GIT_CONFIG_GLOBAL: globalGitSettings, ...options.gitCommand?.env },
     ...(options.gitCommand ? { first: options.gitCommand.folder } : {}),
   });
-  const withoutOwnFolders = options.helper ? '' : config();
+  const grantGitFoldersInFixed = (): void => {
+    for (const git of options.gitFoldersInFixed ?? []) {
+      if (isSafeLandlockExtra(git.path, true)) grantGitFolder(git.path, git.fixed);
+    }
+  };
+  /** For the launcher, the shortest first. */
+  const configs: string[] = [];
+  if (!options.helper) {
+    configs.push(config());
+    grantGitFoldersInFixed();
+    configs.push(config());
+  }
   for (const folder of options.ownFolders ?? []) {
     const readable = new Set(roSet);
     grantRwExcludingSubtrees(folder, false);
@@ -668,9 +681,7 @@ export function buildLandlockWrappedCommand(
     for (const path of rwSet) if (!readable.has(path)) roSet.delete(path);
   }
   if (options.helper) {
-    for (const git of options.gitFoldersInFixed ?? []) {
-      if (isSafeLandlockExtra(git.path, true)) grantGitFolder(git.path, git.fixed);
-    }
+    grantGitFoldersInFixed();
     /** The folders above the ones of the command. They can be listed, but not what else is in them. */
     const above = (shared: SharedTmp): readonly LandlockEntry[] => {
       const seen = new Set<string>();
@@ -730,9 +741,9 @@ export function buildLandlockWrappedCommand(
     ];
     return landlockArgs(options.helper, list, [...(options.before ?? []), ...effectiveArgv]);
   }
-  const withOwnFolders = config();
-  // A longer argument isn't possible. Without these folders a command that writes there gets an error.
-  const configJson = Buffer.byteLength(withOwnFolders) < MAX_CONFIG_BYTES ? withOwnFolders : withoutOwnFolders;
+  configs.push(config());
+  // A longer argument isn't possible. Without the folders of the person and of submodules a command that writes there gets an error.
+  const configJson = configs.findLast((text) => Buffer.byteLength(text) < MAX_CONFIG_BYTES) ?? configs[0] ?? '';
   const launcherPath = options.launcherPath?.trim() || process.execPath;
   return ['/bin/sh', '-c', SHELL_STARTS, 'sh', launcherPath, ...LEAVING_BUN_ARGS, '-e', LANDLOCK_BUN_LAUNCHER, '--', configJson, ...(options.before ?? []), ...effectiveArgv];
 }

@@ -5,12 +5,8 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ModuleContext, RiskClass, RpcMethodRegistration, SessionEvent } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
-import {
-  buildHardenedGitArgs,
-  buildHardenedGitEnv,
-  discoverRepoLayout,
-  ForgeGitHardeningError,
-} from './git-hardening.ts';
+import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout } from '@goodvibes/vcs-git';
+import { ForgeGitHardeningError, pinnedAddresses } from './git-hardening.ts';
 import {
   createForgeGitHubModule,
   GitHubForgeService,
@@ -296,10 +292,8 @@ describe('forge-github', () => {
 
       // Clean config + caller-supplied pinned http.curloptResolve emitted AFTER clearing static flag
       writeFileSync(cfgPath, baseCfg, 'utf8');
-      const pinnedArgs = buildHardenedGitArgs(dir, ['push'], {
-        allowHttpsProtocol: true,
-        pinnedCurloptResolves: ['github.com:443:140.82.121.4,[2606:50c0:8000::154]'],
-      });
+      const pins = pinnedAddresses(['github.com:443:140.82.121.4,[2606:50c0:8000::154]']);
+      const pinnedArgs = buildHardenedGitArgs(dir, [...pins, 'push'], { allowHttpsProtocol: true });
       const clearIdx = pinnedArgs.indexOf('http.curloptResolve=');
       const pinIdx = pinnedArgs.indexOf('http.curloptResolve=github.com:443:140.82.121.4,[2606:50c0:8000::154]');
       expect(clearIdx).toBeGreaterThan(-1);
@@ -314,12 +308,8 @@ describe('forge-github', () => {
       expect(buildHardenedGitEnv({})['GIT_NO_LAZY_FETCH']).toBe('1');
 
       // Malformed caller pinned entries fail closed
-      expect(() =>
-        buildHardenedGitArgs(dir, ['push'], { pinnedCurloptResolves: ['-github.com:443:140.82.121.4'] }),
-      ).toThrow(ForgeGitHardeningError);
-      expect(() =>
-        buildHardenedGitArgs(dir, ['push'], { pinnedCurloptResolves: ['github.com:443:not-an-ip'] }),
-      ).toThrow(ForgeGitHardeningError);
+      expect(() => pinnedAddresses(['-github.com:443:140.82.121.4'])).toThrow(ForgeGitHardeningError);
+      expect(() => pinnedAddresses(['github.com:443:not-an-ip'])).toThrow(ForgeGitHardeningError);
 
       // `.git` file whitespace differential fails closed
       const wtDir = mkdtempSync(join(tmpdir(), 'gv-forge-wt-ws-'));

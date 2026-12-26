@@ -800,8 +800,6 @@ describe('Sanitize ANSI / OSC 8 escape pass-through in exports and CLI/TUI outpu
       setTheme: () => {},
       openPalette: async () => {},
       clearScreen: () => {},
-      pushUndoPrompt: () => {},
-      popUndoPrompt: () => undefined,
       refreshStatus: () => {},
       exit: () => {},
     };

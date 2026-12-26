@@ -25,6 +25,24 @@ export class LostAnswerError extends Error {
   }
 }
 
+const STOPPED_WAITING = 'Stopped waiting. ';
+
+/** The person no longer waits for a call that was not stopped, or not yet. */
+export class StoppedWaitingError extends Error {
+  constructor(whatOfTheWork: string) {
+    super(`${STOPPED_WAITING}${whatOfTheWork}`);
+    this.name = 'StoppedWaitingError';
+  }
+}
+
+const textOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Whether an error, or its text where a screen has kept only that, tells no more than that nobody waits for the call. */
+export const isOnlyNotWaited = (err: unknown): boolean => textOf(err).startsWith(STOPPED_WAITING);
+
+/** What is said after a call that ended with an error, or with this text of one: `what` was not done, and why. One nobody waits for any more may still be done. */
+export const whyNotDone = (what: string, err: unknown): string => (isOnlyNotWaited(err) ? textOf(err) : `${what}: ${textOf(err)}`);
+
 /** The service has begun to start and says what it is doing. */
 export class StillStartingError extends Error {
   override readonly name = 'StillStartingError';
@@ -41,7 +59,7 @@ const LOADS_BY_ITSELF = 'It loads by itself as soon as it can.';
 
 /** Why something isn't there that is read again by itself as soon as the connection is back. */
 export const whyNotLoaded = (err: unknown): string => (
-  isNotReached(err) ? `${NOT_REACHED}. ${LOADS_BY_ITSELF}` : err instanceof Error ? err.message : String(err)
+  isNotReached(err) ? `${NOT_REACHED}. ${LOADS_BY_ITSELF}` : textOf(err)
 );
 
 /** Whether a screen says with this text that it fills itself once the connection is back. */

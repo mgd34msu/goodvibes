@@ -1,17 +1,17 @@
 import {
-  chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, lstatSync, mkdirSync, openSync, readlinkSync, renameSync, unlinkSync, write, writeSync,
-  type Dirent,
+  chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, fsync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync,
+  renameSync, rmdirSync, symlinkSync, unlinkSync, write, writeSync, type Dirent, type Stats,
 } from 'node:fs';
 import { copyFile, open, readdir } from 'node:fs/promises';
 import { constants as system } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { dlopen, FFIType, read } from 'bun:ffi';
-import { carryOver } from './carry-over.ts';
+import { carryOver, onlyRights } from './carry-over.ts';
 import { LIBRARIES } from './connection-checks.ts';
 import { DELETION_ROUNDS, removeTree } from './fs-safety.ts';
 import { Pace } from './pace.ts';
-import { resolveRealOrParent } from './paths.ts';
+import { leadsElsewhere, resolveRealOrParent } from './paths.ts';
 import { folderListeners, unfinishedName } from './unfinished-files.ts';
 
 /**
@@ -23,22 +23,45 @@ import { folderListeners, unfinishedName } from './unfinished-files.ts';
 export interface HeldFolder {
   /** Where it was when it was opened. */
   readonly path: string;
-  /** Opens a file in it. A new one is for its owner only until `fchmod` says something else. */
-  open(name: string, flags: number): number;
+  /**
+   * Opens a file in it. A new one is for its owner only until `fchmod` says something else. With `FOR_OTHERS` it is what any
+   * other program would make there, going by the umask and by the access list that the folder gives on.
+   */
+  open(name: EntryName, flags: number, mode?: number): number;
   /** Opens a folder in it. `make`: if it isn't there; `replace`: also instead of a file or a link. */
-  folder(name: string, how?: 'make' | 'replace', mode?: number): HeldFolder;
+  folder(name: EntryName, how?: 'make' | 'replace', mode?: number): HeldFolder;
   /** Whether something with this name is in it, a link that leads nowhere as well. */
-  has(name: string): boolean;
+  has(name: EntryName): boolean;
+  /**
+   * Whether a program that makes this file anew leaves nothing of the old one behind: it isn't there yet, or its owner, its group and
+   * its rights are those of a new one here, which has this `mode`, and there is nothing else to it. False where that can't be told.
+   */
+  isAsNew(name: EntryName, mode: number): boolean;
   entries(): Promise<readonly Dirent[]>;
+  /** The names in it at once, for a folder that holds few. */
+  names(): readonly string[];
   /** Lets the owner do everything with a folder in it, and nobody else anything. */
-  openUp(name: string): void;
+  openUp(name: EntryName): void;
+  /** Changes the rights of a file or a folder. A link has none, which is an error. */
+  chmod(name: EntryName, mode: number): void;
+  /** Where a link leads. */
+  target(name: EntryName): Buffer;
+  /** Makes a link under a name that is free. */
+  makeLink(name: EntryName, target: Buffer): void;
+  /** Gives a file a second name, which is free, in a folder on the same drive. */
+  alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void;
   /** A copy of a file that nothing else writes to, under a name that is free. Where the drive can, it takes no time and no room. */
   copyIn(path: string, name: string): Promise<void>;
-  rename(from: string, to: string): void;
+  /** `other`: the folder it moves to, on the same drive. */
+  rename(from: EntryName, to: EntryName, other?: HeldFolder): void;
   /** Deletes a file or a link. */
-  remove(name: string): void;
+  remove(name: EntryName): void;
+  /** Deletes a folder that has nothing in it. */
+  removeEmpty(name: EntryName): void;
   /** Deletes a file, or a folder with all that is in it. */
-  removeAll(name: string): Promise<void>;
+  removeAll(name: EntryName): Promise<void>;
+  /** The same at once, for what is small. If it is there. */
+  removeNow(name: EntryName): void;
   /** So that what was renamed is still so after the power has gone. */
   sync(): void;
   /** The same without anything else waiting for it. */
@@ -46,9 +69,14 @@ export interface HeldFolder {
   close(): void;
 }
 
+/** As bytes where it isn't UTF-8. */
+export type EntryName = string | Buffer;
+
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
 const FOLDER = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0);
 const NEW_FILE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
+/** What programs ask for when they make a file. The umask takes away what the person doesn't want. */
+const FOR_OTHERS = 0o666;
 /** Without the last one, opening a pipe would wait for who writes to it. */
 export const TO_READ = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0);
 
@@ -61,26 +89,49 @@ const codeOf = (err: unknown): string => (err instanceof Error && 'code' in err 
 
 const withCode = (code: string, message: string): Error => Object.assign(new Error(message), { code });
 
+/** An entry of a folder. */
+const placeIn = (folder: string, name: EntryName): EntryName =>
+  (typeof name === 'string' ? join(folder, name) : Buffer.concat([Buffer.from(folder.endsWith(sep) ? folder : `${folder}${sep}`), name]));
+
+const namesIn = (path: EntryName): readonly EntryName[] => {
+  if (typeof path === 'string') return path.split(sep).filter(Boolean);
+  const names: Buffer[] = [];
+  for (let at = 0; at < path.length;) {
+    const cut = path.indexOf(sep, at);
+    const end = cut < 0 ? path.length : cut;
+    if (end > at) names.push(path.subarray(at, end));
+    at = end + 1;
+  }
+  return names;
+};
+
 abstract class Held implements HeldFolder {
   abstract readonly path: string;
-  abstract open(name: string, flags: number): number;
-  abstract has(name: string): boolean;
+  abstract open(name: EntryName, flags: number, mode?: number): number;
+  abstract has(name: EntryName): boolean;
+  abstract isAsNew(name: EntryName, mode: number): boolean;
   abstract entries(): Promise<readonly Dirent[]>;
-  abstract openUp(name: string): void;
+  abstract names(): readonly string[];
+  abstract openUp(name: EntryName): void;
+  abstract chmod(name: EntryName, mode: number): void;
+  abstract target(name: EntryName): Buffer;
+  abstract makeLink(name: EntryName, target: Buffer): void;
+  abstract alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void;
   abstract copyIn(path: string, name: string): Promise<void>;
-  abstract rename(from: string, to: string): void;
-  abstract remove(name: string): void;
+  abstract rename(from: EntryName, to: EntryName, other?: HeldFolder): void;
+  abstract remove(name: EntryName): void;
+  abstract removeEmpty(name: EntryName): void;
   abstract sync(): void;
   abstract synced(): Promise<void>;
   abstract close(): void;
-  protected abstract enter(name: string): Held;
-  protected abstract make(name: string, mode: number): void;
-  protected abstract removeTree(name: string): Promise<void>;
+  protected abstract enter(name: EntryName): Held;
+  protected abstract make(name: EntryName, mode: number): void;
+  protected abstract removeTree(name: EntryName): Promise<void>;
 
   /** From this folder down to `path`, each folder opened in the one before, so that no link is on the way. */
-  protected down(path: string): HeldFolder {
+  protected down(path: EntryName): HeldFolder {
     let folder: Held = this;
-    for (const name of path.split(sep).filter(Boolean)) {
+    for (const name of namesIn(path)) {
       const above = folder;
       try {
         folder = above.enter(name);
@@ -91,7 +142,7 @@ abstract class Held implements HeldFolder {
     return folder;
   }
 
-  async removeAll(name: string): Promise<void> {
+  async removeAll(name: EntryName): Promise<void> {
     try {
       await this.removeTree(name);
     } catch (err) {
@@ -100,8 +151,30 @@ abstract class Held implements HeldFolder {
     }
   }
 
+  removeNow(name: EntryName): void {
+    let folder: Held;
+    try {
+      return this.remove(name);
+    } catch (err) {
+      if (codeOf(err) === 'ENOENT') return;
+      if (!['EISDIR', 'EPERM'].includes(codeOf(err))) throw err;
+      try {
+        this.openUp(name);
+        folder = this.enter(name);
+      } catch (other) {
+        throw codeOf(other) === 'ENOTDIR' ? err : other;
+      }
+    }
+    try {
+      for (const one of folder.names()) folder.removeNow(one);
+    } finally {
+      folder.close();
+    }
+    this.removeEmpty(name);
+  }
+
   /** Go, for one, takes the right to change the folders of its packages away. Whether it is a folder. */
-  private async openAll(name: string, pace: Pace): Promise<boolean> {
+  private async openAll(name: EntryName, pace: Pace): Promise<boolean> {
     if (pace.isDue()) await pace.rest();
     let folder: Held;
     try {
@@ -118,7 +191,7 @@ abstract class Held implements HeldFolder {
     }
   }
 
-  folder(name: string, how?: 'make' | 'replace', mode = 0o777): HeldFolder {
+  folder(name: EntryName, how?: 'make' | 'replace', mode = 0o777): HeldFolder {
     for (let attempt = 1; ; attempt += 1) {
       try {
         return this.enter(name);
@@ -136,7 +209,7 @@ abstract class Held implements HeldFolder {
     }
   }
 
-  private removeOther(name: string): void {
+  private removeOther(name: EntryName): void {
     try {
       this.remove(name);
     } catch (err) {
@@ -146,12 +219,17 @@ abstract class Held implements HeldFolder {
   }
 }
 
-/** Linux: a handle on a folder's place only, for which nobody needs the right to read it. Node has no name for it. */
-const PLACE = 0o10000000 | FOLDER;
+/** Linux: a handle on the place of a file only, for which nobody needs the right to read it. Node has no name for it. */
+const ANY_PLACE = 0o10000000;
+const PLACE = ANY_PLACE | FOLDER;
+/** The mode of a folder in which new files get its group. */
+const GIVES_GROUP = 0o2000;
 
 /** On Linux the path `/proc/self/fd/<number>` is the opened folder itself. Without a number, `path` is one nothing else writes to. */
 export class FolderByPath extends Held {
   private readonly at: string;
+  /** As `onlyRights` gives it, null when there is more to it. */
+  private own: Stats | null | undefined;
 
   constructor(readonly path: string, private readonly fd?: number) {
     super();
@@ -159,7 +237,7 @@ export class FolderByPath extends Held {
   }
 
   /** `path` is a real path. This also finds what is written in another way there, on a drive where `A` and `a` are the same. */
-  static to(path: string): HeldFolder {
+  static to(path: EntryName): HeldFolder {
     return new FolderByPath(sep, openSync(sep, PLACE)).down(path);
   }
 
@@ -177,20 +255,28 @@ export class FolderByPath extends Held {
     }
   }
 
-  open(name: string, flags: number): number {
-    return this.do(() => openSync(join(this.at, name), flags | NOFOLLOW, 0o600));
+  open(name: EntryName, flags: number, mode = 0o600): number {
+    return this.do(() => openSync(placeIn(this.at, name), flags | NOFOLLOW, mode));
   }
 
-  protected enter(name: string): FolderByPath {
-    return this.do(() => new FolderByPath(join(this.path, name), openSync(join(this.at, name), PLACE | NOFOLLOW)));
+  protected enter(name: EntryName): FolderByPath {
+    return this.do(() => new FolderByPath(join(this.path, name.toString()), openSync(placeIn(this.at, name), PLACE | NOFOLLOW)));
   }
 
-  protected make(name: string, mode: number): void {
-    this.do(() => mkdirSync(join(this.at, name), { mode }));
+  protected make(name: EntryName, mode: number): void {
+    this.do(() => mkdirSync(placeIn(this.at, name), { mode }));
   }
 
-  has(name: string): boolean {
-    return this.do(() => lstatSync(join(this.at, name), { throwIfNoEntry: false }) !== undefined);
+  has(name: EntryName): boolean {
+    return this.do(() => lstatSync(placeIn(this.at, name), { throwIfNoEntry: false }) !== undefined);
+  }
+
+  isAsNew(name: EntryName, mode: number): boolean {
+    const file = this.do(() => onlyRights(placeIn(this.at, name)));
+    if (!file) return file === null;
+    const own = this.own === undefined ? (this.own = onlyRights(`${this.at}/.`) ?? null) : this.own;
+    if (!own || !file.isFile() || file.uid !== process.geteuid?.()) return false;
+    return file.gid === (own.mode & GIVES_GROUP ? own.gid : process.getegid?.()) && (file.mode & 0o7777) === mode;
   }
 
   async entries(): Promise<readonly Dirent[]> {
@@ -199,15 +285,40 @@ export class FolderByPath extends Held {
     });
   }
 
-  openUp(name: string): void {
+  names(): readonly string[] {
+    return this.do(() => readdirSync(this.at));
+  }
+
+  private changeMode(name: EntryName, kind: number, mode: number): void {
     this.do(() => {
-      const fd = openSync(join(this.at, name), PLACE | NOFOLLOW);
+      const fd = openSync(placeIn(this.at, name), kind | NOFOLLOW);
       try {
-        chmodSync(`/proc/self/fd/${fd}`, 0o700);
+        chmodSync(`/proc/self/fd/${fd}`, mode);
       } finally {
         closeSync(fd);
       }
     });
+  }
+
+  openUp(name: EntryName): void {
+    this.changeMode(name, PLACE, 0o700);
+  }
+
+  chmod(name: EntryName, mode: number): void {
+    this.changeMode(name, ANY_PLACE, mode);
+  }
+
+  target(name: EntryName): Buffer {
+    return this.do(() => readlinkSync(placeIn(this.at, name), 'buffer'));
+  }
+
+  makeLink(name: EntryName, target: Buffer): void {
+    this.do(() => symlinkSync(target, placeIn(this.at, name)));
+  }
+
+  alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void {
+    const folder = other instanceof FolderByPath ? other : this;
+    this.do(() => linkSync(placeIn(this.at, name), placeIn(folder.at, to)));
   }
 
   async copyIn(path: string, name: string): Promise<void> {
@@ -216,16 +327,21 @@ export class FolderByPath extends Held {
     });
   }
 
-  rename(from: string, to: string): void {
-    this.do(() => renameSync(join(this.at, from), join(this.at, to)));
+  rename(from: EntryName, to: EntryName, other?: HeldFolder): void {
+    const folder = other instanceof FolderByPath ? other : this;
+    this.do(() => renameSync(placeIn(this.at, from), placeIn(folder.at, to)));
   }
 
-  remove(name: string): void {
-    this.do(() => unlinkSync(join(this.at, name)));
+  remove(name: EntryName): void {
+    this.do(() => unlinkSync(placeIn(this.at, name)));
   }
 
-  protected async removeTree(name: string): Promise<void> {
-    await removeTree(join(this.at, name)).catch((err: unknown) => {
+  removeEmpty(name: EntryName): void {
+    this.do(() => rmdirSync(placeIn(this.at, name)));
+  }
+
+  protected async removeTree(name: EntryName): Promise<void> {
+    await removeTree(placeIn(this.at, name)).catch((err: unknown) => {
       throw this.named(err);
     });
   }
@@ -256,7 +372,7 @@ export class FolderByPath extends Held {
 const isMac = process.platform === 'darwin';
 
 function loadCalls() {
-  const { i32, u32, ptr } = FFIType;
+  const { i32, i64_fast: i64, u32, u64, ptr } = FFIType;
   for (const library of LIBRARIES) {
     try {
       const { symbols } = dlopen(library, {
@@ -266,6 +382,10 @@ function loadCalls() {
         unlinkat: { args: [i32, ptr, i32], returns: i32 },
         fchmodat: { args: [i32, ptr, u32, i32], returns: i32 },
         faccessat: { args: [i32, ptr, i32, i32], returns: i32 },
+        readlinkat: { args: [i32, ptr, ptr, u64], returns: i64 },
+        symlinkat: { args: [ptr, i32, ptr], returns: i32 },
+        linkat: { args: [i32, ptr, i32, ptr, i32], returns: i32 },
+        mkfifo: { args: [ptr, u32], returns: i32 },
       });
       const errno = isMac
         ? dlopen(library, { __error: { args: [], returns: ptr } }).symbols.__error
@@ -281,6 +401,17 @@ function loadCalls() {
 
 let calls: ReturnType<typeof loadCalls> | undefined;
 
+/** Makes a pipe with a name, for its owner only. */
+export function makePipe(path: string): void {
+  const all = (calls ??= loadCalls());
+  if (all.mkfifo(withEnd(path), 0o600) === -1) throw errorFor(all.errno(), 'make a pipe', path);
+}
+
+function errorFor(errno: number, what: string, path: string): Error {
+  const code = Object.entries(system.errno).find(([, number]) => number === errno)?.[0] ?? 'EIO';
+  return withCode(code, `${code}: ${what} "${path}"`);
+}
+
 /** The numbers of the system for the calls above, on macOS and on Linux. */
 const CLOSE_ON_START = isMac ? 0x1000000 : 0o2000000;
 const NOT_THROUGH_LINK = isMac ? 0x20 : 0x100;
@@ -289,11 +420,16 @@ const REMOVE_FOLDER = isMac ? 0x80 : 0x200;
 const ONLY_THROUGH = isMac ? 0x40000000 : PLACE;
 
 const COPIED_AT_ONCE = 1024 * 1024;
+/** No path is longer on any system. */
+const LONGEST_TARGET = 4096;
+
+/** For the system, a name ends with a zero. */
+const withEnd = (name: EntryName): Buffer => (typeof name === 'string' ? Buffer.from(`${name}\0`) : Buffer.concat([name, Buffer.of(0)]));
 
 /** Without `/proc`, as on macOS: the calls of the system that take an opened folder and a name in it. */
 export class FolderByNumber extends Held {
   /** `path` is a real path. */
-  static to(path: string): HeldFolder {
+  static to(path: EntryName): HeldFolder {
     return new FolderByNumber(openSync(sep, FOLDER), sep).down(path);
   }
 
@@ -301,28 +437,26 @@ export class FolderByNumber extends Held {
     super();
   }
 
-  private do(what: string, name: string, call: (all: NonNullable<typeof calls>, fd: number, name: Buffer) => number): number {
+  private do(what: string, name: EntryName, call: (all: NonNullable<typeof calls>, fd: number, name: Buffer) => number): number {
     const all = (calls ??= loadCalls());
-    const result = call(all, this.fd, Buffer.from(`${name}\0`));
+    const result = call(all, this.fd, withEnd(name));
     if (result !== -1) return result;
-    const errno = all.errno();
-    const code = Object.entries(system.errno).find(([, number]) => number === errno)?.[0] ?? 'EIO';
-    throw withCode(code, `${code}: ${what} "${join(this.path, name)}"`);
+    throw errorFor(all.errno(), what, join(this.path, name.toString()));
   }
 
-  private openIn(name: string, flags: number): number {
+  private openIn(name: EntryName, flags: number): number {
     return this.do('open', name, ({ openat }, fd, text) => openat(fd, text, flags | NOFOLLOW | CLOSE_ON_START));
   }
 
-  open(name: string, flags: number): number {
+  open(name: EntryName, flags: number, mode = 0o600): number {
     const fd = this.openIn(name, flags);
-    // Which permissions a new file gets is not said in the call.
-    if (flags & constants.O_CREAT) fchmodSync(fd, 0o600);
+    // Which permissions a new file gets is not said in the call. The access list of the folder is on it already.
+    if (flags & constants.O_CREAT) fchmodSync(fd, mode === 0o600 ? mode : mode & ~process.umask());
     return fd;
   }
 
-  protected enter(name: string): FolderByNumber {
-    const path = join(this.path, name);
+  protected enter(name: EntryName): FolderByNumber {
+    const path = join(this.path, name.toString());
     try {
       return new FolderByNumber(this.openIn(name, FOLDER), path);
     } catch (err) {
@@ -331,12 +465,16 @@ export class FolderByNumber extends Held {
     }
   }
 
-  protected make(name: string, mode: number): void {
+  protected make(name: EntryName, mode: number): void {
     this.do('make', name, ({ mkdirat }, fd, text) => mkdirat(fd, text, mode));
   }
 
-  has(name: string): boolean {
-    return (calls ??= loadCalls()).faccessat(this.fd, Buffer.from(`${name}\0`), 0, NOT_THROUGH_LINK) === 0;
+  has(name: EntryName): boolean {
+    return (calls ??= loadCalls()).faccessat(this.fd, withEnd(name), 0, NOT_THROUGH_LINK) === 0;
+  }
+
+  isAsNew(): boolean {
+    return false;
   }
 
   /** The names come by the path, which may be that of another folder just then: only those that are in this one count. */
@@ -344,8 +482,36 @@ export class FolderByNumber extends Held {
     return (await readdir(this.path, { withFileTypes: true })).filter((entry) => this.has(entry.name));
   }
 
-  openUp(name: string): void {
+  names(): readonly string[] {
+    return readdirSync(this.path).filter((name) => this.has(name));
+  }
+
+  openUp(name: EntryName): void {
     this.do('open up', name, ({ fchmodat }, fd, text) => fchmodat(fd, text, 0o700, NOT_THROUGH_LINK));
+  }
+
+  chmod(name: EntryName, mode: number): void {
+    // macOS would change those of the link itself.
+    try {
+      closeSync(this.openIn(name, ONLY_THROUGH));
+    } catch (err) {
+      if (codeOf(err) !== 'EACCES') throw err;
+    }
+    this.do('change the rights of', name, ({ fchmodat }, fd, text) => fchmodat(fd, text, mode, NOT_THROUGH_LINK));
+  }
+
+  target(name: EntryName): Buffer {
+    const found = Buffer.alloc(LONGEST_TARGET);
+    return found.subarray(0, this.do('read', name, ({ readlinkat }, fd, text) => Number(readlinkat(fd, text, found, found.length))));
+  }
+
+  makeLink(name: EntryName, target: Buffer): void {
+    this.do('make a link', name, ({ symlinkat }, fd, text) => symlinkat(withEnd(target), fd, text));
+  }
+
+  alsoAs(name: EntryName, other: HeldFolder, to: EntryName): void {
+    const folder = other instanceof FolderByNumber ? other : this;
+    this.do('link', name, ({ linkat }, fd, text) => linkat(fd, text, folder.fd, withEnd(to), 0));
   }
 
   async copyIn(path: string, name: string): Promise<void> {
@@ -369,15 +535,20 @@ export class FolderByNumber extends Held {
     }
   }
 
-  rename(from: string, to: string): void {
-    this.do('rename', from, ({ renameat }, fd, text) => renameat(fd, text, fd, Buffer.from(`${to}\0`)));
+  rename(from: EntryName, to: EntryName, other?: HeldFolder): void {
+    const folder = other instanceof FolderByNumber ? other : this;
+    this.do('rename', from, ({ renameat }, fd, text) => renameat(fd, text, folder.fd, withEnd(to)));
   }
 
-  remove(name: string): void {
+  remove(name: EntryName): void {
     this.do('delete', name, ({ unlinkat }, fd, text) => unlinkat(fd, text, 0));
   }
 
-  protected async removeTree(name: string): Promise<void> {
+  removeEmpty(name: EntryName): void {
+    this.do('delete', name, ({ unlinkat }, fd, text) => unlinkat(fd, text, REMOVE_FOLDER));
+  }
+
+  protected async removeTree(name: EntryName): Promise<void> {
     const pace = new Pace();
     for (let round = 1; ; round += 1) {
       try {
@@ -390,7 +561,7 @@ export class FolderByNumber extends Held {
     }
   }
 
-  private async removeOne(name: string, pace: Pace): Promise<void> {
+  private async removeOne(name: EntryName, pace: Pace): Promise<void> {
     if (pace.isDue()) await pace.rest();
     let folder: FolderByNumber;
     try {
@@ -408,7 +579,7 @@ export class FolderByNumber extends Held {
     } finally {
       folder.close();
     }
-    this.do('delete', name, ({ unlinkat }, fd, text) => unlinkat(fd, text, REMOVE_FOLDER));
+    this.removeEmpty(name);
   }
 
   sync(): void {
@@ -428,8 +599,11 @@ let hasNumbers: boolean | undefined;
 /** Whether the system tells where an opened file is, and lets one go on from an opened folder. */
 const showsOpenFiles = (): boolean => (hasNumbers ??= process.platform === 'linux' && existsSync('/proc/self/fd'));
 
+const isAt = (fd: number, path: EntryName): boolean =>
+  (typeof path === 'string' ? readlinkSync(`/proc/self/fd/${fd}`) === path : readlinkSync(`/proc/self/fd/${fd}`, 'buffer').equals(path));
+
 /** Opens `path` in one go. `undefined`: it has led somewhere else, or nothing certain can be said that way. */
-function openIfThere(path: string, real: string, flags: number): number | undefined {
+function openIfThere(path: EntryName, real: EntryName, flags: number): number | undefined {
   let fd: number;
   try {
     fd = openSync(path, flags);
@@ -437,30 +611,49 @@ function openIfThere(path: string, real: string, flags: number): number | undefi
     if (codeOf(err) === 'ENOENT') throw err;
     return undefined;
   }
-  const found = readlinkSync(`/proc/self/fd/${fd}`);
-  if (found === real || found === path) return fd;
+  if (isAt(fd, real) || (path !== real && isAt(fd, path))) return fd;
   closeSync(fd);
   return undefined;
 }
 
 /** What an error is about when there is a link where none was before. */
-function reasonOf(err: unknown, path: string): unknown {
-  if (!['ELOOP', 'ENOTDIR'].includes(codeOf(err)) || resolveRealOrParent(path) === path) return err;
-  return withCode('ELOOP', `"${path}" leads somewhere else by now: there is a link in its way that was not there before`);
+function reasonOf(err: unknown, path: EntryName): unknown {
+  if (!['ELOOP', 'ENOTDIR'].includes(codeOf(err)) || (typeof path === 'string' && resolveRealOrParent(path) === path)) return err;
+  return leadsElsewhere(path.toString());
 }
 
 /**
  * Opens a folder by its real path, and only if it is there and not somewhere else. `real`: where `path` leads when it goes
  * through a link that GoodVibes itself has put there, see `newFolderBehindLink`.
  */
-export function openFolder(path: string, real = path): HeldFolder {
+export function openFolder(path: EntryName, real = path): HeldFolder {
   try {
     if (!showsOpenFiles()) return FolderByNumber.to(real);
     const fd = openIfThere(path, real, PLACE);
-    return fd === undefined ? FolderByPath.to(real) : new FolderByPath(path, fd);
+    return fd === undefined ? FolderByPath.to(real) : new FolderByPath(path.toString(), fd);
   } catch (err) {
     throw reasonOf(err, real);
   }
+}
+
+/** Linux: a handle on the place of a file or folder, for a rule that is about just this one. Only if it is at this real path, and no link. */
+export function openPlace(path: string): number {
+  const take = (fd: number | undefined): number | undefined => {
+    if (fd === undefined || !fstatSync(fd).isSymbolicLink()) return fd;
+    closeSync(fd);
+    return undefined;
+  };
+  let fd = take(openIfThere(path, path, ANY_PLACE | NOFOLLOW));
+  if (fd === undefined && path !== sep) {
+    const folder = openFolder(dirname(path));
+    try {
+      fd = take(folder.open(basename(path), ANY_PLACE));
+    } finally {
+      folder.close();
+    }
+  }
+  if (fd === undefined) throw leadsElsewhere(path);
+  return fd;
 }
 
 /** The same, with every folder made that is missing on the way. */
@@ -516,6 +709,22 @@ export function thoseInPlace(paths: readonly string[]): ReadonlySet<string> {
   return found;
 }
 
+/** Deletes a folder with all that is in it, by its real path and only there. One that is gone already is no error. */
+export async function removeInPlace(path: string): Promise<void> {
+  let around: HeldFolder;
+  try {
+    around = openFolder(dirname(path));
+  } catch (err) {
+    if (codeOf(err) === 'ENOENT') return;
+    throw err;
+  }
+  try {
+    await around.removeAll(basename(path));
+  } finally {
+    around.close();
+  }
+}
+
 /** Writes all of `buf` to an open file, from `at` on when it is given: one `writeSync` may take only a part, for example on a full disk. */
 export function writeAllSync(fd: number, buf: Uint8Array, at?: number): void {
   let offset = 0;
@@ -544,15 +753,20 @@ function removeUnfinished(folder: HeldFolder, unfinished: string): void {
   }
 }
 
-/** Writes a file so that it is there whole or not at all, also after the power has gone. */
-export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode: number): void {
+/**
+ * Writes a file so that it is there whole or not at all, also after the power has gone. With `mode` it is one of GoodVibes'
+ * own. Without, it is the person's: see `putWholeIn`.
+ */
+export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode?: number): void {
   for (const hear of folderListeners) hear(folder.path);
   const unfinished = unfinishedName(name);
-  const fd = folder.open(unfinished, NEW_FILE);
+  const isNew = mode === undefined && !folder.has(name);
+  const fd = folder.open(unfinished, NEW_FILE, isNew ? FOR_OTHERS : 0o600);
   try {
     try {
       writeAllSync(fd, bytes);
-      setMode(fd, mode);
+      if (mode === undefined) takeOver(folder, name, fd, isNew);
+      else setMode(fd, mode);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
@@ -571,31 +785,47 @@ export function writeWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array
 
 const WRITTEN_AT_ONCE = 16 * 1024 * 1024;
 
-/** Who may do what with a file that takes the place of this one, and all else that belongs to it. `mode`: for one that is new. */
-function takeOver(folder: HeldFolder, name: string, fd: number, mode: number): void {
+/** Gives a file what a new one in this folder has. */
+function makeAsNew(folder: HeldFolder, name: string, fd: number): void {
+  const unfinished = unfinishedName(name);
+  const example = folder.open(unfinished, NEW_FILE, FOR_OTHERS);
+  try {
+    carryOver(example, fd);
+  } finally {
+    closeSync(example);
+    removeUnfinished(folder, unfinished);
+  }
+}
+
+/** Who may do what with a file that takes the place of this one, and all else that belongs to it. `isNew`: it was made as one. */
+function takeOver(folder: HeldFolder, name: string, fd: number, isNew: boolean): void {
   let old: number;
   try {
     old = folder.open(name, TO_READ);
   } catch (err) {
     // What can't be looked at may well be closed to others.
-    return setMode(fd, ['ENOENT', 'ELOOP'].includes(codeOf(err)) ? mode : 0o600);
+    if (!['ENOENT', 'ELOOP'].includes(codeOf(err))) setMode(fd, 0o600);
+    else if (!isNew) makeAsNew(folder, name, fd);
+    return;
   }
   try {
     if (fstatSync(old).isFile()) carryOver(old, fd);
-    else setMode(fd, mode);
+    else if (!isNew) makeAsNew(folder, name, fd);
   } finally {
     closeSync(old);
   }
 }
 
 /**
- * The same while everything else goes on, however long the drive takes. A file that is there already gives its group, its
- * access list and its attributes on. `check` runs at the very last moment, and when it throws, that file stays.
+ * Writes a file of the person's in the same way, while everything else goes on, however long the drive takes. One that is
+ * there already gives its group, its access list and its attributes on, and a new one gets what any program's new files get
+ * there. `check` runs at the very last moment, and when it throws, nothing changes.
  */
-export async function putWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, mode: number, check: () => void): Promise<void> {
+export async function putWholeIn(folder: HeldFolder, name: string, bytes: Uint8Array, check: () => void): Promise<void> {
   for (const hear of folderListeners) hear(folder.path);
   const unfinished = unfinishedName(name);
-  const fd = folder.open(unfinished, NEW_FILE);
+  const isNew = !folder.has(name);
+  const fd = folder.open(unfinished, NEW_FILE, isNew ? FOR_OTHERS : 0o600);
   try {
     try {
       for (let at = 0; at < bytes.byteLength;) {
@@ -603,7 +833,7 @@ export async function putWholeIn(folder: HeldFolder, name: string, bytes: Uint8A
         if (bytesWritten <= 0) throw new Error(`Only ${at} of ${bytes.byteLength} bytes could be written.`);
         at += bytesWritten;
       }
-      takeOver(folder, name, fd, mode);
+      takeOver(folder, name, fd, isNew);
       await syncFile(fd);
     } finally {
       closeSync(fd);

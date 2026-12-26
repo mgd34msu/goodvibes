@@ -1,14 +1,16 @@
-import { mkdirSync, rmdirSync, rmSync } from 'node:fs';
+import { relative } from 'node:path';
 import type { CheckpointRecord } from '@goodvibes/contracts';
-import { assertSafeWorkspaceDir, Pace, removeTreeSync } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, makeWorkFolder, Pace, removeTreeSync } from '@goodvibes/sandbox';
 import { findFilesToKeep, findIgnoredNow, foldersOf, foldersOfAll, nameTogether, readCheckpoint } from './checkpoint-notes.ts';
-import { createSafetyCheckpoint, storeFiles, type StoredFiles } from './checkpoints.ts';
+import { createSafetyCheckpoint, isAtOrIn, storeFiles, type StoredFiles } from './checkpoints.ts';
 import { compareWithCheckpoint, findOthers, hashSizeOf, putFilesBack, type OwnBytes, type Worktree } from './exact-files.ts';
 import { folderOf, isSafeName, look, nameText, placeOf, textName } from './file-names.ts';
+import { closedNamesIn } from './git-runs.ts';
 import { discoverRepoLayout } from './hardening.ts';
+import { HeldFiles } from './held-files.ts';
 import {
-  createTempCheckpointIndexDir, execHardenedGit as git, pickContainment, SingleRepoRestoreRollbackError,
-  type KeepSafetyCheckpoints, type RollbackSyncResult, type VcsContainmentOptions,
+  pickContainment,SingleRepoRestoreRollbackError, type KeepSafetyCheckpoints, type RollbackSyncResult,
+  type VcsContainmentOptions,
 } from './index.ts';
 import { createFolderLookup, createNestedRepositoryLookup, entriesOf, findRepositoriesBelow } from './nested-repositories.ts';
 import { findInIndex, findInTree, FOLDER, SUBMODULE } from './tree-files.ts';
@@ -19,18 +21,6 @@ const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
 function isProtectedEnvFile(relPath: string): boolean {
   const base = relPath.split('/').at(-1) ?? relPath;
   return base === '.env' || base.startsWith('.env.');
-}
-
-/** Removes the folders that a file was in and that are empty now. The folder at `top`, and `below` in it, stay. The name is one as `listGit` gives them. */
-export function removeEmptyFolders(top: string, name: string, below = ''): void {
-  for (let at = name.lastIndexOf('/'); at > below.length; at = name.lastIndexOf('/', at - 1)) {
-    try {
-      // One that has something in it stays.
-      rmdirSync(placeOf(top, name.slice(0, at)));
-    } catch {
-      return;
-    }
-  }
 }
 
 /** What is to be done to the files of a project. All names begin at the top of the repository. */
@@ -54,53 +44,47 @@ async function changeFiles(
 ): Promise<void> {
   const { top } = worktree;
   const pace = new Pace();
-  // Files go before any is written, so that a folder can take the place of a file, and the other way round.
-  for (const name of remove) {
-    const place = placeOf(top, name);
-    if (look(place)?.isDirectory()) {
-      try {
-        rmdirSync(place);
-      } catch {
-        // There is something in it.
-        continue;
-      }
-    } else {
-      rmSync(place, { force: true });
-    }
-    onRemoved(name);
-    removeEmptyFolders(top, name, below);
-    if (pace.isDue()) await pace.rest();
-  }
-
-  // Others can still be in the way, such as ignored files in a folder where a file belongs.
-  const known = new Map<string, boolean>([['', true]]);
-  /** Whether there is a folder at this place. A file or link that is there goes. */
-  const makeWayFor = (folder: string): boolean => {
-    let is = known.get(folder);
-    if (is === undefined) {
-      is = false;
-      if (makeWayFor(folderOf(folder))) {
-        const st = look(placeOf(top, folder));
-        if (st?.isDirectory()) is = true;
-        else if (st) rmSync(placeOf(top, folder), { force: true });
-      }
-      known.set(folder, is);
-    }
-    return is;
-  };
-  for (const name of folders) {
-    const place = placeOf(top, name);
-    const st = makeWayFor(folderOf(name)) ? look(place) : undefined;
-    if (st && !st.isDirectory()) rmSync(place, { force: true });
-    mkdirSync(place, { recursive: true });
-  }
   const files = new Map(write);
-  for (const name of write.keys()) {
-    if (makeWayFor(folderOf(name)) && look(placeOf(top, name))?.isDirectory()) {
-      if (holdsRepositories(name)) files.delete(name);
-      else removeTreeSync(placeOf(top, name));
+  // A folder that files come back to is not made anew: it has its own rights, and programs can be working in it.
+  const staying = new Set([...foldersOfAll([...write.keys(), ...folders]), below]);
+  const held = new HeldFiles(top);
+  try {
+    // Files go before any is written, so that a folder can take the place of a file, and the other way round.
+    for (const name of remove) {
+      if (!look(placeOf(top, name))?.isDirectory()) held.remove(name);
+      // There is something in it.
+      else if (!held.removeEmpty(name)) continue;
+      onRemoved(name);
+      held.removeEmptyAround(name, staying);
+      if (pace.isDue()) await pace.rest();
     }
-    if (pace.isDue()) await pace.rest();
+
+    // Others can still be in the way, such as ignored files in a folder where a file belongs.
+    const known = new Map<string, boolean>([['', true]]);
+    /** Whether there is a folder at this place. A file or link that is there goes. */
+    const makeWayFor = (folder: string): boolean => {
+      let is = known.get(folder);
+      if (is === undefined) {
+        is = false;
+        if (makeWayFor(folderOf(folder))) {
+          const st = look(placeOf(top, folder));
+          if (st?.isDirectory()) is = true;
+          else if (st) held.remove(folder);
+        }
+        known.set(folder, is);
+      }
+      return is;
+    };
+    for (const name of folders) held.makeFolder(name);
+    for (const name of write.keys()) {
+      if (makeWayFor(folderOf(name)) && look(placeOf(top, name))?.isDirectory()) {
+        if (holdsRepositories(name)) files.delete(name);
+        else await held.removeAll(name);
+      }
+      if (pace.isDue()) await pace.rest();
+    }
+  } finally {
+    held.close();
   }
   // Without the user's real index, so that what is staged stays staged.
   await putFilesBack(worktree, files, own);
@@ -130,21 +114,12 @@ export async function restoreHiddenCheckpoint(input: RestoreInput): Promise<Roll
     throw new Error(`Invalid checkpoint commitSha: "${input.checkpoint.commitSha}"`);
   }
 
-  // 1. Validate repository, checkpoint commit and subdirectory prefix BEFORE anything is changed.
-  const [commit, prefix] = await whenAllEnded([
-    git(cwd, ['rev-parse', '--verify', `${input.checkpoint.commitSha}^{commit}`], c),
-    git(cwd, ['rev-parse', '--show-prefix'], c),
-  ]);
-  if (!commit.ok) {
-    throw new Error(`Checkpoint commit "${input.checkpoint.commitSha}" not found: ${commit.stderr || commit.stdout}`);
-  }
-  if (!prefix.ok) {
-    throw new Error(`Checkpoint restore failed to inspect repository prefix: ${prefix.stderr || prefix.stdout}`);
-  }
+  // 1. Make sure of the repository and the checkpoint BEFORE anything is changed.
   // Names are as `listGit` gives them, and from the top of the repository. Only what is below the open folder goes back.
   const top = discoverRepoLayout(cwd).worktreeRoot ?? cwd;
-  const below = textName(prefix.stdout.replace(/\/?\r?\n$/, ''));
-  const target = await readCheckpoint(top, commit.stdout.trim(), c);
+  const below = textName(relative(top, cwd));
+  const target = await readCheckpoint(top, input.checkpoint.commitSha, c);
+  if (target === undefined) throw new Error(`The checkpoint ${input.checkpoint.id} is not there any more: its commit ${input.checkpoint.commitSha} was not found in ${top}.`);
 
   // 2. Capture pre-restore safety checkpoint FIRST so every rewind is reversible ("restore-the-restore")
   //    and a file restore that fails partway can be undone.
@@ -161,7 +136,7 @@ export async function restoreHiddenCheckpoint(input: RestoreInput): Promise<Roll
   if (safetyCheckpoint) input.keepSafetyCheckpoints?.([safetyCheckpoint]);
   const now = saved?.files ?? input.now ?? await storeFiles(toStore);
 
-  const tmpDir = createTempCheckpointIndexDir(cwd);
+  const tmpDir = makeWorkFolder();
   try {
     // 3. Find out what is to be done.
     const worktree: Worktree = { top, tmpDir, hashSize: hashSizeOf(target.commit), containment: c };
@@ -187,9 +162,10 @@ export async function restoreHiddenCheckpoint(input: RestoreInput): Promise<Roll
 
     // Files and folders that can't be read are not in what was saved. So they stay, also where a file of the checkpoint belongs.
     const unreadable = new Set<string>();
+    const closedToCommands = new Set(closedNamesIn(top));
     for (const name of now.notHeld) {
       if (!isBelow(name)) continue;
-      if (look(placeOf(top, name))?.isDirectory() && entriesOf(placeOf(top, name)).length > 0) holdsRepositories(name);
+      if (!closedToCommands.has(name) && look(placeOf(top, name))?.isDirectory() && entriesOf(placeOf(top, name)).length > 0) holdsRepositories(name);
       else unreadable.add(name);
     }
     const aroundUnreadable = new Set(foldersOfAll(unreadable));
@@ -230,7 +206,7 @@ export async function restoreHiddenCheckpoint(input: RestoreInput): Promise<Roll
       if (belongsToNested(name) || (ignored.has(name) && !(isCommitted(name) && isTrackedButIgnored.has(name)))) return false;
       return isFolder(folderOf(name)) && look(placeOf(top, name))?.isDirectory() === false;
     });
-    const toKeep = await findFilesToKeep({ top, checkpoint: target, files: added, tmpDir }, c);
+    const toKeep = await findFilesToKeep({ top, checkpoint: target, files: added, tmpDir, ignoresCase: now.ignoresCase }, c);
     const kept = added.filter((name) => toKeep.has(name));
     const foldersThen = [...await findInTree(top, target.commit, foldersOfAll(kept), c)].flatMap(([folder, content]) => (content.startsWith(FOLDER) ? [folder] : []));
 
@@ -294,6 +270,12 @@ export async function restoreHiddenCheckpoint(input: RestoreInput): Promise<Roll
 
     /** As the open folder has it. */
     const forCaller = (name: string): string => nameText(below ? name.slice(below.length + 1) : name);
+    // No checkpoint holds what commands can't read, apart from older ones. There is only something to say of it when it differs.
+    for (const name of closedToCommands) {
+      const st = look(placeOf(top, name));
+      const isChanged = st?.isFile() === true && st.mtimeMs > input.checkpoint.createdAt;
+      if (!isChanged && ![...differences].some(([file, { head }]) => head !== null && isAtOrIn(file, [name]))) unreadable.delete(name);
+    }
     // One that stood in the way of a file of the checkpoint is gone. What is saved before a restore holds it.
     const notRemoved = nameTogether(
       kept.filter((name) => look(placeOf(top, name))?.isDirectory() === false),

@@ -602,6 +602,8 @@ export class MuseAgentDriver implements AgentDriver {
       signal: AbortSignal;
       turnAbort: AbortController;
       output: string;
+      /** The message that `output` ends with. */
+      lastMessage?: string;
       usage?: DriverTurnUsage | undefined;
       /** Only shortens the conversation: it ends with that item, whatever turn Muse counts it to. */
       readonly isCompaction: boolean;
@@ -1141,12 +1143,15 @@ export class MuseAgentDriver implements AgentDriver {
         joinedTurnIds.add(notifTurnId);
       }
 
-      const appendMuseDelta = (chunk: string): void => {
+      const appendMuseDelta = (chunk: string, messageKey: string): void => {
         if (!chunk || !activeTurn) return;
         const turnRef = activeTurn;
-        turnRef.output += chunk;
+        // Muse can write several messages in one turn, as when one was added to it.
+        const shown = turnRef.output && messageKey !== turnRef.lastMessage ? `\n\n${chunk}` : chunk;
+        turnRef.lastMessage = messageKey;
+        turnRef.output += shown;
         safeInvokeCallback(() => {
-          turnRef.callbacks.onDelta(chunk);
+          turnRef.callbacks.onDelta(shown);
         });
       };
 
@@ -1215,7 +1220,7 @@ export class MuseAgentDriver implements AgentDriver {
           }
           recordItemDelta(deltaKey, delta);
           if (!hasDeltaId) sawUnkeyedItemDelta = true;
-          appendMuseDelta(delta);
+          appendMuseDelta(delta, deltaKey);
         }
       } else if (method === 'item/started' || method === 'item/updated' || method === 'item/completed') {
         const item = notifItemObj ?? params;
@@ -1295,11 +1300,11 @@ export class MuseAgentDriver implements AgentDriver {
               }
             }
             if (prevLen === 0) {
-              appendMuseDelta(text);
+              appendMuseDelta(text, msgKey);
               recordItemFullText(msgKey, text);
             } else if (text.startsWith(prevText)) {
               if (text.length > prevLen) {
-                appendMuseDelta(text.slice(prevLen));
+                appendMuseDelta(text.slice(prevLen), matchedUnkeyed ? '__agent__' : msgKey);
                 recordItemFullText(msgKey, text);
                 if (matchedUnkeyed) {
                   recordItemFullText('__agent__', text);

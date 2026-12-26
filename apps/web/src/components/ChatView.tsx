@@ -34,6 +34,7 @@ import {
   programState,
   secretPromptIn,
   suggestedNextMessage,
+  whyNotDone,
   type ClientRuntimeState,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
@@ -176,6 +177,9 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
 };
 
 const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
+
+/** So many files are listed at once while one is named in a message. */
+const FILES_LISTED = 100;
 
 /** A click in the list above the message box leaves the keyboard in the box. */
 const keepFocus = (e: MouseEvent): void => e.preventDefault();
@@ -467,7 +471,9 @@ export function ChatView(props: {
 
   // Slash & @file popup keyboard navigation state
   const [slashIndex, setSlashIndex] = useState(0);
-  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
+  const [foundFiles, setFoundFiles] = useState<readonly string[]>([]);
+  const mentionFiles = foundFiles.slice(0, FILES_LISTED);
+  const fileSearchRef = useRef<AbortController | undefined>(undefined);
   const [mentionIndex, setMentionIndex] = useState(0);
 
   // In-chat search (Ctrl+F)
@@ -964,31 +970,36 @@ export function ChatView(props: {
 
   useEffect(() => {
     if (mentionQuery === undefined || !client || connection !== 'connected') {
-      setMentionFiles([]);
+      setFoundFiles([]);
       return undefined;
     }
-    let cancelled = false;
+    // The service reads the whole folder for it, which it must not go on with for a name nobody looks for any more
+    const search = new AbortController();
+    fileSearchRef.current = search;
+    const params = { cwd: activeCwd || '.', query: mentionQuery.replace(/^"/, ''), limit: FILES_LISTED + 1 };
     const timer = setTimeout(() => {
-      void client
-        .call<{ files: string[] }>('workspace.files', { cwd: activeCwd || '.', query: mentionQuery.replace(/^"/, ''), limit: 100 })
-        .then((res) => {
-          if (cancelled) return;
-          setMentionFiles(res.files ?? []);
-          setMentionIndex(0);
-        })
-        .catch(() => {
-          if (!cancelled) setMentionFiles([]);
-        });
+      void client.call<{ files: string[] }>('workspace.files', params, { signal: search.signal }).then(({ files }) => {
+        if (search.signal.aborted) return;
+        setFoundFiles(files);
+        setMentionIndex(0);
+      }, () => {
+        if (!search.signal.aborted) setFoundFiles([]);
+      });
     }, 100);
     return () => {
-      cancelled = true;
+      search.abort();
       clearTimeout(timer);
     };
-  }, [mentionQuery, client, connection, activeCwd]);
+  }, [mentionQuery, client, connection, activeCwd, activeSessionId]);
+
+  const closeFileList = (): void => {
+    fileSearchRef.current?.abort();
+    setFoundFiles([]);
+  };
 
   const applyMention = (filePath: string): void => {
     setComposer((prev) => completeMention(prev, mentionOf(filePath)));
-    setMentionFiles([]);
+    closeFileList();
   };
 
   const ingestFiles = async (fileList: FileList | readonly File[]): Promise<void> => {
@@ -1617,7 +1628,7 @@ export function ChatView(props: {
         {isLoading ? (
           loadError !== undefined && connection === 'connected' ? (
             <div className="gv-lazy-fallback gv-row-wrap" role="alert">
-              <span>The messages could not be loaded: {loadError}</span>
+              <span>{whyNotDone('The messages could not be loaded', loadError)}</span>
               {onLoadAgain && <button type="button" className="gv-btn" onClick={onLoadAgain}>Try again</button>}
             </div>
           ) : <div className="gv-lazy-fallback">Loading Chat…</div>
@@ -2174,6 +2185,7 @@ export function ChatView(props: {
                   </button>
                 </span>
               ))}
+              {foundFiles.length > FILES_LISTED && <div className="gv-muted" role="status" style={{ fontSize: 12, padding: '7px 10px' }}>More files fit. Type more of the name.</div>}
             </div>
           )}
 
@@ -2220,7 +2232,7 @@ export function ChatView(props: {
               if (e.key === 'Escape' && (slashMatches.length > 0 || mentionFiles.length > 0)) {
                 e.preventDefault();
                 e.stopPropagation();
-                if (mentionFiles.length > 0) setMentionFiles([]);
+                closeFileList();
                 if (slashMatches.length > 0) setComposer((c) => (c.startsWith('/') ? '' : c));
                 return;
               }

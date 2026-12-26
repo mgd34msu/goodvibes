@@ -2,11 +2,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { fromService, NotReachedError, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PanelTablePart } from '@goodvibes/contracts/panel-table';
 import { lazy } from '../lib/lazy-part.ts';
-import {
-  MAX_SANDBOXED_HTML_BYTES,
-  SandboxedHtmlTooLargeError,
-  hardenSandboxedSrcDocHtml,
-} from '../lib/sandbox-html-csp.ts';
+import { hardenSandboxedSrcDocHtml } from '../lib/sandbox-html-csp.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
@@ -103,6 +99,8 @@ export interface RenderedPluginPanel {
   readonly actions?: readonly PluginPanelAction[] | undefined;
   readonly hasActions?: boolean | undefined;
   readonly hasUiHtml?: boolean | undefined;
+  /** Of the plugin's style sheet, which its pages come without then. */
+  readonly styleSheetVersion?: string | undefined;
 }
 
 export interface NormalizedStructuredPluginPanel {
@@ -158,6 +156,18 @@ export function buildPluginPanelHtmlUrl(
     // Reject malformed or non-HTTP(S) base URLs and fall back to relative path
   }
   return path;
+}
+
+/** Why the service refused it, in its own words. */
+function refusal(status: number, body: string): Error {
+  let why = `GoodVibes answered with error ${status}.`;
+  try {
+    const said: unknown = JSON.parse(body);
+    if (typeof said === 'object' && said !== null && 'message' in said && typeof said.message === 'string') why = said.message;
+  } catch {
+    // Not from the service itself.
+  }
+  return new Error(`The page could not be loaded: ${why}`);
 }
 
 export function extractInitialFormValues(form: PluginPanelForm): Record<string, string | boolean> {
@@ -411,7 +421,9 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   const [authHtmlLoading, setAuthHtmlLoading] = useState(false);
   const [authHtmlError, setAuthHtmlError] = useState<string | null>(null);
   /** The page in the frame as the plugin gave it. The same one again leaves the frame alone, with what is typed there. */
-  const shownHtml = useRef<{ readonly raw: string; readonly remade: number } | null>(null);
+  const shownHtml = useRef<{ readonly raw: string; readonly styleSheet: string | undefined; readonly remade: number } | null>(null);
+  /** The style sheet it was fetched with, for the next page of the same plugin. */
+  const keptSheet = useRef<{ readonly address: string; readonly text: string } | null>(null);
 
   const isRelayTransport = Boolean(
     client && (
@@ -429,14 +441,16 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     setAuthHtmlError(null);
   });
 
-  const showHtml = (raw: string): void => {
-    if (shownHtml.current?.raw === raw && shownHtml.current.remade === remade) return;
+  const showHtml = (raw: string, styleSheet: string | undefined): void => {
+    const shown = shownHtml.current;
+    if (shown?.raw === raw && shown.styleSheet === styleSheet && shown.remade === remade) return;
     const doc = hardenSandboxedSrcDocHtml(raw, {
       allowForms: false,
       allowInlineScripts: true,
       navigationRevokeToken: createNavigationRevokeToken(),
+      styleSheet,
     });
-    shownHtml.current = { raw, remade };
+    shownHtml.current = { raw, styleSheet, remade };
     setAuthHtmlDoc(doc);
   };
 
@@ -453,49 +467,44 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     setAuthHtmlLoading(true);
     setAuthHtmlError(null);
 
-    const loadHtml = async (): Promise<void> => {
-      try {
-        const panelPath = buildPluginPanelHtmlUrl(undefined, panel.pluginId, panel.id);
-        if (isRelayTransport) {
-          const tunnel = client.getRelayTunnel?.();
-          if (!tunnel || !tunnel.isConnected) {
-            throw new NotReachedError();
-          }
-          const resp = await tunnel.request({
-            method: 'GET',
-            path: panelPath,
-            headers: activeBearerToken ? { authorization: `Bearer ${activeBearerToken}` } : {},
-          });
-          if (!hostGuard.isCurrent(req)) return;
-          if (resp.status < 200 || resp.status >= 300) {
-            throw new Error(`The page could not be loaded (HTTP ${resp.status})`);
-          }
-          if (resp.body.byteLength > MAX_SANDBOXED_HTML_BYTES) {
-            throw new SandboxedHtmlTooLargeError(resp.body.byteLength, MAX_SANDBOXED_HTML_BYTES);
-          }
-          showHtml(new TextDecoder('utf-8', { fatal: false }).decode(resp.body));
-          return;
-        }
-        const targetUrl = buildPluginPanelHtmlUrl(httpBaseUrl, panel.pluginId, panel.id);
-        const resp = await fromService(fetch(targetUrl, {
+    const fetchText = async (address: string): Promise<string> => {
+      if (!isRelayTransport) {
+        const resp = await fromService(fetch(address, {
           method: 'GET',
           headers: activeBearerToken ? { Authorization: `Bearer ${activeBearerToken}` } : {},
           ...(abort ? { signal: abort.signal } : {}),
         }), abort?.signal);
-        if (!hostGuard.isCurrent(req)) return;
-        if (!resp.ok) {
-          throw new Error(`The page could not be loaded (HTTP ${resp.status})`);
-        }
-        const contentLenHeader = resp.headers?.get?.('content-length');
-        if (contentLenHeader) {
-          const declaredLen = Number.parseInt(contentLenHeader, 10);
-          if (Number.isFinite(declaredLen) && declaredLen > MAX_SANDBOXED_HTML_BYTES) {
-            throw new SandboxedHtmlTooLargeError(declaredLen, MAX_SANDBOXED_HTML_BYTES);
-          }
-        }
-        const rawHtml = await resp.text();
+        const text = await fromService(resp.text(), abort?.signal);
+        if (!resp.ok) throw refusal(resp.status, text);
+        return text;
+      }
+      const tunnel = client.getRelayTunnel?.();
+      if (!tunnel || !tunnel.isConnected) throw new NotReachedError();
+      const resp = await tunnel.request({
+        method: 'GET',
+        path: address,
+        headers: activeBearerToken ? { authorization: `Bearer ${activeBearerToken}` } : {},
+      });
+      const text = new TextDecoder('utf-8', { fatal: false }).decode(resp.body);
+      if (resp.status < 200 || resp.status >= 300) throw refusal(resp.status, text);
+      return text;
+    };
+
+    const loadHtml = async (): Promise<void> => {
+      try {
+        const address = buildPluginPanelHtmlUrl(isRelayTransport ? undefined : httpBaseUrl, panel.pluginId, panel.id);
+        const { styleSheetVersion } = panel;
+        const sheetAddress = styleSheetVersion === undefined
+          ? undefined
+          : `${address}?part=style-sheet&version=${encodeURIComponent(styleSheetVersion)}`;
+        const fetchSheet = async (from: string): Promise<string> => (keptSheet.current?.address === from ? keptSheet.current.text : fetchText(from));
+        const [rawHtml, styleSheet] = await Promise.all([
+          fetchText(sheetAddress === undefined ? address : `${address}?part=page`),
+          sheetAddress === undefined ? undefined : fetchSheet(sheetAddress),
+        ]);
         if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
-        showHtml(rawHtml);
+        keptSheet.current = sheetAddress === undefined || styleSheet === undefined ? null : { address: sheetAddress, text: styleSheet };
+        showHtml(rawHtml, styleSheet);
       } catch (err) {
         if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
         setAuthHtmlError(err instanceof Error ? err.message : String(err));

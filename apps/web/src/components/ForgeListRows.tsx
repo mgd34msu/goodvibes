@@ -1,4 +1,5 @@
 import { Fragment, useState, type ReactNode } from 'react';
+import { whyNotDone } from '@goodvibes/client-runtime';
 import type { Reading } from '../lib/readings.ts';
 import type { ForgeList } from '../lib/use-forge-list.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
@@ -46,7 +47,7 @@ export function ForgeListRows<T>(props: {
       {rest === 'loading' && <div className="gv-muted" role="status">Loading more {noun}…</div>}
       {rest === 'failed' && !reading && (
         <div className="gv-row-wrap gv-muted" role="status">
-          <span>The rest of the {noun} did not load: {problem}</span>
+          <span>{whyNotDone(`The rest of the ${noun} did not load`, problem)}</span>
           <button type="button" className="gv-btn" onClick={list.goOn}>Try again</button>
         </div>
       )}

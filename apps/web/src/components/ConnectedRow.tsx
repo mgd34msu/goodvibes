@@ -9,8 +9,9 @@ export function ConnectedRow({ name, detail, state, isProblem = false, children 
   readonly children?: ReactNode;
 }) {
   return (
-    <div className="gv-row-between" style={{ fontSize: 12 }}>
-      <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+    // On a phone the buttons go below the text, so that it isn't squeezed beside them.
+    <div className="gv-row-between" style={{ fontSize: 12, flexWrap: 'wrap' }}>
+      <div style={{ flex: '1 1 200px', minWidth: 0, overflowWrap: 'anywhere' }}>
         <strong>{name}</strong> <span className="gv-muted">{detail}</span>
         {state && <div className={isProblem ? 'gv-text-danger' : 'gv-muted'} role={isProblem ? 'alert' : undefined} style={{ fontSize: 11 }}>{state}</div>}
       </div>

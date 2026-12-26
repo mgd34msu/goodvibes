@@ -380,7 +380,10 @@ export class RelayTunnelSession {
     });
 
     socket.onClose((_code, reason) => {
-      this.teardown(new Error(`Relay tunnel closed: ${reason ?? 'disconnected'}`));
+      const end = (): void => this.teardown(new Error(`Relay tunnel closed: ${reason ?? 'disconnected'}`));
+      // What came in before is still read, and given to whoever asked for it: the last answer says why the line was closed.
+      if (this.pendingRecvCount > 0) void this.recvQueue.then(() => setTimeout(end, 0));
+      else end();
     });
   }
 

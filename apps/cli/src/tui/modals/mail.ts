@@ -1,5 +1,5 @@
 /** The mail in the terminal: the mails of a folder, and one of them with its files and its text. */
-import { olderMailLines, type MailOnServer, type OlderMailLine } from '@goodvibes/client-runtime';
+import { olderMailLines, whyNotDone, type MailOnServer, type OlderMailLine } from '@goodvibes/client-runtime';
 import { fileSizeText, MAIL_IS_INCOMPLETE, mailTextWithFiles } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import { rowsInView, type RowsView } from '../paged-rows.ts';
@@ -245,7 +245,7 @@ export function buildMailModal(screen: MailScreen, options: DrawOptions): Surfac
     y += 1;
   }
   if (problem !== undefined) {
-    for (const line of wrapAnsiLine(`This list could not be loaded: ${oneLine(problem)}`, width).slice(0, 5)) {
+    for (const line of wrapAnsiLine(whyNotDone('This list could not be loaded', oneLine(problem)), width).slice(0, 5)) {
       frame.canvas.put(frame.l, y, line, { fg: tokens.error, bold: true });
       y += 1;
     }

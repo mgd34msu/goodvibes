@@ -4,6 +4,7 @@ import {
   inferRouteKindFromUrl,
   isUnknownMethod,
   MultiEnvironmentConnectionPool,
+  whyNotDone,
   type ClientAccess,
   type ClientRoute,
   type ClientRuntimeState,
@@ -1160,7 +1161,7 @@ export class CliMultiHostController {
       }
       const host = this.nameOf(targetEnvId, targetLabel, targetRoutes);
       const why = await whyNoConnection(err, host, { routes: targetRoutes, token: targetToken });
-      throw why instanceof HostNotPairedError ? why : new Error(`Failed to switch to “${sanitizeDisplayText(host.label)}”: ${why.message}`, { cause: err });
+      throw why instanceof HostNotPairedError ? why : new Error(whyNotDone(`Failed to switch to “${sanitizeDisplayText(host.label)}”`, why), { cause: err });
     }
   }
 

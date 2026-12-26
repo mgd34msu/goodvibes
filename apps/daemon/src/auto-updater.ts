@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, renameSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import {
+  ensurePrivateDir,
   freeSpaceIn,
   freeText,
   isDiskFull,
   pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
   readBoundedTextStrict,
   resolveSafePublicDestination,
   sizeText,
@@ -19,7 +19,6 @@ import {
 import { RELEASE_PROGRAMS, unpackedSize, unpackedSizeIn, unpackReleaseArchive } from './archive-extract.ts';
 import {
   compareVersions,
-  formatReceiptTimestamp,
   normalizeVersion,
   parseSemver,
   updateDone,
@@ -27,7 +26,24 @@ import {
   type BootReceipt,
 } from './boot-rollback.ts';
 import { reasonIn } from './checkout-update.ts';
-import { dropInstallation, endInstallation, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation } from './program-places.ts';
+import {
+  canPutInPlace,
+  desktopAsset,
+  installPackage,
+  keepPackages,
+  ownEnvironment,
+  packageFile,
+  packInstalled,
+  serviceIn,
+  takeKept,
+  unpackPackage,
+  whatCanBeUpdated,
+  whatToDo,
+  type DesktopPackage,
+  type PackagedProgram,
+} from './desktop-package.ts';
+import { logProblem } from './log-problem.ts';
+import { dropInstallation, endInstallation, newWorkFolder, putInPlace, removeLeftovers, stageOf, type Installation, type Place } from './program-places.ts';
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { runCommand } from '@goodvibes/driver-core';
 
@@ -90,6 +106,7 @@ export type UpdateState =
   | 'held-rejected'
   | 'downloading'
   | 'applying'
+  | 'awaiting-password'
   | 'restarting'
   | 'handover-incomplete'
   | 'error';
@@ -115,6 +132,8 @@ export type UpdateCheckOutcome =
   | { readonly status: 'deferred-busy'; readonly version: string; readonly activeWork: readonly string[] }
   | { readonly status: 'updated'; readonly fromVersion: string; readonly toVersion: string; readonly receipt: BootReceipt }
   | { readonly status: 'handover-incomplete'; readonly fromVersion: string; readonly toVersion: string; readonly reason: string }
+  /** The new version of the desktop app is there, and only the user can put it in its place. */
+  | { readonly status: 'by-hand'; readonly version: string; readonly whatToDo: string }
   | { readonly status: 'error'; readonly error: string; readonly alerted: boolean };
 
 export type UpdaterFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -123,6 +142,12 @@ export interface DaemonAutoUpdaterOptions {
   readonly enabled?: boolean | undefined;
   readonly currentVersion: string;
   readonly binaryPath?: string | undefined;
+  /** For the desktop app, which is updated as a whole in place of `binaryPath`. */
+  readonly desktopApp?: {
+    readonly package: DesktopPackage;
+    /** Where the packages are kept that GoodVibes can't put in place by itself. */
+    readonly packages: string;
+  } | undefined;
   readonly assetName?: string | undefined;
   readonly releasesLatestUrl?: string | undefined;
   readonly releasesUrlNow?: (() => string | undefined) | undefined;
@@ -155,6 +180,7 @@ export interface DaemonAutoUpdaterOptions {
 /** Where a user's own request looks when no other feed is set. Automatic updates need the setting. */
 const DEFAULT_RELEASES_URL = 'https://api.github.com/repos/mgd34msu/goodvibes/releases/latest';
 const IDLE_LOOK_MS = 1_000;
+const PLACE_LOOK_MS = 5_000;
 const DEFAULT_CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const DEFAULT_FIRST_CHECK_DELAY_MS = 30_000;
 const DEFAULT_BUSY_RETRY_MS = 60_000;
@@ -165,6 +191,12 @@ const MAX_REDIRECT_HOPS = 5;
 const ANSWER_WITHIN_MS = 30_000;
 /** A download may take as long as it takes, but it ends when nothing more arrives. */
 const NOTHING_ARRIVED_MS = 60_000;
+
+/** Changes when another version is put in the place of the desktop app. */
+function inPlaceOf({ kind, place }: DesktopPackage): string | undefined {
+  const { ino, size, mtimeMs } = statSync(kind === 'appimage' ? place : process.execPath, { throwIfNoEntry: false }) ?? {};
+  return ino === undefined ? undefined : `${ino} ${size} ${mtimeMs}`;
+}
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 const sizeOrNone = (value: unknown): number | undefined =>
@@ -188,11 +220,12 @@ function extractSha256ForAsset(checksumsText: string, assetName: string): string
 /** The files of a release come and are exchanged one after the other, so for a moment they need not belong together. */
 const BEING_PUBLISHED = 'If the release is being published right now, try again in a few minutes';
 const BEING_REPLACED = 'It arrived damaged, or the files of the release are being replaced right now. Try again in a few minutes';
+const NAMES_NO_VERSION = 'the server does not say which version is the newest';
 
 function assertValidSha256Hex(sha256: string, assetName: string): string {
   const normalized = sha256.trim().toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(normalized)) {
-    throw new Error(`Invalid SHA-256 checksum format for "${assetName}"`);
+    throw new Error(`what the release says is the checksum of ${assetName} is none`);
   }
   return normalized;
 }
@@ -215,6 +248,7 @@ export class DaemonAutoUpdater {
   private readonly explicitAssetName: boolean;
   private readonly currentVersion: string;
   private readonly binaryPath?: string | undefined;
+  private readonly desktopApp: DaemonAutoUpdaterOptions['desktopApp'];
   private readonly assetName: string;
   private readonly releasesLatestUrl?: string | undefined;
   private readonly releasesUrlNow?: (() => string | undefined) | undefined;
@@ -256,6 +290,9 @@ export class DaemonAutoUpdater {
   /** The room the last archive needs to be unpacked. */
   private unpacked: { readonly sha256: string; readonly bytes: number } | undefined;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private placeWatch: ReturnType<typeof setInterval> | undefined;
+  /** What was in the place of the desktop app when this program started, or was looked at last. */
+  private placeKnown: string | undefined;
   private stopped = false;
   private readonly stopAbortController = new AbortController();
 
@@ -265,10 +302,12 @@ export class DaemonAutoUpdater {
 
   constructor(options: DaemonAutoUpdaterOptions) {
     this.explicitEnabled = options.enabled;
-    this.explicitAssetName = options.assetName !== undefined;
+    this.explicitAssetName = options.assetName !== undefined || options.desktopApp !== undefined;
     this.currentVersion = options.currentVersion;
-    this.binaryPath = options.binaryPath;
-    this.assetName = options.assetName ?? defaultReleaseAssetName();
+    this.binaryPath = options.desktopApp?.package.place ?? options.binaryPath;
+    this.desktopApp = options.desktopApp;
+    this.placeKnown = options.desktopApp && inPlaceOf(options.desktopApp.package);
+    this.assetName = options.assetName ?? (options.desktopApp ? desktopAsset(options.desktopApp.package) : defaultReleaseAssetName());
     this.releasesLatestUrl = options.releasesLatestUrl;
     this.releasesUrlNow = options.releasesUrlNow;
     this.checkIntervalMs = Math.max(1_000, options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS);
@@ -299,6 +338,8 @@ export class DaemonAutoUpdater {
   }
 
   isEnabled(): boolean {
+    // A dialog that asks for the password comes only when the user has asked for the update.
+    if (this.desktopApp && !canPutInPlace(this.desktopApp.package)) return false;
     if (this.explicitEnabled !== undefined) return this.explicitEnabled;
     return Boolean(this.resolveFeedUrl() && this.binaryPath);
   }
@@ -329,6 +370,10 @@ export class DaemonAutoUpdater {
     this.onReceipt?.(receipt);
   }
 
+  private logUnwritten(what: string, err: unknown): void {
+    logProblem(`${what} could not be written down`, err, this.dataDir ?? '.');
+  }
+
   start(): void {
     this.scheduleSuspended = false;
     if (!this.isEnabled() || this.stopped || this.paused || this.timer) return;
@@ -347,6 +392,7 @@ export class DaemonAutoUpdater {
   /** Permanently stop the updater during daemon shutdown. */
   stop(): void {
     this.stopped = true;
+    clearInterval(this.placeWatch);
     if (!this.stopAbortController.signal.aborted) {
       this.stopAbortController.abort(new Error('Auto-updater stopped'));
     }
@@ -392,7 +438,7 @@ export class DaemonAutoUpdater {
   }
 
   /** `patience` ends the request in place of the usual time for an answer. */
-  private async fetchSafe(url: string, label: string, headers: Record<string, string>, patience?: AbortSignal): Promise<Response> {
+  private async fetchSafe(url: string, headers: Record<string, string>, patience?: AbortSignal): Promise<Response> {
     const usePinnedRealSocket = this.fetchImpl === fetch;
     let current = await this.resolvePublicHttpsUrl(url);
     const initialOrigin = current.url.origin;
@@ -402,35 +448,35 @@ export class DaemonAutoUpdater {
       if (this.stopped) {
         throw new Error('Auto-updater stopped');
       }
-      const signal = AbortSignal.any([patience ?? AbortSignal.timeout(ANSWER_WITHIN_MS), this.stopAbortController.signal]);
-      const res = usePinnedRealSocket && current.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(current.url, current.addresses, {
+      const silence = patience ?? AbortSignal.timeout(ANSWER_WITHIN_MS);
+      const signal = AbortSignal.any([silence, this.stopAbortController.signal]);
+      const answer = usePinnedRealSocket && current.addresses.length > 0
+        ? pinnedHttpRequestAnyAddress(current.url, current.addresses, {
             method: 'GET',
             headers: activeHeaders,
             signal,
           })
-        : await this.fetchImpl(current.url.toString(), {
+        : this.fetchImpl(current.url.toString(), {
             headers: activeHeaders,
             redirect: 'manual',
             signal,
           });
+      const { host } = current.url;
+      const res = await answer.catch((err: unknown) => {
+        throw patience || !silence.aborted ? err : new Error(`${host} has not answered for ${ANSWER_WITHIN_MS / 1_000} seconds`, { cause: err });
+      });
       if (!isRedirectStatus(res.status)) {
         return res;
       }
       const location = res.headers.get('location');
       await res.body?.cancel().catch(() => {});
       if (!location) {
-        throw new Error(`${label} returned redirect HTTP ${res.status} without Location header`);
-      }
-      if (hop === MAX_REDIRECT_HOPS) {
-        throw new Error(`${label} exceeded maximum redirect hops (${MAX_REDIRECT_HOPS})`);
+        throw new Error(`${host} answered with HTTP ${res.status}, but not with the address to go on to`);
       }
       const nextRaw = new URL(location, current.url).toString();
       const validatedNext = await this.resolvePublicHttpsUrl(nextRaw);
       const nextStr = validatedNext.url.toString();
-      if (visited.has(nextStr)) {
-        throw new Error(`${label} redirect loop detected`);
-      }
+      if (visited.has(nextStr)) break;
       if (validatedNext.url.origin !== initialOrigin) {
         const cleaned: Record<string, string> = {};
         for (const [k, v] of Object.entries(activeHeaders)) {
@@ -453,21 +499,27 @@ export class DaemonAutoUpdater {
       visited.add(nextStr);
       current = validatedNext;
     }
-    throw new Error(`${label} redirect resolution failed`);
+    throw new Error(`${current.url.host} only ever names another address to go on to`);
   }
 
   private async resolveLatestManifest(feedUrl: string): Promise<ReleaseAssetManifest> {
-    const res = await this.fetchSafe(feedUrl, 'update.releasesUrl', {
+    const res = await this.fetchSafe(feedUrl, {
       Accept: 'application/json',
       'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
     });
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
-      throw new Error(`Release feed returned HTTP ${res.status}`);
+      throw new Error(`the server answered with HTTP ${res.status}`);
     }
-    const rawJson = await readBoundedJsonStrict(res, this.maxMetadataBytes, 'Release feed');
+    const text = await readBoundedTextStrict(res, this.maxMetadataBytes, 'The answer about the newest version');
+    let rawJson: unknown;
+    try {
+      rawJson = JSON.parse(text);
+    } catch {
+      // No answer about a version either.
+    }
     if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
-      throw new Error('Release feed must return a JSON object');
+      throw new Error(NAMES_NO_VERSION);
     }
     const data = rawJson as Record<string, unknown>;
     const rawVersion = typeof data['version'] === 'string'
@@ -476,11 +528,11 @@ export class DaemonAutoUpdater {
         ? data['tag_name']
         : '';
     if (!rawVersion) {
-      throw new Error('Release feed missing version/tag_name');
+      throw new Error(NAMES_NO_VERSION);
     }
     const version = normalizeVersion(rawVersion);
     if (!parseSemver(version)) {
-      throw new Error(`Release feed returned invalid semver version "${rawVersion}"`);
+      throw new Error(`the server calls the newest version "${firstChars(rawVersion, 100)}", which is no version number`);
     }
 
     // Direct manifest format: { version, assetUrl, sha256, size?, assetName?, format? }
@@ -528,14 +580,14 @@ export class DaemonAutoUpdater {
       if (!sumsAsset || typeof sumsAsset['browser_download_url'] !== 'string') {
         throw new Error(`${version} has no checksum of ${matchedAssetName}. ${BEING_PUBLISHED}`);
       }
-      const sumsRes = await this.fetchSafe(sumsAsset['browser_download_url'], 'update.checksumsUrl', {
+      const sumsRes = await this.fetchSafe(sumsAsset['browser_download_url'], {
         'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
       });
       if (!sumsRes.ok) {
         await sumsRes.body?.cancel().catch(() => {});
         throw new Error(`the server answered with HTTP ${sumsRes.status} for the checksums of ${version}. ${BEING_PUBLISHED}`);
       }
-      const sumsText = await readBoundedTextStrict(sumsRes, this.maxMetadataBytes, 'Checksum manifest');
+      const sumsText = await readBoundedTextStrict(sumsRes, this.maxMetadataBytes, 'The list of checksums');
       const parsedDigest = extractSha256ForAsset(sumsText, matchedAssetName);
       if (!parsedDigest) {
         throw new Error(`${version} has no checksum of ${matchedAssetName}. ${BEING_PUBLISHED}`);
@@ -593,6 +645,11 @@ export class DaemonAutoUpdater {
     return this.requestRestart !== undefined;
   }
 
+  /** Where the desktop app is that this updates. */
+  get appPlace(): string | undefined {
+    return this.desktopApp?.package.place;
+  }
+
   /** Whether the update has to be put off for running work; the user's own request waits for it here instead. */
   private async mustPutOff(): Promise<boolean> {
     while (!this.isIdle()) {
@@ -614,10 +671,10 @@ export class DaemonAutoUpdater {
         this.emitReceipt({
           at: ts,
           kind: 'update-recovered',
-          message: `Auto-updater recovered at ${formatReceiptTimestamp(ts)}`,
+          message: 'Updates work again.',
         });
       } catch (err) {
-        console.warn(`[goodvibes-daemon] That updates work again could not be written down: ${messageOf(err)}`);
+        this.logUnwritten('That updates work again', err);
       }
     } else {
       this.lastError = undefined;
@@ -625,13 +682,12 @@ export class DaemonAutoUpdater {
   }
 
   /** Starts a new program once, before it takes the place of the old one. Throws when it cannot run here or is another version. */
-  private async expectRunning(path: string, name: string, { version, sha256 }: ReleaseAssetManifest): Promise<void> {
-    const env: Record<string, string> = {};
-    for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
+  private async expectRunning({ name, command }: PackagedProgram, { version, sha256 }: Pick<ReleaseAssetManifest, 'version' | 'sha256'>): Promise<void> {
+    const [path = ''] = command;
     let why: string | undefined;
     try {
-      const { exitCode, stdout, stderr, stopped } = await runCommand([path, '--version'], {
-        env,
+      const { exitCode, stdout, stderr, stopped } = await runCommand(command, {
+        env: ownEnvironment(),
         signal: this.stopAbortController.signal,
         stuckAfterMs: STUCK_AFTER_MS,
       });
@@ -664,7 +720,7 @@ export class DaemonAutoUpdater {
   /** The room an archive on the server needs to be unpacked. Undefined when the server doesn't give the end of a file by itself. */
   private async unpackedOnServer(assetUrl: string, size: number): Promise<number | undefined> {
     try {
-      const response = await this.fetchSafe(assetUrl, 'update.assetUrl', {
+      const response = await this.fetchSafe(assetUrl, {
         'User-Agent': `goodvibes-daemon/${this.currentVersion}`,
         Range: `bytes=${size - 4}-${size - 1}`,
       });
@@ -691,7 +747,7 @@ export class DaemonAutoUpdater {
     };
     waitForMore();
     try {
-      const response = await this.fetchSafe(assetUrl, 'update.assetUrl', { 'User-Agent': `goodvibes-daemon/${this.currentVersion}` }, silence.signal);
+      const response = await this.fetchSafe(assetUrl, { 'User-Agent': `goodvibes-daemon/${this.currentVersion}` }, silence.signal);
       if (!response.ok) throw new Error(`the server answered with HTTP ${response.status} for the download. ${BEING_PUBLISHED}`);
       const size = stated ?? sizeOrNone(Number(response.headers.get('content-length')));
       if (size !== undefined && size > 4 && this.unpacked?.sha256 !== sha256 && (format ?? detectReleaseAssetFormat(assetUrl, assetName)) !== 'raw') {
@@ -775,16 +831,23 @@ export class DaemonAutoUpdater {
     }
 
     this.setState('downloading');
-    const binDir = dirname(this.binaryPath);
+    const { desktopApp } = this;
+    const isPutInPlace = !desktopApp || canPutInPlace(desktopApp.package);
+    const folder = isPutInPlace ? dirname(this.binaryPath) : desktopApp.packages;
+    const where: Place = { folder, name: basename(this.binaryPath), isAlone: desktopApp !== undefined };
     const work = newWorkFolder();
-    const workDir = join(binDir, work);
-    const downloaded = join(workDir, 'download');
+    const workDir = join(folder, work);
+    // The programs of a Mac go by what a file is called.
+    const downloaded = join(workDir, `download${desktopApp ? extname(this.assetName) : ''}`);
     let installation: Installation;
     try {
-      mkdirSync(binDir, { recursive: true });
-      removeLeftovers(binDir);
+      const debianName = desktopApp && await whatCanBeUpdated(desktopApp.package, this.stopAbortController.signal);
+      if (isPutInPlace) mkdirSync(folder, { recursive: true });
+      else ensurePrivateDir(folder);
+      removeLeftovers(folder);
       mkdirSync(workDir, { mode: 0o700 });
-      await this.download(manifest, downloaded);
+      const isThere = desktopApp && !isPutInPlace && await takeKept(packageFile(folder, desktopApp.package.kind, manifest.version), manifest.sha256, downloaded);
+      if (!isThere) await this.download(manifest, downloaded);
 
       /** The outcome when the swap may not happen now. Nothing of the download stays then. */
       const mayNotSwap = async (): Promise<UpdateCheckOutcome | undefined> => {
@@ -794,7 +857,7 @@ export class DaemonAutoUpdater {
           : await this.mustPutOff()
             ? { status: 'deferred-busy', version: manifest.version, activeWork: this.activeWork ?? [] }
             : undefined;
-        if (outcome) dropInstallation(binDir, work);
+        if (outcome) dropInstallation(where, work);
         return outcome;
       };
       // Extracting takes the processor from replies that run.
@@ -802,46 +865,44 @@ export class DaemonAutoUpdater {
       if (early) return early;
 
       this.setState('applying');
-      const stage = stageOf(binDir, work);
-      const primaryBinName = basename(this.binaryPath);
-      let programs: ReadonlyArray<{ readonly name: string; readonly stagedPath: string }>;
-      if ((manifest.format ?? detectReleaseAssetFormat(manifest.assetUrl, manifest.assetName)) === 'raw') {
-        chmodSync(downloaded, 0o755);
-        mkdirSync(stage, { mode: 0o700 });
-        renameSync(downloaded, join(stage, primaryBinName));
-        programs = [{ name: primaryBinName, stagedPath: join(stage, primaryBinName) }];
-      } else {
-        // The checksum is right, so it is the release as it was published: it may be as big as it is, when there is room for it.
-        this.unpacked = { sha256: manifest.sha256, bytes: unpackedSize(downloaded) };
-        this.expectRoom(binDir, this.unpacked.bytes, manifest.version);
-        ({ binaries: programs } = await unpackReleaseArchive(downloaded, stage).catch((err: NodeJS.ErrnoException) => {
-          // The disk failed, not the archive.
-          throw err.code?.startsWith('E') ? err : this.cannotUse(manifest.sha256, `the archive of ${manifest.version} cannot be used: ${messageOf(err)}. ${this.currentVersion} stays`);
-        }));
-        const requiredBinName = RELEASE_PROGRAMS.has(primaryBinName) ? primaryBinName : 'goodvibes-daemon';
-        if (!programs.some(({ name }) => name === requiredBinName)) {
-          throw this.cannotUse(manifest.sha256, `the archive of ${manifest.version} cannot be used: ${requiredBinName} is missing in it. ${this.currentVersion} stays`);
-        }
-      }
-      for (const { name, stagedPath } of programs) await this.expectRunning(stagedPath, name, manifest);
+      const programs = await this.unpack(manifest, downloaded, folder, stageOf(folder, work));
+      for (const program of programs) await this.expectRunning(program, manifest);
       const late = await mayNotSwap();
       if (late) return late;
       this.setState('applying');
       // What is still to be written is little, but without it the new version could not start.
-      for (const folder of [binDir, this.dataDir ?? binDir]) {
-        this.expectRoom(folder, 0, manifest.version);
-        const problem = whyNoRoom(folder);
+      for (const needed of [folder, this.dataDir ?? folder]) {
+        this.expectRoom(needed, 0, manifest.version);
+        const problem = whyNoRoom(needed);
         if (problem !== undefined) throw new Error(`${problem}. ${this.currentVersion} stays`);
       }
+      // It would be kept as if it were this version.
+      if (desktopApp && inPlaceOf(desktopApp.package) !== this.placeKnown) throw new Error('another version of the desktop app was put in its place meanwhile');
       installation = { from: this.currentVersion, to: manifest.version, at: this.now(), work };
-      putInPlace(binDir, primaryBinName, installation, this.beforeTargetSwap);
+      if (isPutInPlace) {
+        putInPlace(where, installation, this.beforeTargetSwap);
+      } else {
+        // An AppImage is one of its programs itself, and is in the stage by now.
+        const unpacked = join(stageOf(folder, work), where.name);
+        const file = packageFile(folder, desktopApp.package.kind, manifest.version);
+        if (debianName !== undefined) await this.keepInstalled(debianName, folder);
+        renameSync(desktopApp.package.kind === 'appimage' ? unpacked : downloaded, file);
+        keepPackages(folder, (version) => version === manifest.version || version === this.currentVersion);
+        if (debianName !== undefined) this.setState('awaiting-password');
+        if (debianName === undefined || !await installPackage(file, this.stopAbortController.signal)) {
+          dropInstallation(where, work);
+          this.recordRecoveryIfNeeded();
+          this.setState('idle');
+          return { status: 'by-hand', version: manifest.version, whatToDo: whatToDo(desktopApp.package, file) };
+        }
+      }
       this.paused = true;
     } catch (err) {
       // While what it has written still takes up the room it did not find.
       const needed = (manifest.size ?? 0) + (this.unpacked?.sha256 === manifest.sha256 ? this.unpacked.bytes : 0);
-      const reason = isDiskFull(err) ? `${whyDiskFull(err, binDir, needed || undefined)}. ${this.currentVersion} stays` : messageOf(err);
+      const reason = isDiskFull(err) ? `${whyDiskFull(err, folder, needed || undefined)}. ${this.currentVersion} stays` : messageOf(err);
       // What could not be taken back is for the next start.
-      dropInstallation(binDir, work);
+      dropInstallation(where, work);
       if (this.stopped) {
         return { status: 'disabled' };
       }
@@ -854,73 +915,153 @@ export class DaemonAutoUpdater {
     try {
       this.onInstalled?.(this.currentVersion, manifest.version);
       this.emitReceipt(receipt);
-      endInstallation(binDir, installation);
+      endInstallation(where, installation);
     } catch {
       // Best-effort: never abort restart handover after live swap. The next start writes down what is missing
     }
     this.recordRecoveryIfNeeded();
     this.activeWork = undefined;
 
-    // Never tear down the live daemon when no restart handover mechanism is configured — leave the
-    // swapped binary on disk and surface `handover-incomplete` so the running daemon stays responsive!
-    if (!this.requestRestart) {
-      const reason = 'Binary updated on disk, but no service restart handover is configured; restart the daemon to activate the new version';
-      this.paused = true;
-      this.lastError = reason;
-      this.setState('handover-incomplete');
-      this.onIncompleteHandover?.(reason, false);
-      return {
-        status: 'handover-incomplete',
-        fromVersion: this.currentVersion,
-        toVersion: manifest.version,
-        reason,
-      };
-    }
-
+    // The user has had time for something else while they were asked for the password.
+    if (!isPutInPlace) await this.untilIdle();
     if (this.stopped) {
       return { status: 'disabled' };
     }
+    const reason = await this.handOver();
+    return reason === undefined
+      ? { status: 'updated', fromVersion: this.currentVersion, toVersion: manifest.version, receipt }
+      : { status: 'handover-incomplete', fromVersion: this.currentVersion, toVersion: manifest.version, reason };
+  }
 
-    this.setState('restarting');
-
-    // An orderly end, however long the storing takes, and the start of the new version. Any error pauses
-    // the updater, so that nothing is installed twice.
-    try {
-      await this.stopGracefully?.();
-      const handover = await this.requestRestart();
-      if (!handover.ok) {
-        const reason = handover.reason ?? 'Service restart handover was not acknowledged';
-        this.paused = true;
-        this.lastError = reason;
-        this.setState('handover-incomplete');
-        this.onIncompleteHandover?.(reason, true);
-        return {
-          status: 'handover-incomplete',
-          fromVersion: this.currentVersion,
-          toVersion: manifest.version,
-          reason,
-        };
-      }
-    } catch (handoverErr) {
-      const reason = handoverErr instanceof Error ? handoverErr.message : String(handoverErr);
+  /**
+   * An orderly end, however long the storing takes, and the start of the version that is in place now. Says why when that
+   * has not worked. Nothing is installed any more then, so that nothing is installed twice.
+   */
+  private async handOver(): Promise<string | undefined> {
+    const incomplete = (reason: string, isEnding: boolean): string => {
       this.paused = true;
       this.lastError = reason;
       this.setState('handover-incomplete');
-      this.onIncompleteHandover?.(reason, true);
-      return {
-        status: 'handover-incomplete',
-        fromVersion: this.currentVersion,
-        toVersion: manifest.version,
-        reason,
-      };
-    }
-
-    return {
-      status: 'updated',
-      fromVersion: this.currentVersion,
-      toVersion: manifest.version,
-      receipt,
+      this.onIncompleteHandover?.(reason, isEnding);
+      return reason;
     };
+    // Without a way to start it again, the service that runs stays.
+    if (!this.requestRestart) {
+      return incomplete('nothing here can do that. Start it again to use the new version', false);
+    }
+    this.setState('restarting');
+    try {
+      await this.stopGracefully?.();
+      const { ok, reason } = await this.requestRestart();
+      return ok ? undefined : incomplete(reason ?? 'the new version could not be started', true);
+    } catch (err) {
+      return incomplete(messageOf(err), true);
+    }
+  }
+
+  private async untilIdle(): Promise<void> {
+    while (!this.stopped && !this.isIdle()) {
+      this.activeWork = this.describeActiveWork?.() ?? ['active-turn'];
+      this.setState('deferred-busy');
+      await new Promise((resolve) => setTimeout(resolve, IDLE_LOOK_MS));
+    }
+    this.activeWork = undefined;
+  }
+
+  // --- The desktop app ------------------------------------------------------------------------------------------------
+
+  /** Makes a package of the version that is installed, to go back to. */
+  private async keepInstalled(name: string, folder: string): Promise<void> {
+    const file = packageFile(folder, 'system', this.currentVersion);
+    if (existsSync(file)) return;
+    try {
+      await packInstalled(name, file, this.stopAbortController.signal);
+    } catch (err) {
+      logProblem(`${this.currentVersion} could not be kept and can't come back by itself`, err, folder);
+    }
+  }
+
+  /** For when this version has shown that it runs. */
+  dropOldPackages(): void {
+    if (this.desktopApp) keepPackages(this.desktopApp.packages, (version) => compareVersions(version, this.currentVersion) > 0);
+  }
+
+  /**
+   * Has the service start again with a version that somebody else has put in its place: the user, who was told how, or the
+   * system, when it updates everything.
+   */
+  watchPlace(): void {
+    if (!this.desktopApp || !this.requestRestart || this.placeWatch) return;
+    const own = this.desktopApp.package;
+    let last = this.placeKnown;
+    this.placeWatch = setInterval(() => {
+      const now = inPlaceOf(own);
+      const isStill = now === last;
+      last = now;
+      // It is still being written, or nothing is there.
+      if (now === undefined || now === this.placeKnown || !isStill || this.checkingPromise || this.paused) return;
+      this.placeKnown = now;
+      this.checkingPromise = this.takeOverFrom(own).finally(() => { this.checkingPromise = null; });
+      this.checkingPromise.catch((err: unknown) => {
+        console.warn(`[goodvibes-daemon] ${own.place} was replaced, but can't be used: ${messageOf(err)}`);
+      });
+    }, PLACE_LOOK_MS);
+    unrefTimer(this.placeWatch);
+  }
+
+  /** Hands over to what is in place now, when that is another version. */
+  private async takeOverFrom(own: DesktopPackage): Promise<UpdateCheckOutcome> {
+    const { currentVersion } = this;
+    const { exitCode, stdout } = await runCommand([...serviceIn(own), '--version'], {
+      env: ownEnvironment(),
+      signal: this.stopAbortController.signal,
+      stuckAfterMs: STUCK_AFTER_MS,
+    });
+    const version = normalizeVersion(stdout.trim().split(/\s+/).at(-1) ?? '');
+    if (exitCode !== 0 || !parseSemver(version)) throw new Error(`it ended with ${exitCode} when it was asked for its version`);
+    if (version === normalizeVersion(currentVersion)) return { status: 'up-to-date', latestVersion: version };
+    await this.untilIdle();
+    if (this.stopped) return { status: 'disabled' };
+    this.paused = true;
+    const receipt = updateDone(currentVersion, version, this.now());
+    try {
+      this.onInstalled?.(currentVersion, version);
+      this.emitReceipt(receipt);
+    } catch (err) {
+      this.logUnwritten(`The update to ${version}`, err);
+    }
+    const reason = await this.handOver();
+    return reason === undefined
+      ? { status: 'updated', fromVersion: currentVersion, toVersion: version, receipt }
+      : { status: 'handover-incomplete', fromVersion: currentVersion, toVersion: version, reason };
+  }
+
+  /** What the release has for this computer, unpacked beside its place, and what to ask for its version. Throws when it can't be used. */
+  private async unpack(manifest: ReleaseAssetManifest, downloaded: string, folder: string, stage: string): Promise<readonly PackagedProgram[]> {
+    const { sha256, version, assetUrl, assetName, format } = manifest;
+    const cannotUse = (what: string) => (err: NodeJS.ErrnoException): never => {
+      // The disk failed, not the download.
+      if (this.stopped || isDiskFull(err) || err.code?.startsWith('E')) throw err;
+      throw this.cannotUse(sha256, `the ${what} of ${version} cannot be used: ${messageOf(err)}. ${this.currentVersion} stays`);
+    };
+    if (this.desktopApp) return unpackPackage(this.desktopApp.package, downloaded, stage, this.stopAbortController.signal).catch(cannotUse('package'));
+    const service = basename(this.binaryPath ?? '');
+    const asPackaged = (name: string, path: string): PackagedProgram => ({ name, command: [path, '--version'] });
+    if ((format ?? detectReleaseAssetFormat(assetUrl, assetName)) === 'raw') {
+      chmodSync(downloaded, 0o755);
+      mkdirSync(stage, { mode: 0o700 });
+      renameSync(downloaded, join(stage, service));
+      return [asPackaged(service, join(stage, service))];
+    }
+    // The checksum is right, so it is the release as it was published: it may be as big as it is, when there is room for it.
+    this.unpacked = { sha256, bytes: unpackedSize(downloaded) };
+    this.expectRoom(folder, this.unpacked.bytes, version);
+    const { binaries } = await unpackReleaseArchive(downloaded, stage).catch(cannotUse('archive'));
+    const needed = RELEASE_PROGRAMS.has(service) ? service : 'goodvibes-daemon';
+    if (!binaries.some(({ name }) => name === needed)) {
+      throw this.cannotUse(sha256, `the archive of ${version} cannot be used: ${needed} is missing in it. ${this.currentVersion} stays`);
+    }
+    return binaries.map(({ name, stagedPath }) => asPackaged(name, stagedPath));
   }
 
   /** `version` is the one that could not be installed; without it none was found. */
@@ -937,11 +1078,11 @@ export class DaemonAutoUpdater {
       this.lastAlertedAt = ts;
       try {
         this.emitReceipt(version === undefined
-          ? { at: ts, kind: 'update-error', message: `Auto-update check failed at ${formatReceiptTimestamp(ts)}: ${message}` }
+          ? { at: ts, kind: 'update-error', message: `The newest version could not be found out: ${message.replace(/\.$/, '')}.` }
           : updateFailed(version, message, this.currentVersion, ts));
       } catch (err) {
         // A full disk, say, which may be why it has failed.
-        console.warn(`[goodvibes-daemon] That the update failed could not be written down: ${messageOf(err)}`);
+        this.logUnwritten('That the update failed', err);
       }
       return { status: 'error', error: message, alerted: true };
     }

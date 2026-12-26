@@ -1,8 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use crate::spawn_and_reap;
+use crate::{outside, spawn_and_reap};
 
 const FORBIDDEN_SYSTEM_ROOTS: &[&str] = &[
     "/",
@@ -158,13 +157,13 @@ pub(crate) fn reveal_in_file_manager_blocking(
     let target = resolve_reveal_target(path, workspace_root)?;
     #[cfg(target_os = "linux")]
     let cmd = {
-        let mut c = Command::new("xdg-open");
+        let mut c = outside::command("xdg-open");
         c.arg(&target);
         c
     };
     #[cfg(target_os = "macos")]
     let cmd = {
-        let mut c = Command::new("open");
+        let mut c = outside::command("open");
         c.arg("-R").arg(&target);
         c
     };
@@ -178,13 +177,13 @@ pub(crate) fn open_workspace_file_blocking(
     let target = resolve_open_file_target(path, workspace_root)?;
     #[cfg(target_os = "linux")]
     let cmd = {
-        let mut c = Command::new("xdg-open");
+        let mut c = outside::command("xdg-open");
         c.arg(&target);
         c
     };
     #[cfg(target_os = "macos")]
     let cmd = {
-        let mut c = Command::new("open");
+        let mut c = outside::command("open");
         c.arg(&target);
         c
     };

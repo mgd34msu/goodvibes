@@ -108,6 +108,8 @@ export interface WorkflowStepResult {
   readonly finishedAt?: number | undefined;
   readonly executedOnNodeId?: string | undefined;
   readonly fencingToken?: number | undefined;
+  /** The other machine it runs on, or why it runs here although it was meant for one. */
+  readonly where?: string | undefined;
   /** The session the step works in. */
   readonly sessionId?: string | undefined;
 }
@@ -469,6 +471,7 @@ interface StepCheckpointPayload {
   readonly pendingApproval?: WorkflowPendingApproval | undefined;
   readonly executedOnNodeId?: string | undefined;
   readonly fencingToken?: number | undefined;
+  readonly where?: string | undefined;
   readonly sessionId?: string | undefined;
 }
 
@@ -828,6 +831,7 @@ export class WorkflowEngine {
           ...(payload?.approval ? { approval: payload.approval } : {}),
           ...(payload?.executedOnNodeId !== undefined ? { executedOnNodeId: payload.executedOnNodeId } : {}),
           ...(payload?.fencingToken !== undefined ? { fencingToken: payload.fencingToken } : {}),
+          ...(payload?.where !== undefined ? { where: payload.where } : {}),
           ...(payload?.sessionId !== undefined ? { sessionId: payload.sessionId } : {}),
           finishedAt: cp.updated_at,
         };
@@ -848,6 +852,7 @@ export class WorkflowEngine {
         ...(s.finished_at !== null ? { finishedAt: s.finished_at } : {}),
         ...(nodeId !== undefined ? { executedOnNodeId: nodeId } : {}),
         ...(fencingToken !== undefined ? { fencingToken } : {}),
+        ...(payload?.where !== undefined ? { where: payload.where } : {}),
         ...(payload?.sessionId !== undefined ? { sessionId: payload.sessionId } : {}),
       };
     });
@@ -1237,6 +1242,7 @@ export class WorkflowEngine {
           ...(approval ? { answer: approval.choice ?? (approval.decision === 'approve' ? 'approved' : 'rejected') } : {}),
           ...(sessionId ? { sessionId } : {}),
           ...(waitsOn ? { waitsOn } : {}),
+          ...(result?.where ? { where: result.where } : {}),
         };
       }),
     };
@@ -1390,6 +1396,7 @@ export class WorkflowEngine {
         ...(pendingApproval ? { pendingApproval } : {}),
         ...(step.executedOnNodeId !== undefined ? { executedOnNodeId: step.executedOnNodeId } : {}),
         ...(step.fencingToken !== undefined ? { fencingToken: step.fencingToken } : {}),
+        ...(step.where !== undefined ? { where: step.where } : {}),
         ...(step.sessionId !== undefined ? { sessionId: step.sessionId } : {}),
       };
       this.db.query(`
@@ -1767,14 +1774,16 @@ export class WorkflowEngine {
         let attemptsRun = 0;
         let lastNodeId = stepState.get(step.id)?.executedOnNodeId;
         let lastFencingToken = stepState.get(step.id)?.fencingToken;
+        let where = stepState.get(step.id)?.where;
         let sessionId = stepState.get(step.id)?.sessionId;
         const begunOn: WorkflowRemoteNodeAssignment | undefined =
           lastNodeId !== undefined && lastFencingToken !== undefined && (stepState.get(step.id)?.attempts ?? 0) > 0
             ? { nodeId: lastNodeId, fencingToken: lastFencingToken }
             : undefined;
-        const placementFields = (): Pick<WorkflowStepResult, 'executedOnNodeId' | 'fencingToken' | 'sessionId'> => ({
+        const placementFields = (): Pick<WorkflowStepResult, 'executedOnNodeId' | 'fencingToken' | 'where' | 'sessionId'> => ({
           ...(lastNodeId !== undefined ? { executedOnNodeId: lastNodeId } : {}),
           ...(lastFencingToken !== undefined ? { fencingToken: lastFencingToken } : {}),
+          ...(where !== undefined ? { where } : {}),
           ...(sessionId !== undefined ? { sessionId } : {}),
         });
         const skipCancelled = (): void => {
@@ -1831,9 +1840,10 @@ export class WorkflowEngine {
               remoteExecutor,
               initialMinFencingToken: lastFencingToken !== undefined ? lastFencingToken + 1 : 1,
               ...(attempt === 1 && begunOn ? { begunOn } : {}),
-              onAssigned: ({ executedOnNodeId, fencingToken }) => {
-                lastNodeId = executedOnNodeId;
-                lastFencingToken = fencingToken;
+              onAssigned: (assigned) => {
+                lastNodeId = assigned.executedOnNodeId;
+                lastFencingToken = assigned.fencingToken;
+                ({ where } = assigned);
                 finishStep({ stepId: step.id, status: 'running', attempts: attempt, startedAt: sStart, ...placementFields() });
               },
             });
@@ -2390,6 +2400,7 @@ export class WorkflowEngine {
           attempts: prior?.attempts ?? 0,
           ...(prior?.executedOnNodeId !== undefined ? { executedOnNodeId: prior.executedOnNodeId } : {}),
           ...(prior?.fencingToken !== undefined ? { fencingToken: prior.fencingToken } : {}),
+          ...(prior?.where !== undefined ? { where: prior.where } : {}),
           ...(prior?.sessionId !== undefined ? { sessionId: prior.sessionId } : {}),
         };
         stepState.set(s.id, reset);

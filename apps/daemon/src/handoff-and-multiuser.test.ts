@@ -1109,7 +1109,7 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
       placement: { requiredCapabilities: ['gpu'], fallbackLocal: false },
     });
     expect(preMeshRes.body['ok']).toBe(false);
-    expect(JSON.stringify(preMeshRes.body)).toMatch(/not in an active cluster mesh group/i);
+    expect(JSON.stringify(preMeshRes.body)).toContain('This machine is not in a group with others.');
     expect(daemon.sink.listSessions().length).toBe(sessionsBeforeMesh);
 
     // Pair worker-gpu-1 into an active encrypted loopback mesh group and connect over WebSocket mesh

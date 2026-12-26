@@ -8,6 +8,7 @@ import {
   type RenderedPluginPanelData,
 } from './plugin-command.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
+import { GOES_TO_CHAT, isYes, isYesNo } from './yes-no.ts';
 
 export interface ParsedPluginNotifyEvent {
   readonly pluginId: string;
@@ -19,7 +20,8 @@ export interface ParsedPluginNotifyEvent {
 
 export interface ParsedPluginChangedEvent {
   readonly pluginId?: string | undefined;
-  readonly action?: string | undefined;
+  /** It ran and doesn't run any more: what it showed goes with it. */
+  readonly hasEnded: boolean;
 }
 
 export interface ParsedPluginPromptEvent {
@@ -60,13 +62,7 @@ export function parsePluginChangedEvent(rawEvent: unknown): ParsedPluginChangedE
   const pluginId = typeof rec['pluginId'] === 'string' && rec['pluginId'].trim()
     ? rec['pluginId'].trim()
     : undefined;
-  const action = typeof rec['action'] === 'string' && rec['action'].trim()
-    ? rec['action'].trim().toLowerCase()
-    : undefined;
-  return {
-    ...(pluginId !== undefined ? { pluginId } : {}),
-    ...(action !== undefined ? { action } : {}),
-  };
+  return { ...(pluginId !== undefined ? { pluginId } : {}), hasEnded: rec['reason'] === 'ended' };
 }
 
 export function parsePluginPromptEvent(rawEvent: unknown): ParsedPluginPromptEvent | null {
@@ -119,6 +115,12 @@ function typedAnswer(rawLine: string): string {
   return rawLine.replace(/^[\r\n]+|[\r\n]+$/g, '');
 }
 
+/** Whether a line is no answer to the question of a plugin that takes only yes or no. Then it is for the chat. */
+export const isBesidePluginPrompt = (ev: ParsedPluginPromptEvent, line: string): boolean => ev.kind === 'confirm' && !isYesNo(line);
+
+/** The question once more, after a line that was for the chat. */
+export const pluginPromptAgain = (ev: ParsedPluginPromptEvent): string => `${GOES_TO_CHAT}\n${formatPluginPromptLines(ev)}`;
+
 export function parsePluginPromptAnswer(
   ev: ParsedPluginPromptEvent,
   rawLine: string,
@@ -127,11 +129,7 @@ export function parsePluginPromptAnswer(
   if (!trimmed) {
     return { cancelled: true };
   }
-  if (ev.kind === 'confirm') {
-    if (/^(y|yes|true|1)$/i.test(trimmed)) return { cancelled: false, value: true };
-    if (/^(n|no|false|0)$/i.test(trimmed)) return { cancelled: false, value: false };
-    return { cancelled: false, invalidReason: 'Enter y or n, or an empty line to cancel.' };
-  }
+  if (ev.kind === 'confirm') return { cancelled: false, value: isYes(trimmed) };
   if (ev.kind === 'select') {
     const choices = ev.choices ?? [];
     const asNum = Number.parseInt(trimmed, 10);

@@ -1,5 +1,5 @@
 import { RPC_RESEND_WITHIN_MS, STOPPED_CODE, type CallFate, type RpcOutcome } from '@goodvibes/contracts/rpc-parts';
-import { LostAnswerError } from './not-reached.ts';
+import { LostAnswerError, StoppedWaitingError } from './not-reached.ts';
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 import { begunCallId, canGoOn, sendingTimeMs } from './rpc-post.ts';
 
@@ -54,17 +54,20 @@ export interface CallLine {
    * `giveUpAt`, and `closed` when nobody wants one any more.
    */
   readonly nextConnection: (failed: object | null, giveUpAt: number, signal: AbortSignal) => Promise<'same' | 'other' | 'none' | 'closed'>;
-  readonly onWaiting: (call: WaitingCall, stop: () => void) => void;
+  readonly onWaiting: (call: WaitingCall, stop: () => string | undefined) => void;
   readonly onEnded: (callId: string) => void;
 }
 
-/** The person ended it with the control beside what takes long. */
+/** The person stopped it with the control beside what takes long. */
 export class StoppedCallError extends Error {
   constructor(message = 'Stopped') {
     super(message);
     this.name = 'StoppedCallError';
   }
 }
+
+/** What the service last said of a call that takes long. */
+type WorkSeen = 'can stop' | 'goes on' | 'not known';
 
 const LATER = Symbol('later');
 
@@ -128,30 +131,50 @@ export async function callUntilAnswered(
     if (signal.aborted) return;
     ending.abort(reason);
     // The service would go on with it
-    if (wasSent) void callUntilAnswered(line, 'calls.stop', { callId }, {}, true).catch(() => {});
+    if (wasSent) void callUntilAnswered(line, 'calls.stop', { callId }, { isShown: true }, true).catch(() => {});
   };
+  let work: WorkSeen = 'not known';
   /** The person stopped the call, and the service was told. How the call ends then is still waited for. */
   let isStopping = false;
   const askToStop = async (): Promise<void> => {
     isStopping = true;
-    showWaiting(false);
+    showWaiting(work);
     const answer = await callUntilAnswered(line, 'calls.stop', { callId }, { signal, isShown: true }, true).catch(() => undefined) as { readonly stopped?: unknown } | undefined;
+    if (answer?.stopped !== false) return;
     // It came too late: what was asked for is being done, and the answer says so.
-    if (answer?.stopped === false) isStopping = false;
+    isStopping = false;
+    work = 'goes on';
   };
-  const showWaiting = (canStop: boolean): void => {
+  /** The person no longer waits for a call that can't be stopped, or is being stopped already. Gives what is said of the work, unless none was begun. */
+  const stopWaiting = (): string | undefined => {
+    if (!wasSent) {
+      stop(new StoppedCallError());
+      return undefined;
+    }
+    const goesOn = !isStopping && work === 'goes on' && line.connection() !== null;
+    const reason = new StoppedWaitingError(
+      isStopping ? 'It is not known yet whether the work has stopped.' : goesOn ? 'The work goes on.' : 'It is not known whether this was done.',
+    );
+    // The service isn't told: by now it might be able to stop it, and the control said that it goes on.
+    if (goesOn) ending.abort(reason);
+    else stop(reason);
+    return reason.message;
+  };
+  const showWaiting = (seen: WorkSeen): void => {
+    work = seen;
     if (options.isShown) return;
-    const shown = canStop && !isStopping;
-    line.onWaiting({ callId, method, since, canStop: shown }, () => {
-      if (shown) void askToStop();
-      else stop(new StoppedCallError());
+    const canStop = seen === 'can stop' && !isStopping;
+    line.onWaiting({ callId, method, since, canStop }, () => {
+      if (!canStop) return stopWaiting();
+      void askToStop();
+      return undefined;
     });
   };
   const onRunning = (canStop: boolean): void => {
     onMoved();
     unseenMs = stopwatch();
     options.onRunning?.();
-    showWaiting(canStop);
+    showWaiting(canStop ? 'can stop' : 'goes on');
   };
 
   /** Runs `work` with a signal of its own, which also aborts with the call. */
@@ -237,7 +260,7 @@ export async function callUntilAnswered(
       if (fate === null) {
         // An older service. Whether it is still there shows in its connection.
         canTell = false;
-        showWaiting(false);
+        showWaiting('not known');
       } else if (fate?.state === 'done') {
         return resultOf(fate.outcome);
       } else if (fate?.state === 'running') {
@@ -247,7 +270,7 @@ export async function callUntilAnswered(
         const isMissing = line.isInOrder() && line.connection() === connection
           || Date.now() - movedAt > LOOK_AFTER_MS + sendingTimeMs(JSON.stringify(params ?? null).length);
         if (isMissing) throw new Error('The answer got lost');
-        showWaiting(false);
+        showWaiting('not known');
       }
     }
   });
@@ -259,7 +282,7 @@ export async function callUntilAnswered(
       const search = Date.now() < giveUpAt ? line.nextConnection(connection, giveUpAt, signal) : Promise.resolve('none' as const);
       let next = await within(search, LOOK_AFTER_MS);
       if (next === LATER) {
-        showWaiting(false);
+        showWaiting('not known');
         next = await search;
       }
       if (signal.aborted) throw signal.reason;

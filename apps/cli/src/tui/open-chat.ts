@@ -1,4 +1,5 @@
 /** Opens the chat a person chose in a list, in the tree of the work or in another screen. */
+import { whyNotDone } from '@goodvibes/client-runtime';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { PROGRAM_OVER_SSH } from './setting-switches.ts';
 import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
@@ -34,7 +35,7 @@ export async function openChat(
       }
     } catch (err) {
       if (isPast()) return 'past';
-      actions.setTransientStatus(`${title ?? 'The chat'} could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+      actions.setTransientStatus(whyNotDone(`${title ?? 'The chat'} could not be opened`, err));
       return 'failed';
     }
   }

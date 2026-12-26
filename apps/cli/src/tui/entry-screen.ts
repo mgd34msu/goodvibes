@@ -1,7 +1,7 @@
 /** The form for a new entry of a list in the terminal app, and the one a template is filled in with before it goes into the message. */
 import { firstChars } from '@goodvibes/contracts';
 import { showContracts } from './contract-change.ts';
-import { reloadList, shownItems, type InspectorModal } from './modal-keys/inspector-items.ts';
+import { reloadList, type InspectorModal } from './modal-keys/inspector-items.ts';
 import { callAutoEnableRpc, isModalInFlight, setModalInFlight } from './modal-keys/loaders.ts';
 import { NEW_ENTRIES, type EntryPart, type FilledIn, type NewEntry } from './modal-keys/new-entries.ts';
 import type { FillableTemplate } from './modals.ts';
@@ -100,15 +100,12 @@ export class EntryScreen extends PagesScreen<{ readonly at: 'form' }> {
   }
 }
 
-/** Reads the list again after `id` was added, and selects it there. */
+/** Reads the list again after `id` was added, and selects it there. The list can already be read because of the change, and then that shows it. */
 async function showNewEntry(tui: TuiSessionState, renderNow: () => void, list: InspectorModal, isShown: () => boolean, id: string): Promise<void> {
   list.query = '';
+  list.justMade = id;
   if (list.resourceKind === 'work') await showContracts(tui, { renderNow }, list);
-  else if (!await reloadList(tui, list, isShown)) return;
-  if (!isShown()) return;
-  const at = shownItems(list).findIndex((item) => item.id === id);
-  if (at >= 0) list.selectedIndex = at;
-  renderNow();
+  else if (await reloadList(tui, list, isShown)) renderNow();
 }
 
 /** Makes what needs no form, from the row in the list. */

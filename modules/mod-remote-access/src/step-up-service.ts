@@ -695,7 +695,7 @@ export class StepUpService {
         required: true,
         refusalCode: 'no-credentials-registered',
         ...describeStepUpRefusal('no-credentials-registered'),
-        reason: 'No active passkey registered for this principal; register one locally first.',
+        reason: 'From elsewhere this needs a passkey, and there is none yet. Add one in the web app on the computer GoodVibes runs on, in Places, Remote Access.',
       };
     }
 
@@ -705,9 +705,8 @@ export class StepUpService {
         required: true,
         refusalCode: 'missing-assertion',
         ...describeStepUpRefusal('missing-assertion'),
-        reason: params.viaRelay
-          ? `Missing ${STEP_UP_ASSERTION_HEADER} header for relayed mutation.`
-          : `Missing ${STEP_UP_ASSERTION_HEADER} header for remote mutation.`,
+        // For the terminal app and the command line, which can't use one. The web app asks for it.
+        reason: 'From elsewhere this needs your passkey, which only the web app can use.',
       };
     }
 

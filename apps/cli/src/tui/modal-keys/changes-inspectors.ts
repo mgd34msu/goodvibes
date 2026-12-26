@@ -1,4 +1,4 @@
-import { commitDoneLine, commitRunLine, followCommit, splitCommitError, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, followCommit, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../begun-commits.ts';
@@ -53,6 +53,7 @@ import {
   setModalInFlight,
   checkOrArmModalConfirm,
   clearModalConfirm,
+  tellFailure,
 } from './loaders.ts';
 import { foundItems, isForItemBefore, searchMemories, showItems, shownItems } from './inspector-items.ts';
 import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
@@ -269,7 +270,7 @@ export function switchChangesScope(
 function shortenChat(tui: TuiSessionState, actions: TuiSessionActions): void {
   actions.closeModal(null);
   void actions.executeSlashLine('/compact').catch((err) => {
-    if (!tui.closed) actions.setTransientStatus(`The chat could not be shortened: ${err instanceof Error ? err.message : String(err)}`);
+    if (!tui.closed) actions.setTransientStatus(whyNotDone('The chat could not be shortened', err));
   });
 }
 
@@ -349,7 +350,7 @@ export function handleCompactionModalKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(`The messages could not be brought back: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(whyNotDone('The messages could not be brought back', err));
       })
       .finally(() => {
         setModalInFlight(wm, opKey, false);
@@ -486,9 +487,7 @@ export function handleChangesModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const m = `${cur.path} could not be ${unstages ? 'unstaged' : 'staged'}: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = failedNotice(m);
-          actions.setTransientStatus(m);
+          tellFailure(tui, actions, wm, `${cur.path} could not be ${unstages ? 'unstaged' : 'staged'}`, err);
         })
         .finally(() => {
           setModalInFlight(wm, opKey, false);
@@ -535,9 +534,7 @@ export function handleChangesModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          const m = `Not undone: ${err instanceof Error ? err.message : String(err)}`;
-          if (tui.activeWorkspaceModal === wm) wm.statusNotice = failedNotice(m);
-          actions.setTransientStatus(m);
+          tellFailure(tui, actions, wm, 'Not undone', err);
         })
         .finally(() => {
           setModalInFlight(wm, opKey, false);
@@ -571,7 +568,7 @@ export function handleChangesModalKey(
           actions.setTransientStatus(`Edited ${cur.path} in ${argv[0]}`);
         }
       } catch (err) {
-        actions.setTransientStatus(`${cur.path} could not be opened: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(whyNotDone(`${cur.path} could not be opened`, err));
       }
     }
   } else if (ev.char === 'm') {
@@ -930,7 +927,7 @@ export function handleInspectorModalKey(
             actions.setTransientStatus([`The files are as they were at "${focused.label}"`, formatLeftAlone(res).trim()].filter(Boolean).join('. '));
           })
           .catch((err) => {
-            if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(`The files could not be put back: ${err instanceof Error ? err.message : String(err)}`);
+            if (!tui.closed && tui.hostGen === hostGen) actions.setTransientStatus(whyNotDone('The files could not be put back', err));
           })
           .finally(() => {
             setModalInFlight(wm, opKey, false);

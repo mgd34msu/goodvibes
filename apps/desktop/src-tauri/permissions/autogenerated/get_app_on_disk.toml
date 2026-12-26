@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-app-on-disk"
+description = "Enables the get_app_on_disk command without any pre-configured scope."
+commands.allow = ["get_app_on_disk"]
+
+[[permission]]
+identifier = "deny-get-app-on-disk"
+description = "Denies the get_app_on_disk command without any pre-configured scope."
+commands.deny = ["get_app_on_disk"]

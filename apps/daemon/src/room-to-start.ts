@@ -1,6 +1,6 @@
 /** For a service that finds a disk which takes nothing more: it can't start, and nothing is wrong with its version. */
-import { HomeLockBusyError, waitsForRoom } from '@goodvibes/kernel';
-import { whyNoRoom } from '@goodvibes/sandbox';
+import { HomeLockBusyError } from '@goodvibes/kernel';
+import { waitsForRoom, whyNoRoom } from '@goodvibes/sandbox';
 import type { DaemonOptions } from './daemon-context.ts';
 import { NoRoomForCopyError } from './database-backup.ts';
 import { holdUntil, REST_AFTER_TRY } from './hold-until.ts';

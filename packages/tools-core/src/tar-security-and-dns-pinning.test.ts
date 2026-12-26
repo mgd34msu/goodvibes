@@ -1017,13 +1017,13 @@ describe('tar security and dns pinning', () => {
           { id: 'cempty', url: 'http://127.0.0.1:49991/mcp', cwd: ws },
           (async () => new Response('', { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch,
         );
-        await expect(clientEmpty.request('ping', {})).rejects.toThrow(/empty response body/i);
+        await expect(clientEmpty.request('ping', {})).rejects.toThrow(/gave an empty answer/);
 
         const clientBadEnvelope = new McpHttpClient(
           { id: 'cbad', url: 'http://127.0.0.1:49991/mcp', cwd: ws },
           (async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch,
         );
-        await expect(clientBadEnvelope.request('ping', {})).rejects.toThrow(/invalid JSON-RPC response envelope/i);
+        await expect(clientBadEnvelope.request('ping', {})).rejects.toThrow(/doesn't answer as an MCP server/);
       } finally {
         rmSync(ws, { recursive: true, force: true });
       }

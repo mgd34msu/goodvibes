@@ -245,8 +245,10 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       explicitResumeSessionId: undefined,
     };
 
-    // A start on a terminal in a folder nobody has decided about yet
-    const startAtQuestion = async (argv: string[], typed: string, typedEarlier?: string) => {
+    // A start on a terminal in a folder nobody has decided about yet. Of several typed texts, each comes when the question is asked.
+    const startAtQuestion = async (argv: string[], typed: string | string[], typedEarlier?: string) => {
+      const atQuestion = [typed].flat();
+      const typeNext = () => stdin.write(atQuestion.shift() ?? '');
       const parsed = parseCliArgs(argv);
       const client = new StubCliClient((method) => {
         if (method === 'workspace.trust.status') return { path: '/tmp/proj', status: 'unknown', trusted: false };
@@ -257,7 +259,7 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       const stdin = Object.assign(new PassThrough(), { isTTY: true });
       let typedAhead: TypedAhead | undefined;
       if (typedEarlier === undefined) {
-        stdin.write(typed);
+        typeNext();
       } else {
         typedAhead = new TypedAhead(stdin, () => {});
         const arrives = once(stdin, 'data');
@@ -278,7 +280,7 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
         typedAhead,
         out: (s) => {
           printed += s;
-          if (typedAhead && s.endsWith('? [Y/n] ')) stdin.write(typed);
+          if (typedAhead && s.endsWith('? [Y/n] ')) typeNext();
         },
         errOut: () => {},
       });
@@ -311,10 +313,12 @@ describe('CLI service GOODVIBES_SUPERVISED, non-blocking workflows run, and work
       expect(levelsSet(refusedAtMax)).toEqual([{ sessionId: sess.id, autonomyLevel: 'max' }]);
       expect(refusedAtMax.result).not.toHaveProperty('startNote');
 
-      // A message typed or pasted during the start is no answer: it reaches the chat, in the order in which it was typed.
-      const early = await startAtQuestion([], 'y\rthird', 'first\r\x1b[200~two\rlines\x1b[201~');
-      expect(early.calls).toContainEqual({ method: 'workspace.trust.set', params: { path: '/tmp/proj', trusted: true } });
-      expect(early.forTheChat).toBe('first\r\x1b[200~two\rlines\x1b[201~third');
+      // A message typed or pasted during the start or at the question is no answer: it reaches the chat, in the order in which it was typed.
+      const early = await startAtQuestion([], ['yes please\r', 'y\rthird'], 'first\r\x1b[200~two\rlines\x1b[201~');
+      expect(early.calls.filter(({ method }) => method === 'workspace.trust.set')).toEqual([
+        { method: 'workspace.trust.set', params: { path: '/tmp/proj', trusted: true } },
+      ]);
+      expect(early.forTheChat).toBe('first\r\x1b[200~two\rlines\x1b[201~yes please\rthird');
 
       const trusted = await startAtQuestion(['--trust'], '');
       expect(trusted.printed).not.toContain('Do you trust');

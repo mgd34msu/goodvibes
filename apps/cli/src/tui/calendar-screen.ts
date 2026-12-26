@@ -29,6 +29,7 @@ import {
   syncCalendar,
   syncedText,
   syncFeed,
+  whyNotDone,
   whyNotLoaded,
   withStart,
   type CalendarAccount,
@@ -321,7 +322,7 @@ class CalendarScreen extends PagesScreen<Page> {
       lines: [
         { text: `${MONTH.format(first)}${count}` },
         ...(events && isThisMonth && !hasEventToday ? [{ text: `Nothing today, ${DAY.format(new Date())}.` }] : []),
-        ...(problem === undefined ? [] : [{ text: `The events could not be loaded: ${problem}`, isWarning: true }]),
+        ...(problem === undefined ? [] : [{ text: whyNotDone('The events could not be loaded', problem), isWarning: true }]),
       ],
       rows: [
         { id: 'new', label: 'New event', run: () => this.openForm() },
@@ -638,7 +639,7 @@ class CalendarScreen extends PagesScreen<Page> {
       rows: [
         this.field({ id: 'label', label: 'Name', value: feed.label, help: 'Such as Team Holidays.' }, (label) => { this.feed = { ...feed, label }; }),
         this.field(
-          { id: 'url', label: 'Address', value: feed.url, help: 'It begins with https:// and is stored encrypted.' },
+          { id: 'url', label: 'Address', value: feed.url, help: 'It begins with https:// or webcal:// and is stored encrypted.' },
           (url) => { this.feed = { ...feed, url }; },
         ),
         {

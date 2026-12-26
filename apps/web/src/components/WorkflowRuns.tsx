@@ -21,7 +21,13 @@ interface WorkflowRun {
   readonly startedAt: number;
   readonly waitsOn?: string | undefined;
   readonly pendingApprovals?: readonly PendingApproval[] | undefined;
-  readonly results?: ReadonlyArray<{ readonly stepId: string; readonly status: string; readonly error?: string | undefined }> | undefined;
+  readonly results?: ReadonlyArray<{
+    readonly stepId: string;
+    readonly status: string;
+    readonly error?: string | undefined;
+    /** The other machine it runs on, or why it runs here although it was meant for one. */
+    readonly where?: string | undefined;
+  }> | undefined;
   /** What a workflow that is no longer in the list was called. */
   readonly deletedWorkflow?: Pick<ListedWorkflow, 'name' | 'steps'> | undefined;
 }
@@ -94,6 +100,9 @@ export function WorkflowRuns({ client, isConnected, workflows, fleet, started, l
                 )}
               </div>
             </div>
+            {(r.results ?? []).filter((step) => step.where).map((step) => (
+              <div key={step.stepId} className="gv-muted">{stepName(step.stepId)}: {step.where}</div>
+            ))}
             {(r.results ?? []).filter((step) => step.status === 'failed' && step.error).map((step) => (
               <div key={step.stepId}>
                 <strong>{stepName(step.stepId)}</strong> failed

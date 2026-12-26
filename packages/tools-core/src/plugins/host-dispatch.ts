@@ -25,14 +25,12 @@ import { pluginFolders } from './plugin-folders.ts';
 import {
   isPluginEventEmissionAllowed,
   isPluginEventSubscriptionAllowed,
+  LIMITED_PLUGIN_MEMORY_BYTES,
   normalizePluginCommandName,
   type PluginPanelRenderedOutput,
 } from './sandbox-worker.ts';
 import {
   MAX_PLUGIN_EVENT_DEPTH,
-  MAX_PLUGIN_EVENT_PENDING,
-  MAX_PLUGIN_EVENTS_PER_WINDOW,
-  PLUGIN_EVENT_WINDOW_MS,
   type ActivePluginRecord,
   type PluginCommandInvokeContext,
   type PluginCommandInvokeResult,
@@ -74,7 +72,6 @@ export interface PluginHostDispatchContext {
   readonly bundleLoader: BundleActivationLoader;
   readonly callbacks: PluginRuntimeHostCallbacks;
   readonly hostEventListeners: Map<string, Set<PluginHostEventListener>>;
-  readonly pluginEventWindows: Map<string, { count: number; windowStartMs: number }>;
   /** The hooks that run, each with the plugin or the hook pack it belongs to. */
   readonly hookRuns: Map<AbortController, HookOwner>;
   readonly eventDepthStore: AsyncLocalStorage<number>;
@@ -899,18 +896,6 @@ export function reservePluginEventEmit(
     ctx.callbacks.log?.(sourcePluginId, 'warn', reason);
     throw new Error(reason);
   }
-  const now = Date.now();
-  let win = ctx.pluginEventWindows.get(sourcePluginId);
-  if (!win || now - win.windowStartMs >= PLUGIN_EVENT_WINDOW_MS) {
-    win = { count: 0, windowStartMs: now };
-    ctx.pluginEventWindows.set(sourcePluginId, win);
-  }
-  if (win.count >= MAX_PLUGIN_EVENTS_PER_WINDOW) {
-    const reason = `Plugin "${sourcePluginId}" exceeded event emission rate limit (${MAX_PLUGIN_EVENTS_PER_WINDOW} events per ${PLUGIN_EVENT_WINDOW_MS}ms).`;
-    ctx.callbacks.log?.(sourcePluginId, 'warn', reason);
-    throw new Error(reason);
-  }
-  win.count += 1;
   return { inheritedDepth: nextDepth };
 }
 
@@ -1008,24 +993,23 @@ export async function emitPluginEvent(
   const scopedEventWorkspaceRoot = resolveSystemEventWorkspaceRoot();
 
   /** Gives it to a plugin that listens. Tells why the plugin couldn't take it. */
-  const giveTo = async ({ id, instance, unfinishedEvents }: ActivePluginRecord): Promise<string | undefined> => {
+  const giveTo = async ({ id, instance, events, unloadState }: ActivePluginRecord): Promise<string | undefined> => {
     const problem = (level: string, reason: string): string => {
       ctx.callbacks.log?.(id, level, reason);
       return reason;
     };
-    if (unfinishedEvents.count >= MAX_PLUGIN_EVENT_PENDING) {
-      return problem('warn', `Plugin "${id}" still works on ${MAX_PLUGIN_EVENT_PENDING} events, so it doesn't hear of "${trimmed}".`);
-    }
-    unfinishedEvents.count += 1;
     try {
-      await instance.emitEvent(trimmed, payload);
-      return undefined;
+      const outcome = await events.give(effectiveDepth, payload, async () => {
+        if (unloadState.unloaded) return;
+        await instance.emitEvent(trimmed, payload);
+      });
+      if (outcome === 'given') return undefined;
+      const room = LIMITED_PLUGIN_MEMORY_BYTES / 1024 / 1024;
+      return problem('warn', `Plugin "${id}" is ${room} MB behind with its events, so it doesn't hear of "${trimmed}".`);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       problem('error', `Event "${trimmed}" listener error: ${reason}`);
       return reason;
-    } finally {
-      unfinishedEvents.count -= 1;
     }
   };
 

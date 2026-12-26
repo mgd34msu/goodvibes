@@ -15,6 +15,7 @@ import {
   type ApprovalScope,
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
+  costText,
   DRIVER_IDS,
   MISSING_OWN_TURN_NOTE,
   PERMISSION_MODES,
@@ -107,6 +108,9 @@ import { expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
 import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import { isLineEditor, LinesTogether, PastesInLine } from './pasted-lines.ts';
+
+/** After this the picker opens without the list of a program that is still starting. */
+const MODELS_WAIT_MS = 15_000;
 
 export interface PendingLineScopeConfirm {
   readonly approvalId: string;
@@ -511,7 +515,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     } else if (env.event.type === 'turn.usage') {
       if (!parsed.quiet) {
         const u = env.event.usage;
-        const usageLine = `\n[usage: ${u.inputTokens} in / ${u.outputTokens} out${u.costUsd !== undefined ? ` · $${u.costUsd.toFixed(4)}` : ''}]\n`;
+        const cost = costText(u);
+        const usageLine = `\n[usage: ${u.inputTokens} in / ${u.outputTokens} out${cost ? ` · ${cost}` : ''}]\n`;
         if (inlineTurnActive) {
           pendingInlineUsage = usageLine;
         } else {
@@ -848,18 +853,25 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const answered = activeSession();
       let list: ProgramModels | undefined;
       let loadError: string | undefined;
+      let isStarting = true;
       await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, MODELS_WAIT_MS);
+        const show = (): void => {
+          isStarting = false;
+          clearTimeout(timer);
+          resolve();
+        };
         void loadPrograms(activeClient, program, (next, isAsking) => {
           list = next;
-          if (!isAsking || (!forceRefresh && next.models.length > 0)) resolve();
+          if (!isAsking || (!forceRefresh && next.models.length > 0)) show();
         }, forceRefresh).catch((err: unknown) => {
           loadError = err instanceof Error ? err.message : String(err);
-          resolve();
+          show();
         });
       });
       const picked = await invokePicker({
         title: `${programTitle(program)}: models of your account`,
-        items: programModelItems(program, answered, list, false, loadError),
+        items: programModelItems(program, answered, list, isStarting, loadError),
         placeholder: 'Filter models...',
         theme: getEffectiveTheme(),
         out: writeInline,

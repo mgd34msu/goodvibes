@@ -39,7 +39,7 @@ export interface ConversationProgram {
   readonly name: string;
   readonly isAsking: boolean;
   readonly isNotInstalled: boolean;
-  /** Why it has no list; nothing while it is not installed. */
+  /** Why it has no list, or has none yet; nothing while it is not installed. */
   readonly problem?: string | undefined;
 }
 
@@ -123,6 +123,8 @@ export class ConversationList {
   private readonly readings = new Map<string, Reading>();
   /** Why a program gave no list. It is not asked for another folder or search until the user wants it. */
   private readonly without = new Map<string, NonNullable<ConversationPage['problem']>>();
+  /** The readings that are being asked for, each with its own asking. */
+  private readonly asking = new Map<string, { readonly source: KeyedSource }>();
   private typing: ReturnType<typeof setTimeout> | undefined;
   private isClosed = false;
 
@@ -150,7 +152,7 @@ export class ConversationList {
     }
   }
 
-  /** Asks a program again that gave no list, or for the programs themselves. */
+  /** Asks a program again that gave no list or has not answered yet, or for the programs themselves. */
   again(program?: string): void {
     if (!program) {
       this.problem = undefined;
@@ -158,9 +160,22 @@ export class ConversationList {
       this.askMissing();
     }
     for (const { source, reading } of this.shown()) {
-      if (source.key === program && reading.problem) void this.read(source, this.keyOf(source, this.searched(source)), this.searched(source));
+      if (source.key !== program || !reading.problem) continue;
+      if (reading.isAsking) this.giveUp(source);
+      void this.read(source, this.keyOf(source, this.searched(source)), this.searched(source), reading.isAsking);
     }
     this.changed();
+  }
+
+  /** What a program has not answered yet is no longer waited for. */
+  private giveUp(source: KeyedSource): void {
+    for (const [key, asked] of this.asking) {
+      if (asked.source !== source) continue;
+      this.asking.delete(key);
+      const { isRead, ...known } = this.readings.get(key) ?? NOTHING_READ;
+      if (isRead) this.readings.set(key, { ...known, isRead, isAsking: false, problem: undefined });
+      else this.readings.delete(key);
+    }
   }
 
   /** Imports rows of any programs. A program that fails does not keep the others from coming. */
@@ -269,21 +284,32 @@ export class ConversationList {
     this.changed();
   }
 
-  private async read(source: KeyedSource, key: string, search: string): Promise<void> {
+  /** `isAnew` starts the program again, instead of waiting on for one that says nothing. */
+  private async read(source: KeyedSource, key: string, search: string, isAnew = false): Promise<void> {
     const reading = this.readings.get(key) ?? NOTHING_READ;
     if (reading.isAsking) return;
     const { cwd } = this.choice;
+    const asked = { source };
+    this.asking.set(key, asked);
     this.without.delete(source.key);
     this.readings.set(key, { ...reading, isAsking: true, problem: undefined });
     this.changed();
+    const params = {
+      ...programParams(source),
+      ...(cwd ? { cwd } : {}),
+      ...(search ? { search } : {}),
+      ...(reading.cursor === undefined ? {} : { cursor: reading.cursor }),
+    };
     let next: Reading;
     try {
-      const page = await this.call('conversations.list', {
-        ...programParams(source),
-        ...(cwd ? { cwd } : {}),
-        ...(search ? { search } : {}),
-        ...(reading.cursor === undefined ? {} : { cursor: reading.cursor }),
-      }) as ConversationPage;
+      let page = await this.call('conversations.list', { ...params, ...(isAnew ? { isAnew } : {}) }) as ConversationPage;
+      while (page.isPending) {
+        if (this.asking.get(key) !== asked) return;
+        if (this.isClosed) return this.giveUp(source);
+        this.readings.set(key, { ...reading, isAsking: true, problem: { reason: 'no-answer', message: `${source.name} has not answered yet.` } });
+        this.changed();
+        page = await this.call('conversations.list', params) as ConversationPage;
+      }
       const known = new Set(reading.rows.map(({ id }) => id));
       next = page.problem ? { ...reading, isAsking: false, problem: page.problem } : {
         rows: [...reading.rows, ...page.conversations.filter(({ id }) => !known.has(id)).map((conversation) => ({
@@ -302,6 +328,8 @@ export class ConversationList {
     } catch (err) {
       next = { ...reading, isAsking: false, problem: { reason: 'no-answer', message: reasonOf(err) } };
     }
+    if (this.asking.get(key) !== asked) return;
+    this.asking.delete(key);
     if (next.problem && !next.isRead) {
       this.readings.delete(key);
       this.without.set(source.key, next.problem);

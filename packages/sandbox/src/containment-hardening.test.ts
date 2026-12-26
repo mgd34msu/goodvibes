@@ -499,10 +499,11 @@ describe('Section 10 sandbox hardening: secret env scrubbing, bwrap --cap-drop A
             'head -c 4 /dev/urandom >/dev/null || exit 2',
             'printf ok >/dev/null || exit 3',
             'ls /dev/shm >/dev/null 2>&1 && exit 4',
-            // Programs such as Bun read their own memory map. Other processes can't be listed or looked into.
+            // Programs read their own memory map and list their own open files. They can't look into other processes.
             'head -c 1 /proc/self/maps >/dev/null || exit 5',
-            'ls /proc >/dev/null 2>&1 && exit 6',
+            'ls /proc/self/fd >/dev/null || exit 6',
             'head -c 1 "/proc/$PPID/environ" >/dev/null 2>&1 && exit 7',
+            'readlink "/proc/$PPID/fd/0" >/dev/null 2>&1 && exit 8',
             'echo SHM_BLOCKED',
           ].join('\n'),
         ],

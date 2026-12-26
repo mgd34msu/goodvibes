@@ -7,10 +7,11 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { DRIVER_IDS, PROGRAM_NAMES, acpSelection, isSwitchOn, programKey, type DriverId } from '@goodvibes/contracts/programs';
 import {
-  RECORDING_PROGRAMS, sentFigures, sumFigures, usageSwitch,
-  type ConversationUsage, type OwnPrice, type RecordingProgram, type UsageAnswer, type UsageConversation, type UsagePrices,
+  RECORDING_PROGRAMS, addCosts, sentFigures, sumFigures, usageSwitch,
+  type ConversationUsage, type Cost, type OwnPrice, type RecordingProgram, type UsageAnswer, type UsageConversation, type UsagePrices,
   type UsageProgramState, type UsageProject, type UsageRequest,
 } from '@goodvibes/contracts/usage';
+import type { DriverTurnUsage } from '@goodvibes/driver-core';
 import { isDriverAllowedByManagedPolicy } from '@goodvibes/policy';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { UsageHistoryThread, type NotedEntry, type ProgramFolders } from '@goodvibes/usage-history';
@@ -94,13 +95,20 @@ export class DaemonUsageHistory {
     this.thread.close();
   }
 
-  /** Notes what a reply used. The answer is what `recordCost` takes when its cost comes later. */
+  /** Notes what a reply used. The answer is what `recordCost` takes when the program says the cost later. */
   record(used: ReplyUsage): string {
     return (this.host.live.observeService ?? this.ledger).recordUsage(used).id;
   }
 
   recordCost(id: string, costUsd: number): void {
     (this.host.live.observeService ?? this.ledger).recordCost(id, costUsd);
+  }
+
+  /** What a program said it cost, and the rest at the prices of its models. */
+  costOf({ costUsd, costIs, withoutCost = [] }: Pick<DriverTurnUsage, 'costUsd' | 'costIs' | 'withoutCost'>): Cost {
+    if (withoutCost.length === 0) return addCosts({ costUsd, costIs });
+    const rest = this.host.nativeDriver?.costOfRequests(withoutCost) ?? {};
+    return addCosts({ costUsd, costIs: rest.costUsd === undefined ? 'incomplete' : costIs }, rest);
   }
 
   /** A program may have another folder now: what is new in the one it had is read a last time. */

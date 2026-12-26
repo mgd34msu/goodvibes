@@ -12,7 +12,7 @@ import {
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import { runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
+import { ChangeNotice, runSchemaMigrations, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
 const MOD_OCCASIONS_V1_DDL = `
   ${MOD_OCCASIONS_DDL}
@@ -303,6 +303,7 @@ export class OccasionStore {
   private disposed = false;
   private markedDatesJudged = false;
   private readonly disposeController = new AbortController();
+  private readonly notice: ChangeNotice;
 
   constructor(
     private readonly db: Database,
@@ -314,11 +315,13 @@ export class OccasionStore {
       readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
       readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
       readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+      readonly onChanged?: (() => void) | undefined;
     },
   ) {
     runSchemaMigrations(this.db, 'mod-occasions', MOD_OCCASIONS_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
+    this.notice = new ChangeNotice(this.options?.onChanged);
   }
 
   private assertNotDisposed(): void {
@@ -346,6 +349,7 @@ export class OccasionStore {
         }
         this.db.exec('DELETE FROM mod_occasion_rejudgments');
       })();
+      this.notice.changed();
     }
     this.markedDatesJudged = true;
   }
@@ -418,6 +422,7 @@ export class OccasionStore {
 
   dispose(): void {
     this.disposed = true;
+    this.notice.end();
     this.stopTicker();
     this.disposeController.abort(new Error('OccasionStore disposed'));
   }
@@ -468,6 +473,7 @@ export class OccasionStore {
       ).run(id, title, kind, input.month, input.day, input.year ?? null, notes ?? null, actionKind, subjectAttribution, recipientName ?? null);
       if (input.subjectAttribution !== undefined) this.rememberSubjectSet(id);
     })();
+    this.notice.changed();
 
     return {
       id,
@@ -566,6 +572,7 @@ export class OccasionStore {
         this.db.query('DELETE FROM mod_occasion_dispatches WHERE occasion_id = ?').run(id);
       }
     })();
+    this.notice.changed();
     return this.get(id)!;
   }
 
@@ -848,6 +855,7 @@ export class OccasionStore {
     this.db.query(
       'INSERT INTO mod_occasion_gifts (id, occasion_id, year, item, price_usd, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ).run(id, input.occasionId, input.year, item, input.priceUsd ?? null, notes ?? null, createdAt);
+    this.notice.changed();
     return {
       id,
       occasionId: input.occasionId,
@@ -902,6 +910,7 @@ export class OccasionStore {
     this.db.query(
       'INSERT INTO mod_occasion_plans (id, title, start_iso, end_iso, destination, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ).run(id, title, canonicalStartIso, canonicalEndIso ?? null, destination ?? null, notes ?? null, createdAt);
+    this.notice.changed();
     return {
       id,
       title,
@@ -916,7 +925,9 @@ export class OccasionStore {
   deletePlan(id: string, sessionId?: string): boolean {
     this.assertNotDisposed();
     this.assertWritable(sessionId);
-    return this.db.query('DELETE FROM mod_occasion_plans WHERE id = ?').run(id).changes > 0;
+    const deleted = this.db.query('DELETE FROM mod_occasion_plans WHERE id = ?').run(id).changes > 0;
+    if (deleted) this.notice.changed();
+    return deleted;
   }
 
   listPlans(): AmbientPlanRecord[] {
@@ -1010,7 +1021,9 @@ export class OccasionStore {
       }
       return deleted;
     });
-    return runTx.immediate();
+    const wasThere = runTx.immediate();
+    if (wasThere) this.notice.changed();
+    return wasThere;
   }
 }
 
@@ -1024,6 +1037,8 @@ export function createOccasionsModule(
     readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
     readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
     readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+    /** Called after dates, plans or gift ideas changed, once for all that happens in one go. */
+    readonly onChanged?: (() => void) | undefined;
     readonly tickerIntervalMs?: number | undefined;
     readonly tickerWithinDays?: number | undefined;
     readonly onDue?: ((due: ReadonlyArray<OccasionRecord & { readonly daysUntil: number; readonly targetYear: number; readonly cadenceStage: OccasionCadenceStage }>) => Promise<void> | void) | undefined;

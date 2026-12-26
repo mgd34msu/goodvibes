@@ -13,6 +13,7 @@ import {
   type GoodVibesModule,
   type PermissionMode,
   type RiskClass,
+  type RpcCall,
   type RpcMethodRegistration,
   unrefTimer,
 } from '@goodvibes/contracts';
@@ -2488,7 +2489,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
           }
           ctx.registerRpc({
             ...reg,
-            handler: async (input: TInput): Promise<TOutput> => {
+            handler: async (input: TInput, call?: RpcCall): Promise<TOutput> => {
               if (input && typeof input === 'object' && !Array.isArray(input)) {
                 const rec = { ...(input as Record<string, unknown>) };
                 let changed = false;
@@ -2575,9 +2576,9 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                     }
                   }
                 }
-                return reg.handler((changed ? rec : input) as TInput);
+                return reg.handler((changed ? rec : input) as TInput, call);
               }
-              return reg.handler(input);
+              return reg.handler(input, call);
             },
           });
         },

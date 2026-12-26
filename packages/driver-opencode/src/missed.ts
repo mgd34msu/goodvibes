@@ -1,5 +1,6 @@
 /** What its stream of events did not tell, because it was not open or had broken off: OpenCode tells nothing twice. */
 import type { OpenCodeEvent } from './event-stream.ts';
+import { messagePages, type OpenCodeMessage } from './message-pages.ts';
 import { discardBody, encodeSafePathSegment, requestOpenCode, withAnswerLimit, type OpenCodeServer } from './session-controls.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
@@ -7,22 +8,11 @@ type Fields = Readonly<Record<string, unknown>>;
 /** The event in which messages that were read afterwards go the way of the events that were missed. */
 export const MISSED_MESSAGES = 'goodvibes.missed-messages';
 
-/** Enough for a pause of a few seconds; what goes further back is read with the whole conversation. */
+/** Enough for a pause of a few seconds; what goes further back is read after it. */
 const RECENT_MESSAGES = 20;
 
 const record = (value: unknown): Fields =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Fields) : {};
-
-/** A message of OpenCode 1. */
-export interface OpenCodeMessage {
-  readonly info: Fields;
-  readonly parts: readonly Fields[];
-}
-
-export function openCodeMessage(value: unknown): OpenCodeMessage {
-  const { info, parts } = record(value);
-  return { info: record(info), parts: (Array.isArray(parts) ? parts : []).map(record) };
-}
 
 /** OpenCode works on a reply no longer, and its end is not there. */
 export const cutReplyError = (): Error => new Error('OpenCode ended before its reply was complete.');
@@ -91,12 +81,15 @@ export async function readMessagesFrom(
   isFrom: (message: OpenCodeMessage) => boolean,
   signal: AbortSignal,
 ): Promise<readonly OpenCodeMessage[]> {
-  const path = `/session/${encodeSafePathSegment(sessionId, 'sessionId')}/message`;
-  const recent = (await readList(server, `${path}?limit=${RECENT_MESSAGES}`, signal) ?? []).map(openCodeMessage);
-  const first = recent.findLastIndex(isFrom);
-  if (first >= 0) return recent.slice(first);
-  if (recent.length < RECENT_MESSAGES) return [];
-  const all = (await readList(server, path, signal) ?? []).map(openCodeMessage);
-  const start = all.findLastIndex(isFrom);
-  return start >= 0 ? all.slice(start) : [];
+  const read: Array<readonly OpenCodeMessage[]> = [];
+  const pages = messagePages(server, encodeSafePathSegment(sessionId, 'sessionId'), {
+    atOnce: RECENT_MESSAGES,
+    signalOf: () => withAnswerLimit(signal),
+  });
+  for await (const { messages } of pages) {
+    const first = messages.findLastIndex(isFrom);
+    read.push(messages.slice(Math.max(first, 0)));
+    if (first >= 0) return read.toReversed().flat();
+  }
+  return [];
 }

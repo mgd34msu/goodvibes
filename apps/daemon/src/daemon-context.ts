@@ -430,6 +430,8 @@ export interface DaemonLiveServices {
   activeBrowserHandle: BrowserController | null;
   activePaymentsHandle: PaymentsRuntimeHandle | null;
   readonly optInRuntimes: DaemonOptInRuntimes;
+  /** Called with the name of each secret that is stored or deleted. */
+  readonly secretListeners: Set<(key: string) => void>;
   currentJudgmentPort: JudgmentPort | undefined;
   currentDecisionTarget: DecisionTargetInfo | undefined;
   hub: KernelWsHub | null;

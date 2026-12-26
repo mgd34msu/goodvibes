@@ -5,7 +5,8 @@
 import { ownTurnName, type OwnTurnCause, type OwnTurnResult } from '@goodvibes/contracts';
 import { doneOrAborted, type DriverSessionOptions, type DriverTurnUsage } from '@goodvibes/driver-core';
 import { openOpenCodeEvents, type OpenCodeEvent } from './event-stream.ts';
-import { isCutShort, MISSED_MESSAGES, openCodeMessage, readMessagesFrom, readOpenRequests, type OpenCodeMessage } from './missed.ts';
+import { openCodeMessage, type OpenCodeMessage } from './message-pages.ts';
+import { isCutShort, MISSED_MESSAGES, readMessagesFrom, readOpenRequests } from './missed.ts';
 import { SILENCE_LIMIT_MS } from './reply-watch.ts';
 import { addOpenCodeStepUsage, pause, reopenDelayMs, withAnswerLimit, withOpeningLimit, type OpenCodeServer } from './session-controls.ts';
 

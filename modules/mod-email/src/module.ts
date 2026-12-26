@@ -129,9 +129,9 @@ export function createEmailModule(
         riskClass: 'admin',
         description: 'Fetch new mail for every connected email account and for the mailbox set up in the settings',
         inputSchema: z.object({ limit: z.number().int().min(1).max(25).optional() }).optional(),
-        handler: async (p) => {
+        handler: async (p, call) => {
           assertOwnerSession('email.sync');
-          return getService().syncAll(p?.limit ?? 10);
+          return getService().syncAll(p?.limit ?? 10, call?.signal);
         },
       });
       ctx.registerRpc({
@@ -160,9 +160,9 @@ export function createEmailModule(
           query: z.string().max(2_000).optional(),
           retry: z.boolean().optional(),
         }).optional(),
-        handler: async (p) => {
+        handler: async (p, call) => {
           assertOwnerSession('email.older');
-          return { fetched: await getService().older.fetchNext({ ...p }, { retry: p?.retry }) };
+          return { fetched: await getService().older.fetchNext({ ...p }, { retry: p?.retry, signal: call?.signal }) };
         },
       });
       ctx.registerRpc({
@@ -170,9 +170,9 @@ export function createEmailModule(
         riskClass: 'admin',
         description: 'Read a single email (taints reading session on inbound mail); with complete, what its mail server has not sent yet is asked for first',
         inputSchema: z.object({ id: z.string().min(1), complete: z.boolean().optional(), sessionId: z.string().trim().min(1).optional() }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sessionId = assertOwnerSession('email.read', p.sessionId);
-          if (p.complete) await getService().completeMail(p.id);
+          if (p.complete) await getService().completeMail(p.id, call?.signal);
           return getService().read(p.id, sessionId);
         },
       });
@@ -417,9 +417,9 @@ export function createEmailModule(
           offset: z.number().int().nonnegative().optional(),
           sessionId: z.string().trim().min(1).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sessionId = assertOwnerSession('email.attachments.get', p.sessionId);
-          return getService().getAttachment(p.attachmentId, sessionId, p.offset);
+          return getService().getAttachment(p.attachmentId, sessionId, p.offset, call?.signal);
         },
       });
       ctx.registerRpc({
@@ -508,9 +508,9 @@ export function createEmailModule(
         riskClass: 'admin',
         description: 'Sync inbox delta for a registered multi-account email provider (Gmail historyId / MS Graph / IMAP)',
         inputSchema: z.object({ accountId: z.string().min(1), limit: z.number().int().min(1).max(50).optional() }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           assertOwnerSession('email.accounts.sync');
-          return getService().syncAccount(p.accountId, p.limit ?? 20);
+          return getService().syncAccount(p.accountId, p.limit ?? 20, call?.signal);
         },
       });
       ctx.registerRpc({

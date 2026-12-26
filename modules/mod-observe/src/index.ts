@@ -312,10 +312,11 @@ export class ObserveService {
 
   recordCost(id: string, costUsd: number): void {
     if (this.disposed) return;
-    this.ledger.recordCost(id, costUsd);
-    if (!this.otlp.getConfig().enabled) return;
+    // The receiver adds up what it is sent, and nothing can be taken away from that.
+    const more = costUsd - this.ledger.recordCost(id, costUsd);
+    if (!this.otlp.getConfig().enabled || !(more > 0)) return;
     const now = Date.now();
-    this.otlp.enqueue('metrics', this.buildOtlpDeltaMetricsPayload({ startMs: now, endMs: now, inputTokens: 0, outputTokens: 0, costUsd: recordedCost(costUsd) }));
+    this.otlp.enqueue('metrics', this.buildOtlpDeltaMetricsPayload({ startMs: now, endMs: now, inputTokens: 0, outputTokens: 0, costUsd: recordedCost(more) }));
   }
 
   private buildLogRedactionContext(): ExportRedactionContext {

@@ -187,7 +187,7 @@ export function registerCiWatchAbiHandlers(
     const from = payload['from'] as PipelineOrigin | undefined;
     if (!target || !opts.onFailure) return;
     const failure = from ? await confirm({ target, checks: checks ?? [] }, from) : { target, checks };
-    if (failure) await opts.onFailure(failure.target, failure.checks);
+    if (failure) await opts.onFailure(opts.getActiveService()?.asReported(failure.target) ?? failure.target, failure.checks);
   }, { replayClass: 'replay_safe' });
 
   /** What has failed by now, see `CiWatchService.confirmFailure`. */

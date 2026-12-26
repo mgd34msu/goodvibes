@@ -246,9 +246,11 @@ class LoginVisit extends SignInVisit {
     }));
   }
 
-  private async read(account: ProgramRef, models = this.modelsOf(account)): Promise<ProgramAccountStatus | undefined> {
-    const status = await loadProgramAccount(this.call, account);
-    if (this.isOver()) return undefined;
+  private read(account: ProgramRef, models = this.modelsOf(account)): Promise<ProgramAccountStatus | undefined> {
+    return loadProgramAccount(this.call, account, (status) => this.showAccount(account, status, models), () => this.isOver());
+  }
+
+  private showAccount(account: ProgramRef, status: ProgramAccountStatus, models: readonly string[]): void {
     const { login, tui } = this;
     tui.programAccounts.set(keyOf(account), accountEntries(account, status, models));
     const focused = filterProviderModalEntries(login.providers, login.query, login.filter)[login.selectedIndex]?.id;
@@ -258,7 +260,6 @@ class LoginVisit extends SignInVisit {
     ];
     reconcileProviderSelection(login, focused);
     this.actions.renderNow();
-    return status;
   }
 
   select(account: ProgramRef): void {

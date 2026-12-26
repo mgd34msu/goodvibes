@@ -209,6 +209,30 @@ export interface UsagePrices {
   readonly listedAt?: number | undefined;
 }
 
+/** `estimated`: worked out from the tokens, because the program never said it. `incomplete`: nobody knows the price of some of it. */
+export const COST_KINDS = ['estimated', 'incomplete'] as const;
+
+/** What something cost in US dollars. */
+export interface Cost {
+  /** Missing when nobody knows it. */
+  readonly costUsd?: number | undefined;
+  /** Missing for a cost that is known and whole. */
+  readonly costIs?: (typeof COST_KINDS)[number] | undefined;
+}
+
+export function addCosts(...costs: readonly Cost[]): Cost {
+  const known = costs.filter(({ costUsd }) => costUsd !== undefined);
+  if (known.length === 0) return {};
+  const costIs = known.some((cost) => cost.costIs === 'incomplete') ? 'incomplete' : known.find((cost) => cost.costIs)?.costIs;
+  return { costUsd: known.reduce((sum, { costUsd = 0 }) => sum + costUsd, 0), ...(costIs ? { costIs } : {}) };
+}
+
+/** `~$0.0123` for a cost that was worked out, `$0.0123+` for one that some of it is missing in. */
+export function costText({ costUsd, costIs }: Cost, dollars = (usd: number): string => `$${usd.toFixed(4)}`): string | undefined {
+  if (costUsd === undefined) return undefined;
+  return `${costIs === 'estimated' ? '~' : ''}${dollars(costUsd)}${costIs === 'incomplete' ? '+' : ''}`;
+}
+
 /** What one conversation used since it began. */
 export interface ConversationUsage {
   readonly figures: SentFigures;

@@ -415,7 +415,10 @@ export class ComposerBuffer {
     this.clear();
     this.text = draft.text;
     this.cursor = draft.cursor;
-    for (const block of draft.pasteBlocks) this.pasteBlocks.set(block.token, block);
+    for (const block of draft.pasteBlocks) {
+      this.pasteBlocks.set(block.token, block);
+      this.nextPasteId = Math.max(this.nextPasteId, Number(/#(\d+)\]$/.exec(block.token)?.[1]) + 1 || 0);
+    }
   }
 
   /** Add a pasted image as an `[Image #k]` token at the cursor. */

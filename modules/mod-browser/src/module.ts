@@ -366,6 +366,7 @@ export function createBrowserModule(
 
       ctx.registerTool?.({
         name: 'browser_open',
+        isRepeatable: true,
         description: 'Open a public web page in the agent\'s own browser, which starts when it is needed. The page can then be read, clicked and typed into by its page ID.',
         riskClass: 'network',
         inputSchema: z.object({ url: z.string().url() }),

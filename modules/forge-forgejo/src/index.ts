@@ -497,6 +497,7 @@ export function createForgejoModule(
       });
       ctx.registerTool?.({
         name: 'forgejo_prs',
+        isRepeatable: true,
         description: 'List Forgejo/Gitea pull requests, 50 at a time: of the project you work in, or of another one with owner and repo.',
         riskClass: 'network',
         inputSchema: z.object({

@@ -630,6 +630,7 @@ export function createGitLabForgeModule(
       });
       ctx.registerTool?.({
         name: 'gitlab_mrs',
+        isRepeatable: true,
         description: 'List GitLab merge requests, 100 at a time: of the project you work in, or of another one with projectPath (group/repo).',
         riskClass: 'network',
         inputSchema: z.object({

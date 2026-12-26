@@ -1,5 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import type { ModuleContext } from '@goodvibes/contracts';
+import { CI_WATCH_NODE_PREFIX, type ModuleContext } from '@goodvibes/contracts';
 import type { RunOfCheck } from '@goodvibes/sandbox';
 import type { CiCheckRun, CiFailureReport, CiWatchService, CiWatchTarget, CiWebhookPipeline, PipelineOrigin, ReportedFailure } from './index.ts';
 
@@ -151,7 +151,7 @@ export function publishCiWatchFleetEvent(ctx: ModuleContext, target: CiWatchTarg
     ctx.publishEvent?.({
       type: 'fleet.upserted',
       node: {
-        id: `svc_ci_watch_${target.id}`,
+        id: CI_WATCH_NODE_PREFIX + target.id,
         kind: 'background-service',
         label: `CI watch ${target.owner}/${target.repo}@${target.ref} (${target.lastStatus})`,
         status,

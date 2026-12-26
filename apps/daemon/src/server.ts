@@ -95,8 +95,6 @@ import {
   DAEMON_VERSION,
   isExecutionReservedHttpPath,
   resolveDefaultRollbackTargets,
-  resolveGoodVibesNextHome,
-  resolveGoodVibesV4Home,
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
@@ -137,7 +135,6 @@ import {
   registerCoreAndBuiltinModules,
   runningOptInModules,
 } from './daemon-module-loader.ts';
-import { isDaemonSupervised } from './daemon-cli.ts';
 import {
   cleanupFailedStartup,
   createDaemonStopper,
@@ -174,6 +171,7 @@ import { RunningHooks } from './running-hooks.ts';
 import { completeServiceEntry, leaveServiceEntryToVersionBefore } from './service-entry.ts';
 import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
+import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
 import { Updates } from './updates.ts';
@@ -187,7 +185,6 @@ export {
   isValidWildcardOriginPattern,
   ownBrowserOrigins,
   resolveDefaultRollbackTargets,
-  resolveGoodVibesNextHome,
   resolveGoodVibesV4Home,
 };
 export type { DaemonOptions, OptInModuleEntry, RunningDaemon };
@@ -2086,7 +2083,6 @@ export { KEEPS_COPY } from './start-notice.ts';
 export {
   completeSearchPath,
   INHERITED_SUPERVISOR_ENV_KEYS,
-  isDaemonSupervised,
   isStartCheck,
   ownCheckout,
   relaunchWhenUnwatched,
@@ -2096,4 +2092,5 @@ export {
   type RelaunchDaemonDetachedOptions,
   type RelaunchDaemonDetachedResult,
 } from './daemon-cli.ts';
+export { isDaemonSupervised, START_AGAIN } from './supervised.ts';
 export { startArgs } from './whole-checkout.ts';

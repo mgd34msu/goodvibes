@@ -877,6 +877,8 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private entries: Record<string, StoredSecretEntry> = Object.create(null) as Record<string, StoredSecretEntry>;
   /** Keys that are answered with the entry of another one. */
   private readonly standIns = new Map<string, { readonly from: string; readonly onEnded: () => void }>();
+  /** The name a version of GoodVibes that can come back looks for a key under. */
+  private readonly formerNames = new Map<string, string>();
   private readonly externalRefResolvers = new Map<string, ExternalSecretRefResolver>();
   private readonly asyncExternalRefResolvers = new WeakSet<ExternalSecretRefResolver>();
   private readonly externalRefCache = new Map<string, { readonly scheme: string; readonly value: string; readonly expiresAt: number }>();
@@ -1949,16 +1951,21 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
       const updatedAt = Date.now();
       const hadPrevious = Object.prototype.hasOwnProperty.call(this.entries, key);
       const previous = this.entries[key];
+      const from = this.formerNames.get(key);
+      const former = from === undefined ? undefined : this.entries[from];
       this.entries[key] = { value, scope: effectiveScope, updatedAt };
+      if (from !== undefined && former) this.entries[from] = { ...former, value, updatedAt };
       try {
         this.persist();
       } catch (err) {
         if (hadPrevious && previous) this.entries[key] = previous;
         else delete this.entries[key];
+        if (from !== undefined && former) this.entries[from] = former;
         throw err;
       }
       this.cacheGeneration += 1;
       this.invalidateExternalRefCacheForValue(previous?.value);
+      this.invalidateExternalRefCacheForValue(former?.value);
       this.invalidateExternalRefCacheForValue(value);
       this.endStandIn(key);
       return { key, scope: effectiveScope, updatedAt };
@@ -1970,8 +1977,14 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
    * GoodVibes that comes back finds there what it left. Ends when somebody writes or deletes `keyRaw`.
    */
   answerWith(keyRaw: string, from: string, onEnded: () => void): void {
+    this.keepAlsoUnder(keyRaw, from);
     this.standIns.set(validateSecretKey(keyRaw), { from: validateSecretKey(from), onEnded });
     this.cacheGeneration += 1;
+  }
+
+  /** What is stored under `former` changes and goes together with `keyRaw`: a version that comes back looks there. */
+  keepAlsoUnder(keyRaw: string, former: string): void {
+    this.formerNames.set(validateSecretKey(keyRaw), validateSecretKey(former));
   }
 
   private endStandIn(key: string): boolean {
@@ -2014,17 +2027,18 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
     const key = validateSecretKey(keyRaw);
     return this.withWriteLock(() => {
       this.syncFromDiskIfChanged(true);
-      if (!Object.prototype.hasOwnProperty.call(this.entries, key)) return this.endStandIn(key);
-      const previous = this.entries[key]!;
-      delete this.entries[key];
+      const names = [key, this.formerNames.get(key)].filter((name): name is string => name !== undefined && Object.hasOwn(this.entries, name));
+      if (names.length === 0) return this.endStandIn(key);
+      const previous = names.map((name) => [name, this.entries[name]!] as const);
+      for (const name of names) delete this.entries[name];
       try {
         this.persist();
       } catch (err) {
-        this.entries[key] = previous;
+        for (const [name, entry] of previous) this.entries[name] = entry;
         throw err;
       }
       this.cacheGeneration += 1;
-      this.invalidateExternalRefCacheForValue(previous.value);
+      for (const [, entry] of previous) this.invalidateExternalRefCacheForValue(entry.value);
       this.endStandIn(key);
       return true;
     });

@@ -29,7 +29,7 @@ import {
 } from '@goodvibes/contracts';
 import type { SettingsModalEntry } from './modals.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
-import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
+import { PagesScreen, stillDoing, type Row as PagesRow, type View as PagesView } from './pages.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from './tui-state.ts';
 
 /** One of the models: a number is the place of a fallback. */
@@ -128,7 +128,11 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
   /** The line that is typed in stays open until the service has taken it. */
   private store(typed: TypedDecisionModel, then?: (now: DecisionModelSettings) => string | undefined): void {
     const { settings, screen: { editor } } = this;
-    if (!settings || this.isSaving) return;
+    if (!settings) return;
+    if (this.isSaving) {
+      this.say(stillDoing());
+      return;
+    }
     this.isSaving = true;
     // Looking up a name can take a while.
     this.say('Saving…');
@@ -234,7 +238,7 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
     const { page } = this;
     const asked = JSON.stringify(target);
     this.say('Testing…');
-    this.attempt(async () => {
+    this.attemptHere(async () => {
       const model = target.model || (spot === 'lowStakes' ? main.model : '');
       const { works, message } = await testDecisionModel(this.call, decisionTargetInput(decisionDraft({ ...target, model })));
       // What came of it counts for what was asked, and stands where the test was started.

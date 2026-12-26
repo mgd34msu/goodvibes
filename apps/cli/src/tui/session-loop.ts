@@ -212,6 +212,7 @@ import {
 import { openSearchedRow } from './closed-matches.ts';
 import { UnmarkedPastes } from './unmarked-pastes.ts';
 import { loadContextUse } from './context-use.ts';
+import { sayBelowChat } from './below-chat.ts';
 import { openBoardScreen } from './board-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openHandoverScreen } from './chat-handover-screen.ts';
@@ -350,19 +351,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       .catch(() => {});
   };
 
-  const setTransientStatus = (msg: string, ms = 4_000): void => {
-    if (tui.closed) return;
-    tui.statusMessage = msg;
-    if (tui.statusClearTimer) clearTimeout(tui.statusClearTimer);
-    tui.statusClearTimer = setTimeout(() => {
-      tui.statusClearTimer = null;
-      if (tui.closed) return;
-      tui.statusMessage = undefined;
-      renderNow();
-    }, ms);
-    unrefTimer(tui.statusClearTimer);
-    renderNow();
-  };
+  const setTransientStatus = (msg: string, ms?: number): void => sayBelowChat(tui, renderNow, msg, ms);
 
   let waitingInterval: ReturnType<typeof setInterval> | undefined;
   const syncSpinner = (): void => {

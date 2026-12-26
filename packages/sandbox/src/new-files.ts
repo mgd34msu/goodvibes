@@ -113,7 +113,8 @@ function isMountPoint(path: string): boolean {
   const st = lstatOrNull(path);
   if (st === null) return false;
   const mode = st.mode & 0o7777;
-  return st.isDirectory() ? mode === MOUNT_POINT_MODE.folder : st.isFile() && st.size === 0 && mode === MOUNT_POINT_MODE.file;
+  // The helper opens the one of a file for writing now and then, for which it may be written to for a moment.
+  return st.isDirectory() ? mode === MOUNT_POINT_MODE.folder : st.isFile() && st.size === 0 && (mode & ~0o200) === MOUNT_POINT_MODE.file;
 }
 
 /** The permissions of a folder, or null if it doesn't exist. It is an error if nothing can be put into it. */
@@ -255,6 +256,8 @@ const firstPart = (rel: string): string => rel.split('/')[0] ?? rel;
 export interface StandInPlace {
   readonly target: string;
   readonly seenAt: string;
+  /** Whether it is a folder of the project: see `WatchedFolder`. */
+  readonly isInProject: boolean;
 }
 
 /** When a folder last changed, as the helper reads it. */
@@ -279,6 +282,7 @@ export class StandInFolders {
   private readonly lastLook = new Map<string, { readonly mtimeMs: number; readonly at: number }>();
   /** Where the command sees each folder. */
   private readonly seenAt = new Map<string, string>();
+  private readonly inProject = new Set<string>();
   /** The mount points of each folder, and which of them are folders. They stay for the next command: making them takes longest. */
   private readonly points = new Map<string, Map<string, boolean>>();
   /** When each real folder last changed before its entries were read. */
@@ -328,7 +332,7 @@ export class StandInFolders {
     return null;
   }
 
-  private addFolder({ target, seenAt }: StandInPlace): void {
+  private addFolder({ target, seenAt, isInProject }: StandInPlace): void {
     try {
       const path = join(this.dir, String(this.folders.length));
       const mode = modeIfWritable(target);
@@ -337,6 +341,7 @@ export class StandInFolders {
       this.folders.push({ path, target, bound: [], covered: [], links: {}, hidden: [] });
       this.readAt.set(path, lastChange(target));
       this.seenAt.set(path, seenAt);
+      if (isInProject) this.inProject.add(path);
       this.points.set(path, new Map());
     } catch {
       // Not writable.
@@ -474,6 +479,7 @@ export class StandInFolders {
       seenAt: this.seenAt.get(path) ?? target,
       target,
       standIn: { path, changed: this.readAt.get(path) ?? '' },
+      isInProject: this.inProject.has(path),
       never: [...new Set([...covered, ...hidden.map(firstPart), HELPER_NAME])],
     }));
   }

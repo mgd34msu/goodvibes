@@ -230,8 +230,11 @@ function computeWorkspaceModalCacheKey(
       return `${base}|${JSON.stringify(channelOnScreen(wm, s))}`;
     case 'purchases':
       return `${base}|${JSON.stringify(purchasesOnScreen(wm))}`;
-    case 'pages':
-      return `${base}|${wm.name}|${JSON.stringify(wm.onScreen())}`;
+    case 'pages': {
+      const { view, ...rest } = wm.onScreen();
+      const { diff, ...page } = view;
+      return `${base}|${wm.name}|${JSON.stringify([page, rest])}|${diff ? keyOf(diff) : ''}`;
+    }
     case 'contract-change':
       return `${base}|${JSON.stringify(contractChangeOnScreen(wm))}`;
     case 'program-server':

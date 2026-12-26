@@ -188,7 +188,7 @@ describe('mod-knowledge browser history links and untrusted bare-space isolation
       }
 
       // 1. buildPacket(includeUntrusted: false) MUST exclude all bare untrusted spaces and never cross 1-hop into them
-      const packet = store.buildPacket({ task: 'Cobalt', includeUntrusted: false, budgetTokens: 4_000 });
+      const packet = await store.buildPacket({ task: 'Cobalt', includeUntrusted: false, budgetTokens: 4_000 });
       for (const id of untrustedIds) {
         expect(packet.items.some((item) => item.id === id)).toBe(false);
       }
@@ -307,7 +307,7 @@ describe('mod-knowledge browser history links and untrusted bare-space isolation
       expect(ownerAfter?.body).toBe('Trusted owner production deploy checklist.');
 
       // Trusted buildPacket (includeUntrusted: false) STILL includes the owner node and excludes the device node
-      const packet = store.buildPacket({ task: 'Deploy Rules', space: 'default', includeUntrusted: false });
+      const packet = await store.buildPacket({ task: 'Deploy Rules', space: 'default', includeUntrusted: false });
       expect(packet.items.some((item) => item.id === ownerRule.id && item.trustTier === 'owner')).toBe(true);
       expect(packet.items.some((item) => item.id === deviceOverride.id)).toBe(false);
 

@@ -27,6 +27,7 @@ import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
+import { useIsThere } from '../lib/use-on-change.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { DeleteWorkflow } from './DeleteWorkflow.tsx';
 import { ForgeCards } from './ForgeCards.tsx';
@@ -41,6 +42,7 @@ import { MachineChoice, MachinesLine } from './MachineChoice.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { Tab } from './Tab.tsx';
 import { WatchChecksForm } from './WatchChecksForm.tsx';
 import { WatchedFiles, type WatcherExtent } from './WatchedFiles.tsx';
 import { WorkflowRuns } from './WorkflowRuns.tsx';
@@ -272,25 +274,19 @@ export function AutomationView(props: {
     readonly run: () => Promise<void>;
   } | null>(null);
   const busyActionRef = useRef<string | null>(null);
-  const mountedRef = useRef(true);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const prevClientRef = useRef<GoodVibesClient | null>(client);
   const hostGenRef = useRef(0);
+  const mountedRef = useIsThere(() => {
+    hostGenRef.current += 1;
+    busyActionRef.current = null;
+  });
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
     mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
   };
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      hostGenRef.current += 1;
-      busyActionRef.current = null;
-    };
-  }, []);
 
   const runGuardedMutation = async <T = unknown>(
     fn: (reqClient: GoodVibesClient) => Promise<T>,
@@ -370,6 +366,8 @@ export function AutomationView(props: {
     ? state.fleet.filter(({ id }) => id.startsWith(CI_WATCH_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join()
     : tab === 'workflows' || tab === 'triggers' || tab === 'watchers' ? state.listChanges?.[tab] : undefined;
   useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(why), tab);
+  const isTabOff = offTab === tab || readings[tab]?.isOff === true;
+  const shown = client && isTabOff ? undefined : tab;
 
   return (
     <div className="gv-dest-stack">
@@ -397,7 +395,7 @@ export function AutomationView(props: {
       {/* Also while the hooks are off: those of plugins run then too. */}
       {tab === 'hooks' && <RunningHooks client={client} isConnected={state.connection === 'connected'} onNotify={onNotify} />}
 
-      {client && (offTab === tab || readings[tab]?.isOff) ? (
+      {client && isTabOff ? (
         <SwitchedOff
           key={tab}
           client={client}
@@ -737,18 +735,6 @@ export function AutomationView(props: {
                 />
               </div>
             </div>
-          )}
-
-          {tab === 'schedules' && (
-            <SchedulesPanel
-              client={client}
-              isConnected={state.connection === 'connected'}
-              projects={state.projects}
-              activeProjectId={activeProjectId}
-              fleet={state.fleet}
-              onNotify={onNotify}
-              onModuleOff={() => setOffTab('schedules')}
-            />
           )}
 
           {tab === 'triggers' && (
@@ -1172,31 +1158,42 @@ export function AutomationView(props: {
             </div>
           )}
 
-          {tab === 'hooks' && (
-            <HooksPanel
-              client={client}
-              isConnected={state.connection === 'connected'}
-              changes={state.listChanges?.hooks}
-              onNotify={onNotify}
-              onModuleOff={() => setOffTab('hooks')}
-            />
-          )}
-
-          {(tab === 'gitlab' || tab === 'forgejo' || tab === 'bitbucket' || tab === 'azure-devops') && (
-            <ForgeCards
-              client={client}
-              isConnected={state.connection === 'connected'}
-              hostId={hostId}
-              cwd={activeCwd}
-              forgeId={tab}
-              onNotify={onNotify}
-            />
-          )}
-
-          {tab === 'linear' && <LinearIssues client={client} isConnected={state.connection === 'connected'} hostId={hostId} onNotify={onNotify} />}
-          {tab === 'jira' && <JiraIssues client={client} isConnected={state.connection === 'connected'} hostId={hostId} onNotify={onNotify} />}
         </>
       )}
+      <Tab id="schedules" shown={shown}>
+        <SchedulesPanel
+          client={client}
+          isConnected={state.connection === 'connected'}
+          projects={state.projects}
+          activeProjectId={activeProjectId}
+          fleet={state.fleet}
+          onNotify={onNotify}
+          onModuleOff={() => setOffTab('schedules')}
+        />
+      </Tab>
+      <Tab id="hooks" shown={shown}>
+        <HooksPanel
+          client={client}
+          isConnected={state.connection === 'connected'}
+          changes={state.listChanges?.hooks}
+          onNotify={onNotify}
+          onModuleOff={() => setOffTab('hooks')}
+        />
+      </Tab>
+      {(['gitlab', 'forgejo', 'bitbucket', 'azure-devops'] as const).map((id) => (
+        <Tab key={id} id={id} shown={shown}>
+          <ForgeCards
+            client={client}
+            isConnected={state.connection === 'connected'}
+            hostId={hostId}
+            cwd={activeCwd}
+            forgeId={id}
+            onNotify={onNotify}
+          />
+        </Tab>
+      ))}
+      <Tab id="linear" shown={shown}><LinearIssues client={client} isConnected={state.connection === 'connected'} hostId={hostId} onNotify={onNotify} /></Tab>
+      <Tab id="jira" shown={shown}><JiraIssues client={client} isConnected={state.connection === 'connected'} hostId={hostId} onNotify={onNotify} /></Tab>
       <ConfirmDialog
         open={confirmAction !== null}
         title={confirmAction?.title ?? ''}

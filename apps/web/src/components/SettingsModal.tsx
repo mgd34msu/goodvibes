@@ -72,6 +72,7 @@ import {
 import { SpeechServices } from './SpeechServices.tsx';
 import { SubscriptionCard } from './SubscriptionCard.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { Tab } from './Tab.tsx';
 
 export type { SettingsSection };
 
@@ -636,7 +637,7 @@ export function SettingsModal(props: {
               </div>
             )}
 
-            {section === 'harnesses' && (
+            <Tab id="harnesses" shown={section}>{section === 'harnesses' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
                   <strong>Program for new chats</strong>
@@ -789,9 +790,9 @@ export function SettingsModal(props: {
                   <DriversAndContextPanel client={client} connected={state.connection === 'connected'} accounts={state.programAccounts} onNotify={onNotify} />
                 </Suspense>
               </div>
-            )}
+            )}</Tab>
 
-            {section === 'providers' && (
+            <Tab id="providers" shown={section}>{section === 'providers' && (
               <div className="gv-dest-stack">
                 <ReadingLine reading={readings['providers']} what="The providers and which of them have a key" />
                 <div className="gv-card">
@@ -901,7 +902,7 @@ export function SettingsModal(props: {
                   ))}
                 </div>
               </div>
-            )}
+            )}</Tab>
 
             {section === 'permissions' && (
               <div className="gv-dest-stack">
@@ -1195,7 +1196,7 @@ export function SettingsModal(props: {
               </div>
             )}
 
-            {section === 'voice' && (
+            <Tab id="voice" shown={section}>{section === 'voice' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
                   <div className="gv-row-between">
@@ -1372,7 +1373,7 @@ export function SettingsModal(props: {
                   </div>
                 </div>
               </div>
-            )}
+            )}</Tab>
 
             {section === 'remote' && isPairingOff && (
               <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-remote-access" onOn={readModules} onError={notifyRpcErr}>
@@ -1380,7 +1381,7 @@ export function SettingsModal(props: {
               </SwitchedOff>
             )}
 
-            {section === 'remote' && !isPairingOff && (
+            <Tab id="remote" shown={section}>{section === 'remote' && !isPairingOff && (
               <PairDevice client={client} call={callWithStepUp} onNotify={onNotify}>
                 <button
                   type="button"
@@ -1394,7 +1395,7 @@ export function SettingsModal(props: {
                   Set up this device
                 </button>
               </PairDevice>
-            )}
+            )}</Tab>
 
             {section === 'modules' && (
               <div className="gv-dest-stack">
@@ -1441,7 +1442,7 @@ export function SettingsModal(props: {
               </div>
             )}
 
-            {section === 'plugins' && (
+            <Tab id="plugins" shown={section}>{section === 'plugins' && (
               <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
                 <PluginsManagerTab
                   client={client}
@@ -1450,9 +1451,9 @@ export function SettingsModal(props: {
                   onNotify={onNotify}
                 />
               </Suspense>
-            )}
+            )}</Tab>
 
-            {section === 'diagnostics' && (
+            <Tab id="diagnostics" shown={section}>{section === 'diagnostics' && (
               <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
                 <DiagnosticsPanel
                   client={client}
@@ -1461,7 +1462,7 @@ export function SettingsModal(props: {
                   onNotify={onNotify}
                 />
               </Suspense>
-            )}
+            )}</Tab>
 
             {section === 'migration' && (
               <div className="gv-dest-stack">

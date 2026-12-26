@@ -74,10 +74,14 @@ function choiceOf(field: Field): string | undefined {
   return /^(?:checkbox|radio)$/.test(field.type) ? (stateOf(field) === 'true' ? 'on' : 'off') : undefined;
 }
 
+/** The tab it stands on. The new page has only the tab that is shown at first. */
+const tabOf = (element: Element): string | null | undefined => element.closest('[data-tab]')?.getAttribute('data-tab');
 /** With the title of the form it is in, since many are called "Name". */
-const nameOf = (field: Field): string =>
-  [field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/\d+/g, ''), field.localName, field.type, labelOf(field)].join(' ');
-const boxName = (box: Element): string => [box.localName, box.className].join(' ');
+const nameOf = (field: Field): string => [
+  tabOf(field), field.closest('.gv-card')?.querySelector('strong, h2, h3, h4')?.textContent?.replace(/\d+/g, ''),
+  field.localName, field.type, labelOf(field),
+].join(' ');
+const boxName = (box: Element): string => [tabOf(box), box.localName, box.className].join(' ');
 
 function spotOf<E extends Element>(element: E, all: readonly E[], name: (element: E) => string): Spot {
   const same = all.filter((one) => name(one) === name(element));

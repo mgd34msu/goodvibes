@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { isSameList, rowsById, withKeptRows, withoutRepeats, withRestOf } from './same-rows.ts';
+import { useOnChange } from './use-on-change.ts';
 
 /** Rows that are read and drawn at a time, so a list of thousands opens as fast as a short one. */
 export const LIST_PAGE_ROWS = 100;
@@ -195,13 +196,13 @@ export function usePagedList<T extends { readonly id: string }, A = undefined>(
     if (!readingMore.current && read < total) void reloadFrom(read);
   }, [reloadFrom]);
 
-  useEffect(() => () => {
-    dropPending();
+  useEffect(() => () => { dropPending(); }, [client, dropPending]);
+  useOnChange([client], () => {
     rowsWanted.current = LIST_PAGE_ROWS;
     queryRef.current = '';
     setQueryText('');
     show({ items: [], total: 0, query: '', read: 0 });
-  }, [client, dropPending, show]);
+  });
 
   return {
     items: shown.items,

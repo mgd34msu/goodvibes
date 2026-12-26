@@ -4,6 +4,7 @@ import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime'
 import { useReadings, type WhyRead } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { Field, WARNING } from './FormField.tsx';
 import { Switch } from './ProgramAccountForm.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -126,14 +127,14 @@ export function DecisionChecks({ client, call, isConnected, onNotify }: {
       readResults();
       readVolume();
     }
-    return () => {
-      setMeasured(undefined);
-      setLast(undefined);
-      setResults(undefined);
-      setChanges(undefined);
-      setVolume(undefined);
-    };
   }, [client, isConnected]);
+  useOnChange([client], () => {
+    setMeasured(undefined);
+    setLast(undefined);
+    setResults(undefined);
+    setChanges(undefined);
+    setVolume(undefined);
+  });
 
   const failed = measured?.calibrationRecord?.decisions.filter(({ passed }) => !passed) ?? [];
   const isMeasuringOff = readings['results']?.isOff === true;

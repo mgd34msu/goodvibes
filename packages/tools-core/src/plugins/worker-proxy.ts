@@ -3,12 +3,11 @@ import { existsSync } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import { endThread, startThread } from '@goodvibes/sandbox';
+import { stopOfPluginCall, UnderWay } from './host-calls.ts';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 import { PluginTierRefusalError, resolveCapabilityManifest } from './trust.ts';
 import {
   LIMITED_PLUGIN_TIMEOUT_MS,
-  MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS,
-  MAX_UI_PROMPT_WAIT_MS,
   type BridgedPluginChannel,
   type BridgedPluginCommand,
   type BridgedPluginGatewayMethod,
@@ -110,12 +109,13 @@ export async function loadLimitedPluginInWorker(
 
   options.signal?.throwIfAborted();
   const timeoutMs = Math.max(1, options.timeoutMs ?? LIMITED_PLUGIN_TIMEOUT_MS);
-  const maxUiPromptWaitMs = Math.max(1, Math.floor(options.uiPromptWaitTimeoutMs ?? MAX_UI_PROMPT_WAIT_MS));
-  const maxHostIoWaitMs = Math.max(timeoutMs, MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS + 5_000);
 
   const interruptBuf = new SharedArrayBuffer(8);
   const interruptView = new Int32Array(interruptBuf);
   Atomics.store(interruptView, 0, PLUGIN_WORKER_INTERRUPT_RUNNING);
+  const underWay = new UnderWay(new Int32Array(interruptBuf, 4, 1));
+  /** Ends what the plugin has begun: files, requests and programs. */
+  const ended = new AbortController();
 
   const syncBuf = new SharedArrayBuffer(PLUGIN_WORKER_SYNC_BUFFER_BYTES);
   const syncHeader = new Int32Array(syncBuf, 0, PLUGIN_WORKER_SYNC_HEADER_BYTES / 4);
@@ -126,9 +126,8 @@ export async function loadLimitedPluginInWorker(
   let disposed = false;
   let quarantinedNotified = false;
   let nextVmCallId = 1;
-  let nextReservationId = 1;
-  let activeUiAsyncCalls = 0;
-  let activeHostIoAsyncCalls = 0;
+  /** What the plugin waits for from the service. */
+  let openHostCalls = 0;
 
   const commands: BridgedPluginCommand[] = [];
   const tools: BridgedPluginTool[] = [];
@@ -147,7 +146,6 @@ export async function loadLimitedPluginInWorker(
   const channelByHandle = new Map<number, BridgedPluginChannel>();
   const hookByHandle = new Map<number, BridgedPluginHook>();
   const panelByHandle = new Map<number, BridgedPluginPanel>();
-  const eventReservations = new Map<number, () => void>();
 
   interface PendingVmCall {
     readonly resolve: (value: unknown) => void;
@@ -164,11 +162,55 @@ export async function loadLimitedPluginInWorker(
     worker.postMessage(toScriptValue(msg));
   };
 
-  const releaseAllEventReservations = (): void => {
-    for (const [id, rel] of [...eventReservations.entries()]) {
-      eventReservations.delete(id);
-      try { rel(); } catch { /* ignore */ }
-    }
+  interface Watch {
+    readonly again: () => void;
+    readonly end: () => void;
+  }
+  const watches = new Set<Watch>();
+  const signOfLife = (): void => {
+    for (const watch of watches) watch.again();
+  };
+
+  /**
+   * Ends the plugin when its thread says nothing for `quietMs` although it owes an answer and waits for none. The script's
+   * own time is counted in the sandbox; this is for a thread that doesn't get that far any more.
+   */
+  const watchThread = (quietMs: number, onStuck: (err: Error) => void): Watch => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let isLastChance = false;
+    const wait = (ms: number, then: () => void): void => {
+      timer = setTimeout(then, ms);
+      unrefTimer(timer);
+    };
+    const giveUp = (): void => {
+      watch.end();
+      const message = `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`;
+      terminateWorker(message, true);
+      onStuck(new Error(message));
+    };
+    const watch: Watch = {
+      again: () => {
+        clearTimeout(timer);
+        if (disposed) return;
+        // The service itself can have stood still, and hears only now what the thread said long ago
+        if (isLastChance) Atomics.store(interruptView, 0, PLUGIN_WORKER_INTERRUPT_RUNNING);
+        isLastChance = false;
+        wait(quietMs, () => {
+          // The end of the last one starts the time anew
+          if (openHostCalls > 0) return;
+          isLastChance = true;
+          Atomics.store(interruptView, 0, PLUGIN_WORKER_INTERRUPT_TIMEOUT);
+          wait(200, giveUp);
+        });
+      },
+      end: () => {
+        clearTimeout(timer);
+        watches.delete(watch);
+      },
+    };
+    watches.add(watch);
+    watch.again();
+    return watch;
   };
 
   const terminateWorker = (reason?: string, notifyQuarantine = false): void => {
@@ -177,8 +219,8 @@ export async function loadLimitedPluginInWorker(
     Atomics.store(interruptView, 0, notifyQuarantine ? PLUGIN_WORKER_INTERRUPT_TIMEOUT : PLUGIN_WORKER_INTERRUPT_DISPOSED);
     Atomics.store(syncHeader, 0, -1);
     Atomics.notify(syncHeader, 0, 1);
-    releaseAllEventReservations();
     const err = new Error(reason ?? `Plugin "${options.pluginId}" disposed`);
+    ended.abort(err);
     for (const [id, pending] of [...pendingVmCalls.entries()]) {
       pendingVmCalls.delete(id);
       activeCallAsyncSnapshots.delete(id);
@@ -225,52 +267,11 @@ export async function loadLimitedPluginInWorker(
     }
     return new Promise<unknown>((resolve, reject) => {
       let settled = false;
-      let hardTimer: ReturnType<typeof setTimeout> | undefined;
-      let graceTimer: ReturnType<typeof setTimeout> | undefined;
-
+      const watch = watchThread(timeoutMs + 500, reject);
       const clearTimers = (): void => {
         activeCallAsyncSnapshots.delete(callId);
         activeCallWorkspaceRoots.delete(callId);
-        if (hardTimer !== undefined) {
-          clearTimeout(hardTimer);
-          hardTimer = undefined;
-        }
-        if (graceTimer !== undefined) {
-          clearTimeout(graceTimer);
-          graceTimer = undefined;
-        }
-      };
-
-      // Hard watchdog protects against a wedged Worker thread while allowing
-      // legitimate long-running UI prompts / host I/O calls to complete.
-      const scheduleHardWatchdog = (): void => {
-        if (settled || disposed) return;
-        const waitMs =
-          activeUiAsyncCalls > 0
-            ? maxUiPromptWaitMs + 2_000
-            : activeHostIoAsyncCalls > 0
-              ? maxHostIoWaitMs + 2_000
-              : timeoutMs + 500;
-        hardTimer = setTimeout(() => {
-          hardTimer = undefined;
-          if (settled || disposed) return;
-          if (activeUiAsyncCalls > 0 || activeHostIoAsyncCalls > 0) {
-            scheduleHardWatchdog();
-            return;
-          }
-          const msg = `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`;
-          Atomics.store(interruptView, 0, PLUGIN_WORKER_INTERRUPT_TIMEOUT);
-          graceTimer = setTimeout(() => {
-            graceTimer = undefined;
-            if (settled) return;
-            settled = true;
-            pendingVmCalls.delete(callId);
-            terminateWorker(msg, true);
-            reject(new Error(msg));
-          }, 200);
-          unrefTimer(graceTimer);
-        }, waitMs);
-        unrefTimer(hardTimer);
+        watch.end();
       };
 
       pendingVmCalls.set(callId, {
@@ -290,7 +291,6 @@ export async function loadLimitedPluginInWorker(
         clearTimers,
       });
 
-      scheduleHardWatchdog();
       postToWorker({ type: 'vm-call', callId, call: effectiveCall });
     });
   };
@@ -751,16 +751,7 @@ export async function loadLimitedPluginInWorker(
         }
         case 'reserveEventEmit': {
           const res = options.host?.reserveEventEmit?.(req.eventName);
-          if (!res) {
-            writeSyncResponse(reqId, { ok: true, value: { inheritedDepth: 1, reservationId: 0 } });
-            return;
-          }
-          const reservationId = nextReservationId++;
-          eventReservations.set(reservationId, res.release);
-          writeSyncResponse(reqId, {
-            ok: true,
-            value: { inheritedDepth: res.inheritedDepth, reservationId },
-          });
+          writeSyncResponse(reqId, { ok: true, value: { inheritedDepth: res?.inheritedDepth ?? 1 } });
           return;
         }
       }
@@ -775,17 +766,16 @@ export async function loadLimitedPluginInWorker(
   };
 
   const handleAsyncHostCall = async (callId: number, req: AsyncHostCallPayload): Promise<void> => {
-    const isUi = req.op === 'uiSelect' || req.op === 'uiConfirm' || req.op === 'uiInput';
-    if (isUi) activeUiAsyncCalls += 1;
-    else activeHostIoAsyncCalls += 1;
+    openHostCalls += 1;
+    const call = { signal: stopOfPluginCall(ended.signal), underWay };
     try {
       let value: unknown;
       switch (req.op) {
         case 'hostFsRead':
-          value = await options.host?.hostFsRead?.(req.pluginId, req.relPath);
+          value = await options.host?.hostFsRead?.(req.pluginId, req.relPath, call);
           break;
         case 'hostFsWrite':
-          await options.host?.hostFsWrite?.(req.pluginId, req.relPath, req.content);
+          await options.host?.hostFsWrite?.(req.pluginId, req.relPath, req.content, call);
           break;
         case 'hostFsListDir':
           value = await options.host?.hostFsListDir?.(req.pluginId, req.relPath);
@@ -794,10 +784,10 @@ export async function loadLimitedPluginInWorker(
           value = await options.host?.hostFsExists?.(req.pluginId, req.relPath);
           break;
         case 'hostFetch':
-          value = await options.host?.hostFetch?.(req.pluginId, req.url, req.init);
+          value = await options.host?.hostFetch?.(req.pluginId, req.url, req.init, call);
           break;
         case 'hostExec':
-          value = await options.host?.hostExec?.(req.pluginId, req.command, req.args, req.opts);
+          value = await options.host?.hostExec?.(req.pluginId, req.command, req.args, req.opts, call);
           break;
         case 'hostStorageGet':
           value = await options.host?.hostStorageGet?.(req.pluginId, req.key);
@@ -835,8 +825,8 @@ export async function loadLimitedPluginInWorker(
         ...(ser.refusal ? { refusal: ser.refusal } : {}),
       });
     } finally {
-      if (isUi) activeUiAsyncCalls = Math.max(0, activeUiAsyncCalls - 1);
-      else activeHostIoAsyncCalls = Math.max(0, activeHostIoAsyncCalls - 1);
+      openHostCalls -= 1;
+      signOfLife();
     }
   };
 
@@ -857,56 +847,17 @@ export async function loadLimitedPluginInWorker(
     };
   });
 
-  let initHardTimer: ReturnType<typeof setTimeout> | undefined;
-  let initGraceTimer: ReturnType<typeof setTimeout> | undefined;
-  const clearInitTimers = (): void => {
-    if (initHardTimer !== undefined) {
-      clearTimeout(initHardTimer);
-      initHardTimer = undefined;
-    }
-    if (initGraceTimer !== undefined) {
-      clearTimeout(initGraceTimer);
-      initGraceTimer = undefined;
-    }
-  };
-
-  const scheduleInitWatchdog = (): void => {
-    if (initSettled || disposed) return;
-    const waitMs =
-      activeUiAsyncCalls > 0
-        ? maxUiPromptWaitMs + 2_000
-        : activeHostIoAsyncCalls > 0
-          ? maxHostIoWaitMs + 2_000
-          : timeoutMs + 1_500;
-    initHardTimer = setTimeout(() => {
-      initHardTimer = undefined;
-      if (initSettled || disposed) return;
-      if (activeUiAsyncCalls > 0 || activeHostIoAsyncCalls > 0) {
-        scheduleInitWatchdog();
-        return;
-      }
-      const msg = `Plugin "${options.pluginId}" timed out after ${timeoutMs}ms`;
-      Atomics.store(interruptView, 0, PLUGIN_WORKER_INTERRUPT_TIMEOUT);
-      initGraceTimer = setTimeout(() => {
-        initGraceTimer = undefined;
-        if (initSettled) return;
-        terminateWorker(msg, true);
-        initReject(new Error(msg));
-      }, 200);
-      unrefTimer(initGraceTimer);
-    }, waitMs);
-    unrefTimer(initHardTimer);
-  };
+  let startWatch: Watch | undefined;
 
   worker.onerror = (ev) => {
-    clearInitTimers();
+    startWatch?.end();
     const err = new Error(`Plugin "${options.pluginId}" worker error: ${ev.message || 'unknown error'}`);
     terminateWorker(err.message, !initSettled ? false : true);
     initReject(err);
   };
 
   worker.onmessageerror = () => {
-    clearInitTimers();
+    startWatch?.end();
     const err = new Error(`Plugin "${options.pluginId}" worker message deserialization error`);
     terminateWorker(err.message, false);
     initReject(err);
@@ -921,13 +872,14 @@ export async function loadLimitedPluginInWorker(
 
   worker.onmessage = (ev: MessageEvent<WorkerToMainMessage>) => {
     if (disposed) return;
+    signOfLife();
     const msg = fromScriptValue(ev.data) as WorkerToMainMessage;
     switch (msg.type) {
       case 'started':
-        scheduleInitWatchdog();
+        startWatch = watchThread(timeoutMs + 1_500, initReject);
         return;
       case 'init-res':
-        clearInitTimers();
+        startWatch?.end();
         if (msg.ok) {
           const loaded = {
             grantedCapabilities: msg.grantedCapabilities ?? capRes.granted,
@@ -965,14 +917,6 @@ export async function loadLimitedPluginInWorker(
           void snap(exec);
         } else {
           void exec();
-        }
-        return;
-      }
-      case 'release-event-reservation': {
-        const rel = eventReservations.get(msg.reservationId);
-        if (rel) {
-          eventReservations.delete(msg.reservationId);
-          try { rel(); } catch { /* ignore */ }
         }
         return;
       }
@@ -1049,7 +993,7 @@ export async function loadLimitedPluginInWorker(
   });
 
   const giveUp = (): void => {
-    clearInitTimers();
+    startWatch?.end();
     const msg = `Plugin "${options.pluginId}" is not loaded any further`;
     terminateWorker(msg);
     initReject(new Error(msg));
@@ -1078,6 +1022,7 @@ export async function loadLimitedPluginInWorker(
     },
     deactivate: async () => {
       if (disposed) return;
+      ended.abort(new Error(`Plugin "${options.pluginId}" is unloaded.`));
       try {
         await invokeWorker({ op: 'deactivate' });
       } finally {

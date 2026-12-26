@@ -81,12 +81,12 @@ function lineAt({ starts }: DiffLayout, row: number): number {
 }
 
 /** How far down a diff can be scrolled when `room` rows are there for it. */
-export function maxDiffScroll(lines: readonly string[], width: number, room: number): number {
+export function maxDiffScroll(lines: readonly string[], width: number, room: number, saysHidden = saysWhatIsHidden(room)): number {
   const { starts } = layoutOf(lines, Math.max(1, width));
   const total = starts[lines.length]!;
   if (total <= room) return 0;
   // Scrolled down, the first row says how much is above.
-  return total - (saysWhatIsHidden(room) ? room - 1 : Math.max(1, room));
+  return total - (saysHidden ? room - 1 : Math.max(1, room));
 }
 
 /** On a very small screen the few rows are for the lines themselves. */
@@ -94,16 +94,21 @@ const saysWhatIsHidden = (room: number): boolean => room >= 4;
 
 const countLines = (n: number): string => `${n.toLocaleString('en-US')} ${n === 1 ? 'line' : 'lines'}`;
 
-/** The rows of a diff from `scroll` on, and what is above and below them. In a text that is no diff (`isPlain`) no sign has a meaning. */
-export function diffRows(lines: readonly string[], scroll: number, width: number, room: number, tokens: TuiThemeTokens, isPlain = false): InsetLine[] {
+/**
+ * The rows of a diff from `scroll` on, and what is above and below them unless the screen says that itself (`saysHidden`).
+ * In a text that is no diff (`isPlain`) no sign has a meaning.
+ */
+export function diffRows(
+  lines: readonly string[], scroll: number, width: number, room: number, tokens: TuiThemeTokens, isPlain = false, saysHidden = saysWhatIsHidden(room),
+): InsetLine[] {
   const layout = layoutOf(lines, Math.max(1, width));
   const total = layout.starts[lines.length]!;
-  const from = Math.max(0, Math.min(scroll, maxDiffScroll(lines, width, room)));
+  const from = Math.max(0, Math.min(scroll, maxDiffScroll(lines, width, room, saysHidden)));
   const faint = { fg: tokens.textFaint };
   const out: InsetLine[] = [];
-  if (from > 0 && saysWhatIsHidden(room)) out.push({ text: `↑ ${countLines(Math.max(1, lineAt(layout, from)))} above (←)`, style: faint });
+  if (from > 0 && saysHidden) out.push({ text: `↑ ${countLines(Math.max(1, lineAt(layout, from)))} above (←)`, style: faint });
   let left = room - out.length;
-  const isMoreBelow = total - from > left && saysWhatIsHidden(room);
+  const isMoreBelow = total - from > left && saysHidden;
   if (isMoreBelow) left -= 1;
   let row = from;
   for (let i = lineAt(layout, from); i < lines.length && left > 0; i += 1) {

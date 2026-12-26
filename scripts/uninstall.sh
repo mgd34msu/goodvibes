@@ -61,7 +61,7 @@ EOF
   other="$(other_running)"
   if [ "${PURGE}" -eq 1 ]; then
     if [ -n "${other}" ]; then
-      echo "Your data in ${STATE_DIR} stays, because another GoodVibes has started and uses it: $(program_of "${other}"). $(how_to_end "${other}")" >&2
+      echo "Your data in ${STATE_DIR} stays, because another GoodVibes has started and uses it: $(name_of "${other}"). $(how_to_end "${other}")" >&2
       exit 1
     fi
     if [ -d "${STATE_DIR}" ]; then
@@ -71,7 +71,7 @@ EOF
     fi
     return
   fi
-  if [ -n "${other}" ]; then echo "Another GoodVibes still runs with your data: $(program_of "${other}") (process ${other})."; fi
+  if [ -n "${other}" ]; then echo "Another GoodVibes still runs with your data: $(name_of "${other}") (process ${other})."; fi
   if [ -n "${DATA_DIR}" ] && [ -d "${DATA_DIR}" ]; then echo "Your data is still in ${DATA_DIR}."; fi
 }
 
@@ -191,33 +191,43 @@ checkout_in() {
   printf '%s\n' "${before}"
 }
 
-# Whether a program will be removed now, or is gone already.
-is_going() {
+# Whether a program is one of those that are removed now. One that runs may have lost its file, by an update for example,
+# and then its folder says whose it is.
+is_own_program() {
   local program="$1" name real
-  if [ ! -e "${program}" ]; then return 0; fi
   for name in ${NAMES}; do if [ "${program}" = "${BIN_DIR}/${name}" ]; then return 0; fi; done
   real="$(canonicalize "${program}")" || return 1
-  has "${real%/*}" ${FOLDERS[@]+"${FOLDERS[@]}"}
+  has "${real%/*}" ${FOLDERS[@]+"${FOLDERS[@]}"} ${GONE_FOLDERS[@]+"${GONE_FOLDERS[@]}"}
 }
 
-is_going_checkout() {
-  has "$1" ${CHECKOUTS[@]+"${CHECKOUTS[@]}"} || [ ! -e "$1/apps" ]
+is_own_checkout() {
+  has "$1" ${CHECKOUTS[@]+"${CHECKOUTS[@]}"}
 }
 
+# An entry that starts what is removed now, or what is gone already.
 is_own_entry() {
   local command program checkout
   command="$(command_of "$1")"
   program="${command%%$'\n'*}"
   checkout="$(checkout_in "${command//$'\n'/ }")"
-  if [ -n "${checkout}" ]; then is_going_checkout "${checkout}"; return; fi
-  case "${program}" in /*goodvibes*) ;; *) return 1 ;; esac
-  if is_going "${program}"; then return 0; fi
-  checkout="$(checkout_of "${program}")"
-  [ -n "${checkout}" ] && is_going_checkout "${checkout}"
+  if [ -z "${checkout}" ]; then
+    case "${program}" in /*goodvibes*) ;; *) return 1 ;; esac
+    if is_own_program "${program}"; then return 0; fi
+    if [ ! -e "${program}" ]; then
+      program="$(canonicalize "${program}")" && GONE_FOLDERS+=("${program%/*}")
+      return 0
+    fi
+    checkout="$(checkout_of "${program}")"
+    if [ -z "${checkout}" ]; then return 1; fi
+  fi
+  if is_own_checkout "${checkout}"; then return 0; fi
+  if [ -e "${checkout}/apps" ]; then return 1; fi
+  CHECKOUTS+=("${checkout}")
 }
 
 find_installation() {
-  FOLDERS=() CHECKOUTS=() ENTRIES=() DATA_DIRS=() FOUND=0
+  # In the second are no programs any more, only what still runs may have been started from there.
+  FOLDERS=() GONE_FOLDERS=() CHECKOUTS=() ENTRIES=() DATA_DIRS=() FOUND=0
   local found=() file folder name self
   if command -v systemctl >/dev/null 2>&1; then
     # Where systemd has it from. The shell may have another XDG_CONFIG_HOME, or none.
@@ -242,7 +252,10 @@ find_installation() {
     add_folder "${INSTALL_DIR}"
     if [ "${#FOLDERS[@]}" -eq 0 ]; then echo "There are no programs of GoodVibes in ${INSTALL_DIR}." >&2; fi
   fi
-  if [ -n "${HOME:-}" ]; then add_folder "${HOME}/.goodvibes/v4/runtime"; fi
+  if [ -n "${HOME:-}" ]; then
+    add_folder "${HOME}/.goodvibes/v4/runtime"
+    folder="$(canonicalize "${HOME}/.goodvibes/v4/runtime")" && GONE_FOLDERS+=("${folder}")
+  fi
   for name in ${NAMES}; do add_target_of "${BIN_DIR}/${name}"; done
   # The checkout that this file is in.
   self="${BASH_SOURCE[0]:-}"
@@ -285,17 +298,24 @@ program_of() {
   printf '%s\n' "${program%.previous}"
 }
 
+# What to call one that runs: its program, or the checkout it was started from.
+name_of() {
+  local checkout
+  checkout="$(checkout_in "$(ps -ww -o args= -p "$1" 2>/dev/null || true)")"
+  if [ -n "${checkout}" ]; then printf '%s\n' "${checkout}"; else program_of "$1"; fi
+}
+
 # `own` for a process of what is removed now, `other` for a different GoodVibes, and nothing for anything else.
 kind_of() {
   local program checkout
   if ! is_running "$1"; then return 0; fi
   program="$(program_of "$1")"
   case "${program##*/}" in
-    goodvibes|goodvibes-agent|goodvibes-daemon) if is_going "${program}"; then echo own; else echo other; fi ;;
+    goodvibes|goodvibes-agent|goodvibes-daemon) if is_own_program "${program}"; then echo own; else echo other; fi ;;
     *)
       checkout="$(checkout_in "$(ps -ww -o args= -p "$1" 2>/dev/null || true)")"
       if [ -z "${checkout}" ]; then return 0; fi
-      if is_going_checkout "${checkout}"; then echo own; else echo other; fi
+      if is_own_checkout "${checkout}"; then echo own; else echo other; fi
       ;;
   esac
 }
@@ -347,7 +367,7 @@ expect_that_it_works() {
   if [ "${PURGE}" -eq 1 ]; then
     other="$(other_running)"
     if [ -n "${other}" ]; then
-      echo "Nothing was changed, because another GoodVibes runs with your data in ${STATE_DIR}: $(program_of "${other}"). $(how_to_end "${other}")" >&2
+      echo "Nothing was changed, because another GoodVibes runs with your data in ${STATE_DIR}: $(name_of "${other}"). $(how_to_end "${other}")" >&2
       exit 1
     fi
   fi

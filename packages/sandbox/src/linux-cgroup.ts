@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import {
   type BackendSyncProbeRunner,
   ContainmentUnavailableError,
@@ -44,47 +43,6 @@ function readTextFileSafe(path: string): string | null {
   } catch {
     return null;
   }
-}
-
-/**
- * Check whether the host has a unified cgroup v2 hierarchy (`/sys/fs/cgroup/cgroup.controllers`)
- * and user systemd bus/delegation hints WITHOUT spawning any child process.
- */
-export function detectLinuxCgroupStaticHint(options?: {
-  readonly platform?: NodeJS.Platform | undefined;
-  readonly which?: ((bin: string) => string | null) | undefined;
-  readonly fileExists?: ((path: string) => boolean) | undefined;
-  readonly readFile?: ((path: string) => string | null) | undefined;
-  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
-  readonly hasCustomProbes?: boolean | undefined;
-}): boolean {
-  const platform = options?.platform ?? process.platform;
-  if (platform !== 'linux') return false;
-
-  if (!options?.hasCustomProbes && cachedLinuxCgroupCapability !== undefined) {
-    return cachedLinuxCgroupCapability.available;
-  }
-
-  const which = options?.which ?? ((bin: string) => Bun.which(bin));
-  const fileExists = options?.fileExists ?? existsSync;
-  const readFile = options?.readFile ?? readTextFileSafe;
-  const env = options?.env ?? process.env;
-
-  const systemdRunPath = which('systemd-run');
-  if (!systemdRunPath || !fileExists(systemdRunPath)) return false;
-
-  const controllers = readFile('/sys/fs/cgroup/cgroup.controllers');
-  if (controllers === null || controllers.trim().length === 0) return false;
-
-  if (options?.hasCustomProbes) {
-    return true;
-  }
-
-  const dbusAddr = env['DBUS_SESSION_BUS_ADDRESS']?.trim();
-  if (dbusAddr) return true;
-  const xdgRuntime = env['XDG_RUNTIME_DIR']?.trim();
-  if (xdgRuntime && fileExists(join(xdgRuntime, 'bus'))) return true;
-  return false;
 }
 
 /**

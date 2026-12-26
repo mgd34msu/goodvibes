@@ -205,8 +205,8 @@ export function wrapContainedCommand(
   if (needsBoundary && !bwrap && !seatbelt && !landlock) {
     throw new ContainmentUnavailableError(
       options.isolateNetwork
-        ? 'Refused to run with isolateNetwork=true without full OS network isolation (requires bwrap --unshare-net or macOS Seatbelt).'
-        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap, seatbelt, or Landlock) is available.',
+        ? `Refused to run with isolateNetwork=true: this may only run without network access, and that needs a sandbox. ${detectContainmentCapabilities().problem ?? ''}`
+        : `Refused to run with boundary="required": this may only run in a sandbox, and there is none on this computer. ${detectContainmentCapabilities().problem ?? ''}`,
     );
   }
   if (options.isolateNetwork && bwrap && !detectBubblewrapNetworkIsolation()) {
@@ -1470,15 +1470,13 @@ export function wrapContainedCommand(
     }
   }
   if (wantSandbox) {
-    const caps = detectContainmentCapabilities();
-    const detail = caps.unavailableReason ? ` (${caps.unavailableReason})` : '';
     return applyPostWrapResourceLimits(
       {
         cmd: onHost,
         sandboxedWithBwrap: false,
         sandboxBackend: 'none',
         containmentStatus: 'unavailable',
-        containmentWarning: `OS containment was requested but is unavailable on ${caps.platform}${detail}; running on host with sanitized environment.`,
+        containmentWarning: `There is no sandbox on this computer, so this runs without one. ${detectContainmentCapabilities().problem ?? ''}`,
       },
       options.resourceLimits,
     );

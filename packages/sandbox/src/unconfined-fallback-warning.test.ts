@@ -29,7 +29,7 @@ describe('Unconfined fallback warnings & public suffix metadata', () => {
       if (caps.preferredBackend === 'none') {
         expect(proc.containmentStatus).toBe('unavailable');
         expect(proc.containmentWarning).toBeDefined();
-        expect(warnings.some((w) => w.includes('[goodvibes:sandbox]') && w.includes('unavailable'))).toBe(true);
+        expect(warnings.some((w) => w.includes('[goodvibes:sandbox]') && w.includes('There is no sandbox'))).toBe(true);
       } else {
         expect(proc.containmentStatus).toBe('active');
         expect(proc.containmentWarning).toBeUndefined();

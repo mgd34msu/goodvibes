@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { readableErrorBody, refusal } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   assertSafeServiceBaseUrl,
-  discoverOpenAiModels,
   pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
+  readFittingText,
+  requestUntilSilent,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   type DnsLookupFn,
@@ -156,35 +157,36 @@ export function connectionMark(spec: Pick<BuiltinProviderSpec, 'defaultBaseUrl' 
   return createHash('sha256').update(JSON.stringify([spec.defaultBaseUrl, spec.protocol, spec.defaultModels])).digest('hex').slice(0, 24);
 }
 
-/** The service of a subscription has no model list at all, as opposed to one that could not be read just now. */
+/** The service has no model list at all, as opposed to one that could not be read just now. */
 export class NoModelListError extends Error {
-  constructor() {
-    super('This service has no model list.');
+  constructor(message = 'This service has no model list.') {
+    super(message);
     this.name = 'NoModelListError';
   }
 }
 
-const MAX_SUBSCRIPTION_MODELS = 500;
-
 /** The entries of a subscription's model list. Anything but a list says why there is none. */
-async function readSubscriptionModels(resp: Response, label: string): Promise<Record<string, unknown>[]> {
+async function readSubscriptionModels(resp: Response): Promise<Record<string, unknown>[]> {
+  const text = await readFittingText(resp, 'The list of models');
   if (!resp.ok) {
-    await resp.body?.cancel().catch(() => {});
     if (resp.status === 404 || resp.status === 405 || resp.status === 501) throw new NoModelListError();
+    const said = readableErrorBody(text);
     if (resp.status === 401 || resp.status === 403) {
-      throw new Error(`The service refused the sign-in (HTTP ${resp.status}).`);
+      throw new Error(`The service refused the sign-in${said ? `: ${said}` : ` (HTTP ${resp.status}).`}`);
     }
-    throw new Error(`The service answered with HTTP ${resp.status}.`);
+    throw refusal('The service', resp.status, said);
   }
-  const body = asRecord(await readBoundedJsonStrict(resp, 4 * 1024 * 1024, label));
-  const entries = Array.isArray(body?.['models']) ? body['models'] : Array.isArray(body?.['data']) ? body['data'] : [];
+  let body: Record<string, unknown> | null = null;
+  try { body = asRecord(JSON.parse(text)); } catch { /* A page, or nothing at all. */ }
+  if (!body) throw new Error('The service answers, but not with a list of models.');
+  const entries = Array.isArray(body['models']) ? body['models'] : Array.isArray(body['data']) ? body['data'] : [];
   return entries.flatMap((entry) => {
     const model = asRecord(entry);
     return model ? [model] : [];
   });
 }
 
-/** Live `/models` list of a provider. A subscription without one throws; with an API key the built-in names stand in. */
+/** Live `/models` list of a provider. Throws with the reason when there is none. */
 export async function discoverProviderModelsLive(
   ctx: ProviderDiscoveryContext,
   providerId: string,
@@ -199,173 +201,72 @@ export async function discoverProviderModelsLive(
     const apiKey =
       (await lookupCredentialAsync(spec.apiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver))
       ?? (await lookupCredentialAsync(spec.altApiKeyEnv, env, ctx.secretResolverAsync, ctx.secretResolver));
-    const fetchImpl = ctx.fetchImpl ?? fetch;
-    try {
-      // Amazon Bedrock control-plane model & inference-profile discovery (SigV4 or Bearer)
-      if (spec.id === 'amazon-bedrock') {
-        const region = env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim() || 'us-east-1';
-        const bearerToken = await lookupCredentialAsync('AWS_BEARER_TOKEN_BEDROCK', env, ctx.secretResolverAsync, ctx.secretResolver);
-        const accessKeyId = await lookupCredentialAsync('AWS_ACCESS_KEY_ID', env, ctx.secretResolverAsync, ctx.secretResolver);
-        const secretAccessKey = await lookupCredentialAsync('AWS_SECRET_ACCESS_KEY', env, ctx.secretResolverAsync, ctx.secretResolver);
-        const sessionToken = await lookupCredentialAsync('AWS_SESSION_TOKEN', env, ctx.secretResolverAsync, ctx.secretResolver);
-        if (bearerToken || (accessKeyId && secretAccessKey)) {
-          const listed = await listBedrockModels({
-            region,
-            idPrefix: spec.id,
-            bearerToken,
-            awsCredentials: accessKeyId && secretAccessKey ? { accessKeyId, secretAccessKey, sessionToken } : undefined,
-            fetchImpl,
-            ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
-          });
-          if (listed.length > 0) return listed.map((m) => m.id);
-        }
-        return [...spec.defaultModels];
-      }
-      // Amazon Bedrock Mantle uses its own OpenAI-compatible runtime/gateway base URL
-      // (`BEDROCK_MANTLE_BASE_URL` / `AWS_BEDROCK_MANTLE_BASE_URL` or regional Mantle URL) and MUST NOT
-      // send `BEDROCK_MANTLE_API_KEY` to the public AWS Bedrock control plane.
-      if (spec.id === 'amazon-bedrock-mantle') {
-        const region = assertValidCloudRegion(
-          env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim() || 'us-east-1',
-          'AWS region',
-        );
-        const override = env['BEDROCK_MANTLE_BASE_URL']?.trim() || env['AWS_BEDROCK_MANTLE_BASE_URL']?.trim();
-        const mantleUrl = resolveBedrockRuntimeBaseUrl(region, true, override);
-        const bearerToken =
-          (await lookupCredentialAsync('BEDROCK_MANTLE_API_KEY', env, ctx.secretResolverAsync, ctx.secretResolver))
-          ?? (await lookupCredentialAsync('AWS_BEARER_TOKEN_BEDROCK', env, ctx.secretResolverAsync, ctx.secretResolver));
-        if (!bearerToken && !override) {
-          return [...spec.defaultModels];
-        }
-        const mantleDest = await resolveSafeServiceDestination(mantleUrl, 'Provider "amazon-bedrock-mantle" baseUrl', {
-          ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
-        });
-        const mantleBase = `${mantleDest.url.origin}${mantleDest.url.pathname.replace(/\/$/, '')}`;
-        const resp = await fetchPinnedDiscovery(
-          mantleDest,
-          fetchImpl,
-          {
-            method: 'GET',
-            headers: {
-              accept: 'application/json',
-              ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : {}),
-            },
-            signal: AbortSignal.timeout(8_000),
-          },
-          new URL(`${mantleBase}/models`),
-        );
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return [...spec.defaultModels];
-        }
-        const rawData = await readBoundedJsonStrict(resp, 512 * 1024, 'Bedrock Mantle models');
-        const dataRec = asRecord(rawData);
-        const entries = Array.isArray(dataRec?.['data']) ? dataRec['data'] : [];
-        const ids: string[] = [];
-        for (const item of entries) {
-          const m = asRecord(item);
-          const rawId = typeof m?.['id'] === 'string' ? m['id'].trim() : '';
-          if (!rawId) continue;
-          ids.push(qualifyDiscoveredModelId(spec.id, rawId));
-          if (ids.length >= 100) break;
-        }
-        return ids.length > 0 ? ids : [...spec.defaultModels];
-      }
-      // Anthropic on Google Vertex live publisher model discovery via ADC/OAuth
-      if (spec.id === 'anthropic-vertex') {
-        const region = env['GOOGLE_CLOUD_LOCATION']?.trim() || env['CLOUD_ML_REGION']?.trim() || 'global';
-        const token = await ctx.vertexAuth.getAccessToken(apiKey);
-        const listed = await listVertexAnthropicModels({
-          region,
-          accessToken: token.accessToken,
-          ...(token.quotaProjectId ? { quotaProjectId: token.quotaProjectId } : {}),
-          baseUrlOverride: env['ANTHROPIC_VERTEX_BASE_URL'],
-          fetchImpl,
-          ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
-        });
-        return listed.length > 0 ? listed : [...spec.defaultModels];
-      }
-      const baseDest = await resolveSafeServiceDestination(rawBaseUrl, `Provider "${spec.id}" baseUrl`, {
-        ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
+    // Its keys and list are those of the AWS account, not of the address that the models are used at.
+    if (spec.id === 'amazon-bedrock') {
+      const region = env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim() || 'us-east-1';
+      const bearerToken = await lookupCredentialAsync('AWS_BEARER_TOKEN_BEDROCK', env, ctx.secretResolverAsync, ctx.secretResolver);
+      const accessKeyId = await lookupCredentialAsync('AWS_ACCESS_KEY_ID', env, ctx.secretResolverAsync, ctx.secretResolver);
+      const secretAccessKey = await lookupCredentialAsync('AWS_SECRET_ACCESS_KEY', env, ctx.secretResolverAsync, ctx.secretResolver);
+      const sessionToken = await lookupCredentialAsync('AWS_SESSION_TOKEN', env, ctx.secretResolverAsync, ctx.secretResolver);
+      if (!bearerToken && !(accessKeyId && secretAccessKey)) throw new Error(NO_KEY);
+      const listed = await listBedrockModels({
+        region,
+        idPrefix: spec.id,
+        bearerToken,
+        awsCredentials: accessKeyId && secretAccessKey ? { accessKeyId, secretAccessKey, sessionToken } : undefined,
+        fetchImpl: ctx.fetchImpl,
+        dnsLookupFn: ctx.dnsLookupFn,
       });
-      const safeBase = `${baseDest.url.origin}${baseDest.url.pathname.replace(/\/$/, '')}`;
-      if (spec.protocol === 'anthropic') {
-        const anthBase = safeBase.replace(/\/$/, '');
-        const v1Base = /\/v1$/i.test(anthBase) ? anthBase : `${anthBase}/v1`;
-        const resp = await fetchPinnedDiscovery(baseDest, fetchImpl, {
-          method: 'GET',
-          headers: {
-            accept: 'application/json',
-            'anthropic-version': '2023-06-01',
-            ...(apiKey ? { 'x-api-key': apiKey } : {}),
-          },
-          signal: AbortSignal.timeout(8_000),
-        }, new URL(`${v1Base}/models`));
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return [...spec.defaultModels];
-        }
-        const rawData = await readBoundedJsonStrict(resp, 512 * 1024, 'Anthropic models');
-        const dataRec = asRecord(rawData);
-        const entries = Array.isArray(dataRec?.['data']) ? dataRec['data'] : [];
-        const ids: string[] = [];
-        const said: Array<readonly [string, ModelInputs]> = [];
-        for (const item of entries) {
-          const m = asRecord(item);
-          if (!m) continue;
-          const rawId = typeof m['id'] === 'string' ? m['id'].trim() : '';
-          if (!rawId) continue;
-          const id = qualifyDiscoveredModelId(spec.id, rawId);
-          ids.push(id);
-          said.push([id, inputsOfEntry(m)]);
-          if (ids.length >= 100) break;
-        }
-        ctx.onInputs?.(said);
-        return ids.length > 0 ? ids : [...spec.defaultModels];
-      }
-      if (spec.protocol === 'gemini') {
-        const resp = await fetchPinnedDiscovery(baseDest, fetchImpl, {
-          method: 'GET',
-          headers: {
-            accept: 'application/json',
-            ...(apiKey ? { 'x-goog-api-key': apiKey } : {}),
-          },
-          signal: AbortSignal.timeout(8_000),
-        }, new URL(`${safeBase}/models`));
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          return [...spec.defaultModels];
-        }
-        const rawData = await readBoundedJsonStrict(resp, 512 * 1024, 'Gemini models');
-        const dataRec = asRecord(rawData);
-        const entries = Array.isArray(dataRec?.['models']) ? dataRec['models'] : [];
-        const ids: string[] = [];
-        for (const item of entries) {
-          const m = asRecord(item);
-          if (!m) continue;
-          const rawId = typeof m['name'] === 'string' ? m['name'].replace(/^models\//, '').trim() : '';
-          if (!rawId || rawId.startsWith('embedding')) continue;
-          ids.push(qualifyDiscoveredModelId(spec.id, rawId));
-          if (ids.length >= 100) break;
-        }
-        return ids.length > 0 ? ids : [...spec.defaultModels];
-      }
-      const said: Array<readonly [string, ModelInputs]> = [];
-      const discovered = await discoverOpenAiModels(safeBase, {
-        apiKey,
-        timeoutMs: 8_000,
-        maxModels: 500,
-        fetchImpl,
-        ...(ctx.dnsLookupFn ? { dnsLookupFn: ctx.dnsLookupFn } : {}),
-        onEntry: (id, entry) => said.push([qualifyDiscoveredModelId(spec.id, id), inputsOfEntry(entry)]),
-      });
-      ctx.onInputs?.(said);
-      const ids = discovered.map((id) => qualifyDiscoveredModelId(spec.id, id));
-      return ids.length > 0 ? ids : [...spec.defaultModels];
-    } catch {
-      return [...spec.defaultModels];
+      return someOf(listed.map((m) => m.id));
     }
+    // Amazon Bedrock Mantle uses its own OpenAI-compatible runtime/gateway base URL
+    // (`BEDROCK_MANTLE_BASE_URL` / `AWS_BEDROCK_MANTLE_BASE_URL` or regional Mantle URL) and MUST NOT
+    // send `BEDROCK_MANTLE_API_KEY` to the public AWS Bedrock control plane.
+    if (spec.id === 'amazon-bedrock-mantle') {
+      const region = env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim() || 'us-east-1';
+      const override = env['BEDROCK_MANTLE_BASE_URL']?.trim() || env['AWS_BEDROCK_MANTLE_BASE_URL']?.trim();
+      if (!apiKey && !override) throw new Error(NO_KEY);
+      return listModelsAt(ctx, spec, resolveBedrockRuntimeBaseUrl(region, true, override), apiKey);
+    }
+    // Anthropic on Google Vertex live publisher model discovery via ADC/OAuth
+    if (spec.id === 'anthropic-vertex') {
+      const region = env['GOOGLE_CLOUD_LOCATION']?.trim() || env['CLOUD_ML_REGION']?.trim() || 'global';
+      const token = await ctx.vertexAuth.getAccessToken(apiKey);
+      return someOf(await listVertexAnthropicModels({
+        region,
+        accessToken: token.accessToken,
+        ...(token.quotaProjectId ? { quotaProjectId: token.quotaProjectId } : {}),
+        baseUrlOverride: env['ANTHROPIC_VERTEX_BASE_URL'],
+        fetchImpl: ctx.fetchImpl,
+        dnsLookupFn: ctx.dnsLookupFn,
+      }));
+    }
+    return listModelsAt(ctx, spec, rawBaseUrl, apiKey);
   }
+
+const NO_KEY = 'It has no key yet.';
+
+function someOf(models: string[]): string[] {
+  if (models.length === 0) throw new NoModelListError();
+  return models;
+}
+
+/** The list at the address of a provider that is used with an API key. */
+async function listModelsAt(ctx: ProviderDiscoveryContext, spec: BuiltinProviderSpec, address: string, key: string | undefined): Promise<string[]> {
+  try {
+    const listed = await readConnectionModels(
+      { address: assertSafeServiceBaseUrl(address, `The address of ${spec.displayName}`), format: spec.protocol, key },
+      { fetchImpl: ctx.fetchImpl, dnsLookupFn: ctx.dnsLookupFn },
+    );
+    const models = listed
+      .filter(({ id }) => spec.protocol !== 'gemini' || !id.startsWith('embedding'))
+      .map(({ id, inputs }) => ({ id: qualifyDiscoveredModelId(spec.id, id), inputs }));
+    ctx.onInputs?.(models.flatMap(({ id, inputs }) => (inputs ? [[id, inputs] as const] : [])));
+    return someOf(models.map(({ id }) => id));
+  } catch (error) {
+    throw error instanceof ConnectionListError && error.hasNoList ? new NoModelListError(error.message) : error;
+  }
+}
 
 /** The models the service of a subscription lists for the signed-in account; throws with the reason when there is no list. */
 async function discoverSubscriptionModels(
@@ -419,7 +320,7 @@ async function discoverSubscriptionModels(
   const listed = entries.flatMap((m) => {
     const id = [m['slug'], m['id']].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
     return id ? [{ id: qualifyDiscoveredModelId(spec.id, id.trim()), window: subscriptionWindow(m), inputs: inputsOfEntry(m) }] : [];
-  }).slice(0, MAX_SUBSCRIPTION_MODELS);
+  });
   if (listed.length === 0) throw new Error('The service listed no models for this account.');
   ctx.onInputs?.(listed.map(({ id, inputs }) => [id, inputs]));
   ctx.onContextWindows?.(listed.flatMap(({ id, window }) => (window === undefined ? [] : [[id, window] as const])));
@@ -433,12 +334,11 @@ async function fetchSubscriptionModels(
   headers: Record<string, string>,
 ): Promise<Record<string, unknown>[]> {
   const base = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
-  const resp = await fetchPinnedDiscovery(dest, ctx.fetchImpl ?? fetch, {
+  return readSubscriptionModels(await requestUntilSilent('The service', (signal) => fetchPinnedDiscovery(dest, ctx.fetchImpl ?? fetch, {
     method: 'GET',
     headers: { accept: 'application/json', ...headers },
-    signal: AbortSignal.timeout(8_000),
-  }, new URL(`${base}${path}`));
-  return readSubscriptionModels(resp, 'Subscription models');
+    signal,
+  }, new URL(`${base}${path}`))));
 }
 
 /** Tells the accounts of a subscription apart without keeping the sign-in itself. */

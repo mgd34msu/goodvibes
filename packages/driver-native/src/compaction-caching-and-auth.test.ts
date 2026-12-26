@@ -2208,7 +2208,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(approvalSignals.length).toBe(2);
     expect(approvalSignals.every((s) => s instanceof AbortSignal)).toBe(true);
 
-    // 9. P1-1 + P2-8: discoverProviderModels forwards dnsLookupFn into discoverOpenAiModels & handles providers cleanly
+    // 9. P1-1 + P2-8: discoverProviderModels uses dnsLookupFn & handles providers cleanly
     const dnsQueriedHosts: string[] = [];
     const discDriver = new NativeAgentDriver({
       tools: new ToolRegistry(),
@@ -2228,11 +2228,11 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       },
     });
     expect(await discDriver.discoverProviderModels('openai')).toEqual(['openai/gpt-5.4', 'openai/gpt-4.1']);
-    expect(dnsQueriedHosts.filter((h) => h === 'api.openai.com').length).toBeGreaterThanOrEqual(2); // driver + discoverOpenAiModels!
+    expect(dnsQueriedHosts).toContain('api.openai.com');
     expect(await discDriver.discoverProviderModels('anthropic')).toEqual(['anthropic/claude-opus-4-6']);
     expect(await discDriver.discoverProviderModels('google')).toEqual(['google/gemini-2.5-pro']);
 
-    // Private DNS blocks OpenAI discovery even with custom fetchImpl -> falls back to defaultModels without calling fetch!
+    // Private DNS blocks OpenAI discovery even with custom fetchImpl, without calling fetch!
     let blockedDiscFetch = false;
     const blockedDiscDriver = new NativeAgentDriver({
       tools: new ToolRegistry(),
@@ -2243,9 +2243,8 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         return Response.json({ data: [{ id: 'should-not-appear' }] });
       },
     });
-    const fallbackModels = await blockedDiscDriver.discoverProviderModels('openai');
+    await expect(blockedDiscDriver.discoverProviderModels('openai')).rejects.toThrow('api.openai.com');
     expect(blockedDiscFetch).toBe(false);
-    expect(fallbackModels).toContain('openai/gpt-5.4');
   });
 
   test('Round-3 proofs: cold-start auth race, Bedrock binary headers & Codex error codes, compaction bookmarks, subscription cost, resolveEndpoint guard, billing/401 precedence & P3 edge cases', async () => {
@@ -3607,7 +3606,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         fetchImpl: async (input) => {
           const url = String(input);
           anthUrls.push(url);
-          if (url.endsWith('/models')) {
+          if (url.includes('/models')) {
             return Response.json({ data: [{ id: 'claude-sonnet-4-6' }] });
           }
           return Response.json({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'anth-v1-ok' }], usage: { input_tokens: 4, output_tokens: 2 } });
@@ -3623,7 +3622,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       );
       expect(anthV1Res.content).toBe('anth-v1-ok');
       expect(anthUrls).toEqual([
-        'https://api.anthropic.com/v1/models',
+        'https://api.anthropic.com/v1/models?limit=1000',
         'https://api.anthropic.com/v1/messages',
       ]);
       await anthV1Sess.stop();
@@ -7233,7 +7232,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
           sentBodies.push(body);
           genAttempt += 1;
-          if (genAttempt === 2 && body['cachedContent'] === 'cachedContents/perm_403') {
+          if (genAttempt === 3 && body['cachedContent'] === 'cachedContents/perm_403') {
             return new Response(
               JSON.stringify({ error: { code: 403, message: 'Permission denied on cachedContent cachedContents/perm_403' } }),
               { status: 403, headers: { 'content-type': 'application/json' } },
@@ -7255,13 +7254,17 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       // Turn 1: records seenOnce (uncached)
       const t1 = await gemSess.sendTurn('turn 1', noopCb, new AbortController().signal);
       expect(t1.content).toBe('ok-1');
-      // Turn 2: creates cachedContents/perm_403 -> gets 403 permission error -> invalidates & retries uncached!
+      // Turn 2: has cachedContents/perm_403 made and doesn't wait for it
       const t2 = await gemSess.sendTurn('turn 2', noopCb, new AbortController().signal);
-      expect(t2.content).toBe('ok-3');
-      expect(sentBodies.length).toBe(3);
-      expect(sentBodies[1]!['cachedContent']).toBe('cachedContents/perm_403');
-      expect(sentBodies[2]!['cachedContent']).toBeUndefined();
-      expect(sentBodies[2]!['systemInstruction']).toBeDefined();
+      expect(t2.content).toBe('ok-2');
+      expect(sentBodies[1]!['cachedContent']).toBeUndefined();
+      // Turn 3: gets 403 permission error for it -> invalidates & retries uncached!
+      const t3 = await gemSess.sendTurn('turn 3', noopCb, new AbortController().signal);
+      expect(t3.content).toBe('ok-4');
+      expect(sentBodies.length).toBe(4);
+      expect(sentBodies[2]!['cachedContent']).toBe('cachedContents/perm_403');
+      expect(sentBodies[3]!['cachedContent']).toBeUndefined();
+      expect(sentBodies[3]!['systemInstruction']).toBeDefined();
       await gemSess.stop();
       gem403Driver.dispose();
     }

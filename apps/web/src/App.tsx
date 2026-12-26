@@ -758,9 +758,10 @@ export function App() {
     if (panelKey) setActivePluginPageKey(panelKey);
   }, []);
 
-  /** What a link leads to is not to come up behind the settings or the search. */
+  /** What a link, a notification or Back leads to is not to come up behind the settings, the search, or the side panel of a phone. */
   const showLinked = useCallback((next: Destination): void => {
     setDestination(next);
+    if (isMobileViewport(900)) setInspectorOpen(false);
     setSettingsOpen(false);
     setPaletteOpen(false);
     setShortcutsOpen(false);

@@ -212,8 +212,8 @@ export { listenForPushes } from './git-pushes.ts';
 export type { GitPush } from './git-reports.ts';
 export { endCommand } from './ending-commands.ts';
 export { finishingProcesses, letCommandsFinish, letFinish } from './let-finish.ts';
-export { hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
-export { forgetOpenFile, makeOpenFile } from './open-file.ts';
+export { carriedWith, hasFinished, markForCommand, signalCommand, startMarked, type ProgramMark } from './started-program.ts';
+export { forgetOpenFile } from './open-file.ts';
 export {
   canReadProcesses, hasVariable, isInUnit, listensOnPort, lookAt, mayEnd, processorTime, readProcesses, readUntold, readWithHolders, signalProcesses,
   stillRunning, withChildren, type SeenProcess,

@@ -2,11 +2,9 @@ import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
-  constants as fsConstants,
   existsSync,
   fstatSync,
   lstatSync,
-  openSync,
   readdirSync,
   readSync,
   realpathSync,
@@ -28,6 +26,7 @@ import {
   compileSafeRegex,
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
+  openInPlace,
   resolvePathThroughSymlinks,
   type SafeRegex,
 } from '@goodvibes/sandbox';
@@ -1199,12 +1198,9 @@ function assertNoSymlinkSegments(baseDir: string, targetPath: string, label: str
   }
 }
 
+/** `filePath` is a real path. */
 function readRegularFileNoFollowBounded(filePath: string, maxBytes: number): string {
-  const openFlags =
-    fsConstants.O_RDONLY
-    | (fsConstants.O_NOFOLLOW ?? 0)
-    | (fsConstants.O_NONBLOCK ?? 0);
-  const fd = openSync(filePath, openFlags);
+  const fd = openInPlace(filePath);
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) {

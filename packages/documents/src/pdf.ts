@@ -44,7 +44,7 @@ export async function answerAboutPdf(path: string, { draw, words }: {
   return { pages: words ? await inMediaWorker('pdfWords', { path, ...words }) : await inMediaWorker('pdfSizes', { path }) };
 }
 
-export const countPdfPages = async (path: string, signal?: AbortSignal): Promise<number> => (await inMediaWorker('pdfSizes', { path }, signal)).length;
+export const countPdfPages = async (bytes: Uint8Array, signal?: AbortSignal): Promise<number> => (await inMediaWorker('pdfSizes', { bytes }, signal)).length;
 
 /** The pages of a PDF. Fails with the reason when it cannot be opened. */
 export const readPdf = (bytes: Uint8Array, signal?: AbortSignal): Promise<readonly PdfPage[]> =>

@@ -319,6 +319,8 @@ export type ActiveWorkspaceModal =
       isTouched?: boolean | undefined;
       /** Since when another item stands under the selection, when the person didn't put it there. */
       cameUnderAt?: number | undefined;
+      /** The entry the person just made. It is selected as soon as the list has it. */
+      justMade?: string | undefined;
       /** The selected item is open to be read whole, from this row on. */
       readFrom?: number | undefined;
       statusNotice?: string | undefined;

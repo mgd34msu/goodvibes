@@ -55,7 +55,7 @@ import { clickProgramAccount, pasteIntoProgramAccounts } from './program-account
 import { openProgramServer } from './program-sign-in.ts';
 import { clickPurchase } from './purchase-screen.ts';
 import { getActiveSlashCompletions } from './render-frame.ts';
-import { ClipboardSilentError, copyToClipboard, readClipboard,SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
+import { ClipboardSilentError, copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import {
   dropSentPrompt,
   formatCopyReceipt,

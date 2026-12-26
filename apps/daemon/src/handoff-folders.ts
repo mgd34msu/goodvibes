@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { MAX_HANDOFF_SUBAGENT_DEPTH, type ProjectRecord, type SessionRecord } from '@goodvibes/contracts';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import {
   execHardenedGit,
   importGitBundle,
@@ -412,7 +413,7 @@ async function dropArriving(daemon: DaemonContext, { repoRoot, slug }: ArrivingW
     await removeManagedWorktree(repoRoot, worktree, { ...c, force: true, deleteBranch: true, branchName }).catch(async () => {
       // Cut off while Git was making it: it is locked still, and nothing says yet whose it is.
       await execHardenedGit(repoRoot, ['worktree', 'remove', '--force', '--force', worktree], c).catch(() => {});
-      rmSync(worktree, { recursive: true, force: true });
+      removeTreeSync(worktree);
     });
   }
   // Git that is stopped while it makes the folder takes the folder away again, but not the branch.

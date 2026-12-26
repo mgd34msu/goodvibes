@@ -1,0 +1,301 @@
+/** Mails from the inbox of Outlook: those that came in since the last time, and those further down. */
+import { readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  mailApi,
+  OUTLOOK_MAILBOX,
+  outlookAttachments,
+  outlookContent,
+  showsPictures,
+  type AccountRequest,
+  type OutlookPart,
+} from './api-attachments.ts';
+import { addressHeader, replyAddresses } from './headers-and-attachments.ts';
+import type { WrittenText } from './mail-content.ts';
+import { cutText, KEEP_AFTER_MS, MailTextError, MAX_LIST_BYTES, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
+import { fetchInTurn, STEP_MAILS, type FetchedMail, type WalkStep, type WalkWish } from './mail-walks.ts';
+import type { FoundMail } from './old-mails.ts';
+import { buildContainedUrl, isSafeRemotePathSegment } from './pinned-transport.ts';
+
+interface OutlookPerson {
+  readonly emailAddress?: { readonly name?: string; readonly address?: string };
+}
+
+/** A mail as Outlook lists it. */
+interface OutlookMail {
+  readonly id?: string;
+  /** False too when the only attachments are pictures in the text. */
+  readonly hasAttachments?: boolean;
+  readonly conversationId?: string;
+  readonly internetMessageId?: string;
+  readonly subject?: string;
+  readonly body?: { readonly contentType?: string; readonly content?: string };
+  readonly bodyPreview?: string;
+  readonly receivedDateTime?: string;
+  readonly from?: OutlookPerson;
+  readonly toRecipients?: readonly OutlookPerson[];
+  readonly replyTo?: readonly OutlookPerson[];
+}
+
+/** Who sent a mail and who got it, and where its answers go when that is not its sender. */
+function peopleOf(m: OutlookMail): { readonly from: string; readonly to: string; readonly replyTo?: string | undefined } {
+  const header = (people: readonly OutlookPerson[] = []): string => addressHeader(people.map((p) => p.emailAddress ?? {}));
+  const replyTo = replyAddresses(header(m.replyTo), m.from?.emailAddress?.address ?? '');
+  return { from: header(m.from ? [m.from] : []), to: header(m.toRecipients), ...(replyTo ? { replyTo } : {}) };
+}
+
+/** Whether something of a text is missing that another try can bring. */
+function isIncomplete({ missing }: WrittenText): boolean {
+  return missing !== undefined && missing !== 'too-long';
+}
+
+/** When a mail came in, in milliseconds; 0 when Outlook does not say. */
+function receivedAt(m: OutlookMail): number {
+  return m.receivedDateTime ? Date.parse(m.receivedDateTime) || 0 : 0;
+}
+
+/** What `MAX_TEXT_BYTES` of text can take up in JSON, where one character can become six. */
+const MAX_JSON_TEXT_BYTES = 6 * MAX_TEXT_BYTES + 1024;
+
+const INBOX = `${OUTLOOK_MAILBOX}/mailFolders/inbox/messages`;
+const LISTED = '$select=id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,replyTo,receivedDateTime,hasAttachments';
+
+/** A time as Outlook compares it, to the second. */
+function second(ms: number): string {
+  return `${new Date(ms).toISOString().slice(0, 19)}Z`;
+}
+
+/** One page of the inbox, in the order Outlook gives it, and where the next one is. */
+async function listInbox(
+  request: AccountRequest, url: string, signal: AbortSignal | undefined,
+): Promise<{ readonly mails: readonly OutlookMail[]; readonly nextLink?: string | undefined }> {
+  const resp = await request(url, signal);
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => {});
+    throw new Error(`Microsoft Graph inbox sync failed: HTTP ${resp.status}`);
+  }
+  const page = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Microsoft Graph inbox')) as {
+    readonly value?: readonly OutlookMail[];
+    readonly '@odata.nextLink'?: unknown;
+  };
+  const next = page['@odata.nextLink'];
+  return {
+    mails: page.value ?? [],
+    ...(typeof next === 'string' && next.startsWith('https://graph.microsoft.com/v1.0/') ? { nextLink: next } : {}),
+  };
+}
+
+/**
+ * The text of one mail as Outlook has it, and with `item` its addresses when it was asked for. `retry` tells that only
+ * a passing fault kept it from being read; the preview stands in.
+ */
+async function readBody(
+  m: OutlookMail, request: AccountRequest, signal: AbortSignal | undefined,
+): Promise<WrittenText & { readonly isHtml: boolean; readonly retry: boolean; readonly item?: OutlookMail | undefined }> {
+  let rawBody = m.body?.content ?? '';
+  let contentType = m.body?.contentType?.toLowerCase() ?? '';
+  let item: OutlookMail | undefined;
+  let retry = false;
+  let missing: MissingText | undefined;
+  if (!rawBody) {
+    try {
+      const url = buildContainedUrl(
+        `${OUTLOOK_MAILBOX}/messages/`, m.id!, '?$select=subject,body,from,toRecipients,replyTo', 'Microsoft Graph messageId',
+      );
+      const resp = await request(url, signal);
+      if (resp.ok) {
+        item = (await readLongTextJson(resp, MAX_JSON_TEXT_BYTES)) as OutlookMail;
+        rawBody = item.body?.content ?? '';
+        contentType = item.body?.contentType?.toLowerCase() ?? '';
+      } else {
+        await resp.body?.cancel().catch(() => {});
+        retry = resp.status === 429 || resp.status >= 500;
+        missing = 'refused';
+      }
+    } catch (err) {
+      const fault = err instanceof MailTextError ? err : undefined;
+      retry = fault?.mayPass ?? true;
+      missing = fault?.missing ?? 'refused';
+    }
+  }
+  if (!rawBody) return { text: m.bodyPreview ?? '', ...(missing ? { missing } : {}), isHtml: false, retry, item };
+  return { ...cutText(rawBody), isHtml: contentType === 'html', retry: false, item };
+}
+
+/** A mail in Outlook as it is there now; undefined when it is gone. */
+export async function readOutlookMail(request: AccountRequest, outlookId: string, signal: AbortSignal): Promise<FoundMail | undefined> {
+  const files = await outlookAttachments(mailApi('Outlook', request, signal), outlookId);
+  if (!files) return undefined;
+  const body = await readBody({ id: outlookId }, request, signal);
+  if (body.retry) throw new Error('Outlook did not send the mail');
+  const { text, attachments } = await outlookContent(body, files);
+  return {
+    ...(text && !isIncomplete(body) ? { text } : {}),
+    isIncomplete: isIncomplete(body),
+    attachments,
+    ...(body.item ? { ...peopleOf(body.item), subject: body.item.subject } : {}),
+  };
+}
+
+/** A listed mail with its text and what it has attached. `isRefused` when Outlook does not send the text right now. */
+async function fetchListed(
+  m: OutlookMail, request: AccountRequest, signal: AbortSignal | undefined,
+): Promise<{ readonly mail: FetchedMail; readonly isRefused: boolean }> {
+  const readFiles = async (): Promise<readonly OutlookPart[] | undefined> => {
+    try {
+      return await outlookAttachments(mailApi('Outlook', request, signal), m.id!);
+    } catch {
+      return undefined;
+    }
+  };
+  const listed = m.hasAttachments ? readFiles() : undefined;
+  const body = await readBody(m, request, signal);
+  const files = await (listed ?? (showsPictures(body) ? readFiles() : []));
+  signal?.throwIfAborted();
+  const { text, attachments } = await outlookContent(body, files ?? []);
+  const { from, to, replyTo } = peopleOf(m);
+  return {
+    isRefused: body.retry,
+    mail: {
+      remoteId: m.id!,
+      threadId: m.conversationId || undefined,
+      messageId: m.internetMessageId || undefined,
+      fromAddr: from || 'unknown@outlook.com',
+      toAddr: to || 'me@outlook.com',
+      replyTo,
+      subject: m.subject || '(no subject)',
+      body: text,
+      receivedAt: receivedAt(m) || Date.now(),
+      received: files ? attachments : 'not known',
+      isIncomplete: isIncomplete(body),
+    },
+  };
+}
+
+/**
+ * The newest mails are looked at every time. When more came in since the last sync than that, all of them are fetched
+ * page by page, the oldest first. `syncedUntil` is the time up to which nothing is missing; the next sync goes on from
+ * there, and at once when it `goesOn`.
+ */
+export async function syncOutlook(request: AccountRequest, options: {
+  readonly limit: number;
+  readonly syncedUntil?: string | undefined;
+  readonly isStored: (outlookId: string) => boolean;
+  readonly signal: AbortSignal;
+}): Promise<{ readonly messages: readonly FetchedMail[]; readonly syncedUntil?: string | undefined; readonly goesOn: boolean }> {
+  const { isStored, signal } = options;
+  const keepAt = Date.now() + KEEP_AFTER_MS;
+  const messages: FetchedMail[] = [];
+  const taken = new Set<string>();
+  let isCutShort = false;
+
+  /** Takes one mail in. False: it has to wait for the next sync, and so has everything after it. */
+  const take = async (m: OutlookMail): Promise<boolean> => {
+    signal.throwIfAborted();
+    if (!m.id || !isSafeRemotePathSegment(m.id) || taken.has(m.id) || isStored(m.id)) return true;
+    isCutShort = messages.length > 0 && Date.now() > keepAt;
+    if (isCutShort) return false;
+    const { mail, isRefused } = await fetchListed(m, request, signal);
+    if (isRefused && messages.length > 0) return false;
+    taken.add(m.id);
+    messages.push(mail);
+    return true;
+  };
+
+  const top = Math.min(STEP_MAILS, Math.max(1, options.limit));
+  const newest = await listInbox(request, `${INBOX}?$top=${top}&${LISTED}`, signal);
+  // The oldest first, so that a sync that stops early has everything up to where it stopped.
+  const listed = [...newest.mails].sort((a, b) => receivedAt(a) - receivedAt(b));
+  const since = options.syncedUntil ? Date.parse(options.syncedUntil) || 0 : undefined;
+  const oldestListed = listed.map(receivedAt).find((at) => at > 0);
+  const moreCameIn = since !== undefined
+    && oldestListed !== undefined
+    && oldestListed >= since
+    && (newest.nextLink !== undefined || listed.length >= top);
+
+  let until = since ?? (listed.length === 0 ? 0 : undefined);
+  for (const m of listed) {
+    if (!(await take(m))) break;
+    if (!moreCameIn) until = Math.max(until ?? 0, receivedAt(m));
+  }
+  if (moreCameIn) {
+    let link: string | undefined = `${INBOX}?$filter=receivedDateTime%20ge%20${second(since)}&$orderby=receivedDateTime%20asc&$top=50&${LISTED}`;
+    const seenLinks = new Set<string>();
+    paging: while (link !== undefined && !seenLinks.has(link)) {
+      isCutShort = messages.length > 0 && Date.now() > keepAt;
+      if (isCutShort) break;
+      seenLinks.add(link);
+      let page: Awaited<ReturnType<typeof listInbox>>;
+      try {
+        page = await listInbox(request, link, signal);
+      } catch (err) {
+        if (messages.length === 0) throw err;
+        break;
+      }
+      for (const m of page.mails) {
+        if (!(await take(m))) break paging;
+        until = Math.max(until ?? 0, receivedAt(m));
+      }
+      link = page.nextLink;
+    }
+  }
+  return {
+    messages,
+    ...(until !== undefined ? { syncedUntil: new Date(until).toISOString() } : {}),
+    goesOn: isCutShort,
+  };
+}
+
+/** The words of a search without the signs that Outlook takes for more than letters. */
+function plainWords(words: readonly string[]): string {
+  return words
+    .flatMap((word) => word.toLowerCase().split(/[^\p{L}\p{M}\p{N}@._'&-]+/u))
+    .map((word) => word.replace(/^[-'.&]+|[-'.&]+$/g, ''))
+    .filter(Boolean)
+    .join(' ');
+}
+
+/** One step down the inbox: the next mails that are not stored. */
+export async function walkOutlook(
+  request: AccountRequest,
+  wish: WalkWish,
+  isStored: (outlookId: string) => boolean,
+  signal: AbortSignal,
+): Promise<WalkStep<FetchedMail>> {
+  const at = wish.place?.at ?? Date.now();
+  const isSearch = wish.words.length > 0;
+  const words = plainWords(wish.words);
+  if (isSearch && !words) return { mails: [], place: { at }, isDone: true };
+  const from = wish.place?.link ?? `${INBOX}?${isSearch
+    ? `$search=${encodeURIComponent(`"${words}"`)}`
+    : `${wish.place ? `$filter=receivedDateTime%20le%20${second(at + 1_000)}&` : ''}$orderby=receivedDateTime%20desc`}&$top=100&${LISTED}`;
+  const seenLinks = new Set<string>();
+  const wanted: OutlookMail[] = [];
+  /** The page the next step begins with. */
+  let link: string | undefined = from;
+  while (link !== undefined && wanted.length < STEP_MAILS) {
+    if (seenLinks.has(link)) throw new Error('Outlook sent the same page of its inbox twice');
+    seenLinks.add(link);
+    const page = await listInbox(request, link, signal);
+    const found = page.mails.filter(({ id }) => id !== undefined && isSafeRemotePathSegment(id) && !isStored(id));
+    const room = STEP_MAILS - wanted.length;
+    wanted.push(...found.slice(0, room));
+    if (found.length > room) break;
+    link = page.nextLink;
+  }
+  // Outlook answers four requests at a time, and a mail can take two.
+  const { fetched, upTo, fault } = await fetchInTurn(wanted, 2, async (m) => {
+    const { mail, isRefused } = await fetchListed(m, request, signal);
+    if (isRefused && m !== wanted[0]) throw new Error('Outlook does not send more mails right now');
+    return mail;
+  });
+  signal.throwIfAborted();
+  if (fault !== undefined && fetched.size === 0) throw fault;
+  const isWhole = upTo === wanted.length;
+  const lowest = wanted.slice(0, upTo).map(receivedAt).findLast((time) => time > 0) ?? at;
+  const next = isWhole ? link : from;
+  return {
+    mails: wanted.flatMap((m) => fetched.get(m) ?? []),
+    place: { at: lowest, ...(isSearch && next !== undefined ? { link: next } : {}) },
+    isDone: isWhole && link === undefined,
+  };
+}

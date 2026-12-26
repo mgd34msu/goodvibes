@@ -63,7 +63,7 @@ import { completeAtFileCandidates, expandAtFileMentions, saveCliHistory } from '
 import { usagePeriodOf } from '../usage-text.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { openExternalEditor, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
-import { buildTuiShortcutsHelpLines } from './compositor.ts';
+import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
@@ -192,7 +192,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
-  const renderNow = (): void => scheduleRender('immediate');
+  // What the user does is drawn at once. What the service sends often comes many at a time, and only the last of the
+  // frames drawn for it would be seen, so those share one.
+  const renderNow = (): void => scheduleRender(frameScheduler.isBatching() ? 'immediate' : 'frame');
 
   // Re-render markdown blocks whenever async `web-tree-sitter` WASM finishes parsing!
   // A session opened with many pieces of code finishes them one by one, so those that come together are drawn together.
@@ -2765,9 +2767,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   // Subscribe to daemon stream events and update transcript + Work Tree live (deduplicated + subagent-routed)
   const unsubEvents = tui.client.subscribeEvents((rawEnv: EventEnvelope) => {
-    const t = rawEnv.event.type;
-    const isStreamToken = t === 'turn.delta' || t === 'turn.thinking_delta' || t === 'turn.usage';
-    frameScheduler.batch(() => handleDaemonEvent(tui, actions, rawEnv), isStreamToken ? 'frame' : 'immediate');
+    frameScheduler.batch(() => handleDaemonEvent(tui, actions, rawEnv), 'frame');
   });
 
   let prevObservedState = tui.client.getState();
@@ -2811,6 +2811,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     scheduleRender('frame');
   });
 
+  /** What came in together is drawn once, right away. */
+  const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
+    frameScheduler.batch(() => {
+      for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
+    });
+  };
+
   const schedulePendingEscapeFlush = (syncFlushStandaloneEsc: boolean, rawChunk: string): void => {
     if (tui.escapeFlushTimer) {
       clearTimeout(tui.escapeFlushTimer);
@@ -2826,9 +2833,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         if (tui.closed) return;
         tui.pasteTrackerState.inPaste = false;
         tui.pasteTrackerState.tail = '';
-        for (const ev of tui.decoder.flushStalePaste()) {
-          handleTerminalEvent(tui, actions, ev);
-        }
+        takeInput(tui.decoder.flushStalePaste());
       }, PASTE_INACTIVITY_TIMEOUT_MS);
       unrefTimer(tui.pasteTimeoutTimer);
       return;
@@ -2839,15 +2844,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     );
     if (flushDelay === null) return;
     if (syncFlushStandaloneEsc && rawChunk === '\x1b') {
-      for (const ev of tui.decoder.flushEscape()) handleTerminalEvent(tui, actions, ev);
+      takeInput(tui.decoder.flushEscape());
       return;
     }
     tui.escapeFlushTimer = setTimeout(() => {
       tui.escapeFlushTimer = null;
       if (tui.closed) return;
-      if (tui.decoder.hasPendingEscape()) {
-        for (const ev of tui.decoder.flushEscape()) handleTerminalEvent(tui, actions, ev);
-      }
+      if (tui.decoder.hasPendingEscape()) takeInput(tui.decoder.flushEscape());
     }, flushDelay);
     unrefTimer(tui.escapeFlushTimer);
   };
@@ -2868,9 +2871,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       if (ev.kind === 'key') keyEventCount += 1;
     }
     const isBurstBatch = keyEventCount > 1;
-    frameScheduler.batch(() => {
-      for (const ev of decodedEvents) handleTerminalEvent(tui, actions, ev, { isBurstBatch, isTypedAhead });
-    });
+    takeInput(decodedEvents, { isBurstBatch, isTypedAhead });
     if (wasInPaste && !tui.decoder.isInPaste()) {
       tui.pasteTrackerState.inPaste = false;
       tui.pasteTrackerState.tail = '';

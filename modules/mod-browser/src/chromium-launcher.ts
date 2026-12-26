@@ -25,6 +25,7 @@ import {
   buildSanitizedEnv,
   ensurePrivateSafeTmpCwd,
   readBoundedJsonStrict,
+  removeTreeSync,
   resolveSafePublicDestination,
   runContained,
   spawnContainedProcess,
@@ -144,7 +145,7 @@ function blockTabRestoreFiles(profileDir: string): void {
   assertNotSymlinkIfExists(inner, 'the profile\'s folder "Default"');
   const sessions = join(inner, 'Sessions');
   if (isExistingRegularFile(sessions)) return;
-  rmSync(sessions, { recursive: true, force: true });
+  removeTreeSync(sessions);
   mkdirSync(inner, { recursive: true, mode: 0o700 });
   writeFileSync(sessions, '');
 }

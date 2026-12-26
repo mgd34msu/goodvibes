@@ -588,6 +588,7 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-acp": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/driver-claude-code": {

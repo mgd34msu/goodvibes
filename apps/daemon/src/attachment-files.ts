@@ -17,6 +17,7 @@ import { removeUnfinished, unfinishedPath, writeWhole } from '@goodvibes/documen
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
+import { removeTree } from '@goodvibes/sandbox';
 import { ATTACHMENT_PATH, readTextPart, tokensOfText, type AttachedFile, type ToolFile } from '@goodvibes/tools-core';
 import { heldFilePath } from './seen-files.ts';
 import { workingCopy } from './working-copies.ts';
@@ -63,18 +64,22 @@ const hashOf = (bytes: Buffer): string => createHash('sha256').update(bytes).dig
 
 const keeping = new Map<string, Promise<string>>();
 
+/** Makes a file, but only once at a time: the same one can be attached twice to a message. */
+function keepOnce(path: string, make: () => Promise<void>): Promise<string> {
+  const known = keeping.get(path);
+  if (known) return known;
+  const kept = make().then(() => path).finally(() => keeping.delete(path));
+  keeping.set(path, kept);
+  return kept;
+}
+
 /** The file with this content, written if it is not there. */
 function keep(dataDir: string, sessionId: string, name: string, bytes: Buffer): Promise<string> {
   const path = keptPath(dataDir, sessionId, name, hashOf(bytes));
-  // The same file can be attached twice to a message.
-  const known = keeping.get(path);
-  if (known) return known;
-  const kept = stat(path).catch(() => undefined).then(async (file) => {
+  return keepOnce(path, async () => {
+    const file = await stat(path).catch(() => undefined);
     if (file?.size !== bytes.length) await writeWhole(path, bytes);
-    return path;
-  }).finally(() => keeping.delete(path));
-  keeping.set(path, kept);
-  return kept;
+  });
 }
 
 /** A file that came in pieces, under its name; `undefined` when it is not there any more. */
@@ -82,16 +87,14 @@ async function keepStored(dataDir: string, sessionId: string, name: string, stor
   const content = heldFilePath(dataDir, sessionId, storedAs);
   if (content === undefined) return undefined;
   const path = keptPath(dataDir, sessionId, name, storedAs);
-  const isThere = (): Promise<boolean> => stat(path).then(() => true, () => false);
-  if (!await isThere()) {
+  return keepOnce(path, async () => {
+    if (await stat(path).then(() => true, () => false)) return;
     // Not every drive has links.
     await link(content, path).catch(async () => {
-      if (await isThere()) return;
       await copyFile(content, unfinishedPath(path), constants.COPYFILE_FICLONE);
       await rename(unfinishedPath(path), path);
     });
-  }
-  return path;
+  });
 }
 
 /** The file an attachment is kept in; `undefined` when its content is gone. */
@@ -154,7 +157,7 @@ export async function fromMailFile<T>(dataDir: string, id: string, fetchFile: ()
 /** Removes the kept files of mails, and the pictures made of them: these, or all. */
 export async function removeMailFiles(dataDir: string, ids?: readonly string[]): Promise<void> {
   const dir = mailFilesDir(dataDir);
-  if (!ids) return rm(dir, { recursive: true, force: true });
+  if (!ids) return removeTree(dir);
   const names = new Set(ids.map(fileSafe));
   await Promise.all(ids.map((id) => Promise.allSettled(mailFilesInUse.get(mailFileKey(dataDir, id)) ?? [])));
   for (const id of ids) shownFiles.delete(mailFileKey(dataDir, id));
@@ -417,5 +420,5 @@ export async function earlierMessages(
 }
 
 export async function removeAttachmentFiles(dataDir: string, sessionId: string): Promise<void> {
-  await rm(join(dataDir, 'attachments', `s-${fileSafe(sessionId)}`), { recursive: true, force: true });
+  await removeTree(join(dataDir, 'attachments', `s-${fileSafe(sessionId)}`));
 }

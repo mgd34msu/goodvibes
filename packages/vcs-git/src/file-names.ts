@@ -1,5 +1,6 @@
 import { copyFileSync, lstatSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import { unquoteGitName } from './hunk-patch.ts';
 import {
   CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
@@ -75,7 +76,7 @@ export async function onNames<T>(
     writeFileSync(list, joinNames(names));
     return await run([`--pathspec-from-file=${list}`, '--pathspec-file-nul'], { ...c, extraRwBinds: [dir] });
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }
 

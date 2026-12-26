@@ -62,6 +62,7 @@ export function createEmailModule(
         'mod_email_accounts',
         'mod_email_former_accounts',
         'mod_email_cursors',
+        'mod_email_walks',
         'mod_email_expectations',
       ]);
       disposed = false;

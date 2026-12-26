@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { lastChars, unrefTimer } from '@goodvibes/contracts';
-import { spawnContainedProcess, stopChildGracefully } from '@goodvibes/sandbox';
+import { bytesMoved, Progress, spawnContainedProcess, stopChildGracefully } from '@goodvibes/sandbox';
 import { resolveSafeProbeCwd } from './env.ts';
 import { processorTime } from './processes.ts';
 
@@ -15,7 +15,7 @@ export interface CommandOptions {
   /** The home folder when absent. */
   readonly cwd?: string | undefined;
   readonly timeoutMs?: number | undefined;
-  /** Ends it when it has done nothing for this long. A command that works may take any time. */
+  /** Ends it when it has not got on for this long. A command that works may take any time. */
   readonly stuckAfterMs?: number | undefined;
   readonly signal?: AbortSignal | undefined;
   readonly onLine?: ((line: string) => void) | undefined;
@@ -32,22 +32,12 @@ export interface CommandResult {
 
 export type CommandRunner = (argv: readonly string[], options: CommandOptions) => Promise<CommandResult>;
 
-/** A program that only waits wakes up now and then, too. One that reads or writes uses far more than this. */
-const WORKING_SHARE = 1 / 600;
-
-/** Calls `onStuck` when a process has used next to no processor time for so long. Returns how to end the watch. */
+/** Calls `onStuck` when a process has not got on with its work for so long. Returns how to end the watch. */
 function watchWork(pid: number, stuckAfterMs: number, onStuck: () => void): () => void {
-  let usedBefore = 0;
-  let since = performance.now();
+  const progress = new Progress(stuckAfterMs);
   const timer = setInterval(() => {
-    void processorTime(pid).catch(() => undefined).then((used = usedBefore) => {
-      const now = performance.now();
-      if (used - usedBefore >= stuckAfterMs * WORKING_SHARE) {
-        usedBefore = used;
-        since = now;
-      } else if (now - since >= stuckAfterMs) {
-        onStuck();
-      }
+    void processorTime(pid).catch(() => undefined).then((used = 0) => {
+      if (progress.isStuck(used, bytesMoved(pid))) onStuck();
     });
   }, stuckAfterMs / 20);
   unrefTimer(timer);

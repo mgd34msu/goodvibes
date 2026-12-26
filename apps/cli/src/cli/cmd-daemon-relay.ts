@@ -6,7 +6,7 @@ import type {
   ReasoningEffort,
   ShellSnapshot,
 } from '@goodvibes/contracts';
-import type { RunningDaemon } from '@goodvibes/daemon';
+import type { RunningDaemon, ServiceStart } from '@goodvibes/daemon';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
 import {
@@ -73,10 +73,12 @@ export async function handleDaemonRelayAndGuards(input: {
   readonly options: CliRunOptions;
   readonly cwd: string;
   readonly dataDir: string;
+  /** What `daemon` and `web` have begun before this was loaded. */
+  readonly start: ServiceStart | undefined;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<number | null> {
-  const { parsed, options, cwd, dataDir, out, errOut } = input;
+  const { parsed, options, cwd, dataDir, start, out, errOut } = input;
 
   if (parsed.command === 'daemon' || parsed.command === 'web') {
     // `goodvibes daemon stop` would start one otherwise.
@@ -92,6 +94,7 @@ export async function handleDaemonRelayAndGuards(input: {
       parsed,
       cwd,
       dataDir,
+      start,
       standaloneDaemonOptions: options.standaloneDaemonOptions,
       out,
     });

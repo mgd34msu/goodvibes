@@ -26,6 +26,7 @@ import {
   stripInheritedSupervisorEnv,
   type DaemonOptions,
   type RunningDaemon,
+  type ServiceStart,
 } from '@goodvibes/daemon';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import { EventSink, homeHolder, HomeLockBusyError, type HomeOwnerClaim } from '@goodvibes/kernel';
@@ -760,6 +761,8 @@ export async function handleDaemonOrWebCommand(input: {
   readonly parsed: ParsedCliArgs;
   readonly cwd: string;
   readonly dataDir: string;
+  /** The start this program has begun already. It has the data folder then, and no other service runs. */
+  readonly start?: ServiceStart | undefined;
   readonly standaloneDaemonOptions?: DaemonOptions | undefined;
   readonly out: (s: string) => void;
   readonly webDistDirResolver?: ((opts?: ResolveCliWebDistDirOptions) => string | undefined) | undefined;
@@ -779,7 +782,7 @@ export async function handleDaemonOrWebCommand(input: {
       try { launchDetachedCommand([opener, cleanUrl], { cwd }); } catch { /* best effort */ }
     }
   };
-  if (parsed.command === 'web' && !parsed.standalone && !isStartCheck()) {
+  if (parsed.command === 'web' && !parsed.standalone && !isStartCheck() && !input.start) {
     const existing = await runningService(dataDir);
     if (existing?.url) {
       const cleanWebUrl = existing.url.replace(/\/$/, '');
@@ -856,6 +859,7 @@ export async function handleDaemonOrWebCommand(input: {
         host: parsed.hostname ?? '127.0.0.1',
         port: parsed.port ?? (parsed.standalone ? 0 : 4878),
         dataDir: effectiveDataDir,
+        start: input.start,
         ...(parsed.standalone ? { writeDiscoveryFile: false } : { checkout: ownCheckout() }),
         checkStartOnly: isStartCheck(),
         ...(resolvedWebDistDir ? { webDistDir: resolvedWebDistDir } : {}),

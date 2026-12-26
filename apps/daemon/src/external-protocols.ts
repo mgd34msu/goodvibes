@@ -547,7 +547,7 @@ export class ExternalProtocolsHandler {
     if (opts?.requireMutatingStepUp) {
       const reqTransport = helpers.classifyRequestTransport(liveAuth);
       const reqIsRelayed = isRelayedHttpRequest(req.headers, reqTransport);
-      if (reqIsRelayed && relayStepUpVerifiedStorage.getStore() !== true) {
+      if (helpers.shouldRequireStepUp(reqIsRelayed) && relayStepUpVerifiedStorage.getStore() !== true) {
         const assertionHeader = req.headers.get(STEP_UP_ASSERTION_HEADER)
           ?? req.headers.get('x-goodvibes-step-up-assertion')
           ?? undefined;

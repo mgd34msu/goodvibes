@@ -27,6 +27,11 @@ export interface GitFolder {
   readonly pointer?: string | undefined;
   /** Whether it is the one of a submodule and lies in a fixed folder of another one. */
   readonly isInFixed?: boolean | undefined;
+  /**
+   * For a repository with submodules, whose Git folders all lie in this one: the one that this real path belongs to, if the
+   * command may write to it.
+   */
+  readonly submoduleAt?: ((path: string) => GitFolder | null) | undefined;
 }
 
 /** What is closed in a writable Git folder, whether it is there or not. Git may start to follow a `config.worktree` at any time. */
@@ -241,9 +246,44 @@ function namedFilesOf(own: string): string | null | undefined {
   return files;
 }
 
-/** The Git folders of the submodules, and of theirs, whose files lie where the command may write. */
-function submodulesOf(project: string, isWritable: (files: string) => boolean): readonly string[] {
-  const found: string[] = [];
+/** The Git folder of a submodule, if a command may write to it: its files lie where the command may write as well. */
+function submodule(own: string, files: string | null, isWritable: (files: string) => boolean): GitFolder | null {
+  if (files === null || !isWritable(files)) return null;
+  const top = realpathSync(files);
+  const fixed = isWritable(top) && isGitFolder(own) ? fixedParts(own, own) : null;
+  return fixed && { path: own, top, writable: true, fixed, missing: [join(own, 'commondir')], onTheWay: [], isInFixed: true };
+}
+
+/** The Git folder of the submodule that a real path belongs to, in the Git folder of a repository. */
+function submoduleAt(project: string, path: string, isWritable: (files: string) => boolean): GitFolder | null {
+  if (!isPathStrictlyInside(path, project)) return null;
+  let found: { readonly own: string; readonly files: string | null } | null = null;
+  // A submodule's name can be a path, and it can have submodules itself.
+  let isInModules = false;
+  let at = project;
+  try {
+    for (const name of path.slice(project.length + 1).split('/')) {
+      at = join(at, name);
+      if (!lstatSync(at).isDirectory()) return null;
+      if (!isInModules) {
+        if (name !== 'modules') break;
+        isInModules = true;
+        found = null;
+        continue;
+      }
+      const files = namedFilesOf(at);
+      if (files !== undefined) [found, isInModules] = [{ own: at, files }, false];
+      else if (existsSync(join(at, 'objects'))) return null;
+    }
+    return found && submodule(found.own, found.files, isWritable);
+  } catch {
+    return null; // Its files are gone, for example.
+  }
+}
+
+/** The Git folders of the submodules, and of theirs, that a command may write to. */
+function submodulesOf(project: string, isWritable: (files: string) => boolean): readonly GitFolder[] {
+  const found: GitFolder[] = [];
   const look = (folder: string): void => {
     let entries: Dirent[];
     try {
@@ -263,7 +303,8 @@ function submodulesOf(project: string, isWritable: (files: string) => boolean): 
         }
         // Its own submodules are among its files.
         if (files !== null && !isWritable(files)) continue;
-        if (files !== null && isWritable(realpathSync(files)) && isGitFolder(own)) found.push(own);
+        const git = submodule(own, files, isWritable);
+        if (git) found.push(git);
       } catch {
         // Its files are gone.
       }
@@ -331,6 +372,11 @@ export function gitAccessFor(options: {
   readonly hidden: readonly string[];
   /** Folders that the command may write to as they are, whatever a `.git` file says. */
   readonly open?: readonly string[] | undefined;
+  /**
+   * Whether somebody asks about a submodule when the command first changes something in its Git folder (`submoduleAt`). Then they
+   * aren't among the folders: a repository can have thousands, and to look at each one takes a millisecond.
+   */
+  readonly asksAboutSubmodules?: (() => boolean) | undefined;
 }): GitAccess {
   const real = (paths: readonly string[]): string[] => paths.filter((path) => path && existsSync(path)).map((path) => resolveRealOrParent(path));
   const readOnlyRoots = real(options.readOnly);
@@ -357,6 +403,10 @@ export function gitAccessFor(options: {
     }
     if (isShown(git.project) || folders.get(git.project)?.writable) continue;
     const fixed = isWritable(root) ? fixedParts(git.project, git.own) : null;
+    // A worktree has the Git folders of its submodules in its own one, which is open already.
+    const { project } = git;
+    const hasSubmodules = git.own === project && fixed?.includes(join(project, 'modules'));
+    const isAsked = hasSubmodules && options.asksAboutSubmodules?.();
     folders.set(git.project, {
       path: git.project,
       top,
@@ -366,13 +416,9 @@ export function gitAccessFor(options: {
       onTheWay: git.own === git.project ? [] : [dirname(git.own), git.own],
       rebase: git.own === git.project ? undefined : join(git.project, 'rebase-merge'),
       pointer: git.pointer,
+      submoduleAt: isAsked ? (path) => submoduleAt(project, path, isWritable) : undefined,
     });
-    // A worktree has the Git folders of its submodules in its own one, which is open already.
-    if (fixed === null || git.own !== git.project) continue;
-    for (const own of submodulesOf(git.project, isWritable)) {
-      const parts = fixedParts(own, own);
-      if (parts) folders.set(own, { path: own, top: filesOfSubmodule(own) ?? own, writable: true, fixed: parts, missing: [join(own, 'commondir')], onTheWay: [], isInFixed: true });
-    }
+    if (hasSubmodules && !isAsked) for (const each of submodulesOf(project, isWritable)) folders.set(each.path, each);
   }
   return { folders: [...folders.values()], around: [...around] };
 }

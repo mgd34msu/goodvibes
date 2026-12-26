@@ -15,6 +15,7 @@ import {
   FORBIDDEN_SYSTEM_ROOTS,
   isPathAtOrInside,
   isPathEqual,
+  isInOneOf,
   isPathStrictlyInside,
   isProtectedCoverRoot,
   isV4GoodVibesWorktreePath,
@@ -25,7 +26,7 @@ import {
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
-import type { SharedTmp } from './session-folder.ts';
+import { showWay, type SharedTmp } from './session-folder.ts';
 
 /** Linux takes no single argument of 128 KiB or more. */
 const MAX_CONFIG_BYTES = 128 * 1024;
@@ -595,7 +596,26 @@ export function buildLandlockWrappedCommand(
     for (const git of options.gitFoldersInFixed ?? []) {
       if (isSafeLandlockExtra(git.path, true)) grantGitFolder(git.path, git.fixed);
     }
-    const isReadable = (path: string): boolean => [...roSet].some((root) => isPathAtOrInside(path, root));
+    /** The folders above the ones of the command. They can be listed, but not what else is in them. */
+    const above = (shared: SharedTmp): readonly LandlockEntry[] => {
+      const seen = new Set<string>();
+      return [realCwd, ...(options.ownFolders ?? []), ...(options.ownHome ? [options.ownHome] : [])].flatMap((folder) => {
+        const entries: LandlockEntry[] = [];
+        let way: ((path: string) => string | null) | undefined;
+        for (let at = dirname(folder), below = folder; at !== below && !seen.has(at); below = at, at = dirname(at)) {
+          seen.add(at);
+          if (held.has(at) || isInOneOf(at, roSet) || isInOneOf(at, rwSet)) continue;
+          if (!denied.holds(at)) {
+            entries.push(['above', at]);
+            continue;
+          }
+          way ??= showWay(shared.above, folder);
+          const instead = way(at);
+          if (instead) entries.push(['above', at], ['instead', instead]);
+        }
+        return entries;
+      });
+    };
     const list: LandlockEntry[] = [
       ['abi', String(options.abiVersion)],
       ['tmpdir', tmpTarget],
@@ -605,12 +625,14 @@ export function buildLandlockWrappedCommand(
       ...[...rwSet].map((path) => ['rw', path] as const),
       ...[...held].flatMap(([folder, names]) => [
         ['held', folder] as const,
-        ...(isReadable(folder) ? [] : [['unread', ''] as const]),
+        ...(isInOneOf(folder, roSet) ? [] : [['unread', ''] as const]),
         ...[...names].map(([name, kind]) => [kind, name] as const),
       ]),
       ...(options.shared
         ? [
             ['list', options.shared.path] as const,
+            ['list', options.shared.above] as const,
+            ...above(options.shared),
             ['shared', options.shared.path] as const,
             ['names', options.shared.names] as const,
             ['pool', options.shared.pool] as const,

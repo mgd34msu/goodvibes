@@ -52,12 +52,14 @@ export function shareSessionFolder(sessionId: string, agentSessionId: string, da
 /**
  * What the commands of a session have in the real `/tmp`, under Landlock: nothing can take its place there. `names` is the
  * list of what they have made in it. `pool` and `poolInTmp` are where the helper for Landlock keeps what they make next.
+ * `above` is for `showWay`.
  */
 export interface SharedTmp {
   readonly path: string;
   readonly names: string;
   readonly pool: string;
   readonly poolInTmp: string | null;
+  readonly above: string;
 }
 
 const TMP = '/tmp';
@@ -70,7 +72,25 @@ export const sharedTmp = (folder: string): SharedTmp => ({
   names: join(folder, 'tmp-names'),
   pool: join(folder, 'new'),
   poolInTmp: diskOf(folder) === diskOf(TMP) ? null : join(TMP, `.goodvibes-${process.getuid?.() ?? 0}`),
+  above: join(folder, 'above'),
 });
+
+/**
+ * For a project that lies in a closed folder: makes folders in `above` that look like the ones on the way to it, with nothing
+ * else in them. Returns the one for a path, or null if there is none.
+ */
+export function showWay(above: string, project: string): (path: string) => string | null {
+  const way = join(above, project);
+  try {
+    if (!lstatSync(way, { throwIfNoEntry: false })) {
+      mkdirSync(dirname(way), { recursive: true, mode: 0o700 });
+      symlinkSync(project, way);
+    }
+  } catch {
+    // Another command of the session may have made it just now.
+  }
+  return (path) => (existsSync(join(above, path)) ? join(above, path) : null);
+}
 
 /** Lets the owner change every folder in `folder`: Go, for one, takes that right away from the folders of its packages. */
 async function openUp(folder: string): Promise<void> {

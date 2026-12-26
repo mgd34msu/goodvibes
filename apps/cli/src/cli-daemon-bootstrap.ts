@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, readFileSy
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { GoodVibesClient } from '@goodvibes/client-runtime';
+import { GoodVibesClient, nameOfProgram } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   PERMISSION_MODES,
@@ -95,6 +95,10 @@ function isLoopbackHttpUrl(rawUrl: string): boolean {
 function webUiUrl(daemonUrl: string): string {
   return daemonUrl.replace(/\/$/, '').replace(/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?=[:/]|$)/, 'http://localhost');
 }
+
+/** For an address that other devices open too. */
+const howToSignIn = (dataDir: string): string =>
+  `Another device connects with a code: goodvibes pair. Or enter the token that stands in ${join(dataDir, 'daemon.json')} there.\n`;
 
 function isDaemonPidAliveAndOwned(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -830,17 +834,15 @@ export async function handleDaemonOrWebCommand(input: {
     const existing = await runningService(dataDir);
     if (existing?.url) {
       const cleanWebUrl = existing.url.replace(/\/$/, '');
-      out(`GoodVibes v4 daemon is already running on ${cleanWebUrl}\n`);
+      out(`GoodVibes runs already, at ${cleanWebUrl}\n`);
       const asked = new URL(cleanWebUrl);
       if (parsed.port) asked.port = String(parsed.port);
       if (parsed.hostname && parsed.hostname !== 'localhost') asked.hostname = formatHostForUrl(parsed.hostname);
       if (asked.origin !== new URL(cleanWebUrl).origin) {
         out('It keeps this address. To use the one you named, end GoodVibes first, then run this again.\n');
       }
-      out(`WebUI available at ${webUiUrl(cleanWebUrl)}\n`);
-      if (!isLoopbackHttpUrl(cleanWebUrl)) {
-        out(`Authenticate with the owner token from ${join(dataDir, 'daemon.json')} or run \`goodvibes pair\`.\n`);
-      }
+      out(`The web app: ${webUiUrl(cleanWebUrl)}\n`);
+      if (!isLoopbackHttpUrl(cleanWebUrl)) out(howToSignIn(dataDir));
       if (parsed.openBrowser) {
         openCleanWebUrl(cleanWebUrl);
       }
@@ -934,23 +936,20 @@ export async function handleDaemonOrWebCommand(input: {
       return 0;
     }
     const cleanRunningUrl = activeRunning.url.replace(/\/$/, '');
-    out(`GoodVibes v4 daemon listening on ${cleanRunningUrl}${parsed.hostname && parsed.hostname !== activeRunning.host ? ` (bound ${parsed.hostname})` : ''}\n`);
+    out(`GoodVibes runs at ${cleanRunningUrl}${parsed.hostname && parsed.hostname !== activeRunning.host ? ` (listens on ${parsed.hostname})` : ''}\n`);
     if (resolvedWebDistDir) {
       // Never emit the raw owner bearer token on stdout (persisted to systemd/launchd logs)
       // or pass `?token=...` in browser launcher argv (`/proc/<pid>/cmdline`).
       // Local loopback browsers bootstrap an HttpOnly session automatically via POST /api/local-session.
-      out(`WebUI available at ${webUiUrl(cleanRunningUrl)}\n`);
-      if (parsed.command === 'web' && !isLoopbackHttpUrl(cleanRunningUrl)) {
-        out(`Authenticate with the owner token from ${join(effectiveDataDir, 'daemon.json')} or run \`goodvibes pair\`.\n`);
-      }
+      out(`The web app: ${webUiUrl(cleanRunningUrl)}\n`);
+      if (parsed.command === 'web' && !isLoopbackHttpUrl(cleanRunningUrl)) out(howToSignIn(effectiveDataDir));
       if (parsed.command === 'web' && parsed.openBrowser) {
         openCleanWebUrl(cleanRunningUrl);
       }
     } else if (parsed.command === 'web') {
       out(
-        `Warning: WebUI bundle (web-dist/index.html) not found. Daemon API is listening on ${cleanRunningUrl}, `
-        + `but WebUI static files cannot be served. Set GOODVIBES_WEB_DIST_DIR, place web-dist next to the GoodVibes binary, `
-        + `or run \`bun run build:web\` in a source checkout.\n`,
+        'Warning: the files of the web app are not there. They belong into the folder web-dist beside the program goodvibes, '
+        + 'or into the one GOODVIBES_WEB_DIST_DIR names. In a source checkout, `bun run build:web` makes them.\n',
       );
     }
     if (!restartHandoverRequested) {
@@ -1039,7 +1038,7 @@ export async function handleRelayCommand(input: {
     return 1;
   }
   if (managedPolicy?.limits?.allowRemoteAccess === false) {
-    const msg = `Remote access relay server is disabled by enterprise managed policy (${managedPolicy.organization}: limits.allowRemoteAccess = false).`;
+    const msg = `The managed policy of this computer (${managedPolicy.organization}) allows no remote access, so no relay runs here.`;
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
     } else {
@@ -1072,9 +1071,9 @@ export async function handleRelayCommand(input: {
       ...(handle.port !== undefined ? { port: handle.port } : {}),
     })}\n`);
   } else {
-    out(`GoodVibes v4 relay server listening on ${handle.url}\n`);
+    out(`The relay runs at ${handle.url}\n`);
     if (handle.healthUrl) {
-      out(`Health endpoint available at ${handle.healthUrl}\n`);
+      out(`Whether it is well: ${handle.healthUrl}\n`);
     }
   }
 
@@ -1276,7 +1275,7 @@ function enforceSshNativeOnlyDrivers(daemon: RunningDaemon): void {
       },
       async startSession() {
         throw new Error(
-          `External CLI harness "${blockedId}" is disabled under --ssh remote-only isolation; only the "native" driver can execute tools over SSH.`,
+          `--ssh works only with GoodVibes' own agent. ${nameOfProgram(blockedId)} would work on this computer.`,
         );
       },
     };
@@ -1623,7 +1622,7 @@ export async function withDaemonRpcSession<T>(
   const { standalone, dataDir, standaloneDaemonOptions, requireLiveDaemon, reconnect } = input;
   if (requireLiveDaemon && !standalone && !standaloneDaemonOptions) {
     if (!await runningService(dataDir)) {
-      throw new Error('GoodVibes daemon is not running. Start it with `goodvibes daemon` or pass `--standalone`.');
+      throw new Error('GoodVibes is not running. Start it with `goodvibes serve`, or add --standalone.');
     }
   }
   const conn = await bootstrapDaemonConnection({

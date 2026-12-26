@@ -62,11 +62,9 @@ export function formatDaemonStartupLines(input: {
   readonly wsUrl: string;
   readonly webDistDir?: string | undefined;
 }): readonly string[] {
-  const lines = [`GoodVibes v4 daemon listening on ${input.url} (ws: ${input.wsUrl})`];
+  const lines = [`GoodVibes runs at ${input.url} (${input.wsUrl})`];
   if (input.webDistDir) {
-    lines.push(
-      `WebUI: ${input.url} (local loopback browsers auto-login; API/non-loopback clients read ~/.goodvibes/v4/daemon.json)`,
-    );
+    lines.push(`The web app: ${input.url}. In a browser on this computer you are signed in; another device connects with a code: goodvibes pair`);
   }
   return lines;
 }

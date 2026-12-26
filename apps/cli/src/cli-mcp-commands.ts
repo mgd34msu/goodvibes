@@ -663,7 +663,7 @@ export async function handleMcpRepinCommand(input: {
   }
   if (!VALID_MCP_SERVER_NAME_RE.test(trimmed) || trimmed.includes('..')) {
     return emitUsageError(
-      `Invalid MCP server name "${trimmed}" (expected alphanumeric, dot, underscore, @, or hyphen)`,
+      `"${trimmed}" can't be the name of an MCP server. It takes letters, digits, ".", "_", "@" and "-".`,
       output,
       out,
       errOut,
@@ -680,12 +680,8 @@ export async function handleMcpRepinCommand(input: {
       } else if (rpcRes['afterCalls'] === true) {
         out(`MCP server "${sanitizeDisplayText(trimmed)}": ${mcpServerAfterCallsLine('change')}\n`);
       } else {
-        const pinnedCount = typeof rpcRes['pinnedCount'] === 'number' ? rpcRes['pinnedCount'] : undefined;
-        out(
-          pinnedCount !== undefined
-            ? `Repinned MCP server "${sanitizeDisplayText(trimmed)}" (${pinnedCount} tool schema(s) pinned).\n`
-            : `Repinned MCP server "${sanitizeDisplayText(trimmed)}".\n`,
-        );
+        const pinnedCount = typeof rpcRes['pinnedCount'] === 'number' ? ` (${toolCountText(rpcRes['pinnedCount'])})` : '';
+        out(`All tools of "${sanitizeDisplayText(trimmed)}" are used now${pinnedCount}.\n`);
       }
       return 0;
     } catch (err) {
@@ -700,14 +696,9 @@ export async function handleMcpRepinCommand(input: {
   if (output === 'json' || output === 'stream-json') {
     out(`${JSON.stringify(res, null, 2)}\n`);
   } else if (res.clearedKeys.length > 0 || res.clearedDbDigest) {
-    const dbSuffix = res.clearedDbDigest ? ' and persisted SQLite digest' : '';
-    out(
-      `Cleared ${res.clearedKeys.length} pinned entry(ies)${dbSuffix} for MCP server "${sanitizeDisplayText(trimmed)}" in ${sanitizeDisplayText(res.pinFilePath)}; schemas will re-pin on next connect.\n`,
-    );
+    out(`From the next start on, all tools of "${sanitizeDisplayText(trimmed)}" are used.\n`);
   } else {
-    out(
-      `No existing tool schema pins found for MCP server "${sanitizeDisplayText(trimmed)}" in ${sanitizeDisplayText(res.pinFilePath)}.\n`,
-    );
+    out(`No tools of "${sanitizeDisplayText(trimmed)}" are known yet, so there is nothing to accept.\n`);
   }
   return 0;
 }
@@ -781,7 +772,7 @@ export async function handleMcpSubcommand(input: {
     const DAEMON_MCP_SERVER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
     if (!DAEMON_MCP_SERVER_ID_RE.test(serverId) || serverId.includes('..')) {
       return emitUsageError(
-        `Invalid MCP server ID "${serverId}" (expected 1-64 characters matching [A-Za-z0-9._-])`,
+        `"${serverId}" can't be the ID of an MCP server. It has up to 64 letters, digits, ".", "_" and "-".`,
         parsed.output,
         out,
         errOut,
@@ -800,10 +791,10 @@ export async function handleMcpSubcommand(input: {
     } else if (res.afterCalls) {
       out(`MCP server "${sanitizeDisplayText(serverId)}": ${mcpServerAfterCallsLine('reconnect')}\n`);
     } else if (res.isStarting) {
-      out(`Starting MCP server "${sanitizeDisplayText(serverId)}"…\n`);
+      out(`"${sanitizeDisplayText(serverId)}" starts…\n`);
       return await tellMcpServerStarts(client, [serverId], out) ? 0 : 1;
     } else {
-      out(`Reconnected MCP server "${sanitizeDisplayText(serverId)}" (${toolCountText(res.toolNames.length)}).\n`);
+      out(`"${sanitizeDisplayText(serverId)}" is connected again (${toolCountText(res.toolNames.length)}).\n`);
     }
     return 0;
   }
@@ -946,7 +937,7 @@ export async function handleMcpSubcommand(input: {
     const DAEMON_MCP_SERVER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
     if (!DAEMON_MCP_SERVER_ID_RE.test(serverName) || serverName.includes('..')) {
       return emitUsageError(
-        `Invalid MCP server ID "${serverName}" (expected 1-64 characters matching [A-Za-z0-9._-])`,
+        `"${serverName}" can't be the ID of an MCP server. It has up to 64 letters, digits, ".", "_" and "-".`,
         parsed.output,
         out,
         errOut,
@@ -1007,7 +998,7 @@ export async function handleMcpSubcommand(input: {
     let serverUrl = rawServerUrl ? parseHttpUrl(rawServerUrl) : null;
     if (rawServerUrl && !serverUrl) {
       return emitUsageError(
-        `Invalid MCP server URL "${rawServerUrl}" (expected http:// or https:// URL)`,
+        `"${rawServerUrl}" is no address. It starts with https:// or http://.`,
         parsed.output,
         out,
         errOut,
@@ -1024,7 +1015,7 @@ export async function handleMcpSubcommand(input: {
     }
     if (!serverUrl) {
       return emitUsageError(
-        `Could not determine HTTP/HTTPS server URL for MCP server "${serverName}". Pass it explicitly: goodvibes mcp oauth ${serverName} <https://server-url> [redirectUri]`,
+        `The address of "${serverName}" isn't known. Give it: goodvibes mcp oauth ${serverName} <https://address>`,
         parsed.output,
         out,
         errOut,
@@ -1036,7 +1027,7 @@ export async function handleMcpSubcommand(input: {
       redirectUri = parseHttpUrl(rawRedirect);
       if (!redirectUri) {
         return emitUsageError(
-          `Invalid redirect URI "${rawRedirect}" (expected http:// or https:// URL)`,
+          `"${rawRedirect}" is no address to come back to. It starts with https:// or http://.`,
           parsed.output,
           out,
           errOut,

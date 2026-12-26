@@ -45,6 +45,9 @@ const RUN_RETENTION_DAYS = 7;
 const RUN_RETENTION_MS = RUN_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 /** For whoever asks for a run that is not there. */
 const HOW_LONG_KEPT = `GoodVibes keeps what became of one for ${RUN_RETENTION_DAYS} days after its end.`;
+/** How A2A numbers a task that isn't there, and one that has ended and can't be cancelled any more. */
+const TASK_NOT_FOUND = -32001;
+const TASK_HAS_ENDED = -32002;
 const KEEP_ALIVE_MS = 15_000;
 /** What an A2A program is told it can send. Other files are taken too. */
 const A2A_INPUT_MODES = ['text', 'text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf'];
@@ -1440,7 +1443,7 @@ export class ExternalProtocolsHandler {
       const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
       if (!taskId) return a2aError(-32602, 'tasks/get requires string params.id');
       const task = this.getRunById(taskId);
-      if (!task || task.kind !== 'a2a') return a2aError(-32004, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
+      if (!task || task.kind !== 'a2a') return a2aError(TASK_NOT_FOUND, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
       }
@@ -1477,9 +1480,12 @@ export class ExternalProtocolsHandler {
       const taskId = typeof params['id'] === 'string' ? params['id'].trim() : '';
       if (!taskId) return a2aError(-32602, 'tasks/cancel requires string params.id');
       const task = this.getRunById(taskId);
-      if (!task || task.kind !== 'a2a') return a2aError(-32004, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
+      if (!task || task.kind !== 'a2a') return a2aError(TASK_NOT_FOUND, `There is no task "${taskId}". ${HOW_LONG_KEPT}`);
       if ((livePrincipal.sessionId && task.sessionId !== livePrincipal.sessionId) || !this.canReadSession(livePrincipal, task.sessionId)) {
         return a2aError(-32003, 'Forbidden: caller lacks scope for task session', 403);
+      }
+      if (task.status === 'completed' || task.status === 'failed' || task.status === 'canceled') {
+        return a2aError(TASK_HAS_ENDED, `The task "${taskId}" has ended, so it can't be cancelled any more.`);
       }
       task.reply?.stop();
       task.status = 'canceled';

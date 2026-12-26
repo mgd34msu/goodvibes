@@ -83,8 +83,8 @@ export interface SessionDeleteRpcResult {
 }
 
 /**
- * Extract a guest share token from `#/share/<token>`, `#share/<token>`, `?share=<token>`,
- * or `/share/<token>` and compute a scrubbed URL free of the share secret.
+ * Extract a guest share token from `#/share/<token>`, `#share/<token>`, or `?share=<token>` and compute a scrubbed URL
+ * free of the share secret. The service sends a browser that asks for `/share/<token>` to the first of them.
  */
 export function extractShareTokenFromLocation(loc: {
   readonly pathname: string;
@@ -99,7 +99,6 @@ export function extractShareTokenFromLocation(loc: {
     }
   };
   let token = '';
-  let nextPath = loc.pathname || '/';
   const searchParams = new URLSearchParams(loc.search || '');
   let nextHash = loc.hash || '';
 
@@ -115,17 +114,9 @@ export function extractShareTokenFromLocation(loc: {
   if (searchParams.has('share')) {
     searchParams.delete('share');
   }
-  if (!token && nextPath.startsWith('/share/')) {
-    token = safeDecode(nextPath.slice('/share/'.length).split('/')[0] ?? '');
-    nextPath = '/';
-    if (!nextHash) nextHash = '#/chat';
-  } else if (nextPath.startsWith('/share/')) {
-    nextPath = '/';
-  }
-
   if (!token) return null;
   const qs = searchParams.toString();
-  const cleanedUrl = `${nextPath}${qs ? `?${qs}` : ''}${nextHash || '#/chat'}`;
+  const cleanedUrl = `${loc.pathname || '/'}${qs ? `?${qs}` : ''}${nextHash || '#/chat'}`;
   return { token, cleanedUrl };
 }
 
@@ -800,7 +791,7 @@ export function App() {
     setSharePasscodePrompt(null);
   }, []);
 
-  // Redeem guest share links (`#/share/<token>`, `?share=<token>`, `/share/<token>`) via JSON POST
+  // Redeem guest share links (`#/share/<token>`, `?share=<token>`) via JSON POST
   const submitShareRedeem = useCallback(async (token: string, passcode?: string): Promise<void> => {
     setShareRedeemBusy(true);
     setShareRedeemError(null);

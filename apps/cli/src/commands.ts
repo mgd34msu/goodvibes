@@ -345,13 +345,11 @@ export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<
   const flagRedacted = trimmed.replace(SENSITIVE_FLAG_INLINE_RE, (_m, flag: string, sep: string) =>
     sep.includes('=') ? `${flag}=[REDACTED]` : `${flag} [REDACTED]`,
   );
-  const tokens = flagRedacted.split(/\s+/);
-  const name = tokens[0]!.slice(1).toLowerCase();
-  const def = registry.get(name);
+  const def = registry.get(/^\/(\S*)/.exec(flagRedacted)![1]!.toLowerCase());
   if (!def?.secretArgIndices || def.secretArgIndices.length === 0) {
     return flagRedacted;
   }
-  const masked = [...tokens];
+  const masked = flagRedacted.split(/\s+/);
   const minSecretPos = Math.min(...def.secretArgIndices) + 1;
   for (let pos = minSecretPos; pos < masked.length; pos += 1) {
     masked[pos] = '[REDACTED]';

@@ -46,6 +46,7 @@ import {
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence } from './edit-match.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
+import { inspectWorkspacePath } from './behind-links.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
 import { createReplTool, ReplHistoryStore } from './repl/index.ts';
 import {
@@ -93,6 +94,8 @@ export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
 export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
+export { inspectWorkspacePath, realPathOf, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
+export { NO_TEMPORARY_FILE } from './session-files.ts';
 export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
 
@@ -872,7 +875,7 @@ export function createBuiltinCoreTools(options?: {
    * A file or folder a path of the workspace leads to, or one the session's commands made in their temporary folder.
    * `folder`: the real path of a folder.
    */
-  const inspectReadPath = (ctx: ToolExecutionContext, path: string): WorkspacePathInspection & { readonly folder?: string | undefined } => {
+  const inspectReadPath = (ctx: ToolExecutionContext, path: string): ReturnType<typeof inspectWorkspacePath> => {
     const folder = sessionState.folderOf(ctx.sessionId);
     if (folder) {
       const tmp = join(folder, 'tmp');
@@ -885,9 +888,7 @@ export function createBuiltinCoreTools(options?: {
         return found.ok || found.reason !== 'directory' ? found : { ...found, folder: join(realpathSync(tmp), below) };
       }
     }
-    const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, path, { requireExisting: true, actionLabel: 'read' });
-    if (inspected.ok || inspected.reason !== 'directory') return inspected;
-    return { ...inspected, folder: resolveMultiWorkspaceTarget(ctx, path).resolvedPath };
+    return inspectWorkspacePath(ctx, path, { requireExisting: true, actionLabel: 'read' });
   };
 
   const readTool: CoreToolDefinition<ReadInput> = {
@@ -949,7 +950,7 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Writing ${input.path}`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
+      const inspected = inspectWorkspacePath(ctx, input.path, {
         maxBytes: MAX_TEXT_READ_BYTES,
         actionLabel: 'write',
         requireWritable: true,
@@ -976,7 +977,8 @@ export function createBuiltinCoreTools(options?: {
           if (previous.encoding !== 'utf8-mixed' && encodeFileText(input.content, previous.encoding).ok) encoding = previous.encoding;
         }
       }
-      const written = writeRegularFileSafely(ctx, input.path, input.content, {
+      const written = writeRegularFileSafely(ctx, inspected.fullPath, input.content, {
+        displayPath: input.path,
         actionLabel: 'write',
         existingMode,
         encoding,
@@ -1037,7 +1039,7 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Editing ${input.path}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
+      const inspected = inspectWorkspacePath(ctx, input.path, {
         requireExisting: true,
         requireWritable: true,
         maxBytes: MAX_TEXT_READ_BYTES,
@@ -1130,7 +1132,8 @@ export function createBuiltinCoreTools(options?: {
             }
             cell.source = nextSrc.split(/(?<=\n)/);
             const nextNotebook = `${JSON.stringify(nb, null, 1)}\n`;
-            const written = writeRegularFileSafely(ctx, input.path, nextNotebook, {
+            const written = writeRegularFileSafely(ctx, inspected.fullPath, nextNotebook, {
+              displayPath: input.path,
               actionLabel: 'edit',
               expectedIdentity: originalIdentity,
               existingMode: originalIdentity.mode,
@@ -1184,7 +1187,8 @@ export function createBuiltinCoreTools(options?: {
             cell.source = replaceSelectedPositions(sourceOf(cell), positions, nbFind.length, nbReplace).split(/(?<=\n)/);
           }
           const nextNotebook = `${JSON.stringify(nb, null, 1)}\n`;
-          const written = writeRegularFileSafely(ctx, input.path, nextNotebook, {
+          const written = writeRegularFileSafely(ctx, inspected.fullPath, nextNotebook, {
+            displayPath: input.path,
             actionLabel: 'edit',
             expectedIdentity: originalIdentity,
             existingMode: originalIdentity.mode,
@@ -1230,7 +1234,8 @@ export function createBuiltinCoreTools(options?: {
       if (computed.status !== 'applied' || computed.updatedContent === undefined) {
         return { ok: false, output: '', error: computed.error ?? `Edit failed (${computed.status}) in ${input.path}` };
       }
-      const written = writeRegularFileSafely(ctx, input.path, computed.updatedContent, {
+      const written = writeRegularFileSafely(ctx, inspected.fullPath, computed.updatedContent, {
+        displayPath: input.path,
         actionLabel: 'edit',
         expectedIdentity: originalIdentity,
         existingMode: originalIdentity.mode,
@@ -1269,7 +1274,7 @@ export function createBuiltinCoreTools(options?: {
       return { label: `Editing ${input.path} (${input.edits.length} hunks)`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
-      const inspected = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
+      const inspected = inspectWorkspacePath(ctx, input.path, {
         requireExisting: true,
         requireWritable: true,
         maxBytes: MAX_TEXT_READ_BYTES,
@@ -1296,7 +1301,8 @@ export function createBuiltinCoreTools(options?: {
         }
         working = parts.join(e.replacement);
       }
-      const written = writeRegularFileSafely(ctx, input.path, working, {
+      const written = writeRegularFileSafely(ctx, inspected.fullPath, working, {
+        displayPath: input.path,
         actionLabel: 'edit',
         expectedIdentity: origRead.identity,
         existingMode: origRead.identity.mode,
@@ -1373,7 +1379,7 @@ export function createBuiltinCoreTools(options?: {
       }
       let wanted: string | undefined;
       if (input.path) {
-        const checkedWanted = inspectMultiWorkspacePathNoSymlinks(ctx, input.path, {
+        const checkedWanted = inspectWorkspacePath(ctx, input.path, {
           actionLabel: 'restore',
           requireWritable: true,
         });

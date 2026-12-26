@@ -206,6 +206,8 @@ export class TriggerEngine {
   private readonly originSessionTtlMs: number;
   private activeTriggerRuns = 0;
   private disposed = false;
+  /** Called when a trigger or a command for triggers comes, changes or goes. */
+  onListChanged: (() => void) | undefined;
 
   constructor(
     private readonly db: Database,
@@ -401,6 +403,7 @@ export class TriggerEngine {
       grant.digest,
       JSON.stringify(grant.approvedAction),
     );
+    this.onListChanged?.();
     return grant;
   }
 
@@ -442,7 +445,9 @@ export class TriggerEngine {
 
   revokeGrant(id: string): boolean {
     if (this.disposed) throw new Error('TriggerEngine is disposed');
-    return this.db.query('DELETE FROM mod_trigger_grants WHERE id = ?').run(id).changes > 0;
+    const isRevoked = this.db.query('DELETE FROM mod_trigger_grants WHERE id = ?').run(id).changes > 0;
+    if (isRevoked) this.onListChanged?.();
+    return isRevoked;
   }
 
   async executeGrant(
@@ -571,6 +576,7 @@ export class TriggerEngine {
       cooldownMs,
       maxPerHour ?? null,
     );
+    this.onListChanged?.();
 
     return {
       id,
@@ -602,6 +608,7 @@ export class TriggerEngine {
     const grant = grantId === null ? undefined : this.verifiedGrant(grantId);
     this.db.query('UPDATE mod_triggers SET grant_id = ?, grant_digest = ?, grant_approved_action_json = ? WHERE id = ?')
       .run(grant?.id ?? null, grant?.digest ?? null, grant ? JSON.stringify(grant.approvedAction) : null, id);
+    this.onListChanged?.();
     return this.list().find((rule) => rule.id === id);
   }
 
@@ -643,7 +650,9 @@ export class TriggerEngine {
   delete(id: string): boolean {
     if (this.disposed) throw new Error('TriggerEngine is disposed');
     this.db.query('DELETE FROM mod_trigger_rate_overflow WHERE trigger_id = ?').run(id);
-    return this.db.query('DELETE FROM mod_triggers WHERE id = ?').run(id).changes > 0;
+    const isDeleted = this.db.query('DELETE FROM mod_triggers WHERE id = ?').run(id).changes > 0;
+    if (isDeleted) this.onListChanged?.();
+    return isDeleted;
   }
 
   listFirings(triggerId?: string, limit = 50): TriggerFiringRecord[] {
@@ -1266,6 +1275,7 @@ export function createTriggersModule(
       engine?.dispose();
       engine = new TriggerEngine(db, options);
       const activeEngine = engine;
+      activeEngine.onListChanged = () => ctx.listChanged?.('triggers');
       const assertActive = (): TriggerEngine => {
         if (disposed || gen !== generation || !engine) {
           throw new Error('Triggers module disposed');

@@ -122,7 +122,7 @@ export class ShellOutputs {
     const unsaved = this.unsaved.get(sessionId);
     if (unsaved) return unsaved;
     const file = this.fileOf(sessionId);
-    return file ? parseOutputs(readRegularPrivateFile(file, Number.MAX_SAFE_INTEGER)) : [];
+    return file ? parseOutputs(readRegularPrivateFile(file)) : [];
   }
 
   private write(sessionId: string, outputs: readonly ShellOutput[]): void {

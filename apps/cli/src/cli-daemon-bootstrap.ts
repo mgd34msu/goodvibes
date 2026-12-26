@@ -13,6 +13,7 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import {
+  completeSearchPath,
   isDaemonSupervised,
   isStartCheck,
   KEEPS_COPY,
@@ -797,6 +798,7 @@ export async function handleDaemonOrWebCommand(input: {
       return 0;
     }
   }
+  completeSearchPath();
   const explicitWebDist = standaloneDaemonOptions?.webDistDir;
   const resolvedWebDistDir = explicitWebDist !== undefined
     ? (existsSync(join(explicitWebDist, 'index.html')) ? explicitWebDist : undefined)

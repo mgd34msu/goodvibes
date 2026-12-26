@@ -1,7 +1,7 @@
 import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, type Dirent } from 'node:fs';
-import { freemem, homedir } from 'node:os';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
-import { isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
+import { freeMemory, isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
 import { fileStamp, isSettled, readSubmodulePaths, type HashSize } from './index-file.ts';
 
 /** A path fits into this, and nothing else stands in these files. */
@@ -210,7 +210,7 @@ interface ParsedConfigEntry {
 
 /** Settings of any size are read, as long as there is the memory for it. */
 function readConfigFile(filePath: string, label: string): string | null {
-  return readBoundedRegularTextFile(filePath, Math.floor(freemem() / CONFIG_MEMORY), label, true);
+  return readBoundedRegularTextFile(filePath, Math.floor(freeMemory() / CONFIG_MEMORY), label, true);
 }
 
 function readBoundedRegularTextFile(

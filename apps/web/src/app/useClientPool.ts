@@ -648,7 +648,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         executor,
         confirmAsk: async (cap) => {
           if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-            return window.confirm(`Allow GoodVibes daemon to access "${cap}" on this device?`);
+            return window.confirm(`${mod.askedOfPhone(cap)} Allow it?`);
           }
           return false;
         },

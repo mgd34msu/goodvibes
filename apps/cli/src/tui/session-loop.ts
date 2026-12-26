@@ -60,8 +60,9 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
-import { completeAtFileCandidates, expandAtFileMentions, TypedHistory } from '../tui-helpers.ts';
+import { completeAtFileCandidates, expandAtFileMentions } from '../tui-helpers.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
@@ -70,12 +71,13 @@ import { openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS,
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
+import { followList } from './follow-list.ts';
 import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import type { EnteredLine, LineKind } from './entered-lines.ts';
-import { endLeftSearch, searchMessages, type SessionsModal } from './found-chats.ts';
+import { endLeftSearch, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -112,20 +114,19 @@ import {
   type PermissionsTab,
   type ProviderFilterTab,
   type ProviderModalEntry,
-  type SessionModalEntry,
   type SettingsModalEntry,
   type SubscriptionAuthKind,
 } from './modals.ts';
 import { answered, doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { DecisionModelState } from './modals/settings.ts';
-import { filterPickerItems, type PickerItem } from './palette.ts';
+import { indexInNewItems, type PickerItem } from './palette.ts';
 import {
   classifyLuminance,
   probeTerminalPalette,
   sweepPaletteReplies,
   type OscReplyEvent,
 } from './palette-probe.ts';
-import { openProgramAccounts } from './program-accounts.ts';
+import { openProgramAccounts, refreshProgramAccounts } from './program-accounts.ts';
 import { openPurchases, refreshPurchases } from './purchase-screen.ts';
 import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
@@ -162,6 +163,7 @@ import {
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
+  noteAsked,
   openQuestionCard,
   readSafeSavedBookmarkFile,
   rebuildTranscriptLines,
@@ -185,9 +187,9 @@ import { openCalendarScreen } from './calendar-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
-import { tellPages } from './pages.ts';
+import { forgetAway, tellPages } from './pages.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
-import { openUsageScreen } from './usage-screen.ts';
+import { openUsageScreen, refreshUsage } from './usage-screen.ts';
 import { invalidateTreeProse } from './turn-tree.ts';
 
 export type { FullScreenTuiController, FullScreenTuiDeps, WorkspaceModalKind };
@@ -356,6 +358,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const openModalPicker = (opts: {
     readonly title: string;
     readonly items: readonly PickerItem[];
+    /** The same items with more to search in, once that is read. */
+    readonly later?: Promise<readonly PickerItem[]> | undefined;
     readonly placeholder?: string | undefined;
     readonly selectedIndex?: number | undefined;
   }): Promise<PickerItem | null> => {
@@ -380,7 +384,16 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       };
       tui.modalResolve = resolve;
       renderNow();
+      const opened = tui.modalGen;
+      void opts.later?.then((items) => showNewItems(opened, items));
     });
+  };
+
+  /** Puts items that were read again into the picker, if it is still open. */
+  const showNewItems = (opened: number, items: readonly PickerItem[]): void => {
+    if (tui.closed || tui.modalGen !== opened || tui.modal?.kind !== 'picker') return;
+    tui.modal = { ...tui.modal, items, selectedIndex: indexInNewItems(tui.modal.items, tui.modal.query, tui.modal.selectedIndex, items) };
+    renderNow();
   };
 
   /** Offers the models an outside program lists: the last list at once, then the one it gives now. */
@@ -394,14 +407,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       placeholder: 'Filter models...',
     });
     const opened = tui.modalGen;
-    const show = (isAsking: boolean, loadError?: string): void => {
-      if (tui.closed || tui.modalGen !== opened || tui.modal?.kind !== 'picker') return;
-      const items = programModelItems(program, session, list, isAsking, loadError);
-      const focusedId = filterPickerItems(tui.modal.items, tui.modal.query)[tui.modal.selectedIndex]?.id;
-      const kept = filterPickerItems(items, tui.modal.query).findIndex((item) => item.id === focusedId);
-      tui.modal = { ...tui.modal, items, selectedIndex: Math.max(0, kept) };
-      renderNow();
-    };
+    const show = (isAsking: boolean, loadError?: string): void =>
+      showNewItems(opened, programModelItems(program, session, list, isAsking, loadError));
     loadPrograms(tui.client, program, (next, isAsking) => {
       list = next;
       show(isAsking);
@@ -1194,20 +1201,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'sessions') {
-      const st = tui.client.getState();
-      const sessions: SessionModalEntry[] = st.sessions.map((s) => ({
-        id: s.id,
-        title: s.title,
-        driverId: s.driverId,
-        model: s.model,
-        status: s.status,
-        branchName: s.branchName,
-        // Known once it was loaded
-        messageCount: st.loadedSessions?.[s.id]
-          ? (st.olderMessagesBySession?.[s.id] ?? 0) + (st.messagesBySession[s.id] ?? []).length
-          : undefined,
-        updatedAt: s.updatedAt,
-      }));
+      const sessions = sessionEntries(tui.client.getState());
       const query = opts?.initialQuery ?? '';
       const list: SessionsModal = {
         kind: 'sessions',
@@ -2650,19 +2644,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const typedHistory = new TypedHistory(tui.liveHistory, tui.dataDir, tui.slashMap);
-  const keepInHistory = (typed: string): void => {
-    typedHistory.add(typed);
-    tui.composer.setHistory(tui.liveHistory);
-  };
 
   const openHistorySearch = async (): Promise<void> => {
+    const prompts = [...tui.liveHistory];
     const picked = await openModalPicker({
       title: 'Reverse History Search (Ctrl+R)',
-      items: tui.liveHistory.slice(0, 100).map((h, i) => ({ id: String(i), label: h, category: 'History' })),
+      ...promptsToPick(prompts),
       placeholder: 'Search previous prompts & commands...',
     });
-    if (picked) {
-      tui.composer.setEarlier(picked.label);
+    const prompt = picked && prompts[Number(picked.id)];
+    if (prompt) {
+      tui.composer.setEarlier(prompt);
       renderNow();
     }
   };
@@ -2779,7 +2771,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       // The line stays where it was written, to be corrected.
       tui.composer.setEarlier(rawText);
       setTransientStatus(step.reason);
-    } else if (step.kind === 'send') {
+    } else {
+      tui.onePress.spend();
+    }
+    if (step.kind === 'send') {
       const hostGen = tui.hostGen;
       tui.resolvingApprovalIds.add(card.id);
       void tui.client
@@ -2817,6 +2812,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         return;
       }
       tui.pendingPluginPrompts.shift();
+      tui.onePress.spend();
       const hostGen = tui.hostGen;
       const switchGen = tui.sessionSwitchGen;
       void tui.client
@@ -2874,7 +2870,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         });
       return;
     }
-    keepInHistory(trimmed);
+    typedHistory.add(trimmed);
     tui.compositor.scrollToBottom();
     const isShellCommand = trimmed.startsWith('!');
     const sending = !trimmed.startsWith('/') && !isShellCommand ? showSending(trimmed) : undefined;
@@ -2999,6 +2995,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   // Subscribe to daemon stream events and update transcript + Work Tree live (deduplicated + subagent-routed)
   const unsubEvents = tui.client.subscribeEvents((rawEnv: EventEnvelope) => {
     frameScheduler.batch(() => handleDaemonEvent(tui, actions, rawEnv), 'frame');
+    noteAsked(tui);
   });
 
   let prevObservedState = tui.client.getState();
@@ -3032,16 +3029,22 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       resyncActiveSession();
     }
     dropArrivedDrafts(tui);
+    if (st.approvals !== prevState.approvals) noteAsked(tui);
     if (reconnectedNow || st.contractChanges !== prevState.contractChanges) refreshContracts(tui, actions);
     if (reconnectedNow || st.channelChanges !== prevState.channelChanges) refreshChannels(tui, actions);
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     tellPages(tui, reconnectedNow, st, prevState);
+    followList(tui, actions, st, prevState);
+    followSessions(tui, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     if (reconnectedNow) {
       refreshDecisionModel(tui, actions);
+      refreshUsage(tui, actions);
+      refreshProgramAccounts(tui, actions);
       void fillOpenScreen();
+      forgetAway(tui.activeWorkspaceModal);
     }
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
@@ -3050,8 +3053,12 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   /** What came in together is drawn once, right away. */
   const takeInput = (events: readonly TerminalEvent[], how?: Parameters<typeof handleTerminalEvent>[3]): void => {
-    frameScheduler.batch(() => {
-      for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
+    // What came from the service last must stand on the screen before a key or a click counts for it.
+    if (tui.modal || tui.activeWorkspaceModal) frameScheduler.flushNow();
+    tui.rowsOnScreen.byPerson(() => {
+      frameScheduler.batch(() => {
+        for (const ev of events) handleTerminalEvent(tui, actions, ev, how);
+      });
     });
   };
 
@@ -3272,7 +3279,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const line = newLine();
       const { sessionId } = line;
       const { errOut } = hooksFor(line);
-      keepInHistory(promptText);
+      typedHistory.add(promptText);
       tui.compositor.scrollToBottom();
       const { sent, onSend } = showSending(promptText);
       const { onFailed } = messageHooksFor(line, { text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);
@@ -3306,6 +3313,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (deps.typedAhead) feedDecoded(deps.typedAhead, false, true);
   }).finally(async () => {
     tui.closed = true;
+    tui.onePress.stopWaiting();
     frameScheduler.dispose();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;

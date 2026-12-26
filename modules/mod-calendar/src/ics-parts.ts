@@ -16,7 +16,7 @@ const FORGET_FILE_MS = 120_000;
 const MAX_ARRIVING_FILES = 4;
 
 /** A size in MB, rounded up: a little over the limit must not read like the limit. */
-function inMegabytes(bytes: number): string {
+export function inMegabytes(bytes: number): string {
   return `${(Math.ceil((bytes / (1024 * 1024)) * 10) / 10).toLocaleString('en-US')} MB`;
 }
 

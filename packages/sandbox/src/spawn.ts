@@ -246,6 +246,15 @@ export function signalCommand(proc: OwnGroupProcess, signal: number | NodeJS.Sig
   }
 }
 
+/** How long a command has to end by itself. */
+const COMMAND_GRACE_MS = 1_500;
+/** How long the system may take to clear away a command that was killed. */
+const KILLED_MS = 1_000;
+const LOOK_AGAIN_MS = 10;
+
+/** Those that were told to end not long ago. */
+const endingCommands = new Set<OwnGroupProcess>();
+
 /**
  * Ends a command with everything in its process group: gently first, and after 1.5 s by force. Then `onForced` is called,
  * since something that has left the group may still hold its output open.
@@ -255,10 +264,24 @@ export function endCommand(
   options: { readonly sandboxedWithBwrap: boolean; readonly onForced?: (() => void) | undefined },
 ): void {
   signalCommand(proc, 'SIGTERM', options.sandboxedWithBwrap);
+  endingCommands.add(proc);
   unrefTimer(setTimeout(() => {
     signalCommand(proc, 'SIGKILL', options.sandboxedWithBwrap);
+    endingCommands.delete(proc);
     options.onForced?.();
-  }, 1_500));
+  }, COMMAND_GRACE_MS));
+}
+
+/**
+ * For when GoodVibes itself ends: settles when the commands that were told to end have ended, those that didn't do so by
+ * themselves by force. One that hangs in the system is not waited for.
+ */
+export async function commandsEnded(): Promise<void> {
+  const giveUpAt = Date.now() + COMMAND_GRACE_MS + KILLED_MS;
+  const isThere = (proc: OwnGroupProcess): boolean => (process.platform === 'win32' ? proc.exitCode === null : signalGroup(proc.pid, 0));
+  for (let left = [...endingCommands].filter(isThere); left.length > 0 && Date.now() < giveUpAt; left = left.filter(isThere)) {
+    await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
+  }
 }
 
 /**

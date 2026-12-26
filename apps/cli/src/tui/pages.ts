@@ -2,11 +2,12 @@
  * A screen of the terminal app that is made of pages: each has a few sentences and rows to choose from,
  * a row may open another page or a line to type in, and Esc goes back the way that was taken.
  */
-import type { ClientRuntimeState, ProgramRpcCall } from '@goodvibes/client-runtime';
+import { loadsByItself, type ClientRuntimeState, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import { ComposerBuffer } from './composer.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
-import { doneNotice, failure } from './modals/notice.ts';
+import { doneNotice, failure, saysAway } from './modals/notice.ts';
 import { longestPageScroll, type PageEditorView, type PageRow, type PageView } from './modals/pages.ts';
+import { JUST_SHOWN_MS } from './one-press.ts';
 import type { TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
 
@@ -36,9 +37,17 @@ export interface Pages<Page, Visit> {
   search: string;
   editor?: PageEditor<Visit> | undefined;
   statusNotice?: string | undefined;
+  /** The row the selection stands on, and since when. */
+  underSelection?: { readonly id: string | undefined; readonly since: number } | undefined;
+  /** When the page put the selection on the first entry of what came late. */
+  begunAt?: number | undefined;
 }
 
-export type Row<Visit> = PageRow & { readonly run?: ((visit: Visit) => void) | undefined };
+export type Row<Visit> = PageRow & {
+  readonly run?: ((visit: Visit) => void) | undefined;
+  /** It allows, buys, sends, deletes, starts or stops something: the key press that brought it up doesn't count for it. */
+  readonly decides?: boolean | undefined;
+};
 export interface View<Visit> extends Omit<PageView, 'rows'> {
   readonly rows: ReadonlyArray<Row<Visit>>;
 }
@@ -51,8 +60,21 @@ export interface PagesOnScreen {
   readonly notice: string | undefined;
 }
 
+/** The person went on to another row, or typed what brought another one up. */
+const MOVED = { id: undefined, since: 0 } as const;
+
+/** The selection stays where it is when the rows of a page change by themselves: another one can come to stand under it. */
+function noteUnderSelection<Page, Visit>(screen: Pages<Page, Visit>, { rows }: View<Visit>): void {
+  const id = rows[Math.min(rows.length - 1, screen.selectedIndex)]?.id;
+  const { underSelection } = screen;
+  if (underSelection === MOVED) screen.underSelection = { id, since: 0 };
+  else if (id !== underSelection?.id) screen.underSelection = { id, since: Date.now() };
+}
+
 /** What is drawn; everything that can change on the screen is in it. */
-export function pagesOnScreen<Page, Visit>({ selectedIndex, scroll, editor, statusNotice }: Pages<Page, Visit>, view: View<Visit>): PagesOnScreen {
+export function pagesOnScreen<Page, Visit>(screen: Pages<Page, Visit>, view: View<Visit>): PagesOnScreen {
+  noteUnderSelection(screen, view);
+  const { selectedIndex, scroll, editor, statusNotice } = screen;
   return {
     view,
     selectedIndex,
@@ -100,9 +122,19 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
     this.renderNow();
   }
 
+  /** Does something that is done once for a key press: neither again nor for what stands there afterwards. */
+  doOnce(run: () => void): void {
+    this.spendAgain = this.tui.onePress.spend();
+    run();
+    this.spendAgain = undefined;
+  }
+
+  private spendAgain: (() => void) | undefined;
+
   /** Does something the service may refuse, and says so then. */
   attempt(work: () => Promise<unknown>, said?: string): void {
-    void work().then(
+    const { spendAgain } = this;
+    void work().finally(() => spendAgain?.()).then(
       () => { if (said) this.say(doneNotice(said)); },
       (err: unknown) => this.say(failure(err)),
     );
@@ -146,6 +178,7 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
     this.screen.search = '';
     this.screen.scroll = 0;
     this.screen.statusNotice = undefined;
+    this.screen.underSelection = undefined;
   }
 
   edit(editor: Omit<PageEditor<Visit>, 'text' | 'buffer'>, text = editor.before): void {
@@ -194,6 +227,7 @@ export function typeOnPage<Page, Visit>(screen: Pages<Page, Visit>, text: string
   } else if (isSearchable) {
     screen.search += onOneLine(text);
     screen.selectedIndex = 0;
+    screen.underSelection = MOVED;
   } else {
     return false;
   }
@@ -244,8 +278,13 @@ function pressInText(buffer: ComposerBuffer, { name, ctrl, alt, shift }: ModalKe
 
 /** `false` when nothing changes on the screen. */
 export function pressOnPage<Page, Visit>(
-  screen: Pages<Page, Visit>, view: View<Visit>, visit: Visit & { readonly tui: TuiSessionState }, ev: ModalKeyEvent, nav: ModalNav,
+  screen: Pages<Page, Visit>,
+  viewNow: () => View<Visit>,
+  visit: Visit & { readonly tui: TuiSessionState; doOnce(run: () => void): void },
+  ev: ModalKeyEvent,
+  nav: ModalNav,
 ): boolean {
+  const view = viewNow();
   const { rows, search } = view;
   const { editor } = screen;
   if (editor) {
@@ -254,7 +293,7 @@ export function pressOnPage<Page, Visit>(
     } else if (ev.name === 'return') {
       if (editor.problemOf?.(editor.text)) return false;
       if (editor.text === editor.before && editor.before) screen.editor = undefined;
-      else editor.save(visit, editor.text);
+      else visit.doOnce(() => editor.save(visit, editor.text));
     } else if (ev.name === 'backspace') {
       editor.text = deleteLastCodePoint(editor.text);
     } else if (ev.ctrl && ev.name === 'u') {
@@ -270,15 +309,27 @@ export function pressOnPage<Page, Visit>(
   const selected = Math.min(last, screen.selectedIndex);
   if (nav === 'move-up' || ev.name === 'up' || ev.name === 'pageup' || ev.name === 'home') {
     screen.selectedIndex = Math.max(0, selected - (ev.name === 'home' ? last : ev.name === 'pageup' ? 5 : 1));
+    screen.underSelection = MOVED;
   } else if (nav === 'move-down' || ev.name === 'down' || ev.name === 'pagedown' || ev.name === 'end') {
     screen.selectedIndex = Math.min(last, selected + (ev.name === 'end' ? last : ev.name === 'pagedown' ? 5 : 1));
+    screen.underSelection = MOVED;
   } else if (nav === 'choose' || ev.name === 'return') {
     screen.selectedIndex = selected;
     screen.statusNotice = undefined;
-    rows[selected]?.run?.(visit);
+    const row = rows[selected];
+    const { id, since = 0 } = screen.underSelection ?? {};
+    const { begunAt = 0 } = screen;
+    screen.begunAt = undefined;
+    if (row && Date.now() - (row.decides && row.id === id ? since : begunAt) < JUST_SHOWN_MS) {
+      screen.statusNotice = 'This has only just come up. Press Enter again to choose it.';
+      screen.underSelection = { id, since: 0 };
+    } else if (row?.decides) visit.doOnce(() => row.run?.(visit));
+    else row?.run?.(visit);
+    if (!screen.editor && viewNow().rows[screen.selectedIndex]?.decides) visit.tui.onePress.spend();
   } else if (ev.name === 'backspace' && screen.search) {
     screen.search = deleteLastCodePoint(screen.search);
     screen.selectedIndex = 0;
+    screen.underSelection = MOVED;
   } else if (ev.char && !ev.ctrl && !ev.alt) {
     return typeOnPage(screen, ev.char, search !== undefined);
   } else {
@@ -293,6 +344,7 @@ export interface PagesModal {
   /** The title of the whole screen. */
   readonly name: string;
   onScreen(): PagesOnScreen;
+  say(text: string | undefined): void;
   press(ev: ModalKeyEvent, nav: ModalNav): void;
   type(text: string): void;
   click(hitId: string): void;
@@ -300,6 +352,8 @@ export interface PagesModal {
   escape(): void;
   /** Something of this kind has changed in the service; without a kind it may be anything, after the service was away. */
   onChanges(kind?: 'mail' | 'calendar' | 'dates'): void;
+  /** Takes back that the service can't be reached. */
+  forgetAway(): void;
 }
 
 const CHANGES = [['mail', 'mailChanges'], ['calendar', 'calendarChanges'], ['dates', 'occasionChanges']] as const;
@@ -310,6 +364,15 @@ export function tellPages(tui: TuiSessionState, wasAway: boolean, now: ClientRun
   if (open?.kind !== 'pages') return;
   if (wasAway) open.onChanges();
   else for (const [kind, changes] of CHANGES) if (now[changes] !== before[changes]) open.onChanges(kind);
+}
+
+/** Whether nothing else takes the notice back once the connection is there again. What could not be loaded says so until it is. */
+const isLeftOver = (notice: string | undefined): boolean => saysAway(notice) && !loadsByItself(notice ?? '');
+
+/** The connection is back: no screen goes on saying that it isn't. */
+export function forgetAway(open: TuiSessionState['activeWorkspaceModal']): void {
+  if (open?.kind === 'pages') open.forgetAway();
+  else if (open && 'statusNotice' in open && isLeftOver(open.statusNotice)) open.statusNotice = undefined;
 }
 
 /** Something that is filled in on a page. */
@@ -343,6 +406,10 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   }
 
   onChanges(_kind?: 'mail' | 'calendar' | 'dates'): void {}
+
+  forgetAway(): void {
+    if (isLeftOver(this.screen.statusNotice)) this.screen.statusNotice = undefined;
+  }
 
   /** The row for something that is filled in. */
   field({ id, label, value, help, whenEmpty = 'missing', isSecret = false }: Field, save: (text: string) => void): Row<unknown> {
@@ -379,15 +446,29 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
     if (!this.isOver()) this.renderNow();
   }
 
+  /** The person has moved the selection or typed in the search. */
+  protected isTouched = false;
+
+  /** Selects the first entry of what came late. */
+  protected beginAt(index: number): void {
+    const { screen } = this;
+    if (this.isOver() || index < 0 || index === screen.selectedIndex) return;
+    screen.selectedIndex = index;
+    screen.begunAt = Date.now();
+    this.renderNow();
+  }
+
   private isBusy = false;
 
   /** Does something that takes a while, once at a time, and says what came of it. */
   protected work(doing: string, work: () => Promise<string>): void {
     if (this.isBusy) return;
     this.isBusy = true;
+    const spendAgain = this.tui.onePress.spend();
     this.say(`${doing}…`);
     void work().then(doneNotice, failure).then((said) => {
       this.isBusy = false;
+      spendAgain();
       this.say(said);
     });
   }
@@ -415,21 +496,28 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
 
   press(ev: ModalKeyEvent, nav: ModalNav): void {
     const { page } = this;
-    const view = this.view(page);
     this.isDropping = false;
-    const before = this.screen.selectedIndex;
-    if (!pressOnPage(this.screen, view, this, ev, nav)) return;
-    if (this.page === page && this.screen.selectedIndex !== before) this.selected(page, this.screen.selectedIndex);
+    const { selectedIndex: before, search } = this.screen;
+    if (!pressOnPage(this.screen, () => this.view(this.page), this, ev, nav)) return;
+    const hasMoved = this.page === page && this.screen.selectedIndex !== before;
+    if (hasMoved || this.screen.search !== search) this.isTouched = true;
+    if (hasMoved) this.selected(page, this.screen.selectedIndex);
     this.renderNow();
   }
 
   type(text: string): void {
-    if (typeOnPage(this.screen, text, this.view(this.page).search !== undefined)) this.renderNow();
+    if (!typeOnPage(this.screen, text, this.view(this.page).search !== undefined)) return;
+    if (this.screen.search) this.isTouched = true;
+    this.renderNow();
   }
 
   click(hitId: string): void {
     const at = rowOfHit(hitId);
     if (this.screen.editor || at === undefined) return;
+    if (at !== this.screen.selectedIndex) {
+      this.isTouched = true;
+      this.screen.begunAt = undefined;
+    }
     this.screen.selectedIndex = at;
     this.press({ kind: 'key', name: 'return' }, 'choose');
   }

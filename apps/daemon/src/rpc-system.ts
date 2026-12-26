@@ -60,6 +60,7 @@ import { applyEventRetentionPolicyFromSettings, buildDaemonDbDiagnostics, valida
 import { DECISION_KEYS_SETTING } from './decision-model.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
+import { lateAnswerLine, NO_PHONE_ANSWER } from './phone-command-store.ts';
 import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
@@ -810,7 +811,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
             deviceId: p.deviceId,
             command: p.command,
             ok: false,
-            error: 'Phone command timed out waiting for device result',
+            error: NO_PHONE_ANSWER,
             completedAt: timedOutAt,
           });
         }, timeoutMs);
@@ -940,7 +941,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       }
     }
     if (stored && stored.status !== 'pending') {
-      throw new Error(`Phone command "${p.commandId}" is already ${stored.status} and cannot be overwritten`);
+      throw new Error(lateAnswerLine(stored.status));
     }
     const ownerDeviceId = caller?.kind === 'device'
       ? caller.deviceId

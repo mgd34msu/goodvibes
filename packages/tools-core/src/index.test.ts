@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ExposureTracker } from '@goodvibes/policy';
@@ -340,19 +340,13 @@ for await (const chunk of Bun.stdin.stream()) {
       const artifactsTool = reg.get('artifacts')!;
       const grepTool = reg.get('grep')!;
 
-      // #9a: writeTool refuses existing directory, in-workspace symlink, and >10 MiB existing file
+      // #9a: writeTool refuses existing directory and >10 MiB existing file
       mkdirSync(join(root, 'adir'), { recursive: true });
       const wDir = await writeTool.execute({ path: 'adir', content: 'nope' }, ctx);
       expect(wDir.ok).toBe(false);
       expect(wDir.error).toMatch(/directory/i);
 
       writeFileSync(join(root, 'real.txt'), 'original', 'utf8');
-      symlinkSync(join(root, 'real.txt'), join(root, 'link.txt'));
-      const wSym = await writeTool.execute({ path: 'link.txt', content: 'overwrite' }, ctx);
-      expect(wSym.ok).toBe(false);
-      expect(wSym.error).toMatch(/symbolic link/i);
-      expect(readFileSync(join(root, 'real.txt'), 'utf8')).toBe('original');
-
       writeFileSync(join(root, 'giant.txt'), 'x', 'utf8');
       truncateSync(join(root, 'giant.txt'), 11 * 1024 * 1024);
       const wBig = await writeTool.execute({ path: 'giant.txt', content: 'small' }, ctx);
@@ -449,7 +443,7 @@ for await (const chunk of Bun.stdin.stream()) {
     }
   });
 
-  test('component-walk symlink guard across write, edit, multi_edit, and undo_edit', async () => {
+  test('write, edit, multi_edit and undo_edit follow links inside the workspace, and none out of it or to a file that is judged by its name', async () => {
     const root = mkdtempSync(join(tmpdir(), 'gv-tools-r4-ws-'));
     const outside = mkdtempSync(join(tmpdir(), 'gv-tools-r4-out-'));
     try {
@@ -462,42 +456,36 @@ for await (const chunk of Bun.stdin.stream()) {
       const multiEditTool = reg.get('multi_edit')!;
       const undoEditTool = reg.get('undo_edit')!;
 
-      // (c) write refuses an intermediate symlink directory `linkdir/new.txt` (both inside-workspace & outside-workspace)
       mkdirSync(join(root, 'realdir'), { recursive: true });
       symlinkSync(join(root, 'realdir'), join(root, 'linkdir'));
-      const wLinkDir = await writeTool.execute({ path: 'linkdir/new.txt', content: 'should-not-write' }, ctx);
-      expect(wLinkDir.ok).toBe(false);
-      expect(wLinkDir.error).toMatch(/symbolic link/i);
-      expect(existsSync(join(root, 'realdir', 'new.txt'))).toBe(false);
-
-      symlinkSync(outside, join(root, 'escape-dir'));
-      const wEscDir = await writeTool.execute({ path: 'escape-dir/pwn.txt', content: 'nope' }, ctx);
-      expect(wEscDir.ok).toBe(false);
-      expect(wEscDir.error).toMatch(/symbolic link/i);
-      expect(existsSync(join(outside, 'pwn.txt'))).toBe(false);
-
-      // (b) edit & multi_edit refuse an in-workspace symlink pointing to another workspace file
       writeFileSync(join(root, 'target.txt'), 'alpha=1\nbeta=2\n', 'utf8');
-      symlinkSync(join(root, 'target.txt'), join(root, 'alias.txt'));
+      symlinkSync('target.txt', join(root, 'alias.txt'));
+      expect((await writeTool.execute({ path: 'linkdir/new.txt', content: 'new' }, ctx)).ok).toBe(true);
+      expect(readFileSync(join(root, 'realdir', 'new.txt'), 'utf8')).toBe('new');
+      expect((await editTool.execute({ path: 'alias.txt', target: 'alpha=1', replacement: 'alpha=2' }, ctx)).ok).toBe(true);
+      expect((await multiEditTool.execute({ path: 'alias.txt', edits: [{ target: 'beta=2', replacement: 'beta=3' }] }, ctx)).ok).toBe(true);
+      expect(readFileSync(join(root, 'target.txt'), 'utf8')).toBe('alpha=2\nbeta=3\n');
+      expect((await undoEditTool.execute({ path: 'alias.txt' }, ctx)).ok).toBe(true);
+      expect(readFileSync(join(root, 'target.txt'), 'utf8')).toBe('alpha=2\nbeta=2\n');
 
-      const eSym = await editTool.execute({ path: 'alias.txt', target: 'alpha=1', replacement: 'alpha=999' }, ctx);
-      expect(eSym.ok).toBe(false);
-      expect(eSym.error).toMatch(/symbolic link/i);
-      expect(readFileSync(join(root, 'target.txt'), 'utf8')).toBe('alpha=1\nbeta=2\n');
-
-      const meSym = await multiEditTool.execute(
-        { path: 'alias.txt', edits: [{ target: 'alpha=1', replacement: 'alpha=999' }] },
-        ctx,
-      );
-      expect(meSym.ok).toBe(false);
-      expect(meSym.error).toMatch(/symbolic link/i);
-      expect(readFileSync(join(root, 'target.txt'), 'utf8')).toBe('alpha=1\nbeta=2\n');
-
-      // Also refuse edit/multi_edit through an intermediate symlink directory
-      writeFileSync(join(root, 'realdir', 'inside.txt'), 'val=1\n', 'utf8');
-      expect((await editTool.execute({ path: 'linkdir/inside.txt', target: 'val=1', replacement: 'val=2' }, ctx)).ok).toBe(false);
-      expect((await multiEditTool.execute({ path: 'linkdir/inside.txt', edits: [{ target: 'val=1', replacement: 'val=2' }] }, ctx)).ok).toBe(false);
-      expect(readFileSync(join(root, 'realdir', 'inside.txt'), 'utf8')).toBe('val=1\n');
+      // The permission check saw the name of the link only, and a command can have turned it round since.
+      symlinkSync(outside, join(root, 'escape-dir'));
+      mkdirSync(join(root, '.git'));
+      symlinkSync('.git', join(root, 'settings'));
+      writeFileSync(join(root, '.git', 'config'), 'val=1\n', 'utf8');
+      writeFileSync(join(outside, 'config'), 'val=1\n', 'utf8');
+      for (const [path, error] of [['escape-dir/config', /symbolic link.*outside/], ['settings/config', /symbolic link.*"\.git\/config"/]] as const) {
+        for (const res of [
+          await writeTool.execute({ path, content: 'nope' }, ctx),
+          await editTool.execute({ path, target: 'val=1', replacement: 'val=2' }, ctx),
+          await multiEditTool.execute({ path, edits: [{ target: 'val=1', replacement: 'val=2' }] }, ctx),
+        ]) {
+          expect(res.ok).toBe(false);
+          expect(res.error).toMatch(error);
+        }
+      }
+      expect(readFileSync(join(root, '.git', 'config'), 'utf8')).toBe('val=1\n');
+      expect(readFileSync(join(outside, 'config'), 'utf8')).toBe('val=1\n');
 
       // (a) undo_edit({}) refuses when tracked file was replaced with an escaping symlink OR a directory, AND leaves undo stack intact!
       writeFileSync(join(root, 'undo-me.txt'), 'before-edit\n', 'utf8');

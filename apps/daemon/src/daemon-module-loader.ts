@@ -536,6 +536,7 @@ export function populateOptInCatalog(deps: {
 
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
+    writeLarge: (write) => sink.writeLarge(write),
     dataDir,
     exposure,
     requireOsContainment: () => policy.requiresOsContainment(),
@@ -1402,6 +1403,7 @@ export async function registerCoreAndBuiltinModules(deps: {
                         safetyCheckpoint,
                         leftAlone: group.leftAlone,
                         notRemoved: group.notRemoved,
+                        unreadable: group.unreadable,
                       };
                     };
                     const innerHandler = reg.handler as (args: unknown) => Promise<RollbackSyncResult>;

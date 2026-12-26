@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   closeSync,
   constants as fsConstants,
@@ -39,6 +39,7 @@ import {
   resolveCapabilityManifest,
 } from './trust.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+import { finishSwaps, swapNames } from './bundle-swap.ts';
 import type { PinnedBundleSource } from './signed-catalog.ts';
 export {
   computeEd25519SpkiFingerprint,
@@ -986,8 +987,10 @@ export function installVerifiedBundle(params: {
   const bundlesRootDir = ensureConfinedRealDirectory(join(ecosystemRoot.abs, 'bundles'), 'bundles root', ecosystemRoot.real);
   const bundlesRoot = bundlesRootDir.abs;
   const installDir = join(bundlesRoot, `${m.kind}-${m.id}`);
-  const stageDir = join(bundlesRoot, `.staging-${m.kind}-${m.id}-${randomUUID().slice(0, 12)}`);
-  const backupDir = join(bundlesRoot, `.backup-${m.kind}-${m.id}-${randomUUID().slice(0, 12)}`);
+  finishSwaps(ecosystemRoot.abs);
+  const names = swapNames(`${m.kind}-${m.id}`);
+  const stageDir = join(bundlesRoot, names.stage);
+  const backupDir = join(bundlesRoot, names.before);
 
   let existingInstallLst: ReturnType<typeof lstatSync> | undefined;
   try {
@@ -1063,7 +1066,7 @@ export function installVerifiedBundle(params: {
     if (existingReceiptLst && (existingReceiptLst.isSymbolicLink() || !existingReceiptLst.isFile())) {
       throw new Error(`Refused to overwrite symlinked or non-regular bundle receipt: "${receiptPath}"`);
     }
-    const receiptTmp = `${receiptPath}.tmp.${process.pid}.${randomUUID()}`;
+    const receiptTmp = join(receiptsDir, names.receipt);
     writeFileSync(receiptTmp, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
 
     let postInstallLst: ReturnType<typeof lstatSync> | undefined;
@@ -1088,16 +1091,10 @@ export function installVerifiedBundle(params: {
       renameSync(receiptTmp, receiptPath);
     } catch (swapErr) {
       try {
-        if (existsSync(receiptTmp)) rmSync(receiptTmp, { force: true });
-      } catch { /* best-effort cleanup */ }
-      if (swappedInstallDir) {
-        try {
-          removeTreeSync(installDir);
-        } catch { /* best-effort rollback */ }
-      }
-      if (hadExisting && existsSync(backupDir) && !existsSync(installDir)) {
-        try { renameSync(backupDir, installDir); } catch { /* best-effort rollback */ }
-      }
+        if (swappedInstallDir) renameSync(installDir, stageDir);
+        if (hadExisting && existsSync(backupDir)) renameSync(backupDir, installDir);
+        rmSync(receiptTmp, { force: true });
+      } catch { /* `finishSwaps` does it */ }
       throw swapErr;
     }
     if (hadExisting && existsSync(backupDir)) {
@@ -1206,6 +1203,7 @@ export function uninstallBundle(
   if (escapesRoot(bundlesRoot, resolvedInstall)) {
     throw new Error(`Refused to remove bundle directory outside "${bundlesRoot}": "${match.installDir}"`);
   }
+  let removed: string | undefined;
   if (existsSync(bundlesRoot)) {
     const rootLst = lstatSync(bundlesRoot);
     if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) {
@@ -1227,9 +1225,31 @@ export function uninstallBundle(
       if (escapesRoot(bundlesRootReal, realInstall)) {
         throw new Error(`Refused to remove bundle directory outside "${bundlesRootReal}": "${match.installDir}"`);
       }
-      removeTreeSync(realInstall);
+      // Cut off before the receipt is gone, the plugin comes back, without its trust.
+      removed = join(bundlesRootReal, swapNames(`${match.kind}-${match.id}`).before);
+      renameSync(realInstall, removed);
     }
   }
+
+  // Revoke any matching trust-store record so re-installing the same bundle starts fresh at 'untrusted'.
+  const explicitTrustStore = opts?.trustStore ?? (opts?.trustStorePath ? new PluginTrustStore(opts.trustStorePath) : undefined);
+  if (explicitTrustStore) {
+    explicitTrustStore.revoke(match.id, match.kind);
+  } else {
+    const resolvedEco = resolve(ecosystemDir);
+    if (basename(resolvedEco) === 'ecosystem') {
+      const siblingTrustPath = join(dirname(resolvedEco), 'plugin-trust.json');
+      try {
+        const trustLst = lstatSync(siblingTrustPath);
+        if (!trustLst.isSymbolicLink() && trustLst.isFile()) {
+          new PluginTrustStore(siblingTrustPath).revoke(match.id, match.kind);
+        }
+      } catch {
+        // no conventional sibling plugin-trust.json present
+      }
+    }
+  }
+
   const receiptsRoot = resolve(ecosystemDir, 'installed');
   if (existsSync(receiptsRoot)) {
     const receiptsRootLst = lstatSync(receiptsRoot);
@@ -1264,25 +1284,7 @@ export function uninstallBundle(
       removeConfinedReceipt(canonicalName);
     }
   }
-
-  // Revoke any matching trust-store record so re-installing the same bundle starts fresh at 'untrusted'.
-  const explicitTrustStore = opts?.trustStore ?? (opts?.trustStorePath ? new PluginTrustStore(opts.trustStorePath) : undefined);
-  if (explicitTrustStore) {
-    explicitTrustStore.revoke(match.id, match.kind);
-  } else {
-    const resolvedEco = resolve(ecosystemDir);
-    if (basename(resolvedEco) === 'ecosystem') {
-      const siblingTrustPath = join(dirname(resolvedEco), 'plugin-trust.json');
-      try {
-        const trustLst = lstatSync(siblingTrustPath);
-        if (!trustLst.isSymbolicLink() && trustLst.isFile()) {
-          new PluginTrustStore(siblingTrustPath).revoke(match.id, match.kind);
-        }
-      } catch {
-        // no conventional sibling plugin-trust.json present
-      }
-    }
-  }
+  if (removed) removeTreeSync(removed);
   return true;
 }
 

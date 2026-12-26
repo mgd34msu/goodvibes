@@ -60,6 +60,8 @@ import {
   isTurnRunning,
   describeRunning,
   layoutTranscript,
+  noteAsked,
+  noteWindow,
   offeredNextMessage,
   sessionFolder,
   sessionFolderHere,
@@ -895,6 +897,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
         }
       : undefined,
   });
+  s.rowsOnScreen.drawn(frame.modalHitTargets ?? []);
 
   // Stamp `shownApprovalId` / `shownApprovalAt` ONLY when the entire approval bar is genuinely
   // visible and unobstructed (not covered by a modal, search bar, popup, or plugin prompt, and
@@ -918,4 +921,6 @@ export function renderTuiFrame(s: TuiSessionState): void {
     s.shownApprovalAt = Date.now();
     s.pendingApprovalScopeConfirm = null;
   }
+  noteWindow(s);
+  noteAsked(s);
 }

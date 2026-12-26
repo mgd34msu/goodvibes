@@ -19,7 +19,6 @@ import {
   isRootProcessStillSame,
   isSameProcessAlive,
   type PosixPsRunner,
-  readIsolatedPosixSessionIdForPid,
   readLinuxProcStat,
   signalProcessSubtree,
   signalTrackedProcesses,
@@ -149,8 +148,6 @@ interface ActivePty {
   drainPromise?: Promise<unknown> | undefined;
   /** Linux `/proc/<rootPid>/stat` starttime captured at spawn to prevent PID-reuse signaling. */
   rootStartTime?: string | undefined;
-  /** POSIX session token captured at spawn on macOS/BSD (`ps -o sess=`) for session orphan reaping. */
-  leaderSessionId?: string | undefined;
   /** True only when `proc.pid` is verified to own its own process group (`setsid` / `pgrp === pid`). */
   isProcessGroupLeader: boolean;
   /** Session orphans snapshotted as soon as `proc.exited` fires (before pipe drain completes). */
@@ -170,18 +167,15 @@ interface ExitedPtySnapshot {
 interface KillingPtyEntry {
   readonly promise: Promise<void>;
   readonly info: PtySessionInfo;
-  readonly ownerPrincipalId?: string | undefined;
-  readonly sessionId?: string | undefined;
 }
 
 const ALLOWED_SHELL_BASENAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'nu', 'pwsh']);
 const BUSYBOX_SH_ALIASES = new Set(['sh', 'ash']);
-const MAX_ACTIVE_PTY_SESSIONS = 16;
-const MAX_ACTIVE_PTY_PER_PRINCIPAL = 4;
-const MAX_ACTIVE_PTY_PER_SESSION = 4;
+/** The user can open as many terminals as the computer carries. */
+const MAX_OPEN_WITH_FEWER_RIGHTS = 4;
+const HAS_ENDED = 'This terminal has ended.';
 const MAX_EXITED_PTY_SNAPSHOTS = 32;
 const MAX_EMIT_CHUNK_CHARS = 16 * 1024;
-export const MAX_PTY_WRITE_BYTES = 64 * 1024;
 const DRAIN_AFTER_EXIT_TIMEOUT_MS = 2_000;
 const KILL_GRACE_MS = 1_500;
 const KILL_HARD_WAIT_MS = 3_000;
@@ -272,10 +266,10 @@ function buildSafePtyEnv(
 function validatePtyCwd(rawCwd: string): string {
   const trimmed = rawCwd.trim();
   if (!trimmed) {
-    throw new Error('PTY working directory cannot be empty.');
+    throw new Error('A terminal needs a folder to be opened in.');
   }
   const resolved = resolve(trimmed);
-  return assertSafeWorkspaceDir(resolved, 'PTY working directory');
+  return assertSafeWorkspaceDir(resolved, 'the folder of a terminal');
 }
 
 function normalizeDimension(
@@ -287,7 +281,7 @@ function normalizeDimension(
 ): number {
   if (value === undefined) return fallback;
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    throw new Error(`Invalid PTY ${label}: expected a finite positive number, received ${String(value)}`);
+    throw new Error(`A terminal can't have ${String(value)} ${label}.`);
   }
   return Math.max(min, Math.min(max, Math.floor(value)));
 }
@@ -317,19 +311,19 @@ function validateShell(rawShell?: string): string {
   };
   if (!candidate) return '/bin/sh';
   if (candidate.includes('\0')) {
-    return rejectOrFallback(`Invalid PTY shell path: "${candidate}"`);
+    return rejectOrFallback('The path of the shell is not valid.');
   }
   // Reject relative paths containing directory separators (e.g. `./sh`, `../bash`)
   if (candidate.includes('/') && !candidate.startsWith('/')) {
-    return rejectOrFallback(`Relative PTY shell path is not allowed: "${candidate}"`);
+    return rejectOrFallback(`Give the whole path of the shell, beginning with "/", instead of "${candidate}".`);
   }
   const base = basename(candidate);
   if (!ALLOWED_SHELL_BASENAMES.has(base)) {
-    return rejectOrFallback(`Unsupported PTY shell "${base}"; allowed shells: ${[...ALLOWED_SHELL_BASENAMES].join(', ')}`);
+    return rejectOrFallback(`A terminal can't be opened with "${base}", only with ${[...ALLOWED_SHELL_BASENAMES].join(', ')}.`);
   }
   const located = candidate.startsWith('/') ? candidate : Bun.which(candidate);
   if (!located || !existsSync(located)) {
-    return rejectOrFallback(`PTY shell not found: "${candidate}"`);
+    return rejectOrFallback(`There is no shell "${candidate}".`);
   }
   const normalizedLocated = resolve(located);
   let canonicalLocated: string;
@@ -339,14 +333,14 @@ function validateShell(rawShell?: string): string {
     canonicalLocated = join(realParent, basename(normalizedLocated));
     realShell = realpathSync(canonicalLocated);
   } catch {
-    return rejectOrFallback(`PTY shell could not be resolved: "${candidate}"`);
+    return rejectOrFallback(`There is no shell "${candidate}".`);
   }
   const realBase = basename(realShell);
   const etcShells = getEtcShells();
   const inTrustedDir = TRUSTED_SHELL_PREFIXES.some((p) => realShell.startsWith(p));
   const locatedInTrustedDir = TRUSTED_SHELL_PREFIXES.some((p) => canonicalLocated.startsWith(p));
   if (!inTrustedDir && !etcShells.has(canonicalLocated) && !etcShells.has(realShell)) {
-    return rejectOrFallback(`Refused untrusted PTY shell path: "${candidate}"`);
+    return rejectOrFallback(`The shell "${candidate}" is not in a folder of the system, nor listed in /etc/shells.`);
   }
   // Support BusyBox/Alpine where `/bin/sh` or `/bin/ash` is a symlink to `/bin/busybox`.
   // Preserve the canonicalized `canonicalLocated` (verified inside a trusted directory)
@@ -355,7 +349,7 @@ function validateShell(rawShell?: string): string {
     return canonicalLocated;
   }
   if (!ALLOWED_SHELL_BASENAMES.has(realBase) && !etcShells.has(realShell)) {
-    return rejectOrFallback(`Unsupported resolved PTY shell "${realBase}"`);
+    return rejectOrFallback(`A terminal can't be opened with "${realBase}", which "${candidate}" stands for.`);
   }
   return realShell;
 }
@@ -458,10 +452,8 @@ export class PtyManager {
     return true;
   }
 
-  private assertPtyAccess(info: PtySessionInfo, caller: PtyAccessContext | undefined, action: string): void {
-    if (!this.canAccessPty(info, caller)) {
-      throw new Error(`Forbidden: PTY session "${info.ptyId}" is not accessible for ${action}`);
-    }
+  private assertPtyAccess(info: PtySessionInfo, caller: PtyAccessContext | undefined): void {
+    if (!this.canAccessPty(info, caller)) throw new Error('You have no access to this terminal.');
   }
 
   private archiveExitedSession(ptyId: string, entry: ActivePty): void {
@@ -536,10 +528,6 @@ export class PtyManager {
     accessContext?: PtyAccessContext,
     program?: PtyProgram,
   ): { readonly info: PtySessionInfo; readonly ended: Promise<number> } {
-    const activeTotal = this.sessions.size + this.killing.size;
-    if (activeTotal >= MAX_ACTIVE_PTY_SESSIONS) {
-      throw new Error(`Maximum active PTY sessions (${MAX_ACTIVE_PTY_SESSIONS}) reached; close an existing terminal first.`);
-    }
     const caller = this.resolveCaller(accessContext);
     const requestedSessionId = input.sessionId?.trim() || undefined;
     const callerSessionId = caller?.sessionId?.trim() || undefined;
@@ -547,44 +535,22 @@ export class PtyManager {
     const isNonAdminCaller = caller !== undefined && caller.isAdmin !== true;
 
     if (isNonAdminCaller && !ownerPrincipalId) {
-      throw new Error('Forbidden: non-admin PTY creation requires an authenticated principal identity');
+      throw new Error('You have to sign in before you can open a terminal.');
     }
     if (callerSessionId !== undefined && requestedSessionId !== undefined && requestedSessionId !== callerSessionId) {
-      throw new Error(`Forbidden: cannot create PTY bound to another session "${requestedSessionId}"`);
+      throw new Error('You have access to another conversation than the one this terminal is for.');
     }
     if (isNonAdminCaller && callerSessionId === undefined && requestedSessionId !== undefined) {
-      throw new Error('Forbidden: non-admin callers without session binding cannot bind a PTY to an explicit sessionId');
+      throw new Error('You have no access to the conversation this terminal is for.');
     }
     const boundSessionId = callerSessionId ?? (isNonAdminCaller ? undefined : requestedSessionId);
 
-    // Enforce per-principal and per-session active caps (counting in-flight kills) so a single
-    // non-admin principal or session cannot exhaust global MAX_ACTIVE_PTY_SESSIONS.
-    if (isNonAdminCaller && ownerPrincipalId !== undefined) {
-      let principalCount = 0;
-      for (const s of this.sessions.values()) {
-        if (s.info.ownerPrincipalId === ownerPrincipalId) principalCount += 1;
-      }
-      for (const k of this.killing.values()) {
-        if (k.ownerPrincipalId === ownerPrincipalId) principalCount += 1;
-      }
-      if (principalCount >= MAX_ACTIVE_PTY_PER_PRINCIPAL) {
-        throw new Error(
-          `Maximum active PTY sessions per principal (${MAX_ACTIVE_PTY_PER_PRINCIPAL}) reached; close an existing terminal first.`,
-        );
-      }
-      if (boundSessionId !== undefined) {
-        let sessionCount = 0;
-        for (const s of this.sessions.values()) {
-          if (s.info.sessionId === boundSessionId) sessionCount += 1;
-        }
-        for (const k of this.killing.values()) {
-          if (k.sessionId === boundSessionId) sessionCount += 1;
-        }
-        if (sessionCount >= MAX_ACTIVE_PTY_PER_SESSION) {
-          throw new Error(
-            `Maximum active PTY sessions per session (${MAX_ACTIVE_PTY_PER_SESSION}) reached; close an existing terminal first.`,
-          );
-        }
+    if (isNonAdminCaller) {
+      const open = [...this.sessions.values(), ...this.killing.values()].map(({ info }) => info);
+      const own = open.filter((info) => info.ownerPrincipalId === ownerPrincipalId);
+      const inConversation = boundSessionId === undefined ? [] : open.filter((info) => info.sessionId === boundSessionId);
+      if (Math.max(own.length, inConversation.length) >= MAX_OPEN_WITH_FEWER_RIGHTS) {
+        throw new Error(`You can have ${MAX_OPEN_WITH_FEWER_RIGHTS} terminals open at once. Close one of them first.`);
       }
     }
 
@@ -592,25 +558,25 @@ export class PtyManager {
     const cwd = validatePtyCwd(input.cwd);
     const command = program ? program.argv : [validateShell(input.shell)];
     const shell = command[0] ?? '';
-    const cols = normalizeDimension(input.cols, 120, 20, 400, 'cols');
+    const cols = normalizeDimension(input.cols, 120, 20, 400, 'columns');
     const rows = normalizeDimension(input.rows, 32, 5, 200, 'rows');
 
     let boundWorkspaceRoot: string | undefined;
     if (input.workspaceRoot !== undefined && input.workspaceRoot.trim().length > 0) {
-      const safeWsRoot = assertSafeWorkspaceDir(input.workspaceRoot, 'PTY workspaceRoot');
+      const safeWsRoot = assertSafeWorkspaceDir(input.workspaceRoot, 'the project of a terminal');
       assertWithinWorkspace(safeWsRoot, cwd);
       boundWorkspaceRoot = safeWsRoot;
     }
     if (caller && caller.isAdmin !== true && caller.allowedWorkspaceRoots !== undefined) {
       const matchedRoot = findContainingWorkspaceRoot(cwd, caller.allowedWorkspaceRoots);
       if (matchedRoot === undefined) {
-        throw new Error(`Forbidden: PTY working directory "${cwd}" is outside allowed workspaces`);
+        throw new Error(`The folder "${cwd}" is outside the projects you have access to.`);
       }
       if (
         boundWorkspaceRoot !== undefined
         && findContainingWorkspaceRoot(boundWorkspaceRoot, caller.allowedWorkspaceRoots) === undefined
       ) {
-        throw new Error(`Forbidden: PTY workspaceRoot "${boundWorkspaceRoot}" is outside allowed workspaces`);
+        throw new Error(`The folder "${boundWorkspaceRoot}" is outside the projects you have access to.`);
       }
       boundWorkspaceRoot ??= matchedRoot;
     }
@@ -685,9 +651,6 @@ export class PtyManager {
       };
       const proc = startPipe();
       const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
-      const leaderSessionId = typeof proc.pid === 'number' && proc.pid > 1
-        ? readIsolatedPosixSessionIdForPid(proc.pid, runPosixPsSync)
-        : undefined;
       const isProcessGroupLeader =
         typeof proc.pid === 'number'
         && proc.pid > 1
@@ -714,7 +677,6 @@ export class PtyManager {
         totalChars: 0,
         cancelReaders,
         ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
-        ...(leaderSessionId !== undefined ? { leaderSessionId } : {}),
         isProcessGroupLeader,
         exited: false,
         killed: false,
@@ -801,9 +763,6 @@ export class PtyManager {
         } else {
           isNativePty = true;
           const rootStat = typeof proc.pid === 'number' && proc.pid > 1 ? readLinuxProcStat(proc.pid) : undefined;
-          const leaderSessionId = typeof proc.pid === 'number' && proc.pid > 1
-            ? readIsolatedPosixSessionIdForPid(proc.pid, runPosixPsSync)
-            : undefined;
           entry = {
             info: {
               ptyId,
@@ -823,7 +782,6 @@ export class PtyManager {
             buffer: '',
             totalChars: 0,
             ...(rootStat?.startTime !== undefined ? { rootStartTime: rootStat.startTime } : {}),
-            ...(leaderSessionId !== undefined ? { leaderSessionId } : {}),
             isProcessGroupLeader: true,
             exited: false,
             killed: false,
@@ -872,7 +830,7 @@ export class PtyManager {
         && typeof rootPid === 'number'
         && rootPid > 1
       ) {
-        const earlyOrphans = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId);
+        const earlyOrphans = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime);
         if (earlyOrphans.length > 0) {
           entry.exitOrphans = earlyOrphans;
         }
@@ -917,7 +875,7 @@ export class PtyManager {
             && typeof rootPid === 'number'
             && rootPid > 1
           ) {
-            for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+            for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
               if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
             }
           }
@@ -947,7 +905,7 @@ export class PtyManager {
                 && typeof rootPid === 'number'
                 && rootPid > 1
               ) {
-                for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+                for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
                   if (!orphanMap.has(item.pid)) orphanMap.set(item.pid, item);
                 }
               }
@@ -988,27 +946,21 @@ export class PtyManager {
     const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId)?.info ?? this.exitedSessions.get(ptyId)?.info;
     if (!entry) return undefined;
-    this.assertPtyAccess(entry, caller, 'inspect');
+    this.assertPtyAccess(entry, caller);
     return entry;
   }
 
   write(ptyId: string, data: string, accessContext?: PtyAccessContext): void {
     const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId);
-    if (!entry) throw new Error(`PTY session not active: ${ptyId}`);
-    this.assertPtyAccess(entry.info, caller, 'write');
-    if (!entry.info.running || entry.exited || entry.killed) {
-      throw new Error(`PTY session not active: ${ptyId}`);
-    }
-    const byteLen = Buffer.byteLength(data, 'utf8');
-    if (byteLen > MAX_PTY_WRITE_BYTES) {
-      throw new Error(`PTY write payload exceeds maximum size (${byteLen} > ${MAX_PTY_WRITE_BYTES} bytes)`);
-    }
+    if (!entry) throw new Error(HAS_ENDED);
+    this.assertPtyAccess(entry.info, caller);
+    if (!entry.info.running || entry.exited || entry.killed) throw new Error(HAS_ENDED);
     if (entry.terminal) {
       try {
         entry.terminal.write(data);
       } catch (err) {
-        throw new Error(`PTY session write failed (${ptyId}): ${err instanceof Error ? err.message : String(err)}`);
+        throw new Error(`The terminal did not take that: ${err instanceof Error ? err.message : String(err)}`);
       }
     } else if (entry.stdinPipe) {
       try {
@@ -1017,19 +969,19 @@ export class PtyManager {
           void Promise.resolve(res).catch(() => {});
         }
       } catch (err) {
-        throw new Error(`PTY session write failed (${ptyId}): ${err instanceof Error ? err.message : String(err)}`);
+        throw new Error(`The terminal did not take that: ${err instanceof Error ? err.message : String(err)}`);
       }
     } else {
-      throw new Error(`PTY session has no writable input stream: ${ptyId}`);
+      throw new Error(HAS_ENDED);
     }
   }
 
   resize(ptyId: string, cols: number, rows: number, accessContext?: PtyAccessContext): PtySessionInfo {
     const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId);
-    if (!entry) throw new Error(`Unknown PTY session: ${ptyId}`);
-    this.assertPtyAccess(entry.info, caller, 'resize');
-    const safeCols = normalizeDimension(cols, entry.info.cols, 20, 400, 'cols');
+    if (!entry) throw new Error(HAS_ENDED);
+    this.assertPtyAccess(entry.info, caller);
+    const safeCols = normalizeDimension(cols, entry.info.cols, 20, 400, 'columns');
     const safeRows = normalizeDimension(rows, entry.info.rows, 5, 200, 'rows');
     if (entry.terminal && entry.info.running && !entry.exited && !entry.killed) {
       try { entry.terminal.resize(safeCols, safeRows); } catch { /* exited */ }
@@ -1042,7 +994,7 @@ export class PtyManager {
     const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId) ?? this.exitedSessions.get(ptyId);
     if (entry) {
-      this.assertPtyAccess(entry.info, caller, 'readBuffer');
+      this.assertPtyAccess(entry.info, caller);
     }
     return sanitizeTerminalOutput(entry?.buffer ?? '');
   }
@@ -1054,7 +1006,7 @@ export class PtyManager {
     const caller = this.resolveCaller(accessContext);
     const entry = this.sessions.get(ptyId) ?? this.exitedSessions.get(ptyId);
     if (entry) {
-      this.assertPtyAccess(entry.info, caller, 'readBuffer');
+      this.assertPtyAccess(entry.info, caller);
     }
     const raw = entry?.buffer ?? '';
     return {
@@ -1076,13 +1028,8 @@ export class PtyManager {
     const activeEntry = this.sessions.get(ptyId);
     const inflightKill = this.killing.get(ptyId);
     const exitedEntry = this.exitedSessions.get(ptyId);
-    if (activeEntry) {
-      this.assertPtyAccess(activeEntry.info, caller, 'kill');
-    } else if (inflightKill) {
-      this.assertPtyAccess(inflightKill.info, caller, 'kill');
-    } else if (exitedEntry) {
-      this.assertPtyAccess(exitedEntry.info, caller, 'kill');
-    }
+    const known = activeEntry ?? inflightKill ?? exitedEntry;
+    if (known) this.assertPtyAccess(known.info, caller);
 
     if (inflightKill) {
       await inflightKill.promise;
@@ -1121,18 +1068,12 @@ export class PtyManager {
         }
       }
       if (rootAliveBefore && typeof rootPid === 'number' && rootPid > 1) {
-        if (entry.leaderSessionId === undefined) {
-          const liveLeaderSess = readIsolatedPosixSessionIdForPid(rootPid, runPosixPsSync);
-          if (liveLeaderSess !== undefined) {
-            entry.leaderSessionId = liveLeaderSess;
-          }
-        }
         for (const item of snapshotProcessSubtree(rootPid, runPosixPsSync, entry.rootStartTime)) {
           trackedMap.set(item.pid, item);
         }
       }
       if (!rootPidRecycledBefore && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
-        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
           if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
         }
       }
@@ -1165,7 +1106,7 @@ export class PtyManager {
         }
       }
       if (!rootPidRecycledAfter && entry.isProcessGroupLeader && typeof rootPid === 'number' && rootPid > 1) {
-        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)) {
+        for (const item of collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)) {
           if (!trackedMap.has(item.pid)) trackedMap.set(item.pid, item);
         }
       }
@@ -1205,7 +1146,7 @@ export class PtyManager {
           && typeof rootPid === 'number'
           && rootPid > 1
         ) {
-          const stragglers = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime, entry.leaderSessionId)
+          const stragglers = collectSessionOrphans(rootPid, runPosixPsSync, entry.rootStartTime)
             .filter((p) => isSameProcessAlive(p));
           if (stragglers.length > 0) {
             signalTrackedProcesses(stragglers, 'SIGKILL');
@@ -1224,8 +1165,6 @@ export class PtyManager {
     this.killing.set(ptyId, {
       promise: killPromise,
       info: entry.info,
-      ...(entry.info.ownerPrincipalId !== undefined ? { ownerPrincipalId: entry.info.ownerPrincipalId } : {}),
-      ...(entry.info.sessionId !== undefined ? { sessionId: entry.info.sessionId } : {}),
     });
     try {
       await killPromise;

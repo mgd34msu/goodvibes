@@ -1,7 +1,8 @@
 /* Files are written under another name until they are whole. Who is ended by force meanwhile, or has no power any more, leaves that one behind. */
 import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { processStartedAt } from './process-start.ts';
 
 /** What a file is called until it is whole. Not with all of a long name, which may already be as long as a name can be. */
 export const unfinishedName = (name: string): string => `${name.slice(0, 60)}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
@@ -28,8 +29,20 @@ function isGone(pid: number): boolean {
   }
 }
 
-/** Whether it can't be one that this process is writing: with the same number, another one had that before. */
-export const isFromBefore = (st: { readonly mtimeMs: number }): boolean => st.mtimeMs < performance.timeOrigin;
+/**
+ * Whether the process with this number can be the one that made this file or folder. Once the computer was started again, the
+ * numbers belong to others, and those began after the last change. The time of that also changes with the name.
+ */
+export function isMakerRunning(pid: number, path: string): boolean {
+  const startedAt = processStartedAt(pid);
+  return startedAt === undefined ? !isGone(pid) : startedAt <= lstatSync(path).ctimeMs;
+}
+
+/** Whether nobody goes on with what has this unfinished name. Not for what this process may be in the middle of. */
+export function isLeftBehind(path: string): boolean {
+  const pid = writerInOwnFolder(basename(path));
+  return pid !== undefined && (pid === process.pid || !isMakerRunning(pid, path));
+}
 
 /** Deletes what is left in a folder of files that nobody is writing any more. */
 export function removeUnfinishedFiles(folder: string, whose: 'own' | 'project' = 'own'): void {
@@ -39,7 +52,7 @@ export function removeUnfinishedFiles(folder: string, whose: 'own' | 'project' =
     if (!pid) continue;
     const path = join(folder, name);
     try {
-      if (pid === process.pid ? isFromBefore(lstatSync(path)) : isGone(pid)) unlinkSync(path);
+      if (!isMakerRunning(pid, path)) unlinkSync(path);
     } catch {
       // The next start tries again.
     }

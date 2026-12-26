@@ -23,6 +23,7 @@ import {
   type ModelOption,
 } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict, readBoundedTextStrict } from '@goodvibes/sandbox';
+import { markOf } from './own-messages.ts';
 
 export type OpenCodeControlFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -571,16 +572,22 @@ export function openCodeFiles(attachments: readonly AttachmentRecord[] | undefin
   return [...images, ...documents];
 }
 
-/** A message for OpenCode 1: the text first, then its files. */
+/** A message for OpenCode 1: the text first, then its files. `sessionId` is GoodVibes' own. */
 export function openCodeParts(
   message: string,
   attachments: readonly AttachmentRecord[] | undefined,
+  sessionId: string,
 ): ReadonlyArray<Readonly<Record<string, unknown>>> {
-  return [{ type: 'text', text: message }, ...openCodeFiles(attachments).map((file) => ({ type: 'file', ...file }))];
+  return [
+    { type: 'text', text: message, metadata: markOf(sessionId) },
+    ...openCodeFiles(attachments).map((file) => ({ type: 'file', ...file })),
+  ];
 }
 
 /** Adds a message to the running turn of OpenCode 1, which reads it before its next step. */
 export async function steerOpenCodeSessionHttp(server: OpenCodeServer, input: {
+  /** GoodVibes' own. */
+  readonly sessionId: string;
   readonly encodedRemoteSessionId: string;
   readonly prompt: string;
   readonly attachments?: readonly AttachmentRecord[] | undefined;
@@ -590,7 +597,7 @@ export async function steerOpenCodeSessionHttp(server: OpenCodeServer, input: {
   const message = input.prompt.trim();
   if (!message) throw new Error('Write something before you send it.');
   const response = await requestOpenCode(server, 'POST', `/session/${input.encodedRemoteSessionId}/prompt_async`, {
-    body: { ...input.turn, parts: openCodeParts(message, input.attachments) },
+    body: { ...input.turn, parts: openCodeParts(message, input.attachments, input.sessionId) },
   });
   if (response.ok) return discardBody(response);
   if (response.status === 404 || response.status === 405 || response.status === 501) {

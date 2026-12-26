@@ -67,6 +67,7 @@ import {
   type QuestionStep,
 } from '../plugin-ui-events.ts';
 import { isReachedOverSsh, type LineTerminal } from '../program-login.ts';
+import { MAX_HISTORY_ENTRIES, promptsToPick, textOfPrompt, TypedHistory, type EarlierPrompt } from '../prompt-history.ts';
 import { readHiddenSecretFromTty } from '../subcommands.ts';
 import {
   effortItems,
@@ -90,6 +91,7 @@ import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/an
 import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts';
 import { describeChangesError, listChangedFiles } from '../tui/git-changes.ts';
 import { emitToolResultImages, type InlineImagePayload } from '../tui/inline-images.ts';
+import { JUST_SHOWN_MS, OnePress, PRESS_AGAIN_MS } from '../tui/one-press.ts';
 import { runInteractivePicker, type PickerItem } from '../tui/palette.ts';
 import {
   renderAgentCockpitPane,
@@ -108,7 +110,7 @@ import {
   isLightTuiTheme,
   type TuiThemePalette,
 } from '../tui/themes.ts';
-import { expandAtFileMentions, MAX_HISTORY_ENTRIES, TypedHistory } from '../tui-helpers.ts';
+import { expandAtFileMentions } from '../tui-helpers.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
@@ -176,7 +178,7 @@ export interface InlineReplSessionInput {
   readonly undoStack: string[];
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
-  readonly persistedHistory: readonly string[];
+  readonly persistedHistory: readonly EarlierPrompt[];
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
   /** Said once under the status line. */
@@ -645,7 +647,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     };
     let isEnded = (): void => {};
     const untilClosed = new Promise<void>((resolve) => { isEnded = resolve; });
-    const queuedAccessibleLines: string[] = [];
+    const queuedAccessibleLines: Array<{ readonly line: string; readonly askedThen?: string | null | undefined }> = [];
     let processingAccessibleLine = false;
 
     const completer = createInlineLineCompleter({
@@ -667,12 +669,27 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const rl = createInterface({
       input: options.stdin ?? process.stdin,
       ...(inlineAccessible ? { terminal: false } : { output: process.stdout, prompt: 'gv> ', completer }),
-      history: [...persistedHistory],
       historySize: MAX_HISTORY_ENTRIES,
     });
     // Closing it on a terminal that is gone fails while it resets the keyboard, and it closes only when that is heard.
     rl.on('error', () => {});
+    /** The question that a typed line answers now, since when it can be read, and whether something else was being written when it came up. */
+    let asked: { readonly id: string; at: number; wasWriting: boolean } | undefined;
+    /** To be called when a question may have come up or gone. */
+    const noteAsked = (): void => {
+      const card = openQuestionCard();
+      const id = pendingPluginPrompts[0]?.promptId ?? (card && `${card.id}:${questionProgress.get(card.id)?.length ?? 0}`);
+      if (id !== asked?.id) asked = id === undefined ? undefined : { id, at: Infinity, wasWriting: Boolean(rl.line) };
+      if (!asked) return;
+      if (modalActive) asked.at = Infinity;
+      else if (asked.at === Infinity) asked.at = Date.now();
+    };
+    const questionNow = (): string | null => {
+      noteAsked();
+      return asked?.id ?? null;
+    };
     const safePrompt = (): void => {
+      noteAsked();
       if (rlClosed || modalActive || ((runningCommand || shellCommand) && !lineAsked)) return;
       if (inlineAccessible) {
         writeInline('gv> ');
@@ -693,7 +710,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         writeEcho(isHidden ? `${prompt}${text.slice(prompt.length).replace(/[^\r\n]/g, '•')}` : text);
       };
       if (isTyped && !inlineAccessible) {
-        pastes = new PastesInLine(rl, process.stdin, typedAhead.length, (text) => { process.stdout.write(text); });
+        pastes = new PastesInLine(rl, process.stdin, typedAhead.length, (text) => { process.stdout.write(text); }, persistedHistory);
         onPrinted = () => {
           if (isShellPromptShown) process.stdout.write(`${rl.prevRows ? `\x1b[${rl.prevRows}A` : ''}\r\x1b[J`);
           isShellPromptShown = false;
@@ -718,7 +735,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
     const readAccessibleLine = (): Promise<string | null> => {
       if (queuedAccessibleLines.length > 0) {
-        return Promise.resolve(queuedAccessibleLines.shift()!);
+        return Promise.resolve(queuedAccessibleLines.shift()!.line);
       }
       if (rlClosed) {
         return Promise.resolve(null);
@@ -745,6 +762,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const runWithModalPaused = async <T>(fn: () => Promise<T>): Promise<T> => {
       if (modalActive) return fn();
       modalActive = true;
+      noteAsked();
       if (inlineAccessible) {
         try {
           return await fn();
@@ -895,7 +913,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (next) showSecretRequest(next);
     };
 
-    const liveHistory: string[] = [...persistedHistory];
+    const liveHistory = [...persistedHistory];
     const typedHistory = new TypedHistory(liveHistory, dataDir, slashMap);
 
     const activeSession = (): SessionRecord => activeClient.getState().sessions.find((s) => s.id === state.activeSessionId) ?? session;
@@ -1586,16 +1604,17 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     const openHistorySearchModal = async (): Promise<void> => {
       const pickedAction = await runWithModalPaused<{ kind: 'prefill' | 'execLine'; line: string } | null>(async () => {
         writeInline('\n');
+        const prompts = [...liveHistory];
         const picked = await invokePicker({
           title: 'Reverse History Search (Ctrl+R)',
-          items: liveHistory.slice(0, 100).map((h, i) => ({ id: String(i), label: h, category: 'History' })),
+          ...promptsToPick(prompts),
           placeholder: 'Search previous prompts & commands...',
           theme: getEffectiveTheme(),
           out: writeInline,
           accessible: inlineAccessible,
         });
         if (!picked) return null;
-        const cleanLine = stripAllAnsi(liveHistory[Number(picked.id)] ?? '');
+        const cleanLine = stripAllAnsi(textOfPrompt(prompts[Number(picked.id)] ?? ''));
         if (inlineAccessible) {
           writeInline(`Selected history: ${withoutMiddle(cleanLine, 2_000, 'not shown')}\nRun this line? (y/N): `);
           const confirm = await readAccessibleLine();
@@ -1622,9 +1641,49 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     let pendingInlineScopeConfirm: {
       readonly approvalId: string;
       readonly scope: 'session' | 'workspace' | 'always';
-      readonly armedAt: number;
       readonly expiresAt: number;
     } | null = null;
+    const onePress = new OnePress();
+    /** Shift+Tab: the next level of autonomy. */
+    const cycleAutonomy = (): void => {
+      const curIdx = AUTONOMY_LEVELS.indexOf(getInlineAutonomyLevel());
+      const nextLevel = AUTONOMY_LEVELS[(curIdx + 1) % AUTONOMY_LEVELS.length]!;
+      if (nextLevel === 'yolo' && Date.now() > pendingYoloConfirmUntil) {
+        pendingYoloConfirmUntil = Date.now() + 5_000;
+        onePress.spend(PRESS_AGAIN_MS);
+        writeInline('\n[Warning] Entering YOLO! autonomy skips confirmations. Press Shift+Tab again within 5s to confirm.\n');
+        safePrompt();
+        return;
+      }
+      pendingYoloConfirmUntil = 0;
+      const prevAutonomy = state.activeAutonomyLevel;
+      const prevMode = state.activeModeOverride;
+      void activeClient.call<{ level?: AutonomyLevel; permissionMode?: PermissionMode } | null>('autonomy.set', { level: nextLevel })
+        .then(async (res) => {
+          const appliedLevel = res?.level ?? nextLevel;
+          const appliedMode = res?.permissionMode ?? autonomyLevelToPermissionMode(appliedLevel);
+          if (state.activeModeOverride !== undefined) {
+            await activeClient.call('session.setOverrides', {
+              sessionId: state.activeSessionId,
+              permissionMode: appliedMode,
+              autonomyLevel: appliedLevel,
+            });
+            state.activeModeOverride = appliedMode;
+          }
+          state.activeAutonomyLevel = appliedLevel;
+          const clampedNote = appliedLevel !== nextLevel ? ` (clamped by policy from ${nextLevel})` : '';
+          writeInline(`\n[Autonomy cycled to ${appliedLevel} (${appliedMode})${clampedNote}]\n`);
+        })
+        .catch((err) => {
+          state.activeAutonomyLevel = prevAutonomy;
+          state.activeModeOverride = prevMode;
+          writeInlineErr(`\nAutonomy switch error: ${err instanceof Error ? err.message : String(err)}\n`);
+        })
+        .finally(() => {
+          printStatus();
+          safePrompt();
+        });
+    };
     // Live keypress shortcuts on interactive TTY (case-sensitive grace-windowed y/a/w/n approval, Shift+Tab w/ 2-step yolo confirm, Ctrl+K/Ctrl+P palette, Ctrl+R history, Ctrl+O/F2 fleet)
     const onKeypress = (ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean; meta?: boolean }): void => {
       if (rlClosed || modalActive || lineAsked || pastes?.isComing || !key) return;
@@ -1641,22 +1700,25 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         approvalShownAtById.set(pendingApproval.id, now);
       }
       const exactCh = ch || '';
-      const shownAt = pendingApproval ? (approvalShownAtById.get(pendingApproval.id) ?? 0) : 0;
-      const graceElapsed = shownAt > 0 && now - shownAt >= 600;
-      if (
-        pendingApproval
-        && graceElapsed
-        && pasteRes.dispatch
-        && pendingPluginPrompts.length === 0
-        && !key.ctrl
-        && !key.meta
-        // A capital A is an answer only where the card offers always; otherwise it is text.
-        && (!key.shift || exactCh === 'A')
-        && (rl.line === '' || rl.line === exactCh)
-        && !pendingApproval.questions?.length
-        && (exactCh === 'y' || exactCh === 'a' || exactCh === 'w' || exactCh === 'n'
-          || (exactCh === 'A' && approvalChoices(pendingApproval).includes('always')))
-      ) {
+      if (asked && rl.line === '') asked.wasWriting = false;
+      /** Several of them can have come at once from a key that is held down. */
+      const isOnlyThisLetter = (): boolean => rl.line === exactCh.repeat(rl.line.length);
+      const isLetterAlone = /^[yawAn]$/.test(exactCh) && !key.ctrl && !key.meta && (!key.shift || exactCh === 'A')
+        && (rl.line.length < 2 || onePress.isSpent(exactCh)) && isOnlyThisLetter();
+      /** Whether the letter answers the approval that waits. */
+      const answer = (isLater = false): boolean => {
+        const shownAt = pendingApproval ? (approvalShownAtById.get(pendingApproval.id) ?? 0) : 0;
+        if (
+          !pendingApproval
+          || (rl.line !== '' && rl.line !== exactCh)
+          || shownAt === 0
+          || Date.now() - shownAt < JUST_SHOWN_MS
+          || !pasteRes.dispatch
+          || pendingPluginPrompts.length > 0
+          || pendingApproval.questions?.length
+          // A capital A is an answer only where the card offers always; otherwise it is text.
+          || (exactCh === 'A' && !approvalChoices(pendingApproval).includes('always'))
+        ) return false;
         // Defer resolution to a microtask so synchronous multi-character paste chunks starting with
         // `y`/`a`/`w`/`A`/`n` advance `inlineKeypressSeq` / `rl.line` / `inlineKeyPasteGuard` and cancel it.
         const candidateApproval = pendingApproval;
@@ -1664,7 +1726,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           if (
             rlClosed
             || modalActive
-            || inlineKeypressSeq !== myKeypressSeq
+            || (!isLater && inlineKeypressSeq !== myKeypressSeq)
             || inlineKeyPasteGuard.suspended
             || (rl.line !== '' && rl.line !== exactCh)
             || resolvingApprovalIds.has(candidateApproval.id)
@@ -1693,19 +1755,16 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               pendingInlineScopeConfirm = {
                 approvalId: candidateApproval.id,
                 scope: targetScope,
-                armedAt: confirmNow,
                 expiresAt: confirmNow + 5_000,
               };
+              onePress.spend(PRESS_AGAIN_MS);
               rl.write(null, { ctrl: true, name: 'u' });
               writeInline(`\nPress "${exactCh}" again within 5s to confirm ${lasting} approval for "${sanitizeDisplayText(candidateApproval.toolName)}" (n to deny).\n`);
               safePrompt();
               return;
             }
-            if (confirmNow - curConfirm.armedAt < 250) {
-              rl.write(null, { ctrl: true, name: 'u' });
-              return;
-            }
           }
+          const spendAgain = onePress.spend();
           pendingInlineScopeConfirm = null;
           resolvingApprovalIds.add(candidateApproval.id);
           rl.write(null, { ctrl: true, name: 'u' });
@@ -1720,11 +1779,31 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             writeInlineErr(`\nApproval error: ${err instanceof Error ? err.message : String(err)}\n`);
             safePrompt();
           }).finally(() => {
+            spendAgain();
             resolvingApprovalIds.delete(candidateApproval.id);
             approvalShownAtById.delete(candidateApproval.id);
           });
         });
-        return;
+        return true;
+      };
+      const pressed = key.shift && key.name === 'tab' ? 'shift+tab' : exactCh || key.name || '';
+      if (isLetterAlone) {
+        const later = (): void => {
+          if (answer(true)) return;
+          // It was the first letter of a text.
+          rl.write(null, { ctrl: true, name: 'a' });
+          rl.write(exactCh);
+          rl.write(null, { ctrl: true, name: 'e' });
+        };
+        if (!onePress.admits(pressed, later)) {
+          queueMicrotask(() => {
+            if (rl.line !== '' && isOnlyThisLetter()) rl.write(null, { ctrl: true, name: 'u' });
+          });
+          return;
+        }
+        if (answer()) return;
+      } else if (pressed !== 'shift+tab') {
+        onePress.begin(pressed);
       }
       if (pendingInlineScopeConfirm) {
         pendingInlineScopeConfirm = null;
@@ -1744,49 +1823,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return;
       }
       if (key.name === 'tab' && key.shift) {
-        const curLevel = getInlineAutonomyLevel();
-        const curIdx = AUTONOMY_LEVELS.indexOf(curLevel);
-        const nextIdx = (curIdx + 1) % AUTONOMY_LEVELS.length;
-        const nextLevel = AUTONOMY_LEVELS[nextIdx]!;
-        if (nextLevel === 'yolo' && Date.now() > pendingYoloConfirmUntil) {
-          pendingYoloConfirmUntil = Date.now() + 5_000;
-          writeInline('\n[Warning] Entering YOLO! autonomy skips confirmations. Press Shift+Tab again within 5s to confirm.\n');
-          safePrompt();
-          return;
-        }
-        pendingYoloConfirmUntil = 0;
-        const prevAutonomy = state.activeAutonomyLevel;
-        const prevMode = state.activeModeOverride;
-        const applyAutonomy = activeClient
-          .call<{ level?: AutonomyLevel; permissionMode?: PermissionMode } | null>('autonomy.set', { level: nextLevel })
-          .then(async (res) => {
-            const appliedLevel = res?.level ?? nextLevel;
-            const appliedMode = res?.permissionMode ?? autonomyLevelToPermissionMode(appliedLevel);
-            if (state.activeModeOverride !== undefined) {
-              await activeClient.call('session.setOverrides', {
-                sessionId: state.activeSessionId,
-                permissionMode: appliedMode,
-                autonomyLevel: appliedLevel,
-              });
-              state.activeModeOverride = appliedMode;
-            }
-            state.activeAutonomyLevel = appliedLevel;
-            return { appliedLevel, appliedMode };
-          });
-        void applyAutonomy
-          .then(({ appliedLevel, appliedMode }) => {
-            const clampedNote = appliedLevel !== nextLevel ? ` (clamped by policy from ${nextLevel})` : '';
-            writeInline(`\n[Autonomy cycled to ${appliedLevel} (${appliedMode})${clampedNote}]\n`);
-            printStatus();
-            safePrompt();
-          })
-          .catch((err) => {
-            state.activeAutonomyLevel = prevAutonomy;
-            state.activeModeOverride = prevMode;
-            writeInlineErr(`\nAutonomy switch error: ${err instanceof Error ? err.message : String(err)}\n`);
-            printStatus();
-            safePrompt();
-          });
+        if (onePress.admits('shift+tab', cycleAutonomy)) cycleAutonomy();
       } else if ((key.ctrl && key.name === 'o') || key.name === 'f2') {
         state.agentPaneOpen = !state.agentPaneOpen;
         void activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {})
@@ -1857,8 +1894,24 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     process.on('SIGTERM', onSigterm);
     process.on('SIGHUP', onSighup);
 
-    const processTuiLine = async (line: string): Promise<void> => {
-      if (pendingPluginPrompts.length > 0) {
+    /** The line was not meant for the question that has come up. It goes back to where it was typed. */
+    const askAgain = (line: string): void => {
+      if (asked) asked.wasWriting = false;
+      onePress.spend(PRESS_AGAIN_MS);
+      const isLost = inlineAccessible && line.trim() !== '';
+      writeInline(`A question has just come up${isLost ? ', so this was not sent' : '. Press Enter again to answer it'}.\n`);
+      safePrompt();
+      if (!inlineAccessible && line) putInLine(line);
+    };
+    /** `askedThen` is the question that was open when the line was entered. A line that was entered before any was is a message. */
+    const processTuiLine = async (line: string, askedThen = questionNow()): Promise<void> => {
+      const question = questionNow();
+      if (askedThen && question && question !== askedThen) {
+        askAgain(line);
+        return;
+      }
+      const isMessage = !askedThen;
+      if (!isMessage && pendingPluginPrompts.length > 0) {
         const activePrompt = pendingPluginPrompts[0]!;
         const parsedAnswer = parsePluginPromptAnswer(activePrompt, line);
         if (parsedAnswer.invalidReason) {
@@ -1882,7 +1935,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         safePrompt();
         return;
       }
-      const card = openQuestionCard();
+      const card = isMessage ? undefined : openQuestionCard();
       if (card) {
         const step = await answerQuestion(card, line);
         if (!step) {
@@ -1955,7 +2008,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       processingAccessibleLine = true;
       lineChain = lineChain
-        .then(() => processTuiLine(next))
+        .then(() => processTuiLine(next.line, next.askedThen))
         .catch((err) => {
           writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
         })
@@ -2001,20 +2054,26 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           resolve(line);
           return;
         }
-        if (isTakenBesideCommand(line)) return;
-        // Readline tells nothing of its history where the terminal edits the lines itself.
-        if (isLineShown && !secretAsked()) typedHistory.add(line);
-        queuedAccessibleLines.push(line);
-        drainAccessibleLines();
-        return;
-      }
-      if (lineAsked) {
+      } else if (lineAsked) {
         lineAsked.take(line);
         return;
       }
+      // What comes from a file is written for the questions to come.
+      const askedThen = isTyped ? questionNow() : undefined;
+      if (isTyped && asked && (asked.wasWriting || (line.trim() === '' && Date.now() - asked.at < JUST_SHOWN_MS))) {
+        askAgain(line);
+        return;
+      }
       if (isTakenBesideCommand(line)) return;
+      if (inlineAccessible) {
+        // Readline tells nothing of its history where the terminal edits the lines itself.
+        if (isLineShown && !secretAsked()) typedHistory.add(line);
+        queuedAccessibleLines.push({ line, askedThen });
+        drainAccessibleLines();
+        return;
+      }
       lineChain = lineChain
-        .then(() => processTuiLine(line))
+        .then(() => processTuiLine(line, askedThen))
         .catch((err) => {
           writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
           safePrompt();

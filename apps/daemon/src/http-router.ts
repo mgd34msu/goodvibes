@@ -15,7 +15,6 @@ import {
   type WsData,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { MAX_HANDOFF_V2_BYTES } from './handoff-v2.ts';
 import { createAuthRouteHandlers } from './http/auth-routes.ts';
 import { createBackupRouteHandlers } from './http/backup-routes.ts';
 import {
@@ -26,7 +25,7 @@ import {
   LOCAL_BOOTSTRAP_META_NAME,
   type HttpRequestContext,
 } from './http/loopback-uid.ts';
-import { createPreviewRouteHandlers } from './http/preview-proxy.ts';
+import { createPreviewRouteHandlers, PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
 import { createRpcSseWsHandlers } from './http/rpc-sse-ws.ts';
 import {
   createHttpRequestHelpers,
@@ -617,7 +616,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     if (url.pathname === '/api/preview/tunnel' && req.method === 'GET') {
       return previewRoutes.handlePreviewTunnelUpgrade(req, httpCtx, helpers);
     }
-    if (url.pathname === '/api/preview/http' && req.method === 'GET') {
+    if (url.pathname === PREVIEW_HTTP_PATH && req.method === 'GET') {
       return previewRoutes.handlePreviewHttpProxy(req, httpCtx, helpers);
     }
     if (url.pathname.startsWith('/api/plugins/panel-html/')) {
@@ -668,9 +667,8 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
     Bun.serve<WsData>({
       hostname: host,
       port: requestedPort,
-      // Allow up to MAX_HANDOFF_V2_BYTES (64 MiB) for `/api/handoff/upload`; all other routes
-      // enforce strict bounded stream reads at MAX_RPC_BODY_BYTES (2 MiB) or 16 KiB.
-      maxRequestBodySize: MAX_HANDOFF_V2_BYTES,
+      // Every route reads its body itself, piece by piece, and says why when it is too much (`http/shared.ts`).
+      maxRequestBodySize: Number.MAX_SAFE_INTEGER,
       idleTimeout: IDLE_SECONDS,
       async fetch(req, srv) {
         const reqIp = srv.requestIP(req);
@@ -688,8 +686,9 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           }),
         });
         // The limit stays with the connection, which may be kept for further requests. A backup goes as fast as the other
-        // side can write it to its disk.
-        const mayBeSilent = response?.headers.get('content-type')?.startsWith('text/event-stream') || response?.headers.has(BACKUP_BYTES_HEADER);
+        // side can write it to its disk, a page of a dev server as fast as that one makes it.
+        const mayBeSilent = response?.headers.get('content-type')?.startsWith('text/event-stream') || response?.headers.has(BACKUP_BYTES_HEADER)
+          || req.url.includes(PREVIEW_HTTP_PATH);
         if (response) srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
         return response;
       },

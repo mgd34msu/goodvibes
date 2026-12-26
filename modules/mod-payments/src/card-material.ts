@@ -46,6 +46,9 @@ function isValidSecurityCode(code: string): boolean {
 }
 
 export class CardMaterialStore {
+  /** Called when a card's number or CVV was stored or deleted. */
+  onListChanged: (() => void) | undefined;
+
   constructor(private readonly secretStore?: CardSecretPort) {}
 
   private validateProfileId(profileId: string): string {
@@ -60,6 +63,7 @@ export class CardMaterialStore {
       throw new Error('Encrypted secret vault is not configured for payment card material');
     }
     this.secretStore.set(`payments.card.${safeId}`, JSON.stringify(card));
+    this.onListChanged?.();
     return this.summarize(safeId);
   }
 
@@ -204,6 +208,8 @@ export class CardMaterialStore {
   deleteCardMaterial(profileId: string): boolean {
     const safeId = this.validateProfileId(profileId);
     if (!this.secretStore) return false;
-    return this.secretStore.delete(`payments.card.${safeId}`);
+    const isDeleted = this.secretStore.delete(`payments.card.${safeId}`);
+    if (isDeleted) this.onListChanged?.();
+    return isDeleted;
   }
 }

@@ -33,7 +33,7 @@ import {
   loadManagedPolicy,
   type ManagedPolicy,
 } from '@goodvibes/policy';
-import { hasOsContainmentBackend, markWhatIsStarted } from '@goodvibes/sandbox';
+import { commandsEnded, hasOsContainmentBackend, markWhatIsStarted } from '@goodvibes/sandbox';
 import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
 import { emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import {
@@ -630,6 +630,7 @@ export async function handleMcpServeCommand(input: {
     console.info = origInfo;
     console.debug = origDebug;
     stopAllBackgroundProcesses();
+    await commandsEnded();
   }
 }
 

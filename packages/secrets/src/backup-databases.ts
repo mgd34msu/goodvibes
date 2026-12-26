@@ -25,7 +25,7 @@ export const CLONE_MODE_HOST_BOUND_TABLES: readonly string[] = [
   'mod_peer_links', 'mod_share_links', 'daemon_phone_commands', 'mod_ci_continuations',
   'mod_cloudflare_tunnels', 'mod_cloudflare_state',
   'mod_cluster_nodes', 'mod_cluster_meta', 'mod_cluster_authority',
-  'mod_cluster_job_leases', 'mod_cluster_fencing_tokens',
+  'mod_cluster_job_leases', 'mod_cluster_job_claims', 'mod_cluster_fencing_tokens',
   'mod_cluster_config_replica', 'mod_cluster_config_held', 'mod_cluster_secret_revisions',
   'daemon_shared_chats',
   ...CHAT_QUEUE_TABLES,

@@ -53,7 +53,7 @@ import {
   checkOrArmModalConfirm,
   clearModalConfirm,
 } from './loaders.ts';
-import { foundItems, searchMemories, showItems, shownItems } from './inspector-items.ts';
+import { foundItems, isForItemBefore, searchMemories, showItems, shownItems } from './inspector-items.ts';
 import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
@@ -322,7 +322,7 @@ export function handleCompactionModalKey(
     }
     const opKey = `compaction:restore:${snap.snapshotId}`;
     if (isModalInFlight(wm, opKey)) return;
-    if (!checkOrArmModalConfirm(wm, opKey)) {
+    if (!checkOrArmModalConfirm(tui, wm, opKey)) {
       actions.setTransientStatus(
         `Press Enter again within 5s to confirm restoring compaction snapshot "${snap.snapshotId}" (Esc to cancel)`,
         DESTRUCTIVE_CONFIRM_MS,
@@ -507,7 +507,7 @@ export function handleChangesModalKey(
       const revertingHunk = Boolean(cur.firstHunkPatch && wm.scope !== 'staged');
       const opKey = `changes:revert:${wm.scope}:${cur.path}:${revertingHunk ? 'hunk' : 'file'}`;
       if (isModalInFlight(wm, opKey)) return;
-      if (!checkOrArmModalConfirm(wm, opKey)) {
+      if (!checkOrArmModalConfirm(tui, wm, opKey)) {
         wm.statusNotice = `Press "r" again within 5s to confirm reverting ${revertingHunk ? 'first hunk in' : 'ALL changes to'} ${cur.path}${cur.oldPath && !revertingHunk ? `, back to its old name ${cur.oldPath}` : ''} (Esc to cancel)`;
         actions.renderNow();
         return;
@@ -653,7 +653,7 @@ export function handleBookmarksModalKey(
     }
     const item = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
     if (item) {
-      if (!checkOrArmModalConfirm(wm, `bookmark:del:${item.key}`)) {
+      if (!checkOrArmModalConfirm(tui, wm, `bookmark:del:${item.key}`)) {
         actions.setTransientStatus(`Press ${ev.name === 'delete' ? 'Delete' : 'Ctrl+D'} again within 5s to confirm removing bookmark "${item.label}" (Esc to cancel)`);
         actions.renderNow();
         return;
@@ -709,6 +709,11 @@ export function handleInspectorModalKey(
   ev: ModalKeyEvent,
   nav: ModalNav,
 ): void {
+  if (isForItemBefore(wm, ev, nav)) {
+    wm.statusNotice = 'The list has only just changed. Press the key again if you mean this one.';
+    actions.renderNow();
+    return;
+  }
   const filtered = shownItems(wm);
   const selected = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
   if (selected?.isSearch && (nav === 'choose' || ev.name === 'return')) {
@@ -799,6 +804,7 @@ export function handleInspectorModalKey(
     const hostGen = tui.hostGen;
     const ticket = (inspectorRefreshTicketMap.get(wm) ?? 0) + 1;
     inspectorRefreshTicketMap.set(wm, ticket);
+    const spendAgain = tui.onePress.spend();
     setModalInFlight(wm, opKey, true);
     void callAutoEnableRpc(tui, 'mod-skills', 'skills.governance', patch)
       .then(async () => {
@@ -817,6 +823,7 @@ export function handleInspectorModalKey(
         }
       })
       .finally(() => {
+        spendAgain();
         setModalInFlight(wm, opKey, false);
       });
     return;
@@ -847,6 +854,7 @@ export function handleInspectorModalKey(
     } else if (wm.resourceKind === 'workflows') {
       const wfOpKey = `wf:run:${focused.id}`;
       if (isModalInFlight(wm, wfOpKey)) return;
+      const spendAgain = tui.onePress.spend();
       setModalInFlight(wm, wfOpKey, true);
       wm.statusNotice = `Starting workflow "${focused.label}"…`;
       actions.renderNow();
@@ -864,6 +872,7 @@ export function handleInspectorModalKey(
           }
         })
         .finally(() => {
+          spendAgain();
           setModalInFlight(wm, wfOpKey, false);
         });
     } else if (wm.resourceKind === 'skills') {
@@ -898,7 +907,7 @@ export function handleInspectorModalKey(
       if (target) {
         const opKey = `insp:restore:${target.id}`;
         if (isModalInFlight(wm, opKey)) return;
-        if (!checkOrArmModalConfirm(wm, opKey)) {
+        if (!checkOrArmModalConfirm(tui, wm, opKey)) {
           wm.statusNotice = `Press Enter again within 5s to confirm restoring checkpoint "${target.id}" (Esc to cancel)`;
           actions.renderNow();
           return;
@@ -937,7 +946,7 @@ export function handleInspectorModalKey(
     if (!deletableKinds.has(wm.resourceKind)) return;
     const opKey = `insp:del:${wm.resourceKind}:${focused.id}`;
     if (isModalInFlight(wm, opKey)) return;
-    if (!checkOrArmModalConfirm(wm, opKey)) {
+    if (!checkOrArmModalConfirm(tui, wm, opKey)) {
       wm.statusNotice = `Press ${ev.name === 'delete' ? 'Delete' : 'Ctrl+D'} again within 5s to confirm removing "${focused.label}" (Esc to cancel)`;
       actions.renderNow();
       return;

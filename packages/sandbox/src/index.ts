@@ -13,6 +13,7 @@ export {
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
   pinnedHttpsFetch,
+  boundedPieces,
   readBoundedBytesStrict,
   readBoundedJsonStrict,
   readBoundedTextStream,
@@ -39,8 +40,10 @@ export {
   writeFileAtomic,
 } from './fs-safety.ts';
 export { openFolder, openInPlace, openOrMakeFolder, thoseInPlace, TO_READ, writeAllSync, writeWholeIn, type HeldFolder } from './held-folder.ts';
-export { removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
+export { isLeftBehind, isMakerRunning, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
+export { freeMemory, roomForGrowing } from './free-memory.ts';
+export { fetchPublicFile } from './public-file.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { endProgram, endWithout } from './program-end.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
@@ -167,6 +170,7 @@ export {
   CommitHookRun, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
 export { inDataFolder } from './private-folder.ts';
+export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, processName } from './process-start.ts';
 export { withoutHook, withoutPersonalHooks } from './git-identity.ts';
 export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, queryOfLink } from './paged-list.ts';
@@ -185,6 +189,7 @@ export {
 } from './messages.ts';
 export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export {
+  commandsEnded,
   endCommand,
   keepLauncher,
   launchDetachedCommand,

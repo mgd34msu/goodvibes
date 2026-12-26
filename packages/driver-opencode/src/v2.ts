@@ -39,7 +39,9 @@ import { openCodeFormCard } from './form-card.ts';
 import type { OpenCodeHelperSessions } from './helper-sessions.ts';
 import { cutReplyError, readAnswer } from './missed.ts';
 import type { OpenCodeChoices } from './model-options.ts';
+import { isCopyNotice, isMarked, markOf } from './own-messages.ts';
 import { SILENCE_LIMIT_MS, watchReply } from './reply-watch.ts';
+import { pointsInCopy } from './rewound-copy.ts';
 import {
   addOpenCodeStepUsage,
   answerOpenCodeRequest,
@@ -85,6 +87,8 @@ const MAX_DETAIL_CHARS = 200;
 const MAX_ENDED = 32;
 /** What GoodVibes tells OpenCode about the session, beside the instructions OpenCode has of its own. */
 const INSTRUCTIONS_NAME = 'goodvibes';
+/** The messages of a conversation in which the user has written nothing. */
+const NEVER_THE_USERS = new Set(['assistant', 'idle', 'system', 'compaction', 'agent-selected', 'model-switched', 'location-switched']);
 
 const record = (value: unknown): Fields =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Fields) : {};
@@ -278,6 +282,8 @@ export interface OpenCodeV2SessionInput {
   readonly assertServerAlive: () => void;
   /** Ends the server and resolves when it is gone; `isForced` gives it no time to end by itself. */
   readonly stopServer: (isForced?: boolean) => Promise<void>;
+  /** The conversation goes on in a copy, which gets the rules this one has. */
+  readonly moveTo: (remoteSessionId: string) => Promise<void>;
   /** What has to be so before OpenCode gets a message. */
   readonly beforeTurn?: (() => Promise<void>) | undefined;
   readonly systemAppend: string;
@@ -330,8 +336,15 @@ interface Turn {
   sending?: Promise<void>;
   /** The conversation before this session, as the prompt of this turn carried it. */
   earlier?: string;
+  /** The id the message was sent with. A command is sent without one, and `messageId` is the first message that came then. */
+  sentId?: string;
+  isCommand?: boolean;
   /** What OpenCode calls the message; a rewind goes back to it. */
   messageId?: string;
+  /** Messages in it without a mark: that of the command, and those the user sent in OpenCode. */
+  readonly unmarked: Set<string>;
+  /** What OpenCode reported in it. */
+  readonly reports: Set<string>;
   /** Messages it took and has not put before the model yet, and those it has. */
   readonly queued: Set<string>;
   readonly delivered: Set<string>;
@@ -357,8 +370,9 @@ interface OwnReply {
   readonly causes: OwnTurnCause[];
   /** How many turns a rewind could go back to when it began. */
   readonly pointsBefore: number;
-  /** The first report it answers. */
+  /** The first message it answers, and which of them are reports. */
   firstItem: string | undefined;
+  readonly reports: string[];
   isAsked: boolean;
   /** How it has ended; `undefined` while it goes on. */
   end: TurnEnd | undefined;
@@ -370,8 +384,8 @@ class OpenCodeV2Conversation implements DriverSession {
   readonly commands: () => readonly DriverCommand[] | undefined;
 
   private readonly server: OpenCodeServer;
-  private readonly ownId: string;
-  private readonly rewindPoints: Array<DriverTurnPoint & { readonly completedBefore: number }>;
+  private ownId: string;
+  private rewindPoints: ReadonlyArray<DriverTurnPoint & { readonly completedBefore: number }>;
   /** Ends the stream of events. */
   private readonly closing = new AbortController();
   /** Ends the one that is open now; it is then opened again. */
@@ -481,6 +495,8 @@ class OpenCodeV2Conversation implements DriverSession {
       taken: Promise.withResolvers(),
       queued: new Set(),
       delivered: new Set(),
+      unmarked: new Set(),
+      reports: new Set(),
       steers: new Set(),
       hasBegun: false,
       isHurried: false,
@@ -523,6 +539,7 @@ class OpenCodeV2Conversation implements DriverSession {
     turn.hasBegun = true;
     // Shown after a later message, going back to it would take that message away in OpenCode as well.
     if (own.pointsBefore === this.rewindPoints.length) turn.ownItem = own.firstItem;
+    for (const id of own.reports) turn.reports.add(id);
     for (const { type, data } of own.kept) this.onReplyEvent(turn, type, data);
   }
 
@@ -564,10 +581,16 @@ class OpenCodeV2Conversation implements DriverSession {
   private async sendPrompt(turn: Turn, prompt: string): Promise<void> {
     turn.earlier = this.handoffPrefix;
     this.handoffPrefix = '';
+    turn.sentId = newMessageId();
     await this.send(
       turn,
       '/prompt',
-      { id: newMessageId(), text: `${turn.earlier}${prompt}`, files: promptFiles(turn.callbacks.attachments) },
+      {
+        id: turn.sentId,
+        text: `${turn.earlier}${prompt}`,
+        files: promptFiles(turn.callbacks.attachments),
+        metadata: markOf(this.sessionId),
+      },
       // Not given up when the turn is stopped: only its answer tells whether there is a reply to stop.
       this.input.serverExited,
     );
@@ -575,6 +598,7 @@ class OpenCodeV2Conversation implements DriverSession {
 
   /** A command goes alone: the earlier conversation stays due for the message after it. */
   private async sendCommand(turn: Turn, { name, rest }: { readonly name: string; readonly rest: string }): Promise<void> {
+    turn.isCommand = true;
     await this.send(turn, '/command', { name, text: rest, files: promptFiles(turn.callbacks.attachments) }, turn.over.signal);
     // Not every command asks the model. One that did not has done its work by now, and no execution follows.
     if (turn.messageId || await this.isActive(turn.over.signal)) return;
@@ -607,6 +631,13 @@ class OpenCodeV2Conversation implements DriverSession {
     turn.messageId ??= id;
     if (!turn.delivered.has(id)) turn.queued.add(id);
     turn.taken.resolve(true);
+  }
+
+  /** OpenCode has got a message: that of this turn, one added to it, or one the user sent in OpenCode. */
+  private noteMessage(turn: Turn, id: string, item: Fields): void {
+    const hasMark = isMarked(item, this.sessionId) || isMarked(record(item['payload']), this.sessionId);
+    if (item['type'] === 'user' && !hasMark) turn.unmarked.add(id);
+    if (!turn.messageId && (turn.sentId ?? id) === id) this.noteTaken(turn, id);
   }
 
   private async useModel(variant: string | undefined, signal: AbortSignal): Promise<void> {
@@ -662,7 +693,9 @@ class OpenCodeV2Conversation implements DriverSession {
     const nativeId = turn.ownItem ?? turn.messageId;
     // Going back to a command sent ahead of the earlier conversation would lose that conversation.
     if (userMessageId && nativeId && !this.handoffPrefix) {
-      this.rewindPoints.push({ messageId: userMessageId, nativeId, completedBefore: turn.completedBefore });
+      // With one message more, nobody can tell which is that of the command.
+      const writtenIds = [...turn.reports, ...(turn.isCommand && turn.unmarked.size === 1 ? turn.unmarked : [])];
+      this.rewindPoints = [...this.rewindPoints, { messageId: userMessageId, nativeId, writtenIds, completedBefore: turn.completedBefore }];
     }
     if (end === 'done') this.completedTurns += 1;
     if (end instanceof Error) turn.result.reject(end);
@@ -785,7 +818,7 @@ class OpenCodeV2Conversation implements DriverSession {
   }
 
   private async sendSteer(turn: Turn, text: string, attachments: readonly AttachmentRecord[] | undefined): Promise<void> {
-    const body = { id: newMessageId(), text, files: promptFiles(attachments), delivery: 'steer' };
+    const body = { id: newMessageId(), text, files: promptFiles(attachments), metadata: markOf(this.sessionId), delivery: 'steer' };
     const taken = record(await untilAnswered(
       () => ask(this.server, 'POST', sessionPath(this.ownId, '/prompt'), 'OpenCode did not take the message', { body }),
       turn.over.signal,
@@ -816,20 +849,64 @@ class OpenCodeV2Conversation implements DriverSession {
     const first = this.rewindPoints[index];
     // The first turn can hold the history before it as text, which must stay.
     if (!first || index === 0) return false;
-    const refused = 'OpenCode did not go back';
+    const written = new Set(this.rewindPoints.slice(index).flatMap(({ writtenIds }) => writtenIds ?? []));
     try {
-      // Without `files: false` OpenCode would also undo what was changed in the folder.
-      await tell(this.server, 'POST', sessionPath(this.ownId, '/revert/stage'), refused, { body: { messageID: first.nativeId, files: false } });
-      await tell(this.server, 'POST', sessionPath(this.ownId, '/revert/commit'), refused);
+      const messageIds = await this.isTakenOut(first.nativeId, written) ? undefined : await this.moveToCopy(first.nativeId);
+      const kept = this.rewindPoints.slice(0, index);
+      this.rewindPoints = messageIds ? pointsInCopy(kept, messageIds) : kept;
     } catch {
-      await tell(this.server, 'DELETE', sessionPath(this.ownId, '/revert'), refused).catch(() => {});
       return false;
     }
-    this.rewindPoints.length = index;
     this.completedTurns = first.completedBefore;
     const newest = await readNewestMessage(this.server, this.ownId, this.input.serverExited).catch(() => undefined);
     if (newest) this.goOnFrom(newest);
     return true;
+  }
+
+  /** Takes a message and all after it out of the conversation, unless the user has written something there in OpenCode. */
+  private async isTakenOut(messageId: string, written: ReadonlySet<string>): Promise<boolean> {
+    const { serverExited } = this.input;
+    const going = await readV2MessagesFrom(this.server, this.ownId, messageId, serverExited);
+    const isKnown = (message: Fields): boolean => NEVER_THE_USERS.has(String(message['type'])) || isCopyNotice(message)
+      || isMarked(message, this.sessionId) || written.has(String(message['id']));
+    if (going.length === 0 || !going.every(isKnown)) return false;
+    const refused = 'OpenCode did not go back';
+    try {
+      // Refused while OpenCode answers. Without `files: false` it would also undo what was changed in the folder.
+      await tell(this.server, 'POST', sessionPath(this.ownId, '/revert/stage'), refused, { body: { messageID: messageId, files: false } });
+      // What the user sends from here on is not taken away with it.
+      const newest = await readNewestMessage(this.server, this.ownId, serverExited);
+      if (newest?.['id'] === going.at(-1)?.['id']) {
+        await tell(this.server, 'POST', sessionPath(this.ownId, '/revert/commit'), refused);
+        return true;
+      }
+    } catch {
+      // It can still be copied.
+    }
+    await tell(this.server, 'DELETE', sessionPath(this.ownId, '/revert'), refused).catch(() => {});
+    return false;
+  }
+
+  /** Goes on in a copy that ends before a message; the conversation itself stays as it is. Gives the ids of the copies. */
+  private async moveToCopy(messageId: string): Promise<ReadonlyMap<string, string>> {
+    const { serverExited } = this.input;
+    const refused = 'OpenCode did not copy the conversation';
+    const own = await readV2MessagesFrom(this.server, this.ownId, undefined, serverExited);
+    const kept = own.slice(0, Math.max(0, own.findIndex(({ id }) => id === messageId)));
+    const copyId = words(record(await ask(this.server, 'POST', sessionPath(this.ownId, '/fork'), refused, { body: { before: messageId } }))['id']);
+    const copied = copyId ? await readV2MessagesFrom(this.server, copyId, undefined, serverExited) : [];
+    if (!copyId || kept.length === 0 || copied.length !== kept.length || copied.some(({ type }, at) => type !== kept[at]?.['type'])) {
+      throw new Error(`${refused}.`);
+    }
+    await this.input.moveTo(copyId);
+    this.ownId = copyId;
+    this.modelInSession = undefined;
+    this.hasGivenInstructions = false;
+    // What OpenCode does now, it does in the conversation that is left.
+    this.isAtWork = false;
+    this.isSkipping = false;
+    this.ownReply = undefined;
+    return new Map(kept.map(({ id }, at) => [String(id), String(copied[at]?.['id'])]));
   }
 
   // --- What OpenCode does by itself --------------------------------------------------------------
@@ -846,7 +923,7 @@ class OpenCodeV2Conversation implements DriverSession {
     if (type === 'session.execution.started') {
       // A second one before the first was shown: both are one reply.
       const pointsBefore = this.rewindPoints.length;
-      this.ownReply ??= { kept: [], causes: [], pointsBefore, firstItem: undefined, isAsked: false, end: undefined };
+      this.ownReply ??= { kept: [], causes: [], reports: [], pointsBefore, firstItem: undefined, isAsked: false, end: undefined };
       this.ownReply.end = undefined;
       return;
     }
@@ -857,7 +934,7 @@ class OpenCodeV2Conversation implements DriverSession {
       if (!id) return;
       own.firstItem ??= id;
       own.causes.push(this.reports.get(id) ?? { kind: 'task', result: 'unknown' });
-      this.reports.delete(id);
+      if (this.reports.delete(id)) own.reports.push(id);
       return;
     }
     if (!isExecutionEnd(type)) {
@@ -1244,8 +1321,7 @@ class OpenCodeV2Conversation implements DriverSession {
     const item = record(data['item']);
     const itemId = words(data['inboxID']);
     if (itemId && item['type'] === 'synthetic' && !this.reports.has(itemId)) this.noteReport(itemId, item);
-    // What a command puts to the model has no other name for us.
-    if (itemId && turn?.sending && !turn.messageId && (item['type'] === 'user' || item['type'] === 'compaction')) this.noteTaken(turn, itemId);
+    if (itemId && turn?.sending && (item['type'] === 'user' || item['type'] === 'compaction')) this.noteMessage(turn, itemId, item);
     if (!turn?.sending) this.onEventOutsideTurn(event);
     switch (type) {
       case 'session.execution.started':
@@ -1268,7 +1344,7 @@ class OpenCodeV2Conversation implements DriverSession {
         return;
       case 'session.inbox.delivered':
         if (!turn || !itemId) return;
-        this.reports.delete(itemId);
+        if (this.reports.delete(itemId)) turn.reports.add(itemId);
         turn.delivered.add(itemId);
         turn.queued.delete(itemId);
         if (itemId === turn.messageId) turn.hasBegun = true;

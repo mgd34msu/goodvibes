@@ -9,6 +9,7 @@ import {
   type ContractChange as Change,
   type CriterionDraft,
 } from '@goodvibes/client-runtime';
+import { useRowKeys } from '../lib/row-keys.ts';
 
 /** The criteria of a contract, and changing them. */
 export function ContractChange(props: {
@@ -18,6 +19,7 @@ export function ContractChange(props: {
 }) {
   const { contract, onSave } = props;
   const [draft, setDraft] = useState<readonly CriterionDraft[]>();
+  const rows = useRowKeys(draft?.length ?? 0);
   // As it was when the change began: what is changed elsewhere in the meantime stays.
   const [before, setBefore] = useState(contract);
   const [isSaving, setIsSaving] = useState(false);
@@ -69,7 +71,7 @@ export function ContractChange(props: {
         >
           <div className="gv-muted">Saving gives the contract new rounds. Attempts that passed are judged again by criteria that are new or reworded.</div>
           {draft.map((criterion, idx) => (
-            <div key={criterion.id ?? `new-${idx}`} className="gv-row">
+            <div key={criterion.id ?? rows.keys[idx]} className="gv-row">
               <textarea
                 className="gv-input"
                 rows={2}
@@ -87,8 +89,12 @@ export function ContractChange(props: {
                 disabled={isSaving}
                 aria-label={`${criterion.isDropped ? 'Keep' : 'Drop'} criterion ${idx + 1}`}
                 onClick={() => {
-                  if (criterion.id) edit(idx, { isDropped: !criterion.isDropped });
-                  else setDraft(draft.filter((_, at) => at !== idx));
+                  if (criterion.id) {
+                    edit(idx, { isDropped: !criterion.isDropped });
+                    return;
+                  }
+                  rows.drop(idx);
+                  setDraft(draft.filter((_, at) => at !== idx));
                 }}
               >
                 {criterion.isDropped ? 'Keep' : 'Drop'}

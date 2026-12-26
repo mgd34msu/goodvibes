@@ -856,7 +856,7 @@ describe('edit-match CRLF/whitespace, CodeIndexStore, embeddings, json-schema, c
       expect(first.aborted).toBe(false);
       expect(first.lacks).toBeUndefined();
       expect(first.indexedFiles).toBe(3);
-      expect(store.status().semanticReady).toBe(true);
+      expect((await store.status()).semanticReady).toBe(true);
       const callsAfterFirst = embedCalls;
 
       // Second buildFull must skip unchanged files (NOT wipe and re-embed!)

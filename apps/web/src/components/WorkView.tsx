@@ -11,6 +11,7 @@ import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { useOtherMachines } from '../lib/machines.ts';
+import { usePlaceState } from '../lib/page-place.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -94,7 +95,7 @@ export function WorkView(props: {
   onSelect.current = onSelectSession;
   const selectChat = useCallback((id: string) => onSelect.current(id), []);
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
-  const [subTab, setSubTab] = useState<WorkSubTab>(() => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
+  const [subTab, setSubTab] = usePlaceState<WorkSubTab>('work', () => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
   const otherMachines = useOtherMachines(
     client, state.connection === 'connected', state.listChanges?.machines, subTab === 'fleet' && state.fleet.some(({ hostNodeId }) => hostNodeId),
   );
@@ -102,17 +103,17 @@ export function WorkView(props: {
   const [observeEnabled, setObserveEnabled] = useState(true);
   const [contracts, setContracts] = useState<readonly ContractRow[]>([]);
   const [hasAllContracts, setHasAllContracts] = useState(true);
-  const [selectedContractId, setSelectedContractId] = useState<string | null>(null);
+  const [selectedContractId, setSelectedContractId] = usePlaceState<string | null>('work.contract', null);
   const [tasks, setTasks] = useState<ContractTaskRow[]>([]);
   const [attempts, setAttempts] = useState<readonly AttemptRow[]>([]);
   const [hasAllAttempts, setHasAllAttempts] = useState(true);
-  const [newTitle, setNewTitle] = useState('');
-  const [newGoal, setNewGoal] = useState('');
-  const [newCriteria, setNewCriteria] = useState('');
-  const [newTaskTitle, setNewTaskTitle] = useState('');
-  const [newTaskDep, setNewTaskDep] = useState('');
-  const [bestOfCount, setBestOfCount] = useState<number>(2);
-  const [bestOfDrivers, setBestOfDrivers] = useState<readonly DriverId[]>(['native', 'native', 'native', 'native']);
+  const [newTitle, setNewTitle] = usePlaceState('typed.work.title', '');
+  const [newGoal, setNewGoal] = usePlaceState('typed.work.goal', '');
+  const [newCriteria, setNewCriteria] = usePlaceState('typed.work.criteria', '');
+  const [newTaskTitle, setNewTaskTitle] = usePlaceState('typed.work.task', '');
+  const [newTaskDep, setNewTaskDep] = usePlaceState('typed.work.taskAfter', '');
+  const [bestOfCount, setBestOfCount] = usePlaceState<number>('typed.work.bestOf', 2);
+  const [bestOfDrivers, setBestOfDrivers] = usePlaceState<readonly DriverId[]>('typed.work.drivers', ['native', 'native', 'native', 'native']);
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -194,10 +195,12 @@ export function WorkView(props: {
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
+      const isFirst = !prevClientRef.current;
       prevClientRef.current = client;
       hostGenRef.current += 1;
       contractsGenRef.current += 1;
       detailGenRef.current += 1;
+      if (isFirst) return;
       inFlightApprovalIdsRef.current.clear();
       creatingContractRef.current = false;
       setCreatingContract(false);

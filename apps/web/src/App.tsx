@@ -21,6 +21,7 @@ import {
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
+import { forgetPlace, pageBefore, placeBefore, usePlaceState } from './lib/page-place.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
@@ -277,16 +278,16 @@ export function App() {
   const [focusApprovalId, setFocusApprovalId] = useState<string | undefined>(undefined);
   const [pendingApprovalAction, setPendingApprovalAction] = useState<PendingApprovalActionState | null>(null);
   const [confirmDenyApproval, setConfirmDenyApproval] = useState<ConfirmDenyApprovalState | null>(null);
-  const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
+  const [activeSessionId, setActiveSessionId] = usePlaceState<string | undefined>('chat', undefined);
   /** The session made here last, until the service was asked for it once. */
   const [freshSessionId, setFreshSessionId] = useState<string | undefined>(undefined);
   const [chatLoadError, setChatLoadError] = useState<string | null>(null);
   const [chatLoadAttempt, setChatLoadAttempt] = useState(0);
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => !isMobileViewport(900));
+  const [sidebarOpen, setSidebarOpen] = usePlaceState<boolean>('sidebar', () => !isMobileViewport(900));
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => isMobileViewport(900));
-  const [inspectorOpen, setInspectorOpen] = useState<boolean>(false);
+  const [inspectorOpen, setInspectorOpen] = usePlaceState<boolean>('inspector', false);
   const [accountMenuOpen, setAccountMenuOpen] = useState<boolean>(false);
-  const [showFilterInput, setShowFilterInput] = useState<boolean>(false);
+  const [showFilterInput, setShowFilterInput] = usePlaceState<boolean>('chats.search', false);
   const [lastBaseTheme, setLastBaseTheme] = useState<'dark' | 'light' | 'auto'>(() => {
     const saved = safeGetLocalStorage('gv_theme') as UiTheme | null;
     return saved === 'light' || saved === 'auto' ? saved : 'dark';
@@ -339,9 +340,9 @@ export function App() {
   const [guestShareBanner, setGuestShareBanner] = useState<ShareRedeemSuccess | null>(null);
   const [blockedExternalNotice, setBlockedExternalNotice] = useState<ResolvedDaemonConnection['blockedExternalWs']>(undefined);
   const [newProjectPath, setNewProjectPath] = useState('');
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
+  const [selectedProjectId, setSelectedProjectId] = usePlaceState<string>('chats.project', 'all');
   const [filterText, setFilterText] = useState('');
-  const [showArchived, setShowArchived] = useState(false);
+  const [showArchived, setShowArchived] = usePlaceState('chats.archived', false);
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => {
     try { return JSON.parse(safeGetLocalStorage('gv_pinned_sessions') ?? '[]') as string[]; } catch { return []; }
   });
@@ -459,8 +460,9 @@ export function App() {
     setConfirmYoloPending(null);
     setRenamingSessionId(null);
     setRenameText('');
-    setActiveSessionId(undefined);
-    setSelectedProjectId('all');
+    // A page that was just loaded again also comes here, when it is connected over a relay.
+    setActiveSessionId(placeBefore('chat'));
+    setSelectedProjectId(placeBefore('chats.project') ?? 'all');
     setFocusApprovalId(undefined);
     setPendingApprovalAction(null);
     setWorkspaceTrustPrompt(null);
@@ -468,6 +470,7 @@ export function App() {
   }, [resetPluginUiState]);
 
   const onSwitchEnvironmentResetUi = useCallback((): void => {
+    forgetPlace();
     setSettingsOpen(false);
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
@@ -485,6 +488,7 @@ export function App() {
   }, [resetPluginUiState]);
 
   const onSignOutResetUi = useCallback((): void => {
+    forgetPlace();
     setSettingsOpen(false);
     setInspectorOpen(false);
     setArtifactsOpen(false);
@@ -907,11 +911,11 @@ export function App() {
     }
   }, [activeSessionId, connection, hasCursor, deletedAtCursorBySession, drivers.length, projects.length, sessions]);
 
-  // GoodVibes may have been updated while the connection was gone. The button to load the new page is in the top bar.
+  // GoodVibes may have been updated while the connection was gone. Then the new page is loaded, by itself or with the button in the top bar.
   useEffect(() => {
     if (connection === 'connected') void checkForPwaUpdate().catch(() => undefined);
   }, [connection]);
-  const [isAfterStart, setIsAfterStart] = useState(false);
+  const [isAfterStart, setIsAfterStart] = useState(pageBefore !== undefined);
   useEffect(() => whenIdle(() => setIsAfterStart(true)), []);
 
   useEffect(() => {
@@ -2176,7 +2180,7 @@ export function App() {
         )}
         {isAfterStart && (
           <Suspense fallback={null}>
-            <AfterStart client={activeClientState} computer={activeEnvId} store={clientStore} onNotify={notify} />
+            <AfterStart client={activeClientState} computer={activeEnvId} store={clientStore} isConnected={connection === 'connected'} onNotify={notify} />
           </Suspense>
         )}
       </ToastStack>

@@ -7,6 +7,7 @@ import {
   type GoodVibesClient, type Occasion, type OccasionDraft, type OccasionGift, type OccasionKind, type OccasionPlan, type OccasionReminders,
   type Occasions, type PlanDraft,
 } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { COLUMN } from './FormField.tsx';
@@ -76,11 +77,11 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
 }) {
   const [{ occasions, plans }, setAll] = useState(NONE);
   const [typed, setTypedState] = useState<TypedDates>(() => unsaved.current ?? { date: NEW_OCCASION, plan: NEW_PLAN });
-  const [edited, setEdited] = useState<{ readonly id: string; readonly draft: OccasionDraft }>();
+  const [edited, setEdited] = usePlaceState<{ readonly id: string; readonly draft: OccasionDraft } | undefined>('typed.dates.edited', undefined);
   /** The date whose gifts are open, and those once they were read. */
-  const [giftsOf, setGiftsOf] = useState<string>();
+  const [giftsOf, setGiftsOf] = usePlaceState<string | undefined>('dates.gifts', undefined);
   const [gifts, setGifts] = useState<{ readonly of: string; readonly gifts: readonly OccasionGift[] }>();
-  const [gift, setGift] = useState(newGift);
+  const [gift, setGift] = usePlaceState('typed.dates.gift', newGift);
   const [leaving, setLeaving] = useState<{ readonly date: Occasion } | { readonly plan: OccasionPlan }>();
   const { readings, load } = useReadings(client);
   const setTyped = (part: Partial<TypedDates>): void => {

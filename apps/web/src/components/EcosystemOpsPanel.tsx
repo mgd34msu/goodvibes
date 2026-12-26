@@ -2,6 +2,7 @@
 import { useState } from 'react';
 import { Kanban, Sparkles } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { Board } from './Board.tsx';
@@ -25,7 +26,8 @@ const TABS = [['board', 'Board', Kanban], ['skills', 'Proposed Skills', Sparkles
 export function EcosystemOpsPanel(props: EcosystemOpsPanelProps) {
   const { client, state, activeProjectId, activeSessionId, isOnlySkills = false, isBoardOff = false, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
-  const [tab, setTab] = useState<(typeof TABS)[number][0]>(isOnlySkills ? 'skills' : 'board');
+  const [chosenTab, setTab] = usePlaceState<(typeof TABS)[number][0]>('board tabs', 'board');
+  const tab = isOnlySkills ? 'skills' : chosenTab;
   /** Counts the hosts, so that nothing of the last one stays: no card and nothing typed. */
   const [host, setHost] = useState(0);
   const { tellError } = useClientCalls(client, onNotify, () => setHost((count) => count + 1));

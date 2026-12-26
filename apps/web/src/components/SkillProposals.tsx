@@ -6,6 +6,7 @@ import {
   type ClientRuntimeState, type GoodVibesClient, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import { proposalSourceLine, type SkillProposal } from '@goodvibes/contracts/board';
+import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useListReading } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { Field } from './FormField.tsx';
@@ -26,7 +27,7 @@ export function SkillProposals({ client, call, state, onNotify, onError }: {
     client, state.connection === 'connected', state.skillProposalChanges, loadSkillProposals,
   );
   const [busyId, setBusyId] = useState<string>();
-  const [openId, setOpenId] = useState<string>();
+  const [openId, setOpenId] = usePlaceState<string | undefined>('skills.proposal', undefined);
   const [reason, setReason] = useState('');
   /** Taken or turned down here, also when the list can't be read again without the passkey. */
   const [settled, setSettled] = useState<ReadonlySet<string>>(new Set());

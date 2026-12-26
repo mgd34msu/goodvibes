@@ -1,6 +1,7 @@
 /** The sign-ins of the messaging services whose channels need one of their own. */
 import { useState } from 'react';
 import { CHANNEL_SIGN_INS, saveChannelSignIn, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { usePlaceState } from '../lib/page-place.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { WARNING } from './FormField.tsx';
@@ -13,7 +14,7 @@ export function ChannelSignIns({ client, call, onNotify }: {
   readonly onNotify: Notify;
 }) {
   const { act, isBusy } = useAct(client, onNotify);
-  const [kind, setKind] = useState(CHANNEL_SIGN_INS[0]?.kind);
+  const [kind, setKind] = usePlaceState('channels.signIn', CHANNEL_SIGN_INS[0]?.kind);
   /** What the last saving of each service left open. */
   const [problems, setProblems] = useState<Readonly<Record<string, readonly string[]>>>({});
   const chosen = CHANNEL_SIGN_INS.find((signIn) => signIn.kind === kind);

@@ -38,17 +38,75 @@ export function wordsToFind(query: string): readonly string[] {
   });
 }
 
+/** What an index says of itself. */
+export interface IndexState {
+  readonly backend: VectorBackend;
+  /** How many numbers its vectors have. */
+  readonly dims: number;
+  /** What made its vectors. */
+  readonly space?: string | undefined;
+  /** A build got to its end, maybe one of an earlier version. */
+  readonly isBuilt: boolean;
+  /** So did a build of this version. */
+  readonly isComplete: boolean;
+  /** At least as many as there are pieces, told without counting them. */
+  readonly piecesAtMost: number;
+  /** Which files are missing, and why, in a sentence. */
+  readonly lacks?: string | undefined;
+}
+
+export function stateOf(db: Database): IndexState {
+  const marks = new Map(db.query<{ key: string; value: string }, []>('SELECT key, value FROM code_index_meta').all().map(({ key, value }) => [key, value]));
+  return {
+    backend: marks.get('vector_backend') === 'sqlite-vec' ? 'sqlite-vec' : 'pure-ts-cosine',
+    dims: Number(marks.get('vector_dims')),
+    space: marks.get('embedding_space'),
+    isBuilt: marks.has('built_at'),
+    isComplete: marks.has('complete'),
+    piecesAtMost: db.query<{ n: number | null }, []>('SELECT max(rowid) AS n FROM code_chunks').get()?.n ?? 0,
+    lacks: marks.get('lacks'),
+  };
+}
+
+export interface IndexCounts {
+  readonly chunks: number;
+  readonly files: number;
+}
+
+/** How many pieces there are, and of how many files. For the pieces of an earlier version it has to look at all of them. */
+export function countsOf(db: Database): IndexCounts {
+  const isFormer = db.query('SELECT 1 FROM code_index_meta WHERE key = \'former\'').get() !== null;
+  return db.query<IndexCounts, []>(isFormer
+    ? 'SELECT count(*) AS chunks, count(DISTINCT path) AS files FROM code_chunks'
+    : 'SELECT coalesce(sum(chunks), 0) AS chunks, count(*) AS files FROM code_files WHERE chunks > 0').get()!;
+}
+
+export interface PieceRow {
+  readonly rowid: number;
+  readonly chunk_id: string;
+  readonly path: string;
+  readonly lang: string;
+  readonly symbol: string;
+  readonly kind: string;
+  readonly start_line: number;
+  readonly end_line: number;
+  readonly start_byte: number | null;
+  readonly end_byte: number | null;
+  readonly mtime: number;
+}
+
 export interface IndexQuestion {
   /** From `wordsToFind`. */
   readonly words: readonly string[];
-  readonly vector?: { readonly bytes: Uint8Array; readonly backend: VectorBackend } | undefined;
+  /** `space`: what made it. */
+  readonly vector?: { readonly bytes: Uint8Array; readonly space: string } | undefined;
   /** How many pieces to give at most. */
   readonly most: number;
 }
 
 /** A piece of a file, the closest first. The score goes from 0 to 1. */
 export interface FoundPiece {
-  readonly rowid: number;
+  readonly piece: PieceRow;
   readonly score: number;
 }
 
@@ -59,21 +117,37 @@ export interface FoundFiles {
 
 export interface IndexAnswer {
   readonly byWords: readonly FoundPiece[];
-  readonly byVector: readonly FoundPiece[];
+  /** Missing when the vectors of the index come from something else, or are longer or shorter. */
+  readonly byVector?: readonly FoundPiece[] | undefined;
   /** Those with all the words in their path, also when there is no text in them. */
   readonly files: FoundFiles;
 }
 
 export function askIndex(db: Database, { words, vector, most }: IndexQuestion): IndexAnswer {
-  return {
-    byWords: words.length > 0 ? piecesWithWords(db, words, most) : [],
-    byVector: vector ? piecesLikeVector(db, vector, most) : [],
-    files: words.length > 0 ? filesNamed(db, words) : { total: 0, paths: [] },
-  };
+  return db.transaction((): IndexAnswer => {
+    const { backend, dims, space } = stateOf(db);
+    const isComparable = vector !== undefined && vector.space === space && vector.bytes.byteLength === dims * Float32Array.BYTES_PER_ELEMENT;
+    const pieces = (found: readonly FoundRow[]): readonly FoundPiece[] => found.flatMap(({ rowid, score }) => {
+      const piece = db
+        .query<PieceRow, [number]>('SELECT rowid, chunk_id, path, lang, symbol, kind, start_line, end_line, start_byte, end_byte, mtime FROM code_chunks WHERE rowid = ?')
+        .get(rowid);
+      return piece ? [{ piece, score }] : [];
+    });
+    return {
+      byWords: words.length > 0 ? pieces(piecesWithWords(db, words, most)) : [],
+      byVector: isComparable ? pieces(piecesLikeVector(db, vector.bytes, backend, most)) : undefined,
+      files: words.length > 0 ? filesNamed(db, words) : { total: 0, paths: [] },
+    };
+  })();
+}
+
+interface FoundRow {
+  readonly rowid: number;
+  readonly score: number;
 }
 
 /** The score is the share of the words that a piece holds, in which a rare word counts more. */
-function piecesWithWords(db: Database, words: readonly string[], most: number): readonly FoundPiece[] {
+function piecesWithWords(db: Database, words: readonly string[], most: number): readonly FoundRow[] {
   const total = db.query<{ n: number }, []>('SELECT count(*) AS n FROM code_chunks').get()?.n ?? 0;
   const count = db.query<{ n: number }, [string]>('SELECT count(*) AS n FROM code_words WHERE code_words MATCH ?');
   const counted = words
@@ -98,7 +172,7 @@ function piecesWithWords(db: Database, words: readonly string[], most: number): 
   return [...scores].map(([rowid, score]) => ({ rowid, score })).sort((a, b) => b.score - a.score);
 }
 
-function piecesLikeVector(db: Database, { bytes, backend }: NonNullable<IndexQuestion['vector']>, most: number): readonly FoundPiece[] {
+function piecesLikeVector(db: Database, bytes: Uint8Array, backend: VectorBackend, most: number): readonly FoundRow[] {
   if (backend === 'sqlite-vec') {
     return db
       .query<{ rowid: number; distance: number }, [Uint8Array, number]>('SELECT rowid, distance FROM code_vectors WHERE embedding MATCH ? AND k = ? ORDER BY distance')

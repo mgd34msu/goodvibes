@@ -21,7 +21,7 @@ import {
 } from '../modals.ts';
 import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
-import { openChannel } from '../channel-screen.ts';
+import { addChannel, openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
 import { fillInTemplate, openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
@@ -726,6 +726,7 @@ export function handleInspectorModalKey(
     clearModalConfirm(wm);
     if (wm.resourceKind === 'hooks') openHook(tui, actions, wm, selected.isRunning ? selected.id : undefined);
     else if (wm.resourceKind === 'schedules') openSchedule(tui, actions, wm);
+    else if (wm.resourceKind === 'channels') addChannel(tui, actions, wm);
     else openNewEntry(tui, actions, wm);
     return;
   }

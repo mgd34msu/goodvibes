@@ -7,6 +7,7 @@
 import { linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { copyFile, link, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { MAX_ATTACHMENT_BASE64_CHARS, type AttachmentRecord } from '@goodvibes/contracts';
 import { unfinishedPath } from '@goodvibes/documents/whole-files';
 import type { ReadImage } from '@goodvibes/tools-core';
 import { attachmentFilesDir } from './attachment-files.ts';
@@ -45,6 +46,15 @@ export function keepSeenFile(dataDir: string, sessionId: string, file: ReadImage
     console.error(`[goodvibes-daemon] A picture or PDF of session ${sessionId} could not be kept: ${err instanceof Error ? err.message : String(err)}`);
   }
   return hash;
+}
+
+/** Attachments as they stand in a message. */
+export function keepLargeFiles(dataDir: string, sessionId: string, attachments: readonly AttachmentRecord[]): AttachmentRecord[] {
+  return attachments.map((attachment) => {
+    const { dataBase64, ...about } = attachment;
+    if (dataBase64 === undefined || dataBase64.length <= MAX_ATTACHMENT_BASE64_CHARS) return attachment;
+    return { ...about, storedAs: keepSeenFile(dataDir, sessionId, { mimeType: about.mimeType, dataBase64 }) };
+  });
 }
 
 function write(dataDir: string, own: string, hash: string, bytes: Uint8Array): void {

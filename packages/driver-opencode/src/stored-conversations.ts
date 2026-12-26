@@ -15,6 +15,7 @@ import {
   getFromOpenCode,
   messagePages,
   PagedMessages,
+  positionOf,
   type GetOptions,
   type OpenCodeAnswer,
   type OpenCodeMessage,
@@ -124,15 +125,16 @@ class FirstGeneration {
         if (pace.isDue()) await pace.rest();
       }
     }
-    return said.finish({ title: titleOf(about), cwd: folder });
+    const newest = pages[0]?.at(-1)?.info;
+    return said.finish({ title: titleOf(about), cwd: folder, end: newest && positionOf(newest) });
   }
 }
 
-function putMessage(said: StoredMessages, info: Fields, parts: readonly Fields[], cwd: string, planId: string): void {
+export function putMessage(said: StoredMessages, info: Fields, parts: readonly Fields[], cwd: string, planId: string): void {
   const times = record(info['time']);
   const createdAt = time(times['created']);
   if (info['role'] === 'user') {
-    putUser(said, writtenIn(parts), createdAt);
+    putUser(said, String(info['id']), writtenIn(parts), createdAt);
     return;
   }
   // A summary only shortens the conversation for the model.
@@ -181,8 +183,9 @@ function putPlan(said: StoredMessages, callId: string, steps: unknown, at: numbe
   said.result(callId, { status: 'done', ...shown.result }, undefined);
 }
 
-function putUser(said: StoredMessages, { text, files }: ReturnType<typeof writtenIn>, createdAt: number | undefined): void {
-  said.user(text, createdAt, files.flatMap(({ name, mimeType, dataBase64 }) => storedAttachment(crypto.randomUUID(), name, mimeType, dataBase64) ?? []));
+function putUser(said: StoredMessages, id: string, { text, files }: ReturnType<typeof writtenIn>, createdAt: number | undefined): void {
+  const attached = files.flatMap(({ name, mimeType, dataBase64 }) => storedAttachment(crypto.randomUUID(), name, mimeType, dataBase64) ?? []);
+  said.user(text, createdAt, attached, id);
 }
 
 class SecondGeneration {
@@ -210,11 +213,13 @@ class SecondGeneration {
     const said = new StoredMessages();
     let plan = 0;
     let cursor: string | undefined;
+    let newest: Fields | undefined;
     const pace = new Pace();
     const paged = new PagedMessages(this.server, `${path}/message`);
     do {
       const { answer } = await paged.page(cursor ? { cursor } : { order: 'asc' });
       const messages = list(record(answer?.body)['data']).map(record);
+      newest = messages.at(-1) ?? newest;
       for (const message of messages) {
         if (message['type'] === 'user') plan += 1;
         putSecondMessage(said, message, folder, `plan-${plan}`);
@@ -223,7 +228,7 @@ class SecondGeneration {
       const next = messages.length > 0 ? words(record(record(answer?.body)['cursor'])['next']) : undefined;
       cursor = next === cursor ? undefined : next;
     } while (cursor);
-    return said.finish({ title: titleOf(about), cwd: folder });
+    return said.finish({ title: titleOf(about), cwd: folder, end: newest && positionOf(newest) });
   }
 
   private async rows(cwd: string | undefined): Promise<readonly ProgramConversation[]> {
@@ -249,11 +254,11 @@ class SecondGeneration {
   }
 }
 
-function putSecondMessage(said: StoredMessages, message: Fields, cwd: string, planId: string): void {
+export function putSecondMessage(said: StoredMessages, message: Fields, cwd: string, planId: string): void {
   const times = record(message['time']);
   const createdAt = time(times['created']);
   if (message['type'] === 'user') {
-    putUser(said, writtenInV2(message), createdAt);
+    putUser(said, String(message['id']), writtenInV2(message), createdAt);
     return;
   }
   // The rest is OpenCode's own: reminders, changes of the model or agent, summaries.
@@ -266,10 +271,14 @@ function putSecondMessage(said: StoredMessages, message: Fields, cwd: string, pl
     else if (part['type'] === 'reasoning') said.thinking(String(part['text'] ?? ''), time(partTimes['completed']) ?? createdAt);
     else if (part['type'] === 'tool') putSecondCall(said, part, cwd, planId, String(message['id']), createdAt);
   }
-  if (message['error'] === undefined) return;
-  if (/abort|interrupt/i.test(String(record(message['error'])['type'])) || message['finish'] === 'aborted') said.stopped();
-  else said.failed(errorText(message['error']), time(times['completed']));
+  if (isStoppedV2(message)) said.stopped();
+  else if (message['error'] !== undefined && !isAborted(message)) said.failed(errorText(message['error']), time(times['completed']));
 }
+
+const isAborted = ({ error, finish }: Fields): boolean => finish === 'aborted' || /abort|interrupt/i.test(String(record(error)['type']));
+
+/** The mark stays on an answer that went on afterwards and came to its end. */
+export const isStoppedV2 = (message: Fields): boolean => isAborted(message) && message['finish'] !== 'stop';
 
 function putSecondCall(
   said: StoredMessages,

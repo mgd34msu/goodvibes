@@ -5,7 +5,8 @@ import type {
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
-import { inEqualParts, jsonOf, JsonReader } from '@goodvibes/contracts/long-json';
+import { cutAnew, jsonOf, JsonReader } from '@goodvibes/contracts/long-json';
+import type { LargerMessages } from '@goodvibes/relay-protocol';
 import { inSteps } from './in-steps.ts';
 import { WS_READY_STATE_OPEN } from './mobile-adapter.ts';
 import { NotReachedError } from './not-reached.ts';
@@ -109,12 +110,16 @@ export interface PendingRpc {
 }
 
 /** A message that comes in chunks. */
-export class PendingChunkStream {
-  id: string | undefined;
-  message = new JsonReader();
-  chunks = 0;
-  chars = 0;
+interface PendingMessage {
+  readonly message: JsonReader;
+  chunks: number;
+  chars: number;
 }
+
+/** Those of one connection, by the ids in their chunks: chunks of several can come mixed. */
+export type PendingMessages = Map<string, PendingMessage>;
+/** The service begins fewer at once. */
+const MOST_PENDING_MESSAGES = 16;
 
 function arePubKeysEqual(a: Uint8Array | string | undefined, b: Uint8Array | string | undefined): boolean {
   if (a === b) return true;
@@ -151,7 +156,7 @@ function* chunksOf(pieces: Iterable<string>): Generator<string> {
   const id = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   let index = 0;
   let chars = 0;
-  for (const { data, final } of inEqualParts(pieces, WEBSOCKET_CHUNK_CHARS)) {
+  for (const { data, final } of cutAnew(pieces, () => WEBSOCKET_CHUNK_CHARS)) {
     chars += data.length;
     if (chars > WEBSOCKET_MAX_MESSAGE_CHARS) {
       throw new Error(`This is too long to be sent: a message to the service can have ${WEBSOCKET_MAX_MESSAGE_CHARS.toLocaleString('en-US')} characters at most.`);
@@ -206,12 +211,8 @@ export class SocketSender {
 /** A message that isn't long, whole or in chunks. */
 const partsOf = (json: string): readonly string[] => (json.length <= WEBSOCKET_CHUNK_CHARS ? [json] : [...chunksOf([json])]);
 
-function resetChunkState(chunkState: PendingChunkStream): void {
-  Object.assign(chunkState, new PendingChunkStream());
-}
-
-/** The message that `raw` is, or the one that it completes. */
-export function reassembleIncomingWsMessage(chunkState: PendingChunkStream, raw: string): unknown {
+/** The message that `raw` is, or the one that it completes. A whole one can come between the chunks of others. */
+export function reassembleIncomingWsMessage(pending: PendingMessages, raw: string): unknown {
   if (raw.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS) return undefined;
   let parsedJson: unknown;
   try {
@@ -219,43 +220,29 @@ export function reassembleIncomingWsMessage(chunkState: PendingChunkStream, raw:
   } catch {
     return undefined;
   }
-  if (!parsedJson || typeof parsedJson !== 'object' || (parsedJson as { type?: unknown }).type !== 'chunk') {
-    if (chunkState.id !== undefined) {
-      resetChunkState(chunkState);
-    }
-    return parsedJson;
-  }
+  if (!parsedJson || typeof parsedJson !== 'object' || (parsedJson as { type?: unknown }).type !== 'chunk') return parsedJson;
   const chunk = parseWsChunkFrame(parsedJson);
-  if (!chunk) {
-    resetChunkState(chunkState);
-    return undefined;
-  }
+  if (!chunk) return undefined;
   const { id, index, final, data } = chunk;
-  const maxChunkParts = WEBSOCKET_MAX_CHUNKS + 16;
+  const known = pending.get(id) ?? { message: new JsonReader(), chunks: 0, chars: 0 };
+  pending.delete(id);
   if (
-    data.length > WEBSOCKET_CHUNK_CHARS
-    || index !== chunkState.chunks
-    || (chunkState.id !== undefined && id !== chunkState.id)
-    || chunkState.chars + data.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS
+    index !== known.chunks
+    || known.chars + data.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS
     || (!final && data.length === 0)
-    || chunkState.chunks >= maxChunkParts
-  ) {
-    resetChunkState(chunkState);
-    return undefined;
-  }
-  const { message } = chunkState;
+    || known.chunks >= WEBSOCKET_MAX_CHUNKS + 16
+    || pending.size >= MOST_PENDING_MESSAGES
+  ) return undefined;
   try {
-    message.add(data);
-    chunkState.id = id;
-    chunkState.chunks += 1;
-    chunkState.chars += data.length;
-    if (!final) return undefined;
-    resetChunkState(chunkState);
-    return message.end();
+    known.message.add(data);
+    known.chunks += 1;
+    known.chars += data.length;
+    if (final) return known.message.end();
+    pending.set(id, known);
   } catch {
-    resetChunkState(chunkState);
-    return undefined;
+    // Not JSON: nothing is left of it.
   }
+  return undefined;
 }
 
 /** The number of the event in a frame of the service; 0 when it is none, or has none. */
@@ -342,6 +329,8 @@ export interface ClientTransportContext {
   relayCheckTimer: ReturnType<typeof setTimeout> | null;
   /** When something came over the socket, a piece of a large message too. */
   lastHeardAt: number;
+  /** What came over the newest socket of messages that take several pieces. */
+  larger: (() => LargerMessages) | null;
   snapshotResyncInFlight: boolean;
   openResolve: (() => void) | null;
   openReject: ((err: Error) => void) | null;

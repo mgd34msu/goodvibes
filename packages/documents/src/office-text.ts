@@ -1,84 +1,149 @@
-/** The text of an Office file as Markdown, for a model that cannot open the file itself. */
-import type { ArchiveOptions } from './archive.ts';
+/** The text of an Office file as Markdown, for a model that cannot open the file itself. It comes piece by piece. */
+import { Archive, DamagedDocument, type ArchiveOptions, type FileParts } from './archive.ts';
 import {
+  docxBlocks,
+  docxNotes,
   noteMark,
-  parseDocxDocument,
-  parsePptxDocument,
-  parseXlsxDocument,
+  pptxSlides,
+  Workbook,
   type DocxBlock,
+  type Keeps,
   type OfficeKind,
-  type OfficeLimits,
+  type PptxSlide,
+  type SheetRow,
 } from './office.ts';
 
-const MAX_OUTPUT_CHARS = 1024 * 1024;
+export interface OfficeTextOptions extends ArchiveOptions {
+  readonly keeps?: Keeps | undefined;
+}
 
-/** All that tells what an Office file says. Pictures and fonts are not read. */
-export const OFFICE_ARCHIVE: ArchiveOptions = {
-  wants: (path) => /\.(?:xml|rels)$/i.test(path), maxEntries: 20_000, maxEntryBytes: 64 * 1024 * 1024, maxTotalBytes: 64 * 1024 * 1024,
-};
-
-const LIMITS: OfficeLimits = {
-  maxBlocks: 10_000,
-  maxRows: 10_000,
-  maxColumns: 512,
-  maxCells: 200_000,
-};
+/** The first rows of a sheet say how wide its table is. */
+const FIRST_ROWS = 1_000;
+/** More empty cells than this in a row are counted instead of written. */
+const MOST_EMPTY = 100;
 
 export function officeKindOf(name: string): OfficeKind | undefined {
   return (/\.(docx|xlsx|pptx)$/i.exec(name)?.[1]?.toLowerCase() as OfficeKind | undefined);
 }
 
-function table(rows: readonly (readonly string[])[]): string {
-  const width = rows.reduce((most, row) => Math.max(most, row.length), 0);
-  const line = (row: readonly string[]): string =>
-    `| ${Array.from({ length: width }, (_, i) => (row[i] ?? '').replace(/\|/g, '\\|').replace(/\n/g, '<br>')).join(' | ')} |`;
-  const [head, ...rest] = rows;
-  return head ? [line(head), `|${' --- |'.repeat(width)}`, ...rest.map(line)].join('\n') : '';
+/** `toLocaleString` takes too long for one in each row. */
+const inThousands = (count: number): string => String(count).replace(/\B(?=(?:\d{3})+$)/g, ',');
+
+const inTable = (text: string): string => (text.includes('|') || text.includes('\n') ? text.replaceAll('|', '\\|').replaceAll('\n', '<br>') : text);
+
+const lineOf = (cells: readonly string[]): string => `| ${cells.join(' | ')} |`;
+
+/** The lines of a table. A row that is a little narrower than the others is filled up. */
+function linesOf(rows: readonly (readonly string[])[], width: number): string[] {
+  return rows.map((row) => (row.length < width && width - row.length <= MOST_EMPTY ? lineOf([...row, ...Array<string>(width - row.length).fill('')]) : lineOf(row)));
 }
 
-function docxBlock(block: DocxBlock): string {
+function wholeTable(rows: readonly (readonly string[])[]): string {
+  const width = rows.reduce((most, row) => Math.max(most, row.length), 0);
+  const [head, ...rest] = linesOf(rows, width);
+  return head === undefined ? '' : [head, `|${' --- |'.repeat(width)}`, ...rest].join('\n');
+}
+
+function cellsOf({ columns, texts }: SheetRow): readonly string[] {
+  const cells: string[] = [];
+  let next = 0;
+  for (const [i, column] of columns.entries()) {
+    const empty = column - next;
+    if (empty > MOST_EMPTY) cells.push(`[${inThousands(empty)} empty cells]`);
+    else for (let n = 0; n < empty; n += 1) cells.push('');
+    cells.push(inTable(texts[i] ?? ''));
+    next = column + 1;
+  }
+  return cells;
+}
+
+/** The table of a sheet whose rows come piece by piece. */
+class SheetText {
+  private first: (readonly string[])[] = [];
+  private width: number | undefined;
+
+  /** What there is to write now: nothing as long as the first rows are gathered. */
+  add(rows: readonly SheetRow[]): string {
+    const cells = rows.map(cellsOf);
+    if (this.width !== undefined) return linesOf(cells, this.width).map((line) => `\n${line}`).join('');
+    this.first.push(...cells);
+    return this.first.length < FIRST_ROWS ? '' : this.begin();
+  }
+
+  end(): string {
+    return this.width === undefined ? this.begin() : '';
+  }
+
+  private begin(): string {
+    const { first } = this;
+    this.first = [];
+    this.width = first.reduce((most, row) => Math.max(most, row.length), 0);
+    return wholeTable(first);
+  }
+}
+
+function docxText(block: DocxBlock): string {
   if (block.kind === 'heading') return `${'#'.repeat(block.level)} ${block.text}`;
-  if (block.kind === 'table') return table(block.rows);
+  if (block.kind === 'table') return wholeTable(block.rows.map((row) => row.map(inTable)));
   return block.listLevel === undefined ? block.text : `${'  '.repeat(block.listLevel)}- ${block.text}`;
 }
 
-async function sectionsOf(kind: OfficeKind, bytes: Uint8Array, limits: OfficeLimits): Promise<{ readonly sections: readonly string[]; readonly isCut: boolean; readonly remarks: readonly string[] }> {
-  if (kind === 'docx') {
-    const { blocks, notes = [], isCut } = await parseDocxDocument(bytes, limits);
-    const said = notes.map((note) => `${noteMark(note.kind, note.id)}: ${note.author ? `${note.author}: ` : ''}${note.text}`);
-    return { sections: [...blocks.map(docxBlock), ...said], isCut: isCut === true, remarks: [] };
-  }
-  if (kind === 'xlsx') {
-    const { sheets, hasMissingResults } = await parseXlsxDocument(bytes, limits);
-    return {
-      sections: sheets.filter((sheet) => sheet.rows.length > 0).flatMap((sheet) => [`## ${sheet.name}`, table(sheet.rows)]),
-      isCut: sheets.some((sheet) => sheet.isCut),
-      remarks: hasMissingResults ? ['[An empty cell here can hold a formula: the file was saved without the results of some of its formulas.]'] : [],
-    };
-  }
-  const { slides } = await parsePptxDocument(bytes, limits);
-  const hasText = slides.some((slide) => slide.paragraphs.length > 0 || slide.notes);
-  return {
-    sections: !hasText ? [] : slides.flatMap((slide) => [
-      `## Slide ${slide.index}${slide.paragraphs.length > 0 ? `: ${slide.title}` : ''}`,
-      ...slide.paragraphs.filter((paragraph) => paragraph !== slide.title || slide.paragraphs.length > 1),
-      ...(slide.notes ? [`Notes: ${slide.notes.join('\n')}`] : []),
-    ]),
-    isCut: false,
-    remarks: [],
+/** All that a file says. Throws when it is not what its name says or holds no text; when it is damaged further on, that stands at the end. */
+export async function* officeTextPieces(kind: OfficeKind, file: FileParts, options: OfficeTextOptions = {}): AsyncGenerator<string> {
+  let hasBegun = false;
+  /** Sections have an empty line between them. */
+  const section = (text: string): string => {
+    const before = hasBegun ? '\n\n' : '';
+    hasBegun = true;
+    return before + text;
   };
-}
-
-/** Throws when the file is not what its name says, unpacks to more than 64 MB, or holds no text. `inBackground`: see `ArchiveOptions`. */
-export async function officeText(kind: OfficeKind, bytes: Uint8Array, inBackground?: ArchiveOptions['inBackground']): Promise<string> {
-  const { sections, isCut, remarks } = await sectionsOf(kind, bytes, { ...LIMITS, archive: { ...OFFICE_ARCHIVE, inBackground } });
-  const text = sections.join('\n\n').trimEnd();
-  if (!text.trim()) throw new Error('There is no text in this file.');
-  const isLong = text.length > MAX_OUTPUT_CHARS;
-  return [
-    // Without the first half of an emoji at the end.
-    isLong ? text.slice(0, MAX_OUTPUT_CHARS).replace(/[\ud800-\udbff]$/, '') : text,
-    ...remarks,
-    ...(isCut || isLong ? ['[The file goes on. This is only the first part of its text.]'] : []),
-  ].join('\n\n');
+  let place = 'The file goes on';
+  /** The first rows of a sheet that aren't written yet. */
+  let gathered = (): string => '';
+  try {
+    const archive = await Archive.open(file, options);
+    if (kind === 'docx') {
+      for await (const block of docxBlocks(archive)) yield section(docxText(block));
+      for await (const note of docxNotes(archive)) yield section(`${noteMark(note.kind, note.id)}: ${note.author ? `${note.author}: ` : ''}${note.text}`);
+    } else if (kind === 'xlsx') {
+      const workbook = await Workbook.open(archive, options.keeps);
+      for (const [i, name] of workbook.names().entries()) {
+        const table = new SheetText();
+        let isInTable = false;
+        const next = (text: string): string => {
+          if (text === '' || isInTable) return text;
+          isInTable = true;
+          return section(`## ${name}\n\n${text}`);
+        };
+        gathered = () => next(table.end());
+        for await (const rows of workbook.rows(i)) {
+          const last = rows.at(-1);
+          if (!last) continue;
+          yield next(table.add(rows));
+          place = `The sheet "${name}" goes on after row ${inThousands(last.number)}`;
+        }
+        yield gathered();
+      }
+      if (hasBegun && workbook.hasMissingResults) {
+        yield section('[An empty cell here can hold a formula: the file was saved without the results of some of its formulas.]');
+      }
+    } else {
+      const slides: PptxSlide[] = [];
+      for await (const slide of pptxSlides(archive)) {
+        slides.push(slide);
+        // The numbers of slides that say nothing are no text.
+        if (!hasBegun && slide.paragraphs.length === 0 && !slide.notes) continue;
+        for (const { index, title, paragraphs, notes } of slides.splice(0)) {
+          yield section(`## Slide ${index}${paragraphs.length > 0 ? `: ${title}` : ''}`);
+          for (const paragraph of paragraphs) if (paragraph !== title || paragraphs.length > 1) yield section(paragraph);
+          if (notes) yield section(`Notes: ${notes.join('\n')}`);
+        }
+      }
+    }
+  } catch (err) {
+    yield gathered();
+    if (!hasBegun) throw err;
+    yield section(`[${place}, but the rest can't be read. ${err instanceof Error ? err.message : String(err)}]`);
+  }
+  if (!hasBegun) throw new DamagedDocument('There is no text in this file.');
 }

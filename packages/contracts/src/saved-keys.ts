@@ -27,6 +27,11 @@ const SERVICES: readonly (readonly [string, string])[] = [
   ['AZURE_SPEECH_', 'Azure Speech'],
   ['GOODVIBES_PIPER_', 'Piper'],
   ['GOODVIBES_WHISPER_', 'Whisper'],
+  ['MATRIX_', 'Matrix'],
+  ['TEAMS_', 'Teams'],
+  ['MATTERMOST_', 'Mattermost'],
+  ['IRC_', 'IRC'],
+  ['NTFY_', 'ntfy'],
 ];
 
 const KINDS: Readonly<Record<string, string>> = {
@@ -34,6 +39,7 @@ const KINDS: Readonly<Record<string, string>> = {
   PAT: 'token',
   API_TOKEN: 'token',
   ACCESS_TOKEN: 'access token',
+  BOT_TOKEN: 'token',
   API_KEY: 'key',
   KEY: 'key',
   REGION: 'region',
@@ -42,6 +48,9 @@ const KINDS: Readonly<Record<string, string>> = {
   API_BASE: 'address',
   BASE_URL: 'address',
   API_URL: 'address',
+  SERVER_URL: 'address',
+  HOMESERVER_URL: 'address',
+  SERVICE_URL: 'address',
   URL: 'address',
   HOST: 'address',
   USER: 'user name',
@@ -77,9 +86,14 @@ export const notEntered = (key: string): string => `The ${nameOf(key)} is not en
 export const hasLineBreak = (key: string): string => `The ${nameOf(key)} has a line break in it. Enter it again.`;
 export const cantBeRead = (key: string): string => `The ${nameOf(key)} can't be read from where it is kept (${key}).`;
 
+const EXAMPLES: Readonly<Record<string, string>> = {
+  IRC_SERVER_URL: 'ircs://irc.example.com',
+  TEAMS_SERVICE_URL: 'https://smba.trafficmanager.net',
+};
+
 /** For what was typed instead of an address. */
 export const hasToLookLike = (addressKey: string): string =>
-  `The ${nameOf(addressKey)} has to look like https://${(serviceOf(addressKey)?.[1] ?? 'server').toLowerCase().replaceAll(' ', '')}.example.com.`;
+  `The ${nameOf(addressKey)} has to look like ${EXAMPLES[addressKey] ?? `https://${(serviceOf(addressKey)?.[1] ?? 'server').toLowerCase().replaceAll(' ', '')}.example.com`}.`;
 
 /** Nobody has said yet that the saved token is for this address: whatever else runs on the computer could have set it. */
 export const addressNotSaved = (tokenKey: string, addressKey: string): string =>

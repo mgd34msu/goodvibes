@@ -95,6 +95,7 @@ import {
   type ClusterTransport,
   type InboundAuthAttempt,
   type InboundAuthDecision,
+  type LeadRules,
   type OutboundAuthAttempt,
   type OutboundAuthDecision,
   type PersistedGroupMaterial,
@@ -149,6 +150,7 @@ export abstract class ClusterGroupStateBase {
   protected pendingLeavePromise: Promise<void> | null = null;
   protected activeElectionStop: Promise<void> | null = null;
   protected pendingElectionStart: Promise<void> | null = null;
+  leadRules: LeadRules | undefined;
   protected election: ElectionNode | null = null;
   protected detachCurrentElection: (() => void) | null = null;
   protected readonly extraGates: ClusterConsumerGate[] = [];
@@ -1071,8 +1073,13 @@ export abstract class ClusterGroupStateBase {
       },
       send: (msg) => {
         if (detached || this.material?.groupId !== owningGroupId) return;
-        this.broadcastEnvelope('election', msg);
+        const each = this.leadRules?.tells(msg);
+        if (!each) this.broadcastEnvelope('election', msg);
+        else for (const [peerId, told] of each) if (told) this.broadcastEnvelope('election', told, peerId);
       },
+      mayLead: (surfaceId) => this.leadRules?.mayLead(surfaceId) !== false,
+      mayHandOn: (surfaceId, peerId) => this.leadRules?.mayHandOn(surfaceId, peerId) !== false,
+      holdingsFor: (surfaceId) => this.leadRules?.holdingsFor(surfaceId),
     });
     for (const role of CLUSTER_ROLE_NAMES) {
       node.registerGate(
@@ -1737,6 +1744,19 @@ export abstract class ClusterGroupStateBase {
 
   getConfigReplica(): ConfigReplicaState {
     return this.configState;
+  }
+
+  /** The highest number under which a machine of the group has led a surface, as far as is known here. */
+  leadNumber(surfaceId: string): number {
+    return this.collectCurrentFencingTokens()[surfaceId] ?? 0;
+  }
+
+  giveUpLead(surfaceId: string): void {
+    this.election?.giveUp(surfaceId);
+  }
+
+  announceLead(surfaceId: string): void {
+    this.election?.announceAgain(surfaceId);
   }
 
   /** Notify cluster election & timers that the host woke from sleep/suspend. */

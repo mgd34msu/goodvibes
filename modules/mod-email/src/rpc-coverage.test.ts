@@ -91,7 +91,7 @@ describe('mod-email RPC coverage', () => {
       await mod.setup(harness.ctx);
 
       // Unknown account fails closed on sync and returns false on remove
-      await expect(harness.call('email.accounts.sync', { accountId: 'missing_acct' })).rejects.toThrow(/Unknown email account/);
+      await expect(harness.call('email.accounts.sync', { accountId: 'missing_acct' })).rejects.toThrow(/not connected/);
       expect(await harness.call('email.accounts.remove', { id: 'missing_acct' })).toEqual({ removed: false });
 
       const acct = await harness.call('email.accounts.register', {

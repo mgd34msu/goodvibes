@@ -1,5 +1,57 @@
-/** Reads the pages of a TIFF. A library undoes the compression; what the numbers mean is worked out here. */
-import { checkSize, ofUnknownKind, UnreadablePicture, type Pixels } from './pixels.ts';
+/** Reads the pages of a TIFF. Libraries undo the compression; what the numbers mean is worked out here. */
+import { inflateRawSync, zstdDecompressSync } from 'node:zlib';
+import { isPhoto } from './picture-types.ts';
+import { checkSize, ofUnknownKind, pixelsIn, UnreadablePicture, type Pixels } from './pixels.ts';
+import {
+  BLACK_IS_ZERO,
+  BY_PALETTE,
+  byteMaker,
+  CMYK,
+  coloursOf,
+  FLOAT,
+  isLab,
+  labByteMaker,
+  numbersOfColour,
+  RGB,
+  toRgb,
+  YCBCR,
+} from './tiff-colours.ts';
+import {
+  BITS,
+  COLOURS,
+  COMPRESSION,
+  EXTRA_SAMPLES,
+  FAX_OPTIONS,
+  FILL_ORDER,
+  first,
+  HEIGHT,
+  INKS,
+  JPEG_TABLES,
+  OLD_JPEG_AC,
+  OLD_JPEG_AT,
+  OLD_JPEG_DC,
+  OLD_JPEG_QUANTIZATION,
+  OLD_JPEG_RESTART,
+  OLD_JPEG_WAY,
+  ORIENTATION,
+  pagesIn,
+  PALETTE,
+  partsOf,
+  PLANES,
+  PREDICTOR,
+  ROWS_PER_STRIP,
+  SAMPLE_FORMAT,
+  SAMPLES,
+  STRIP_SIZES,
+  STRIPS,
+  SUBSAMPLING,
+  tag,
+  TILE_HEIGHT,
+  TILE_WIDTH,
+  WIDTH,
+  type Page,
+  type Part,
+} from './tiff-entries.ts';
 import { jpegIn, olderPart, partWithTables, readJpeg, SCAN, type JpegDecoder, type JpegSamples, type OlderJpeg } from './tiff-jpegs.ts';
 
 /** What the library is told about a part of a page. It adds the unpacked `data`. */
@@ -13,14 +65,6 @@ export interface Utif {
   readonly JpegDecoder: JpegDecoder;
 }
 
-/** Where the entries of a page stand in the file, twelve bytes each. */
-interface Page {
-  readonly view: DataView;
-  readonly isLittleEndian: boolean;
-  readonly start: number;
-  readonly count: number;
-}
-
 type Numbers = Uint8Array | Uint8ClampedArray | Uint16Array | Uint32Array | Float32Array | Float64Array;
 
 export interface TiffPage {
@@ -30,61 +74,28 @@ export interface TiffPage {
   readonly orientation: number;
 }
 
-/** The numbers the format has for what is used here. */
-const WIDTH = 256;
-const HEIGHT = 257;
-const BITS = 258;
-const COMPRESSION = 259;
-const COLOURS = 262;
-const FILL_ORDER = 266;
-const STRIPS = 273;
-const ORIENTATION = 274;
-const SAMPLES = 277;
-const ROWS_PER_STRIP = 278;
-const STRIP_SIZES = 279;
-const PLANES = 284;
-const FAX_OPTIONS = 292;
-const PREDICTOR = 317;
-const PALETTE = 320;
-const TILE_WIDTH = 322;
-const TILE_HEIGHT = 323;
-const TILES = 324;
-const TILE_SIZES = 325;
-const INKS = 332;
-const EXTRA_SAMPLES = 338;
-const SAMPLE_FORMAT = 339;
-const JPEG_TABLES = 347;
-const OLD_JPEG_WAY = 512;
-const OLD_JPEG_AT = 513;
-const OLD_JPEG_RESTART = 515;
-const OLD_JPEG_QUANTIZATION = 519;
-const OLD_JPEG_DC = 520;
-const OLD_JPEG_AC = 521;
-const SUBSAMPLING = 530;
-
 const PLAIN = 1;
 const FAX: ReadonlySet<number> = new Set([2, 3, 4]);
 const OLD_JPEG = 6;
 const JPEG = 7;
-/** LZW and the two of Deflate: only with these can a number be the difference to the one before it. */
-const PREDICTABLE: ReadonlySet<number> = new Set([5, 8, 32_946]);
-const COMPRESSIONS: ReadonlySet<number> = new Set([PLAIN, ...FAX, OLD_JPEG, JPEG, 32_773, ...PREDICTABLE]);
+const ZSTANDARD = 50_000;
+const WEBP = 50_001;
+const DEFLATE: ReadonlySet<number> = new Set([8, 32_946]);
+/** The first is LZW. Only with these can a number be the difference to the one before it. */
+const PREDICTABLE: ReadonlySet<number> = new Set([5, ...DEFLATE, ZSTANDARD]);
+const COMPRESSIONS: ReadonlySet<number> = new Set([PLAIN, ...FAX, OLD_JPEG, JPEG, 32_773, WEBP, ...PREDICTABLE]);
+/** With these each part of a page is a picture of its own. */
+const PICTURES: ReadonlySet<number> = new Set([OLD_JPEG, JPEG, WEBP]);
+const OTHER_COMPRESSIONS: Readonly<Record<number, string>> = {
+  34_661: 'JBIG', 34_676: 'SGILog', 34_677: 'SGILog', 34_712: 'JPEG 2000', 34_887: 'LERC', 34_925: 'LZMA', 50_002: 'JPEG XL', 52_546: 'JPEG XL',
+};
+const OTHER_COLOURS: Readonly<Record<number, string>> = {
+  4: 'a mask', 32_803: 'the raw picture of a camera', 32_844: 'in the colours of LogLuv', 32_845: 'in the colours of LogLuv', 34_892: 'the raw picture of a camera',
+};
 
 const DIFFERENCES = 2;
 const DIFFERENCES_OF_BYTES = 3;
 
-const WHITE_IS_ZERO = 0;
-const BLACK_IS_ZERO = 1;
-const RGB = 2;
-const BY_PALETTE = 3;
-const CMYK = 5;
-const YCBCR = 6;
-/** How many numbers a colour takes. */
-const NUMBERS_OF: Readonly<Record<number, number>> = {
-  [WHITE_IS_ZERO]: 1, [BLACK_IS_ZERO]: 1, [RGB]: 3, [BY_PALETTE]: 1, [CMYK]: 4, [YCBCR]: 3,
-};
-
-const FLOAT = 3;
 /** How many bits of the short ones come after the point, and what is taken off the power of two. */
 const SHORT_FLOATS: Readonly<Record<number, readonly [number, number]>> = { 16: [10, 15], 24: [16, 63] };
 
@@ -94,67 +105,7 @@ const REVERSED = Uint8Array.from({ length: 256 }, (_, byte) => {
   return reversed;
 });
 
-/** How many bytes a number of each kind of entry takes, and how it is read. The kinds that hold text or fractions are not needed. */
-const KINDS: Readonly<Record<number, readonly [number, 'getUint8' | 'getUint16' | 'getUint32' | 'getInt8' | 'getInt16' | 'getInt32']>> = {
-  1: [1, 'getUint8'], 3: [2, 'getUint16'], 4: [4, 'getUint32'], 6: [1, 'getInt8'], 7: [1, 'getUint8'], 8: [2, 'getInt16'], 9: [4, 'getInt32'], 13: [4, 'getUint32'],
-};
-
 const damaged = (): UnreadablePicture => new UnreadablePicture('It is damaged.');
-
-/**
- * The pages, each named once: a damaged file can lead back to one that has been there. Their entries never lie over one
- * another. Where they do, a small file can name so many that they are never read to the end, so it ends once they are larger
- * together than the file.
- */
-function pagesIn(view: DataView): readonly Page[] {
-  const isLittleEndian = view.getUint8(0) === 0x49;
-  const pages = new Map<number, Page>();
-  let left = view.byteLength;
-  for (let at = view.getUint32(4, isLittleEndian); at !== 0 && at + 2 <= view.byteLength && left > 0 && !pages.has(at);) {
-    const start = at + 2;
-    const count = view.getUint16(at, isLittleEndian);
-    pages.set(at, { view, isLittleEndian, start, count });
-    const end = start + count * 12;
-    left -= end + 4 - at;
-    at = end + 4 <= view.byteLength ? view.getUint32(end, isLittleEndian) : 0;
-  }
-  return [...pages.values()];
-}
-
-/** The numbers of an entry, as far as the file has them: it can say that there are billions. */
-function tag({ view, isLittleEndian, start, count }: Page, id: number): readonly number[] | undefined {
-  for (let at = start; at < start + count * 12 && at + 12 <= view.byteLength; at += 12) {
-    if (view.getUint16(at, isLittleEndian) !== id) continue;
-    const [size, read] = KINDS[view.getUint16(at + 2, isLittleEndian)] ?? [];
-    if (!size || !read) return undefined;
-    const claimed = view.getUint32(at + 4, isLittleEndian);
-    const from = claimed * size <= 4 ? at + 8 : view.getUint32(at + 8, isLittleEndian);
-    const length = Math.min(claimed, Math.floor((view.byteLength - from) / size));
-    return length > 0 ? Array.from({ length }, (_, i) => view[read](from + i * size, isLittleEndian)) : undefined;
-  }
-  return undefined;
-}
-
-const first = (page: Page, id: number, otherwise: number): number => tag(page, id)?.[0] ?? otherwise;
-
-interface Part {
-  readonly start: number;
-  /** As far as the file has it. */
-  readonly size: number;
-  readonly isCut: boolean;
-}
-
-/** Where the strips or tiles of a page stand in the file. */
-function partsOf(page: Page, isTiled: boolean, fileSize: number): readonly Part[] {
-  const starts = tag(page, isTiled ? TILES : STRIPS) ?? [];
-  const sizes = tag(page, isTiled ? TILE_SIZES : STRIP_SIZES);
-  return starts.map((start, i) => {
-    const next = starts[i + 1] ?? 0;
-    // Old programs left the sizes out.
-    const size = sizes?.[i] ?? (next > start ? next : fileSize) - start;
-    return { start, size: Math.max(0, Math.min(size, fileSize - start)), isCut: start + size > fileSize };
-  });
-}
 
 /** The older way to put a JPEG into a TIFF. Often the whole of it stands in one piece. */
 function wholeOlderJpeg(file: Uint8Array, page: Page, parts: readonly Part[]): Uint8Array | undefined {
@@ -261,21 +212,6 @@ function undoDifferencesOfBytes(data: Uint8Array, lineSize: number, perPixel: nu
   }
 }
 
-/** Makes a byte of a number: 0 for the least one it can be, 255 for the most. */
-function byteMaker(bits: number, format: number, isLinear: boolean): (number: number) => number {
-  if (format === FLOAT) {
-    return (number) => {
-      const light = Math.min(1, Math.max(0, number));
-      const shown = !isLinear ? light : light < 0.0031308 ? 12.92 * light : 1.055 * light ** (1 / 2.4) - 0.055;
-      return Math.round(shown * 255);
-    };
-  }
-  if (bits === 32) return (number) => number >>> 24;
-  const most = 2 ** bits - 1;
-  const bytes = Uint8Array.from({ length: most + 1 }, (_, number) => Math.round((number * 255) / most));
-  return (number) => bytes[number]!;
-}
-
 /** Where a part of a page goes. What stands beside the page is left out. */
 interface Place {
   readonly rgba: Uint8Array;
@@ -300,28 +236,14 @@ function fillShared({ rgba, width, x, y, columns, lines }: Place, data: Uint8Arr
   }
 }
 
-/** Makes red, green and blue of what stands in their places. */
-function toRgb(pixels: Uint8Array, colours: number): void {
-  const rgba = new Uint8ClampedArray(pixels.buffer);
-  for (let i = 0; i < rgba.length; i += 4) {
-    const a = rgba[i]!;
-    const b = rgba[i + 1]!;
-    const c = rgba[i + 2]!;
-    if (colours === WHITE_IS_ZERO) {
-      rgba[i] = 255 - a;
-      rgba[i + 1] = 255 - b;
-      rgba[i + 2] = 255 - c;
-    } else if (colours === CMYK) {
-      const light = (255 - rgba[i + 3]!) / 255;
-      rgba[i] = (255 - a) * light;
-      rgba[i + 1] = (255 - b) * light;
-      rgba[i + 2] = (255 - c) * light;
-    } else {
-      rgba[i] = a + 1.402 * (c - 128);
-      rgba[i + 1] = a - 0.344136 * (b - 128) - 0.714136 * (c - 128);
-      rgba[i + 2] = a + 1.772 * (b - 128);
-    }
+/** Gives each pixel of a part the number it shares with its neighbours, for a colour that stands apart. */
+function sharedOut(numbers: Numbers, perLine: number, { columns, lines }: Place, across: number, down: number): Uint32Array {
+  const all = new Uint32Array(columns * lines);
+  for (let line = 0; line < lines; line += 1) {
+    const from = Math.floor(line / down) * perLine;
+    for (let column = 0; column < columns; column += 1) all[line * columns + column] = numbers[from + Math.floor(column / across)]!;
   }
+  return all;
 }
 
 function isNumberKnown(bits: number, format: number): boolean {
@@ -329,38 +251,78 @@ function isNumberKnown(bits: number, format: number): boolean {
   return format <= 4 && ((bits >= 1 && bits <= 16) || bits === 32);
 }
 
-function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Pixels {
-  checkSize(first(page, WIDTH, 0), first(page, HEIGHT, 0));
+/** What a page says about its numbers. */
+interface Meaning {
+  readonly compression: number;
+  readonly colours: number;
+  readonly samples: number;
+  readonly format: number;
+  /** How many bits a number has, for each number of a pixel. */
+  readonly bits: readonly number[];
+  readonly predictor: number;
+  /** Whether each number of a pixel has parts of its own. */
+  readonly isApart: boolean;
+  /** How many pixels share the numbers for the colour. */
+  readonly across: number;
+  readonly down: number;
+}
+
+function meaningOf(page: Page): Meaning {
   const compression = first(page, COMPRESSION, PLAIN);
-  const isJpeg = compression === JPEG || compression === OLD_JPEG;
   const samples = first(page, SAMPLES, 1);
-  const format = first(page, SAMPLE_FORMAT, 1);
-  const said = tag(page, BITS) ?? [1];
-  const isEven = new Set(said).size === 1;
-  const colours = first(page, COLOURS, samples >= 3 ? RGB : FAX.has(compression) ? WHITE_IS_ZERO : BLACK_IS_ZERO);
-  const needed = NUMBERS_OF[colours];
-  const predictor = PREDICTABLE.has(compression) ? first(page, PREDICTOR, 1) : 1;
-  const isApart = samples > 1 && first(page, PLANES, 1) === 2;
-  const isTiled = tag(page, TILE_WIDTH) !== undefined;
+  const colours = coloursOf(page);
   const [across = 2, down = 2] = colours === YCBCR ? tag(page, SUBSAMPLING) ?? [] : [1, 1];
-  const isShared = !isJpeg && across * down > 1;
+  return {
+    compression,
+    colours,
+    samples,
+    format: first(page, SAMPLE_FORMAT, 1),
+    bits: tag(page, BITS) ?? [1],
+    predictor: PREDICTABLE.has(compression) ? first(page, PREDICTOR, 1) : 1,
+    isApart: samples > 1 && first(page, PLANES, 1) === 2,
+    across,
+    down,
+  };
+}
 
-  const most = Math.max(...said);
-  const isPredictorKnown = predictor === 1 || predictor === DIFFERENCES || (predictor === DIFFERENCES_OF_BYTES && format === FLOAT);
+/** Why a page can't be read, so that it goes after "It is"; `undefined` when it can. */
+function whyUnknown(page: Page, { compression, colours, samples, format, bits, predictor, isApart, across, down }: Meaning): string | undefined {
+  const most = Math.max(...bits);
+  const isEven = new Set(bits).size === 1;
+  const isPicture = PICTURES.has(compression);
+  if (!COMPRESSIONS.has(compression)) {
+    const name = OTHER_COMPRESSIONS[compression];
+    return name ? `compressed with ${name}` : `compressed in an unusual way (number ${compression})`;
+  }
+  if (numbersOfColour(colours, samples) === undefined) return OTHER_COLOURS[colours] ?? `in unusual colours (number ${colours})`;
+  if (predictor !== 1 && predictor !== DIFFERENCES && !(predictor === DIFFERENCES_OF_BYTES && format === FLOAT)) return `compressed in an unusual way (predictor ${predictor})`;
+  if (!bits.every((one) => isNumberKnown(one, format)) || (isLab(colours) && (format === FLOAT || most > 16))) return `made of an unusual kind of numbers with ${most} bits`;
+  if (!isEven && !isApart && (format === FLOAT || predictor !== 1 || most > 16)) return 'made of numbers of different sizes';
+  if (FAX.has(compression) && (most !== 1 || (samples !== 1 && !isApart))) return 'compressed as a fax without being black and white';
+  if (colours === BY_PALETTE && (isPicture || most > 16 || format === FLOAT)) return 'a picture with a palette of an unusual kind';
+  if (colours === CMYK && first(page, INKS, 1) !== 1) return 'made for other inks than cyan, magenta, yellow and black';
+  if (compression === WEBP && isApart) return 'a WebP with its colours apart';
+  if (across * down > 1 && !isPicture && !isApart && (samples !== 3 || !isEven || most !== 8 || predictor !== 1)) return 'in colours several pixels share, in an unusual form';
+  if (compression === OLD_JPEG && first(page, OLD_JPEG_WAY, 1) !== 1) return 'a JPEG with exact numbers in the older form';
+  return undefined;
+}
 
-  if (!COMPRESSIONS.has(compression) || needed === undefined || !isPredictorKnown || !said.every((bits) => isNumberKnown(bits, format))
-    || (!isEven && !isApart && (format === FLOAT || predictor !== 1 || most > 16))
-    || (FAX.has(compression) && (most !== 1 || (samples !== 1 && !isApart)))
-    || (colours === BY_PALETTE && (isJpeg || most > 16 || format === FLOAT))
-    || (colours === CMYK && first(page, INKS, 1) !== 1)
-    || (colours === YCBCR && isApart && across * down > 1)
-    || (isShared && (samples !== 3 || !isEven || most !== 8 || predictor !== 1))
-    || (compression === OLD_JPEG && first(page, OLD_JPEG_WAY, 1) !== 1)) throw ofUnknownKind();
-  if (samples < needed && !isJpeg) throw damaged();
+async function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Promise<Pixels> {
+  checkSize(first(page, WIDTH, 0), first(page, HEIGHT, 0));
+  const meaning = meaningOf(page);
+  const { compression, colours, samples, format, bits: said, predictor, isApart, across, down } = meaning;
+  const why = whyUnknown(page, meaning);
+  if (why !== undefined) throw ofUnknownKind(why);
+  const isPicture = PICTURES.has(compression);
+  const isEven = new Set(said).size === 1;
+  const needed = numbersOfColour(colours, samples)!;
+  const isShared = !isPicture && !isApart && across * down > 1;
+  const isTiled = tag(page, TILE_WIDTH) !== undefined;
+  if (samples < needed && !isPicture) throw damaged();
 
   const known = partsOf(page, isTiled, file.length);
   const wholeJpeg = compression === OLD_JPEG ? wholeOlderJpeg(file, page, known) : undefined;
-  const whole = wholeJpeg && readJpeg(utif.JpegDecoder, wholeJpeg);
+  const whole = wholeJpeg && await readJpeg(utif.JpegDecoder, wholeJpeg, colours);
   const width = whole?.width ?? first(page, WIDTH, 0);
   const height = whole?.height ?? first(page, HEIGHT, 0);
   const planes = isApart && !whole ? samples : 1;
@@ -372,13 +334,23 @@ function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Pixels
   if (!whole && known.length < inPlane * planes) throw damaged();
   checkSize(besideOneAnother * partWidth, Math.ceil(height / partHeight) * partHeight);
 
-  const isReversed = first(page, FILL_ORDER, 1) === 2 && !isJpeg && !FAX.has(compression);
-  /** Undoes the compression of a part. */
-  const unpacked = ({ start, size, isCut }: Part, bitsInLine: number, lines: number, plainSize: number): Uint8Array => {
+  const isReversed = first(page, FILL_ORDER, 1) === 2 && !isPicture && !FAX.has(compression);
+  /** Undoes the compression of a part. `needed` is how many bytes of it the page can't do without. */
+  const unpacked = ({ start, size, isCut }: Part, bitsInLine: number, lines: number, neededSize: number): Uint8Array => {
     // How long a part is that is not compressed is known without what the file says.
-    const taken = compression === PLAIN ? plainSize : size;
-    if (compression === PLAIN ? start + plainSize > file.length : isCut) throw damaged();
+    const taken = compression === PLAIN ? neededSize : size;
+    if (compression === PLAIN ? start + neededSize > file.length : isCut) throw damaged();
     if (isReversed) for (let at = start; at < start + taken; at += 1) file[at] = REVERSED[file[at]!]!;
+    if (compression === ZSTANDARD || DEFLATE.has(compression)) {
+      const data = new Uint8Array(Math.ceil(bitsInLine / 8) * lines);
+      const packed = file.subarray(start, start + taken);
+      // A part can hold more than belongs to the page.
+      const options = { maxOutputLength: data.length * 2 };
+      const all = compression === ZSTANDARD ? zstdDecompressSync(packed, options) : inflateRawSync(packed.subarray(2), options);
+      if (all.length < neededSize) throw damaged();
+      data.set(all.subarray(0, data.length));
+      return data;
+    }
     const options = tag(page, FAX_OPTIONS);
     const given: Tags = {
       [`t${WIDTH}`]: [bitsInLine],
@@ -412,11 +384,16 @@ function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Pixels
     down: samples === 1 || isApart ? 1 : down,
     headAt: file[headAt] === 0xff && file[headAt + 1] === 0xd8 ? headAt : undefined,
   };
-  const jpegOf = ({ start, size }: Part, lines: number): JpegSamples => {
+  /** Reads a part that is a picture of its own, which should have so many pixels. */
+  const pictureOf = async ({ start, size }: Part, columns: number, lines: number): Promise<JpegSamples> => {
     const bytes = file.subarray(start, start + size);
+    if (compression === WEBP) {
+      const { rgba: numbers, ...sides } = await pixelsIn(bytes);
+      return { ...sides, perPixel: 4, bits: 8, numbers, isRgb: true };
+    }
     return readJpeg(utif.JpegDecoder, compression === JPEG
       ? partWithTables(bytes, tables && Uint8Array.from(tables))
-      : olderPart(file, older, bytes, partWidth, lines));
+      : olderPart(file, older, bytes, columns, lines), colours);
   };
 
   /** What the numbers of a pixel are, which a JPEG knows better than the entries of the page. */
@@ -436,7 +413,8 @@ function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Pixels
     const count = 2 ** bits;
     const isByPalette = meant === BY_PALETTE && !isAlpha;
     if (isByPalette && palette.length < count * 3) throw damaged();
-    const maker = isByPalette ? (number: number) => palette[number + place * count]! >> shift : byteMaker(bits, format, meant === RGB && !isAlpha);
+    const maker = isByPalette ? (number: number) => palette[number + place * count]! >> shift
+      : isLab(meant) && !isAlpha ? labByteMaker(page, meant, bits, place) : byteMaker(bits, format, meant === RGB && !isAlpha);
     makers.set(key, maker);
     return maker;
   };
@@ -445,7 +423,7 @@ function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Pixels
   const seen = alpha === -1 ? undefined : new Uint8Array(width * height);
   /** Puts the numbers of a part in their places. `plane` says which of a pixel's these are when each has a part of its own. */
   const show = (at: Place, numbers: Numbers, perLine: number, perPixel: number, depths: readonly number[], plane: number): void => {
-    const count = NUMBERS_OF[meant] ?? 0;
+    const count = numbersOfColour(meant, samples) ?? 0;
     for (let from = 0; from < perPixel; from += 1) {
       const sample = plane + from;
       const [into, step] = seen && sample === alpha ? [seen, 1] : [rgba, 4];
@@ -468,11 +446,21 @@ function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Pixels
     const part = known[index] ?? { start: 0, size: 0, isCut: false };
     // Some programs leave out what is empty.
     if (!whole && part.start === 0 && part.size === 0) continue;
-    if (isJpeg) {
-      const jpeg = whole ?? jpegOf(part, lines);
-      if (jpeg.width < at.columns || jpeg.height < at.lines) throw damaged();
-      if (!isApart) meant = jpeg.isRgb ? RGB : jpeg.perPixel >= needed ? colours : BLACK_IS_ZERO;
-      show(at, jpeg.numbers, jpeg.width * jpeg.perPixel, jpeg.perPixel, [jpeg.bits], plane);
+    // Apart from the others, the numbers for the colour make a smaller picture. Some programs write a full one all the same.
+    const canBeSmaller = isApart && across * down > 1 && (plane === 1 || plane === 2);
+    const smallWidth = canBeSmaller ? Math.ceil(partWidth / across) : partWidth;
+    const smallLines = canBeSmaller ? Math.ceil(lines / down) : lines;
+    if (isPicture) {
+      const picture = whole ?? await pictureOf(part, smallWidth, smallLines);
+      const perLine = picture.width * picture.perPixel;
+      if (canBeSmaller && (picture.width < partWidth || picture.height < lines)) {
+        if (picture.width < Math.ceil(at.columns / across) || picture.height < Math.ceil(at.lines / down) || picture.perPixel !== 1) throw damaged();
+        show(at, sharedOut(picture.numbers, perLine, at, across, down), at.columns, 1, [picture.bits], plane);
+        continue;
+      }
+      if (picture.width < at.columns || picture.height < at.lines) throw damaged();
+      if (!isApart) meant = picture.isRgb ? RGB : picture.perPixel >= needed ? colours : BLACK_IS_ZERO;
+      show(at, picture.numbers, perLine, picture.perPixel, [picture.bits], plane);
       continue;
     }
     if (isShared) {
@@ -483,18 +471,26 @@ function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Pixels
     }
     const perPixel = isApart ? 1 : samples;
     const depths = isEven ? [said[0]!] : isApart ? [said[plane] ?? said[0]!] : Array.from({ length: samples }, (_, i) => said[i] ?? said[0]!);
-    const perLine = partWidth * perPixel;
-    const bitsInLine = depths.length === 1 ? perLine * depths[0]! : partWidth * depths.reduce((sum, bits) => sum + bits, 0);
-    const lineSize = Math.ceil(bitsInLine / 8);
-    // Some programs fill up the last strip.
-    const data = unpacked(part, bitsInLine, partHeight, lineSize * lines).subarray(0, lineSize * lines);
     const [bits = 0] = depths;
+    const bitsIn = (columns: number): number => (depths.length === 1 ? columns * perPixel * bits : columns * depths.reduce((sum, one) => sum + one, 0));
+    const fullLine = Math.ceil(bitsIn(partWidth) / 8);
+    const smallLine = Math.ceil(bitsIn(smallWidth) / 8);
+    const smallSize = smallLine * smallLines;
+    // Some programs fill up the last strip.
+    const whatThereIs = compression === PLAIN && canBeSmaller && part.size < fullLine * lines
+      ? unpacked(part, bitsIn(smallWidth), smallLines, smallSize)
+      : unpacked(part, bitsIn(partWidth), partHeight, compression !== PLAIN && canBeSmaller ? smallSize : fullLine * lines);
+    const isSmaller = canBeSmaller && !whatThereIs.subarray(smallSize).some((byte) => byte !== 0);
+    const [inLine, lineSize, lineCount] = isSmaller ? [smallWidth, smallLine, smallLines] : [partWidth, fullLine, lines];
+    const data = whatThereIs.subarray(0, lineSize * lineCount);
+    const perLine = inLine * perPixel;
     if (predictor === DIFFERENCES_OF_BYTES) undoDifferencesOfBytes(data, lineSize, perPixel, bits / 8);
-    const numbers = numbersOf(data, perLine, lines, depths, file[0] === 0x49 || predictor === DIFFERENCES_OF_BYTES);
+    const numbers = numbersOf(data, perLine, lineCount, depths, file[0] === 0x49 || predictor === DIFFERENCES_OF_BYTES);
     if (predictor === DIFFERENCES) undoDifferences(numbers, perLine, perPixel, bits);
-    show(at, format === FLOAT ? floatsOf(numbers, bits) : numbers, perLine, perPixel, depths, plane);
+    if (isSmaller) show(at, sharedOut(numbers, perLine, at, across, down), at.columns, 1, depths, plane);
+    else show(at, format === FLOAT ? floatsOf(numbers, bits) : numbers, perLine, perPixel, depths, plane);
   }
-  if ([WHITE_IS_ZERO, CMYK, YCBCR].includes(meant)) toRgb(rgba, meant);
+  toRgb(rgba, meant);
 
   const isDarkened = tag(page, EXTRA_SAMPLES)?.[extra] === 1;
   for (let i = 0; i < rgba.length; i += 4) {
@@ -505,17 +501,19 @@ function pixelsOf(utif: Utif, file: Uint8Array<ArrayBuffer>, page: Page): Pixels
   return { width, height, rgba };
 }
 
-/** One after another, since a page can be large. */
-export function* tiffPages(utif: Utif, bytes: Uint8Array): Generator<TiffPage> {
+/** The pages. Each is read only when it is asked for, since one can be large, and fails without the others when it can't be read. */
+export function tiffPages(utif: Utif, bytes: Uint8Array): ReadonlyArray<() => Promise<TiffPage>> {
   const file = new Uint8Array(bytes);
   const pictures = pagesIn(new DataView(file.buffer)).filter((page) => tag(page, WIDTH) && tag(page, HEIGHT));
   // The file can hold small copies of its pages, and masks for them.
   const pages = pictures.filter((page) => (first(page, 254, 0) & 5) === 0);
-  for (const page of pages.length > 0 ? pages : pictures) {
-    yield {
-      pixels: pixelsOf(utif, file, page),
-      isPhoto: [OLD_JPEG, JPEG].includes(first(page, COMPRESSION, 1)),
+  return (pages.length > 0 ? pages : pictures).map((page) => async () => {
+    const compression = first(page, COMPRESSION, PLAIN);
+    const [part] = compression === WEBP ? partsOf(page, tag(page, TILE_WIDTH) !== undefined, file.length) : [];
+    return {
+      pixels: await pixelsOf(utif, file, page),
+      isPhoto: part ? isPhoto('image/webp', file.subarray(part.start, part.start + part.size)) : PICTURES.has(compression),
       orientation: first(page, ORIENTATION, 1),
     };
-  }
+  });
 }

@@ -134,10 +134,10 @@ describe('forge-forgejo', () => {
 
     await expect(
       rpcs.get('forgejo.prs.create')!({ owner: 'o', repo: 'r', title: 'Hijack', head: 'f', base: 'main', sessionId: 'sess-forged' }),
-    ).rejects.toThrow(/unknown or closed sessionId/i);
+    ).rejects.toThrow(/closed or no longer exists/);
     await expect(
       rpcs.get('forgejo.prs.list')!({ owner: 'o', repo: 'r', sessionId: 'sess-forged' }),
-    ).rejects.toThrow(/unknown or closed sessionId/i);
+    ).rejects.toThrow(/closed or no longer exists/);
     expect(exposed.has('sess-forged')).toBe(false);
     expect(taintReads).toEqual([]);
     expect(calls).toBe(0);
@@ -145,7 +145,7 @@ describe('forge-forgejo', () => {
     callerSid = 'sess-exposed';
     await expect(
       rpcs.get('forgejo.prs.create')!({ owner: 'o', repo: 'r', title: 'Mismatch', head: 'f', base: 'main', sessionId: 'sess-clean' }),
-    ).rejects.toThrow(/does not match caller session/i);
+    ).rejects.toThrow(/only act in its own name/);
     expect(calls).toBe(0);
   });
 

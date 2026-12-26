@@ -163,7 +163,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       whenToolsReady: async () => {},
         programActivities: { showElsewhere: () => {} },
         pausedFleetSessions: new Set<string>(),
-        cutOffWork: { hasStarted: false, goOnWithJob: () => undefined },
+        cutOffWork: { hasStarted: false, goOnWithJob: () => undefined, settle: () => {} },
         live: {
           daemonStopped: false,
           ciWatchService: null,
@@ -355,7 +355,7 @@ describe('cluster-bridges workstream 3: inbound job.claim execution', () => {
       whenToolsReady: async () => {},
       programActivities: { showElsewhere: () => {} },
       pausedFleetSessions: new Set<string>(),
-      cutOffWork: { hasStarted: false, goOnWithJob: () => undefined },
+      cutOffWork: { hasStarted: false, goOnWithJob: () => undefined, settle: () => {} },
       live: {
         daemonStopped: false,
         ciWatchService: null,
@@ -624,7 +624,7 @@ describe('cluster-bridges & turn-pipeline R424-B2: project identity, subagent ca
       whenToolsReady: async () => {},
       programActivities: { showElsewhere: () => {} },
       pausedFleetSessions: new Set<string>(),
-      cutOffWork: { hasStarted: false, goOnWithJob: () => undefined },
+      cutOffWork: { hasStarted: false, goOnWithJob: () => undefined, settle: () => {} },
       live: {
         daemonStopped: false,
         ciWatchService: null,

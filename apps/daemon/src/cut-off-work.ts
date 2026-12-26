@@ -39,8 +39,8 @@ interface CutOffReply {
 export class CutOffWork {
   /** When the work a program lost was taken up again, by session. */
   private readonly takenUp = new Map<string, readonly number[]>();
-  /** The replies that the last end of GoodVibes cut off, by session; none until it has started. */
-  private cutOff: ReadonlyMap<string, CutOffTurn> | undefined;
+  /** The replies that an end of GoodVibes cut off, by session; none until it has started. */
+  private cutOff: Map<string, CutOffTurn> | undefined;
   /** What became known since of a call that was cut off, by session. */
   private readonly foundOut = new Map<string, string[]>();
   /** What the user still has to be told about it, by session. */
@@ -82,13 +82,19 @@ export class CutOffWork {
   continueAfterStart(cutOff: readonly CutOffTurn[]): void {
     this.cutOff = new Map(cutOff.map((turn) => [turn.sessionId, turn]));
     for (const turn of cutOff) {
-      if (turn.asked !== undefined) this.noteAsked(turn, turn.asked);
-      if (this.jobs.stateOf(turn.sessionId) !== 'open') this.continueReply(turn);
+      // All or nothing: when GoodVibes ends in the middle of it, the next start does it all again.
+      this.sink.db.transaction(() => {
+        if (turn.asked !== undefined) this.noteAsked(turn, turn.asked);
+        if (this.jobs.stateOf(turn.sessionId) === 'open') return;
+        this.continueReply(turn);
+        this.settle(turn.sessionId);
+      })();
     }
     for (const sessionId of [...this.toSay.keys()]) this.sayTo(sessionId);
     this.jobs.goOn();
+    const hadReply = new Set(cutOff.map(({ sessionId }) => sessionId));
     for (const { sessionId, lastMessageId } of this.conversations.withBackgroundWork()) {
-      if (!this.cutOff.has(sessionId)) this.continueBackgroundWork(sessionId, lastMessageId);
+      if (!hadReply.has(sessionId)) this.continueBackgroundWork(sessionId, lastMessageId);
     }
   }
 
@@ -109,7 +115,17 @@ export class CutOffWork {
     if (session.driverId !== 'native' && !this.conversationOf(session, turn.assistantMessageId)) {
       return `${restarted}, and its program can't go on with the conversation.`;
     }
-    return this.goOn(turn, cutOff) ? undefined : otherwise;
+    if (!this.goOn(turn, cutOff)) return otherwise;
+    this.settle(session.id);
+    return undefined;
+  }
+
+  /** The reply of this session that was cut off goes on, or never will: no later start takes it up. */
+  settle(sessionId: string): void {
+    const turn = this.cutOff?.get(sessionId);
+    if (!turn) return;
+    this.cutOff?.delete(sessionId);
+    this.sink.settleCutOffTurn(turn.turnId);
   }
 
   /** The program of a session that waits for its background work is gone, and the work with it. */

@@ -477,14 +477,14 @@ describe('mod-homeassistant', () => {
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(deniedStates.isError).toBe(true);
-      expect(deniedStates.output).toMatch(/Refused ha_list_states/);
+      expect(deniedStates.output).toMatch(/led by messages from a channel/);
 
       const deniedCall = await tools.get('ha_call_service')!(
         { domain: 'light', service: 'turn_off', data: { entity_id: 'light.office' } },
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess-peer-non-owner' },
       );
       expect(deniedCall.isError).toBe(true);
-      expect(deniedCall.output).toMatch(/Refused ha_call_service/);
+      expect(deniedCall.output).toMatch(/led by messages from a channel/);
       expect(fetchCalls).toBe(0);
 
       // P3-2: dispose() resets factory-created client; subsequent setup() creates a fresh client
@@ -545,12 +545,12 @@ describe('mod-homeassistant', () => {
       expect(risk, `${method} must require admin`).toBe('admin');
     }
 
-    await expect(rpcs.get('ha.states')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('ha.rooms')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('ha.getState')!({ entityId: 'lock.front_door', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('ha.listServices')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('ha.callService')!({ domain: 'lock', service: 'unlock', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
-    await expect(rpcs.get('ha.fireEvent')!({ eventType: 'alarm_disarm', sessionId: 'sess-peer-r33' })).rejects.toThrow(/non-owner/i);
+    await expect(rpcs.get('ha.states')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('ha.rooms')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('ha.getState')!({ entityId: 'lock.front_door', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('ha.listServices')!({ sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('ha.callService')!({ domain: 'lock', service: 'unlock', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
+    await expect(rpcs.get('ha.fireEvent')!({ eventType: 'alarm_disarm', sessionId: 'sess-peer-r33' })).rejects.toThrow(/led by messages from a channel/);
     expect(fetchCalls).toBe(0);
 
     const ownerStates = (await rpcs.get('ha.states')!({ sessionId: 'sess-owner-r33' })) as { states: Array<{ entity_id: string }> };
@@ -717,7 +717,7 @@ describe('mod-homeassistant', () => {
 
     for (const service of ['turn_on', 'turn_off', 'toggle'] as const) {
       for (const payload of blockedPayloads) {
-        await expect(client.callService('homeassistant', service, payload)).rejects.toThrow(/physical-security/i);
+        await expect(client.callService('homeassistant', service, payload)).rejects.toThrow(/something that protects the home/);
       }
     }
     expect(fetchCalls).toBe(0);
@@ -764,7 +764,7 @@ describe('mod-homeassistant', () => {
       ['group', 'remove', { object_id: 'security_doors' }],
     ];
     for (const [domain, service, data] of gatedCalls) {
-      await expect(client.callService(domain, service, data)).rejects.toThrow(/physical-security/i);
+      await expect(client.callService(domain, service, data)).rejects.toThrow(/something that protects the home/);
     }
 
     // 2. Reload services across indirect domains and homeassistant.set_location are hard-blocked EVEN WITH ownerConfirmedPhysicalSecurity: true
@@ -781,7 +781,7 @@ describe('mod-homeassistant', () => {
     for (const [domain, service] of hardBlockedCalls) {
       await expect(
         client.callService(domain, service, {}, { ownerConfirmedPhysicalSecurity: true }),
-      ).rejects.toThrow(/dangerous Home Assistant service/i);
+      ).rejects.toThrow(/are blocked/);
     }
     expect(fetchCalls).toBe(0);
 
@@ -807,7 +807,7 @@ describe('mod-homeassistant', () => {
     allowlistedClient.configure('http://homeassistant.local:8123', 'ha-tok-allow');
     await expect(allowlistedClient.callService('script', 'goodnight', {})).resolves.toBeDefined();
     await expect(allowlistedClient.callService('scene', 'reload', {})).resolves.toBeDefined();
-    await expect(allowlistedClient.callService('script', 'unlock_front_door', {})).rejects.toThrow(/physical-security/i);
+    await expect(allowlistedClient.callService('script', 'unlock_front_door', {})).rejects.toThrow(/something that protects the home/);
   });
 
   test('passes full untruncated entity states (>100 entities, >400-char attributes) and >40,000-char responses to taintLedger.recordRead', async () => {
@@ -883,7 +883,7 @@ describe('mod-homeassistant', () => {
     for (const [domain, service, data] of hardBlocked) {
       await expect(
         client.callService(domain, service, data, { ownerConfirmedPhysicalSecurity: true }),
-      ).rejects.toThrow(/dangerous Home Assistant service/i);
+      ).rejects.toThrow(/are blocked/);
     }
 
     // 2. Physical-security, assist/conversation, and low-level hardware protocol services require owner confirmation
@@ -911,7 +911,7 @@ describe('mod-homeassistant', () => {
       ['esphome', 'front_lock_unlock', {}],
     ];
     for (const [domain, service, data] of gatedCalls) {
-      await expect(client.callService(domain, service, data)).rejects.toThrow(/physical-security/i);
+      await expect(client.callService(domain, service, data)).rejects.toThrow(/something that protects the home/);
     }
     expect(fetchCalls).toBe(0);
 
@@ -998,10 +998,10 @@ describe('mod-homeassistant', () => {
       // F-2: fabricated/unknown sessionId is refused on ha.configure and cannot pollute exposure/taint on ha.states
       await expect(
         rpcs.get('ha.configure')!({ baseUrl: 'https://ha.example.test', token: 'literal-ha-tok', sessionId: 'sess-forged-clean' }),
-      ).rejects.toThrow(/unknown or closed sessionId/i);
+      ).rejects.toThrow(/closed or no longer exists/);
       await expect(
         rpcs.get('ha.states')!({ sessionId: 'sess-forged-clean' }),
-      ).rejects.toThrow(/unknown or closed sessionId/i);
+      ).rejects.toThrow(/closed or no longer exists/);
       expect(exposed.has('sess-forged-clean')).toBe(false);
       expect(recordedTaint).toEqual([]);
       expect(fetchCalls).toBe(0);
@@ -1016,7 +1016,7 @@ describe('mod-homeassistant', () => {
       callerSid = 'sess-exposed';
       await expect(
         rpcs.get('ha.configure')!({ baseUrl: 'https://ha.example.test', token: 'literal-ha-tok-2', sessionId: 'sess-clean' }),
-      ).rejects.toThrow(/does not match caller session/i);
+      ).rejects.toThrow(/only act in its own name/);
 
       await mod.dispose?.();
     } finally {

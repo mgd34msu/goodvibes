@@ -29,6 +29,7 @@ import {
   stopBeingReachable,
   typedPort,
   unreachableLine,
+  whyNotDone,
   whyNotLoaded,
   type GroupMachine,
   type MachineGroup,
@@ -211,7 +212,7 @@ class MachineScreen extends PagesScreen<Page> {
   private groupView(): View {
     const { machines, problem } = this;
     const again: Row[] = problem === undefined ? [] : [{ id: 'again', label: 'Try again', run: () => void this.load() }];
-    const said = problem === undefined ? [] : [{ text: `This could not be loaded: ${problem}`, isWarning: true }];
+    const said = problem === undefined ? [] : [{ text: whyNotDone('This could not be loaded', problem), isWarning: true }];
     if (!machines) return { title: '', lines: problem === undefined ? [{ text: 'Loading…' }] : said, rows: again };
     const { group } = machines;
     const strangers = enteredByHand(machines).map((stranger): Row => ({

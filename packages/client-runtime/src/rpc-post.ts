@@ -7,7 +7,7 @@ import {
 } from '@goodvibes/contracts/rpc-parts';
 import { RELAY_PIPE_BYTES_PER_SECOND } from '@goodvibes/relay-protocol';
 import { NotReachedError } from './not-reached.ts';
-import { newIdempotencyKey } from './rpc-error.ts';
+import { GoodVibesRpcError, newIdempotencyKey, parseStructuredRpcError } from './rpc-error.ts';
 
 /** One request to the service over the line in use, the relay or plain HTTP. */
 export type SendRequest = (path: string, init: RequestInit) => Promise<Response>;
@@ -31,6 +31,24 @@ export interface PostedAnswer {
   readonly ok: boolean;
   readonly status: number;
   readonly text: string;
+}
+
+/** The result that an answer holds. Throws when it is a refusal. */
+export function resultIn({ ok, status, text }: PostedAnswer): unknown {
+  let body: Record<string, unknown> | null = null;
+  if (text.trim()) {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      body = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      body = null;
+    }
+  }
+  if (!ok || body?.['ok'] === false) throw parseStructuredRpcError(body, status, text);
+  if (!body) throw new GoodVibesRpcError(`Invalid non-JSON RPC response (${status})`, { status });
+  return body['result'];
 }
 
 /** What a slow line carries in a millisecond. */
@@ -134,7 +152,7 @@ export function canGoOn(params: unknown, callId: string): boolean {
   return begunCallId(params) === callId || (key !== null && downloads.get(key)?.callId === callId);
 }
 
-function fitsOneRequest(body: string): boolean {
+export function fitsOneRequest(body: string): boolean {
   // A character takes up to three bytes
   return body.length * 3 <= MAX_RPC_BODY_BYTES
     || (body.length <= MAX_RPC_BODY_BYTES && new TextEncoder().encode(body).byteLength <= MAX_RPC_BODY_BYTES);

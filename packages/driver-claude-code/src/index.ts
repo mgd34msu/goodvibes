@@ -13,6 +13,7 @@ import {
   sessionAutonomyLevel,
   SharedQuestion,
   spawnExternalProgram,
+  type AddedMessagesQuestion,
   type AgentDriver,
   type DriverAuthFlowSnapshot,
   type DriverAuthStatus,
@@ -44,10 +45,10 @@ import {
 import { claudeSubprocess, loadClaudeSdk, type ClaudeSpawnFn } from './claude-query.ts';
 import { buildClaudeCodeEnv, claudeConfigDir } from './claude-settings.ts';
 import { ClaudeConversation, normalizeClaudeModelId } from './conversation.ts';
-import { claudeStoredConversations } from './history.ts';
+import { claudeStoredConversations, hasGoneOn } from './history.ts';
 import { SlowMcpServers } from './launch.ts';
 import { claudeLaunch, type ClaudeLaunch } from './launch-arguments.ts';
-import { claudeProjectsDir } from './memory-notes.ts';
+import { claudeProjectsDir, findClaudeTranscript } from './memory-notes.ts';
 import { claudeInstaller } from './updates.ts';
 
 export {
@@ -305,6 +306,14 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       throw new ProgramNotInstalledError('Claude Code is not installed.');
     }
     return claudeStoredConversations(env);
+  }
+
+  async mayHaveAdded({ cwd, left: { sessionId, headId }, known }: AddedMessagesQuestion): Promise<boolean> {
+    // Behind a place the conversation has gone back to, nothing is part of it any more.
+    if (headId !== undefined) return false;
+    const env = buildClaudeCodeEnv(this.options.env ?? process.env, this.options.configDir);
+    const transcript = await findClaudeTranscript(claudeProjectsDir(env, cwd), sessionId);
+    return transcript !== undefined && hasGoneOn(transcript, known);
   }
 
   async probeUsage(): Promise<DriverUsageLimits> {

@@ -2232,7 +2232,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       const hitsSingleSwitch = await searchPromise;
       expect(hitsSingleSwitch).toEqual([]);
 
-      // 3. hybridSearch racing double switch (A -> B -> C): skips vector scoring cleanly without cross-space match
+      // 3. hybridSearch racing double switch (A -> B -> C): asks the provider that is in use in the end
       let enterA2!: () => void;
       const enteredA2 = new Promise<void>((r) => { enterA2 = r; });
       let relA2!: () => void;
@@ -2288,7 +2288,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       relB2();
 
       const hitsDoubleSwitch = await doubleSearchP;
-      expect(hitsDoubleSwitch).toEqual([]);
+      expect(hitsDoubleSwitch.map(({ node }) => node.id)).toEqual([n1.id]);
     } finally {
       db.close();
     }

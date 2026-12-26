@@ -1,7 +1,8 @@
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import type { JudgmentPort } from '@goodvibes/judgment';
+import { partOfEntry } from '@goodvibes/tools-core';
 import { memoryUsageBattery } from './batteries.ts';
 import type { MemoryConsolidationReceipt, MemoryRecord, MemoryStore } from './index.ts';
-import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /** What looking through the memories led to, in one line. Nothing when it led to nothing. */
 export function formatConsolidationReceipt({ scanned, merged, archived, proposalsCreated, toCompare, problem }: MemoryConsolidationReceipt): string | null {
@@ -118,12 +119,12 @@ export class MemoryUsageTracker {
           candidateKeyToMemoryId.set(candidateKey, r.id);
           return {
             id: candidateKey,
-            content: `${r.title}: ${firstChars(r.content, 400)}`,
+            content: `${r.title}: ${partOfEntry(r.content, firstChars(responseTrimmed, 3_000), 400)}`,
           };
         });
         const ranked = await memoryUsageBattery.rerank(
           port,
-          firstChars(responseTrimmed, 3000),
+          partOfEntry(responseTrimmed, candidates.map(({ content }) => content).join(' '), 3_000),
           candidates,
           { site: 'mod-memory.usage-tracker', signal: controller.signal },
         );
@@ -151,17 +152,16 @@ export class MemoryUsageTracker {
         this.inflightControllers.delete(controller);
       }
     } else {
-      // Deterministic lexical fallback when no System One port is configured (bounded to prevent CPU spikes)
-      const lowerResp = responseTrimmed.slice(0, 16_384).toLowerCase();
+      // Without a decision model the words that the answer shares with a memory count, with a long one those of the part closest to it.
+      const lowerResp = responseTrimmed.toLowerCase();
       for (const rec of records) {
         if (lowerResp.includes(rec.id.toLowerCase())) {
           referencedIds.add(rec.id);
           continue;
         }
-        const boundedSource = `${rec.title.slice(0, 256)} ${rec.content.slice(0, 2_000)}`;
-        const tokens = boundedSource
+        const tokens = `${rec.title} ${partOfEntry(rec.content, firstChars(responseTrimmed, 3_000), 2_000)}`
           .toLowerCase()
-          .split(/[^a-z0-9_-]+/)
+          .split(/[^\p{L}\p{N}_-]+/u)
           .filter((t) => t.length >= 4);
         const uniqueTokens = [...new Set(tokens)].slice(0, 64);
         if (uniqueTokens.length === 0) continue;

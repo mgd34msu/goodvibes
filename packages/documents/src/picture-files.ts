@@ -1,56 +1,77 @@
 /** Keeps an attached picture next to itself as PNG or JPEG, for programs whose models do not read its kind and for browsers. */
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { picturesWithin, type Picture, type PictureLimits } from './pictures.ts';
+import { isLost, type LostPage } from './pages.ts';
+import { picturesWithin, type Picture, type PictureLimits, type PicturePage } from './pictures.ts';
 import { writeWhole } from './whole-files.ts';
 
 export interface PictureFile extends Picture {
   readonly path: string;
 }
 
-type KeptFile = Omit<PictureFile, 'bytes'>;
+export type PagesOfPicture = ReadonlyArray<PictureFile | LostPage>;
 
-const running = new Map<string, Promise<readonly PictureFile[]>>();
+interface KeptFile {
+  readonly path: string;
+  /** Missing where the reason stands why the page can't be shown. */
+  readonly mimeType?: string | undefined;
+}
+
+const running = new Map<string, Promise<PagesOfPicture>>();
+
+const TYPES: Readonly<Record<string, string>> = { png: 'image/png', jpg: 'image/jpeg' };
 
 async function kept(path: string): Promise<readonly KeptFile[]> {
   const start = `${basename(path)}.`;
   const numbered = (await readdir(dirname(path))).flatMap((name) => {
-    const [, number, ending] = name.startsWith(start) ? /^(\d+)\.(png|jpg)$/.exec(name.slice(start.length)) ?? [] : [];
-    return number ? [{ number: Number(number), path: join(dirname(path), name), mimeType: ending === 'png' ? 'image/png' : 'image/jpeg' }] : [];
+    const [, number, ending = ''] = name.startsWith(start) ? /^(\d+)\.(png|jpg|txt)$/.exec(name.slice(start.length)) ?? [] : [];
+    return number ? [{ number: Number(number), path: join(dirname(path), name), mimeType: TYPES[ending] }] : [];
   }).sort((a, b) => a.number - b.number);
   // The first is written last: with it, all are there.
-  return numbered[0]?.number === 1 ? numbered : [];
+  if (numbered[0]?.number !== 1) return [];
+  // A later version can perhaps read what this one could not.
+  const reasons = await Promise.all(numbered.filter((file) => file.mimeType === undefined).map((file) => stat(file.path)));
+  return reasons.some(({ mtimeMs }) => mtimeMs < performance.timeOrigin) ? [] : numbered;
 }
 
-const withBytes = async ({ path, mimeType }: KeptFile): Promise<PictureFile> => ({ path, mimeType, bytes: await readFile(path) });
+const withContent = async ({ path, mimeType }: KeptFile): Promise<PictureFile | LostPage> =>
+  (mimeType === undefined ? { problem: await readFile(path, 'utf8') } : { path, mimeType, bytes: await readFile(path) });
 
 /** What the names of the files made of the one at `path` begin with. */
 const startOf = (path: string, limits: PictureLimits | undefined): string => (limits ? `${path}.small` : path);
 
-async function make(start: string, bytes: Uint8Array, limits: PictureLimits | undefined): Promise<readonly PictureFile[]> {
-  const files = (await picturesWithin(bytes, { ...limits, alsoTakes: ['image/webp', 'image/gif'] }))
-    .map((picture, i) => ({ ...picture, path: `${start}.${i + 1}.${picture.mimeType === 'image/png' ? 'png' : 'jpg'}` }));
-  for (const file of files.toReversed()) await writeWhole(file.path, file.bytes);
-  return files;
+async function make(start: string, bytes: Uint8Array, limits: PictureLimits | undefined): Promise<PagesOfPicture> {
+  const pages = (await picturesWithin(bytes, { ...limits, alsoTakes: ['image/webp', 'image/gif'] }))
+    .map((page, i) => (isLost(page) ? page : { ...page, path: `${start}.${i + 1}.${page.mimeType === 'image/png' ? 'png' : 'jpg'}` }));
+  for (const [i, page] of [...pages.entries()].toReversed()) {
+    const reasonAt = `${start}.${i + 1}.txt`;
+    if (isLost(page)) {
+      await writeWhole(reasonAt, page.problem);
+    } else {
+      await writeWhole(page.path, page.bytes);
+      await rm(reasonAt, { force: true });
+    }
+  }
+  return pages;
 }
 
 /**
- * The pictures made of the one kept at `path`: more than one when it has pages. Fails when it cannot be read. Without
- * `bytes` they are read from there. All calls with `limits` have to have the same.
+ * The pictures made of the one kept at `path`: more than one when it has pages, with the reason in the place of a page that
+ * can't be shown. Fails when none can. Without `bytes` they are read from there. All calls with `limits` have to have the same.
  */
-export async function pictureFiles(path: string, bytes?: Uint8Array, limits?: PictureLimits): Promise<readonly PictureFile[]> {
+export async function pictureFiles(path: string, bytes?: Uint8Array, limits?: PictureLimits): Promise<PagesOfPicture> {
   const start = startOf(path, limits);
   const known = running.get(start);
   if (known) return known;
   const making = kept(start)
-    .then(async (files) => (files.length > 0 ? Promise.all(files.map(withBytes)) : make(start, bytes ?? await readFile(path), limits)))
+    .then(async (files) => (files.length > 0 ? Promise.all(files.map(withContent)) : make(start, bytes ?? await readFile(path), limits)))
     .finally(() => running.delete(start));
   running.set(start, making);
   return making;
 }
 
-/** One page of the picture kept at `path`, counted from 1. Fails when it cannot be read. */
-export async function picturePage(path: string, bytes: Uint8Array | undefined, page: number, limits?: PictureLimits): Promise<{ readonly picture: Picture | undefined; readonly pageCount: number }> {
+/** One page of the picture kept at `path`, counted from 1, or why it can't be shown. Fails when none can. */
+export async function picturePage(path: string, bytes: Uint8Array | undefined, page: number, limits?: PictureLimits): Promise<{ readonly picture: PicturePage | undefined; readonly pageCount: number }> {
   const start = startOf(path, limits);
   const files = running.has(start) ? [] : await kept(start);
   if (files.length === 0) {
@@ -58,5 +79,5 @@ export async function picturePage(path: string, bytes: Uint8Array | undefined, p
     return { picture: made[page - 1], pageCount: made.length };
   }
   const file = files[page - 1];
-  return { picture: file && await withBytes(file), pageCount: files.length };
+  return { picture: file && await withContent(file), pageCount: files.length };
 }

@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelListener, contractRounds, isUnknownMethod, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelKindName, channelListener, contractRounds, isUnknownMethod, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   hookEndText,
   parseDiffLines,
@@ -239,7 +239,7 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
   return {
     id,
     label: label || id,
-    desc: [kind, ...(code ? [`send ${code}`] : []), project].join(' · '),
+    desc: [channelKindName(kind), ...(code ? [`send ${code}`] : []), project].join(' · '),
     // Two names would leave no room for the label.
     right: missingSecretsText({ missingSecrets: channel.missingSecrets?.slice(0, 1) })
       ?? (needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening'),
@@ -251,9 +251,9 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
       ...accountLines,
       ...(missing || channel.missedProblem || accountLines.length > 0 ? [''] : []),
       projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
-      `Kind: ${kind}`,
+      `Service: ${channelKindName(kind)}`,
       `ID: ${id}`,
-      `Status: ${enabled ? 'enabled' : 'disabled'}`,
+      ...(enabled ? [] : ['It is turned off.']),
       '',
       `Press Enter to choose its project${accountRequired ? ', add your account' : ''} or send a message.`,
     ],

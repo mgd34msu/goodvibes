@@ -16,17 +16,16 @@ import { connectionsOf, type KnowledgeConnections } from './connections.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
-  CODE_VECTOR_DIMS,
-  HASHED_EMBEDDING_PROVIDER,
-  distanceToSimilarity,
-  embeddingSpaceKey,
-  encodeEmbeddingBlob,
-  holdsWordLike,
-  loadSqliteVecOrFallback,
-  normalizeVector,
-  topKCosineSearch,
+  type CloseEntry,
   type EmbeddingProvider,
-  type VectorBackend,
+  type EntryTexts,
+  EntryVectors,
+  type EntryVectorStats,
+  holdsWordLike,
+  partOfEntry,
+  piecesOf,
+  placeInEntry,
+  type WriteInSteps,
 } from '@goodvibes/tools-core';
 import {
   contentRankBattery,
@@ -100,6 +99,8 @@ export interface KnowledgeSearchHit {
   readonly node: KnowledgeNode;
   readonly score: number;
   readonly vectorSimilarity?: number | undefined;
+  /** Which piece of the text is the closest to the query. */
+  readonly closestPiece?: number | undefined;
   readonly viaEdge?: KnowledgeEdgeProvenance | undefined;
 }
 
@@ -119,7 +120,6 @@ const MAX_KNOWLEDGE_SEARCH_QUERY_CHARS = 16_384;
 const MAX_KNOWLEDGE_SPACE_CHARS = 128;
 const MAX_KNOWLEDGE_SLUG_CHARS = 128;
 const MAX_KNOWLEDGE_TITLE_CHARS = 512;
-const MAX_KNOWLEDGE_BODY_CHARS = 65_536;
 const MAX_KNOWLEDGE_LIST_ROWS = 1_000;
 const MAX_KNOWLEDGE_ALIAS_CHARS = 256;
 const MAX_KNOWLEDGE_TOOL_OUTPUT_CHARS = 12_000;
@@ -197,9 +197,9 @@ function sanitizeUntrustedToolText(raw: string): string {
     .trim();
 }
 
-/** What the vector of an entry is made from. */
-function embeddedText(node: KnowledgeNode): string {
-  return `${node.title}\n${node.slug}\n${firstChars(node.body, 2000)}`;
+/** What the vectors of an entry are made from. */
+function textsOf({ id, title, slug, body, revision }: KnowledgeNode): EntryTexts {
+  return { id, revision, texts: piecesOf(body).map(({ text }) => `${firstChars(title, MAX_KNOWLEDGE_TITLE_CHARS)}\n${slug}\n${text}`) };
 }
 
 function sanitizeToolProvenanceToken(raw: string): string {
@@ -207,10 +207,6 @@ function sanitizeToolProvenanceToken(raw: string): string {
     .replace(/[\r\n\u2028\u2029\t|\[\]]+/g, ' ')
     .replace(/[\x00-\x1f\x7f]+/g, '')
     .trim();
-}
-
-function isSemanticProvider(provider: EmbeddingProvider): boolean {
-  return provider.id !== HASHED_EMBEDDING_PROVIDER.id && provider.semanticRetrievalAvailable;
 }
 
 function normalizeBm25Scores(ranks: readonly number[]): number[] {
@@ -265,6 +261,8 @@ function combinedText(kept: KnowledgeNode, second: KnowledgeNode): string {
   return !source || source === kept.sourceUri || (added || kept.body).split(/\s+/).includes(source) ? text : `${text}\n\nSource: ${source}`;
 }
 
+/** A longer entry is written so that nothing else waits for the disk because of it. */
+const LARGE_WRITE_CHARS = 100_000;
 const FINISHED_TASK_STATUSES = new Set(['done', 'completed', 'cancelled', 'canceled', 'archived']);
 const WORK_PLAN_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const WORK_PLAN_MAX_FINISHED = 200;
@@ -284,10 +282,8 @@ function safeParseJsonRecord(raw: string | null): Record<string, unknown> | unde
 }
 
 export class KnowledgeGraphStore {
-  private readonly backend: VectorBackend;
-  private vec0Available = false;
-  private vec0Dims = CODE_VECTOR_DIMS;
-  private provider: EmbeddingProvider;
+  private readonly vectors: EntryVectors;
+  private readonly writeLarge: (write: () => void) => void;
   /** Called when an entry, a link or another name of an entry comes, changes or goes. */
   onListChanged: (() => void) | undefined;
 
@@ -295,59 +291,25 @@ export class KnowledgeGraphStore {
     private readonly db: Database,
     options?: {
       readonly embeddingProvider?: EmbeddingProvider | undefined;
+      /** Does one large write, so that nothing else waits for the disk because of it. */
+      readonly writeLarge?: ((write: () => void) => void) | undefined;
+      /** Does many writes, one small piece of `writes` after the other. */
+      readonly writeInSteps?: WriteInSteps | undefined;
     },
   ) {
-    this.provider = options?.embeddingProvider ?? HASHED_EMBEDDING_PROVIDER;
+    this.writeLarge = options?.writeLarge ?? ((write) => write());
     runSchemaMigrations(this.db, 'mod-knowledge', MOD_KNOWLEDGE_MIGRATIONS, {
       allowBaselineChecksumAdoption: true,
     });
     this.syncFtsIfNeeded();
-    this.backend = loadSqliteVecOrFallback(this.db);
-    this.ensureVec0Schema(this.activeVectorDims());
-    this.reconcileVectorSpace(embeddingSpaceKey(this.provider));
-  }
-
-  private activeVectorDims(provider: EmbeddingProvider = this.provider): number {
-    return Math.max(1, Math.floor(provider.dimensions || CODE_VECTOR_DIMS));
-  }
-
-  private ensureVec0Schema(dims: number): boolean {
-    if (this.backend !== 'sqlite-vec') {
-      this.vec0Available = false;
-      this.vec0Dims = dims;
-      return false;
-    }
-    try {
-      const existing = this.db.query<{ sql: string | null }, []>(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'mod_knowledge_vec0'",
-      ).get();
-      const sqlDimMatch = existing?.sql ? /float\[(\d+)\]/i.exec(existing.sql) : null;
-      const existingSqlDims = sqlDimMatch?.[1] ? Number.parseInt(sqlDimMatch[1], 10) : undefined;
-      const storedDimsRaw = this.getMeta('vec0_dims');
-      const storedDims = storedDimsRaw !== undefined ? Number.parseInt(storedDimsRaw, 10) : undefined;
-      const needsRecreate = Boolean(
-        existing && (
-          (existingSqlDims !== undefined && existingSqlDims !== dims)
-          || (storedDims !== undefined && storedDims !== dims)
-        ),
-      );
-      if (needsRecreate) {
-        this.db.exec('DROP TABLE IF EXISTS mod_knowledge_vec0');
-      }
-      this.db.exec(
-        `CREATE VIRTUAL TABLE IF NOT EXISTS mod_knowledge_vec0 USING vec0(node_id TEXT PRIMARY KEY, embedding float[${dims}])`,
-      );
-      this.vec0Available = true;
-      this.vec0Dims = dims;
-      if (storedDims !== dims) {
-        this.setMeta('vec0_dims', String(dims));
-      }
-      return needsRecreate;
-    } catch {
-      this.vec0Available = false;
-      this.vec0Dims = dims;
-      return false;
-    }
+    this.vectors = new EntryVectors(this.db, {
+      entries: 'mod_knowledge_nodes',
+      vectors: 'mod_knowledge_vectors',
+      nearest: 'mod_knowledge_vec0',
+      meta: 'mod_knowledge_meta',
+      id: 'node_id',
+      revision: 'revision',
+    }, { provider: options?.embeddingProvider, writeInSteps: options?.writeInSteps });
   }
 
   private syncFtsIfNeeded(): boolean {
@@ -390,72 +352,12 @@ export class KnowledgeGraphStore {
     ).run(key, value);
   }
 
-  private reconcileVectorSpace(activeSpace: string): void {
-    const dims = this.activeVectorDims();
-    const expectedBytes = dims * 4;
-    const prevSpace = this.getMeta('embedding_space');
-    const vec0Recreated = this.ensureVec0Schema(dims);
-    const hasForeignVecs = Boolean(
-      this.db.query<{ x: number }, [string, number]>(
-        'SELECT 1 AS x FROM mod_knowledge_vectors WHERE space_id != ? OR LENGTH(embedding) != ? LIMIT 1',
-      ).get(activeSpace, expectedBytes),
-    );
-    const spaceChanged = (prevSpace !== undefined && prevSpace !== activeSpace) || hasForeignVecs || vec0Recreated;
-    if (hasForeignVecs || (prevSpace !== undefined && prevSpace !== activeSpace)) {
-      this.db.query(
-        'DELETE FROM mod_knowledge_vectors WHERE space_id != ? OR LENGTH(embedding) != ?',
-      ).run(activeSpace, expectedBytes);
-    }
-    if (this.vec0Available) {
-      try {
-        let needsResync = spaceChanged;
-        if (!needsResync) {
-          const activeIds = new Set(
-            this.db.query<{ node_id: string }, [string, number]>(
-              'SELECT node_id FROM mod_knowledge_vectors WHERE space_id = ? AND LENGTH(embedding) = ?',
-            ).all(activeSpace, expectedBytes).map((r) => r.node_id),
-          );
-          const vec0Rows = this.db.query<{ node_id: string }, []>(
-            'SELECT node_id FROM mod_knowledge_vec0',
-          ).all();
-          const vec0Ids = new Set(vec0Rows.map((r) => r.node_id));
-          if (vec0Rows.length !== activeIds.size || vec0Ids.size !== activeIds.size) {
-            needsResync = true;
-          } else {
-            for (const id of vec0Ids) {
-              if (!activeIds.has(id)) {
-                needsResync = true;
-                break;
-              }
-            }
-          }
-        }
-        if (needsResync) {
-          this.db.exec('DELETE FROM mod_knowledge_vec0');
-          const activeRows = this.db.query<{ node_id: string; embedding: Uint8Array }, [string, number]>(
-            'SELECT node_id, embedding FROM mod_knowledge_vectors WHERE space_id = ? AND LENGTH(embedding) = ?',
-          ).all(activeSpace, expectedBytes);
-          for (const row of activeRows) {
-            try {
-              this.db.query('INSERT INTO mod_knowledge_vec0 (node_id, embedding) VALUES (?, ?)').run(row.node_id, row.embedding);
-            } catch { /* ignore incompatible dim */ }
-          }
-        }
-      } catch { /* ignore */ }
-    }
-    if (prevSpace !== activeSpace) {
-      this.setMeta('embedding_space', activeSpace);
-    }
-  }
-
   setEmbeddingProvider(provider: EmbeddingProvider): void {
-    const nextSpace = embeddingSpaceKey(provider);
-    this.provider = provider;
-    this.reconcileVectorSpace(nextSpace);
+    this.vectors.provider = provider;
   }
 
   getEmbeddingProvider(): EmbeddingProvider {
-    return this.provider;
+    return this.vectors.provider;
   }
 
   /**
@@ -485,18 +387,26 @@ export class KnowledgeGraphStore {
     readonly sourceUri?: string | undefined;
     readonly writtenBy?: string | undefined;
   }): KnowledgeNode {
-    const space = firstChars(input.space?.trim() || 'default', MAX_KNOWLEDGE_SPACE_CHARS);
-    const title = firstChars(input.title.trim(), MAX_KNOWLEDGE_TITLE_CHARS);
-    const slug = input.slug !== undefined
-      ? toSlug(input.slug.slice(0, MAX_KNOWLEDGE_SLUG_CHARS)).slice(0, MAX_KNOWLEDGE_SLUG_CHARS)
-      : this.slugForTitle(space, title, title);
-    const body = firstChars(input.body, MAX_KNOWLEDGE_BODY_CHARS);
+    const space = input.space?.trim() || 'default';
+    const title = input.title.trim();
+    return this.write({ ...input, space, title, slug: input.slug !== undefined ? toSlug(input.slug) : this.slugForTitle(space, title, title) });
+  }
+
+  private write(input: {
+    readonly space: string;
+    readonly slug: string;
+    readonly title: string;
+    readonly body: string;
+    readonly sourceUri?: string | undefined;
+    readonly writtenBy?: string | undefined;
+  }): KnowledgeNode {
+    const { space, slug, title, body } = input;
     const sourceUri = input.sourceUri?.trim();
-    const writtenBy = input.writtenBy?.trim().slice(0, 128) || undefined;
+    const writtenBy = input.writtenBy?.trim() || undefined;
     const updatedAt = Date.now();
     const candidateId = `kn_${randomUUID().slice(0, 10)}`;
 
-    const row = this.db.query<
+    const store = (): { readonly id: string; readonly revision: number } => this.db.query<
       { id: string; revision: number },
       [string, string, string, string, string, string | null, string | null, number]
     >(`
@@ -511,106 +421,42 @@ export class KnowledgeGraphStore {
         updated_at = excluded.updated_at
       RETURNING id, revision
     `).get(candidateId, space, slug, title, body, sourceUri ?? null, writtenBy ?? null, updatedAt)!;
+    let row: ReturnType<typeof store> | undefined;
+    if (body.length > LARGE_WRITE_CHARS) this.writeLarge(() => { row = store(); });
+    const { id, revision } = row ?? store();
     this.onListChanged?.();
 
     const node: KnowledgeNode = {
-      id: row.id,
+      id,
       space,
       slug,
       title,
       body,
       ...(sourceUri !== undefined ? { sourceUri } : {}),
       ...(writtenBy !== undefined ? { writtenBy } : {}),
-      revision: row.revision,
+      revision,
       updatedAt,
     };
     return node;
   }
 
+  /** Makes the vectors of these entries, and says how many have theirs now. */
   async indexNodes(nodes: readonly KnowledgeNode[], signal?: AbortSignal): Promise<number> {
-    if (nodes.length === 0 || signal?.aborted) return 0;
-    const provider = this.provider;
-    const spaceId = embeddingSpaceKey(provider);
-    const texts = nodes.map(embeddedText);
-    const vectors = await provider.embedBatch(texts, signal);
-    if (signal?.aborted) return 0;
-    const dims = this.activeVectorDims(provider);
-    const now = Date.now();
-    const tx = this.db.transaction(() => {
-      if (signal?.aborted || embeddingSpaceKey(this.provider) !== spaceId || this.activeVectorDims() !== dims) return 0;
-      let indexed = 0;
-      const revStmt = this.db.query<{ revision: number }, [string]>('SELECT revision FROM mod_knowledge_nodes WHERE id = ?');
-      for (let i = 0; i < nodes.length; i += 1) {
-        const node = nodes[i]!;
-        const vec = vectors[i];
-        if (!vec) continue;
-        // Guard against concurrent deletion or update during async embedBatch (prevents FK violation or stale overwrite)
-        const currentRow = revStmt.get(node.id);
-        if (!currentRow || currentRow.revision !== node.revision) continue;
-        const normalized = normalizeVector(vec, dims);
-        const blob = encodeEmbeddingBlob(normalized, dims);
-        this.db.query(`
-          INSERT INTO mod_knowledge_vectors (node_id, embedding, space_id, revision, updated_at)
-          VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT(node_id) DO UPDATE SET
-            embedding = excluded.embedding,
-            space_id = excluded.space_id,
-            revision = excluded.revision,
-            updated_at = excluded.updated_at
-        `).run(node.id, blob, spaceId, node.revision, now);
-        if (this.vec0Available && this.vec0Dims === dims) {
-          try {
-            this.db.query('DELETE FROM mod_knowledge_vec0 WHERE node_id = ?').run(node.id);
-            this.db.query('INSERT INTO mod_knowledge_vec0 (node_id, embedding) VALUES (?, ?)').run(node.id, blob);
-          } catch { /* ignore */ }
-        }
-        indexed += 1;
-      }
-      return indexed;
-    });
-    return tx();
+    return this.vectors.keep(nodes.map(textsOf), signal);
   }
 
+  /** Makes vectors for entries that wait for them, until about `limit` pieces of text are done. Says how many entries have theirs now. */
   async reindexStale(limit = 500, signal?: AbortSignal): Promise<number> {
-    if (signal?.aborted) return 0;
-    const safeLimit = clampKnowledgeInt(limit, 500, 1, 2_000);
-    const spaceId = embeddingSpaceKey(this.provider);
-    const expectedBytes = this.activeVectorDims() * 4;
-    const rows = this.db.query<RawKnowledgeNodeRow, [string, number, number]>(`
-      SELECT k.*
-      FROM mod_knowledge_nodes k
-      LEFT JOIN mod_knowledge_vectors v ON v.node_id = k.id
-      WHERE v.node_id IS NULL OR v.space_id != ? OR v.revision != k.revision OR LENGTH(v.embedding) != ?
-      ORDER BY k.updated_at DESC, k.rowid DESC
-      LIMIT ?
-    `).all(spaceId, expectedBytes, safeLimit);
-    return this.indexNodes(rows.map(rowToKnowledgeNode), signal);
+    const node = this.db.query<RawKnowledgeNodeRow, [string]>('SELECT * FROM mod_knowledge_nodes WHERE id = ?');
+    return this.vectors.catchUp(clampKnowledgeInt(limit, 500, 1, 2_000), (id) => {
+      const row = node.get(id);
+      return row ? textsOf(rowToKnowledgeNode(row)) : undefined;
+    }, signal);
   }
 
-  vectorStats(): {
-    readonly backend: VectorBackend;
-    readonly dims: number;
-    readonly spaceId: string;
-    readonly semanticRetrievalAvailable: boolean;
-    readonly totalNodes: number;
-    readonly indexedCount: number;
-    readonly awaitingReembed: number;
-  } {
-    const dims = this.activeVectorDims();
-    const spaceId = embeddingSpaceKey(this.provider);
-    const total = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_knowledge_nodes').get()?.c ?? 0;
-    const indexed = this.db.query<{ c: number }, [string, number]>(
-      'SELECT COUNT(*) AS c FROM mod_knowledge_vectors v JOIN mod_knowledge_nodes k ON k.id = v.node_id WHERE v.space_id = ? AND v.revision = k.revision AND LENGTH(v.embedding) = ?',
-    ).get(spaceId, dims * 4)?.c ?? 0;
-    return {
-      backend: this.vec0Available ? 'sqlite-vec' : 'pure-ts-cosine',
-      dims,
-      spaceId,
-      semanticRetrievalAvailable: isSemanticProvider(this.provider),
-      totalNodes: total,
-      indexedCount: indexed,
-      awaitingReembed: Math.max(0, total - indexed),
-    };
+  vectorStats(): EntryVectorStats & { readonly totalNodes: number } {
+    const stats = this.vectors.stats();
+    return { ...stats, totalNodes: stats.indexedCount + stats.awaitingReembed };
   }
 
   private getNodesByIds(
@@ -802,95 +648,20 @@ export class KnowledgeGraphStore {
       hydratedById.set(hit.node.id, hit.node);
     }
 
-    const vecScores = new Map<string, number>();
-    let isSemantic = isSemanticProvider(this.provider);
+    const closest = new Map<string, CloseEntry>();
     if (trimmed && mode !== 'lexical') {
       try {
-        let queryProvider = this.provider;
-        let querySpaceId = embeddingSpaceKey(queryProvider);
-        let [qVec] = await queryProvider.embedBatch([trimmed], opts?.signal);
-        if (opts?.signal?.aborted) return [];
-        if (embeddingSpaceKey(this.provider) !== querySpaceId) {
-          queryProvider = this.provider;
-          querySpaceId = embeddingSpaceKey(queryProvider);
-          [qVec] = await queryProvider.embedBatch([trimmed], opts?.signal);
-          if (opts?.signal?.aborted) return [];
-        }
-        if (qVec && embeddingSpaceKey(this.provider) === querySpaceId) {
-          isSemantic = isSemanticProvider(queryProvider);
-          const spaceId = querySpaceId;
-          const dims = this.activeVectorDims(queryProvider);
-          const expectedBytes = dims * 4;
-          const qNormalized = normalizeVector(qVec, dims);
-          const hasFilter = opts?.space !== undefined || Boolean(opts?.excludeBrowserHistory) || Boolean(opts?.excludeUntrusted);
-          const desiredK = limit * 2;
-          const oversampleK = hasFilter ? Math.min(256, Math.max(desiredK, limit * 8)) : Math.min(256, desiredK);
-          let vec0Queried = false;
-          let needsFilteredFallback = false;
-          if (this.vec0Available && this.vec0Dims === dims) {
-            try {
-              const qBlob = encodeEmbeddingBlob(qNormalized, dims);
-              const knn = this.db.query<{ node_id: string; distance: number }, [Uint8Array, number]>(
-                'SELECT node_id, distance FROM mod_knowledge_vec0 WHERE embedding MATCH ? AND k = ?',
-              ).all(qBlob, oversampleK);
-              vec0Queried = true;
-              if (knn.length > 0) {
-                const matched = this.getNodesByIds(
-                  knn.map((row) => row.node_id),
-                  opts?.space,
-                  {
-                    excludeBrowserHistory: opts?.excludeBrowserHistory,
-                    excludeUntrusted: opts?.excludeUntrusted,
-                  },
-                );
-                for (const [id, node] of matched.entries()) {
-                  hydratedById.set(id, node);
-                }
-                for (const row of knn) {
-                  if (!matched.has(row.node_id)) continue;
-                  const sim = distanceToSimilarity(row.distance);
-                  if (sim > 0.05 && vecScores.size < desiredK) {
-                    vecScores.set(row.node_id, sim);
-                  }
-                }
-                const lastSim = distanceToSimilarity(knn[knn.length - 1]!.distance);
-                const hasUnseenAboveThreshold = knn.length >= oversampleK && lastSim > 0.05;
-                needsFilteredFallback = hasFilter && vecScores.size < limit && hasUnseenAboveThreshold;
-              }
-            } catch { /* fall back to pure-ts cosine */ }
-          }
-          if (!vec0Queried || needsFilteredFallback) {
-            const { clauses, params: filterParams } = buildNodeFilterWhere('k', sqlFilter);
-            const extraWhere = clauses.length > 0 ? ` AND ${clauses.join(' AND ')}` : '';
-            const rows = this.db.query<
-              { node_id: string; embedding: Uint8Array },
-              Array<string | number>
-            >(`
-              SELECT v.node_id, v.embedding
-              FROM mod_knowledge_vectors v
-              JOIN mod_knowledge_nodes k ON k.id = v.node_id
-              WHERE v.space_id = ? AND LENGTH(v.embedding) = ?${extraWhere}
-            `).all(spaceId, expectedBytes, ...filterParams);
-            if (rows.length > 0) {
-              const entries = rows.map((r, idx) => ({ rowid: idx, embedding: r.embedding }));
-              for (const hit of topKCosineSearch(qNormalized, entries, desiredK)) {
-                const nid = rows[hit.rowid]?.node_id;
-                if (nid && hit.similarity > 0.05) {
-                  const prev = vecScores.get(nid);
-                  if (prev === undefined || hit.similarity > prev) {
-                    vecScores.set(nid, hit.similarity);
-                  }
-                }
-              }
-            }
-          }
+        const { clauses, params } = buildNodeFilterWhere('m', sqlFilter);
+        for (const entry of await this.vectors.closestTo(trimmed, { sql: clauses.join(' AND ') || '1', params }, limit * 2, opts?.signal)) {
+          closest.set(entry.id, entry);
         }
       } catch {
         // Degrade gracefully to FTS5 lexical retrieval when embedding provider fails
       }
+      if (opts?.signal?.aborted) return [];
     }
 
-    const ids = new Set<string>([...lexScores.keys(), ...vecScores.keys()]);
+    const ids = new Set<string>([...lexScores.keys(), ...closest.keys()]);
     const missingIds = [...ids].filter((id) => !hydratedById.has(id));
     if (missingIds.length > 0) {
       for (const [id, node] of this.getNodesByIds(missingIds, opts?.space, {
@@ -901,19 +672,18 @@ export class KnowledgeGraphStore {
       }
     }
 
-    const isLikeQuery = isSemantic ? () => true : holdsWordLike(trimmed);
+    const isLikeQuery = this.vectors.isSemantic ? () => true : holdsWordLike(trimmed);
     const seedHits: KnowledgeSearchHit[] = [];
     for (const id of ids) {
       const found = hydratedById.get(id);
       if (!found) continue;
-      if (!lexScores.has(id) && !isLikeQuery(embeddedText(found))) continue;
+      const close = closest.get(id);
+      if (!lexScores.has(id) && close && !isLikeQuery(textsOf(found).texts[close.piece] ?? '')) continue;
       if (!nodeMatchesFilter(found, sqlFilter)) continue;
-      const lex = lexScores.get(id) ?? 0;
-      const vec = vecScores.get(id) ?? 0;
       seedHits.push({
         node: found,
-        score: lex * 0.55 + vec * 0.45,
-        ...(vec > 0 ? { vectorSimilarity: vec } : {}),
+        score: (lexScores.get(id) ?? 0) * 0.55 + (close?.similarity ?? 0) * 0.45,
+        ...(close ? { vectorSimilarity: close.similarity, closestPiece: close.piece } : {}),
       });
     }
     seedHits.sort((a, b) => b.score - a.score || b.node.updatedAt - a.node.updatedAt || a.node.id.localeCompare(b.node.id));
@@ -944,7 +714,7 @@ export class KnowledgeGraphStore {
     readonly canonicalNodeId: string;
     readonly confidence?: number | undefined;
   }): KnowledgeAlias {
-    const space = firstChars(input.space?.trim() || 'default', MAX_KNOWLEDGE_SPACE_CHARS);
+    const space = input.space?.trim() || 'default';
     const node = this.getNode(input.canonicalNodeId)?.node;
     if (!node) throw new Error(`Canonical knowledge node not found: ${input.canonicalNodeId}`);
     if (node.space !== space) {
@@ -952,7 +722,7 @@ export class KnowledgeGraphStore {
         `Cannot bind alias in space "${space}" to canonical node "${node.id}" in different space "${node.space}"`,
       );
     }
-    const aliasDisplay = firstChars(input.alias.trim(), MAX_KNOWLEDGE_ALIAS_CHARS);
+    const aliasDisplay = input.alias.trim();
     const aliasNorm = normalizeAlias(aliasDisplay);
     if (!aliasNorm) throw new Error('Alias cannot be empty');
     const rawConf = typeof input.confidence === 'number' && Number.isFinite(input.confidence) ? input.confidence : 1;
@@ -1024,7 +794,7 @@ export class KnowledgeGraphStore {
     readonly confidence: number;
   }> {
     if (input.signal?.aborted) return { resolved: false, via: 'none', confidence: 0 };
-    const space = firstChars(input.space?.trim() || 'default', MAX_KNOWLEDGE_SPACE_CHARS);
+    const space = input.space?.trim() || 'default';
     const norm = normalizeAlias(input.name);
     if (!norm) return { resolved: false, via: 'none', confidence: 0 };
 
@@ -1074,7 +844,7 @@ export class KnowledgeGraphStore {
             input.judgmentPort,
             {
               entityA: { name: input.name, context: input.context ?? '' },
-              entityB: { name: c.title, context: firstChars(c.body, 260) },
+              entityB: { name: c.title, context: partOfEntry(c.body, input.name, 260) },
             },
             { site: 'mod-knowledge.entity-alias', signal: controller.signal },
           );
@@ -1458,7 +1228,7 @@ export class KnowledgeGraphStore {
       const isUntrusted = isUntrustedKnowledgeSpace(node.space) || Boolean(nonOwnerWriter);
       const trustTier: 'owner' | 'external-agent' = isUntrusted ? 'external-agent' : 'owner';
       const writtenBy = node.writtenBy ?? (isUntrusted ? `knowledge:${node.space}` : undefined);
-      const snippet = node.body.length > 1200 ? `${firstChars(node.body, 1199).trimEnd()}…` : node.body;
+      const snippet = partOfEntry(node.body, opts.task, 1_200);
       const est = Math.max(1, Math.ceil((node.title.length + snippet.length) / 4));
       if (usedTokens + est > budget) {
         droppedCount += 1;
@@ -1655,7 +1425,7 @@ export class KnowledgeGraphStore {
       rowIds = [...byTitle, ...byText].slice(offset, offset + limit);
     }
     if (rowIds.length === 0) return { nodes: [], total };
-    const chars = opts.bodyChars === undefined ? undefined : clampKnowledgeInt(opts.bodyChars, 0, 0, MAX_KNOWLEDGE_BODY_CHARS);
+    const chars = opts.bodyChars === undefined ? undefined : clampKnowledgeInt(opts.bodyChars, 0, 0, Number.MAX_SAFE_INTEGER);
     const body = !chars
       ? chars === undefined ? 'body' : `'' AS body`
       : `CASE WHEN length(body) > ${chars} THEN rtrim(substr(body, 1, ${chars})) || '…' ELSE body END AS body`;
@@ -1715,11 +1485,11 @@ export class KnowledgeGraphStore {
     tx();
   }
 
-  /** Combine notes with the same title. `tooLong` counts those left as they are because one note cannot hold all their text. */
+  /** Combine notes with the same title. */
   consolidate(
     space?: string,
     opts?: { readonly excludeBrowserHistory?: boolean | undefined },
-  ): { readonly merged: number; readonly tooLong: number } {
+  ): { readonly merged: number } {
     const normalizedSpace = space?.trim() || undefined;
     const excludeBrowserHistory = Boolean(opts?.excludeBrowserHistory);
     const isBrowserHistoryName = (sp: string): boolean => {
@@ -1729,7 +1499,6 @@ export class KnowledgeGraphStore {
     if (excludeBrowserHistory && normalizedSpace && isBrowserHistoryName(normalizedSpace)) {
       throw new Error('Refused knowledge.consolidate: paired device cannot access owner-private browser-history knowledge space.');
     }
-    const deletedIds: string[] = [];
     const runTx = this.db.transaction(() => {
       const rows = normalizedSpace
         ? this.db.query<RawKnowledgeNodeRow, [string]>(
@@ -1744,9 +1513,8 @@ export class KnowledgeGraphStore {
             ).all();
 
       const all: KnowledgeNode[] = rows.map(rowToKnowledgeNode);
-      const byKey = new Map<string, KnowledgeNode[]>();
+      const byKey = new Map<string, KnowledgeNode>();
       let merged = 0;
-      let tooLong = 0;
       for (const n of all) {
         // Never merge nodes across trust tiers (trusted owner vs non-owner/untrusted), so an
         // untrusted or paired-device node can never overtake, delete, overwrite, or taint a trusted owner node.
@@ -1754,70 +1522,46 @@ export class KnowledgeGraphStore {
           ? 'untrusted'
           : 'owner';
         const key = `${n.space}::${trustTier}::${n.title.trim().toLowerCase()}`;
-        const kept = byKey.get(key);
-        if (!kept) {
-          byKey.set(key, [n]);
+        const prev = byKey.get(key);
+        if (!prev) {
+          byKey.set(key, n);
           continue;
         }
-        // Combine only where all of both texts fits into one note; otherwise the note stays as it is.
-        let into = -1;
-        let combinedBody = '';
-        for (let i = 0; i < kept.length && into < 0; i += 1) {
-          combinedBody = combinedText(kept[i]!, n);
-          if (combinedBody.length <= MAX_KNOWLEDGE_BODY_CHARS) into = i;
-        }
-        if (into < 0) {
-          kept.push(n);
-          tooLong += 1;
-        } else {
-          const prev = kept[into]!;
-          const mergedWrittenBy = (prev.writtenBy && prev.writtenBy !== 'owner')
-            ? prev.writtenBy
-            : (n.writtenBy && n.writtenBy !== 'owner')
-              ? n.writtenBy
-              : (prev.writtenBy ?? n.writtenBy);
-          const updated = this.upsertNode({
-            space: prev.space,
-            slug: prev.slug,
-            title: prev.title,
-            body: combinedBody,
-            sourceUri: prev.sourceUri,
-            ...(mergedWrittenBy !== undefined ? { writtenBy: mergedWrittenBy } : {}),
-          });
-          kept[into] = updated;
-          this.repointEdgesInTx(n.id, updated.id);
-          this.db.query('UPDATE mod_knowledge_aliases SET canonical_node_id = ? WHERE canonical_node_id = ?').run(updated.id, n.id);
-          this.db.query('DELETE FROM mod_knowledge_vectors WHERE node_id = ?').run(n.id);
-          this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').run(n.id, n.id);
-          this.db.query('DELETE FROM mod_knowledge_nodes WHERE id = ?').run(n.id);
-          deletedIds.push(n.id);
-          merged += 1;
-        }
+        const mergedWrittenBy = (prev.writtenBy && prev.writtenBy !== 'owner')
+          ? prev.writtenBy
+          : (n.writtenBy && n.writtenBy !== 'owner')
+            ? n.writtenBy
+            : (prev.writtenBy ?? n.writtenBy);
+        const updated = this.write({
+          space: prev.space,
+          slug: prev.slug,
+          title: prev.title,
+          body: combinedText(prev, n),
+          sourceUri: prev.sourceUri,
+          ...(mergedWrittenBy !== undefined ? { writtenBy: mergedWrittenBy } : {}),
+        });
+        byKey.set(key, updated);
+        this.repointEdgesInTx(n.id, updated.id);
+        this.db.query('UPDATE mod_knowledge_aliases SET canonical_node_id = ? WHERE canonical_node_id = ?').run(updated.id, n.id);
+        this.vectors.forget(n.id);
+        this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').run(n.id, n.id);
+        this.db.query('DELETE FROM mod_knowledge_nodes WHERE id = ?').run(n.id);
+        merged += 1;
       }
-      return { merged, tooLong };
+      return { merged };
     });
-    const result = runTx.immediate();
-
-    if (this.vec0Available && deletedIds.length > 0) {
-      for (const id of deletedIds) {
-        try { this.db.query('DELETE FROM mod_knowledge_vec0 WHERE node_id = ?').run(id); } catch { /* ignore */ }
-      }
-    }
-    return result;
+    return runTx.immediate();
   }
 
   deleteNode(id: string): boolean {
     const tx = this.db.transaction(() => {
-      this.db.query('DELETE FROM mod_knowledge_vectors WHERE node_id = ?').run(id);
+      this.vectors.forget(id);
       this.db.query('DELETE FROM mod_knowledge_aliases WHERE canonical_node_id = ?').run(id);
       this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').run(id, id);
       return this.db.query('DELETE FROM mod_knowledge_nodes WHERE id = ?').run(id).changes > 0;
     });
     const deleted = tx();
     if (deleted) this.onListChanged?.();
-    if (deleted && this.vec0Available) {
-      try { this.db.query('DELETE FROM mod_knowledge_vec0 WHERE node_id = ?').run(id); } catch { /* ignore */ }
-    }
     return deleted;
   }
 }
@@ -1832,6 +1576,8 @@ export function createKnowledgeModule(
     readonly onUntrustedRead?: ((info: { readonly sessionId: string; readonly origin: string; readonly content: string }) => void) | undefined;
     readonly embeddingProvider?: EmbeddingProvider | undefined;
     readonly onReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
+    readonly writeLarge?: ((write: () => void) => void) | undefined;
+    readonly writeInSteps?: WriteInSteps | undefined;
   },
 ): GoodVibesModule {
   let store: KnowledgeGraphStore | null = null;
@@ -1842,6 +1588,8 @@ export function createKnowledgeModule(
     if (!store) {
       store = new KnowledgeGraphStore(db, {
         embeddingProvider: options?.embeddingProvider,
+        writeLarge: options?.writeLarge,
+        writeInSteps: options?.writeInSteps,
       });
     }
     return store;
@@ -1917,7 +1665,7 @@ export function createKnowledgeModule(
           space: z.string().trim().min(1).max(MAX_KNOWLEDGE_SPACE_CHARS).optional(),
           slug: z.string().trim().min(1).max(MAX_KNOWLEDGE_SLUG_CHARS).optional(),
           title: z.string().trim().min(1).max(MAX_KNOWLEDGE_TITLE_CHARS),
-          body: z.string().max(MAX_KNOWLEDGE_BODY_CHARS),
+          body: z.string(),
           sourceUri: z.string().optional(),
           writtenBy: z.string().max(128).optional(),
         }),
@@ -1925,9 +1673,9 @@ export function createKnowledgeModule(
           const activeStore = assertActive();
           assertNotDeviceBrowserHistorySpace('knowledge.upsertNode', p.space);
           const node = activeStore.upsertNode(p);
-          if (isActive()) {
-            await activeStore.indexNodes([node], activeDisposeController.signal).catch(() => {});
-          }
+          const indexing = activeStore.indexNodes([node], activeDisposeController.signal).catch(() => {});
+          // Those of a long one can take a while. Until they are there, it is found by its words.
+          if (piecesOf(node.body).length === 1) await indexing;
           return node;
         },
       });
@@ -2012,7 +1760,7 @@ export function createKnowledgeModule(
           space: z.string().max(MAX_KNOWLEDGE_SPACE_CHARS).optional(),
           limit: z.number().int().positive().max(MAX_KNOWLEDGE_LIST_ROWS).optional(),
           offset: z.number().int().nonnegative().optional(),
-          bodyChars: z.number().int().nonnegative().max(MAX_KNOWLEDGE_BODY_CHARS).optional(),
+          bodyChars: z.number().int().nonnegative().optional(),
           withConnections: z.boolean().optional(),
         }).optional(),
         handler: async (p) => {
@@ -2196,7 +1944,7 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.consolidate',
         riskClass: 'write',
-        description: 'Combine notes with the same title; notes whose text would not fit into one stay as they are',
+        description: 'Combine notes with the same title',
         inputSchema: z.object({ space: z.string().optional() }).optional(),
         handler: async (p) => {
           assertNotDeviceBrowserHistorySpace('knowledge.consolidate', p?.space);
@@ -2231,21 +1979,21 @@ export function createKnowledgeModule(
           const activeStore = assertActive();
           assertNotDeviceBrowserHistorySpace('knowledge.rank', p.space);
           const excludeBrowserHistory = isDeviceCaller();
-          const storeNodes = p.candidates && p.candidates.length > 0
+          const storeHits = p.candidates && p.candidates.length > 0
             ? []
-            : (await activeStore.hybridSearch(p.query, {
+            : await activeStore.hybridSearch(p.query, {
                 space: p.space,
                 limit: p.limit ?? 8,
                 ...(excludeBrowserHistory ? { excludeBrowserHistory: true } : {}),
                 signal: activeDisposeController.signal,
-              })).map((h) => h.node);
+              });
           if (!isActive()) {
             throw new Error('Knowledge module disposed');
           }
           const items: Array<{ readonly text: string; readonly node?: KnowledgeNode | undefined }> =
             p.candidates && p.candidates.length > 0
               ? p.candidates.map((text) => ({ text }))
-              : storeNodes.map((node) => ({ text: `${node.title}: ${firstChars(node.body, 400)}`, node }));
+              : storeHits.map(({ node, closestPiece }) => ({ text: `${node.title}: ${partOfEntry(node.body, p.query, 400, closestPiece)}`, node }));
           const port = options?.judgmentPort?.();
           const scoreLimit = p.limit ?? 8;
           if (!port || items.length === 0) {
@@ -2315,7 +2063,7 @@ export function createKnowledgeModule(
       ctx.registerTool?.({
         name: 'knowledge_search',
         description: 'Search the local GoodVibes Knowledge Graph using hybrid FTS5 + semantic vectors, best match first. '
-          + 'offset goes on after those already seen. A long entry is cut there: id reads one whole.',
+          + 'offset goes on after those already seen. Of a long entry comes the part that fits the query: id reads one whole.',
         riskClass: 'read',
         inputSchema: z.object({
           query: z.string().max(MAX_KNOWLEDGE_SEARCH_QUERY_CHARS).optional(),
@@ -2358,22 +2106,22 @@ export function createKnowledgeModule(
             effectiveSpace = allowedSpace;
           }
           const room = MAX_KNOWLEDGE_TOOL_OUTPUT_CHARS - KNOWLEDGE_TOOL_FRAME_CHARS;
-          /** An entry, or a part of a long one, as the agent gets it. */
-          const entryText = (node: KnowledgeNode, from: number, maxChars: number, goOn?: (next: number) => string): { readonly text: string; readonly isUntrusted: boolean } => {
+          /** An entry as the agent gets it. Of a long one that a search has found: the part that fits the query. */
+          const entryText = (node: KnowledgeNode, as: { readonly from: number } | { readonly closestPiece?: number | undefined }): { readonly text: string; readonly isUntrusted: boolean } => {
             const writer = node.writtenBy && node.writtenBy !== 'owner' ? node.writtenBy : undefined;
-            const title = (text: string): string => (goOn ? shortTitle(text, MAX_KNOWLEDGE_TOOL_TITLE_CHARS) : text);
-            if (!writer && !isUntrustedKnowledgeSpace(node.space)) {
-              return {
-                text: `[${node.id} | ${node.space}/${node.slug} rev ${node.revision}] ${title(node.title)}\n${textPiece(node.body, from, maxChars, goOn)}`,
-                isUntrusted: false,
-              };
+            const isUntrusted = Boolean(writer) || isUntrustedKnowledgeSpace(node.space);
+            const clean = isUntrusted ? sanitizeUntrustedToolText : (text: string): string => text;
+            const token = isUntrusted ? sanitizeToolProvenanceToken : (text: string): string => text;
+            const head = `[${token(node.id)} | ${token(node.space)}/${token(node.slug)} rev ${node.revision}] `
+              + `${isUntrusted ? `[external-agent:${token(writer ?? node.space)}] ` : ''}`;
+            const [title, body] = [clean(node.title), clean(node.body)];
+            const gap = isUntrusted ? ': ' : '\n';
+            if ('from' in as) {
+              return { text: `${head}${title}${gap}${textPiece(body, as.from, Math.max(MAX_KNOWLEDGE_TOOL_BODY_CHARS, room - head.length - title.length))}`, isUntrusted };
             }
-            const [id, space, slug, source] = [node.id, node.space, node.slug, writer ?? node.space].map((word) => sanitizeToolProvenanceToken(word));
-            const body = textPiece(sanitizeUntrustedToolText(node.body), from, maxChars, goOn);
-            return {
-              text: `[${id} | ${space}/${slug} rev ${node.revision}] [external-agent:${source}] ${title(sanitizeUntrustedToolText(node.title))}: ${body}`,
-              isUntrusted: true,
-            };
+            const from = placeInEntry(node.body, parsed.query ?? '', MAX_KNOWLEDGE_TOOL_BODY_CHARS, as.closestPiece, clean);
+            const part = textPiece(body, from, MAX_KNOWLEDGE_TOOL_BODY_CHARS, (next) => `The rest: id ${token(node.id)}, offset ${next}.`);
+            return { text: `${head}${shortTitle(title, MAX_KNOWLEDGE_TOOL_TITLE_CHARS)}${gap}${part}`, isUntrusted };
           };
           const tellUntrustedRead = (node: KnowledgeNode): void => {
             if (!trimmedSessionId) return;
@@ -2391,7 +2139,7 @@ export function createKnowledgeModule(
           if (askedId) {
             const node = activeStore.getNode(askedId, { maxEdges: 1 })?.node;
             if (!node || (allowedSpace && node.space !== allowedSpace)) return { output: `There is no knowledge entry with the id ${askedId}.`, isError: true };
-            const { text, isUntrusted } = entryText(node, offset, room - node.title.length - node.space.length - node.slug.length);
+            const { text, isUntrusted } = entryText(node, { from: offset });
             if (isUntrusted) tellUntrustedRead(node);
             return { output: isUntrusted ? untrustedBlock(text) : text, detail: node.title };
           }
@@ -2408,16 +2156,16 @@ export function createKnowledgeModule(
             : activeStore.idsWithWords(parsed.query ?? '', effectiveSpace, new Set(found.map((h) => h.node.id)));
           const total = found.length + others.length;
           const end = offset + (parsed.limit ?? 8);
-          const nodes = [
-            ...found.slice(offset, end).map((h) => h.node),
-            ...others.slice(Math.max(0, offset - found.length), Math.max(0, end - found.length)).flatMap((id) => activeStore.getNode(id, { maxEdges: 1 })?.node ?? []),
+          const hits: Array<Pick<KnowledgeSearchHit, 'node' | 'closestPiece'>> = [
+            ...found.slice(offset, end),
+            ...others.slice(Math.max(0, offset - found.length), Math.max(0, end - found.length)).flatMap((id) => activeStore.getNode(id, { maxEdges: 1 }) ?? []),
           ];
           const trustedSections: string[] = [];
           const untrustedLines: string[] = [];
           let roomLeft = room;
           let shown = 0;
-          for (const node of nodes) {
-            const { text, isUntrusted } = entryText(node, 0, MAX_KNOWLEDGE_TOOL_BODY_CHARS, (next) => `The rest: id ${sanitizeToolProvenanceToken(node.id)}, offset ${next}.`);
+          for (const { node, closestPiece } of hits) {
+            const { text, isUntrusted } = entryText(node, { closestPiece });
             // An entry comes now, or with the next call.
             if (shown > 0 && text.length + 2 > roomLeft) break;
             (isUntrusted ? untrustedLines : trustedSections).push(text);

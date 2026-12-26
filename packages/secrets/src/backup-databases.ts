@@ -2,6 +2,7 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
+import { CUT_OFF_REPLIES } from '@goodvibes/contracts';
 import { renewMessageIndex, runStatements } from '@goodvibes/sandbox';
 import { assertNotSymlinkIfExists } from './backup-archive.ts';
 
@@ -135,7 +136,7 @@ function settleInFlightStateInDb(db: Database, now: number): void {
   }
 }
 
-/** Before `settleInFlightStateInDb`: keeps for the first start after an import which sessions were at work. */
+/** Before `settleInFlightStateInDb`: keeps for the first start after an import which sessions were at work, or were still to go on after a restart. */
 function noteCutOffSessions(db: Database, now: number): void {
   if (!sqlTableExists(db, 'settings') || !sqlTableExists(db, 'sessions') || !sqlTableColumns(db, 'sessions').has('status')) return;
   db.query(`
@@ -143,8 +144,10 @@ function noteCutOffSessions(db: Database, now: number): void {
     SELECT ?1, json_group_array(id), ?2 FROM (
       SELECT id FROM sessions WHERE status IN ('running', 'waiting_approval')
       UNION SELECT value FROM json_each((SELECT value_json FROM settings WHERE key = ?1))
+      UNION SELECT value ->> '$.sessionId' FROM json_each((SELECT value_json FROM settings WHERE key = ?3))
     )
-  `).run(CUT_OFF_BY_BACKUP_SETTING, Math.floor(now));
+  `).run(CUT_OFF_BY_BACKUP_SETTING, Math.floor(now), CUT_OFF_REPLIES);
+  db.query('DELETE FROM settings WHERE key = ?').run(CUT_OFF_REPLIES);
 }
 
 /** What a chat still waits for in this home is brought there by the installation the copy is made of. */

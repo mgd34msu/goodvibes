@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ExternalLink, Play, RefreshCw, SquarePlus } from 'lucide-react';
-import { openDeepLink, runLocalDaemon, type DesktopInfo } from '../lib/desktop-actions.ts';
+import { getDaemonBootDiagnostics, openDeepLink, runLocalDaemon, type DesktopInfo } from '../lib/desktop-actions.ts';
 import { isDesktopShell, openNewDesktopWindow } from '../lib/desktop-bridge.ts';
 import { DesktopHostsCard } from './DesktopHosts.tsx';
 
@@ -13,7 +13,12 @@ export interface DesktopShellSettingsProps {
 export function DesktopShellSettings(props: DesktopShellSettingsProps) {
   const { desktopInfo, activeSessionId, onNotify } = props;
   const [daemonBusy, setDaemonBusy] = useState(false);
+  /** Missing until the app has said it. This window can be on another computer, so its connection doesn't tell. */
+  const [isRunning, setIsRunning] = useState<boolean | undefined>(undefined);
   const [deepLinkUrl, setDeepLinkUrl] = useState('goodvibes://chat');
+  useEffect(() => {
+    void getDaemonBootDiagnostics().then((now) => setIsRunning(now?.daemonAlive === true));
+  }, []);
 
   if (!isDesktopShell()) return null;
 
@@ -21,6 +26,7 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
     setDaemonBusy(true);
     const res = await runLocalDaemon(command);
     setDaemonBusy(false);
+    setIsRunning((res ?? await getDaemonBootDiagnostics())?.daemonAlive === true);
     if (res?.ok) onNotify('The service runs on this computer.', 'success');
     else onNotify(`The service could not be started${res?.message ? `: ${res.message}` : '.'}`, 'error');
   };
@@ -38,22 +44,25 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
             >
               <SquarePlus size={12} /> New Window
             </button>
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={daemonBusy}
-              onClick={() => void runDaemon('start_local_daemon')}
-            >
-              <Play size={12} /> Start the Service
-            </button>
-            <button
-              type="button"
-              className="gv-btn"
-              disabled={daemonBusy}
-              onClick={() => void runDaemon('restart_local_daemon')}
-            >
-              <RefreshCw size={12} /> Restart the Service
-            </button>
+            {isRunning ? (
+              <button
+                type="button"
+                className="gv-btn"
+                disabled={daemonBusy}
+                onClick={() => void runDaemon('restart_local_daemon')}
+              >
+                <RefreshCw size={12} /> Restart the Service
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="gv-btn"
+                disabled={daemonBusy || isRunning === undefined}
+                onClick={() => void runDaemon('start_local_daemon')}
+              >
+                <Play size={12} /> Start the Service
+              </button>
+            )}
           </div>
         </div>
         {desktopInfo && (

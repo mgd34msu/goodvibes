@@ -2,7 +2,7 @@
 import type { Database } from 'bun:sqlite';
 import { runStatements } from '@goodvibes/sandbox';
 import type { CodeChunkDraft } from './chunking.ts';
-import { wordsToKeep } from './index-search.ts';
+import { countsOf, wordsToKeep, type IndexCounts } from './index-search.ts';
 import { CODE_VECTOR_DIMS, loadSqliteVecOrFallback, type VectorBackend } from './sqlite-vec-loader.ts';
 
 /**
@@ -103,19 +103,6 @@ export type IndexChange =
   /** Empties the index, for vectors of another model. */
   | { readonly kind: 'reset'; readonly dims: number };
 
-export interface PieceRow {
-  readonly chunk_id: string;
-  readonly path: string;
-  readonly lang: string;
-  readonly symbol: string;
-  readonly kind: string;
-  readonly start_line: number;
-  readonly end_line: number;
-  readonly start_byte: number | null;
-  readonly end_byte: number | null;
-  readonly mtime: number;
-}
-
 const inWords = ({ path, symbol, text }: Piece): string => wordsToKeep(`${path} ${symbol}\n${text}`);
 
 export class IndexTables {
@@ -158,11 +145,6 @@ export class IndexTables {
 
   get dims(): number {
     return this.vectorDims;
-  }
-
-  /** Another connection may have emptied the index for longer or shorter vectors. */
-  readDims(): void {
-    this.vectorDims = this.storedDims() ?? this.vectorDims;
   }
 
   private storedDims(): number | undefined {
@@ -334,22 +316,8 @@ export class IndexTables {
     return this.db.query('SELECT 1 FROM code_chunks LIMIT 1').get() !== null;
   }
 
-  /** At least as many as there are pieces, told without counting them. */
-  piecesAtMost(): number {
-    return this.db.query<{ n: number | null }, []>('SELECT max(rowid) AS n FROM code_chunks').get()?.n ?? 0;
-  }
-
-  /** How many pieces there are, and of how many files. For the pieces of an earlier version it has to look at all of them. */
-  counts(): { readonly chunks: number; readonly files: number } {
-    return this.db.query<{ chunks: number; files: number }, []>(this.meta('former') === undefined
-      ? 'SELECT coalesce(sum(chunks), 0) AS chunks, count(*) AS files FROM code_files WHERE chunks > 0'
-      : 'SELECT count(*) AS chunks, count(DISTINCT path) AS files FROM code_chunks').get()!;
-  }
-
-  piece(rowid: number): PieceRow | undefined {
-    return this.db
-      .query<PieceRow, [number]>('SELECT chunk_id, path, lang, symbol, kind, start_line, end_line, start_byte, end_byte, mtime FROM code_chunks WHERE rowid = ?')
-      .get(rowid) ?? undefined;
+  counts(): IndexCounts {
+    return countsOf(this.db);
   }
 
   private addPieces(revision: string, mtime: number, pieces: readonly Piece[], vectors: readonly Uint8Array[]): void {

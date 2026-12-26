@@ -15,6 +15,7 @@ export {
   RELAY_PIPE_BYTES_PER_SECOND,
   RELAY_PIPE_ID_BYTES,
   RELAY_PROTOCOL_VERSION,
+  RELAY_READ_REPORT_BYTES,
   bytesToPipeId,
   decodeDaemonPipeFrame,
   encodeDaemonPipeFrame,

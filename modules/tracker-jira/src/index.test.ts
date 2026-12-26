@@ -132,13 +132,13 @@ describe('tracker-jira', () => {
 
     await expect(
       rpcs.get('jira.issues.create')!({ projectKey: 'OPS', summary: 'Hijack', sessionId: 'sess-forged' }),
-    ).rejects.toThrow(/unknown or closed sessionId/i);
+    ).rejects.toThrow(/closed or no longer exists/);
     await expect(
       rpcs.get('jira.issues.transition')!({ issueKey: 'OPS-1', transitionId: '31', sessionId: 'sess-forged' }),
-    ).rejects.toThrow(/unknown or closed sessionId/i);
+    ).rejects.toThrow(/closed or no longer exists/);
     await expect(
       rpcs.get('jira.issues.search')!({ jql: 'project = OPS', sessionId: 'sess-forged' }),
-    ).rejects.toThrow(/unknown or closed sessionId/i);
+    ).rejects.toThrow(/closed or no longer exists/);
     expect(exposed.has('sess-forged')).toBe(false);
     expect(taintReads).toEqual([]);
     expect(calls).toBe(0);
@@ -146,7 +146,7 @@ describe('tracker-jira', () => {
     callerSid = 'sess-exposed';
     await expect(
       rpcs.get('jira.issues.create')!({ projectKey: 'OPS', summary: 'Mismatch', sessionId: 'sess-clean' }),
-    ).rejects.toThrow(/does not match caller session/i);
+    ).rejects.toThrow(/only act in its own name/);
     expect(calls).toBe(0);
   });
 

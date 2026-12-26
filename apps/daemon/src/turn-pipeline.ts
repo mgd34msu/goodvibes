@@ -99,7 +99,7 @@ import { folderInWorktree } from './project-places.ts';
 import { removeUnheldFiles } from './seen-files.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
-import { instructionsHash, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
+import { instructionsHash, knownPosition, resumeFor, sharedPart, type ReopenableConversation } from './driver-reopen.ts';
 import { asHistory } from './own-turns.ts';
 import { CHAT_IS_PAUSED, conversationTitle, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 import { connectionTools } from './rpc-connections.ts';
@@ -354,6 +354,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     programActivities,
     cutOffWork,
     ownTurns,
+    programAdditions,
     nextMessages,
     modelChoices,
     activeTurnPowerReasons,
@@ -1075,7 +1076,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       secretResolver: (k) => secrets.resolveRef(k),
       sessionState: coreToolState,
       whoWatches: () => (live.ciWatchService ? watchPushes : undefined),
-      readAttachment: (sessionId, idAndName) => readAttachment(sink, dataDir, sessionId, idAndName),
+      readAttachment: (sessionId, idAndName, signal) => readAttachment(sink, dataDir, sessionId, idAndName, signal),
       onDelegate: async (req) => spawnDelegatedSession(req),
       onDelegateWait: async (req) => {
         if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
@@ -1310,6 +1311,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(desc.command !== undefined ? { command: desc.command } : {}),
             ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
             placesThere: desc.placesThere,
+            temporaryFolders: desc.temporaryFolders,
             rawInput: rawInputObj,
             rawCommandUnverifiable: codemodeUnverifiable,
             ...(codemodeParty ? { turnInputParty: codemodeParty } : {}),
@@ -1511,14 +1513,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         projectId: turnCtx.projectId,
         ownerPrivateAllowed: !isNonOwner,
         searchMemories: memHandle
-          ? async (q, opts) => {
-              const hits = await memHandle.store.hybridSearch(q, {
-                scope: opts.scope,
-                scopeId: opts.scopeId,
-                limit: opts.limit,
-              });
-              return hits.map((h) => ({ record: h.record, score: h.score }));
-            }
+          ? (q, opts) => memHandle.store.hybridSearch(q, { scope: opts.scope, scopeId: opts.scopeId, limit: opts.limit })
           : undefined,
         knowledgeStore: live.knowledgeStore,
         judgmentPort: live.currentJudgmentPort,
@@ -1797,12 +1792,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             engine.showRow(ctx.session.id, ctx.turnId, row);
           }, SHOW_START_AFTER_MS);
           unrefTimer(timer);
-          const end = (hasStarted: boolean): void => {
+          const end = (status: ToolActivitySummary['status']): void => {
             clearTimeout(timer);
-            if (!isShown || ctx.signal.aborted || live.daemonStopped) return;
-            engine.showRow(ctx.session.id, ctx.turnId, { ...row, status: hasStarted ? 'done' : 'error', finishedAt: Date.now() });
+            if (isShown && !live.daemonStopped) engine.showRow(ctx.session.id, ctx.turnId, { ...row, status, finishedAt: Date.now() });
           };
-          started.then((hasStarted) => end(hasStarted !== false), () => end(false));
+          orAborted(started, ctx.signal).then((hasStarted) => end(hasStarted === false ? 'error' : 'done'), () => end(ctx.signal.aborted ? 'cancelled' : 'error'));
+        };
+        /** The same for the text of a large Office file. */
+        const readingFiles = <T>(files: Promise<T>): Promise<T> => {
+          showStart(files, 'Reading the attached files');
+          return files;
         };
         /** Stop also ends a program that does not answer to a change; the next message starts it as it is set then. */
         const changeRunning = async (entry: ActiveDriverSessionEntry, change: Promise<void> | void): Promise<void> => {
@@ -1920,8 +1919,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 ),
             );
           const before: Pick<DriverSessionOptions, 'history' | 'historyTokens'> = driver.id === 'native'
-            ? { history: await withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel)) }
-            : await earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session));
+            ? { history: await readingFiles(withFileTexts(dataDir, ctx.session.id, storedConversation(sink, dataDir, ctx.session.id, ctx.turnId), windowOf(effectiveModel), ctx.signal)) }
+            : await readingFiles(earlierMessages(dataDir, ctx.session.id, priorRecords.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal));
           const MAX_STARTUP_SECURITY_RETRIES = 2;
           let startedSession: DriverSession | undefined;
           let startedPlace: string | undefined;
@@ -1987,6 +1986,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(resume?.title ? { resumeTitle: resume.title } : {}),
               ...(resume?.mode ? { resumeMode: resume.mode } : {}),
               ...(resume?.attached ? { resumeAttached: resume.attached } : {}),
+              ...(resume ? { resumeKnown: knownPosition(resume, storedMessages.find((m) => m.id === shared?.lastMessageId)) } : {}),
               ...(resume?.backgroundWork ? { resumeBackgroundWork: resume.backgroundWork } : {}),
               ...(resume?.stoppedOnFailure ? { resumeStoppedOnFailure: true } : {}),
               ...(driver.id === 'native'
@@ -2351,6 +2351,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               command: effectiveCommand,
               targetPaths: mergedTargetPaths.length > 0 ? mergedTargetPaths : req.targetPaths,
               placesThere: req.placesThere,
+              temporaryFolders: req.temporaryFolders,
               rawInput: effectiveRawInput,
               rawCommandUnverifiable: unverifiable,
               ...(turnGateParty ? { turnInputParty: turnGateParty } : {}),
@@ -2406,6 +2407,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           if (triggeredSkillsBlock) promptBlocks.push(triggeredSkillsBlock);
           const fromPages = isHeld ? new Map<string, string>() : daemon.pageContexts.waiting(ctx.session.id);
           promptBlocks.push(...fromPages.values());
+          if (!isHeld) await programAdditions.beforeMessage(ctx.session.id, cached!, ctx.signal);
           // Messages of turns that were stopped or failed first go to the program with this one, those that
           // a rewind has not taken out of the conversation.
           const transcript = sink.listMessages(ctx.session.id);
@@ -2429,19 +2431,21 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               // Also instructions that have changed since its conversation began.
               ...(program.instructionsHash === currentInstructions ? {} : { systemPrompt: liveSec.systemPrompt }),
               ...(hasMissedMessage
-                ? await earlierMessages(dataDir, ctx.session.id, unseen.map(asHistory), modelChoices.historyTokens(ctx.session))
+                ? await readingFiles(earlierMessages(dataDir, ctx.session.id, unseen.map(asHistory), modelChoices.historyTokens(ctx.session), ctx.signal))
                 : {}),
             }).trimEnd();
             if (catchUp) promptBlocks.unshift(catchUp);
-            const current = await withAttachedFiles(dataDir, ctx.session.id, ctx.prompt, attachments);
+            const [current, earlier] = await readingFiles(Promise.all([
+              withAttachedFiles(dataDir, ctx.session.id, ctx.prompt, attachments, ctx.signal),
+              Promise.all(missed.map((m) => withAttachedFiles(dataDir, ctx.session.id, m.text, m.attachments, ctx.signal))),
+            ]));
             userRequest = current.text;
-            const earlier = await Promise.all(missed.map((m) => withAttachedFiles(dataDir, ctx.session.id, m.text, m.attachments)));
             attachments = [...earlier.flatMap((m) => m.files), ...current.files];
             if (earlier.length > 0) {
               promptBlocks.push(`[Earlier messages that did not reach you]\n${earlier.map((m) => m.text).join('\n\n')}`);
             }
           } else if (driver.id === 'native') {
-            const message = await withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments }, windowOf(effectiveModel));
+            const message = await readingFiles(withAttachedTexts(dataDir, ctx.session.id, { content: ctx.prompt, attachments }, windowOf(effectiveModel), ctx.signal));
             userRequest = message.content;
             attachments = message.attachments;
           }
@@ -2747,6 +2751,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const idleEntry = activeDriverSessions.get(ctx.session.id);
         if (idleEntry && idleEntry.session.driverId !== 'native' && !live.daemonStopped) {
           idleDriverSessions.scheduleRelease(ctx.session.id, idleEntry);
+          programAdditions.lookLater(ctx.session.id, ctx.turnId);
         }
         const loggedModel = latestUsage?.model ?? recordedModel ?? ctx.session.model ?? resolvedDriverId;
         if (live.observeService && !live.daemonStopped && !sink.isClosed()) {
@@ -3135,6 +3140,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(desc.command !== undefined ? { command: desc.command } : {}),
       ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
       placesThere: desc.placesThere,
+      temporaryFolders: desc.temporaryFolders,
       rawInput: parsedInputObj,
       rawCommandUnverifiable: wfUnverifiable,
       ...(wfGateParty ? { turnInputParty: wfGateParty } : {}),

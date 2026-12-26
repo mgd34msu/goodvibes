@@ -283,6 +283,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     activeBrowserHandle: null,
     activePaymentsHandle: null,
     optInRuntimes: createEmptyOptInRuntimes(),
+    secretListeners: new Set(),
     currentJudgmentPort: undefined,
     currentDecisionTarget: undefined,
     hub: null,

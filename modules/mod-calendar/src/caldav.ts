@@ -11,6 +11,7 @@ import {
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
 import { createIcsTimeReader } from './ics-times.ts';
+import { asSyncError, refusedSync } from './sync-errors.ts';
 
 /**
  * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
@@ -360,7 +361,7 @@ async function caldavRequest(
     });
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
-    throw new Error(redactKnownValues(rawMsg, [password]));
+    throw asSyncError(err, redactKnownValues(rawMsg, [password]));
   }
 }
 
@@ -441,6 +442,38 @@ export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<Caldav
   return out;
 }
 
+const CHECK_SIGN_IN = 'Connect this calendar again with the right address, user name and password.';
+
+/**
+ * What the server says about the state of the whole calendar: it is another one as soon as anything in it has changed.
+ * `null` when the server has no such thing, or does not answer the question.
+ */
+export async function caldavCalendarMark(cfg: CaldavConfig): Promise<string | null> {
+  const fetchImpl = cfg.fetchImpl ?? fetch;
+  const dest = await resolveCaldavDestination(cfg.baseUrl, fetchImpl, cfg.dnsLookupFn);
+  const resp = await caldavRequest(dest, fetchImpl, {
+    method: 'PROPFIND',
+    headers: authHeaders(cfg, { depth: '0', 'content-type': 'application/xml; charset=utf-8' }),
+    body: `<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+  <d:prop>
+    <d:sync-token/>
+    <cs:getctag/>
+  </d:prop>
+</d:propfind>`,
+    signal: combineCaldavSignal(15_000, cfg.signal),
+  }, cfg.password);
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => {});
+    if (resp.status === 401) throw refusedSync('The CalDAV server', resp.status, CHECK_SIGN_IN);
+    return null;
+  }
+  const { text: xml, truncated } = await readBoundedTextStream(resp, 64 * 1024);
+  if (truncated) return null;
+  const marks = splitXmlResponses(xml).slice(0, 1).flatMap((block) => ['sync-token', 'getctag'].map((name) => extractXmlTag(block, name)?.trim() ?? ''));
+  return marks.some(Boolean) ? marks.join(' ') : null;
+}
+
 export interface CaldavListing {
   /** The events with their contents. */
   readonly resources: readonly CaldavResource[];
@@ -465,7 +498,7 @@ async function sendCaldavReport(cfg: CaldavConfig, dest: ResolvedDestination, bo
   }, cfg.password);
   if (!resp.ok && resp.status !== 207) {
     await resp.body?.cancel().catch(() => {});
-    throw new Error(`CalDAV REPORT failed: HTTP ${resp.status}`);
+    throw refusedSync('The CalDAV server', resp.status, CHECK_SIGN_IN);
   }
   const { text: xml, truncated } = await readBoundedTextStream(resp, maxBytes);
   if (truncated) return null;

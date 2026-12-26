@@ -53,8 +53,8 @@ const FORBIDDEN_RECURSIVE_TOOLS = new Set(['python_ptc', 'codemode']);
 
 /** How long what the script has started and left running may hold up the end of its output. */
 const LEFT_RUNNING_MS = 250;
-/** Usually a few milliseconds. A script can be in the middle of something that Python doesn't interrupt. */
-const PASSES_ON_WITHIN_MS = 1_000;
+/** For what a script holds back itself. The rest is in the pipe. In the middle of something that Python doesn't interrupt it never comes. */
+const PASSES_ON_WITHIN_MS = 250;
 const ABORTED = 'Python PTC execution aborted.';
 
 // ---------------------------------------------------------------------------

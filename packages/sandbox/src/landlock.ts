@@ -635,6 +635,7 @@ export function buildLandlockWrappedCommand(
             ...above(options.shared),
             ['shared', options.shared.path] as const,
             ['names', options.shared.names] as const,
+            ['taken', options.shared.taken] as const,
             ['pool', options.shared.pool] as const,
             ...(options.shared.poolInTmp ? [['brief', options.shared.poolInTmp] as const] : []),
           ]

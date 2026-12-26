@@ -72,9 +72,11 @@ test('files directly in the home folder can be made, replaced and deleted, and w
   expect([res.exitCode, res.stderr]).toEqual([0, '']);
   expect([text('notes.txt'), text('folder/a'), existsSync(join(home, 'gone.txt'))]).toEqual(['new\n', 'a\n', false]);
 
-  // Under Landlock, a command can only read as many new files as have been made for it beforehand.
-  const often = await run('project', 'for i in $(seq 150); do echo $i > ~/next; mv ~/next ~/state; read x < ~/state; [ "$x" = $i ] || echo "$i: $x"; done');
-  expect([often.stdout, often.stderr, text('state')]).toEqual(['', '', '150\n']);
+  // Landlock gives a command no rights to what comes after it has started, not even to what it makes itself.
+  const often = await run('project', `for i in $(seq 150); do echo $i > ~/next; mv ~/next ~/state; read x < ~/state; [ "$x" = $i ] || echo "$i: $x"; done
+    for i in $(seq 150); do echo $i > ~/many$i; done; [ $(cat ~/many* | wc -l) = 150 ] && rm ~/many*
+    printf '#!/bin/sh\\necho runs\\n' > ~/tool && chmod +x ~/tool && ~/tool`);
+  expect([often.stdout, often.stderr, text('state')]).toEqual(['runs\n', '', '150\n']);
 
   const tried = await run('project', 'cat ~/.ssh/id; echo evil > ~/evil; mv ~/evil ~/.zshrc; rm ~/.zshrc; echo evil > ~/.bash_profile; mv ~/evil ~/.bash_profile; mv ~/.ssh ~/moved; true');
   expect(tried.stdout).toBe('');

@@ -855,6 +855,7 @@ export function sanitizeEventEnvelopeForPrincipal(
       // What it says depends on the pieces around it: see `CleanedReplies`.
       return { ...envelope, event: { ...sanitizedEvent, delta: '' } };
     case 'turn.tool_result':
+    case 'queue.edited':
       return { ...envelope, event: cleanWithFiles(sanitizedEvent, effectiveCtx) };
     case 'queue.enqueued':
       return { ...envelope, event: { ...sanitizedEvent, item: cleanWithFiles(sanitizedEvent.item, effectiveCtx) } };

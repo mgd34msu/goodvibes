@@ -22,10 +22,10 @@ import {
   RefusedError,
   ReplyMarksSchema,
   sameValues,
+  sentParts,
   STREAM_FILES_CHARS,
   THINKING_OPTION,
   withFilesUpTo,
-  withoutFileTexts,
   withValue,
   type AttachmentRecord,
   type DriverId,
@@ -90,15 +90,15 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { addPiece, readPiece, storedFiles } from './arriving-files.ts';
-import { isPictureOrPdf, pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
+import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-files.ts';
+import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
-import { withMentionedFiles } from './mentioned-files.ts';
+import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './mentioned-files.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
@@ -177,16 +177,17 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   const windowOf = (model: string | undefined): number | undefined => nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
 
   /** What the user writes, with the files that it names with an `@`. Those who don't have the folder themselves get nothing out of it. */
-  const withFilesNamed = async (session: SessionRecord, content: string, attachments: readonly AttachmentRecord[] = []): Promise<string> => {
+  const withFilesNamed = async (session: SessionRecord, content: string, attachments: readonly AttachmentRecord[] = []): Promise<MessageToSend> => {
+    const message = { content, attachments };
     const caller = requestPrincipalStorage.getStore();
     const overrides = engine.getSessionOverrides(session.id);
     const isByOther = isPeerPrincipal(caller) || isRestrictedDevicePrincipal(caller) || caller?.sessionId !== undefined
       || overrides?.turnInputParty?.party === 'other';
     const isOwnAgent = session.driverId === 'native';
     // A program takes one of its own commands only as it was typed.
-    if (isByOther || (!isOwnAgent && programCommand(content))) return content;
+    if (isByOther || (!isOwnAgent && programCommand(content))) return message;
     const folder = resolveSessionCwd(session.id);
-    if (!folder || !existsSync(folder)) return content;
+    if (!folder || !existsSync(folder)) return message;
 
     const mode = policy.clampPermissionMode(overrides?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
     const mayRead = async (name: string): Promise<boolean> => {
@@ -210,10 +211,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!isOwnAgent) return roomForTexts(modelChoices.contextWindowOf(session));
       const model = sessionOrDefaultModel(sink, session)
         ?? (bytes > ALWAYS_FITS_BYTES ? await nativeDriver?.automaticModel().catch(() => undefined) : undefined);
-      const room = roomForTexts(windowOf(model));
-      return attachments.some((file) => !isPictureOrPdf(file)) ? room / 2 : room;
+      return roomForTexts(windowOf(model));
     };
-    return withMentionedFiles(content, { folder, mayRead, roomFor, isOwnAgent });
+    const attach: MentionedFilesOptions['attach'] = (file, path, others) => attachFromDisk(dataDir, session.id, file, path, others);
+    return withMentionedFiles(message, { folder, mayRead, roomFor, attach, isOwnAgent });
   };
 
   const evictCachedDriver = async (sessionId: string): Promise<void> => {
@@ -1138,9 +1139,9 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
       if (!p.content.trim()) throw new Error('Message content cannot be empty');
       await assertSessionTurnDriverAllowed(targetSession, p.content);
-      const attachments = await filesOf(p);
+      const files = await filesOf(p);
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
-      const content = await withFilesNamed(targetSession, p.content, attachments);
+      const { content, attachments } = await withFilesNamed(targetSession, p.content, files);
       offerToPurchase(p.sessionId, p.content);
       const paused = pausedFleetSessions.has(p.sessionId);
       if (!paused) fleet.clearSessionTerminated(p.sessionId);
@@ -1149,7 +1150,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         explicitOwnerTurn: true,
       }));
       // For who sends it without seeing the message afterwards, as `goodvibes run` does.
-      const filesNotWhole = withoutFileTexts(content).files
+      const filesNotWhole = sentParts(content).files
         .flatMap(({ name, isCut, missing }) => (isCut || missing !== undefined ? [{ name, isCut, missing }] : []));
       return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
     }),
@@ -1194,7 +1195,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       if (!p.content.trim()) throw new Error('Steer content cannot be empty');
       await assertSessionTurnDriverAllowed(session, p.content);
-      const attachments = await filesOf(p);
+      const files = await filesOf(p);
       assertNotStopped();
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const ds = activeDriverSessions.get(p.sessionId);
@@ -1204,11 +1205,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (typed && session.status !== 'idle' && ds?.session.commands?.()?.some(({ name }) => name === typed.name)) {
         const { messageId } = nextMessages.typedBy(engine.sendMessage(p.sessionId, p.content, {
           ...steerOpts,
-          ...(attachments ? { attachments } : {}),
+          ...(files ? { attachments: files } : {}),
         }));
         return { steeredInPlace: false, steered: false, messageId };
       }
-      const content = await withFilesNamed(session, p.content, attachments);
+      const { content, attachments } = await withFilesNamed(session, p.content, files);
       assertNotStopped();
       // An outside program can take the message into its running reply. GoodVibes' own agent is stopped for it.
       if (session.status === 'running' && ds?.session.steer) {
@@ -1224,7 +1225,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const hookedContent = preSteerHook.prompt;
         const ofReply = getActiveTurnSignal(p.sessionId);
         // Without the reply it was meant for, it becomes a message of its own, which is made ready anew.
-        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments ?? [], ofReply).catch((err: unknown) => {
+        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments, ofReply).catch((err: unknown) => {
           if (!ofReply?.aborted) throw err;
           return undefined;
         });
@@ -1269,7 +1270,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
             role: 'user',
             content: hookedContent,
-            ...(attachments?.length ? { attachments } : {}),
+            ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
             driverId: freshSess.driverId,
             deliveryState: 'sent',
             createdAt: now,
@@ -1322,9 +1323,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const item = sink.listQueued(p.sessionId).find((q) => q.id === p.itemId);
       if (!item) throw new Error(`Queued message not found: ${p.itemId}`);
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
-      const content = await withFilesNamed(targetSession, p.content, item.attachments);
+      const { attachments: before = [] } = item;
+      const { content, attachments } = await withFilesNamed(targetSession, p.content, before);
+      const hasOthers = attachments.length !== before.length || attachments.some((file, i) => file !== before[i]);
       // Its turn can have come meanwhile.
-      if (!engine.editQueuedMessage(p.sessionId, p.itemId, content)) throw new Error(`Queued message not found: ${p.itemId}`);
+      if (!engine.editQueuedMessage(p.sessionId, p.itemId, content, hasOthers ? attachments : undefined)) throw new Error(`Queued message not found: ${p.itemId}`);
       return { ok: true };
     }),
   });
@@ -1810,7 +1813,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             tokensAfterEstimate: compactedTokens,
             before: sourceMsgs,
             lineage: {
-              originalTask: sourceMsgs.filter((m) => m.role === 'user').slice(0, 1).map((m) => firstChars(withoutFileTexts(m.content).text, 200))[0] ?? null,
+              originalTask: sourceMsgs.filter((m) => m.role === 'user').slice(0, 1).map((m) => firstChars(sentParts(m.content).text, 200))[0] ?? null,
               entries: [],
             },
           });

@@ -1235,12 +1235,13 @@ export function applySessionEvent(
     }
     case 'queue.edited': {
       const prev = getOwn(state.queuedBySession, ev.sessionId) ?? [];
+      const edited = { content: ev.content, ...(ev.attachments ? { attachments: ev.attachments } : {}) };
       return {
         ...state,
         queuedBySession: setOwnRecordEntry(
           state.queuedBySession,
           ev.sessionId,
-          prev.map((q) => (q.id === ev.itemId ? { ...q, content: ev.content } : q)),
+          prev.map((q) => (q.id === ev.itemId ? { ...q, ...edited } : q)),
         ),
       };
     }

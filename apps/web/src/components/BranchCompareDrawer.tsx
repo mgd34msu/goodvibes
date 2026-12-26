@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, RefreshCw, X } from 'lucide-react';
 import { computeLineDiff, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
-import { shownMessage } from '@goodvibes/contracts/own-turn';
+import { shownMessage } from '@goodvibes/contracts/message-files';
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges } from '../lib/changed-files.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';

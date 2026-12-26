@@ -995,7 +995,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           requiredCapabilities: z.array(z.string()).optional(),
           bearerToken: z.string().trim().min(1),
         }).strict(),
-        handler: async (p, call) => getService().coordinator.dispatchJob({ ...p, signal: call.signal }),
+        handler: async (p, call) => getService().coordinator.dispatchJob({ ...p, signal: call?.signal }),
       });
       ctx.registerRpc({
         method: 'cluster.registerNode',

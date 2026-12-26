@@ -253,6 +253,7 @@ const ImportConversations = lazy(() => import('./components/ImportConversations.
 const LibraryView = lazy(() => import('./components/LibraryView.tsx').then((m) => ({ default: m.LibraryView })));
 const PersonalView = lazy(() => import('./components/PersonalView.tsx').then((m) => ({ default: m.PersonalView })));
 const PlacesView = lazy(() => import('./components/PlacesView.tsx').then((m) => ({ default: m.PlacesView })));
+const PhoneAnswers = lazy(() => import('./components/PhoneAnswers.tsx').then((m) => ({ default: m.PhoneAnswers })));
 const PluginPageView = lazy(() => import('./components/PluginPageView.tsx').then((m) => ({ default: m.PluginPageView })));
 const SettingsModal = lazy(() => import('./components/SettingsModal.tsx').then((m) => ({ default: m.SettingsModal })));
 const WorkView = lazy(() => import('./components/WorkView.tsx').then((m) => ({ default: m.WorkView })));
@@ -2137,7 +2138,13 @@ export function App() {
         </Suspense>
       )}
 
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      <ToastStack toasts={toasts} onDismiss={dismissToast}>
+        {activePhoneExecutor && clientRef.current && (
+          <Suspense fallback={null}>
+            <PhoneAnswers client={clientRef.current} executor={activePhoneExecutor} onNotify={notify} />
+          </Suspense>
+        )}
+      </ToastStack>
       </OpenImport.Provider>
       </ClientStoreContext.Provider>
     </ErrorBoundary>

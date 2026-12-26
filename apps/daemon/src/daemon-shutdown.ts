@@ -268,7 +268,7 @@ export function createDaemonStopper(deps: {
             deviceId: pending.deviceId,
             command: pending.command,
             ok: false,
-            error: 'Daemon shutting down before device result was received',
+            error: 'GoodVibes was closed before an answer came from the phone.',
             completedAt: shutdownAt,
           });
         } catch { /* ignore */ }
@@ -417,7 +417,7 @@ export async function cleanupFailedStartup(deps: {
           deviceId: pending.deviceId,
           command: pending.command,
           ok: false,
-          error: 'Daemon startup failed before device result was received',
+          error: 'GoodVibes was closed before an answer came from the phone.',
           completedAt: abortAt,
         });
       } catch { /* ignore */ }

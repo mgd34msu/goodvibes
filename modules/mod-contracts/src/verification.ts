@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { settleContract } from './budget.ts';
+import { ENDED_WITH_ERROR, STOPPED_EARLY } from './refusal.ts';
 import {
   MAX_PROOF_PATHS,
   verifyWorkspaceArtifacts,
@@ -82,6 +83,8 @@ export interface ContractVerificationHost {
       readonly expectedAttemptEpoch?: number | undefined;
     },
   ): ContractAttemptRecord | null;
+  /** Says in the chat of an attempt why its result was refused, if it was. */
+  tellRefused(attempt: ContractAttemptRecord | null): void;
   /** Ends the attempts of a contract that are still at work, except this one. */
   stopAttempts(contractId: string, why: string, exceptAttemptId?: string): Promise<void>;
   resolveAuthoritativeProjectPath(projectId: string, suppliedProjectPath?: string): string | undefined;
@@ -480,6 +483,7 @@ export function verifyAttemptImpl(
         host.bumpAttemptEpoch(attempt.id);
       }).immediate();
       const refreshed = host.getAttempt(attempt.id)!;
+      host.tellRefused(refreshed);
       return {
         attempt: refreshed,
         verificationStatus: nextStatus,
@@ -528,6 +532,7 @@ export function verifyAttemptImpl(
       host.bumpAttemptEpoch(attempt.id);
     }).immediate();
     const refreshed = host.getAttempt(attempt.id)!;
+    host.tellRefused(refreshed);
     return { attempt: refreshed, verificationStatus: nextStatus };
   }
 
@@ -577,7 +582,7 @@ export async function onPostTurnImpl(
       // Immediately supersede any in-flight async verification for this attempt before failing.
       host.bumpAttemptEpoch(attempt.id);
       return host.failAttemptAndConsumeFixRound(attempt.contractId, attempt.id, {
-        failureReason: input.status === 'failed' ? 'It ended with an error.' : 'It was stopped before it was done.',
+        failureReason: input.status === 'failed' ? ENDED_WITH_ERROR : STOPPED_EARLY,
         summary: summaryText,
         answer: input.content,
         isStopped: input.status === 'cancelled',
@@ -1241,6 +1246,7 @@ export function verifyExecutionProofImpl(
 
       return { fixRounds, maxFixRounds, exhausted: !proof.verified && fixRounds >= maxFixRounds };
     }).immediate();
+    if (input.attemptId !== undefined && !proof.verified) host.tellRefused(host.getAttempt(input.attemptId));
 
     return {
       record: {

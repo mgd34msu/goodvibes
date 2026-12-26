@@ -721,6 +721,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           prompt: hctx.prompt.slice(0, 500),
         });
         const preTurnContextParts: string[] = [];
+        // The agent of a contract's attempt reads in its own chat why its last result was refused.
+        const refused = live.contractsEngine?.refusedResultOf(hctx.sessionId);
+        if (refused) preTurnContextParts.push(refused.prompt);
         if (res?.additionalContext && res.additionalContext.length > 0) {
           preTurnContextParts.push(res.additionalContext.join('\n'));
         }

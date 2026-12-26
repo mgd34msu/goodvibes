@@ -16,6 +16,7 @@ import {
 } from './git-helpers.ts';
 import { ContractAttemptStore } from './engine-attempts.ts';
 import { settleContract } from './budget.ts';
+import { refusedResult, type RefusedResult } from './refusal.ts';
 import {
   isFixRoundBudgetExhausted,
   isPastFixing,
@@ -79,6 +80,9 @@ export class ContractEngine {
   /** A contract, or one of its tasks or attempts, is no longer as it was. */
   onChanged: ((contractId: string) => void) | undefined;
   private readonly changedContracts = new Set<string>();
+
+  /** The result of an attempt was refused. */
+  onRefused: ((refused: RefusedResult) => void) | undefined;
 
   constructor(private readonly db: Database, options?: ContractEngineOptions) {
     this.attemptSessions = options?.attemptSessions;
@@ -769,7 +773,21 @@ export class ContractEngine {
       this.bumpAttemptEpoch(attemptId);
       return true;
     }).immediate();
-    return updated ? this.getAttempt(attemptId) : null;
+    if (!updated) return null;
+    const failed = this.getAttempt(attemptId);
+    this.tellRefused(failed);
+    return failed;
+  }
+
+  /** What was refused of the attempt a session works on, if its last result was. */
+  refusedResultOf(sessionId: string): RefusedResult | undefined {
+    return refusedResult(this.db, sessionId);
+  }
+
+  private tellRefused(attempt: ContractAttemptRecord | null): void {
+    if (attempt?.verificationStatus !== 'failed' || attempt.sessionId === undefined || !this.onRefused) return;
+    const refused = this.refusedResultOf(attempt.sessionId);
+    if (refused) this.onRefused(refused);
   }
 
   /** Attempts of contracts that are not over, which began and have no verdict yet. */
@@ -932,6 +950,7 @@ export class ContractEngine {
       enqueueAttemptWork: (attemptId, fn) => this.enqueueAttemptWork(attemptId, fn),
       failAttemptAndConsumeFixRound: (contractId, attemptId, patch, guards) =>
         this.failAttemptAndConsumeFixRound(contractId, attemptId, patch, guards),
+      tellRefused: (attempt) => this.tellRefused(attempt),
       stopAttempts: (contractId, why, exceptAttemptId) => this.stopAttempts(contractId, why, exceptAttemptId),
       resolveAuthoritativeProjectPath: (projectId, suppliedProjectPath) =>
         this.resolveAuthoritativeProjectPath(projectId, suppliedProjectPath),

@@ -20,7 +20,7 @@ import { ALL_OF_PROJECT, isGoneError, pathPattern, walkFiles, type LeftOut } fro
 import { Ignored, isFileIgnored } from '../ignored-files.ts';
 import { isSensitiveWorkspaceFilePath } from '../sensitive-files.ts';
 import { chunkedRevision, type CodeChunkDraft } from './chunking.ts';
-import { embeddingSpaceKey, HASHED_EMBEDDING_PROVIDER, type EmbeddingProvider } from './embeddings.ts';
+import { embeddingSpaceKey, HASHED_EMBEDDING_PROVIDER, type EmbeddingBreak, type EmbeddingProvider } from './embeddings.ts';
 import { escapesRelativePath, resolveRelativeWithinWorkspaceRoots, resolveSafeNonSymlinkFile, withSlashes } from './file-in-place.ts';
 import { readFileToCut, type CutFile } from './file-pieces.ts';
 import { PIECES_AT_ONCE, type IndexTables, type KnownFile } from './index-tables.ts';
@@ -28,7 +28,8 @@ import { encodeEmbeddingBlob, type VectorBackend } from './sqlite-vec-loader.ts'
 
 const EMBED_BATCH_SIZE = 64;
 const EMBED_BATCH_MAX_BYTES = 128 * 1024;
-const MAX_CONSECUTIVE_INDEX_FAILURES = 5;
+/** After so many files in a row that the provider makes no vectors for, it is asked whether it makes any. */
+const FAILURES_IN_A_ROW = 5;
 /** So much stays free on the disk of the index. */
 const LEFT_FREE_BYTES = 250_000_000;
 const ROOM_KNOWN_MS = 1_000;
@@ -62,7 +63,7 @@ export interface CodeIndexBuildReport {
   readonly vectorBackend: VectorBackend;
   readonly embeddingSpace: string;
   /** Of how many files the text was sent to the embedding provider, which can cost money. The built-in one gets nothing sent. */
-  readonly sent?: { readonly files: number; readonly to: string } | undefined;
+  readonly sent?: readonly { readonly files: number; readonly to: string }[] | undefined;
   readonly skipped: CodeIndexSkipReport;
   readonly durationMs: number;
   readonly aborted: boolean;
@@ -81,13 +82,14 @@ export interface VectorSource {
   readonly vectorsOf: (texts: readonly string[], dims: number) => Promise<readonly Uint8Array[]>;
 }
 
-export function vectorsOfProvider(provider: EmbeddingProvider, signal: AbortSignal): VectorSource {
+/** `onBreak`: see `EmbeddingProvider`. */
+export function vectorsOfProvider(provider: EmbeddingProvider, signal: AbortSignal, onBreak?: (pause: EmbeddingBreak | undefined) => void): VectorSource {
   return {
     space: embeddingSpaceKey(provider),
     dimensions: provider.dimensions,
     sentTo: provider === HASHED_EMBEDDING_PROVIDER ? undefined : `${provider.id} (${provider.model})`,
     vectorsOf: async (texts, dims) => {
-      const vectors = await provider.embedBatch(texts, signal);
+      const vectors = await provider.embedBatch(texts, signal, onBreak);
       if (vectors.length !== texts.length) throw new Error(`it gave ${vectors.length} vectors for ${texts.length} texts`);
       return vectors.map((vector) => encodeEmbeddingBlob(vector, dims));
     },
@@ -121,7 +123,7 @@ export const indexFile = (work: IndexWork, path: string, isAnew: boolean): Promi
 
 export const errorText = (err: unknown): string => firstChars(err instanceof Error ? err.message : String(err), MAX_PROBLEM_CHARS).replace(/\.$/, '');
 
-const someFiles = (count: number): string => (count === 1 ? '1 file is' : `${count} files are`);
+export const someFiles = (count: number): string => (count === 1 ? '1 file is' : `${count} files are`);
 
 /** A file for which this is the same hasn't changed. The number of its disk is no part of it: that changes with each start of the computer. */
 const identityOf = ({ ino, size, mtimeMs, ctimeMs }: Stats): string => `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
@@ -361,6 +363,16 @@ class IndexUpdate {
     }
   }
 
+  /** Whether the provider makes any at all. */
+  private async makesVectors(): Promise<boolean> {
+    const { tables, vectors } = this.work;
+    try {
+      return (await vectors.vectorsOf(['text'], tables.dims)).length === 1;
+    } catch {
+      return false;
+    }
+  }
+
   /** Deletes the pieces of a file, some at a time. False when this is over. */
   private async dropPieces(path: string): Promise<boolean> {
     const { tables } = this.work;
@@ -499,7 +511,9 @@ class IndexUpdate {
         else if (outcome === 'not embedded') {
           skipped.notEmbedded += 1;
           failuresInARow += 1;
-          if (failuresInARow === MAX_CONSECUTIVE_INDEX_FAILURES) break;
+          // It may only refuse these files.
+          if (failuresInARow === FAILURES_IN_A_ROW && await this.makesVectors()) failuresInARow = 0;
+          if (failuresInARow === FAILURES_IN_A_ROW) break;
         }
       }
     } catch (err) {
@@ -508,7 +522,7 @@ class IndexUpdate {
       top.close();
     }
     skipped.readErrors += left.unreadable.length;
-    const hasFailed = failuresInARow === MAX_CONSECUTIVE_INDEX_FAILURES;
+    const hasFailed = failuresInARow === FAILURES_IN_A_ROW;
     if (!hasFailed && !this.isOver()) removedFiles += await this.forgetMissing(seen);
     const aborted = hasFailed || this.isOver();
 
@@ -529,7 +543,7 @@ class IndexUpdate {
       totalChunks,
       vectorBackend: tables.backend,
       embeddingSpace: vectors.space,
-      ...(vectors.sentTo !== undefined && this.sentFiles > 0 ? { sent: { files: this.sentFiles, to: vectors.sentTo } } : {}),
+      ...(vectors.sentTo !== undefined && this.sentFiles > 0 ? { sent: [{ files: this.sentFiles, to: vectors.sentTo }] } : {}),
       skipped,
       durationMs: Date.now() - startedAt,
       aborted,
@@ -544,7 +558,7 @@ class IndexUpdate {
   ): string | undefined {
     const said: string[] = [];
     if (hasFailed) {
-      said.push(`The build ended after ${files} files, because the embedding provider failed ${MAX_CONSECUTIVE_INDEX_FAILURES} times in a row: ${problem}. \`codebase_build\` goes on from there.`);
+      said.push(`The build ended after ${files} files, because the embedding provider failed ${FAILURES_IN_A_ROW} times in a row: ${problem}. \`codebase_build\` goes on from there.`);
     } else if (aborted) said.push(`The build was stopped after ${files} files. \`codebase_build\` goes on from there.`);
     else if (notEmbedded > 0) {
       said.push(`${someFiles(notEmbedded)} missing in the index, or out of date there, because the embedding provider failed: ${problem}. \`codebase_build\` tries again.`);

@@ -943,6 +943,8 @@ export function createDefaultOptInCatalog(deps: {
         getExtraSecrets: deps.getExtraSecrets,
         onReady: deps.onMemoryReady,
         ...(deps.onConsolidationReceipt ? { onConsolidationReceipt: deps.onConsolidationReceipt } : {}),
+        writeLarge: deps.writeLarge,
+        writeInSteps: deps.writeInSteps,
       });
     }),
     entry('mod-knowledge', async () => {
@@ -961,6 +963,8 @@ export function createDefaultOptInCatalog(deps: {
         onUntrustedRead: recordUntrustedModuleRead,
         ...(deps.getEmbeddingProvider ? { embeddingProvider: deps.getEmbeddingProvider() } : {}),
         onReady: deps.onKnowledgeReady,
+        writeLarge: deps.writeLarge,
+        writeInSteps: deps.writeInSteps,
       });
     }),
     entry('mod-schedules', async () => {

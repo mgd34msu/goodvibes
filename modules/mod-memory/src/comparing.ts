@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { isTooLongToRead, JudgmentError, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
-import { decodeEmbeddingBlob, topKCosineSearch } from '@goodvibes/tools-core';
+import { decodeEmbeddingBlob } from '@goodvibes/tools-core';
 import { consolidationSurvivorBattery, duplicateAlignmentBattery } from './batteries.ts';
 import type { MemoryRecord } from './index.ts';
 
@@ -10,6 +10,7 @@ const ALIKE = 0.72;
 const CALL_LIMIT_MS = 30_000;
 /** How long the comparing goes on before others get their turn. */
 const TURN_MS = 8;
+const VECTORS_AT_ONCE = 200;
 
 export const nextTurn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
@@ -21,10 +22,10 @@ interface Version {
   readonly revision: string;
 }
 
-/** Two memories that say the same. */
+/** Two memories that say the same. Without their texts, as there can be many of them. */
 export interface SamePair {
-  readonly item: MemoryRecord;
-  readonly other: MemoryRecord;
+  readonly item: Omit<MemoryRecord, 'content'>;
+  readonly other: Omit<MemoryRecord, 'content'>;
   readonly keep: 'keep_a' | 'keep_b' | 'merge';
 }
 
@@ -38,6 +39,7 @@ export interface Comparison {
   readonly problem?: string | undefined;
 }
 
+const withoutText = ({ content: _, ...memory }: MemoryRecord): Omit<MemoryRecord, 'content'> => memory;
 const inOrder = (a: Version, b: Version): readonly [Version, Version] => (a.id < b.id ? [a, b] : [b, a]);
 export const pairKey = (a: string, b: string): string => [a, b].sort().join('::');
 
@@ -122,31 +124,67 @@ export async function compareByMeaning({ db, spaceId, scope, port, read, known, 
   let problem: string | undefined;
   const ended = (): Comparison => ({ same, done, judged, problem });
   let since = performance.now();
+  const turn = async (): Promise<void> => {
+    if (performance.now() - since <= TURN_MS) return;
+    await nextTurn();
+    since = performance.now();
+  };
+  let hasBegun = false;
+  // Each run does at least one memory or pair. Otherwise a very long memory could take the time of every run.
+  const isTimeUp = (): boolean => hasBegun && isOver();
+  const inPlace = `
+    FROM mod_memory_vectors v JOIN mod_memories m ON m.id = v.record_id AND m.revision = v.source_revision
+    WHERE v.space_id = ? AND m.scope = ? AND COALESCE(m.scope_id, '') = ?`;
   for (const memories of places.values()) {
-    const vectors = db.query<Version & { embedding: Uint8Array }, [string, string, string]>(`
-      SELECT m.id, m.revision, v.embedding
-      FROM mod_memory_vectors v JOIN mod_memories m ON m.id = v.record_id AND m.revision = v.source_revision
-      WHERE v.space_id = ? AND m.scope = ? AND COALESCE(m.scope_id, '') = ?
-    `).all(spaceId, memories[0]!.scope, memories[0]!.scope_id ?? '');
-    const at = new Map(vectors.map(({ id }, i) => [id, i]));
-    const rows = vectors.map(({ embedding }, rowid) => ({ rowid, embedding }));
-    memory: for (const { id, revision } of memories) {
-      if (signal?.aborted || isOver()) return ended();
-      if (performance.now() - since > TURN_MS) {
-        await nextTurn();
-        since = performance.now();
+    const place = [spaceId, memories[0]!.scope, memories[0]!.scope_id ?? ''] as const;
+    const { n: count, bytes } = db.query<{ n: number; bytes: number | null }, [string, string, string]>(`SELECT COUNT(*) AS n, MAX(LENGTH(v.embedding)) AS bytes ${inPlace}`).get(...place)!;
+    const dims = (bytes ?? 0) / 4;
+    const vectors: Version[] = [];
+    /** All of them one after the other. Each has the length 1, so what two have in common is the sum of their products. */
+    const numbers = new Float32Array(count * dims);
+    /** A long memory has a vector for each of its pieces. */
+    const pieces = new Map<string, number[]>();
+    const next = db.query<Version & { at: number; embedding: Uint8Array }, [string, string, string, number, number]>(
+      `SELECT v.rowid AS at, m.id, m.revision, v.embedding ${inPlace} AND v.rowid > ? ORDER BY v.rowid LIMIT ?`,
+    );
+    // What comes meanwhile waits for the next run.
+    for (let at = 0; vectors.length < count;) {
+      const rows = next.all(...place, at, Math.min(VECTORS_AT_ONCE, count - vectors.length));
+      if (rows.length === 0) break;
+      for (const { id, revision, embedding } of rows) {
+        numbers.set(decodeEmbeddingBlob(embedding), vectors.length * dims);
+        const there = pieces.get(id);
+        if (there) there.push(vectors.length);
+        else pieces.set(id, [vectors.length]);
+        vectors.push({ id, revision });
       }
-      const own = vectors[at.get(id) ?? -1];
-      if (own?.revision !== revision) continue;
-      const alike = topKCosineSearch(Array.from(decodeEmbeddingBlob(own.embedding)), rows, rows.length)
-        .filter(({ rowid, similarity }) => similarity >= ALIKE && vectors[rowid] !== own);
+      at = rows.at(-1)!.at;
+      await turn();
+      if (signal?.aborted) return ended();
+    }
+    memory: for (const { id, revision } of memories) {
+      const own = pieces.get(id) ?? [];
+      if (vectors[own[0] ?? -1]?.revision !== revision) continue;
+      /** Two memories are as much alike as those of their pieces that are the most alike. */
+      const closest = new Map<string, { readonly row: number; readonly similarity: number }>();
+      for (const piece of own) {
+        if (signal?.aborted || isTimeUp()) return ended();
+        await turn();
+        for (let row = 0; row < vectors.length; row += 1) {
+          let similarity = 0;
+          for (let i = 0; i < dims; i += 1) similarity += numbers[piece * dims + i]! * numbers[row * dims + i]!;
+          if (similarity < ALIKE) continue;
+          const other = vectors[row]!.id;
+          if (other !== id && similarity > (closest.get(other)?.similarity ?? 0)) closest.set(other, { row, similarity });
+        }
+      }
       let isWhole = true;
-      for (const { rowid } of alike) {
-        const { id: otherId, revision: otherRevision } = vectors[rowid]!;
+      for (const { row } of [...closest.values()].sort((a, b) => b.similarity - a.similarity)) {
+        const { id: otherId, revision: otherRevision } = vectors[row]!;
         const key = pairKey(id, otherId);
         const pair = inOrder({ id, revision }, { id: otherId, revision: otherRevision });
         if (seen.has(key) || wasJudged.get(pair[0].id, pair[1].id, pair[0].revision, pair[1].revision)) continue;
-        if (signal?.aborted || isOver()) return ended();
+        if (signal?.aborted || isTimeUp()) return ended();
         const item = read(id);
         const other = read(otherId);
         if (item?.revision !== revision) continue memory;
@@ -154,7 +192,7 @@ export async function compareByMeaning({ db, spaceId, scope, port, read, known, 
         if (other?.revision !== otherRevision) continue;
         try {
           const keep = await judge(port, item, other, signal);
-          if (keep) same.push({ item, other, keep });
+          if (keep) same.push({ item: withoutText(item), other: withoutText(other), keep });
           judged.push(pair);
           seen.add(key);
         } catch (error) {
@@ -164,9 +202,10 @@ export async function compareByMeaning({ db, spaceId, scope, port, read, known, 
           if (!isTooLongToRead(error) && !(error instanceof JudgmentError && error.kind === 'invalid-response')) return ended();
           isWhole = false;
         }
-        since = performance.now();
+        hasBegun = true;
       }
       if (isWhole) done.push({ id, revision });
+      hasBegun = true;
     }
   }
   return ended();

@@ -62,14 +62,15 @@ sub leads_elsewhere { print STDERR "goodvibes: \"$_[0]\" leads somewhere else by
  * Other commands may be at work in the same folders while the mounts are made. So what is mounted, and what it is mounted on,
  * are opened first, and not if there is a link on the way: the list has only real paths.
  */
-export const PERL_HELPER = String.raw`
+export const PERL_HELPER = String.raw`# ${HELPER}
 my ($list, $watching, $host, $cwd, $numbers, $filter, $watcher) = splice @ARGV, 0, 7;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
 setpgrp 0, 0;
 my ($none, $tmpfs, $mode, $itself) = ('none', 'tmpfs', 'mode=0755', '');
 pipe(my $said, my $say) && pipe(my $told, my $tell) or failed('pipe');
-my ($ends, $before) = (pack('Q', 1 << 16), "\0" x 8);
+# CHLD, and PWR: GoodVibes ends, and everything in the sandbox has its time to do that too, not only the command.
+my ($ends, $before) = (pack('Q', 1 << 16 | 1 << 29), "\0" x 8);
 syscall($n{rt_sigprocmask}, 0, $ends, $before, 8);
 my $command = fork;
 defined $command or failed('fork');
@@ -111,7 +112,7 @@ if ($watching) {
 }
 syswrite $tell, 'x';
 close_later() if $listener >= 0;
-my ($ended, $junk) = (syscall($n{signalfd4}, -1, $ends, 8, 0x80000), "\0" x 128);
+my ($ended, $which, $waits, $code) = (syscall($n{signalfd4}, -1, $ends, 8, 0x80000), "\0" x 256);
 my $poll = pack 'l s s l s s l s s', $ended, 1, 0, $listener, 1, 0, $changes, 1, 0;
 # Where the kernel can't tell about changes, it is looked for them twice a second.
 my $wait = $must_look ? pack 'q2', 0, 500_000_000 : 0;
@@ -122,10 +123,12 @@ while (1) {
   if (!$count) { look() if $must_look; settle_trees() if @pending }
   my(undef, undef, $has_ended, undef, undef, $asks, undef, undef, $changed) = unpack 'l s s l s s l s s', $poll;
   if ($has_ended) {
-    syscall($n{read}, $ended, $junk, 128);
-    while ((my $who = waitpid -1, 1) > 0) {
-      next if $who != $command;
-      my $code = $? & 127 ? 128 + ($? & 127) : $? >> 8;
+    # Both can have come. The lower number is given first.
+    my $got = syscall($n{read}, $ended, $which, 256);
+    $waits ||= grep { $got > $_ && unpack("x$_ L", $which) == 30 } 0, 128;
+    my $who;
+    while (($who = waitpid -1, 1) > 0) { $code = $? & 127 ? 128 + ($? & 127) : $? >> 8 if $who == $command }
+    if (defined $code && (!$waits || $who < 0)) {
       # The last thing it did may still be waiting here. There are never more than 16384 changes.
       if ($must_look) { look() }
       elsif ($listener >= 0) { for (1 .. 64) { read_changes() or last } }
@@ -1235,7 +1238,8 @@ const setFilter = (filter) => {
 };
 /** Nothing of Bun's stays: what it has open is closed, and signals do what they do otherwise. */
 const becomeCommand = (argv, env) => {
-  call("close_range", 3, 0xffffffff, 4);
+  // The file it was started with (see "open-file.ts") goes on to the command.
+  call("close_range", readlink("/proc/self/fd/3")?.includes("/goodvibes-program-") ? 4 : 3, 0xffffffff, 4);
   for (let signal = 1; signal < 32; signal += 1) call("rt_sigaction", signal, new BigUint64Array(4), 0, 8);
   const [args, variables] = [pointersTo(argv), pointersTo(env)];
   const folders = argv[0].includes("/") ? [""] : (env.find((one) => one.startsWith("PATH="))?.slice(5) ?? "/usr/bin:/bin").split(":").map((folder) => (folder || ".") + "/");

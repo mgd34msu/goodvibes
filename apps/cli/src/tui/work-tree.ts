@@ -1199,6 +1199,11 @@ export class WorkTreeFoldStore {
     };
   }
 
+  /** The sessions something is kept of beside their folds. */
+  sessionIds(): string[] {
+    return Object.keys(this.read().views ?? {});
+  }
+
   /** Keep where a session was left; the end of it with nothing written is where a session opens anyway. */
   saveView(sessionId: string, { scroll = 0, draft = '', unanswered }: SessionView): void {
     const { folds, views = {} } = this.read();

@@ -209,6 +209,38 @@ export function mcpServerNeedLabel(server: McpServerSignIn): string | undefined 
   return needsSignIn ? 'sign-in needed' : undefined;
 }
 
+/** How an MCP server stands altogether, as `mcp.servers.list` answers. */
+export interface McpServerStanding extends McpServerSignIn {
+  readonly status?: string | undefined;
+  /** It is being started, or tried with changed settings while it is connected. */
+  readonly isStarting?: boolean | undefined;
+  readonly nextRetryAt?: number | undefined;
+  readonly afterCalls?: McpServerAfterCalls | undefined;
+}
+
+export function isMcpServerConnected({ status = 'connected' }: McpServerStanding): boolean {
+  return status === 'connected';
+}
+
+/** That in a word or two, for a list. */
+export function mcpServerStateLabel(server: McpServerStanding): string {
+  const isConnected = isMcpServerConnected(server);
+  if (server.isStarting && !isConnected) return 'starting…';
+  return mcpServerNeedLabel(server) ?? (isConnected ? 'connected' : 'not connected');
+}
+
+/** What it does next by itself, as one line; nothing when that is nothing. */
+export function mcpServerNextLine(server: McpServerStanding): string | undefined {
+  const { isStarting, nextRetryAt, afterCalls } = server;
+  if (afterCalls) return mcpServerAfterCallsLine(afterCalls);
+  if (isMcpServerConnected(server)) return isStarting ? 'Is starting anew. Until then it works as before.' : undefined;
+  return nextRetryAt !== undefined && !isStarting ? 'GoodVibes tries again by itself.' : undefined;
+}
+
+export function toolCountText(count: number): string {
+  return `${count} tool${count === 1 ? '' : 's'}`;
+}
+
 const NEEDS_SIGN_IN = 'needs a sign-in';
 
 export function signInNeededText(name: string): string {

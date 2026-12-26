@@ -1397,7 +1397,11 @@ export async function handleExtendedSubcommand(input: {
       if (!subArgs[1] || subArgs.length < 3) {
         return emitUsageError('Usage: goodvibes channels send <channelId> <text>', output, out, errOut);
       }
-      printVal(await ensureModuleRpc(client, 'mod-channels', 'channels.send', { channelId: subArgs[1], text: subArgs.slice(2).join(' ') }));
+      const sent = await ensureModuleRpc<{ readonly delivered?: boolean; readonly error?: string }>(
+        client, 'mod-channels', 'channels.send', { channelId: subArgs[1], text: subArgs.slice(2).join(' ') },
+      );
+      if (sent.delivered === false) throw new Error(sent.error ?? 'It was not delivered.');
+      printVal(sent);
       return 0;
     }
     if (act !== undefined && act !== 'list') {

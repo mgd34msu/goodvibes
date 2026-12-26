@@ -8,6 +8,23 @@ export function shortTitle(title: string, maxChars: number): string {
   return title.length > maxChars ? `${title.slice(0, cutAt(title, maxChars - 1))}…` : title;
 }
 
+/**
+ * What of a long text goes into one message of at most `most`, and what is left for the next ones. It ends with a
+ * paragraph, a line or a word where one ends in its second half. `sizeOf` counts something else than the characters.
+ */
+export function firstPart(text: string, most: number, sizeOf: (text: string) => number = ({ length }) => length): readonly [part: string, rest: string] {
+  if (text.length <= most && sizeOf(text) <= most) return [text, ''];
+  let [fits, tooMuch] = [1, Math.min(text.length, most) + 1];
+  while (tooMuch - fits > 1) {
+    const middle = (fits + tooMuch) >> 1;
+    if (sizeOf(text.slice(0, middle)) <= most) fits = middle;
+    else tooMuch = middle;
+  }
+  const room = text.slice(0, cutAt(text, fits) || fits + 1);
+  const end = ['\n\n', '\n', ' '].map((gap) => room.lastIndexOf(gap)).find((at) => at > room.length / 2) ?? room.length;
+  return [text.slice(0, end).trimEnd(), text.slice(end).replace(/^(?:\n+| )/, '')];
+}
+
 /** What a tool gives the agent of a long text from `offset` on. When more follows it says so, and how to go on. */
 export function textPiece(
   text: string,

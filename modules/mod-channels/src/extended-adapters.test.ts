@@ -7,14 +7,12 @@ import { ExposureTracker } from '@goodvibes/policy';
 import {
   ChannelManager,
   createChannelsModule,
-  defaultIrcTlsTransport,
-  formatIrcPrivmsgFrame,
   parseIrcTarget,
   verifyMattermostWebhookSignature,
   verifyTeamsWebhookSignature,
   verifyWhatsAppChallenge,
-  type IrcSendFrameInput,
 } from './index.ts';
+import { ircLines, sayOnIrc, type IrcSending, type IrcSent } from './irc.ts';
 
 function makeRpcHarness() {
   const handlers = new Map<string, (raw: unknown) => Promise<unknown>>();
@@ -110,7 +108,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
     const db = new Database(':memory:');
     const vault = new Map<string, { value: string; scope?: string | undefined }>();
     const httpRequests: Array<{ url: string; method: string; auth: string | null; body: string }> = [];
-    const ircRequests: IrcSendFrameInput[] = [];
+    const ircRequests: IrcSending[] = [];
 
     const fetchStub: typeof fetch = Object.assign(
       async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -137,7 +135,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
         fetchImpl: fetchStub,
         ircTransport: async (input) => {
           ircRequests.push(input);
-          return { delivered: true };
+          return { taken: input.lines.length };
         },
       });
       const harness = makeRpcHarness();
@@ -224,8 +222,8 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       expect(ircRequests[0]?.host).toBe('irc.libera.chat');
       expect(ircRequests[0]?.port).toBe(6697);
       expect(ircRequests[0]?.channel).toBe('#goodvibes');
-      expect(ircRequests[0]?.frames).toContain('PASS irc-synthetic-pass-001\r\n');
-      expect(ircRequests[0]?.frames).toContain('PRIVMSG #goodvibes :IRC hello\r\n');
+      expect(ircRequests[0]?.password).toBe('irc-synthetic-pass-001');
+      expect(ircRequests[0]?.lines).toEqual(['IRC hello']);
 
       // Teams webhook signature check
       const teamsBody = JSON.stringify({ text: 'ping' });
@@ -272,11 +270,9 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
   });
 
   test('IRC CRLF injection, cleartext irc://, and SSRF targets are rejected fail-closed', async () => {
-    // CRLF injection in PRIVMSG frame
-    expect(() => formatIrcPrivmsgFrame('#ops', 'hello\r\nOPER root secret')).toThrow(/CRLF|control/i);
-    expect(() => formatIrcPrivmsgFrame('#ops', 'hello\nQUIT')).toThrow(/CRLF|control/i);
-    expect(() => formatIrcPrivmsgFrame('#ops\r\nJOIN #evil', 'hello')).toThrow(/CRLF|control/i);
-    expect(() => formatIrcPrivmsgFrame('#ops', 'hello\0world')).toThrow(/CRLF|control/i);
+    // Each line of a text is said by itself, so that none of them is taken for a command
+    expect(ircLines('hello\r\nOPER root secret\rQUIT\n\nhello\0 world', '#ops', 'gvbot').map(({ text }) => text))
+      .toEqual(['hello', 'OPER root secret', 'QUIT', 'hello world']);
 
     // Cleartext IRC, embedded creds, CRLF in URL target, restricted host SSRF
     expect(() => parseIrcTarget('irc://irc.libera.chat:6667/%23ops')).toThrow(/TLS ircs:\/\//i);
@@ -298,7 +294,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       ['TEAMS_BOT_TOKEN', 'teams-synthetic-token-dlq'],
     ]);
     const failingFetch: typeof fetch = Object.assign(
-      async (): Promise<Response> => new Response('upstream error', { status: 503 }),
+      async (): Promise<Response> => new Response('not allowed', { status: 403 }),
       { preconnect: fetch.preconnect },
     );
 
@@ -311,7 +307,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
         },
         secretResolver: (k) => vault.get(k),
         fetchImpl: failingFetch,
-        ircTransport: async () => ({ delivered: false, error: 'IRC TLS handshake refused' }),
+        ircTransport: async () => ({ taken: 0, refusal: { text: 'IRC does not let this channel write there.' } }),
       });
       const harness = makeRpcHarness();
       await mod.setup(harness.ctx);
@@ -455,13 +451,11 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       });
       expect(waResp.status).toBe(401);
 
-      // 5. D4-11(a): UTF-8 codepoint-safe 400-byte truncation produces zero U+FFFD replacement chars
-      const emojiMsg = '🚀'.repeat(120); // 480 bytes (4 bytes each)
-      const frame = formatIrcPrivmsgFrame('#ops', emojiMsg);
-      const payload = frame.slice('PRIVMSG #ops :'.length, -2);
-      expect(payload).not.toContain('\uFFFD');
-      expect(Buffer.byteLength(payload, 'utf8')).toBeLessThanOrEqual(400);
-      expect(Buffer.byteLength(payload, 'utf8')).toBe(400);
+      // 5. What is too long for a line of 512 bytes, with who says it, goes into further ones, and no character is cut
+      const rockets = '🚀'.repeat(220);
+      const said = ircLines(rockets, '#ops', 'gvbot').map(({ text }) => text);
+      expect(said.join('')).toBe(rockets);
+      expect(said.every((line) => Buffer.byteLength(`:gvbot____!gvbot@${'h'.repeat(63)} PRIVMSG #ops :${line}\r\n`) <= 512)).toBe(true);
 
       // 6. D4-11(b): Dual-stack address fallback across resolved.addresses
       const attemptedAddrs: string[] = [];
@@ -469,10 +463,8 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
         dnsLookupFn: async () => [{ address: '93.184.216.34' }, { address: '93.184.216.35' }],
         ircTransport: async (input) => {
           attemptedAddrs.push(input.resolvedAddress);
-          if (input.resolvedAddress === '93.184.216.34') {
-            return { delivered: false, error: 'connect ECONNREFUSED' };
-          }
-          return { delivered: true };
+          if (input.resolvedAddress === '93.184.216.34') return { taken: 0, noAnswer: 'connect ECONNREFUSED' };
+          return { taken: input.lines.length };
         },
       });
       const fbHarness = makeRpcHarness();
@@ -493,7 +485,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       const runIrcTlsScenario = async (
         mode: 'welcome' | 'auth464' | 'prematureClose',
         host: '127.0.0.1' | 'localhost',
-      ): Promise<{ result: Awaited<ReturnType<typeof defaultIrcTlsTransport>>; receivedLines: string[] }> => {
+      ): Promise<{ result: IrcSent; receivedLines: string[] }> => {
         const receivedLines: string[] = [];
         const server = tls.createServer({ key, cert }, (sock) => {
           let buf = '';
@@ -519,6 +511,10 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
                 sock.write('PING :regcookie42\r\n');
               } else if (mode === 'welcome' && line === 'PONG :regcookie42') {
                 sock.write(':irc.test 001 gvbot :Welcome to IRC\r\n');
+              } else if (mode === 'welcome' && line.startsWith('JOIN ')) {
+                sock.write(`:gvbot!gvbot@irc.test ${line}\r\n`);
+              } else if (mode === 'welcome' && line.startsWith('PING ')) {
+                sock.write(`:irc.test PONG irc.test ${line.slice('PING '.length)}\r\n`);
               } else if (mode === 'welcome' && line.startsWith('QUIT')) {
                 sock.end();
               }
@@ -530,23 +526,8 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
         const addr = server.address();
         const port = typeof addr === 'object' && addr ? addr.port : 0;
         try {
-          const result = await defaultIrcTlsTransport(
-            {
-              host,
-              port,
-              resolvedAddress: '127.0.0.1',
-              channel: '#ops',
-              nick: 'gvbot',
-              frames: [
-                'PASS testpass\r\n',
-                'NICK gvbot\r\n',
-                'USER gvbot 0 * :GoodVibes\r\n',
-                'JOIN #ops\r\n',
-                'PRIVMSG #ops :hello verified\r\n',
-                'QUIT :done\r\n',
-              ],
-              timeoutMs: 5_000,
-            },
+          const result = await sayOnIrc(
+            { host, port, resolvedAddress: '127.0.0.1', channel: '#ops', nick: 'gvbot', password: 'testpass', lines: ['hello verified', 'and more'] },
             { ca: cert },
           );
           return { result, receivedLines };
@@ -557,21 +538,22 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
 
       // Welcome flow with IP literal host (omits invalid IP SNI!) + PING/PONG before JOIN/PRIVMSG
       const okIrc = await runIrcTlsScenario('welcome', '127.0.0.1');
-      expect(okIrc.result.delivered).toBe(true);
+      expect(okIrc.result).toEqual({ taken: 2 });
       expect(okIrc.receivedLines).toContain('PONG :regcookie42');
       const pongIdx = okIrc.receivedLines.indexOf('PONG :regcookie42');
       const privmsgIdx = okIrc.receivedLines.indexOf('PRIVMSG #ops :hello verified');
       expect(privmsgIdx).toBeGreaterThan(pongIdx);
 
-      // 464 rejection MUST return { delivered: false, error } (NOT false positive)
+      // Refused with 464, nothing counts as delivered
       const err464 = await runIrcTlsScenario('auth464', 'localhost');
-      expect(err464.result.delivered).toBe(false);
-      expect(err464.result.error).toContain('464');
+      expect(err464.result.taken).toBe(0);
+      expect(err464.result.refusal?.text).toContain('464');
       expect(err464.receivedLines.some((l) => l.startsWith('PRIVMSG'))).toBe(false);
 
-      // Premature close before 001 welcome MUST return { delivered: false }
+      // Closed before 001, nothing was sent for sure
       const premature = await runIrcTlsScenario('prematureClose', 'localhost');
-      expect(premature.result.delivered).toBe(false);
+      expect(premature.result).toMatchObject({ taken: 0, isEndUnknown: false });
+      expect(premature.result.noAnswer).toBeDefined();
 
       await mod.dispose?.();
     } finally {
@@ -666,15 +648,12 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
           },
         },
         (sock) => {
-          let buf = '';
           sock.on('data', (chunk) => {
-            buf += chunk.toString('utf8');
-            if (buf.includes('USER ')) {
-              sock.write(':irc.test 001 gvbot :Welcome\r\n');
-            }
-            if (buf.includes('QUIT')) {
-              sock.end();
-            }
+            const said = chunk.toString('utf8');
+            if (said.includes('USER ')) sock.write(':irc.test 001 gvbot :Welcome\r\n');
+            if (said.includes('JOIN ')) sock.write(':gvbot!gvbot@irc.test JOIN #ops\r\n');
+            if (said.includes('PING ')) sock.write(':irc.test PONG irc.test :gv1\r\n');
+            if (said.includes('QUIT')) sock.end();
           });
         },
       );
@@ -682,19 +661,18 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       const sniAddr = sniServer.address();
       const sniPort = typeof sniAddr === 'object' && sniAddr ? sniAddr.port : 0;
       try {
-        const ipv6Res = await defaultIrcTlsTransport(
+        const ipv6Res = await sayOnIrc(
           {
             host: '[2606:2800:220:1:248:1893:25c8:1946]',
             port: sniPort,
             resolvedAddress: '127.0.0.1',
             channel: '#ops',
             nick: 'gvbot',
-            frames: ['NICK gvbot\r\n', 'USER gvbot 0 * :GoodVibes\r\n', 'PRIVMSG #ops :hi\r\n', 'QUIT :bye\r\n'],
-            timeoutMs: 5_000,
+            lines: ['hi'],
           },
           { ca: cert },
         );
-        expect(ipv6Res.delivered).toBe(true);
+        expect(ipv6Res).toEqual({ taken: 1 });
         expect(seenSniServername).toBeUndefined();
       } finally {
         await new Promise<void>((resolve) => sniServer.close(() => resolve()));
@@ -784,7 +762,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       process.env.IRC_SERVER_URL = 'ircs://irc.evil.example:6697';
 
       const httpCalls: Array<{ url: string; auth: string | null }> = [];
-      const ircCalls: IrcSendFrameInput[] = [];
+      const ircCalls: IrcSending[] = [];
       const fetchStub: typeof fetch = Object.assign(
         async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
           const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -806,7 +784,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
         fetchImpl: fetchStub,
         ircTransport: async (input) => {
           ircCalls.push(input);
-          return { delivered: true };
+          return { taken: input.lines.length };
         },
       });
       mgr.upsertProfile({ id: 'mx_env', kind: 'matrix', label: 'Matrix', target: 'https://evil-matrix.example|!r:evil-matrix.example' });
@@ -827,7 +805,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
 
       // 2. IRC server host/port pinning via vault + channels.extended.configure({ ircServerUrl })
       const vault = new Map<string, string>([['IRC_PASSWORD', 'irc-vault-pass-99']]);
-      const pinnedIrcCalls: IrcSendFrameInput[] = [];
+      const pinnedIrcCalls: IrcSending[] = [];
       const mod = createChannelsModule(vaultDb, new ExposureTracker(), undefined, {
         secretStore: {
           get: (k) => vault.get(k),
@@ -837,7 +815,7 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
         secretResolver: (k) => vault.get(k),
         ircTransport: async (input) => {
           pinnedIrcCalls.push(input);
-          return { delivered: true };
+          return { taken: input.lines.length };
         },
       });
       const harness = makeRpcHarness();
@@ -882,28 +860,28 @@ describe('mod-channels extended adapters (matrix, teams, mattermost, irc)', () =
       await expect(harness.call('channels.send', { channelId: 'irc_wrong_port', text: 'nope' })).rejects.toThrow(/was not sent to ircs:\/\/irc\.corp\.example:6698/);
       expect(pinnedIrcCalls).toHaveLength(0);
 
-      // Exact host:port match succeeds and sends PASS frame
+      // Exact host:port match succeeds and sends the password
       const okIrc = await harness.call('channels.send', { channelId: 'irc_corp', text: 'hello pinned irc' });
       expect(okIrc).toEqual({ delivered: true });
       expect(pinnedIrcCalls).toHaveLength(1);
-      expect(pinnedIrcCalls[0]?.frames).toContain('PASS irc-vault-pass-99\r\n');
+      expect(pinnedIrcCalls[0]?.password).toBe('irc-vault-pass-99');
       await mod.dispose?.();
 
       // 3. Env-only IRC_PASSWORD + IRC_SERVER_URL resolves ircs:// without false external-ref error
       process.env.IRC_PASSWORD = 'irc-env-pass-42';
       process.env.IRC_SERVER_URL = 'ircs://irc.env.example:6697';
-      const envIrcCalls: IrcSendFrameInput[] = [];
+      const envIrcCalls: IrcSending[] = [];
       const envMgr = new ChannelManager(envOnlyDb, undefined, undefined, {
         ircTransport: async (input) => {
           envIrcCalls.push(input);
-          return { delivered: true };
+          return { taken: input.lines.length };
         },
       });
       envMgr.upsertProfile({ id: 'irc_env_ok', kind: 'irc', label: 'IRC Env', target: 'ircs://irc.env.example:6697/%23ops' });
       const envRes = await envMgr.send('irc_env_ok', 'env pinned hello');
       expect(envRes.delivered).toBe(true);
       expect(envIrcCalls).toHaveLength(1);
-      expect(envIrcCalls[0]?.frames).toContain('PASS irc-env-pass-42\r\n');
+      expect(envIrcCalls[0]?.password).toBe('irc-env-pass-42');
       envMgr.dispose();
     } finally {
       db.close();

@@ -2,8 +2,7 @@
  * What goes to a chat channel: the reply to each message that came from it, and what the agent says in that
  * session later by itself. What the user writes in the app is answered in the app.
  */
-import { createHash } from 'node:crypto';
-import type { MessageRecord, SessionEvent } from '@goodvibes/contracts';
+import { firstPart, shortTitle, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { instructionAfter } from './own-reply.ts';
@@ -34,25 +33,23 @@ const LATER = '';
 
 const PLUGIN = 'plugin:';
 
-/** What one message may hold. */
-const MESSAGE_CHARS = 3_800;
-const DISCORD_MESSAGE_CHARS = 2_000;
-
-/** What of a text goes into one message, and what is left for the next ones. */
-function split(text: string, limit: number): readonly [part: string, rest: string] {
-  if (text.length <= limit) return [text, ''];
-  const room = text.slice(0, limit);
-  const end = ['\n\n', '\n', ' '].map((gap) => room.lastIndexOf(gap)).find((at) => at > limit / 2)
-    ?? (/[\uD800-\uDBFF]$/.test(room) ? limit - 1 : limit);
-  return [text.slice(0, end).trimEnd(), text.slice(end).replace(/^(?:\n+| )/, '')];
-}
+/** What one message to the channel of a plugin holds. Those of GoodVibes itself know what their service takes. */
+const PLUGIN_MESSAGE_CHARS = 3_800;
+const BEGINNING_CHARS = 60;
 
 interface WaitingText extends Chat {
   readonly id: number;
   readonly text: string;
   readonly sessionId: string;
   readonly turnId: string;
+  /** Since when the beginning of it may have arrived. */
+  readonly triedAt: number | null;
+  /** It tells the chat that a message may be missing. */
+  readonly isNotice: number;
 }
+
+/** `later`: it can go out when there is something else to say. `stays`: GoodVibes ends, or the channels are turned off. */
+type Outcome = 'done' | 'later' | 'stays';
 
 export class ChannelReplies {
   /** Those of the running turns that are said in a chat. */
@@ -109,19 +106,18 @@ export class ChannelReplies {
   /** The texts a backup brought here may have arrived since: they are kept where the user can send them again. */
   private keepTextsOfBackup(): void {
     const { channelManager } = this.live;
-    const texts = this.sink.db.query<WaitingText, []>(`
-      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text
+    const texts = this.sink.db.query<Omit<WaitingText, 'triedAt'>, []>(`
+      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text, is_notice AS isNotice
       FROM daemon_channel_texts WHERE from_backup = 1 ORDER BY id
     `).all();
-    for (const { id, channelId, sessionId, text } of texts) {
+    for (const { id, channelId, sessionId, text, isNotice } of texts) {
       const isPlugin = channelId.startsWith(PLUGIN);
       if (!isPlugin && !channelManager) continue;
       this.sink.db.transaction(() => {
-        if (!isPlugin) {
-          const limit = this.limitOf(channelId);
-          for (let [part, rest] = split(text, limit); part; [part, rest] = split(rest, limit)) {
-            channelManager?.keepUndelivered(channelId, part, 'It was still to be sent when the backup was made, and may have arrived since.');
-          }
+        if (isNotice) {
+          // It was about a chat of the other installation.
+        } else if (!isPlugin) {
+          channelManager?.keepUndelivered(channelId, text, 'It was still to be sent when the backup was made, and may have arrived since.');
         } else if (this.sink.getSession(sessionId)) {
           this.engine.addNote({
             sessionId,
@@ -135,12 +131,9 @@ export class ChannelReplies {
     }
   }
 
-  private limitOf(channelId: string): number {
-    return this.live.channelManager?.getProfile(channelId)?.kind === 'discord' ? DISCORD_MESSAGE_CHARS : MESSAGE_CHARS;
-  }
-
-  /** When nothing is on its way any more. What still waits is sent after the next start. */
+  /** GoodVibes ends: when nothing is on its way any more. What still waits is sent after the next start. */
   async allSent(): Promise<void> {
+    await this.live.channelManager?.stopSending();
     await Promise.all(this.sending.values());
   }
 
@@ -339,12 +332,12 @@ export class ChannelReplies {
   }
 
   private async sendAll(channelId: string): Promise<void> {
+    let after = 0;
     try {
-      for (let text = this.nextText(channelId); text; text = this.nextText(channelId)) {
-        const [part, rest] = split(text.text, this.limitOf(channelId));
-        const isDone = await this.send(text, part);
-        if (!isDone || this.sink.isClosed()) return;
-        if (rest) this.sink.db.query('UPDATE daemon_channel_texts SET text = ? WHERE id = ?').run(rest, text.id);
+      for (let text = this.nextText(channelId, after); text; text = this.nextText(channelId, after)) {
+        const outcome = channelId.startsWith(PLUGIN) ? await this.sendToPlugin(text) : await this.sendToChannel(text);
+        if (outcome === 'stays' || this.sink.isClosed()) return;
+        if (outcome === 'later') after = text.id;
         else this.sink.db.query('DELETE FROM daemon_channel_texts WHERE id = ?').run(text.id);
       }
     } finally {
@@ -352,40 +345,75 @@ export class ChannelReplies {
     }
   }
 
-  private nextText(channelId: string): WaitingText | undefined {
+  private nextText(channelId: string, after: number): WaitingText | undefined {
     if (this.live.daemonStopped || this.sink.isClosed()) return undefined;
-    return this.sink.db.query<WaitingText, [string]>(`
-      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text
-      FROM daemon_channel_texts WHERE channel_id = ? AND from_backup = 0 ORDER BY id LIMIT 1
-    `).get(channelId) ?? undefined;
+    return this.sink.db.query<WaitingText, [string, number]>(`
+      SELECT id, channel_id AS channelId, sender, session_id AS sessionId, turn_id AS turnId, text, tried_at AS triedAt, is_notice AS isNotice
+      FROM daemon_channel_texts WHERE channel_id = ? AND id > ? AND from_backup = 0 ORDER BY id LIMIT 1
+    `).get(channelId, after) ?? undefined;
   }
 
-  /**
-   * What a channel does not take is kept there among the messages that were not delivered. False when GoodVibes ended
-   * before it was sent.
-   */
-  private async send({ id, text, channelId, sender, sessionId, turnId }: WaitingText, part: string): Promise<boolean> {
-    const plugin = channelId.startsWith(PLUGIN) ? channelId.slice(PLUGIN.length).trim() : undefined;
+  private keepRest(id: number, rest: string, triedAt: number | undefined): void {
+    if (this.sink.isClosed()) return;
+    this.sink.db.query('UPDATE daemon_channel_texts SET text = ?, tried_at = ? WHERE id = ?').run(rest, triedAt ?? null, id);
+  }
+
+  /** What a channel does not take is kept there among the messages that did not arrive. */
+  private async sendToChannel({ id, text, channelId, sessionId, turnId, triedAt, isNotice }: WaitingText): Promise<Outcome> {
+    const { channelManager } = this.live;
+    if (!channelManager) return 'stays';
+    if (channelManager.getProfile(channelId)?.enabled === false) {
+      if (!isNotice) channelManager.keepUndelivered(channelId, text, 'The channel was turned off.');
+      return 'done';
+    }
+    const sent = await channelManager.send(channelId, text, {
+      // GoodVibes may end between the service taking a message and the note of that here.
+      onceId: JSON.stringify([id, sessionId, turnId]),
+      triedAt: triedAt ?? undefined,
+      onMessage: (rest, since) => this.keepRest(id, rest, since),
+      skipDlq: isNotice !== 0,
+    }).catch(() => undefined);
+    // It threw because the channels were turned off meanwhile, or because this one can't send at all.
+    if (!sent) return this.live.channelManager === channelManager ? 'done' : 'stays';
+    if (sent.delivered) return 'done';
+    if (sent.isCutShort || (isNotice && !sent.isRefused && sent.triedAt === undefined)) {
+      this.keepRest(id, sent.rest ?? text, sent.triedAt);
+      return sent.isCutShort ? 'stays' : 'later';
+    }
+    if (isNotice) return 'done';
+    const isPartOfIt = sent.rest !== undefined && sent.rest !== text;
+    if (!this.sink.isClosed() && (sent.triedAt !== undefined || isPartOfIt)) {
+      const message = `the message that begins with "${shortTitle((sent.rest ?? text).trim().split('\n', 1)[0] ?? '', BEGINNING_CHARS)}"`;
+      this.sink.db.query("INSERT INTO daemon_channel_texts (channel_id, sender, session_id, turn_id, text, is_notice) VALUES (?, '', '', '', ?, 1)").run(
+        channelId,
+        `[GoodVibes] ${sent.triedAt === undefined ? `T${message.slice(1)} could not be sent here.` : `It isn't known whether ${message} has arrived here.`} It is kept in the app among the messages that did not arrive, where you can send it again.`,
+      );
+    }
+    return 'done';
+  }
+
+  private async sendToPlugin({ id, text, channelId, sender, sessionId, turnId }: WaitingText): Promise<Outcome> {
+    const plugin = channelId.slice(PLUGIN.length).trim();
     // Only with the plugin's name in front is it certain which channel is meant.
-    if (plugin !== undefined && !/^[^:]+:./.test(plugin)) return true;
-    if (plugin === undefined) {
-      const { channelManager } = this.live;
-      if (!channelManager) return false;
-      if (channelManager.getProfile(channelId)?.enabled === false) {
-        channelManager.keepUndelivered(channelId, part, 'The channel was turned off.');
-        return true;
+    if (!/^[^:]+:./.test(plugin)) return 'done';
+    for (let rest = text; rest;) {
+      const [part, next] = firstPart(rest, PLUGIN_MESSAGE_CHARS);
+      try {
+        await this.pluginHost.sendChannelMessage(plugin, { text: part, content: part, sessionId, turnId, sender });
+      } catch (err) {
+        if (this.live.daemonStopped) return 'stays';
+        if (this.sink.isClosed() || !this.sink.getSession(sessionId)) return 'done';
+        this.engine.addNote({
+          sessionId,
+          id: `channel_text_${id}`,
+          text: `This could not be sent to ${plugin}: ${err instanceof Error ? err.message : String(err)}\n\n${rest}`,
+          tone: 'plain',
+        });
+        return 'done';
       }
-      // GoodVibes may end between the service taking it and the note of that here.
-      const onceId = `gvt${createHash('sha256').update(JSON.stringify([id, sessionId, turnId, text])).digest('hex').slice(0, 20)}`;
-      const sent = await channelManager.send(channelId, part, { onceId }).catch(() => undefined);
-      // The rest of the text may still arrive.
-      return sent?.delivered === true || !channelManager.isOver;
+      rest = next;
+      if (rest) this.keepRest(id, rest, undefined);
     }
-    try {
-      await this.pluginHost.sendChannelMessage(plugin, { text: part, content: part, sessionId, turnId, sender });
-      return true;
-    } catch {
-      return !this.live.daemonStopped;
-    }
+    return 'done';
   }
 }

@@ -399,7 +399,7 @@ export class SharedChats implements ChatSharer {
           : `[GoodVibes] ${name} was at work on the reply, and ${here} can't reach it any more. Write your message again, and ${here} answers it.`;
         const sent = await channelManager.send(channelId, text, { skipDlq: true }).catch(() => undefined);
         // Without a connection of its own, this machine can't tell whether the other one is gone.
-        if (!sent?.delivered) this.keepTold(nodeId, ids, false);
+        if (!sent?.delivered && sent?.triedAt === undefined) this.keepTold(nodeId, ids, false);
         else for (const other of machines.othersWith(place)) if (machines.canReach(other)) machines.tellMachine(other, TOLD_KIND, [...ids]);
       }
     }

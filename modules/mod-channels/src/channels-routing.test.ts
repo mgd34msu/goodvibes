@@ -2743,7 +2743,7 @@ describe('mod-channels', () => {
         dbOut.close();
       }
 
-      // 3. Mid-flight dispose() masks error detail AND respects throwOnUndelivered without mutating DLQ/health
+      // 3. Mid-flight dispose() masks error detail AND respects throwOnUndelivered, and what the service did not take is kept
       const dbDisp = new Database(':memory:');
       try {
         const slackTok = ['xoxb', 'disposed', 'secret', '9911'].join('-');
@@ -2766,7 +2766,7 @@ describe('mod-channels', () => {
         const slack1 = mgrDisp1.upsertProfile({ kind: 'slack', label: 'Slack 1', target: 'C11111' });
         const send1P = mgrDisp1.send(slack1.id, 'hello', { throwOnUndelivered: true });
         await enteredFetchP;
-        mgrDisp1.dispose();
+        const disposed1 = mgrDisp1.dispose();
         releaseFetch();
         let dispThrowMsg = '';
         try {
@@ -2778,8 +2778,8 @@ describe('mod-channels', () => {
         expect(dispThrowMsg).toMatch(/^Channel delivery failed: /);
         expect(dispThrowMsg.match(/Channel delivery failed:/g)?.length).toBe(1);
         expect(dispThrowMsg).not.toContain(slackTok);
-        expect(mgrDisp1.dlq.list()).toHaveLength(0);
-        expect(mgrDisp1.health.listAll().find((h) => h.channelId === slack1.id)).toBeUndefined();
+        await disposed1;
+        expect(mgrDisp1.dlq.list().map(({ text }) => text)).toEqual(['hello']);
 
         // 3b. throwOnUndelivered: false after mid-flight dispose still masks returned error
         fetchGate = new Promise<void>((r) => { releaseFetch = r; });

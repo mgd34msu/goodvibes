@@ -530,10 +530,10 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     limit,
   );
 
-  const mcpServersInFirstTry: DaemonContext['mcpServersInFirstTry'] = (of = {}) => {
+  const mcpServersInFirstTry: DaemonContext['mcpServersInFirstTry'] = (of) => {
     const ids = [...mcpServerStates.values()].filter((server) => server.isFirstTry).map(({ id }) => id);
+    if (ids.length === 0 || !of) return ids;
     if ('toolName' in of) return ids.filter((id) => of.toolName.startsWith(`mcp:${id}:`));
-    if (ids.length === 0 || !('sessionId' in of)) return ids;
     const here = projectFolderOf(sink, of.sessionId);
     return ids.filter((id) => {
       const project = loadSavedMcpServerRow(id)?.project;

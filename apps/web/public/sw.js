@@ -5,8 +5,9 @@
  *   The daemon is the sole source of truth for live state. The Service Worker
  *   NEVER caches API, WS, MCP, auth, health, or dev-server module responses,
  *   nor any response marked `no-store` or `private`. Only the app shell HTML
- *   (canonical `/index.html`) and explicitly allowlisted immutable build
- *   assets (`/assets/*`, icons, manifest) are cached.
+ *   (canonical `/index.html`), the empty page that panels are shown in
+ *   (`/frame.htm`) and explicitly allowlisted immutable build assets
+ *   (`/assets/*`, icons, manifest) are cached.
  */
 
 const CACHE_VERSION = 'v3';
@@ -75,9 +76,15 @@ function isLoopbackOrigin() {
   }
 }
 
+/** The page that plugin panels, app pages and relayed previews are shown in (`PageFrame.tsx`). */
+function getFramePageUrl() {
+  return `${getScopeBasePath()}/frame.htm`;
+}
+
 function getShellUrls() {
   const base = getScopeBasePath();
   const urls = [
+    getFramePageUrl(),
     `${base}/manifest.webmanifest`,
     `${base}/icon-192.png`,
   ];
@@ -227,6 +234,31 @@ function networkFirstShell(req) {
     return fresh || offlineDocument();
   })();
 
+  return { response, background };
+}
+
+/**
+ * The page comes from the cache, so that a panel opens without a direct connection too. A frame that asks here has no
+ * `sandbox` attribute yet (one that has it is never answered by a service worker), so what the attribute would do is
+ * sent along: no access to the app's origin, only scripts, and forms where they are asked for.
+ */
+function framePage(url) {
+  const pageUrl = getFramePageUrl();
+  const fresh = fetch(pageUrl, { cache: 'no-cache', redirect: 'manual' }).catch(() => undefined);
+  const cachePromise = caches.open(SHELL_CACHE);
+  const background = Promise.all([cachePromise, fresh])
+    .then(([cache, resp]) => (mayBeCached(resp) && isHtmlResponse(resp) ? cache.put(pageUrl, resp.clone()) : undefined))
+    .catch(() => undefined);
+  const response = (async () => {
+    const page = (await (await cachePromise).match(pageUrl)) || (await background.then(() => fresh));
+    if (!page || !page.ok) return page || offlineDocument();
+    const headers = new Headers(page.headers);
+    headers.append(
+      'content-security-policy',
+      url.searchParams.has('forms') ? 'sandbox allow-scripts allow-forms' : 'sandbox allow-scripts',
+    );
+    return new Response(page.body, { status: page.status, headers });
+  })();
   return { response, background };
 }
 
@@ -384,7 +416,7 @@ self.addEventListener('fetch', (event) => {
   if (shouldNeverCache(url, req)) return;
 
   if (req.mode === 'navigate') {
-    const { response, background } = networkFirstShell(req);
+    const { response, background } = url.pathname === getFramePageUrl() ? framePage(url) : networkFirstShell(req);
     event.respondWith(response);
     event.waitUntil(background);
     return;

@@ -77,7 +77,10 @@ export class MeshLinks {
   /** Opens again what was open before a restart. */
   start(): void {
     this.place = ListenSchema.safeParse(this.read('mesh.listen')).data;
-    for (const { peerId, ...peer } of PeersSchema.safeParse(this.read('mesh.peers')).data ?? []) this.peers.set(peerId, peer);
+    for (const { peerId, ...peer } of PeersSchema.safeParse(this.read('mesh.peers')).data ?? []) {
+      // Up to 4.4.0 every address was typed in.
+      this.peers.set(peerId, peer.typed === undefined && peer.said === undefined ? { ...peer, typed: peer.url } : peer);
+    }
     for (const peerId of z.array(z.string()).safeParse(this.read('mesh.closed')).data ?? []) this.closed.add(peerId);
     if (!this.place && this.peers.size === 0) return;
     this.lookingSince = Date.now();

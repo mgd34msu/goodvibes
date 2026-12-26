@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { openExternalUrl } from './desktop-actions.ts';
 import { validateOAuthAuthorizationUrl } from './oauth-url.ts';
+import { isStepUpRequiredError, quietly } from './step-up-rpc.ts';
 
 const LOOK_EVERY_MS = 1_500;
 
@@ -34,6 +35,8 @@ export interface SubscriptionSignIn {
   readonly typed: string;
   readonly setTyped: (typed: string) => void;
   readonly start: () => Promise<void>;
+  /** Whether it is done, by a press; missing while that is noticed by itself. */
+  readonly look: (() => Promise<void>) | undefined;
   /** With the address or code that was typed. */
   readonly complete: () => Promise<void>;
   readonly cancel: () => Promise<void>;
@@ -41,8 +44,9 @@ export interface SubscriptionSignIn {
   readonly drop: () => void;
 }
 
+/** Nobody pressed anything for it, so it doesn't ask for the passkey. Where that is needed, the sign-in runs out by itself. */
 const giveUp = (client: GoodVibesClient, flowId: string): void => {
-  void client.call('auth.subscription.cancel', { flowId }).catch(() => undefined);
+  void quietly(client)('auth.subscription.cancel', { flowId }).catch(() => undefined);
 };
 
 export function useSubscriptionSignIn(input: {
@@ -57,6 +61,8 @@ export function useSubscriptionSignIn(input: {
   const { client, provider, name, onNotify, onError, onSignedIn } = input;
   const [open, setOpen] = useState<OpenSignIn | null>(null);
   const [typed, setTyped] = useState('');
+  /** Looking needs the passkey here, so only a press looks. */
+  const [isAskedFor, setIsAskedFor] = useState(false);
   /** What is open now. An answer about another one changes nothing. */
   const now = useRef<{ open: OpenSignIn | null; starts: number }>({ open: null, starts: 0 });
 
@@ -64,6 +70,7 @@ export function useSubscriptionSignIn(input: {
     now.current.open = next;
     setOpen(next);
     setTyped('');
+    setIsAskedFor(false);
   };
 
   const end = (flowId: string, { status, message }: SignInState): void => {
@@ -98,8 +105,16 @@ export function useSubscriptionSignIn(input: {
     let isOver = false;
     let timer = 0;
     const look = async (): Promise<void> => {
-      // A connection that is away for a moment does not end the sign-in.
-      const state = await open.client.call<SignInState>('auth.subscription.status', { flowId }).catch(() => undefined);
+      let state: SignInState | undefined;
+      try {
+        state = await quietly(open.client)('auth.subscription.status', { flowId }) as SignInState;
+      } catch (err) {
+        if (!isOver && isStepUpRequiredError(err)) {
+          setIsAskedFor(true);
+          return;
+        }
+        // A connection that is away for a moment does not end the sign-in.
+      }
       if (isOver) return;
       if (state && state.status !== 'pending') latestEnd.current(flowId, state);
       else timer = window.setTimeout(() => void look(), lookEveryMs);
@@ -141,6 +156,17 @@ export function useSubscriptionSignIn(input: {
     }
   };
 
+  const look = async (): Promise<void> => {
+    if (!open) return;
+    try {
+      const state = await open.client.call<SignInState>('auth.subscription.status', { flowId: open.flowId });
+      if (state.status !== 'pending') end(open.flowId, state);
+      else if (now.current.open?.flowId === open.flowId) onNotify(`${name} has not finished the sign-in yet.`, 'info');
+    } catch (err) {
+      if (now.current.open?.flowId === open.flowId) onError(err);
+    }
+  };
+
   const complete = async (): Promise<void> => {
     const codeOrUrl = typed.trim();
     if (!open || !codeOrUrl) return;
@@ -163,5 +189,5 @@ export function useSubscriptionSignIn(input: {
     }
   };
 
-  return { open, typed, setTyped, start, complete, cancel, drop };
+  return { open, typed, setTyped, start, look: isAskedFor ? look : undefined, complete, cancel, drop };
 }

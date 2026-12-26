@@ -40,6 +40,7 @@ import {
   buildClientRoutes, buildClusterMembershipNodes, normalizeHttpBaseUrl,
   readHashDestination, resolveClusterPeerEnvironmentId, type Destination,
 } from './app/routes-and-cluster.ts';
+import { useChatPlaces } from './app/use-chat-places.ts';
 import { useClientPool, type PendingPairInfo } from './app/useClientPool.ts';
 import { useDeepLinks, type ConfirmDenyApprovalState, type PendingApprovalActionState } from './app/useDeepLinks.ts';
 import { useStepUpQueue } from './app/useStepUpQueue.ts';
@@ -345,12 +346,6 @@ export function App() {
   const [selectedProjectId, setSelectedProjectId] = usePlaceState<string>('chats.project', 'all');
   const [filterText, setFilterText] = useState('');
   const [showArchived, setShowArchived] = usePlaceState('chats.archived', false);
-  const [pinnedIds, setPinnedIds] = useState<string[]>(() => {
-    try { return JSON.parse(safeGetLocalStorage('gv_pinned_sessions') ?? '[]') as string[]; } catch { return []; }
-  });
-  const [archivedIds, setArchivedIds] = useState<string[]>(() => {
-    try { return JSON.parse(safeGetLocalStorage('gv_archived_sessions') ?? '[]') as string[]; } catch { return []; }
-  });
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [preservedWorktreeConfirm, setPreservedWorktreeConfirm] = useState<{
     readonly sessionId: string;
@@ -585,19 +580,11 @@ export function App() {
   const hasCursor = useHasCursor(clientStore);
   const deletedAtCursorBySession = useClientStore(clientStore, (s) => s.deletedAtCursorBySession);
 
-  const togglePin = (id: string): void => {
-    setPinnedIds((prev) => {
-      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
-      safeSetLocalStorage('gv_pinned_sessions', JSON.stringify(next));
-      return next;
-    });
-  };
-
-  const toggleArchive = (id: string): void => {
-    setArchivedIds((prev) => {
-      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
-      safeSetLocalStorage('gv_archived_sessions', JSON.stringify(next));
-      return next;
+  const { pinned: pinnedSet, archived: archivedSet, toggle } = useChatPlaces(sessions, callWithStepUp, connection === 'connected' ? activeClientState : null);
+  const togglePlace = (place: 'pinned' | 'archived', id: string): void => {
+    const reqEpoch = hostEpochRef.current;
+    void toggle(place, id).catch((err: unknown) => {
+      if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
     });
   };
 
@@ -1438,8 +1425,6 @@ export function App() {
     }
   }, [callWithStepUp, notify]);
 
-  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
-  const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
   const filteredSessions = useMemo(() => {
     const words = foldedSearchTerms(filterText);
     return sessions
@@ -1602,7 +1587,7 @@ export function App() {
             onAddProject={handleAddProject}
             showArchived={showArchived}
             onToggleShowArchived={() => setShowArchived((v) => !v)}
-            archivedCount={archivedIds.length}
+            archivedCount={archivedSet.size}
             showFilterInput={showFilterInput}
             onToggleShowFilterInput={() => setShowFilterInput((v) => !v)}
             filterText={filterText}
@@ -1625,9 +1610,9 @@ export function App() {
             }}
             pinnedSet={pinnedSet}
             archivedSet={archivedSet}
-            onTogglePin={togglePin}
+            onTogglePin={(id) => togglePlace('pinned', id)}
             onForkSession={handleForkSession}
-            onToggleArchive={toggleArchive}
+            onToggleArchive={(id) => togglePlace('archived', id)}
             onRequestDeleteSession={setConfirmDeleteId}
             onToggleSidebar={toggleSidebar}
             onNewChat={() => void handleNewChat()}

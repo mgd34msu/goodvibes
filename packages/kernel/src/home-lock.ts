@@ -134,7 +134,8 @@ export function detectFilesystemTypeForPath(targetPath: string, options?: Detect
   return bestFsType;
 }
 
-const SERVICE_STATES = ['starting', 'running', 'ending'] as const;
+/** `copying`: it is starting, and keeps a copy of the data from before an update first. */
+const SERVICE_STATES = ['starting', 'copying', 'running', 'ending'] as const;
 export type ServiceState = (typeof SERVICE_STATES)[number];
 
 /**

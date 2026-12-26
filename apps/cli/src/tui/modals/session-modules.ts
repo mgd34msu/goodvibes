@@ -168,9 +168,14 @@ export function filterSessionModalEntries(
     .map((x) => x.item);
 }
 
+/** So many rows from the line to search with on, the list has room for a row of its own above it. */
+const LEAST_ROWS_BELOW_SEARCH = 5;
+
 export function buildSessionPickerModal(input: {
   /** Only those that fit the search. */
   readonly sessions: readonly SessionModalEntry[];
+  /** The row that leads to moving, saving and taking in chats stands above them, and is the first one to select. */
+  readonly hasHandoverRow?: boolean | undefined;
   /** How many there are, or how the search is doing. */
   readonly count: string;
   readonly isSearching?: boolean | undefined;
@@ -186,13 +191,15 @@ export function buildSessionPickerModal(input: {
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const filtered = input.sessions;
-  const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
-  const focused = filtered[clamped];
+  const firstChat = input.hasHandoverRow ? 1 : 0;
+  const clamped = Math.max(0, Math.min(firstChat + filtered.length - 1, input.selectedIndex));
+  const isHandover = clamped < firstChat;
+  const focused = isHandover ? undefined : filtered[clamped - firstChat];
   const waitsForSecret = (s: SessionModalEntry): boolean => secretPromptIn(input.secretPrompts ?? [], s.id) !== undefined;
 
   const frame = beginModal(input.cols, input.rows, {
     title: 'Chats',
-    hints: [['↑↓', 'move'], ['⏎', 'switch'], ['ctrl+n', 'new chat'], ['ctrl+o', 'import conversations'], ['esc', 'close']],
+    hints: [['↑↓', 'move'], ['⏎', isHandover ? 'choose' : 'switch'], ['ctrl+n', 'new chat'], ['ctrl+o', 'import conversations'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'standard'),
     center: true,
     tokens,
@@ -200,8 +207,11 @@ export function buildSessionPickerModal(input: {
   });
   searchRow(frame, frame.top, input.query, 'Search by title, model or message', input.count);
 
-  const bodyTop = frame.top + 2;
-  const rows: KitRow[] = filtered.length === 0
+  const handoverRow: readonly KitRow[] = input.hasHandoverRow ? [{ label: 'Move, save or take in a chat…', selected: isHandover, hitId: 'session:0', of: 'handover' }] : [];
+  // It stays in sight however far the chats are scrolled, except in a window with hardly any room for them.
+  const isAbove = handoverRow.length > 0 && frame.bottom - frame.top >= LEAST_ROWS_BELOW_SEARCH;
+  const bodyTop = frame.top + 2 + (isAbove ? 1 : 0);
+  const chats: readonly KitRow[] = filtered.length === 0
     ? [{ label: input.isSearching ? 'Searching…' : 'There is no such chat. Ctrl+N begins a new one.', muted: true }]
     : filtered.map((s, idx) => ({
         mark: s.id === input.activeSessionId ? '●' : undefined,
@@ -210,15 +220,17 @@ export function buildSessionPickerModal(input: {
         ...(waitsForSecret(s)
           ? { right: SECRET_WANTED, rightFg: tokens.warning }
           : { right: s.matches ?? s.model ?? nameOfProgram(s.driverId) }),
-        selected: idx === clamped,
+        selected: idx + firstChat === clamped,
         current: s.id === input.activeSessionId,
-        hitId: `session:${idx}`,
+        hitId: `session:${idx + firstChat}`,
         of: s.id,
       }));
+  const rows = isAbove ? chats : [...handoverRow, ...chats];
 
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
+  const listX1 = twoCol ? frame.l + Math.floor((frame.r - frame.l + 1) * 0.56) : frame.r;
+  if (isAbove) drawList(frame.canvas, { rows: handoverRow, top: bodyTop - 1, bottom: bodyTop - 1, x0: frame.l, x1: listX1 });
   if (twoCol) {
-    const listX1 = frame.l + Math.floor((frame.r - frame.l + 1) * 0.56);
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
     const p = inset(frame.canvas, listX1 + 3, bodyTop, frame.r - (listX1 + 3) + 1, Math.max(4, frame.bottom - bodyTop + 1));
@@ -237,10 +249,15 @@ export function buildSessionPickerModal(input: {
           ...(focused.matches ? [{ text: '' }, { text: `${focused.matches} in messages`, style: { fg: tokens.brand } }] : []),
           ...(focused.excerpt ? [{ text: focused.excerpt, style: { fg: tokens.textMuted } }] : []),
         ]
-      : [{ text: 'Choose a chat to go to it, or press Ctrl+N for a new one.', style: { fg: tokens.textFaint } }];
+      : [{
+          text: isHandover
+            ? 'Move a chat to GoodVibes on another computer, save it as a file, or take in one from a file.'
+            : 'Choose a chat to go to it, or press Ctrl+N for a new one.',
+          style: { fg: tokens.textFaint },
+        }];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
-    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
+    const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
   }
   return finishModal(frame);

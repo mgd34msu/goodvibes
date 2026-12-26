@@ -1844,7 +1844,7 @@ describe('mod-email', () => {
       } catch (err) {
         selectErr = err instanceof Error ? err.message : String(err);
       }
-      expect(selectErr).toMatch(/IMAP SELECT INBOX failed/i);
+      expect(selectErr).toStartWith('The mail server did not open the inbox: ');
       expect(selectErr).toMatch(/NONEXISTENT/i);
       expect(selectErr).not.toContain(secretPass);
 
@@ -1861,7 +1861,7 @@ describe('mod-email', () => {
       } catch (err) {
         fetchErr = err instanceof Error ? err.message : String(err);
       }
-      expect(fetchErr).toMatch(/IMAP FETCH failed/i);
+      expect(fetchErr).toStartWith('The mail server did not send what was asked for: ');
       expect(fetchErr).toMatch(/Invalid fetch command/i);
       expect(fetchErr).not.toContain(secretPass);
     } finally {
@@ -2483,7 +2483,7 @@ describe('mod-email', () => {
       } catch (err) {
         contErr = err instanceof Error ? err.message : String(err);
       }
-      expect(contErr).toContain('IMAP APPEND rejected:');
+      expect(contErr).toStartWith('The mail server did not take the draft: ');
       expect(contErr).not.toContain(secretPass);
       expect(contErr).toContain('[REDACTED');
 
@@ -2502,7 +2502,7 @@ describe('mod-email', () => {
       } catch (err) {
         failErr = err instanceof Error ? err.message : String(err);
       }
-      expect(failErr).toContain('IMAP APPEND failed:');
+      expect(failErr).toStartWith('The mail server did not take the draft: ');
       expect(failErr).not.toContain(secretPass);
       expect(failErr).toContain('[REDACTED');
 

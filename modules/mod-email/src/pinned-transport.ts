@@ -221,7 +221,7 @@ async function ask(
     // Gmail says with 308 how much it has of a mail that comes in pieces, which leads nowhere else.
     if (resp.status >= 300 && resp.status < 400 && resp.headers.has('location')) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`Unexpected redirect rejected (HTTP ${resp.status})`);
+      throw new Error(`${SERVICES[parsed.hostname] ?? parsed.hostname} sends to another address (HTTP ${resp.status}). It is not followed, for the sign-in would go there too.`);
     }
     return resp;
   }

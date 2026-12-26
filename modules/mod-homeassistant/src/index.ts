@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody, StoppedError } from '@goodvibes/contracts';
+import { defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, readableErrorBody, StoppedError } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -92,6 +92,7 @@ const IN_BETWEEN_STATUS: ReadonlySet<number> = new Set([408, 502, 503, 504, 520,
 
 /** More than any reason why a request is refused. */
 const MAX_HA_REASON_BYTES = 64 * 1024;
+const MAX_ADDRESS_CHARS = 300;
 /** Devices the agent gets at a time. */
 const AGENT_DEVICE_ROWS = 60;
 /** Home Assistant tells which room a device is in only through a template. */
@@ -778,7 +779,9 @@ export class HomeAssistantClient {
       this.assertRequestActive(signal, gen);
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Home Assistant redirect rejected (HTTP ${resp.status})`);
+        const location = resp.headers.get('location');
+        const to = location ? URL.parse(location, targetUrl.href) : null;
+        throw new Error(`The address of Home Assistant leads on to ${to ? firstChars(to.origin + to.pathname, MAX_ADDRESS_CHARS) : 'another one'} (HTTP ${resp.status}). It is not followed, for the access token would go there too. Enter the address it has now.`);
       }
       return resp;
     }

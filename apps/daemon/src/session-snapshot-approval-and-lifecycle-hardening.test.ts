@@ -1354,7 +1354,7 @@ describe('Daemon session, snapshot, approval, and lifecycle hardening', () => {
     const chProf = await rpc<{ readonly id: string }>(daemon.url, daemon.token, 'channels.upsertProfile', {
       label: 'Ch Test',
       kind: 'telegram',
-      target: 'chat_1',
+      target: '1001',
       enabled: true,
     });
     expect(chProf.ok).toBe(true);

@@ -15,6 +15,7 @@ import {
   type PurchasePage,
 } from '@goodvibes/client-runtime';
 import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
+import { usePlaceState, useTypedRef } from '../lib/page-place.ts';
 import { countOf, insteadOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, type Asker } from '../lib/step-up-rpc.ts';
@@ -60,6 +61,9 @@ const OWN_PAGES: ReadonlySet<PersonalTab> = new Set(['mail', 'occasions', 'home'
 
 const NO_CALENDARS: Calendars = { accounts: [], withoutAccount: [], feeds: [] };
 
+/** For what is typed on a tab, which stays while another one is shown. */
+const useTyped = (name: string, initial: string) => usePlaceState(`typed.personal.${name}`, initial);
+
 export function PersonalView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
@@ -68,7 +72,7 @@ export function PersonalView(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const { client, state, hostId = 'default', onNotify } = props;
-  const [tab, setTab] = useState<PersonalTab>('calendar');
+  const [tab, setTab] = usePlaceState<PersonalTab>('personal', 'calendar');
   const isOwnPage = OWN_PAGES.has(tab);
   /** The one of those pages that found its part of GoodVibes switched off. */
   const [pageOff, setPageOff] = useState<PersonalTab>();
@@ -76,10 +80,11 @@ export function PersonalView(props: {
   /** Raised whenever the events of the calendar may have changed here. */
   const [calendarChanges, setCalendarChanges] = useState(0);
   const [calendars, setCalendars] = useState(NO_CALENDARS);
-  const unsavedSourceRef = useRef<TypedCalendarSource | undefined>(undefined);
-  const unsavedDatesRef = useRef<TypedDates | undefined>(undefined);
+  const unsavedSourceRef = useTypedRef<TypedCalendarSource>('calendar.source', withoutSecrets);
+  const unsavedDatesRef = useTypedRef<TypedDates>('dates');
   const [checkins, setCheckins] = useState<Array<{ id: string; mood?: string; note: string; createdAt: number }>>([]);
   const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; expMonth: number; expYear: number; spendLimitUsd: number; hasStoredCard: boolean; hasSecurityCode: boolean }>>([]);
+  // What stands on a card is never written down, also not while the page is loaded again
   const [payExpiry, setPayExpiry] = useState(NO_EXPIRY);
   const [cardVaultExpiry, setCardVaultExpiry] = useState(NO_EXPIRY);
   const [cardVaultProfileId, setCardVaultProfileId] = useState('');
@@ -106,27 +111,27 @@ export function PersonalView(props: {
   const purchasesWaiting = purchaseList?.purchases?.filter(waitsForUser).length ?? 0;
   const [storedPurchaseWait, setStoredPurchaseWait] = useState('');
   /** What is typed over the stored one and not saved yet. */
-  const [typedPurchaseWait, setTypedPurchaseWait] = useState<string | null>(null);
+  const [typedPurchaseWait, setTypedPurchaseWait] = usePlaceState<string | null>('typed.personal.purchaseWait', null);
   const purchaseWait = typedPurchaseWait ?? storedPurchaseWait;
-  const [budgetView, setBudgetView] = useState<{ readonly profileId: string; readonly label: string } | null>(null);
-  const [addrLabel, setAddrLabel] = useState('');
-  const [addrRecipient, setAddrRecipient] = useState('');
-  const [addrStreet, setAddrStreet] = useState('');
-  const [addrCity, setAddrCity] = useState('');
-  const [addrRegion, setAddrRegion] = useState('');
-  const [addrPostal, setAddrPostal] = useState('');
-  const [addrCountry, setAddrCountry] = useState('US');
-  const [ruleMerchant, setRuleMerchant] = useState('');
-  const [ruleMaxAmt, setRuleMaxAmt] = useState('50');
-  const [ruleProfileId, setRuleProfileId] = useState('');
+  const [budgetView, setBudgetView] = usePlaceState<{ readonly profileId: string; readonly label: string } | null>('personal.budget', null);
+  const [addrLabel, setAddrLabel] = useTyped('addrLabel', '');
+  const [addrRecipient, setAddrRecipient] = useTyped('addrRecipient', '');
+  const [addrStreet, setAddrStreet] = useTyped('addrStreet', '');
+  const [addrCity, setAddrCity] = useTyped('addrCity', '');
+  const [addrRegion, setAddrRegion] = useTyped('addrRegion', '');
+  const [addrPostal, setAddrPostal] = useTyped('addrPostal', '');
+  const [addrCountry, setAddrCountry] = useTyped('addrCountry', 'US');
+  const [ruleMerchant, setRuleMerchant] = useTyped('ruleMerchant', '');
+  const [ruleMaxAmt, setRuleMaxAmt] = useTyped('ruleMaxAmt', '50');
+  const [ruleProfileId, setRuleProfileId] = useTyped('ruleProfileId', '');
 
   // Quick-add form states
-  const unsavedEventRef = useRef<EventDraft | undefined>(undefined);
-  const [ciNote, setCiNote] = useState('');
-  const [ciMood, setCiMood] = useState('focused');
-  const [ownerName, setOwnerName] = useState('');
-  const [ownerEmail, setOwnerEmail] = useState('');
-  const [ownerTz, setOwnerTz] = useState('');
+  const unsavedEventRef = useTypedRef<EventDraft>('calendar.event');
+  const [ciNote, setCiNote] = useTyped('ciNote', '');
+  const [ciMood, setCiMood] = useTyped('ciMood', 'focused');
+  const [ownerName, setOwnerName] = useTyped('ownerName', '');
+  const [ownerEmail, setOwnerEmail] = useTyped('ownerEmail', '');
+  const [ownerTz, setOwnerTz] = useTyped('ownerTz', '');
   /** The profile as stored, so that saving sends only what was changed in the fields. */
   const [storedOwner, setStoredOwner] = useState<{ displayName?: string; email?: string; timezone?: string }>({});
   const storedOwnerRef = useRef(storedOwner);
@@ -139,14 +144,14 @@ export function PersonalView(props: {
     readonly provenance?: string | undefined;
     readonly createdAt: number;
   }>>([]);
-  const [ownerNoteSection, setOwnerNoteSection] = useState<'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general'>('preferences');
-  const [ownerNoteText, setOwnerNoteText] = useState('');
-  const [ownerNoteDisclosure, setOwnerNoteDisclosure] = useState<'auto' | 'open' | 'closed'>('auto');
-  const [payLabel, setPayLabel] = useState('');
-  const [payBrand, setPayBrand] = useState('Visa');
+  const [ownerNoteSection, setOwnerNoteSection] = usePlaceState<'preferences' | 'relationships' | 'routines' | 'work' | 'addresses' | 'general'>('typed.personal.noteSection', 'preferences');
+  const [ownerNoteText, setOwnerNoteText] = useTyped('noteText', '');
+  const [ownerNoteDisclosure, setOwnerNoteDisclosure] = usePlaceState<'auto' | 'open' | 'closed'>('typed.personal.noteDisclosure', 'auto');
+  const [payLabel, setPayLabel] = useTyped('payLabel', '');
+  const [payBrand, setPayBrand] = useTyped('payBrand', 'Visa');
   const [payLast4, setPayLast4] = useState('');
-  const [payLimit, setPayLimit] = useState('250');
-  const [payCheckAmt, setPayCheckAmt] = useState('25');
+  const [payLimit, setPayLimit] = useTyped('payLimit', '250');
+  const [payCheckAmt, setPayCheckAmt] = useTyped('payCheckAmt', '25');
   const [payCheckResult, setPayCheckResult] = useState('');
   const [confirmAction, setConfirmAction] = useState<{
     readonly title: string;
@@ -198,9 +203,11 @@ export function PersonalView(props: {
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
+      const isFirst = !prevClientRef.current;
       prevClientRef.current = client;
       hostGenRef.current += 1;
       payCheckGenRef.current += 1;
+      if (isFirst) return;
       setPageOff(undefined);
       setConfirmAction(null);
       setCalendars(NO_CALENDARS);
@@ -482,7 +489,7 @@ export function PersonalView(props: {
                 <input className="gv-input" placeholder="Name, such as Household" value={payLabel} onChange={(e) => setPayLabel(e.target.value)} />
                 <div className="gv-row">
                   <input className="gv-input" placeholder="Brand (Visa)" value={payBrand} onChange={(e) => setPayBrand(e.target.value)} />
-                  <input className="gv-input" placeholder="Last 4 digits" maxLength={4} value={payLast4} onChange={(e) => setPayLast4(e.target.value.replace(/\D/g, '').slice(0, 4))} />
+                  <input className="gv-input" data-secret placeholder="Last 4 digits" maxLength={4} value={payLast4} onChange={(e) => setPayLast4(e.target.value.replace(/\D/g, '').slice(0, 4))} />
                 </div>
                 <CardExpiryFields cardName="the new card" value={payExpiry} onChange={setPayExpiry} />
                 <Field label="Spending limit in dollars">
@@ -523,6 +530,8 @@ export function PersonalView(props: {
                     <p className="gv-muted" style={{ fontSize: 12 }}>Both are stored encrypted and go only into the payment page of a shop the agent buys from. The agent never sees them. Enter them on this machine: a paired phone or the relay isn't accepted.</p>
                     <select
                       className="gv-input"
+                      aria-label="The card to store"
+                      data-secret
                       value={cardVaultProfileId}
                       onChange={(e) => {
                         setCardVaultProfileId(e.target.value);
@@ -536,12 +545,12 @@ export function PersonalView(props: {
                         <option key={c.id} value={c.id}>{c.label} (•••• {c.last4})</option>
                       ))}
                     </select>
-                    <input className="gv-input" placeholder="Name on the card" value={cardVaultHolder} onChange={(e) => setCardVaultHolder(e.target.value)} />
+                    <input className="gv-input" data-secret placeholder="Name on the card" value={cardVaultHolder} onChange={(e) => setCardVaultHolder(e.target.value)} />
                     <input className="gv-input" type="password" autoComplete="off" placeholder="Card number" value={cardVaultNumber} onChange={(e) => setCardVaultNumber(e.target.value.replace(/[^\d\s-]/g, ''))} />
                     <CardExpiryFields cardName="the card to store" value={cardVaultExpiry} onChange={setCardVaultExpiry} />
                     <div className="gv-row">
                       <input className="gv-input" type="password" autoComplete="off" placeholder="CVV" maxLength={4} value={cardVaultCvv} onChange={(e) => setCardVaultCvv(e.target.value.replace(/\D/g, '').slice(0, 4))} />
-                      <input className="gv-input" placeholder="Postal code (optional)" value={cardVaultPostal} onChange={(e) => setCardVaultPostal(e.target.value)} />
+                      <input className="gv-input" data-secret placeholder="Postal code (optional)" value={cardVaultPostal} onChange={(e) => setCardVaultPostal(e.target.value)} />
                     </div>
                     <div className="gv-muted" style={{ fontSize: 12 }}>Most shops ask for the CVV. A card can be stored without it, and it can be added later.</div>
                     <div className="gv-row-wrap">

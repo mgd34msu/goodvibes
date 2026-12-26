@@ -91,6 +91,7 @@ export function MailForm(props: {
   return (
     <section
       ref={formRef}
+      data-kept
       className={`gv-card ${isDragging ? 'gv-takes-files' : ''}`}
       aria-label={mail.answers ? 'Reply' : mail.draftId ? 'Draft' : 'New mail'}
       onDragOver={(e) => {

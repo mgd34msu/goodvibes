@@ -101,6 +101,7 @@ import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
 import { missingTurns, ownTurnPlaces, shownText } from '../lib/own-turns.ts';
+import { placeBefore, useHoldPage, useKeptPlace } from '../lib/page-place.ts';
 import {
   BUILTIN_SLASH_SUGGESTIONS,
   mergeSlashSuggestions,
@@ -447,6 +448,7 @@ export function ChatView(props: {
     bargeInSpeech,
     speakMessage,
   } = useChatVoice({ client, connection, setComposer, onNotify });
+  useHoldPage(() => attachments.length > 0 || isSending || recording || speakingActive);
 
   useEffect(() => {
     const onToggle = (ev: Event): void => {
@@ -595,12 +597,22 @@ export function ChatView(props: {
     return undefined;
   };
   const isSearching = searchOpen && searchQuery.trim() !== '';
+  useKeptPlace('chat.place', () => ({ chat: activeSessionId, ...scroll.place() }));
+  const [isAtPlace, setIsAtPlace] = useState(false);
+  const was = isAtPlace ? undefined : placeBefore<{ readonly chat?: string; readonly id?: string; readonly top?: number }>('chat.place');
+  const placeToFind = was?.chat === activeSessionId ? was?.id : undefined;
+  const isPlaceLoaded = placeToFind !== undefined && messages.some(({ id }) => id === placeToFind);
+  useEffect(() => {
+    if (!isPlaceLoaded || placeToFind === undefined) return;
+    scroll.goTo(placeToFind, '', was?.top);
+    setIsAtPlace(true);
+  }, [isPlaceLoaded, placeToFind]);
   const history = useChatHistory({
     client,
     sessionId: activeSessionId,
     messages,
     olderCount,
-    wantsAll: isSearching || compareOpen,
+    wantsAll: isSearching || compareOpen || (placeToFind !== undefined && !isPlaceLoaded),
     scrollRef: scroll.boxRef,
     isAtEnd: scroll.isAtEnd,
     onError: (err) => {
@@ -2146,6 +2158,7 @@ export function ChatView(props: {
           )}
           <textarea
             ref={mention.box}
+            data-kept
             className={offeredText !== undefined ? 'gv-suggested' : undefined}
             placeholder={
               isTurnActive

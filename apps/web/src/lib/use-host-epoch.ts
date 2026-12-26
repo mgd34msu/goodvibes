@@ -43,10 +43,12 @@ export function useHostEpoch(
 
   useEffect(() => {
     if (prevClientRef.current !== client || prevScopeRef.current !== scopeKey) {
+      // Nothing on the page is from another computer yet when it gets its first client.
+      const isFirst = !prevClientRef.current && prevScopeRef.current === scopeKey;
       prevClientRef.current = client;
       prevScopeRef.current = scopeKey;
       epochRef.current += 1;
-      onResetRef.current?.();
+      if (!isFirst) onResetRef.current?.();
     }
   }, [client, scopeKey]);
 

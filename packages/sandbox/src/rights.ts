@@ -26,7 +26,7 @@ const isOwn = (st: Stats): boolean => !st.isSymbolicLink() && st.uid === process
 const modeOf = (st: Stats): number => st.mode & 0o7777;
 
 /** A path can begin with an open folder. */
-const withoutHandle = (path: string): string => path.replace(/^\/proc\/self\/fd\/\d+(?=\/|$)/, (fd) => readlinkSync(fd));
+export const withoutHandle = (path: string): string => path.replace(/^\/proc\/self\/fd\/\d+(?=\/|$)/, (fd) => readlinkSync(fd));
 
 /** Sets the permissions of what is at this place, but not of what a link there leads to. */
 export function setMode(path: string, mode: number): void {

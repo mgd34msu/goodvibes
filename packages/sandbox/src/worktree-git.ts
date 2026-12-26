@@ -1,8 +1,9 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync, type Dirent } from 'node:fs';
+import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { isPathAtOrInside, isPathStrictlyInside, resolveRealOrParent } from './paths.ts';
+import { changeIn } from './worktree-check.ts';
 
 /** A Git folder outside of the folders a command is shown. */
 export interface GitFolder {
@@ -279,11 +280,12 @@ function fixedParts(project: string, own: string): readonly string[] | null {
     const hooks = join(project, 'hooks');
     const config = join(project, 'config');
     const fixed = [hooks, config, ...(own === project ? [] : [join(own, 'commondir'), join(own, 'gitdir')])];
-    // What is missing is made empty: a command could put its own there.
-    if (!existsSync(hooks)) mkdirSync(hooks);
+    // What is missing is made empty: a command could put its own there. One of another session may be at work there now.
+    if (!existsSync(hooks)) changeIn(project, (folder) => folder.folder('hooks', 'make').close());
     const separateSettings = hasSeparateSettings(project);
-    for (const file of new Set([join(project, 'config.worktree'), join(own, 'config.worktree')])) {
-      if (separateSettings && !existsSync(file)) writeFileSync(file, '', { flag: 'wx' });
+    for (const each of new Set([project, own])) {
+      const file = join(each, 'config.worktree');
+      if (separateSettings && !existsSync(file)) changeIn(each, (folder) => closeSync(folder.open('config.worktree', constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o666)));
       if (existsSync(file)) fixed.push(file);
     }
     // The submodules have hooks and settings of their own in there.

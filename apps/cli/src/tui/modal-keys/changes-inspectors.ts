@@ -22,6 +22,7 @@ import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
 import { openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
+import { openSchedule } from '../schedule-screen.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
 import {
@@ -705,7 +706,11 @@ export function handleInspectorModalKey(
     void searchMemories(tui, actions, wm);
     return;
   }
-  const focused = selected?.isSearch ? undefined : selected;
+  if (selected?.isNew && (nav === 'choose' || ev.name === 'return')) {
+    openSchedule(tui, actions, wm);
+    return;
+  }
+  const focused = selected?.isSearch || selected?.isNew ? undefined : selected;
   if (wm.readFrom === undefined) forgetShownLoss(wm);
   if (focused && wm.readFrom !== undefined) {
     if (handleOpenItemKey(tui, wm, focused, wm.readFrom, ev, nav)) {
@@ -822,25 +827,7 @@ export function handleInspectorModalKey(
     }
     const hostGen = tui.hostGen;
     if (wm.resourceKind === 'schedules') {
-      const nextEnabled = focused.status !== 'ok';
-      const ticket = (inspectorRefreshTicketMap.get(wm) ?? 0) + 1;
-      inspectorRefreshTicketMap.set(wm, ticket);
-      void callAutoEnableRpc(tui, 'mod-schedules', 'schedules.toggle', { id: focused.id, enabled: nextEnabled })
-        .then(async () => {
-          if (tui.closed || tui.hostGen !== hostGen) return;
-          const fresh = await loadResourceInspector(tui, 'schedules');
-          if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && inspectorRefreshTicketMap.get(wm) === ticket) {
-            showItems(wm, fresh);
-            wm.statusNotice = doneNotice(`${focused.label}: ${nextEnabled ? 'enabled' : 'disabled'}`);
-            actions.renderNow();
-          }
-        })
-        .catch((err) => {
-          if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = failure(err, 'Toggle failed');
-            actions.renderNow();
-          }
-        });
+      openSchedule(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'channels') {
       openChannel(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'work') {

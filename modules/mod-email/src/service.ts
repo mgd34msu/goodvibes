@@ -58,7 +58,7 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     );
   },
 }, {
-  // What a fetched mail has attached is listed with it. For those stored so far it is looked up; see old-mails.ts.
+  // What a fetched mail has attached is listed with it.
   version: 3,
   name: 'mod_email_v3_received_attachments',
   checksumSource: '-- additive-v3:mod_email_attachments.remote_place,mod_emails.attachment_tries',
@@ -67,34 +67,28 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
       db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
     if (!has('mod_email_attachments', 'remote_place')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN remote_place TEXT');
     if (!has('mod_emails', 'attachment_tries')) db.exec('ALTER TABLE mod_emails ADD COLUMN attachment_tries INTEGER');
-    db.exec("UPDATE mod_emails SET attachment_tries = 3 WHERE id LIKE 'ext\\_%' ESCAPE '\\'");
-    db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_emails_attachment_tries ON mod_emails(account_id, attachment_tries DESC, received_at DESC) WHERE attachment_tries > 0',
-    );
   },
 }, {
-  // All texts of a mail are kept, and where its files stand between them. Those stored so far are read again for that.
+  // All texts of a mail are kept, and where its files stand between them.
   version: 4,
   name: 'mod_email_v4_whole_mails',
   checksumSource: '-- additive-v4:mod_email_attachments.text_at',
   up(db: Database): void {
     const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_email_attachments)').all();
     if (!cols.some((c) => c.name === 'text_at')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN text_at INTEGER');
-    db.exec("UPDATE mod_emails SET attachment_tries = 3 WHERE id LIKE 'ext\\_%' ESCAPE '\\'");
   },
 }, {
-  // Where a mail wants its answers to go. Those stored so far are asked for it with their texts.
+  // Where a mail wants its answers to go.
   version: 5,
   name: 'mod_email_v5_reply_to',
   checksumSource: '-- additive-v5:mod_emails.reply_to',
   up(db: Database): void {
     const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_emails)').all();
     if (!cols.some((c) => c.name === 'reply_to')) db.exec('ALTER TABLE mod_emails ADD COLUMN reply_to TEXT');
-    db.exec("UPDATE mod_emails SET attachment_tries = 3 WHERE id LIKE 'ext\\_%' ESCAPE '\\'");
   },
 }, MAIL_LIST_MIGRATION, {
-  // A mail the server says nothing about is asked for until it is here or gone, not a few times only; see old-mails.ts.
-  // Which mails were given up before is not known for all, so every fetched one is asked for once more.
+  // Every mail fetched so far is asked for again, until it is here or gone, for what versions 3 to 5 added; see
+  // old-mails.ts.
   version: 7,
   name: 'mod_email_v7_ask_until_answered',
   checksumSource: '-- additive-v7:mod_emails.refusals,mod_emails.ask_at',
@@ -108,6 +102,16 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
       CREATE INDEX idx_emails_to_ask_for ON mod_emails(account_id, refusals, received_at DESC, ask_at) WHERE refusals IS NOT NULL;
     `);
   },
+}, {
+  // The mails of a removed account go to the one its mailbox is connected as later; see former-accounts.ts.
+  version: 8,
+  name: 'mod_email_v8_former_accounts',
+  checksumSource: '-- additive-v8:mod_email_former_accounts,idx_emails_account',
+  up(db: Database): void {
+    db.exec(EMAIL_ACCOUNTS_DDL);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_emails_account ON mod_emails(account_id, received_at)');
+    findFormerAccounts(db);
+  },
 }];
 import {
   askGmailForThread,
@@ -120,6 +124,7 @@ import {
   type MailThread,
 } from './answered-mail.ts';
 import {
+  EMAIL_ACCOUNTS_DDL,
   EmailAccountRegistry,
   runSingleFlight,
   type EmailAccountProvider,
@@ -137,6 +142,7 @@ import {
   type MailApi,
 } from './api-attachments.ts';
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
+import { findFormerAccounts, otherNames, takeOverMails } from './former-accounts.ts';
 import {
   fetchGmailMail,
   GMAIL_PROFILE,
@@ -169,7 +175,7 @@ import {
   type EmailTransportOptions,
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
-import { fetchImapFile, readStoredImapMails } from './imap-known-mail.ts';
+import { fetchImapFile, isOtherMail, readStoredImapMails } from './imap-known-mail.ts';
 import { appendDraftViaImap, fetchRecentViaImap, type ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
 import { MAIL_LIST_MIGRATION, pageOfMails } from './mail-list.ts';
@@ -252,7 +258,8 @@ export class EmailService {
   private disposed = false;
   private isChangeOnItsWay = false;
 
-  private readonly mailsChanged = (): void => {
+  /** Lets the lists of mails read theirs anew. */
+  readonly mailsChanged = (): void => {
     if (this.isChangeOnItsWay || !this.transport?.onMailsChanged) return;
     this.isChangeOnItsWay = true;
     setImmediate(() => {
@@ -452,7 +459,14 @@ export class EmailService {
     this.disposed = true;
     this.disposeController.abort(new Error('EmailService disposed'));
     this.supervisor.stop();
-    for (const id of this.openedFiles.keys()) this.forgetOpened(id);
+    this.forgetFiles();
+  }
+
+  /** Lets go of what was fetched of these files, or of all. */
+  private forgetFiles(ids?: readonly string[]): void {
+    if (ids?.length === 0) return;
+    for (const id of ids ?? this.openedFiles.keys()) this.forgetOpened(id);
+    this.transport?.onFilesGone?.(ids);
   }
 
   private isUnresolvedSecretRef(value: string | undefined): boolean {
@@ -740,6 +754,42 @@ export class EmailService {
     return this.db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_emails WHERE id = ?').get(id) !== null;
   }
 
+  /** The accounts under which mails of this one can be stored: itself, and those its mailbox was connected as before. */
+  private namesOf(accountId: string): readonly string[] {
+    const account = this.accounts.getAccount(accountId);
+    return account ? [accountId, ...otherNames(this.db, account).earlier] : [accountId];
+  }
+
+  /**
+   * Gives what a fetched mail is known as here, made with the account it was stored under first. `messageId` tells
+   * mails apart whose number is not theirs alone. When a mail came from an account that was removed, the mailbox is the
+   * same, and this account gets all its mails.
+   */
+  private namesOfMails(account: EmailAccountRecord): (externalId: (name: string) => string, messageId?: string) => string {
+    const { earlier, possible } = otherNames(this.db, account);
+    const names = [account.id, ...earlier];
+    let others = possible;
+    const isIt = (id: string, messageId: string | undefined, isSure: boolean): boolean => {
+      const stored = this.db.query<{ messageId: string | null }, [string, string]>(
+        'SELECT message_id AS messageId FROM mod_emails WHERE id IN (?, ?)',
+      ).get(externalMailId(id), sentMailId(id));
+      if (!stored || messageId === undefined) return stored !== null;
+      return !isOtherMail(stored.messageId, messageId) && (isSure || (stored.messageId !== null && messageId !== ''));
+    };
+    return (externalId, messageId) => {
+      if (names.length === 1 && others.length === 0) return externalId(account.id);
+      const known = names.find((name) => isIt(externalId(name), name === account.id ? undefined : messageId, true));
+      if (known !== undefined) return externalId(known);
+      const former = others.find((name) => isIt(externalId(name), messageId, false));
+      if (former === undefined) return externalId(account.id);
+      takeOverMails(this.db, former, account.id);
+      this.mailsChanged();
+      others = others.filter((name) => name !== former);
+      names.push(former);
+      return externalId(former);
+    };
+  }
+
   /** The date of the oldest mail fetched for an account, as an ISO time. */
   private oldestFetchedAt(accountId: string): string | undefined {
     const at = this.db.query<{ at: number | null }, [string]>(
@@ -797,12 +847,17 @@ export class EmailService {
     return row;
   }
 
-  /** The mailbox on an IMAP server that a mail came from, and what stands for it in the ids of its mails. */
-  private async imapMailboxOf(accountId: string): Promise<{ readonly mailbox: ImapMailbox; readonly externalScope: string } | undefined> {
+  /** The mailbox on an IMAP server that a mail came from, and whether a stored one had a number there. */
+  private async imapMailboxOf(accountId: string): Promise<{
+    readonly mailbox: ImapMailbox;
+    readonly hadNumber: (mailId: string, numbering: number, uid: number) => boolean;
+  } | undefined> {
     const sockets = { dnsLookupFn: this.transport?.dnsLookupFn, socketFactory: this.transport?.imapSocketFactory };
+    const hadNumberIn = (names: readonly string[]) => (mailId: string, numbering: number, uid: number): boolean =>
+      names.some((name) => mailId === externalMailId(`imap:${name}:${numbering}:${uid}`));
     if (accountId === 'default') {
       const configured = await this.resolveDefaultImapConfigAsync();
-      return configured ? { mailbox: { ...configured, ...sockets }, externalScope: configured.host } : undefined;
+      return configured ? { mailbox: { ...configured, ...sockets }, hadNumber: hadNumberIn([configured.host]) } : undefined;
     }
     const account = this.accounts.getAccount(accountId);
     if (account?.provider !== 'imap-smtp' || !account.imapHost) return undefined;
@@ -810,7 +865,7 @@ export class EmailService {
     if (!creds?.username || !creds.password) return undefined;
     return {
       mailbox: { host: account.imapHost, port: account.imapPort ?? 993, user: creds.username, pass: creds.password, ...sockets },
-      externalScope: accountId,
+      hadNumber: hadNumberIn(this.namesOf(accountId)),
     };
   }
 
@@ -839,7 +894,7 @@ export class EmailService {
         return fetchImapFile({ ...source.mailbox, signal }, {
           uid,
           messageId,
-          isNumberedBy: (numbering) => row.emailId === externalMailId(`imap:${source.externalScope}:${numbering}:${uid}`),
+          isNumberedBy: (numbering) => source.hadNumber(row.emailId, numbering, uid),
         }, place);
       }
       const request = await this.apiRequestOf(accountId, place.in === 'gmail' ? 'gmail-oauth' : 'msgraph-oauth', signal);
@@ -1112,12 +1167,24 @@ export class EmailService {
   }
 
   private deleteMail(id: string, folder: EmailFolder): boolean {
-    return this.db.transaction(() => {
-      if (this.db.query('DELETE FROM mod_emails WHERE id = ? AND folder = ?').run(id, folder).changes === 0) return false;
-      this.db.query('DELETE FROM mod_email_attachments WHERE email_id = ?').run(id);
-      this.mailsChanged();
-      return true;
+    const files = this.db.transaction(() => {
+      if (this.db.query('DELETE FROM mod_emails WHERE id = ? AND folder = ?').run(id, folder).changes === 0) return undefined;
+      return this.db.query<{ id: string }, [string]>('DELETE FROM mod_email_attachments WHERE email_id = ? RETURNING id').all(id);
     })();
+    if (!files) return false;
+    this.forgetFiles(files.map((file) => file.id));
+    this.mailsChanged();
+    return true;
+  }
+
+  removeAccount(id: string): boolean {
+    // Its mails can go to another account of the same mailbox, so they are looked up before.
+    const files = this.db.query<{ id: string }, [string]>(
+      'SELECT a.id FROM mod_email_attachments a JOIN mod_emails m ON m.id = a.email_id WHERE m.account_id = ?',
+    ).all(id);
+    const removed = this.accounts.removeAccount(id);
+    this.forgetFiles(files.map((file) => file.id));
+    return removed;
   }
 
   deleteDraft(id: string): boolean {
@@ -1282,9 +1349,10 @@ export class EmailService {
       return false;
     };
     let synced = 0;
+    const nameOf = this.namesOfMails(account);
     if (account.provider === 'gmail-oauth') {
       const cursor = this.supervisor.getCursor(accountId, 'INBOX');
-      const externalId = (gmailId: string): string => gmailExternalId(accountId, gmailId);
+      const externalId = (gmailId: string): string => nameOf((name) => gmailExternalId(name, gmailId));
       const delta = await this.accounts.syncGmailDelta(accountId, cursor?.historyId, limit, {
         isAlreadyIngested: (gmailId) => this.isStored(externalMailId(externalId(gmailId))),
         signal: effectiveSignal,
@@ -1293,9 +1361,10 @@ export class EmailService {
       for (const m of delta.messages) {
         if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
         // Sent from here, so it is in the Sent folder already
-        if (m.folder === 'sent' && this.isStored(sentMailId(m.externalId))) continue;
-        const isNew = !this.isStored(externalMailId(m.externalId));
-        this.ingestInbound({ ...m, accountId });
+        const id = externalId(m.remoteId);
+        if (m.folder === 'sent' && this.isStored(sentMailId(id))) continue;
+        const isNew = !this.isStored(externalMailId(id));
+        this.ingestInbound({ ...m, externalId: id, accountId });
         if (isNew) synced += 1;
       }
       if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
@@ -1334,16 +1403,18 @@ export class EmailService {
       // An account synced by 4.3.0 or before has mails but no mark; the oldest of them is where to go on from,
       // which also brings in what was skipped then.
       const syncedUntil = this.supervisor.getCursor(accountId, 'INBOX')?.historyId ?? this.oldestFetchedAt(accountId);
+      const externalId = (outlookId: string): string => nameOf((name) => `msgraph:${name}:${outlookId}`);
       const inbox = await this.accounts.syncMicrosoftGraph(accountId, limit, {
         ...(syncedUntil !== undefined ? { syncedUntil } : {}),
-        isAlreadyIngested: (id) => this.isStored(externalMailId(`msgraph:${accountId}:${id}`)),
+        isAlreadyIngested: (id) => this.isStored(externalMailId(externalId(id))),
         signal: effectiveSignal,
       });
       if (isAccountStale()) return { synced: 0, provider: 'msgraph-oauth' };
       for (const m of inbox.messages) {
         if (isAccountStale()) return { synced, provider: 'msgraph-oauth' };
-        const isNew = !this.isStored(externalMailId(m.externalId));
-        this.ingestInbound({ ...m, accountId });
+        const id = externalId(m.remoteId);
+        const isNew = !this.isStored(externalMailId(id));
+        this.ingestInbound({ ...m, externalId: id, accountId });
         if (isNew) synced += 1;
       }
       if (isAccountStale()) return { synced, provider: 'msgraph-oauth' };
@@ -1385,11 +1456,11 @@ export class EmailService {
         uidValidity = m.uidValidity;
       }
       if (m.uid !== undefined && m.uid > maxUid) maxUid = m.uid;
-      const externalId = m.uid !== undefined
-        ? `imap:${accountId}:${uidValidity ?? 0}:${m.uid}`
-        : `imap:${accountId}:${m.fromAddr}|${m.subject}|${m.body.slice(0, 256)}`;
-      const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
-      const before = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
+      const externalId = nameOf(
+        (name) => (m.uid !== undefined ? `imap:${name}:${uidValidity ?? 0}:${m.uid}` : `imap:${name}:${m.fromAddr}|${m.subject}|${m.body.slice(0, 256)}`),
+        m.messageId ?? '',
+      );
+      const isNew = !this.isStored(externalMailId(externalId));
       this.ingestInbound({
         externalId,
         accountId,
@@ -1410,7 +1481,7 @@ export class EmailService {
         ...(m.attachments ? { received: m.attachments } : {}),
         isIncomplete: m.isIncomplete,
       });
-      if (before === 0) synced += 1;
+      if (isNew) synced += 1;
     }
     if (isAccountStale()) return { synced, provider: 'imap-smtp' };
     if (maxUid > 0 || uidValidity !== undefined || uidValidityReset) {
@@ -1439,7 +1510,7 @@ export class EmailService {
           if (!source) throw notConnected();
           const answers = await readStoredImapMails({ ...source.mailbox, signal }, mails.map((mail) => ({
             mail, uid: mail.uid ?? 0, messageId: mail.messageId, isTextBroken: mail.isTextBroken,
-            isNumberedBy: (numbering: number) => mail.id === externalMailId(`imap:${source.externalScope}:${numbering}:${mail.uid}`),
+            isNumberedBy: (numbering: number) => source.hadNumber(mail.id, numbering, mail.uid ?? 0),
           })));
           return new Map([...answers].map(([{ mail }, answer]) => [mail, answer]));
         },
@@ -1473,9 +1544,10 @@ export class EmailService {
   private async findInGmail(
     accountId: string, mail: OldMail, api: MailApi, request: AccountRequest, signal: AbortSignal,
   ): Promise<FoundMail | undefined> {
+    const names = this.namesOf(accountId);
     const id = await findGmailMail(api, {
       until: mail.receivedAt,
-      isIt: (gmailId) => externalMailId(gmailExternalId(accountId, gmailId)) === mail.id,
+      isIt: (gmailId) => names.some((name) => externalMailId(gmailExternalId(name, gmailId)) === mail.id),
     });
     if (id === undefined) return undefined;
     const now = await fetchGmailMail((url, maxMs = 15_000) => request(url, combineEmailSignals(maxMs, signal)), id, { mayWait: true });
@@ -1915,11 +1987,11 @@ export class EmailService {
     try {
       if (provider === 'gmail-oauth' && (!mail.messageId || hasMadeUpId || mail.threadId?.startsWith(LOCAL_THREAD))) {
         const request = await this.apiRequestOf(accountId, provider, signal);
-        const externalId = (gmailId: string): string => gmailExternalId(accountId, gmailId);
+        const names = this.namesOf(accountId);
         found = request && await askGmailForThread(mailApi('Gmail', request, signal), {
           receivedAt: mail.receivedAt,
           isSentFromHere: hasMadeUpId,
-          isIt: (gmailId) => mail.id === externalMailId(externalId(gmailId)) || mail.id === sentMailId(externalId(gmailId)),
+          isIt: (gmailId) => names.map((name) => gmailExternalId(name, gmailId)).some((id) => mail.id === externalMailId(id) || mail.id === sentMailId(id)),
         });
       } else if (provider === 'msgraph-oauth' && mail.messageId && (hasMadeUpId || !(mail.references ?? mail.inReplyTo))) {
         const request = await this.apiRequestOf(accountId, provider, signal);

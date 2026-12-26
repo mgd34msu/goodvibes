@@ -56,7 +56,7 @@ import { CardMaterialRedactor, redactKnownValues } from '@goodvibes/redaction';
 import { asItCounts, type FailedJobMeans } from '@goodvibes/sandbox';
 import type { OnePasswordSecretRefRegistry } from '@goodvibes/secrets-1password';
 import type { EmbeddingProvider } from '@goodvibes/tools-core';
-import { mailPictureToShow, removeShownMailFiles, shownMailFile } from './attachment-files.ts';
+import { fromMailFile, mailPictureToShow, removeMailFiles } from './attachment-files.ts';
 import { isAdminPrincipal, isPeerPrincipal, isRestrictedDevicePrincipal, requestPrincipalStorage } from './auth-principals.ts';
 import type { OptInModuleEntry } from './daemon-context.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
@@ -1241,12 +1241,17 @@ export function createDefaultOptInCatalog(deps: {
       const { officeTextIn } = await import('@goodvibes/documents/text-file');
       const { answerAboutPdf } = await import('@goodvibes/documents/pdf');
       const { dataDir } = deps;
-      if (dataDir) await removeShownMailFiles(dataDir);
+      if (dataDir) await removeMailFiles(dataDir);
       return wrapModuleWithWarmSecrets(createEmailModule(deps.db, deps.exposure, undefined, {
         officeText: officeTextIn,
         ...(dataDir ? {
-          pdfAnswer: async (attachmentId, fetchFile, question) => answerAboutPdf(await shownMailFile(dataDir, attachmentId, fetchFile), question),
+          pdfAnswer: (attachmentId, fetchFile, question) => fromMailFile(dataDir, attachmentId, fetchFile, (path) => answerAboutPdf(path, question)),
           pictureAnswer: (attachmentId, fetchFile, page) => mailPictureToShow(dataDir, attachmentId, fetchFile, page),
+          onFilesGone: (attachmentIds) => {
+            void removeMailFiles(dataDir, attachmentIds).catch((err: unknown) => {
+              console.error(`[goodvibes-daemon] Files of deleted mails could not be removed: ${err instanceof Error ? err.message : String(err)}`);
+            });
+          },
         } : {}),
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,

@@ -5,11 +5,11 @@ import {
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   unrefTimer,
-  type ListedSchedule,
   type McpServerAfterCalls,
   type McpServerSignIn,
   type McpServerVariable,
   type ProjectRecord,
+  type ScheduleList,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
@@ -460,17 +460,13 @@ async function readResourceInspector(
       };
     }
     case 'schedules': {
-      const res = await callAutoEnableRpc<{
-        schedules?: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
-        defaultTimeZone?: string;
-        areOn?: boolean;
-      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(otherwise(undefined));
+      const res = await callAutoEnableRpc<Partial<ScheduleList>>(tui, 'mod-schedules', 'schedules.list', {}).catch(otherwise(undefined));
       const list = Array.isArray(res?.schedules) ? res.schedules : [];
       const areOff = res?.areOn === false;
       return {
         title: 'Schedules',
-        emptyMessage: 'No schedules configured.',
-        primaryHint: 'toggle on/off',
+        emptyMessage: 'There are no schedules yet.',
+        primaryHint: 'history and more',
         deleteHint: 'delete',
         items: list.map((s) => {
           const when = scheduleTimeText(s, res?.defaultTimeZone);
@@ -480,14 +476,15 @@ async function readResourceInspector(
             desc: `${when} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
             right: s.enabled ? 'on' : 'off',
             status: s.enabled ? ('ok' as const) : ('off' as const),
+            schedule: s,
             detailLines: [
               `When: ${when}`,
               `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`,
-              `Status: ${s.enabled ? 'enabled' : 'disabled'}`,
+              `Status: ${s.enabled ? 'on' : 'off'}`,
               ...(areOff ? [`${SCHEDULES_AND_WATCHERS.whenOff} You turn them on in Settings.`] : []),
               `ID: ${s.id}`,
               '',
-              'Press Enter to toggle enabled state, or Ctrl+D to delete.',
+              ...s.prompt.split('\n'),
             ],
           };
         }),

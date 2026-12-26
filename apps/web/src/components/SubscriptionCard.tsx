@@ -1,74 +1,73 @@
-/** One subscription in Settings: sign in, sign out, and the link and paste box while signing in. */
+/** One subscription in Settings: sign in, sign out, and what is to be done elsewhere while signing in. */
+import { openExternalUrl } from '../lib/desktop-actions.ts';
+import type { SubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
+import { AS_TYPED, Field } from './FormField.tsx';
+
 export function SubscriptionCard(props: {
   readonly title: string;
   readonly description: string;
-  readonly signedIn: boolean;
-  readonly signInLabel: string;
-  readonly onSignIn: () => void;
+  readonly isSignedIn: boolean;
+  /** Where the page to sign in on belongs to. */
+  readonly provider: string;
+  readonly signIn: SubscriptionSignIn;
   readonly onSignOut: () => void;
-  /** The sign-in under way. */
-  readonly flow: {
-    readonly authorizationUrl: string;
-    readonly linkLabel: string;
-    readonly note: string;
-    readonly placeholder: string;
-  } | null;
-  readonly onOpenLink: (url: string) => void;
-  readonly code: string;
-  readonly onCodeChange: (code: string) => void;
-  readonly onComplete: () => void;
-  readonly onCancel: () => void;
 }) {
-  const { flow, code } = props;
+  const { title, description, isSignedIn, provider, signIn, onSignOut } = props;
+  const { open, typed } = signIn;
   return (
     <div className="gv-card">
       <div className="gv-row-between">
         <div>
-          <strong>{props.title}</strong>
-          <div className="gv-muted" style={{ fontSize: 11 }}>{props.description}</div>
+          <strong>{title}</strong>
+          <div className="gv-muted" style={{ fontSize: 11 }}>{description}</div>
         </div>
         <div className="gv-row-wrap">
-          {props.signedIn && (
-            <button type="button" className="gv-btn" onClick={props.onSignOut}>
-              Sign Out
-            </button>
-          )}
-          <button type="button" className="gv-btn gv-btn-accent" onClick={props.onSignIn}>
-            {props.signInLabel}
+          {isSignedIn && <button type="button" className="gv-btn" onClick={onSignOut}>Sign Out</button>}
+          <button type="button" className="gv-btn gv-btn-accent" onClick={() => void signIn.start()}>
+            Sign In with {provider}
           </button>
         </div>
       </div>
-      {flow && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, marginTop: 6 }}>
+      {open && (
+        <div role="status" style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12, marginTop: 6 }}>
           <div>
             <a
-              href={flow.authorizationUrl}
+              href={open.address}
               target="_blank"
               rel="noopener noreferrer"
               onClick={(e) => {
                 e.preventDefault();
-                props.onOpenLink(flow.authorizationUrl);
+                void openExternalUrl(open.address);
               }}
             >
-              {flow.linkLabel}
+              Open the sign-in page of {provider}
             </a>
-            {flow.note}
+            {open.userCode ? <> and enter the code <strong className="gv-mono">{open.userCode}</strong>.</> : '.'}
+            {' '}It is noticed here when you are done.
           </div>
-          <div className="gv-row">
-            <input
-              className="gv-input gv-mono"
-              style={{ flex: 1 }}
-              placeholder={flow.placeholder}
-              value={code}
-              onChange={(e) => props.onCodeChange(e.target.value)}
-            />
-            <button type="button" className="gv-btn gv-btn-accent" onClick={props.onComplete}>
-              {code.trim() ? 'Complete Sign-In' : 'Check Status'}
-            </button>
-            <button type="button" className="gv-btn" onClick={props.onCancel}>
-              Cancel
-            </button>
-          </div>
+          <form
+            style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void signIn.complete();
+            }}
+          >
+            {!open.userCode && (
+              <Field label="If the last page does not load, paste its address here.">
+                <input
+                  {...AS_TYPED}
+                  className="gv-input gv-mono"
+                  autoComplete="off"
+                  value={typed}
+                  onChange={(e) => signIn.setTyped(e.target.value)}
+                />
+              </Field>
+            )}
+            <div className="gv-row-wrap">
+              {!open.userCode && <button type="submit" className="gv-btn gv-btn-accent" disabled={!typed.trim()}>Complete Sign-In</button>}
+              <button type="button" className="gv-btn" onClick={() => void signIn.cancel()}>Cancel</button>
+            </div>
+          </form>
         </div>
       )}
     </div>

@@ -5,8 +5,10 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { readWholeList, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  deletedKeyNote,
   FOLDER_WITHOUT_PROJECT,
   scheduleTimeText,
+  type DeletedKey,
   type DriverId,
   type FleetNodeRecord,
   type ListedSchedule,
@@ -189,6 +191,14 @@ export function resolveServiceFilePath(kind: 'systemd' | 'launchd'): string {
     return join(homedir(), 'Library', 'LaunchAgents', 'dev.goodvibes.daemon.plist');
   }
   return join(homedir(), '.config', 'systemd', 'user', 'goodvibes-daemon.service');
+}
+
+/** Deletes a key and returns what else there is to say; when none was stored, that is an error. */
+export async function deleteStoredKey(client: GoodVibesClient, key: string): Promise<string | undefined> {
+  const res = await client.call<DeletedKey>('secrets.delete', { key });
+  const note = deletedKeyNote(key, res);
+  if (!res.deleted) throw new Error(note);
+  return note;
 }
 
 export async function confirmDestructiveCliAction(opts: {
@@ -775,8 +785,10 @@ export async function handleExtendedSubcommand(input: {
         prompt: `Delete encrypted credential "${sanitizeDisplayText(subArgs[1])}"?`,
       });
       if (!confirmed) return 2;
-      await client.call('secrets.delete', { key: subArgs[1] });
-      out(output === 'json' ? `${JSON.stringify({ ok: true, deleted: subArgs[1] })}\n` : `Deleted credential "${sanitizeDisplayText(subArgs[1])}".\n`);
+      const note = await deleteStoredKey(client, subArgs[1]);
+      out(output === 'json'
+        ? `${JSON.stringify({ ok: true, deleted: subArgs[1], ...(note ? { note } : {}) })}\n`
+        : `Deleted credential "${sanitizeDisplayText(subArgs[1])}".${note ? ` ${sanitizeDisplayText(note)}` : ''}\n`);
       return 0;
     }
     if (action !== 'status') {

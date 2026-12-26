@@ -60,6 +60,7 @@ export function createEmailModule(
         'mod_emails_fts',
         'mod_email_attachments',
         'mod_email_accounts',
+        'mod_email_former_accounts',
         'mod_email_cursors',
         'mod_email_expectations',
       ]);
@@ -452,6 +453,7 @@ export function createEmailModule(
             ...(p.credentials ? { credentials: p.credentials as EmailAccountCredentials } : {}),
           });
           tellAccounts();
+          getService().mailsChanged();
           return account;
         },
       });
@@ -473,8 +475,9 @@ export function createEmailModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
           assertOwnerSession('email.accounts.remove');
-          const removed = getService().accounts.removeAccount(p.id);
+          const removed = getService().removeAccount(p.id);
           tellAccounts();
+          getService().mailsChanged();
           return { removed };
         },
       });

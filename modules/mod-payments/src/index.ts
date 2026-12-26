@@ -521,6 +521,8 @@ export class PaymentVaultStore {
 
 const ANSWER_NOT_READ = 'The order was sent, but the shop\'s answer could not be read.';
 
+const WINDOWS_PER_PAGE = 50;
+
 const nameOrder = (win: PurchaseWindowRecord): string => `${formatMinorUnits(win.totalMinor, win.currency)} at ${win.merchantName}`;
 
 /** What the agent does about an order that was sent, as long as it is not known whether the shop took it. */
@@ -1269,13 +1271,22 @@ export function createPaymentsModule(
       ctx.registerRpc({
         method: 'payments.windows.list',
         riskClass: 'admin',
-        description: 'List purchase approval windows',
-        inputSchema: z.object({ sessionId: z.string().trim().min(1).optional() }).optional(),
+        description: 'List the purchases, the newest first, and with them every older one that needs something from the user. For older ones, give the nextCursor of the last answer in "through": everything down to that one comes again, and "limit" more',
+        inputSchema: z.object({
+          sessionId: z.string().trim().min(1).optional(),
+          limit: z.number().int().nonnegative().optional(),
+          through: z.string().trim().min(1).optional(),
+        }).optional(),
         handler: async (p) => {
           const sessionId = assertOwnerSession('payments.windows.list', p?.sessionId);
+          const manager = getWindows();
+          const known = p?.through ? manager.countDownTo(p.through, sessionId) : 0;
+          const more = known > 0 ? (p?.limit ?? WINDOWS_PER_PAGE) : (p?.limit || WINDOWS_PER_PAGE);
+          const { items, nextCursor } = manager.pageOfWindows({ sessionId, limit: known + more });
+          const listed = new Set(items.map(({ id }) => id));
           const unconfirmed = getStore().unconfirmedOrders();
           return {
-            windows: getWindows().listWindows(sessionId).map((win) => {
+            windows: [...items, ...manager.windowsForTheUser(sessionId).filter(({ id }) => !listed.has(id))].map((win) => {
               const purchaseId = inFlightSubmitWindows.has(win.id) ? undefined : unconfirmed.get(win.id);
               return {
                 ...asShown(win),
@@ -1283,6 +1294,7 @@ export function createPaymentsModule(
                 ...(purchaseId ? { unconfirmedPurchaseId: purchaseId } : {}),
               };
             }),
+            nextCursor,
           };
         },
       });
@@ -1953,10 +1965,11 @@ export function createPaymentsModule(
         windowId: z.string().trim().min(1).optional(),
         pageId: z.string().trim().min(1).optional(),
         orderPlaced: z.boolean().optional(),
+        cursor: z.string().trim().min(1).optional().describe('For the older purchases of the list: the nextCursor of the last answer'),
       });
       ctx.registerTool?.({
         name: 'payments_window_status',
-        description: 'See where a purchase stands, by its windowId, or list the recent purchases of this session. When an order was sent and its outcome is still open, for example after the user confirmed the payment with their bank, give the pageId of the shop\'s page as well: the page is read, and the purchase is recorded if the order went through. When you have looked in the shop whether it has the order, say so with orderPlaced: true records it as bought, and false needs the pageId of the shop\'s list of orders.',
+        description: 'See where a purchase stands, by its windowId, or list the purchases of this session, the newest first. When an order was sent and its outcome is still open, for example after the user confirmed the payment with their bank, give the pageId of the shop\'s page as well: the page is read, and the purchase is recorded if the order went through. When you have looked in the shop whether it has the order, say so with orderPlaced: true records it as bought, and false needs the pageId of the shop\'s list of orders.',
         riskClass: 'read',
         inputSchema: toolWindowStatusSchema,
         activityLabel: (input) => {
@@ -1981,7 +1994,13 @@ export function createPaymentsModule(
                 data: { window: asShown(getWindows().getWindow(win.id) ?? win), ...(next ? { next } : {}), journal: getWindows().listJournal(win.id) },
               };
             }
-            return { data: { windows: getWindows().listWindows(sid).map(asShown) } };
+            const { items, nextCursor } = getWindows().pageOfWindows({ sessionId: sid, cursor: parsed.cursor, limit: WINDOWS_PER_PAGE });
+            return {
+              data: {
+                windows: items.map(asShown),
+                ...(nextCursor ? { nextCursor, next: 'There are older ones. For them, call this again with that cursor.' } : {}),
+              },
+            };
           }),
       });
 

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { approvalChoices, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { approvalChoices, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { ApprovalAnswerSchema, PURCHASE_TOOL, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
@@ -1569,7 +1569,7 @@ export async function executeHeadlessRun(
     const sendPromise = client.call<{ queued: boolean; messageId: string; turnId?: string }>('turn.send', {
       sessionId,
       content: parsed.prompt!,
-    });
+    }, { idempotencyKey: newIdempotencyKey() });
 
     void sendPromise
       .then((res) => {

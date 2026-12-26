@@ -1505,6 +1505,7 @@ export class ChannelManager implements MessageTaker {
       const holder = target ?? polled;
       if (!isAnswered && holder.quarantineNonOwner) {
         this.delegatedReviews.enqueue({ channelId: holder.id, sender, content: msg.text });
+        this.onChanged?.();
       }
     } else if (!isShared) {
       const takenByPayments = isPrivateOwnerDm && await this.offerReply(msg.text, false);
@@ -1605,9 +1606,9 @@ export class ChannelManager implements MessageTaker {
   }
 
   /** List quarantined delegated Telegram reviews, recording exposure and taint when read by a verified session. */
-  listDelegatedReviews(state?: DelegatedReviewState, sessionId?: string): DelegatedReviewRecord[] {
+  listDelegatedReviews(state?: DelegatedReviewState, sessionId?: string, channelId?: string): DelegatedReviewRecord[] {
     const cleanSessionId = sessionId?.trim() || this.options?.resolveCallerSessionId?.()?.trim() || undefined;
-    const reviews = this.delegatedReviews.list(state);
+    const reviews = this.delegatedReviews.list(state, channelId);
     if (reviews.length > 0 && cleanSessionId && this.isVerifiedSession(cleanSessionId)) {
       for (const r of reviews) {
         const source = `${r.channelId}:${r.sender}`;
@@ -1628,13 +1629,14 @@ export class ChannelManager implements MessageTaker {
     if (decision === 'approved') {
       const pending = this.delegatedReviews.get(id);
       if (!pending || pending.state !== 'pending') {
-        throw new Error(`Delegated review "${id}" not found or already resolved`);
+        throw new Error('This message was already approved or rejected.');
       }
       const profile = this.getRawProfile(pending.channelId);
       if (!profile) throw new Error(`Unknown channel profile: ${pending.channelId}`);
       if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     }
     const review = this.delegatedReviews.resolve(id, decision);
+    this.onChanged?.();
     if (decision === 'approved') {
       const dispatched = this.receiveInbound({
         channelId: review.channelId,
@@ -2356,6 +2358,7 @@ export class ChannelManager implements MessageTaker {
           text,
           errorReason: reason,
         });
+        this.onChanged?.();
       }
       const alert = this.health.recordFailure(profile, reason, peers);
       if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
@@ -2649,11 +2652,11 @@ export class ChannelManager implements MessageTaker {
       throw new Error('ChannelManager has been disposed');
     }
     if (this.dlqReplayInFlight.has(dlqId)) {
-      throw new Error(`Dead-letter item "${dlqId}" replay is already in flight`);
+      throw new Error('This message is being sent right now.');
     }
     const item = this.dlq.get(dlqId);
     if (!item || item.status !== 'queued') {
-      throw new Error(`Dead-letter item "${dlqId}" not found or not queued`);
+      throw new Error('This message was already sent, or it is no longer kept.');
     }
     const profile = this.getRawProfile(item.channelId);
     if (!profile) throw new Error(`Channel "${item.channelId}" no longer exists`);
@@ -2676,6 +2679,7 @@ export class ChannelManager implements MessageTaker {
       throw err;
     } finally {
       this.dlqReplayInFlight.delete(dlqId);
+      if (!this.disposed) this.onChanged?.();
     }
   }
 
@@ -2917,11 +2921,11 @@ export function createChannelsModule(
       ctx.registerRpc({
         method: 'channels.dlq.list',
         riskClass: 'admin',
-        description: 'List dead-lettered failed outbound channel messages',
-        inputSchema: z.object({ status: z.enum(['queued', 'replayed', 'discarded']).optional() }).optional(),
+        description: 'List dead-lettered failed outbound channel messages, of all channels or of one',
+        inputSchema: z.object({ status: z.enum(['queued', 'replayed', 'discarded']).optional(), channelId: z.string().min(1).optional() }).optional(),
         handler: async (p) => {
           assertOwnerSession('channels.dlq.list');
-          return { items: getManager().dlq.list(p?.status) };
+          return { items: getManager().dlq.list(p?.status, p?.channelId) };
         },
       });
       ctx.registerRpc({
@@ -2947,14 +2951,15 @@ export function createChannelsModule(
       ctx.registerRpc({
         method: 'channels.delegated.list',
         riskClass: 'admin',
-        description: 'List quarantined third-party delegated Telegram messages awaiting owner review',
+        description: 'List quarantined third-party delegated Telegram messages awaiting owner review, of all channels or of one',
         inputSchema: z.object({
           state: z.enum(['pending', 'approved', 'denied']).optional(),
+          channelId: z.string().min(1).optional(),
           sessionId: z.string().trim().min(1).optional(),
         }).optional(),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession('channels.delegated.list', p?.sessionId);
-          return { reviews: getManager().listDelegatedReviews(p?.state, cleanSessionId) };
+          return { reviews: getManager().listDelegatedReviews(p?.state, cleanSessionId, p?.channelId) };
         },
       });
       ctx.registerRpc({

@@ -1,18 +1,19 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, ShieldAlert, Smartphone, Trash2, Upload } from 'lucide-react';
 import {
+  deletedKeyNote,
   isSigningIn,
   mcpServerAfterCallsLine,
   mcpServerNeedLabel,
   mcpServerSignInLine,
   splitCommandLine,
   variableChanges,
+  type DeletedKey,
   type McpServerAfterCalls,
   type McpServerSignIn as McpServerSignInState,
   type McpServerVariable,
   type McpVariableDraft,
 } from '@goodvibes/contracts';
-import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient, MessagingChannel } from '@goodvibes/client-runtime';
 import { channelListener, missingSecretsText, relayBase64UrlDecode, relayBase64UrlEncode, typedAccountIds } from '@goodvibes/client-runtime';
@@ -36,8 +37,7 @@ import { McpKeyFields, McpServerKey, McpVariableFields } from './McpServerKey.ts
 import { McpServerSignIn } from './McpServerSignIn.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
 import { PhoneNodeView } from './PhoneNodeView.tsx';
-import { ProgramSwitches } from './ProgramSwitches.tsx';
-import { ProjectTag } from './ProjectTag.tsx';
+import { SchedulesPanel } from './SchedulesPanel.tsx';
 
 const DaemonOpsPanel = lazy(() =>
   import('./DaemonOpsPanel.tsx').then((m) => ({ default: m.DaemonOpsPanel })),
@@ -45,8 +45,6 @@ const DaemonOpsPanel = lazy(() =>
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
 );
-
-const SCHEDULE_SWITCHES = [SCHEDULES_AND_WATCHERS];
 
 export type PlacesTab ='mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
 
@@ -69,14 +67,6 @@ interface ChannelDlqItemView {
   readonly status: string;
   readonly attempts?: number | undefined;
   readonly createdAt: number;
-}
-
-interface ScheduleRunView {
-  readonly id: string;
-  readonly scheduleId: string;
-  readonly ranAt: number;
-  readonly status: string;
-  readonly note?: string | undefined;
 }
 
 interface TelegramQuarantineReviewView {
@@ -317,13 +307,6 @@ export function PlacesView(props: {
   const [secKey, setSecKey] = useState('');
   const [secVal, setSecVal] = useState('');
 
-  const [schedules, setSchedules] = useState<Array<ListedSchedule & { id: string; name: string; projectId?: string; prompt: string; enabled: boolean }>>([]);
-  const [defaultTimeZone, setDefaultTimeZone] = useState('');
-  const [scheduleRuns, setScheduleRuns] = useState<ScheduleRunView[]>([]);
-  const [schName, setSchName] = useState('');
-  const [schCron, setSchCron] = useState('0 9 * * *');
-  const [schPrompt, setSchPrompt] = useState('');
-
   const [channels, setChannels] = useState<MessagingChannel[]>([]);
   const channelsRef = useRef(channels);
   channelsRef.current = channels;
@@ -552,8 +535,6 @@ export function PlacesView(props: {
       setSecretKeys([]);
       setSecKey('');
       setSecVal('');
-      setSchedules([]);
-      setScheduleRuns([]);
       setChannels([]);
       setChannelDlq([]);
       setTelegramReviews([]);
@@ -619,15 +600,6 @@ export function PlacesView(props: {
         const res = await reqClient.call<{ secrets: typeof secretKeys }>('secrets.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setSecretKeys(res.secrets ?? []);
-      } else if (targetTab === 'schedules') {
-        const [res, runsRes] = await Promise.all([
-          reqClient.call<{ schedules: typeof schedules; defaultTimeZone?: string }>('schedules.list', {}),
-          reqClient.call<{ runs?: ScheduleRunView[] }>('schedules.runs', { limit: 50 }).catch(() => ({ runs: [] })),
-        ]);
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setSchedules(res.schedules ?? []);
-        setDefaultTimeZone(res.defaultTimeZone ?? '');
-        setScheduleRuns(Array.isArray(runsRes?.runs) ? runsRes.runs : []);
       } else if (targetTab === 'channels') {
         const reading = ++channelReadingRef.current.last;
         const [res, dlqRes, reviewsRes] = await Promise.all([
@@ -760,7 +732,6 @@ export function PlacesView(props: {
     } catch (err) {
       if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
       const modMap: Partial<Record<PlacesTab, string>> = {
-        schedules: 'mod-schedules',
         channels: 'mod-channels',
         remote: 'mod-remote-access',
         phone: 'mod-remote-access',
@@ -965,7 +936,7 @@ export function PlacesView(props: {
       ) : Boolean(
         client
         && state.connection === 'connected'
-        && (tab === 'schedules' || tab === 'channels' || tab === 'remote' || tab === 'phone' || tab === 'power')
+        && (tab === 'channels' || tab === 'remote' || tab === 'phone' || tab === 'power')
         && loadedTabKey !== `${clientHostKey}:${tab}`
       ) ? (
         <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
@@ -1301,8 +1272,10 @@ export function PlacesView(props: {
                           if (!reqClient) return;
                           const reqHostGen = hostGenRef.current;
                           try {
-                            await callWithStepUp('secrets.delete', { key: k.key });
-                            if (isCurrentHost(reqClient, reqHostGen)) await loadTab();
+                            const note = deletedKeyNote(k.key, await callWithStepUp<DeletedKey>('secrets.delete', { key: k.key }));
+                            if (!isCurrentHost(reqClient, reqHostGen)) return;
+                            if (note) onNotify(note, 'info');
+                            await loadTab();
                           } catch (err) {
                             if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
                           }
@@ -1318,105 +1291,15 @@ export function PlacesView(props: {
           )}
 
           {tab === 'schedules' && (
-            <div className="gv-dest-stack">
-            <ProgramSwitches
-              title="Schedules and Watchers"
-              switches={SCHEDULE_SWITCHES}
+            <SchedulesPanel
               client={client}
               isConnected={state.connection === 'connected'}
-              onSet={async (key, value) => {
-                await callWithStepUp('settings.set', { key, value });
-                await loadTab();
-              }}
-              onError={notifyRpcErr}
+              projects={state.projects}
+              activeProjectId={activeProjectId}
+              fleet={state.fleet}
+              onNotify={onNotify}
+              onModuleOff={() => setDisabledMod('mod-schedules')}
             />
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Create Cron Schedule{defaultTimeZone && ` (${defaultTimeZone})`}</strong>
-                <input className="gv-input" placeholder="Schedule name" value={schName} onChange={(e) => setSchName(e.target.value)} />
-                <input className="gv-input gv-mono" placeholder="*/30 * * * *" value={schCron} onChange={(e) => setSchCron(e.target.value)} />
-                <textarea className="gv-input" rows={2} placeholder="Prompt to run on schedule..." value={schPrompt} onChange={(e) => setSchPrompt(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!schName.trim() || !schPrompt.trim()}
-                  onClick={async () => {
-                    const reqClient = client;
-                    if (!reqClient) return;
-                    const reqHostGen = hostGenRef.current;
-                    try {
-                      await callWithStepUp('schedules.create', {
-                        name: schName.trim(),
-                        ...(activeProjectId ? { from: { projectId: activeProjectId } } : {}),
-                        cron: schCron.trim(),
-                        prompt: schPrompt.trim(),
-                      });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setSchName('');
-                      setSchPrompt('');
-                      await loadTab();
-                      if (isCurrentHost(reqClient, reqHostGen)) onNotify('Scheduled cron job', 'success');
-                    } catch (err) {
-                      if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                    }
-                  }}
-                >
-                  Create Schedule
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>Active Schedules ({schedules.length})</strong>
-                {schedules.map((s) => (
-                  <div key={s.id} className="gv-row-between">
-                    <div>
-                      <strong>{s.name}</strong> · {scheduleTimeText(s, defaultTimeZone)}
-                      <ProjectTag projects={state.projects} projectId={s.projectId} otherwise="runs in the project used last" />
-                      <div className="gv-muted" style={{ fontSize: 12 }}>{s.prompt}</div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      aria-label={`Toggle schedule ${s.name}`}
-                      checked={s.enabled}
-                      disabled={s.kind === 'at' && s.lastRunAt !== undefined && !s.enabled}
-                      onChange={async (e) => {
-                        const reqClient = client;
-                        if (!reqClient) return;
-                        const reqHostGen = hostGenRef.current;
-                        try {
-                          await callWithStepUp('schedules.toggle', { id: s.id, enabled: e.target.checked });
-                          if (isCurrentHost(reqClient, reqHostGen)) await loadTab();
-                        } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
-                        }
-                      }}
-                    />
-                  </div>
-                ))}
-              </div>
-            </div>
-            <div className="gv-card" data-testid="schedule-runs-panel">
-              <div className="gv-row-between">
-                <strong>Schedule Run History ({scheduleRuns.length})</strong>
-                <button type="button" className="gv-btn" onClick={() => void loadTab('schedules')}>Refresh</button>
-              </div>
-              {scheduleRuns.length === 0 ? (
-                <div className="gv-muted" style={{ fontSize: 12 }}>No schedule runs recorded yet.</div>
-              ) : (
-                scheduleRuns.slice(0, 20).map((run) => {
-                  const schedName = schedules.find((s) => s.id === run.scheduleId)?.name ?? run.scheduleId;
-                  return (
-                    <div key={run.id} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
-                      <div style={{ minWidth: 0 }}>
-                        <strong>{schedName}</strong> · <span className="gv-muted">{new Date(run.ranAt).toLocaleString()}</span>
-                        {run.note && <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{run.note}</div>}
-                      </div>
-                      <span className={`gv-pill ${run.status === 'failed' ? 'gv-pill-warn' : ''}`}>{run.status}</span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-            </div>
           )}
 
           {tab === 'channels' && (() => {

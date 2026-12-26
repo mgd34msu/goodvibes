@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import type { ListPage } from '@goodvibes/contracts';
-import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
+import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -27,6 +27,7 @@ import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
 import { ProgramSwitches } from './ProgramSwitches.tsx';
 import { ProjectTag } from './ProjectTag.tsx';
+import { SchedulesPanel } from './SchedulesPanel.tsx';
 
 export type AutomationSubTab =
   | 'workflows'
@@ -205,12 +206,6 @@ export function AutomationView(props: {
   const [wfSteps, setWfSteps] = useState<WorkflowDraftStep[]>(() => [createDraftStep(1)]);
   const [wfApprovalChoices, setWfApprovalChoices] = useState<Record<string, string>>({});
 
-  // Schedules & Run History
-  const [schedules, setSchedules] = useState<Array<ListedSchedule & { id: string; name: string; prompt: string; enabled: boolean }>>([]);
-  const [defaultTimeZone, setDefaultTimeZone] = useState<string>();
-  const [scheduleRuns, setScheduleRuns] = useState<Array<{ id: string; scheduleId: string; ranAt: number; status: string; note?: string }>>([]);
-  const [scheduleRunFilterId, setScheduleRunFilterId] = useState('');
-
   // Triggers & Action Grants
   const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string; grantId?: string; grantDigest?: string }>>([]);
   const [triggerGrants, setTriggerGrants] = useState<Array<{ id: string; description: string; command: string; args?: readonly string[]; cwd?: string; confirmedBy: string; digest: string; revokedAt?: number }>>([]);
@@ -353,9 +348,6 @@ export function AutomationView(props: {
       setDisabledMod(null);
       setWorkflows([]);
       setRuns([]);
-      setSchedules([]);
-      setScheduleRuns([]);
-      setScheduleRunFilterId('');
       setTriggers([]);
       setTriggerGrants([]);
       setWatchers([]);
@@ -399,18 +391,6 @@ export function AutomationView(props: {
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setWorkflows(w.workflows ?? []);
         setRuns(r.runs ?? []);
-      } else if (targetTab === 'schedules') {
-        const [schRes, runsRes] = await Promise.all([
-          reqClient.call<{ schedules?: typeof schedules; defaultTimeZone?: string }>('schedules.list', {}),
-          reqClient.call<{ runs?: typeof scheduleRuns }>(
-            'schedules.runs',
-            scheduleRunFilterId ? { scheduleId: scheduleRunFilterId, limit: 50 } : { limit: 50 },
-          ).catch(() => ({ runs: [] })),
-        ]);
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setSchedules(schRes.schedules ?? []);
-        setDefaultTimeZone(schRes.defaultTimeZone);
-        setScheduleRuns(runsRes.runs ?? []);
       } else if (targetTab === 'triggers') {
         const [res, grantsRes] = await Promise.all([
           reqClient.call<{ triggers: typeof triggers }>('triggers.list', {}),
@@ -507,7 +487,7 @@ export function AutomationView(props: {
       <div className="gv-row-wrap">
         {([
           ['workflows', 'Workflows', Workflow],
-          ['schedules', 'Schedule Runs', Clock],
+          ['schedules', 'Schedules', Clock],
           ['triggers', 'Triggers', Zap],
           ['watchers', 'Watchers', Eye],
           ['ci', 'CI Watch', Activity],
@@ -533,7 +513,7 @@ export function AutomationView(props: {
         </div>
       ) : (
         <>
-          {(tab === 'schedules' || tab === 'watchers') && (
+          {tab === 'watchers' && (
             <ProgramSwitches
               title="Schedules and Watchers"
               switches={SCHEDULE_SWITCHES}
@@ -950,53 +930,15 @@ export function AutomationView(props: {
           )}
 
           {tab === 'schedules' && (
-            <div className="gv-card" data-testid="automation-schedule-runs-panel">
-              <div className="gv-row-between">
-                <strong>Schedule Run History ({scheduleRuns.length})</strong>
-                <div className="gv-row" style={{ gap: 6 }}>
-                  <select
-                    aria-label="Filter schedule runs by schedule"
-                    className="gv-select"
-                    value={scheduleRunFilterId}
-                    onChange={(e) => {
-                      const nextId = e.target.value;
-                      setScheduleRunFilterId(nextId);
-                      void runGuardedMutation(
-                        (c) => c.call<{ runs?: typeof scheduleRuns }>(
-                          'schedules.runs',
-                          nextId ? { scheduleId: nextId, limit: 50 } : { limit: 50 },
-                        ),
-                        (res) => setScheduleRuns(res.runs ?? []),
-                      );
-                    }}
-                  >
-                    <option value="">All schedules ({schedules.length})</option>
-                    {schedules.map((s) => (
-                      <option key={s.id} value={s.id}>{s.name} ({scheduleTimeText(s, defaultTimeZone)})</option>
-                    ))}
-                  </select>
-                  <button type="button" className="gv-btn" onClick={() => void loadTab('schedules')}>
-                    <RefreshCw size={12} /> Refresh
-                  </button>
-                </div>
-              </div>
-              {scheduleRuns.length === 0 ? (
-                <div className="gv-muted" style={{ fontSize: 12 }}>No schedule runs recorded yet.</div>
-              ) : (
-                scheduleRuns.slice(0, 30).map((run) => {
-                  const schedName = schedules.find((s) => s.id === run.scheduleId)?.name ?? run.scheduleId;
-                  return (
-                    <div key={run.id} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
-                      <div style={{ minWidth: 0 }}>
-                        <strong>{schedName}</strong> · <span className="gv-muted">{new Date(run.ranAt).toLocaleString()}</span>
-                        {run.note && <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{run.note}</div>}
-                      </div>
-                      <span className={`gv-pill ${run.status === 'failed' ? 'gv-pill-warn' : ''}`}>{run.status}</span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
+            <SchedulesPanel
+              client={client}
+              isConnected={state.connection === 'connected'}
+              projects={state.projects}
+              activeProjectId={activeProjectId}
+              fleet={state.fleet}
+              onNotify={onNotify}
+              onModuleOff={() => setDisabledMod(AUTO_MOD.schedules)}
+            />
           )}
 
           {tab === 'triggers' && (

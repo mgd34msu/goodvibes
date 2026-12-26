@@ -25,6 +25,7 @@ import {
   parseOpenAiCodexCallbackInput,
   pollCopilotDeviceAuth,
   pollDeviceCodeOAuth,
+  ProviderHttpError,
   startCopilotDeviceAuth,
   startDeviceCodeOAuth,
   SUBSCRIPTION_PROVIDERS,
@@ -79,6 +80,8 @@ import { projectFolderFor } from './work-project.ts';
 
 const MAX_SUBSCRIPTION_FLOWS = 64;
 const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;
+const SIGN_IN_TOO_LATE = 'The sign-in took too long. Start it again.';
+const SIGN_IN_GONE = 'This sign-in is no longer open. Start it again.';
 
 /** With `false` the answer has what is there now. `plugin.changed` says when a plugin has come up that was still being loaded. */
 const WAIT_FOR_PLUGINS = z.boolean().optional();
@@ -1059,24 +1062,18 @@ export function registerProviderRpcs(
       const redactionCtx = isRestrictedDevicePrincipal(caller)
         ? getPrincipalRedactionContext(caller, buildDefaultExportRedactionContext({ profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }))
         : undefined;
-      const rawPanels = pluginHost.getSurfaces().panels;
-      const panels = await Promise.all(
-        rawPanels.map(async (panel) => {
-          const hasUiHtml = panel.hasUiHtml === true || await pluginHost.detectPanelHasUiHtml(panel.pluginId, panel.id);
-          return {
-            pluginId: panel.pluginId,
-            panelId: panel.id,
-            title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
-            hasActions: panel.hasActions,
-            ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
-            ...(panel.description !== undefined
-              ? { description: redactionCtx ? redactExportText(panel.description, redactionCtx) : panel.description }
-              : {}),
-            ...(hasUiHtml ? { hasUiHtml: true } : {}),
-          };
-        }),
-      );
-      return { panels };
+      return {
+        panels: pluginHost.getSurfaces().panels.map((panel) => ({
+          pluginId: panel.pluginId,
+          panelId: panel.id,
+          title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
+          hasActions: panel.hasActions,
+          ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
+          ...(panel.description !== undefined
+            ? { description: redactionCtx ? redactExportText(panel.description, redactionCtx) : panel.description }
+            : {}),
+        })),
+      };
     },
   });
 
@@ -1546,7 +1543,7 @@ export function registerProviderRpcs(
       if (flow.status === 'pending' && nowMs > flow.expiresAt) {
         flow.status = 'expired';
         flow.completedAt = flow.completedAt ?? nowMs;
-        flow.message = flow.message ?? 'Sign-in flow expired; restart to try again.';
+        flow.message = flow.message ?? SIGN_IN_TOO_LATE;
         cleanupSubscriptionFlow(id);
       }
     }
@@ -1592,7 +1589,7 @@ export function registerProviderRpcs(
       if (rec.status === 'pending') {
         rec.status = 'expired';
         rec.completedAt = Date.now();
-        rec.message = 'Sign-in flow expired; restart to try again.';
+        rec.message = SIGN_IN_TOO_LATE;
       }
       cleanupSubscriptionFlow(flowId);
       pruneSubscriptionFlows();
@@ -1671,7 +1668,7 @@ export function registerProviderRpcs(
               if (rec.status === 'pending' && Date.now() > rec.expiresAt) {
                 rec.status = 'expired';
                 rec.completedAt = Date.now();
-                rec.message = 'Sign-in flow expired; restart to try again.';
+                rec.message = SIGN_IN_TOO_LATE;
                 cleanupSubscriptionFlow(flowId, { graceful: true });
               }
               return new Response(
@@ -1777,6 +1774,7 @@ export function registerProviderRpcs(
         userCode: flow.userCode,
         deviceCode: flow.deviceCode,
         domain: p.domain,
+        askEverySec: flow.intervalSec,
         expiresAt: Date.now() + ttlMs,
       };
       flowEpochs.set(rec, flowEpoch);
@@ -1804,22 +1802,28 @@ export function registerProviderRpcs(
       pruneSubscriptionFlows();
       const rec = activeSubscriptionFlows.get(p.flowId);
       if (!rec) {
-        return { flowId: p.flowId, status: 'expired' as const, message: 'Sign-in flow not found or expired.' };
+        return { flowId: p.flowId, status: 'expired' as const, message: SIGN_IN_GONE };
       }
       if (rec.status === 'pending' && Date.now() > rec.expiresAt) {
         rec.status = 'expired';
         rec.completedAt = Date.now();
-        rec.message = 'Sign-in flow expired.';
+        rec.message = SIGN_IN_TOO_LATE;
         cleanupSubscriptionFlow(p.flowId);
       }
-      if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode && !rec.completing) {
+      if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode && !rec.completing && Date.now() >= (rec.askAgainAt ?? 0)) {
         const expectedEpoch = flowEpochs.get(rec) ?? (providerFlowEpochs.get(rec.provider) ?? 0);
         rec.completing = true;
         try {
-          const polled = await pollCopilotDeviceAuthFn({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err) => ({
-            status: 'error' as const,
-            error: err instanceof Error ? err.message : String(err),
-          }));
+          const polled = await pollCopilotDeviceAuthFn({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err: unknown) => (
+            // GitHub that can't be reached for a moment has not refused anything.
+            err instanceof ProviderHttpError && err.statusCode < 500 && err.statusCode !== 429
+              ? { status: 'error' as const, error: err.message }
+              : { status: 'pending' as const }
+          ));
+          if (polled.status === 'slow_down') {
+            rec.askEverySec = (rec.askEverySec ?? 5) + (polled.extraIntervalSec ?? 5);
+            rec.askAgainAt = Date.now() + rec.askEverySec * 1000;
+          }
           // Re-verify post-await so cancelled, superseded, expired, or post-logout flows NEVER persist tokens.
           if (isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
             if (polled.status === 'authorized') {
@@ -1872,21 +1876,25 @@ export function registerProviderRpcs(
     handler: async (p) => {
       pruneSubscriptionFlows();
       const rec = activeSubscriptionFlows.get(p.flowId);
-      if (!rec) throw new Error('Sign-in flow not found or expired');
+      if (!rec) throw new Error(SIGN_IN_GONE);
+      // The browser may have come back to this computer before the address was pasted.
+      if (rec.status === 'authorized') {
+        return { status: 'authorized' as const, provider: rec.provider, message: rec.message };
+      }
       if (Date.now() > rec.expiresAt) {
         if (rec.status === 'pending') {
           rec.status = 'expired';
           rec.completedAt = Date.now();
-          rec.message = 'Sign-in flow expired; restart to try again.';
+          rec.message = SIGN_IN_TOO_LATE;
           cleanupSubscriptionFlow(p.flowId);
         }
-        throw new Error('Sign-in flow has expired; restart to try again');
+        throw new Error(SIGN_IN_TOO_LATE);
       }
       if (rec.status !== 'pending') {
-        throw new Error(`Sign-in flow "${p.flowId}" is no longer pending (status: ${rec.status})`);
+        throw new Error(rec.message ?? SIGN_IN_GONE);
       }
       if (rec.completing) {
-        throw new Error(`Sign-in flow "${p.flowId}" is already being completed`);
+        return { status: 'pending' as const, provider: rec.provider, message: 'The sign-in is being finished.' };
       }
       const expectedEpoch = flowEpochs.get(rec) ?? (providerFlowEpochs.get(rec.provider) ?? 0);
       rec.completing = true;
@@ -1932,6 +1940,8 @@ export function registerProviderRpcs(
     handler: async (p) => {
       const rec = activeSubscriptionFlows.get(p.flowId);
       if (!rec) return { cancelled: false };
+      // What is signed in already is not undone by this. Signing out is another button.
+      if (rec.status === 'authorized') return { cancelled: false, status: rec.status, message: rec.message };
       rec.status = 'cancelled';
       rec.completedAt = Date.now();
       rec.message = 'Sign-in cancelled.';
@@ -1951,15 +1961,13 @@ export function registerProviderRpcs(
     handler: async (p) => {
       bumpProviderFlowEpoch(p.provider);
       cancelActiveFlowsForProvider(p.provider, 'Cancelled by sign-out.', true);
-      if (p.provider === 'openai-codex') {
-        secrets.delete('OPENAI_CODEX_ACCESS_TOKEN');
-        secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
-        nativeDriver?.providerHealth.clearProvider('openai-codex');
-        return { loggedOut: true, provider: p.provider };
-      }
-      secrets.delete('GITHUB_COPILOT_TOKEN');
-      nativeDriver?.providerHealth.clearProvider('github-copilot');
-      return { loggedOut: true, provider: p.provider };
+      const names = p.provider === 'openai-codex'
+        ? ['OPENAI_CODEX_ACCESS_TOKEN', 'OPENAI_CODEX_REFRESH_TOKEN']
+        : ['GITHUB_COPILOT_TOKEN', 'COPILOT_GITHUB_TOKEN'];
+      for (const name of names) secrets.delete(name);
+      nativeDriver?.providerHealth.clearProvider(p.provider);
+      const inEnvironment = names.find((name) => process.env[name]?.trim());
+      return { loggedOut: inEnvironment === undefined, provider: p.provider, ...(inEnvironment ? { inEnvironment } : {}) };
     },
   });
 

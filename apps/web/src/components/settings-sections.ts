@@ -63,7 +63,7 @@ export const SETTINGS_SEARCH_INDEX: ReadonlyArray<{
   { section: 'harnesses', title: 'Default Harness & Per-Provider CLI Routing', keywords: 'harness driver claude codex opencode muse acp antigravity subscription routing quota usage tool rounds maxToolRounds unlimited' },
   { section: 'providers', title: 'Native Providers & Reasoning Effort', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort' },
   { section: 'providers', title: 'Connections', keywords: 'connection proxy model server local address base url custom provider openai compatible' },
-  { section: 'permissions', title: 'Permission Mode, Decisions System (Jev) & Fallbacks', keywords: 'permission mode jev system one decision model fallback endpoint keyless local never-run rules' },
+  { section: 'permissions', title: 'Permission mode, decision model and its fallbacks', keywords: 'permission mode jev system one decision model fallback endpoint keyless local never-run rules' },
   { section: 'voice', title: 'Voice TTS & STT Settings', keywords: 'voice speech audio tts stt microphone whisper elevenlabs synthesize transcribe language' },
   { section: 'remote', title: 'Remote Pairing & QR Code', keywords: 'remote pair qr code mobile phone device token handoff' },
   { section: 'modules', title: 'Opt-In Platform Modules', keywords: 'module enable disable email calendar browser schedules triggers watchers contracts' },
@@ -118,11 +118,4 @@ export interface DriverUsageEntry {
   /** Without windows, why there are none. */
   readonly summary?: string | undefined;
   readonly windows: ReadonlyArray<{ readonly label: string; readonly usedPct?: number | undefined; readonly resetsAt?: string | undefined }>;
-}
-
-/** A stored fallback entry, with every field it holds (key name, authentication, adapter). */
-export interface DecisionFallbackEntry {
-  readonly [field: string]: unknown;
-  readonly baseUrl: string;
-  readonly model?: string | undefined;
 }

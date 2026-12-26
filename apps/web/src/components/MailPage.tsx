@@ -1,16 +1,19 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, PenLine, Reply } from 'lucide-react';
 import {
   mailSenders,
+  openMail,
   otherSenderNotice,
   replyStart,
   senderOfAccount,
   type GoodVibesClient,
   type MailAccounts,
 } from '@goodvibes/client-runtime';
+import { MAIL_IS_INCOMPLETE } from '@goodvibes/contracts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { forgetUnsentMail, keepUnsentMail, unsentMail, type UnsentMail } from '../lib/unsent-mail.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
+import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
 import { useListPlace } from '../lib/use-list-place.ts';
 import { usePagedList, useStableCallback } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
@@ -41,12 +44,10 @@ interface Mail {
   readonly accountId?: string | undefined;
   readonly receivedAt: number;
   readonly attachments?: readonly MailAttachment[] | undefined;
+  readonly isIncomplete?: boolean | undefined;
 }
 
 const NO_MAILS: readonly Mail[] = [];
-
-/** Out of sight without losing its place, and out of reach of the keyboard. */
-const HIDDEN = { visibility: 'hidden', height: 0, overflow: 'hidden' } as const;
 
 /** What stands in the place of the list. */
 type Opened =
@@ -98,6 +99,7 @@ function OpenedMail({ mail, isLoading, client, onNotify }: {
         From: {mail.fromAddr}{mail.toAddr ? ` · To: ${mail.toAddr}` : ''}
         {mail.replyTo ? ` · Reply to: ${mail.replyTo}` : ''} · {mailTime(mail.receivedAt)}
       </div>
+      {mail.isIncomplete && <div className="gv-muted">{MAIL_IS_INCOMPLETE}</div>}
       {isLoading
         ? <div className="gv-muted">Loading…</div>
         : <MailContent client={client} body={mail.body} attachments={mail.attachments} onNotify={onNotify} />}
@@ -161,16 +163,15 @@ export function MailPage(props: {
   const isRead = readFolder === folder;
   const rows = isRead ? mails.items : NO_MAILS;
   const listRef = useListPlace(`${folder} ${mails.shownQuery}`, rows);
-  const columnRef = useRef<HTMLDivElement | null>(null);
-  const backRef = useRef<HTMLButtonElement | null>(null);
   const newMailRef = useRef<HTMLButtonElement | null>(null);
-  /** What was opened from the list, and how far the page was scrolled then. */
-  const cameFrom = useRef<{ readonly id: string; readonly pageTop: number }>(undefined);
-  const page = (): Element | null | undefined => columnRef.current?.closest('.gv-dest-root');
+  const { columnRef, backRef, comeFrom } = useInPlaceOfList(
+    opened && keptAs(opened),
+    (id) => (id === NEW_MAIL ? newMailRef.current : buttonOfRow(listRef.current, id)),
+  );
 
   const open = (next: Opened): void => {
     reading.current += 1;
-    cameFrom.current = { id: keptAs(next), pageTop: page()?.scrollTop ?? 0 };
+    comeFrom(keptAs(next));
     setOpened(next);
     setAsked(0);
   };
@@ -211,23 +212,6 @@ export function MailPage(props: {
     if (isConnected) void loadSetup();
   }, [client, isConnected]);
 
-  useLayoutEffect(() => {
-    if (opened) {
-      // What opens stands at the top of the column, which may be scrolled away
-      const column = columnRef.current;
-      if (column && column.getBoundingClientRect().top < 0) column.scrollIntoView({ block: 'start' });
-      backRef.current?.focus({ preventScroll: true });
-    } else if (cameFrom.current) {
-      const { id, pageTop } = cameFrom.current;
-      cameFrom.current = undefined;
-      const whole = page();
-      if (whole) whole.scrollTop = pageTop;
-      const rows = [...listRef.current?.children ?? []] as HTMLElement[];
-      const button = id === NEW_MAIL ? newMailRef.current : rows.find((one) => one.dataset['row'] === id)?.querySelector('button');
-      button?.focus({ preventScroll: true });
-    }
-  }, [opened !== undefined]);
-
   const senders = mailSenders(setup.accounts);
   const answering = opened?.kind === 'mail' && opened.mail.folder !== 'drafts' ? opened.mail : undefined;
   const usualSender = (answering && senderOfAccount(senders, answering.accountId)) ?? senders[0];
@@ -236,16 +220,18 @@ export function MailPage(props: {
     setWritten(mail);
     setAsked((n) => n + 1);
   };
-  const openMail = async (mail: Mail): Promise<void> => {
+  const showMail = async (mail: Mail): Promise<void> => {
     open({ kind: 'mail', mail, isLoading: true });
     setWritten(unsentMail(hostId, mail.id));
     const gen = reading.current;
-    const isRead = await run((c) => c.call<Mail>('email.read', { id: mail.id }), (whole) => {
+    let isHere = false;
+    await run((c) => openMail<Mail>(c, mail.id, (whole) => {
+      isHere = true;
       if (gen === reading.current) setOpened({ kind: 'mail', mail: whole, isLoading: false });
-    });
-    if (!isRead && gen === reading.current) back();
+    }));
+    if (!isHere && gen === reading.current) back();
   };
-  const openListed = useStableCallback((mail: Mail) => void openMail(mail));
+  const openListed = useStableCallback((mail: Mail) => void showMail(mail));
   const newMail = (): void => {
     open({ kind: 'new' });
     write(unsentMail(hostId, NEW_MAIL) ?? { to: '', subject: '', body: '' });

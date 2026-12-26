@@ -28,7 +28,59 @@ export interface PurchaseAction {
   readonly isDanger?: boolean | undefined;
 }
 
-const LISTED = 10;
+/** So many are read at first, and with every "Show older". */
+const FIRST = 10;
+const OLDER = 50;
+
+interface PurchasePage {
+  /** The newest first; the ones that need something from the user are in it however old they are. */
+  readonly windows: readonly Purchase[];
+  /** The purchase the older ones come after. */
+  readonly nextCursor?: string | undefined;
+}
+
+/** The purchases as far back as the user has looked. What was shown stays when they can't be read. */
+export class PurchaseList {
+  /** Missing until they were read once. */
+  purchases: readonly Purchase[] | undefined;
+  hasOlder = false;
+  /** Why they could not be read the last time. */
+  problem: string | undefined;
+  private through: string | undefined;
+  private missing = FIRST;
+  private reading = 0;
+
+  constructor(
+    private readonly ask: (params: Record<string, unknown>) => Promise<PurchasePage>,
+    private readonly onChange: () => void,
+  ) {}
+
+  /** Reads again what is shown, and what has come since. */
+  async read(): Promise<void> {
+    const reading = ++this.reading;
+    let page: PurchasePage;
+    try {
+      page = await this.ask({ limit: this.missing, ...(this.through ? { through: this.through } : {}) });
+    } catch (err) {
+      if (reading !== this.reading) return;
+      this.problem = err instanceof Error ? err.message : String(err);
+      this.onChange();
+      return;
+    }
+    if (reading !== this.reading) return;
+    this.purchases = page.windows;
+    this.hasOlder = page.nextCursor !== undefined;
+    this.through = page.nextCursor ?? page.windows.at(-1)?.id;
+    this.missing = this.through ? 0 : FIRST;
+    this.problem = undefined;
+    this.onChange();
+  }
+
+  readOlder(): Promise<void> {
+    this.missing += OLDER;
+    return this.read();
+  }
+}
 
 const STATES: Readonly<Record<string, string>> = {
   pending_approval: 'waits for you',
@@ -48,10 +100,6 @@ const CAN_BE_CANCELLED: ReadonlySet<string> = new Set(['pending_approval', 'awai
 const clockTime = (at: number): string => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
 export const waitsForUser = ({ state }: Pick<Purchase, 'state'>): boolean => state === 'pending_approval';
-
-/** The newest ones, and every other one that needs something from the user. */
-export const listedPurchases = (all: readonly Purchase[]): Purchase[] =>
-  all.filter((purchase, at) => at < LISTED || waitsForUser(purchase) || purchase.unconfirmedPurchaseId !== undefined);
 
 export function purchaseAmount({ totalMinor, currency }: Pick<Purchase, 'totalMinor' | 'currency'>): string {
   const format = new Intl.NumberFormat('en-US', { style: 'currency', currency });

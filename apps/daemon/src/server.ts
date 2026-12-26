@@ -53,7 +53,7 @@ import {
   verifyHomeCustody,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
-import { EncryptedSecretsStore } from '@goodvibes/secrets';
+import { clearBackupLeftovers, EncryptedSecretsStore } from '@goodvibes/secrets';
 import {
   McpToolPinStore,
   RESERVED_BUILTIN_PROVIDER_IDS,
@@ -101,6 +101,7 @@ import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
+import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
 import { FormerKeys } from './former-keys.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
@@ -247,6 +248,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   const cleanupRefs = createEmptyCleanupRefs();
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir);
+    if (!options.checkStartOnly) clearBackupLeftovers(dataDir);
   }
   bootTimer.endPhase('lockMs');
 
@@ -451,7 +453,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       decisionLog,
       live,
       secretValuesProvider,
-      isNeeded: () => cleanupRefs.engine?.hasRunningTurns() ?? false,
+      runningSince: () => cleanupRefs.engine?.runningSince(),
       onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onCalibrationApplied: (records, endpoint) => {
         latestCalibrationRecords = records;
@@ -1796,6 +1798,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions. Each turn waits by itself
       // for the plugins and MCP servers.
       started.resolve();
+      channelReplies.start();
       void engine.startOutboxDrain();
       cutOffWork.continueAfterStart(cutOffTurns);
       for (const s of sink.listSessions()) {
@@ -1836,6 +1839,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         } catch (err) {
           console.warn(`[goodvibes-daemon] The keys that are no longer used are removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
         }
+        try {
+          new DecisionModel(sink, secrets).dropFormerKeys();
+        } catch (err) {
+          console.warn(`[goodvibes-daemon] The former key of the decision model is removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        }
         letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
           if (live.daemonStopped) return;
           console.warn(`[goodvibes-daemon] What is left of removed accounts is cleared after the next start: ${err instanceof Error ? err.message : String(err)}`);
@@ -1866,6 +1874,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       engine,
       activeDriverSessions,
       idleDriverSessions,
+      channelReplies,
       nativeDriver,
       claudeDriver,
       drivers,

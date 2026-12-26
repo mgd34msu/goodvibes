@@ -86,6 +86,8 @@ export interface JobHeartbeatFrame {
   readonly waitingForUser?: true | undefined;
   /** Set while the job is paused on the worker's machine. */
   readonly paused?: true | undefined;
+  /** The `issuedAt` of the last Pause or Resume the worker's machine has followed. */
+  readonly followed?: number | undefined;
   readonly sentAt: number;
 }
 

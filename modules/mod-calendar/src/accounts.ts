@@ -273,7 +273,7 @@ export class CalendarAccountRegistry {
     `);
   }
 
-  registerAccount(input: {
+  registerAccount(given: {
     readonly id?: string | undefined;
     readonly label: string;
     readonly provider: CalendarAccountProvider;
@@ -283,15 +283,25 @@ export class CalendarAccountRegistry {
     readonly tenantId?: string | undefined;
     readonly credentials?: CalendarAccountCredentials | undefined;
   }): CalendarAccountRecord {
+    const trimmedCaldavUrl = given.caldavUrl?.trim();
+    const validatedCaldavUrl = trimmedCaldavUrl
+      ? assertSafeCaldavBaseUrl(trimmedCaldavUrl, { rejectPublicHttpHostname: true })
+      : null;
+    // Connecting a calendar again, with a new password for instance, makes no second account. What is left out stays.
+    const connected = given.id?.trim() ? undefined : this.listAccounts().find((account) => account.provider === given.provider
+      && account.emailOrUser.toLowerCase() === given.emailOrUser.trim().toLowerCase()
+      && (account.caldavUrl ?? null) === validatedCaldavUrl);
+    const input = connected === undefined ? given : {
+      ...given,
+      id: connected.id,
+      tokenEndpoint: given.tokenEndpoint ?? connected.tokenEndpoint,
+      tenantId: given.tenantId ?? connected.tenantId,
+    };
     const id = input.id?.trim() || `cacc_${randomUUID().slice(0, 10)}`;
     if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id)) throw new Error('Invalid calendar account identifier');
     if (input.credentials && !this.secretStore) {
       throw new Error('Encrypted secret store is not configured; refusing to drop calendar account credentials.');
     }
-    const trimmedCaldavUrl = input.caldavUrl?.trim();
-    const validatedCaldavUrl = trimmedCaldavUrl
-      ? assertSafeCaldavBaseUrl(trimmedCaldavUrl, { rejectPublicHttpHostname: true })
-      : null;
     const trimmedTokenEndpoint = input.tokenEndpoint?.trim();
     const validatedTokenEndpoint = trimmedTokenEndpoint
       ? assertSafePublicHttpsUrl(trimmedTokenEndpoint).toString()

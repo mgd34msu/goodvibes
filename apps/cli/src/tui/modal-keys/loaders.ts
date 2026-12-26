@@ -5,11 +5,11 @@ import {
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   unrefTimer,
-  type ListedSchedule,
   type McpServerAfterCalls,
   type McpServerSignIn,
   type McpServerVariable,
   type ProjectRecord,
+  type ScheduleList,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
@@ -238,12 +238,13 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
     // Two names would leave no room for the label.
     right: missingSecretsText({ missingSecrets: channel.missingSecrets?.slice(0, 1) })
       ?? (needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening'),
-    status: missing || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
+    status: missing || channel.missedProblem || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
     channel,
     detailLines: [
       ...(missing ? [`${missing}.`] : []),
+      ...(channel.missedProblem ? [channel.missedProblem] : []),
       ...accountLines,
-      ...(missing || accountLines.length > 0 ? [''] : []),
+      ...(missing || channel.missedProblem || accountLines.length > 0 ? [''] : []),
       projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
       `Kind: ${kind}`,
       `ID: ${id}`,
@@ -345,22 +346,35 @@ async function readResourceInspector(
     case 'knowledge': {
       const list = await readWholeList(async (offset) => {
         const res = await callAutoEnableRpc<{
-          nodes: Array<{ id: string; title: string; revision: number; body?: string }>;
+          nodes: Array<{
+            id: string; title: string; body: string; revision: number; updatedAt: number; writtenBy?: string; sourceUri?: string;
+            // Missing from a service of 4.4.0
+            links?: ReadonlyArray<{ title: string; relation: string; direction: 'outgoing' | 'incoming' }>;
+            aliases?: readonly string[];
+          }>;
           total: number;
-        }>(tui, 'mod-knowledge', 'knowledge.list', { limit: 500, offset });
+        }>(tui, 'mod-knowledge', 'knowledge.list', { limit: 500, offset, withConnections: true });
         return { items: res.nodes, total: res.total };
       }).catch(otherwise([]));
       return {
-        title: 'Knowledge Graph',
-        emptyMessage: 'No knowledge nodes yet. Use /knowledge save <title> :: <body>.',
+        title: 'Knowledge',
+        emptyMessage: 'No entries yet. Use /knowledge save <title> :: <text>.',
         deleteHint: 'delete',
         items: list.map((n) => ({
           id: n.id,
           label: n.title,
           desc: n.id,
-          right: `rev ${n.revision}`,
+          right: `version ${n.revision}`,
           status: 'ok' as const,
-          detailLines: [...(n.body ? [n.body, ''] : []), `Revision: ${n.revision}`, `ID: ${n.id}`, 'Press Ctrl+D to delete this node.'],
+          detailLines: [
+            ...(n.body ? [n.body, ''] : []),
+            ...(n.aliases?.length ? [`Also called ${n.aliases.join(', ')}`] : []),
+            ...(n.links ?? []).map((link) => (link.direction === 'outgoing' ? `${link.relation} → ${link.title}` : `← ${link.relation} ${link.title}`)),
+            `${n.revision > 1 ? `Version ${n.revision}, changed` : 'Saved'} ${new Date(n.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}${n.writtenBy && n.writtenBy !== 'owner' ? ` by ${n.writtenBy}` : ''}`,
+            ...(n.sourceUri ? [`From ${n.sourceUri}`] : []),
+            `ID: ${n.id}`,
+            'Press Ctrl+D to delete this entry.',
+          ],
         })),
       };
     }
@@ -446,17 +460,13 @@ async function readResourceInspector(
       };
     }
     case 'schedules': {
-      const res = await callAutoEnableRpc<{
-        schedules?: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
-        defaultTimeZone?: string;
-        areOn?: boolean;
-      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(otherwise(undefined));
+      const res = await callAutoEnableRpc<Partial<ScheduleList>>(tui, 'mod-schedules', 'schedules.list', {}).catch(otherwise(undefined));
       const list = Array.isArray(res?.schedules) ? res.schedules : [];
       const areOff = res?.areOn === false;
       return {
         title: 'Schedules',
-        emptyMessage: 'No schedules configured.',
-        primaryHint: 'toggle on/off',
+        emptyMessage: 'There are no schedules yet.',
+        primaryHint: 'history and more',
         deleteHint: 'delete',
         items: list.map((s) => {
           const when = scheduleTimeText(s, res?.defaultTimeZone);
@@ -466,14 +476,15 @@ async function readResourceInspector(
             desc: `${when} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
             right: s.enabled ? 'on' : 'off',
             status: s.enabled ? ('ok' as const) : ('off' as const),
+            schedule: s,
             detailLines: [
               `When: ${when}`,
               `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`,
-              `Status: ${s.enabled ? 'enabled' : 'disabled'}`,
+              `Status: ${s.enabled ? 'on' : 'off'}`,
               ...(areOff ? [`${SCHEDULES_AND_WATCHERS.whenOff} You turn them on in Settings.`] : []),
               `ID: ${s.id}`,
               '',
-              'Press Enter to toggle enabled state, or Ctrl+D to delete.',
+              ...s.prompt.split('\n'),
             ],
           };
         }),

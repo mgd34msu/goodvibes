@@ -1196,7 +1196,7 @@ export class MemoryStore {
         controller.abort(opts.signal?.reason ?? new Error('Memory search aborted'));
       };
       opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
-      const timer = setTimeout(() => controller.abort(new Error('Memory rerank timed out')), 8_000);
+      const timer = setTimeout(() => controller.abort(new DOMException('Memory rerank timed out', 'TimeoutError')), 8_000);
       unrefTimer(timer);
       try {
         const reranked = await memorySearchRerankBattery.rerank(
@@ -1420,7 +1420,7 @@ export class MemoryStore {
         controller.abort(opts.signal?.reason ?? new Error('Memory review queue aborted'));
       };
       opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
-      const timer = setTimeout(() => controller.abort(new Error('Memory review priority timed out')), Math.min(8_000, remainingMs));
+      const timer = setTimeout(() => controller.abort(new DOMException('Memory review priority timed out', 'TimeoutError')), Math.min(8_000, remainingMs));
       unrefTimer(timer);
       try {
         const run = await memoryReviewPriorityBattery.run(
@@ -1704,7 +1704,7 @@ export class MemoryStore {
           };
           opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
           const timer = setTimeout(
-            () => controller.abort(new Error('Memory consolidation judgment timed out')),
+            () => controller.abort(new DOMException('Memory consolidation judgment timed out', 'TimeoutError')),
             Math.min(10_000, remainingMs),
           );
           unrefTimer(timer);
@@ -2363,7 +2363,7 @@ export function createMemoryModule(
           const controller = new AbortController();
           const onDisposeAbort = (): void => controller.abort(activeDisposeController.signal.reason ?? new Error('Memory module disposed'));
           activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
-          const timer = setTimeout(() => controller.abort(new Error('Memory curation timed out')), 15_000);
+          const timer = setTimeout(() => controller.abort(new DOMException('Memory curation timed out', 'TimeoutError')), 15_000);
           unrefTimer(timer);
           try {
             const [scoreRun, classRun] = await Promise.all([

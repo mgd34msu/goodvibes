@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { ArrowRightLeft, GitBranch, History, Layers, Link2, MessageSquare, Plus, Trash2, Users } from 'lucide-react';
-import { describeLeftAlone, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { describeLeftAlone, type ClientRuntimeState, type GoodVibesClient, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
@@ -207,11 +207,11 @@ export function SessionOpsPanel(props: SessionOpsPanelProps) {
                 disabled={disabled || !activeSessionId || !checkpointId.trim()}
                 onClick={() => void runRpc(
                   'session.restoreCheckpoint',
-                  () => callWithStepUp<{ leftAlone?: readonly string[] }>('session.restoreCheckpoint', {
+                  () => callWithStepUp<RestoreAnswer>('session.restoreCheckpoint', {
                     sessionId: activeSessionId!,
                     checkpointId: checkpointId.trim(),
                   }),
-                  (res) => ['Restored session checkpoint', describeLeftAlone(res?.leftAlone)].filter(Boolean).join('. '),
+                  (res) => ['Restored session checkpoint', describeLeftAlone(res)].filter(Boolean).join('. '),
                 )}
               >
                 <History size={12} /> Restore Checkpoint

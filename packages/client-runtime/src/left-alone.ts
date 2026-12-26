@@ -1,6 +1,18 @@
-/** Says what a rewind left alone because it is, or belongs to, another repository inside the project. Empty for nothing. */
-export function describeLeftAlone(paths: readonly string[] | undefined): string {
-  if (!paths || paths.length === 0) return '';
-  const more = paths.length > 5 ? ` and ${paths.length - 5} more` : '';
-  return `Left alone, as part of another repository: ${paths.slice(0, 5).join(', ')}${more}`;
+/** What every call that puts files back answers about the files it did not touch although something is known of them. */
+export interface RestoreAnswer {
+  /** Repositories inside the project, and files in them. */
+  readonly leftAlone?: readonly string[] | undefined;
+  /** What the checkpoint does not hold and that can have been there all the same. */
+  readonly notRemoved?: readonly string[] | undefined;
+}
+
+const named = (paths: readonly string[]): string =>
+  `${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ` and ${paths.length - 5} more` : ''}`;
+
+/** Says what a rewind left alone, and why. Empty for nothing. */
+export function describeLeftAlone({ leftAlone = [], notRemoved = [] }: RestoreAnswer = {}): string {
+  return [
+    ...(leftAlone.length > 0 ? [`Left alone, as part of another repository: ${named(leftAlone)}`] : []),
+    ...(notRemoved.length > 0 ? [`Not removed, since the checkpoint can't tell whether they were there: ${named(notRemoved)}`] : []),
+  ].join('. ');
 }

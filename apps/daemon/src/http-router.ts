@@ -5,6 +5,7 @@ import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from '@goodvibes/client-runtime/sandbox
 import { isThisComputer, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { BACKUP_BYTES_HEADER } from '@goodvibes/secrets';
 import type { createUniversalHttpMcpHandler } from '@goodvibes/tools-core';
 import {
   createSessionScopeLookup,
@@ -33,7 +34,7 @@ import {
   type HttpRouterState,
 } from './http/shared.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
-import { refusalText } from './mcp-sign-ins.ts';
+import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 
 /** How long a connection may be silent while nobody works on an answer for it. */
 const IDLE_SECONDS = 10;
@@ -70,8 +71,6 @@ function constantTimeEqualUtf8(a: string, b: string): boolean {
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
 }
-
-const MCP_OAUTH_PENDING_TTL_MS = 10 * 60_000;
 
 function renderMcpOAuthCallbackHtml(input: {
   readonly status: number;
@@ -421,6 +420,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           return flow ? { key: matchedKey, flow } : null;
         };
 
+        endExpiredMcpSignIns(daemon.pendingMcpOAuthFlows);
         const rawError = url.searchParams.get('error')?.trim();
         const rawState = url.searchParams.get('state')?.trim() ?? '';
         if (rawError) {
@@ -452,8 +452,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         }
 
         const matched = findPendingByState(rawState);
-        if (!matched || Date.now() - matched.flow.createdAt > MCP_OAUTH_PENDING_TTL_MS) {
-          if (matched) daemon.pendingMcpOAuthFlows.delete(matched.key);
+        if (!matched) {
           return renderMcpOAuthCallbackHtml({
             status: 400,
             heading: 'Invalid or expired MCP OAuth state',
@@ -661,8 +660,10 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             ...(opts.headers ? { headers: opts.headers } : {}),
           }),
         });
-        // The limit stays with the connection, which may be kept for further requests.
-        if (response) srv.timeout(req, response.headers.get('content-type')?.startsWith('text/event-stream') ? 0 : IDLE_SECONDS);
+        // The limit stays with the connection, which may be kept for further requests. A backup goes as fast as the other
+        // side can write it to its disk.
+        const mayBeSilent = response?.headers.get('content-type')?.startsWith('text/event-stream') || response?.headers.has(BACKUP_BYTES_HEADER);
+        if (response) srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
         return response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),

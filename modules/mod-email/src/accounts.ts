@@ -9,7 +9,8 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { mailApi, outlookAttachments, outlookContent, showsPictures, type AccountRequest, type OutlookPart } from './api-attachments.ts';
-import { fetchGmailMail, gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
+import { connectFormer, isSameMailbox, keepFormer, type Mailbox } from './former-accounts.ts';
+import { fetchGmailMail, GMAIL_PROFILE, gmailFolder, gmailFolderLabels, type GmailMailChange, type GmailRequest } from './gmail.ts';
 import { addressHeader, parseRecipients, replyAddresses, type EmailFolder } from './headers-and-attachments.ts';
 import type { WrittenText } from './mail-content.ts';
 import { cutText, MAIL_FETCH_MS, MailTextError, MAX_TEXT_BYTES, readLongTextJson, type MissingText } from './mail-text.ts';
@@ -54,7 +55,8 @@ export interface EmailAccountCredentials {
 
 export interface GmailDeltaSyncResult {
   readonly messages: ReadonlyArray<{
-    readonly externalId: string;
+    /** The id Gmail or Outlook has the mail under. */
+    readonly remoteId: string;
     readonly threadId?: string | undefined;
     readonly messageId?: string | undefined;
     readonly inReplyTo?: string | undefined;
@@ -102,6 +104,11 @@ function graphPeople(m: GraphInboxMessage): { readonly from: string; readonly to
   const header = (people: readonly GraphPerson[] = []): string => addressHeader(people.map((p) => p.emailAddress ?? {}));
   const replyTo = replyAddresses(header(m.replyTo), m.from?.emailAddress?.address ?? '');
   return { from: header(m.from ? [m.from] : []), to: header(m.toRecipients), ...(replyTo ? { replyTo } : {}) };
+}
+
+/** Whether something of a text is missing that another try can bring. */
+function isIncomplete({ missing }: WrittenText): boolean {
+  return missing !== undefined && missing !== 'too-long';
 }
 
 /** When a mail came in, in milliseconds; 0 when Graph does not say. */
@@ -267,6 +274,31 @@ export function runSingleFlight<T>(
   });
 }
 
+/** `mod_email_former_accounts`: see former-accounts.ts. */
+export const EMAIL_ACCOUNTS_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_email_accounts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    email_address TEXT NOT NULL,
+    imap_host TEXT,
+    imap_port INTEGER,
+    smtp_host TEXT,
+    smtp_port INTEGER,
+    token_endpoint TEXT,
+    tenant_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mod_email_former_accounts (
+    id TEXT PRIMARY KEY,
+    provider TEXT,
+    email_address TEXT,
+    imap_host TEXT,
+    account_id TEXT
+  );
+`;
+
 export class EmailAccountRegistry {
   private readonly inflightRefresh = new Map<string, SingleFlightEntry<string>>();
   private readonly accountGen = new Map<string, number>();
@@ -279,22 +311,7 @@ export class EmailAccountRegistry {
     private readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined,
     private readonly disposeSignal?: AbortSignal | undefined,
   ) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS mod_email_accounts (
-        id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        provider TEXT NOT NULL,
-        email_address TEXT NOT NULL,
-        imap_host TEXT,
-        imap_port INTEGER,
-        smtp_host TEXT,
-        smtp_port INTEGER,
-        token_endpoint TEXT,
-        tenant_id TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-    `);
+    this.db.exec(EMAIL_ACCOUNTS_DDL);
   }
 
   private mapRow(r: {
@@ -318,7 +335,7 @@ export class EmailAccountRegistry {
     };
   }
 
-  registerAccount(input: {
+  registerAccount(given: {
     readonly id?: string | undefined;
     readonly label: string;
     readonly provider: EmailAccountProvider;
@@ -331,6 +348,17 @@ export class EmailAccountRegistry {
     readonly tenantId?: string | undefined;
     readonly credentials?: EmailAccountCredentials | undefined;
   }): EmailAccountRecord {
+    // Connecting a mailbox again, with a new password for instance, makes no second account. What is left out stays.
+    const connected = given.id?.trim() ? undefined : this.accountOf(given);
+    const input = connected === undefined ? given : {
+      ...given,
+      id: connected.id,
+      imapPort: given.imapPort ?? connected.imapPort,
+      smtpHost: given.smtpHost ?? connected.smtpHost,
+      smtpPort: given.smtpPort ?? connected.smtpPort,
+      tokenEndpoint: given.tokenEndpoint ?? connected.tokenEndpoint,
+      tenantId: given.tenantId ?? connected.tenantId,
+    };
     const id = input.id?.trim() || `eacc_${randomUUID().slice(0, 10)}`;
     if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id)) {
       throw new Error('Invalid email account identifier');
@@ -428,6 +456,7 @@ export class EmailAccountRegistry {
       if (retargeted) {
         this.purgeAccountCursors(id);
       }
+      if (!existing) connectFormer(this.db, { id, provider: input.provider, emailAddress, imapHost: validatedImapHost });
 
       // Persist new credentials INSIDE the SQLite savepoint so any secretStore failure rolls back
       // the SQLite host/endpoint/cursor changes and never retargets old credentials to a new host.
@@ -497,7 +526,18 @@ export class EmailAccountRegistry {
     this.evictInflightRefreshes(id);
     this.secretStore?.delete(`email.account.${id}`);
     this.purgeAccountCursors(id);
-    return this.db.query('DELETE FROM mod_email_accounts WHERE id = ?').run(id).changes > 0;
+    const account = this.getAccount(id);
+    if (!account) return false;
+    this.db.transaction(() => {
+      this.db.query('DELETE FROM mod_email_accounts WHERE id = ?').run(id);
+      keepFormer(this.db, account, this.accountOf(account)?.id);
+    })();
+    return true;
+  }
+
+  /** The account a mailbox is connected as. */
+  private accountOf(mailbox: Mailbox): EmailAccountRecord | undefined {
+    return this.listAccounts().find((account) => isSameMailbox(account, mailbox));
   }
 
   private static readonly UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
@@ -1083,7 +1123,7 @@ export class EmailAccountRegistry {
     }
 
     const out: Array<{
-      externalId: string;
+      remoteId: string;
       threadId?: string | undefined;
       messageId?: string | undefined;
       inReplyTo?: string | undefined;
@@ -1134,7 +1174,7 @@ export class EmailAccountRegistry {
       if (!folder) continue;
       const isOwn = folder === 'sent' || folder === 'drafts';
       out.push({
-        externalId: `gmail:${accountId}:${id}`,
+        remoteId: id,
         ...(mail.threadId ? { threadId: mail.threadId } : {}),
         ...(messageId ? { messageId } : {}),
         ...(inReplyTo ? { inReplyTo } : {}),
@@ -1158,7 +1198,7 @@ export class EmailAccountRegistry {
       // watermark via Gmail users/me/profile so history_id is not stuck at NULL across polls.
       if (!startHistoryId && !candidateHistoryId && !truncated && failedFetches === 0) {
         try {
-          const profResp = await request('https://gmail.googleapis.com/gmail/v1/users/me/profile');
+          const profResp = await request(GMAIL_PROFILE);
           if (profResp.ok) {
             const profData = (await readBoundedJsonStrict(profResp, 64 * 1024, 'Gmail profile')) as { historyId?: unknown };
             if (typeof profData.historyId === 'string' && /^\d+$/.test(profData.historyId)) {
@@ -1279,8 +1319,7 @@ export class EmailAccountRegistry {
     const body = await this.readGraphBody({ id: outlookId }, token, signal);
     if (body.retry) throw new Error('Outlook did not send the mail');
     const { text, attachments } = await outlookContent(body, files);
-    const isUnread = body.missing !== undefined && body.missing !== 'too-long';
-    return { ...(text && !isUnread ? { text } : {}), isUnread, attachments, ...(body.item ? { ...graphPeople(body.item), subject: body.item.subject } : {}) };
+    return { ...(text && !isIncomplete(body) ? { text } : {}), isIncomplete: isIncomplete(body), attachments, ...(body.item ? { ...graphPeople(body.item), subject: body.item.subject } : {}) };
   }
 
   /**
@@ -1328,7 +1367,7 @@ export class EmailAccountRegistry {
       const { from, to, replyTo } = graphPeople(m);
       taken.add(m.id);
       results.push({
-        externalId: `msgraph:${accountId}:${m.id}`,
+        remoteId: m.id,
         ...(m.conversationId ? { threadId: m.conversationId } : {}),
         ...(m.internetMessageId ? { messageId: m.internetMessageId } : {}),
         fromAddr: from || 'unknown@outlook.com',
@@ -1338,7 +1377,7 @@ export class EmailAccountRegistry {
         body: text,
         receivedAt: graphReceivedAt(m) || Date.now(),
         received: files ? attachments : 'not known',
-        isIncomplete: body.retry,
+        isIncomplete: isIncomplete(body),
       });
       return true;
     };

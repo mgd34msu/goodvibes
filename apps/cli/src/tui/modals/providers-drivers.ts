@@ -687,7 +687,9 @@ export function buildProvidersModal(input: {
               ? []
               : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : 'configure'] as const]),
             ['ctrl+o', 'models'],
-            ...(focused?.connection || (focused?.program && !focused.program.status.canSignOut) ? [] : [['ctrl+x', 'sign out'] as const]),
+            ...(focused?.connection || (focused?.program && !focused.program.status.canSignOut)
+              ? []
+              : [['ctrl+x', focused && !focused.program && !focused.subscriptionProvider ? 'remove key' : 'sign out'] as const]),
             ...(focused?.program?.status.email ? [['ctrl+e', 'email'] as const] : []),
             ['esc', 'close'],
           ];

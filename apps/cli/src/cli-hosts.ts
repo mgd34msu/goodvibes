@@ -614,6 +614,7 @@ export class CliMultiHostController {
       ...(opts.renewAccess ? { renewAccess: opts.renewAccess } : {}),
       reconnect: true,
       compact: true,
+      showsFiles: false,
     }));
     const normalized = normalizeDaemonWsUrl(options.initialWsUrl);
     const initialWsUrl = normalized?.wsUrl ?? options.initialWsUrl;

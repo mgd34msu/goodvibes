@@ -18,8 +18,6 @@ function isUnresolvedSecretValue(value: string): boolean {
 }
 
 export const NTFY_SELF_TAG = 'goodvibes-outbound';
-export const WHATSAPP_WEBHOOK_MAX_AGE_MS = 5 * 60_000;
-export const WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS = 5 * 60_000;
 const NTFY_RECONNECT_MAX_MS = 60_000;
 
 class NtfyFatalAuthError extends Error {
@@ -36,8 +34,6 @@ export interface WhatsAppInboundMessage {
   readonly phoneNumberId?: string | undefined;
   readonly senderName?: string | undefined;
   readonly text: string;
-  readonly timestampMs: number;
-  readonly timestampValid?: boolean | undefined;
 }
 
 /**
@@ -112,7 +108,7 @@ export function parseWhatsAppWebhookMessages(payload: unknown): WhatsAppInboundM
       }
       for (const mRaw of value.messages) {
         if (!mRaw || typeof mRaw !== 'object' || Array.isArray(mRaw)) continue;
-        const m = mRaw as { id?: unknown; from?: unknown; timestamp?: unknown; type?: unknown; text?: { body?: unknown } | null };
+        const m = mRaw as { id?: unknown; from?: unknown; type?: unknown; text?: { body?: unknown } | null };
         if (
           m.type !== 'text'
           || typeof m.id !== 'string' || !m.id
@@ -121,20 +117,12 @@ export function parseWhatsAppWebhookMessages(payload: unknown): WhatsAppInboundM
           || typeof m.text.body !== 'string' || !m.text.body
         ) continue;
         const name = contactMap.get(m.from);
-        // Fail closed when timestamp is omitted or malformed: replay protection requires an explicit valid timestamp.
-        const parsedSec = typeof m.timestamp === 'string' && /^\d{1,12}$/.test(m.timestamp.trim())
-          ? Number.parseInt(m.timestamp.trim(), 10)
-          : Number.NaN;
-        const validExplicitTimestamp = Number.isFinite(parsedSec) && parsedSec > 0;
-        const timestampMs = validExplicitTimestamp ? parsedSec * 1000 : Number.NaN;
         out.push({
           id: m.id,
           from: m.from,
           ...(phoneNumberId ? { phoneNumberId } : {}),
           ...(name ? { senderName: name } : {}),
           text: m.text.body,
-          timestampMs,
-          timestampValid: validExplicitTimestamp,
         });
       }
     }

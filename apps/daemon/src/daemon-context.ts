@@ -201,6 +201,9 @@ export interface ActiveSubscriptionFlow {
   readonly codeVerifier?: string | undefined;
   readonly deviceCode?: string | undefined;
   readonly domain?: string | undefined;
+  /** How long the provider wants to be left alone between two questions. */
+  askEverySec?: number | undefined;
+  askAgainAt?: number | undefined;
   callbackServers?: Array<{ stop: (closeActive?: boolean) => void }> | undefined;
   callbackStopTimer?: ReturnType<typeof setTimeout> | undefined;
   timeoutTimer?: ReturnType<typeof setTimeout> | undefined;

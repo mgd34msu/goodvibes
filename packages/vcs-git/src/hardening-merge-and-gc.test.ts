@@ -161,9 +161,9 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       writeFileSync(cfgPath, '[filter "bad=name"]\n\tsmudge = pwn\n', 'utf8');
       expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
 
-      // Fail closed on oversized .git/config (> 512 KiB)
-      writeFileSync(cfgPath, `[core]\n\t# ${'x'.repeat(600 * 1024)}\n`, 'utf8');
-      expect(() => buildHardenedGitArgs(dir, ['status'])).toThrow(GitHardeningError);
+      // A large .git/config is read to its end
+      writeFileSync(cfgPath, `[core]\n\t# ${'x'.repeat(600 * 1024)}\n[filter "last"]\n\tsmudge = pwn\n`, 'utf8');
+      expect(buildHardenedGitArgs(dir, ['status'])).toContain('filter.last.smudge=');
 
       // Fail closed on symlinked .git/config
       const externalCfg = join(dir, 'external.cfg');
@@ -813,7 +813,7 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
       const supCfgPath = join(sup, '.git', 'config');
       writeFileSync(
         supCfgPath,
-        `${readFileSync(supCfgPath, 'utf8')}\n[diff]\n\tsubmodule = diff\n`,
+        `${readFileSync(supCfgPath, 'utf8')}\n[diff]\n\tsubmodule = diff\n[submodule "vendor/sub"]\n\tignore = none\n`,
         'utf8',
       );
       const subModCfgPath = join(sup, '.git', 'modules', 'vendor', 'sub', 'config');

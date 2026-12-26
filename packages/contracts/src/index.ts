@@ -39,6 +39,7 @@ import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './command-line.ts';
 export * from './connections.ts';
+export * from './decision-model.ts';
 export * from './key-hold.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
@@ -61,6 +62,7 @@ export * from './own-turn.ts';
 export * from './search-text.ts';
 export * from './speech-language.ts';
 export * from './spoken-text.ts';
+export * from './stored-keys.ts';
 export * from './text-piece.ts';
 export * from './character-sets.ts';
 export * from './file-text.ts';

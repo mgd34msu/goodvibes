@@ -35,6 +35,12 @@ export function createPurchaseHost(deps: {
     sink.listApprovals(true).filter((card) => card.toolName === PURCHASE_TOOL && card.callId === windowId);
   const asked = (): Readonly<Record<string, string>> =>
     z.record(z.string(), z.string()).safeParse(sink.getSetting<unknown>(ASKED_IN_CHAT, {})).data ?? {};
+  /** Writes to the chat the purchase was asked for in, or else to the user's others. False when there is none. */
+  const tellOwner = (sessionId: string, text: string): boolean => {
+    const chats = live.channelManager?.ownerChats(deps.channelReplies.channelOf(sessionId)) ?? [];
+    for (const channelId of chats) deps.channelReplies.tell(channelId, text);
+    return chats.length > 0;
+  };
   /**
    * The question goes to the chat the purchase was asked for in, or else to every chat it can be answered in. One that is
    * put once more, as after a restart, goes there only if something about it has changed.
@@ -45,7 +51,7 @@ export function createPurchaseHost(deps: {
     const { [windowId]: before, ...others } = asked();
     if (before === question) return;
     const text = `${before === undefined ? '' : 'Still open: '}${question} ${isClear ? 'Answer "confirm" or "decline".' : 'Several purchases are waiting, so answer in the app.'}`;
-    if (!live.channelManager?.tellOwner(text, deps.channelReplies.channelOf(sessionId))) return;
+    if (!tellOwner(sessionId, text)) return;
     sink.setSetting(ASKED_IN_CHAT, Object.fromEntries([...Object.entries(others), [windowId, question]].slice(-MAX_ASKED)));
   };
   return {
@@ -132,7 +138,7 @@ export function createPurchaseHost(deps: {
             engine.addLateReply(readIn, randomUUID(), forUser);
           } else {
             engine.addNote({ sessionId: readIn, id: `order_${windowId}`, text: forUser, tone: 'plain' });
-            if (askedInChats[windowId] !== undefined) live.channelManager?.tellOwner(forUser, deps.channelReplies.channelOf(sessionId));
+            if (askedInChats[windowId] !== undefined) tellOwner(sessionId, forUser);
           }
         });
       }

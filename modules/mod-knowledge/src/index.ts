@@ -11,6 +11,7 @@ import {
 } from '@goodvibes/contracts';
 import { rowsWithWord, runSchemaMigrations, searchedWords, type IndexedTexts } from '@goodvibes/kernel';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
+import { connectionsOf, type KnowledgeConnections } from './connections.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
@@ -1353,12 +1354,12 @@ export class KnowledgeGraphStore {
     return { id, fromId, toId, relation: rel, createdAt };
   }
 
+  /** The first nodes that `listNodes` finds with the links between them, and how many it finds in all. */
   getGraph(opts?: {
     readonly space?: string | undefined;
     readonly query?: string | undefined;
     readonly limit?: number | undefined;
     readonly excludeBrowserHistory?: boolean | undefined;
-    readonly excludeUntrusted?: boolean | undefined;
   }): {
     readonly nodes: readonly KnowledgeNode[];
     readonly edges: readonly KnowledgeEdge[];
@@ -1366,11 +1367,7 @@ export class KnowledgeGraphStore {
     readonly totalEdgeCount: number;
   } {
     const limit = clampKnowledgeInt(opts?.limit, 80, 1, 200);
-    const filter = {
-      excludeBrowserHistory: opts?.excludeBrowserHistory,
-      excludeUntrusted: opts?.excludeUntrusted,
-    };
-    const nodes = this.search(opts?.query ?? '', opts?.space, limit, filter);
+    const { nodes, total: totalNodeCount } = this.listNodes({ ...opts, limit });
     let edges: KnowledgeEdge[] = [];
     if (nodes.length > 0) {
       const nodeIdList = nodes.map((n) => n.id);
@@ -1389,12 +1386,8 @@ export class KnowledgeGraphStore {
         createdAt: e.created_at,
       }));
     }
-    if (opts?.excludeBrowserHistory || opts?.excludeUntrusted) {
-      const { clauses: nClauses, params: nParams } = buildNodeFilterWhere('', filter);
-      const nWhere = nClauses.length > 0 ? `WHERE ${nClauses.join(' AND ')}` : '';
-      const totalNodeCount = this.db.query<{ c: number }, string[]>(
-        `SELECT COUNT(*) AS c FROM mod_knowledge_nodes ${nWhere}`,
-      ).get(...nParams)?.c ?? nodes.length;
+    if (opts?.excludeBrowserHistory) {
+      const filter = { excludeBrowserHistory: true };
       const { clauses: fClauses, params: fParams } = buildNodeFilterWhere('nf', filter);
       const { clauses: tClauses, params: tParams } = buildNodeFilterWhere('nt', filter);
       const eWhere = [...fClauses, ...tClauses].join(' AND ');
@@ -1406,7 +1399,6 @@ export class KnowledgeGraphStore {
       ).get(...fParams, ...tParams)?.c ?? edges.length;
       return { nodes, edges, totalNodeCount, totalEdgeCount };
     }
-    const totalNodeCount = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_knowledge_nodes').get()?.c ?? nodes.length;
     const totalEdgeCount = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_knowledge_edges').get()?.c ?? edges.length;
     return { nodes, edges, totalNodeCount, totalEdgeCount };
   }
@@ -1455,7 +1447,7 @@ export class KnowledgeGraphStore {
       const isUntrusted = isUntrustedKnowledgeSpace(node.space) || Boolean(nonOwnerWriter);
       const trustTier: 'owner' | 'external-agent' = isUntrusted ? 'external-agent' : 'owner';
       const writtenBy = node.writtenBy ?? (isUntrusted ? `knowledge:${node.space}` : undefined);
-      const snippet = node.body.slice(0, 1200);
+      const snippet = node.body.length > 1200 ? `${node.body.slice(0, 1199).trimEnd()}…` : node.body;
       const est = Math.max(1, Math.ceil((node.title.length + snippet.length) / 4));
       if (usedTokens + est > budget) {
         droppedCount += 1;
@@ -1530,6 +1522,13 @@ export class KnowledgeGraphStore {
       node: rowToKnowledgeNode(r),
       edges,
     };
+  }
+
+  /** The same entries, each with what it is linked to and its other names. */
+  withConnections<T extends { readonly id: string }>(nodes: readonly T[], filter?: NodeSqlFilterOpts): Array<T & KnowledgeConnections> {
+    const { clauses } = buildNodeFilterWhere('other', { excludeBrowserHistory: filter?.excludeBrowserHistory });
+    const connections = connectionsOf(this.db, nodes.map((node) => node.id), clauses.join(' AND ') || undefined);
+    return nodes.map((node) => ({ ...node, ...connections.get(node.id)! }));
   }
 
   private searchWithScores(
@@ -1644,7 +1643,10 @@ export class KnowledgeGraphStore {
       rowIds = [...byTitle, ...byText].slice(offset, offset + limit);
     }
     if (rowIds.length === 0) return { nodes: [], total };
-    const body = opts.bodyChars === undefined ? 'body' : `substr(body, 1, ${clampKnowledgeInt(opts.bodyChars, 0, 0, MAX_KNOWLEDGE_BODY_CHARS)}) AS body`;
+    const chars = opts.bodyChars === undefined ? undefined : clampKnowledgeInt(opts.bodyChars, 0, 0, MAX_KNOWLEDGE_BODY_CHARS);
+    const body = !chars
+      ? chars === undefined ? 'body' : `'' AS body`
+      : `CASE WHEN length(body) > ${chars} THEN rtrim(substr(body, 1, ${chars})) || '…' ELSE body END AS body`;
     const rows = this.db.query<RawKnowledgeNodeRow & { readonly r: number }, [string]>(
       `SELECT rowid AS r, id, space, slug, title, ${body}, source_uri, written_by, revision, updated_at
        FROM mod_knowledge_nodes WHERE rowid IN (SELECT value FROM json_each(?))`,
@@ -1938,18 +1940,18 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.getNode',
         riskClass: 'read',
-        description: 'Read a knowledge node and its graph edges',
+        description: 'Read a knowledge node with its graph edges, the nodes it is linked to and its aliases',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
+          const activeStore = assertActive();
           const excludeBrowserHistory = isDeviceCaller();
-          const result = assertActive().getNode(
-            p.id,
-            excludeBrowserHistory ? { excludeBrowserHistory: true } : undefined,
-          ) ?? null;
-          if (result && excludeBrowserHistory && isBrowserHistorySpace(result.node.space)) {
+          const result = activeStore.getNode(p.id, excludeBrowserHistory ? { excludeBrowserHistory: true } : undefined);
+          if (!result) return null;
+          if (excludeBrowserHistory && isBrowserHistorySpace(result.node.space)) {
             throw new Error('Refused knowledge.getNode: paired device cannot access owner-private browser-history knowledge space.');
           }
-          return result;
+          const { links, aliases } = activeStore.withConnections([result.node], { excludeBrowserHistory })[0]!;
+          return { ...result, links, aliases };
         },
       });
       ctx.registerRpc({
@@ -1988,17 +1990,21 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.list',
         riskClass: 'read',
-        description: 'List knowledge nodes page by page, or those that hold every word of a query, with the total count',
+        description: 'List knowledge nodes page by page, or those that hold every word of a query, with the total count; withConnections adds the nodes each is linked to and its aliases',
         inputSchema: z.object({
           query: z.string().max(MAX_KNOWLEDGE_SEARCH_QUERY_CHARS).optional(),
           space: z.string().max(MAX_KNOWLEDGE_SPACE_CHARS).optional(),
           limit: z.number().int().positive().max(MAX_KNOWLEDGE_LIST_ROWS).optional(),
           offset: z.number().int().nonnegative().optional(),
           bodyChars: z.number().int().nonnegative().max(MAX_KNOWLEDGE_BODY_CHARS).optional(),
+          withConnections: z.boolean().optional(),
         }).optional(),
         handler: async (p) => {
           assertNotDeviceBrowserHistorySpace('knowledge.list', p?.space);
-          return assertActive().listNodes({ ...p, excludeBrowserHistory: isDeviceCaller() });
+          const activeStore = assertActive();
+          const excludeBrowserHistory = isDeviceCaller();
+          const { nodes, total } = activeStore.listNodes({ ...p, excludeBrowserHistory });
+          return { nodes: p?.withConnections ? activeStore.withConnections(nodes, { excludeBrowserHistory }) : nodes, total };
         },
       });
       ctx.registerRpc({

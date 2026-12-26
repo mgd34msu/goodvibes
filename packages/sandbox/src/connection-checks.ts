@@ -18,7 +18,8 @@ const IPPROTO_TCP = 6;
 const AF_INET = 2;
 const AF_INET6 = process.platform === 'darwin' ? 30 : 10;
 
-const LIBRARIES = process.platform === 'darwin'
+/** Under these names the C library of the system is looked for. */
+export const LIBRARIES = process.platform === 'darwin'
   ? ['/usr/lib/libSystem.B.dylib']
   : ['libc.so.6', 'libc.musl-x86_64.so.1', 'libc.musl-aarch64.so.1'];
 

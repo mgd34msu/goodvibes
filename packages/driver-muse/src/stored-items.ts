@@ -15,13 +15,17 @@ export const time = (value: unknown): number | undefined => {
   return Number.isFinite(at) && at > 0 ? at : undefined;
 };
 
+/** What Muse writes itself when a message has files and no words. */
+const ONLY_LABELS = /^(?:\[(?:Image|Document) #\d+\]\s*)+$/;
+
 export async function putItem(said: StoredMessages, item: Json, planId: string, filesOf: FilesOf): Promise<void> {
   const { kind, status } = item;
   if (item['retracted'] === true) return;
   const at = time(item['recordedAt']);
   if (kind === 'userMessage') {
+    const files = await filesOf(item);
     const sent = words(item['displayText'], item['text'], textIn(item['content'])) ?? '';
-    said.user(sent, at, await filesOf(item), words(item['commandId'], item['itemId']));
+    said.user(files.length > 0 && ONLY_LABELS.test(sent) ? '' : sent, at, files, words(item['commandId'], item['itemId']));
   } else if (kind === 'agentMessage' || kind === 'message') {
     said.text(words(item['text'], textIn(item['content'])) ?? '', at);
   } else if (kind === 'reasoning' || kind === 'thinking') {

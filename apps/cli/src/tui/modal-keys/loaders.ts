@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelListener, contractRounds, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   parseDiffLines,
   SCHEDULES_AND_WATCHERS,
@@ -206,7 +206,7 @@ export function channelAccountLines(channel: MessagingChannel): string[] {
     ...(code
       ? [
           `Send this code once in the channel from your own account: ${code}`,
-          ...(listener && !channel.listenerActive
+          ...(listener && !channel.listenerActive && !channel.missingSecrets?.length
             ? [`Start listening first, so that it can arrive${channel.kind === 'slack' ? ', unless Slack sends messages here by webhook' : ''}.`]
             : []),
           'GoodVibes then remembers that account as yours. The code works once, and the agent does not see it.',
@@ -230,16 +230,20 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
   const code = waitingCode(channel);
   const project = channelProjectText(channel, projects);
   const accountLines = channelAccountLines(channel);
+  const missing = missingSecretsText(channel);
   return {
     id,
     label: label || id,
     desc: [kind, ...(code ? [`send ${code}`] : []), project].join(' · '),
-    right: needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening',
-    status: needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
+    // Two names would leave no room for the label.
+    right: missingSecretsText({ missingSecrets: channel.missingSecrets?.slice(0, 1) })
+      ?? (needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening'),
+    status: missing || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
     channel,
     detailLines: [
+      ...(missing ? [`${missing}.`] : []),
       ...accountLines,
-      ...(accountLines.length > 0 ? [''] : []),
+      ...(missing || accountLines.length > 0 ? [''] : []),
       projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
       `Kind: ${kind}`,
       `ID: ${id}`,

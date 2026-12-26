@@ -1,5 +1,5 @@
 /** A messaging channel as pages of the terminal app, opened from the list of channels: its project, the accounts that can write there, and a message to send. */
-import { changeChannel, channelListener, sendToChannel, typedAccountIds, type MessagingChannel } from '@goodvibes/client-runtime';
+import { changeChannel, channelListener, missingSecretsText, sendToChannel, typedAccountIds, type MessagingChannel } from '@goodvibes/client-runtime';
 import { showItems, type InspectorModal } from './modal-keys/inspector-items.ts';
 import {
   channelAccountLines,
@@ -146,9 +146,11 @@ function channelView(channel: MessagingChannel, tui: TuiSessionState): View {
   const listener = enabled ? channelListener(channel) : undefined;
   const isListening = listenerActive === true;
   const isWarning = needsAccount(channel);
+  const missing = missingSecretsText(channel);
   return {
     title: label,
     lines: [
+      ...(missing ? [{ text: `${missing}.`, isWarning: true }] : []),
       ...channelAccountLines(channel).map((text, idx, all) => ({ text, isWarning: isWarning && idx === all.length - 1 })),
       ...(enabled ? [] : [{ text: 'It is turned off.', isWarning: true }]),
       { text: `${kind} · ${target}` },

@@ -64,7 +64,7 @@ A message you send from a chat channel runs at your level, as if you typed it in
 - **Telegram**: The private chat you set up can write. In a group, only the sender IDs on the list can. With the review on, messages from other senders wait in **Places** → **Channels** until you approve or deny them. One you approve is treated as text from outside, and its session is held to reading.
 - **ntfy, Home Assistant, and WhatsApp with your own number**: What arrives is you. There is nothing more to set up. With Home Assistant, that goes for typing and speaking. What you write on ntfy while GoodVibes is off is answered when it starts again, as long as the ntfy server still has it (12 hours on ntfy.sh).
 
-A Slack, Discord, or Telegram channel listens as soon as you add it or turn it on, if its tokens are saved. An ntfy channel listens once you press **Start**. A channel you stopped stays stopped until you start it again.
+A Slack, Discord, or Telegram channel listens as soon as it is on and its tokens are saved, in whichever order you do that. While a token is missing, the channel says which one. When you replace a token, the channel goes on with the new one, and when you delete it, the channel stops listening. An ntfy channel listens once you press **Start**. A channel you stopped stays stopped until you start it again.
 
 A channel works in the project you choose for it, and with **Auto** in the one you used last. You can change it any time. When there is no project for a message, GoodVibes says so in the chat, and what to do.
 

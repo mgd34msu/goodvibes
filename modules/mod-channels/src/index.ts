@@ -49,6 +49,8 @@ export interface ChannelProfile {
   readonly enabled: boolean;
   readonly projectId?: string | undefined;
   readonly listenerActive?: boolean | undefined;
+  /** The names of the secrets it can't listen or answer without and that are not saved; only in the list of channels. */
+  readonly missingSecrets?: readonly string[] | undefined;
   readonly allowedSenderIds?: readonly string[] | undefined;
   readonly quarantineNonOwner?: boolean | undefined;
   /** Several accounts can write here, so only the ones in `allowedSenderIds` reach GoodVibes. */
@@ -113,6 +115,12 @@ const UpdateSchema = z.object({ update_id: z.number() });
 const LISTENER_RETRY_MS = 3_000;
 const LISTENER_RETRY_MAX_MS = 60_000;
 const LISTENER_TOKENS = { telegram: 'TELEGRAM_BOT_TOKEN', slack: 'SLACK_APP_TOKEN', discord: 'DISCORD_BOT_TOKEN' } as const;
+/** Which kind of channel listens with a secret. */
+const LISTENS_WITH: Readonly<Record<string, ChannelKind>> = {
+  TELEGRAM_BOT_TOKEN: 'telegram', SLACK_APP_TOKEN: 'slack', DISCORD_BOT_TOKEN: 'discord', NTFY_ACCESS_TOKEN: 'ntfy', NTFY_SERVER_URL: 'ntfy',
+};
+/** What else says whether a channel has the secrets it needs. */
+const OTHER_CHANNEL_SECRETS = new Set(['SLACK_BOT_TOKEN', 'SLACK_SIGNING_SECRET', 'slack.signingSecret']);
 const SLACK_ALLOWED_EVENT_TYPES = new Set(['message', 'app_mention']);
 const SLACK_ALLOWED_SUBTYPES = new Set(['file_share', 'thread_broadcast']);
 
@@ -752,6 +760,29 @@ export class ChannelManager implements MessageTaker {
     };
   }
 
+  /** The secrets a channel can't listen or answer without, as far as they are not saved. */
+  private missingSecrets(kind: string, target: string): string[] {
+    if (/^https?:\/\//i.test(target)) return [];
+    const has = (key: string): boolean => {
+      try {
+        return this.lookupSecret(key) !== undefined;
+      } catch {
+        // It is saved and can't be read now.
+        return true;
+      }
+    };
+    switch (kind) {
+      case 'telegram': return has('TELEGRAM_BOT_TOKEN') ? [] : ['TELEGRAM_BOT_TOKEN'];
+      case 'discord': return has('DISCORD_BOT_TOKEN') ? [] : ['DISCORD_BOT_TOKEN'];
+      case 'slack': return [
+        // With the signing secret Slack can send the messages here by itself.
+        ...(has('SLACK_APP_TOKEN') || has('SLACK_SIGNING_SECRET') || has('slack.signingSecret') ? [] : ['SLACK_APP_TOKEN']),
+        ...(has('SLACK_BOT_TOKEN') ? [] : ['SLACK_BOT_TOKEN']),
+      ];
+      default: return [];
+    }
+  }
+
   private getRawProfile(id: string): ChannelProfile | undefined {
     const r = this.readProfileRow(id);
     if (!r) return undefined;
@@ -788,7 +819,10 @@ export class ChannelManager implements MessageTaker {
     return this.db
       .query<ProfileRow, []>(`SELECT ${PROFILE_COLUMNS} FROM mod_channel_profiles ORDER BY created_at DESC`)
       .all()
-      .map((r) => this.toProfile(r, maskChannelTarget(r.target)));
+      .map((r) => {
+        const missingSecrets = r.enabled === 1 ? this.missingSecrets(r.kind, r.target) : [];
+        return { ...this.toProfile(r, maskChannelTarget(r.target)), ...(missingSecrets.length > 0 ? { missingSecrets } : {}) };
+      });
   }
 
   /** Make a new one-time code for the user's own account on this channel. It replaces an earlier one. */
@@ -997,15 +1031,46 @@ export class ChannelManager implements MessageTaker {
     return { started, skipped };
   }
 
+  /** A secret was saved, replaced or removed: what listens with it goes on with the new one, or ends when there is none. */
+  secretChanged(key: string): void {
+    const kind = LISTENS_WITH[key];
+    if (this.disposed || (!kind && !OTHER_CHANNEL_SECRETS.has(key))) return;
+    this.onChanged?.();
+    if (!kind || !this.isRunning) return;
+    const rows = this.db.query<{ id: string }, [string]>('SELECT id FROM mod_channel_profiles WHERE enabled = 1 AND kind = ? ORDER BY created_at, id').all(kind);
+    for (const { id } of rows) void this.listen(id, 0, true);
+  }
+
+  /** Ends a connection that was made with another token than the one that is saved now. */
+  private async endWithOldToken(id: string): Promise<void> {
+    const profile = this.readableProfile(id);
+    if (!profile) return;
+    const { kind, target } = profile;
+    if (kind !== 'telegram' && kind !== 'slack' && kind !== 'discord' && kind !== 'ntfy') return;
+    const token = await (kind === 'ntfy' ? this.resolvePinnedNtfyAccessTokenAsync(target) : this.lookupSecretAsync(LISTENER_TOKENS[kind])).catch(() => undefined);
+    if (kind === 'telegram') {
+      // Each poll reads the token, so another one needs nothing.
+      if (token || !this.telegramPolling.has(id)) return;
+      this.stopTelegramPolling(id, { persistStopped: false });
+    } else {
+      if (this.connectionOf(id)?.isMadeWith(token) !== false) return;
+      if (kind === 'slack') this.stopSlackSocketMode(id, { persistStopped: false });
+      else if (kind === 'discord') this.stopDiscordGateway(id, { persistStopped: false });
+      else this.stopNtfySubscriber(id, { persistStopped: false });
+    }
+    this.changed();
+  }
+
   /**
    * Begins to listen to a channel, unless it is off, was stopped by the user or has no token. A service that can't be
    * reached, as when the computer has no network yet, is tried again until it can.
    */
-  private listen(id: string, attempt = 0): Promise<boolean> {
+  private listen(id: string, attempt = 0, isTokenNew = false): Promise<boolean> {
     const begun = (this.beginning.get(id) ?? Promise.resolve(false)).then(async () => {
       clearTimeout(this.retries.get(id));
       this.retries.delete(id);
       try {
+        if (isTokenNew) await this.endWithOldToken(id);
         const isListening = await this.beginToListen(id);
         if (!isListening && this.connectionOf(id)) throw new Error('The user is starting it, and it is not known yet whether that works');
         return isListening;
@@ -1025,15 +1090,19 @@ export class ChannelManager implements MessageTaker {
     return begun;
   }
 
+  private readableProfile(id: string): ChannelProfile | undefined {
+    try {
+      return this.getRawProfile(id);
+    } catch {
+      // Its address can't be read; it has to be entered again.
+      return undefined;
+    }
+  }
+
   private async beginToListen(id: string): Promise<boolean> {
     if (!this.isListenerWanted(id)) return false;
     if (this.isListenerActive(id) || this.connectionOf(id)) return this.isListenerActive(id);
-    let profile: ChannelProfile | undefined;
-    try {
-      profile = this.getRawProfile(id);
-    } catch {
-      // Its address can't be read; it has to be entered again.
-    }
+    const profile = this.readableProfile(id);
     if (!profile) return false;
     const { kind, target } = profile;
     const isUrl = /^https?:\/\//i.test(target);
@@ -1574,8 +1643,9 @@ export class ChannelManager implements MessageTaker {
             const alert = this.health.recordFailure(channelId, safeMsg, this.healthyPeerChannelIds(channelId));
             if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             if (err instanceof TelegramPollHttpError && (err.status === 401 || err.status === 403)) {
-              // Fatal authentication error: halt polling permanently instead of hammering Telegram.
-              this.stopTelegramPolling(channelId);
+              // Telegram refuses the token: no more polls until another one is saved.
+              this.stopTelegramPolling(channelId, { persistStopped: false });
+              this.changed();
               return;
             }
             const expBackoff = Math.min(

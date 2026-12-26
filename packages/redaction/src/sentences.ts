@@ -1,10 +1,10 @@
-import { standsOutAsSecret } from './credential-names.ts';
+import { hasRarePairs, standsOutAsSecret } from './credential-names.ts';
 import type { Interval } from './spans.ts';
 import { isLetter, type TextScan } from './text-scan.ts';
 
 /**
  * Tells a sentence behind a credential's name (`Missing token: check your settings`) from a value. In doubt it is a value:
- * one word less in a log does less harm than a password in it, and a command that holds one is not shown to a model.
+ * a command that holds one is not shown to a model. A log takes it for one in any case (`log-values.ts`).
  */
 
 function wordSet(words: string): ReadonlySet<string> {
@@ -31,6 +31,20 @@ const SMALL_WORDS = wordSet(
   + 'if when while because since after before until unless for from in on at to of by with without as and or but either neither both all any every each '
   + 'some one more less very such nothing something what which who how why where',
 );
+
+/** `must`, `cannot`, `does`: another verb follows. */
+const HELPING_RE = /^(?:must|should|may|might|can|cannot|could|would|will|do|does|did|(?:is|are|was|were|ca|could|wo|does|do|did|has|have|should|must)n't)$/;
+const VERBS_BEHIND = wordSet(
+  'be been have not only also never contain match start begin end include use differ exist equal exceed consist meet satisfy expire work find change reach '
+  + 'stay fit hold apply help look matter',
+);
+/** `is`, `was`, `has`: a state follows, or one of these. */
+const BEING_RE = /^(?:is|are|was|were|has|have|had|looks|seems|got)$/;
+const BEHIND_BEING = wordSet(
+  'set given known correct allowed supported provided specified supplied encrypted hashed reset shown ready right sensitive case sent entered typed',
+);
+/** What a sentence goes on with behind `expired` or `too`, besides small words. */
+const BEHIND_STATES = wordSet('match matches short long weak common simple old new many few least most characters exactly between longer shorter again yet sign log about');
 
 /** Words that follow a verb and never a value: `regenerate the key`, `renew it`. */
 const OBJECT_WORDS = wordSet('the a an your you my our its their it them this that these those any all every each whether if how again yourself');
@@ -78,7 +92,9 @@ export function startsSentence(text: string, at: number): boolean {
 }
 
 /** What people make up themselves, often out of ordinary words: `passphrase: the quick brown fox`. */
-const MADE_UP_NAME_RE = /pass|pwd|secret$/i;
+export function isMadeUpName(name: string): boolean {
+  return /pass|pwd|secret$/i.test(name);
+}
 
 /** Words of messages about a password, and hardly of a password made of words. */
 const TELLING_RE = new RegExp(`(?<![\\w-])(?:${[
@@ -95,8 +111,14 @@ function isAboutPassword(text: string, { first, next, end }: Beginning, sentence
   if (isBeforeName(NOTHING_THERE_RE, text, nameStart)) return true;
   if (isBeforeName(REFUSED_RE, text, nameStart)) return TELLING_RE.test(sentence);
   if (first === 'please') return VERBS.has(next);
-  const isFirm = STATES.has(first) || (VERBS.has(first) && OBJECT_WORDS.has(next));
-  return isFirm &&TELLING_RE.test(first === 'too' ? sentence : sentence.slice(end - at));
+  const isFirm = STATES.has(first) ? goesOnLikeSentence(first, next, text[end] === ',') : VERBS.has(first) && OBJECT_WORDS.has(next);
+  return isFirm && TELLING_RE.test(first === 'too' ? sentence : sentence.slice(end - at));
+}
+
+/** `must be 8 characters long` and `expired, sign in again`, but not `must sandbox pure` and `wrong textalign account`. */
+function goesOnLikeSentence(first: string, next: string, hasComma: boolean): boolean {
+  if (HELPING_RE.test(first)) return VERBS_BEHIND.has(next) || VERBS.has(next);
+  return hasComma || SMALL_WORDS.has(next) || BEHIND_STATES.has(next) || (BEING_RE.test(first) && (STATES.has(next) || BEHIND_BEING.has(next)));
 }
 
 /** Says what the password is: `use swordfish`, `set to "open sesame"`. */
@@ -112,15 +134,18 @@ const GOES_ON_RE = /(?::|\b(?:below|following)\b[^\n]*)(?:\s|\\[nr]|\\?["'])*$/i
 const WORD_RE = /\\[nrt]|(?:(?!\\[nrt])\S)+/g;
 
 /** What may end a sentence: a quote, the end of the line, or the next command. */
-const MAY_END_RE = /["'\r\n]|\\[^]|(?<= )(?:&&|\|\|)/g;
+const MAY_END_RE = /["'\r\n]|\\[^]|&&(?=\s|$)|\|\|(?=\s|$)/g;
 
 /** The end of the line, or of the quotes the text stands in. */
-function sentenceEnd(scan: TextScan, nameStart: number, at: number): number {
+export function sentenceEnd(scan: TextScan, nameStart: number, at: number): number {
   const { text } = scan;
   const quotes = ['"', '\'', '\\"'].filter((quote) => scan.isInQuotes(quote, nameStart));
   const part = text.slice(at, at + MAX_SENTENCE_CHARS);
   for (const { 0: sign, index } of part.matchAll(MAY_END_RE)) {
-    if (sign === '&&' || sign === '||') return at + index;
+    if (sign === '&&' || sign === '||') {
+      if (part[index - 1] === ' ') return at + index;
+      continue;
+    }
     const isQuote = quotes.includes(sign) && !(sign === '\'' && isLetter(part[index - 1]) && isLetter(part[index + 1]));
     const isLineEnd = sign === '\n' || sign === '\r' || (quotes.length > 0 && /^\\[nr]$/.test(sign));
     if ((isQuote || isLineEnd) && !GOES_ON_RE.test(part.slice(0, index))) return at + index;
@@ -128,31 +153,49 @@ function sentenceEnd(scan: TextScan, nameStart: number, at: number): number {
   return at + part.length;
 }
 
-/** Every word that `standsOutAsSecret` has one of these; most sentences have none, and are read no further. */
+/** Every word that `standsOutAsSecret` has one of these or rare pairs of letters; most sentences have none, and are read no further. */
 const MAY_STAND_OUT_RE = /[\d!@#$%^&*?+=~]|[A-Za-z][A-Z]|[b-df-hj-np-tv-xzB-DF-HJ-NP-TV-XZ]{6}|[A-Za-z]{25}/;
 
-/** The password or key that stands in a sentence nevertheless: `use Xq7vLm2p for the server`. */
-function valueIn(sentence: string, isMadeUp: boolean): Interval | undefined {
-  for (const { 0: raw, index } of MAY_STAND_OUT_RE.test(sentence) ? sentence.matchAll(WORD_RE) : []) {
+/** The passwords and keys that stand in a sentence nevertheless: `use Xq7vLm2p for the server`. */
+export function* valuesIn(sentence: string, isMadeUp: boolean): Generator<Interval> {
+  for (const { 0: raw, index } of MAY_STAND_OUT_RE.test(sentence) || hasRarePairs(sentence) ? sentence.matchAll(WORD_RE) : []) {
     const lead = /^(?:\\?["'`]|[([{<*])*/.exec(raw)![0].length;
     const word = raw.slice(lead).replace(/(?:\\?["'`]|[)\]}>.,;:*])+$/, '');
-    if (standsOutAsSecret(word)) return { start: index + lead, end: index + lead + word.length };
+    if (standsOutAsSecret(word)) yield { start: index + lead, end: index + lead + word.length };
   }
-  if (!isMadeUp) return undefined;
+  if (!isMadeUp) return;
   for (const match of sentence.matchAll(GIVEN_RE)) {
     const quote = match[1]!;
     const first = match[2]!;
     const start = match.index + match[0].length - first.length;
     if (quote !== '') {
       const close = sentence.indexOf(quote, start);
-      return { start, end: close === -1 ? sentence.length : close };
+      yield { start, end: close === -1 ? sentence.length : close };
+      continue;
     }
     const word = first.replace(/[)\]}>.,;:!?*]+$/, '');
     const known = plain(word);
     if (word === '' || VERBS.has(known) || STATES.has(known) || SMALL_WORDS.has(known) || OBJECT_WORDS.has(known)) continue;
-    if (!PLAIN_OBJECTS_RE.test(word) && !TELLING_RE.test(word)) return { start, end: start + word.length };
+    if (!PLAIN_OBJECTS_RE.test(word) && !TELLING_RE.test(word)) yield { start, end: start + word.length };
   }
-  return undefined;
+}
+
+/** What stands behind a name up to `end`, for a log. */
+export interface Talk {
+  readonly isSentence: boolean;
+  /** Whether it speaks about a password. Where the first word may be code, a word of such messages is enough. */
+  isAboutPassword(mayBeCode: boolean): boolean;
+}
+
+export function readTalk(text: string, nameStart: number, at: number, end: number): Talk {
+  const beginning = readBeginning(text, at, nameStart);
+  return {
+    isSentence: beginning !== undefined,
+    isAboutPassword(mayBeCode) {
+      const sentence = text.slice(at, end);
+      return mayBeCode ? TELLING_RE.test(sentence) : beginning !== undefined && isAboutPassword(text, beginning, sentence, nameStart, at);
+    },
+  };
 }
 
 export interface Sentence {
@@ -166,8 +209,8 @@ export function readSentence(scan: TextScan, name: string, nameStart: number, at
   const beginning = readBeginning(text, at, nameStart);
   if (beginning === undefined) return undefined;
   const sentence = text.slice(at, sentenceEnd(scan, nameStart, at));
-  const isMadeUp = MADE_UP_NAME_RE.test(name);
-  const value = valueIn(sentence, isMadeUp);
+  const isMadeUp = isMadeUpName(name);
+  const [value] = valuesIn(sentence, isMadeUp);
   if (value) return { value: { start: at + value.start, end: at + value.end } };
   return isMadeUp && !isAboutPassword(text, beginning, sentence, nameStart, at) ? undefined : { value: undefined };
 }

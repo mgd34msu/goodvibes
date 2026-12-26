@@ -2,14 +2,15 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { availableParallelism, loadavg } from 'node:os';
 import { z } from 'zod';
+import { callOtherService, RefusedThereError } from '@goodvibes/client-runtime/other-service';
 import { defineModule, unrefTimer, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
   isCloudMetadataHost,
   isRestrictedHost,
-  pinnedHttpRequestAnyAddress,
-  readBoundedJsonStrict,
+  mayHaveArrived,
+  requestsToOther,
   resolveSafeServiceDestination,
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
@@ -292,6 +293,7 @@ export class ClusterCoordinator {
     readonly params?: unknown;
     readonly requiredCapabilities?: readonly string[] | undefined;
     readonly bearerToken: string;
+    readonly signal?: AbortSignal | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
   }): Promise<{ readonly node: ClusterNodeRecord; readonly result: unknown }> {
@@ -315,41 +317,18 @@ export class ClusterCoordinator {
           );
         }
       }
-      const basePath = resolved.url.pathname.replace(/\/+$/, '');
-      const targetUrl = new URL(`${resolved.url.origin}${basePath}/api/rpc`);
-      const headers: Record<string, string> = {
-        'content-type': 'application/json',
-        authorization: `Bearer ${input.bearerToken}`,
-      };
-      const serializedBody = JSON.stringify({ method: input.method, params: input.params ?? {} });
-      const signal = AbortSignal.timeout(20_000);
-      const resp =
-        input.fetchImpl !== undefined
-          ? await input.fetchImpl(targetUrl.toString(), {
-              method: 'POST',
-              redirect: 'error',
-              headers,
-              signal,
-              body: serializedBody,
-            })
-          : await pinnedHttpRequestAnyAddress(targetUrl, resolved.addresses, {
-              method: 'POST',
-              headers,
-              body: serializedBody,
-              signal,
-            });
-      if (resp.status >= 300 && resp.status < 400) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`Cluster dispatch to "${node.label}" refused unexpected HTTP ${resp.status} redirect`);
-      }
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`Cluster dispatch to "${node.label}" failed: HTTP ${resp.status}`);
-      }
-      const result = await readBoundedJsonStrict(resp, 1024 * 1024, 'Cluster dispatch response');
-      return { node, result };
+      const { url, addresses } = resolved;
+      const result = await callOtherService(requestsToOther({ name: node.label, url, addresses, fetchImpl: input.fetchImpl }), {
+        method: input.method,
+        params: input.params ?? {},
+        token: input.bearerToken,
+        signal: input.signal,
+        mayHaveArrived,
+      });
+      return { node, result: { ok: true, result } };
     } catch (err) {
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [input.bearerToken]));
+      const said = redactKnownValues(err instanceof Error ? err.message : String(err), [input.bearerToken]);
+      throw new Error(err instanceof RefusedThereError ? `${node.label} refused this: ${said}` : said);
     }
   }
 
@@ -1017,7 +996,7 @@ export function createClusterModule(db: Database, options?: ClusterModuleOptions
           requiredCapabilities: z.array(z.string()).optional(),
           bearerToken: z.string().trim().min(1),
         }).strict(),
-        handler: async (p) => getService().coordinator.dispatchJob(p),
+        handler: async (p, call) => getService().coordinator.dispatchJob({ ...p, signal: call.signal }),
       });
       ctx.registerRpc({
         method: 'cluster.registerNode',

@@ -889,7 +889,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (!node || !isClusterNodeAwake(node)) {
       throw input.unreached(`${elsewhere.labelOf(lease.workerNodeId)} is turned off or asleep.`);
     }
-    const signal = input.signal ?? AbortSignal.timeout(20_000);
+    const { signal } = input;
     const renewal = setInterval(() => {
       leases.renewHeartbeat({ jobId: lease.jobId, workerNodeId: lease.workerNodeId, fencingEpoch: lease.fencingEpoch });
     }, LEASE_RENEWAL_MS);
@@ -901,7 +901,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
         params: { ...input.params, fencingEpoch: lease.fencingEpoch },
         signal,
         unreached: (err) => input.unreached(redactKnownValues(err instanceof Error ? err.message : String(err), [token])),
-        lost: () => (signal.aborted && input.signal ? new Error('Workflow cancelled') : elsewhere.stepLost(lease, false)),
+        lost: () => (signal?.aborted ? new Error('Workflow cancelled') : elsewhere.stepLost(lease, false)),
       });
       endLease(leases, lease, { ok: true, result });
       return elsewhere.stepText(result, input.context);

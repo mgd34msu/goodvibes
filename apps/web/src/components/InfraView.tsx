@@ -6,7 +6,6 @@ import {
   Link2,
   Mic,
   Network,
-  Server,
   Terminal,
   Trash2,
 } from 'lucide-react';
@@ -171,7 +170,7 @@ export function ClusterRoutesCard(props: {
       <div className="gv-card" data-cluster-routes="disabled">
         <strong>{props.title ?? 'Multi-Host Cluster Routes'}</strong>
         <div className="gv-muted" style={{ fontSize: 12 }}>
-          Cluster routing unavailable (enable <code>mod-cluster</code> in Infra &amp; Mesh to discover multi-host routes).
+          Working with a group of your machines is switched off. Switch it on under Machines.
         </div>
         {renderPoolSection()}
       </div>
@@ -282,7 +281,6 @@ export type InfraSubTab =
   | 'cloudflare'
   | 'ssh'
   | 'peers'
-  | 'cluster'
   | 'onepassword';
 
 const INFRA_MOD: Record<InfraSubTab, string> = {
@@ -292,7 +290,6 @@ const INFRA_MOD: Record<InfraSubTab, string> = {
   cloudflare: 'mod-cloudflare',
   ssh: 'mod-ssh',
   peers: 'mod-peer-links',
-  cluster: 'mod-cluster',
   onepassword: 'secrets-1password',
 };
 
@@ -303,7 +300,6 @@ const WHAT_IS_READ: Record<InfraSubTab, string> = {
   cloudflare: 'The settings for Cloudflare',
   ssh: 'The SSH hosts',
   peers: 'The links to other computers',
-  cluster: 'The computers of your group',
   onepassword: 'The settings for 1Password',
 };
 
@@ -314,34 +310,15 @@ const WHEN_OFF: Record<InfraSubTab, string> = {
   cloudflare: 'Cloudflare is switched off.',
   ssh: 'Work on other computers over SSH is switched off.',
   peers: 'Links to other computers are switched off.',
-  cluster: 'Working with a group of computers is switched off.',
   onepassword: '1Password is switched off.',
 };
 
 export function InfraView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
-  readonly activeRouteUrl?: string | undefined;
-  readonly poolEnvironments?: readonly EnvironmentPoolRecord[] | undefined;
-  readonly activeEnvironmentId?: string | undefined;
-  readonly onConnectClusterRoute?: ((route: ClusterNodeRouteEntry) => void) | undefined;
-  readonly onClusterRoutesLoaded?: ((routes: readonly ClusterNodeRouteEntry[]) => void) | undefined;
-  readonly onSelectEnvironment?: ((environmentId: string) => void) | undefined;
-  readonly onDisconnectEnvironment?: ((environmentId: string) => void) | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const {
-    client,
-    state,
-    activeRouteUrl,
-    poolEnvironments,
-    activeEnvironmentId,
-    onConnectClusterRoute,
-    onClusterRoutesLoaded,
-    onSelectEnvironment,
-    onDisconnectEnvironment,
-    onNotify,
-  } = props;
+  const { client, state, onNotify } = props;
   const { callWithStepUp, pendingPrompt, handleVerified, handleCancel } = useStepUpRpc(client);
   const notifyRpcErr = (err: unknown): void => {
     if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
@@ -382,15 +359,6 @@ export function InfraView(props: {
   const [peerOrigin, setPeerOrigin] = useState('');
   const [peerCeiling, setPeerCeiling] = useState<PermissionMode>('ask');
   const [issuedPeerToken, setIssuedPeerToken] = useState('');
-
-  // Cluster
-  const [nodes, setNodes] = useState<Array<{ id: string; label: string; endpoint: string; loadScore: number; draining: boolean; online: boolean }>>([]);
-  const [clusterRoutes, setClusterRoutes] = useState<readonly ClusterNodeRouteEntry[]>([]);
-  const [clusterRoutesAvailable, setClusterRoutesAvailable] = useState(true);
-  const [clusterPower, setClusterPower] = useState<ClusterPowerSummary | undefined>(undefined);
-  const [nodeLabel, setNodeLabel] = useState('');
-  const [nodeEndpoint, setNodeEndpoint] = useState('');
-  const [nodeCaps, setNodeCaps] = useState('gpu,linux');
 
   // 1Password
   const [opVault, setOpVault] = useState('');
@@ -477,10 +445,6 @@ export function InfraView(props: {
       setPeerLabel('');
       setPeerUrl('');
       setPeerOrigin('');
-      setNodes([]);
-      setClusterRoutes([]);
-      setClusterRoutesAvailable(true);
-      setClusterPower(undefined);
       setOpVault('');
       setOpItems([]);
       setOpRef('');
@@ -594,19 +558,6 @@ export function InfraView(props: {
         const res = await from.call<{ links: typeof peers }>('peers.listLinks', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
         setPeers(res.links ?? []);
-      } else if (targetTab === 'cluster') {
-        const [nodesRes, routesRes] = await Promise.all([
-          from.call<{ nodes: typeof nodes }>('cluster.listNodes', {}),
-          fetchClusterNodeRoutes(reqClient).catch(() => ({ available: false, source: 'disabled' as const, routes: [] })),
-        ]);
-        if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
-        setNodes(nodesRes.nodes ?? []);
-        setClusterRoutes(routesRes.routes);
-        setClusterRoutesAvailable(routesRes.available);
-        setClusterPower('power' in routesRes ? routesRes.power : undefined);
-        if (routesRes.available) {
-          onClusterRoutesLoaded?.(routesRes.routes);
-        }
       } else if (targetTab === 'onepassword') {
         const mods = await from.call<{ modules: Array<{ id: string; enabled: boolean }> }>('modules.list', {});
         if (reqGen !== loadGenRef.current || !isCurrentHost(reqClient, reqHostGen) || activeTabRef.current !== targetTab) return;
@@ -653,7 +604,6 @@ export function InfraView(props: {
           ['cloudflare', 'Cloudflare', Cloud],
           ['ssh', 'SSH Hosts', Terminal],
           ['peers', 'Peer Links', Link2],
-          ['cluster', 'Cluster', Server],
           ['onepassword', '1Password', KeyRound],
         ] as const).map(([id, label, Icon]) => (
           <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} onClick={() => setTab(id)}>
@@ -1000,77 +950,6 @@ export function InfraView(props: {
                   </div>
                 ))}
               </div>
-            </div>
-          )}
-
-          {tab === 'cluster' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Register Cluster Worker Node</strong>
-                <input className="gv-input" placeholder="Node label" value={nodeLabel} onChange={(e) => setNodeLabel(e.target.value)} />
-                <input className="gv-input" placeholder="http://10.0.0.10:4878" value={nodeEndpoint} onChange={(e) => setNodeEndpoint(e.target.value)} />
-                <input className="gv-input" placeholder="Capabilities (comma-separated)" value={nodeCaps} onChange={(e) => setNodeCaps(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!nodeLabel.trim() || !nodeEndpoint.trim()}
-                  onClick={() => void runGuardedStepUp(
-                    'cluster.registerNode',
-                    {
-                      label: nodeLabel.trim(),
-                      endpoint: nodeEndpoint.trim(),
-                      capabilities: nodeCaps.split(',').map((s) => s.trim()).filter(Boolean),
-                    },
-                    async (emptied) => {
-                      setNodeLabel(emptied(nodeLabel));
-                      setNodeEndpoint(emptied(nodeEndpoint));
-                      await loadTab();
-                      onNotify('Registered cluster node', 'success');
-                    },
-                  )}
-                >
-                  Register Node
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>Cluster Nodes ({nodes.length})</strong>
-                {nodes.map((n) => (
-                  <div key={n.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                    <span><strong>{n.label}</strong> · load {n.loadScore} · {n.online ? 'online' : 'stale'}</span>
-                    <div className="gv-row">
-                      <button type="button" className="gv-btn" onClick={() => void runGuardedStepUp('cluster.setDraining', { id: n.id, draining: !n.draining }, () => loadTab())}>
-                        {n.draining ? 'Resume' : 'Drain'}
-                      </button>
-                      <button
-                        type="button"
-                        className="gv-icon-btn"
-                        aria-label={`Remove cluster node ${n.label}`}
-                        onClick={() => setConfirmAction({
-                          title: 'Remove Cluster Worker Node?',
-                          message: `Remove worker node "${n.label}" from the cluster registry?`,
-                          confirmLabel: 'Remove Node',
-                          danger: true,
-                          run: () => runGuardedStepUp('cluster.removeNode', { id: n.id }, () => loadTab()),
-                        })}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-              <ClusterRoutesCard
-                routes={clusterRoutes}
-                available={clusterRoutesAvailable}
-                power={clusterPower}
-                activeRouteUrl={activeRouteUrl}
-                poolEnvironments={poolEnvironments}
-                activeEnvironmentId={activeEnvironmentId}
-                onConnectRoute={onConnectClusterRoute}
-                onSelectEnvironment={onSelectEnvironment}
-                onDisconnectEnvironment={onDisconnectEnvironment}
-                onRefresh={() => void loadTab(tab, { isByPerson: true })}
-              />
             </div>
           )}
 

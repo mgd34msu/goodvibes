@@ -1,6 +1,7 @@
 /** How far each channel has been heard, kept over a restart, so that what is written meanwhile is fetched and nothing twice. */
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
+import { KnownNumbersSchema } from './telegram-said.ts';
 
 const PositionSchema = z.string().regex(/^\d+(?:\.\d+)?$/);
 const LeftOutSchema = z.object({ from: z.number(), to: z.number(), count: z.number() });
@@ -16,6 +17,8 @@ const HeardSchema = z.object({
   /** For ntfy: the second in which the last message was written, by its clock, and the messages of that second. */
   time: z.number().optional(),
   ids: z.array(z.string()).optional(),
+  /** For a Telegram bot whose chats several machines have: the last messages that came. */
+  numbers: KnownNumbersSchema.optional(),
   /** What was left out because another run of GoodVibes has seen it, until the user is told in a session. */
   leftOut: LeftOutSchema.optional(),
 });

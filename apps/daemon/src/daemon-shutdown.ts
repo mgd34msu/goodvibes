@@ -133,6 +133,8 @@ export function createDaemonStopper(deps: {
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;
   readonly channelReplies: Pick<ChannelReplies, 'allSent'>;
+  /** Settles once another machine answers the chats; undefined when there is no need to wait for that. */
+  readonly handOverChats: () => Promise<void> | undefined;
   readonly nativeDriver: NativeAgentDriver | undefined;
   readonly claudeDriver: ClaudeCodeAgentDriver | undefined;
   readonly drivers: DriverRegistry;
@@ -170,6 +172,7 @@ export function createDaemonStopper(deps: {
     activeDriverSessions,
     idleDriverSessions,
     channelReplies,
+    handOverChats,
     nativeDriver,
     claudeDriver,
     drivers,
@@ -185,9 +188,7 @@ export function createDaemonStopper(deps: {
     secrets,
   } = deps;
 
-  let stopPromise: Promise<void> | null = null;
-  return (): Promise<void> => {
-    if (stopPromise) return stopPromise;
+  const stop = (): Promise<void> => {
     live.daemonStopped = true;
     try { cleanupRefs.homeLock?.noteService('ending'); } catch { /* ignore */ }
     // Before the steps are cut off, so that their runs stay unfinished and go on after the restart.
@@ -195,7 +196,7 @@ export function createDaemonStopper(deps: {
     const say = onceEach((line) => console.error(line));
     const commandsFinished = letCommandsFinish(say);
     daemonShutdownAbort.abort();
-    stopPromise = (async () => {
+    return (async () => {
       const STOP_PHASE_DEADLINE_MS = 6_000;
       const runBoundedPhase = async (tasks: readonly Promise<unknown>[], deadlineMs = STOP_PHASE_DEADLINE_MS): Promise<void> => {
         if (tasks.length === 0) return;
@@ -355,6 +356,18 @@ export function createDaemonStopper(deps: {
       try { cleanupRefs.writtenFolders?.close(); } catch { /* ignore */ }
       try { cleanupRefs.homeLock?.release(); } catch { /* ignore */ }
     })();
+  };
+  const handedOver = (): Promise<void> | undefined => {
+    try {
+      return handOverChats();
+    } catch {
+      return undefined;
+    }
+  };
+  let stopPromise: Promise<void> | null = null;
+  return () => {
+    // Everything still runs until another machine has taken over.
+    stopPromise ??= handedOver()?.catch(() => {}).then(stop) ?? stop();
     return stopPromise;
   };
 }

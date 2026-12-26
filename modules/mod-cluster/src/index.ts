@@ -21,6 +21,7 @@ import {
 } from './authority-record.ts';
 import type { ClusterClock } from './clock.ts';
 import { AddressCards } from './address-cards.ts';
+import { EarlierMachines, LEAD } from './earlier-machines.ts';
 import { Farewells, HEARD_MS } from './farewells.ts';
 import { GroupJoining } from './group-joining.ts';
 import { MemberWorkers } from './member-workers.ts';
@@ -371,6 +372,7 @@ export interface ClusterServiceOptions {
 
 const DEFAULT_CLUSTER_HEARTBEAT_INTERVAL_MS = 20_000;
 const ADDRESSES_KIND = 'node.addresses';
+const LEFT_LEAD_KEY = 'lead.left';
 
 /** How busy this computer is, from 0 to 100, over the last minute. */
 const ownLoad = (): number => Math.min(100, Math.round((loadavg()[0]! / availableParallelism()) * 100));
@@ -399,6 +401,7 @@ export class ClusterService {
   readonly coordinator: ClusterCoordinator;
   readonly group: ClusterGroupRuntime;
   readonly joining: GroupJoining;
+  readonly earlier: EarlierMachines;
   /** Called when something that the machine screens show has changed. */
   onChanged: (() => void) | undefined;
   private readonly cards: AddressCards;
@@ -448,6 +451,22 @@ export class ClusterService {
       isDisconnected: (nodeId) => this.links.isClosed(nodeId),
       farewellFor: (attempt) => this.farewells.answer(attempt),
     });
+    const leftLead = {
+      read: () => db.query<{ value_json: string }, [string]>('SELECT value_json FROM mod_cluster_meta WHERE key = ?').get(LEFT_LEAD_KEY)?.value_json,
+      write: (json: string) => db.query('INSERT OR REPLACE INTO mod_cluster_meta (key, value_json) VALUES (?, ?)').run(LEFT_LEAD_KEY, json),
+    };
+    this.earlier = new EarlierMachines({
+      version: this.group.version,
+      number: () => this.group.leadNumber(LEAD),
+      linkedPeers: () => this.wsMesh?.connectedPeerIds() ?? [],
+      isUnheard: (nodeId) => this.links.mayConnect(nodeId),
+      isLeading: () => this.group.roles.holds('automation'),
+      announceLead: () => this.group.announceLead(LEAD),
+      giveUpLead: () => this.group.giveUpLead(LEAD),
+      readLeftLead: () => JSON.parse(leftLead.read() ?? 'null'),
+      keepLeftLead: (left) => { leftLead.write(JSON.stringify(left)); },
+    });
+    this.group.leadRules = this.earlier;
     this.farewells = new Farewells({
       nodeId: this.group.nodeId,
       secretStore,
@@ -521,6 +540,7 @@ export class ClusterService {
     this.unsubEnvelopeLiveness = this.group.onEnvelope((env) => {
       if (this.disposed || !env.senderId) return;
       this.links.heard(env.senderId);
+      this.earlier.receive(env);
       if (env.kind === ADDRESSES_KIND) this.cards.hear(env.payload);
       try {
         if (env.kind === 'node.heartbeat' && env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)) {
@@ -644,7 +664,10 @@ export class ClusterService {
         this.clock ? { nowFn: () => this.clock!.now() } : undefined,
       );
       // Before the group hears of it: whoever it tells asks whether that machine may be linked again.
-      created.onPeerDisconnected((peerId) => this.links.disconnected(peerId));
+      created.onPeerDisconnected((peerId) => {
+        this.links.disconnected(peerId);
+        this.earlier.lost(peerId);
+      });
       try {
         this.group.attachTransport(created);
       } catch (err) {
@@ -654,6 +677,7 @@ export class ClusterService {
       this.wsMesh = created;
       created.onPeerAuthenticated((peerId) => {
         this.links.connected(peerId);
+        this.earlier.linked(peerId);
         // The other machine is to see at once that this one is there.
         this.emitHeartbeatNow();
         this.cards.tell(this.ownAddresses());

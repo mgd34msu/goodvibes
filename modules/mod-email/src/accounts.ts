@@ -69,6 +69,8 @@ export interface GmailDeltaSyncResult {
     readonly folder?: EmailFolder | undefined;
     readonly flags?: readonly string[] | undefined;
     readonly received: MailAttachments;
+    /** Whether something of the text is missing that another try can bring. */
+    readonly isIncomplete: boolean;
   }>;
   /** Moves and removals of mails in Gmail, oldest first. */
   readonly changes?: readonly GmailMailChange[] | undefined;
@@ -1095,6 +1097,7 @@ export class EmailAccountRegistry {
       folder: EmailFolder;
       flags: readonly string[];
       received: MailAttachments;
+      isIncomplete: boolean;
     }> = [];
 
     const isAborted = (): boolean => Boolean(this.disposeSignal?.aborted || options?.signal?.aborted);
@@ -1145,6 +1148,7 @@ export class EmailAccountRegistry {
         folder,
         flags: mail.labels,
         received: mail.attachments ?? 'not known',
+        isIncomplete: mail.isIncomplete,
       });
     }
 
@@ -1334,6 +1338,7 @@ export class EmailAccountRegistry {
         body: text,
         receivedAt: graphReceivedAt(m) || Date.now(),
         received: files ? attachments : 'not known',
+        isIncomplete: body.retry,
       });
       return true;
     };

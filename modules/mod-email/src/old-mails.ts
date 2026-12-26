@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { bareSubject, LOCAL_THREAD, localThread } from './answered-mail.ts';
 import { pause } from './imap-reread.ts';
+import { SAYS_MISSING } from './mail-text.ts';
 import { keepReceivedAttachments, type ReceivedAttachment } from './received-attachments.ts';
 
 /**
@@ -19,7 +20,7 @@ export interface OldMail {
   readonly messageId: string | null;
   readonly receivedAt: number;
   readonly tries: number;
-  /** Whether its text is missing or has letters that could not be read. */
+  /** Whether its text is missing, in whole or in part, or has letters that could not be read. */
   readonly isTextBroken: boolean;
 }
 
@@ -42,21 +43,28 @@ export interface OldMailLookUp {
   /** How many at once, and how long to wait before the next ones. */
   readonly atOnce: number;
   readonly pauseMs: number;
-  /** Those that are gone are missing from the answer. */
-  readonly lookUp: (mails: readonly OldMail[]) => Promise<ReadonlyMap<OldMail, FoundMail>>;
+  /** Those that are gone are missing from the answer; about a refused one the mail server said nothing. */
+  readonly lookUp: (mails: readonly OldMail[]) => Promise<ReadonlyMap<OldMail, FoundMail | 'refused'>>;
 }
 
-/** The newest first; one that failed before comes last and alone, so that it cannot spoil the others. */
-function nextOldMails(db: Database, accountId: string, { isImap, atOnce }: OldMailLookUp): readonly OldMail[] {
-  const mails = db.query<Omit<OldMail, 'isTextBroken'> & { readonly isTextBroken: number }, [string, number]>(
+/**
+ * The newest first. Those that were refused before come last, for their last try each alone, so that one that breaks
+ * the connection cannot spoil the others, and not at all while they wait.
+ */
+function nextOldMails(
+  db: Database,
+  accountId: string,
+  { isImap, atOnce, refusedWait }: OldMailLookUp & { readonly refusedWait: boolean },
+): readonly OldMail[] {
+  const mails = db.query<Omit<OldMail, 'isTextBroken'> & { readonly isTextBroken: number }, [string, string, number]>(
     `SELECT id, uid, message_id AS messageId, received_at AS receivedAt, attachment_tries AS tries,
-       body = '' OR instr(body, char(65533)) > 0 AS isTextBroken
+       body = '' OR instr(body, char(65533)) > 0 OR instr(body, ?) > 0 AS isTextBroken
      FROM mod_emails WHERE account_id = ? AND attachment_tries > 0 AND uid IS ${isImap ? 'NOT NULL' : 'NULL'}
      ORDER BY attachment_tries DESC, received_at DESC LIMIT ?`,
-  ).all(accountId, atOnce).map((mail) => ({ ...mail, isTextBroken: mail.isTextBroken === 1 }));
+  ).all(SAYS_MISSING, accountId, atOnce).map((mail) => ({ ...mail, isTextBroken: mail.isTextBroken === 1 }));
   const first = mails[0];
-  if (first && first.tries < LOOK_AGAIN_TRIES) return [first];
-  return mails.filter((m) => m.tries === LOOK_AGAIN_TRIES);
+  if (!first || (refusedWait && first.tries < LOOK_AGAIN_TRIES)) return [];
+  return first.tries === 1 ? [first] : mails.filter((m) => m.tries === first.tries);
 }
 
 /** Put a stored mail right. No mail counts as new through it or is matched to a wait. */
@@ -87,31 +95,40 @@ function takeOver(db: Database, id: string, found: FoundMail): void {
   );
 }
 
-/** Look at the marked mails of a mailbox again. Runs beside its syncs. */
+/**
+ * Look at the marked mails of a mailbox again. Runs beside its syncs. Returns false when the mail server refused what
+ * was asked for last: asked again at once it would use up the tries of those mails.
+ */
 export async function lookAtOldMails(job: OldMailLookUp & {
   readonly db: Database;
   /** The account as it is written in the stored mails. */
   readonly accountId: string;
   readonly signal: AbortSignal;
   readonly isStopped: () => boolean;
-}): Promise<void> {
+  /** Whether mails that were refused before are left alone for now. */
+  readonly refusedWait: boolean;
+}): Promise<boolean> {
   const { db, accountId, isStopped } = job;
   let mails = nextOldMails(db, accountId, job);
   while (mails.length > 0 && !isStopped()) {
-    let found: ReadonlyMap<OldMail, FoundMail> | undefined;
+    let found: ReadonlyMap<OldMail, FoundMail | 'refused'> | undefined;
     try {
       found = await job.lookUp(mails);
-    } catch { /* counted below; the next sync goes on */ }
-    if (isStopped()) return;
+    } catch { /* counted below */ }
+    if (isStopped()) return true;
+    let isAllRefused = true;
     db.transaction(() => {
       for (const mail of mails) {
-        const now = found?.get(mail);
-        if (now) takeOver(db, mail.id, now);
-        db.query('UPDATE mod_emails SET attachment_tries = ? WHERE id = ?').run(found && !now?.isUnread ? null : mail.tries - 1, mail.id);
+        const now = found ? found.get(mail) : 'refused';
+        if (now !== undefined && now !== 'refused') takeOver(db, mail.id, now);
+        const isRefused = now === 'refused' || now?.isUnread === true;
+        db.query('UPDATE mod_emails SET attachment_tries = ? WHERE id = ?').run(isRefused ? mail.tries - 1 : null, mail.id);
+        isAllRefused &&= isRefused;
       }
     })();
-    if (!found) return;
+    if (isAllRefused) return false;
     mails = nextOldMails(db, accountId, job);
     if (mails.length > 0 && job.pauseMs > 0) await pause(job.pauseMs, job.signal);
   }
+  return true;
 }

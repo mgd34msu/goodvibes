@@ -374,7 +374,7 @@ export function buildShortcutsHelpModal(input: {
   const frame = beginModal(input.cols, input.rows, {
     ...window,
     title: 'Keys',
-    sub: 'rebindable via ~/.goodvibes/v4/keybindings.json',
+    sub: 'change them in ~/.goodvibes/v4/keybindings.json',
     hints: firstRowOfEnd > 0 ? [['↑↓/PgUp/PgDn', 'scroll'], ['esc / ?', 'close']] : [['esc / ?', 'close']],
     tokens,
     isLight: input.isLight,
@@ -573,12 +573,12 @@ export function buildResourceInspectorModal(input: ResourceInspectorView): Surfa
     isLight: input.isLight,
   });
 
-  searchRow(frame, frame.top, input.query, `Filter ${input.title.toLowerCase()}`, input.foundCount === undefined ? `${entries} shown` : `${input.foundCount} found`);
+  searchRow(frame, frame.top, input.query, `Search ${input.title.toLowerCase()}`, input.foundCount === undefined ? `${entries} shown` : `${input.foundCount} found`);
   const bodyTop = frame.top + 2;
   const twoCol = !frame.canvas.compact && (frame.r - frame.l + 1) >= 72;
   const listX1 = twoCol ? frame.l + Math.floor((frame.r - frame.l + 1) * 0.54) : frame.r;
   if (filtered.every((item) => item.isNew)) {
-    const nothing = input.query && input.items.length > 0 ? `No items matching "${input.query}".` : input.emptyMessage;
+    const nothing = input.query && input.items.length > 0 ? `Nothing matches "${input.query}".` : input.emptyMessage;
     rows.unshift(...wrapLines(nothing, Math.max(1, listX1 - frame.l - 3)).map((label) => ({ label, muted: true })));
   }
   if (twoCol) {

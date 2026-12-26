@@ -17,6 +17,7 @@ import { endThread, endWithout, startThread, unrefTimer } from '@goodvibes/sandb
 import type { ChatSearch, FoundTexts } from './chat-search.ts';
 import type { SessionPart } from './session-tree-and-durable.ts';
 import type { TornText } from './torn-texts.ts';
+import { matchOfWord, type NextWord } from './word-index.ts';
 
 export interface SearchSessionsAndMessagesResult {
   readonly sessions: SessionRecord[];
@@ -207,8 +208,10 @@ export function isFts5StructuralCorruptionError(err: unknown): boolean {
  * stripping NUL bytes and unpaired UTF-16 surrogates, enforcing bounded query/token limits to prevent
  * synchronous event-loop DoS, and returning `null` when the input contains no indexable unicode61
  * letter/number tokens or exceeds safe FTS5 bounds (allowing callers to fall back safely).
+ *
+ * With `words`, those of the index, each word is also asked for as the index may have it written.
  */
-export function buildFts5MatchQuery(rawQuery: string): string | null {
+export function buildFts5MatchQuery(rawQuery: string, words?: NextWord): string | null {
   const cleaned = stripLoneSurrogatesAndNul(rawQuery).trim();
   if (!cleaned || cleaned.length > MAX_FTS5_QUERY_CHARS) {
     return null;
@@ -227,6 +230,13 @@ export function buildFts5MatchQuery(rawQuery: string): string | null {
     if (seen.has(key)) continue;
     seen.add(key);
     deduped.push(tok);
+  }
+  if (words) {
+    try {
+      return deduped.map((tok) => `(${matchOfWord(words, tok)})`).join(' AND ');
+    } catch {
+      // The words of the index can't be looked at, so they are asked for only as they were typed
+    }
   }
   return deduped.map((tok) => `"${tok.replaceAll('"', '""')}"*`).join(' AND ');
 }

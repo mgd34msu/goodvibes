@@ -894,7 +894,7 @@ describe('ssh overrides and acp', () => {
     await ctrl!.openWorkspaceModal('changes');
     ctrl!.feedInput('c'); // enter comment draft mode
     ctrl!.feedInput('\x1b[200~fix\nedge case\x1b[201~');
-    expect(getModalText()).toContain('Comment draft: fix edge case');
+    expect(getModalText()).toContain('Comment: fix edge case');
     ctrl!.feedInput('\x1b'); // cancel comment draft
     ctrl!.feedInput('g'); // enter commit draft mode
     ctrl!.feedInput('\x1b[200~feat: clean\npaste\x1b[201~');

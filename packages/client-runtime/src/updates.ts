@@ -11,9 +11,9 @@ export function versionLine({ installed, newest, isNewer, problem }: UpdateOverv
   return newest === undefined ? installed : `${installed}, the newest`;
 }
 
-/** What the service knows about its version, and how an update goes on. */
-export async function readUpdate(call: ProgramRpcCall): Promise<UpdateOverview> {
-  const overview = await call('daemon.update.status', {}) as Partial<UpdateOverview>;
+/** What the service knows about its version, and how an update goes on. `isShown`: the user sees how one has ended. */
+export async function readUpdate(call: ProgramRpcCall, isShown = false): Promise<UpdateOverview> {
+  const overview = await call('daemon.update.status', isShown ? { isShown } : {}) as Partial<UpdateOverview>;
   const { installed, isNewer = false } = overview;
   if (installed === undefined) throw new GoodVibesRpcError('GoodVibes on this host is too old to be updated from here');
   return { ...overview, installed, isNewer };
@@ -45,7 +45,7 @@ export async function followUpdate(
     await new Promise((resolve) => setTimeout(resolve, LOOK_EVERY_MS));
     if (isGone()) return undefined;
     try {
-      overview = await readUpdate(call);
+      overview = await readUpdate(call, true);
     } catch (err) {
       // 503 comes from a service that is just ending, 401 from the next one until this client has signed in again.
       if (err instanceof GoodVibesRpcError && err.status !== 503 && err.status !== 401) throw err;

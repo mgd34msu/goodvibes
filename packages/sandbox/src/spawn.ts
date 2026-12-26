@@ -2,6 +2,7 @@ import { mkdtempSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  bubblewrapTrials,
   type ContainmentCapabilities,
   ContainmentUnavailableError,
   type ContainmentResourceLimits,
@@ -9,9 +10,11 @@ import {
   detectContainmentCapabilities,
   detectLandlockBackend,
   detectSeatbeltPath,
+  isBubblewrapKnown,
   type SandboxBackend,
   setAfterEndStarter,
   setBackendSyncProbeRunner,
+  type Tried,
 } from './backends.ts';
 import {
   buildSanitizedEnv,
@@ -30,6 +33,7 @@ import { detectLinuxCgroupAvailability, scopeTry } from './linux-cgroup.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
+import { Progress, STUCK_AFTER_MS } from './progress.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
 import { hasFinished, markForCommand, signalCommand, startMarked } from './started-program.ts';
@@ -49,10 +53,55 @@ setBackendSyncProbeRunner((cmd, options) => {
   };
 });
 
+/** Ends by itself in a moment, or is ended once it has hung for as long as any other program may. */
+async function tryBeside(argv: readonly string[]): Promise<Tried> {
+  const trial = Bun.spawn([...argv], { stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
+  const end = (): void => { trial.kill('SIGKILL'); };
+  process.once('exit', end);
+  const progress = new Progress(STUCK_AFTER_MS);
+  let look: ReturnType<typeof setInterval> | undefined;
+  const hung = new Promise<undefined>((resolve) => {
+    look = setInterval(() => {
+      if (progress.isStuck(0, undefined, () => false)) resolve(undefined);
+    }, progress.lookEveryMs);
+    unrefTimer(look);
+  });
+  try {
+    const ended = Promise.all([trial.exited, new Response(trial.stderr).text()]).then(([exitCode, stderr]): Tried => ({ exitCode, stderr }));
+    return await Promise.race([ended, hung]);
+  } finally {
+    clearInterval(look);
+    process.off('exit', end);
+    end();
+  }
+}
+
+async function runTrials(): Promise<void> {
+  const trials = bubblewrapTrials();
+  for (let next = trials.next(); !next.done;) {
+    next = trials.next(await tryBeside(next.value).catch((err: unknown): Tried => ({ exitCode: -1, stderr: err instanceof Error ? err.message : String(err) })));
+  }
+}
+
+let runningTrials: Promise<void> | undefined;
+
+/**
+ * Settles once it is known what confines programs here, which is found out beside everything else, once. Undefined when it
+ * is known. For everybody who starts a program in the sandbox, or asks whether there is one, and can wait.
+ */
+export function untilSandboxIsKnown(): Promise<void> | undefined {
+  if (isBubblewrapKnown()) return undefined;
+  return runningTrials ??= runTrials().finally(() => { runningTrials = undefined; });
+}
+
+/** For those who can't wait: asking for the sandbox now would hold up everything until the trials are over. */
+export const isSandboxBeingTried = (): boolean => runningTrials !== undefined;
+
 /** All that programs are confined and limited with here. The tries run at the same time. */
 export async function detectWhatConfines(): Promise<ContainmentCapabilities & { readonly linuxCgroup: boolean }> {
   const systemdRun = process.platform === 'linux' ? Bun.which('systemd-run') : null;
   const scope = systemdRun === null ? undefined : Bun.spawn(scopeTry(systemdRun), { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  await untilSandboxIsKnown();
   const capabilities = detectContainmentCapabilities();
   const exitCode = await scope?.exited;
   const { available } = detectLinuxCgroupAvailability(exitCode === undefined ? undefined : { runProbe: () => ({ exitCode, stdout: new Uint8Array() }) });
@@ -255,6 +304,7 @@ export async function runContained(
   const startedAt = Date.now();
 
   const wantsSandbox = Boolean(options.useBubblewrap || options.boundary === 'required' || options.isolateNetwork);
+  if (wantsSandbox) await untilSandboxIsKnown();
   const needsPrivateTmp =
     wantsSandbox
     && (

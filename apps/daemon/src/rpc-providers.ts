@@ -1637,12 +1637,7 @@ export function registerProviderRpcs(
                   { status: 409, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
                 );
               }
-              secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
-              if (bundle.refreshToken) {
-                secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
-              } else {
-                secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
-              }
+              secrets.setAll({ OPENAI_CODEX_ACCESS_TOKEN: bundle.accessToken, OPENAI_CODEX_REFRESH_TOKEN: bundle.refreshToken || null });
               nativeDriver?.providerHealth.clearProvider('openai-codex');
               rec.status = 'authorized';
               rec.completedAt = Date.now();
@@ -1849,12 +1844,7 @@ export function registerProviderRpcs(
             cleanupSubscriptionFlow(p.flowId);
             throw new Error('This sign-in was cancelled, or another one was started since.');
           }
-          secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
-          if (bundle.refreshToken) {
-            secrets.set('OPENAI_CODEX_REFRESH_TOKEN', bundle.refreshToken, 'daemon-needed');
-          } else {
-            secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
-          }
+          secrets.setAll({ OPENAI_CODEX_ACCESS_TOKEN: bundle.accessToken, OPENAI_CODEX_REFRESH_TOKEN: bundle.refreshToken || null });
           nativeDriver?.providerHealth.clearProvider('openai-codex');
           rec.status = 'authorized';
           rec.completedAt = Date.now();

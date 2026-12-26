@@ -806,7 +806,7 @@ function drawFrame(s: TuiSessionState): void {
   const effectiveStatusMessage =
     s.statusMessage
     ?? (activePluginPrompt
-      ? `[plugin:${sanitizeDisplayText(activePluginPrompt.pluginId)}] Prompt awaiting reply (${s.pendingPluginPrompts.length} pending): ${sanitizeDisplayText(activePluginPrompt.prompt).slice(0, 80)}`
+      ? `The plugin ${sanitizeDisplayText(activePluginPrompt.pluginId)} waits for your answer${s.pendingPluginPrompts.length > 1 ? `, and ${s.pendingPluginPrompts.length - 1} more` : ''}: ${firstChars(sanitizeDisplayText(activePluginPrompt.prompt), 80)}`
       : undefined);
 
   const program = programOf(cur);

@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { isMacKeychainUnlocked } from '@goodvibes/sandbox';
 
 export const DEFAULT_MACOS_KEYCHAIN_SERVICE = 'goodvibes.v4.vault';
 export const DEFAULT_MACOS_KEYCHAIN_ACCOUNT = 'master-key';
@@ -345,6 +346,8 @@ export interface AsyncMacOsKeychainOptions {
   readonly platform?: NodeJS.Platform | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly ignoreHeadlessCheck?: boolean | undefined;
+  /** Asks macOS, and opens no window. Throws when it can't tell. */
+  readonly isUnlocked?: (() => boolean) | undefined;
 }
 
 function isMacOsLockedOrDenied(res: KeychainCommandResult): boolean {
@@ -499,6 +502,9 @@ export class AsyncMacOsKeychainBackend implements AsyncOsKeychainBackend {
   private readonly platform: NodeJS.Platform;
   private readonly env: Readonly<Record<string, string | undefined>>;
   private readonly ignoreHeadlessCheck: boolean;
+  private readonly isUnlocked: () => boolean;
+  /** It was read since macOS last said that it is locked. */
+  private isReadUnlocked = false;
 
   constructor(options: AsyncMacOsKeychainOptions) {
     this.runner = options.runner;
@@ -513,6 +519,7 @@ export class AsyncMacOsKeychainBackend implements AsyncOsKeychainBackend {
     this.platform = options.platform ?? process.platform;
     this.env = options.env ?? process.env;
     this.ignoreHeadlessCheck = options.ignoreHeadlessCheck ?? false;
+    this.isUnlocked = options.isUnlocked ?? isMacKeychainUnlocked;
   }
 
   isAvailable(): boolean {
@@ -521,10 +528,23 @@ export class AsyncMacOsKeychainBackend implements AsyncOsKeychainBackend {
     return true;
   }
 
-  private async lookupSlot(service: string, account: string, look: PatientLook | undefined): Promise<Buffer | null> {
-    if (look?.mayAsk === false) {
-      throw new OsKeychainError('dismissed', this.name, 'macOS Keychain can only be read by asking for its password when it is locked');
+  /**
+   * Whether the key can be read without a window that asks for the password. If one opens all the same, as for a key in
+   * another keychain than the user's usual one, that happens once each time the usual one is unlocked.
+   */
+  private canReadQuietly(): boolean {
+    let isUnlocked: boolean;
+    try {
+      isUnlocked = this.isUnlocked();
+    } catch {
+      return false;
     }
+    const isNew = isUnlocked && !this.isReadUnlocked;
+    this.isReadUnlocked = isUnlocked;
+    return isNew;
+  }
+
+  private async lookupSlot(service: string, account: string, look: PatientLook | undefined): Promise<Buffer | null> {
     const res = await this.runner(
       ['security', 'find-generic-password', '-s', service, '-a', account, '-w'],
       { env: this.env, ...limitsOf(look) },
@@ -538,6 +558,9 @@ export class AsyncMacOsKeychainBackend implements AsyncOsKeychainBackend {
   }
 
   async getMasterKey(look?: PatientLook): Promise<Buffer | null> {
+    if (look?.mayAsk === false && !this.canReadQuietly()) {
+      throw new OsKeychainError('dismissed', this.name, 'macOS Keychain is locked, and its password is not asked for again');
+    }
     const primary = await this.lookupSlot(this.service, this.account, look);
     if (primary !== null) return primary;
     if (

@@ -869,7 +869,7 @@ export function App() {
     if (approvals.length > prevApprovalsRef.current) {
       const latest = approvals[0];
       if (latest) {
-        void sendDesktopNotification('GoodVibes Approval Required', latest.summary);
+        void sendDesktopNotification('GoodVibes Asks for Your Approval', latest.summary);
       }
     }
     prevApprovalsRef.current = approvals.length;
@@ -1036,8 +1036,8 @@ export function App() {
       setWorkspaceTrustChanges((count) => count + 1);
       notify(
         trusted
-          ? `Trusted workspace ${path} — repo-local skills activated, Git hooks run on commits`
-          : `Kept workspace ${path} restricted — repo-local skills and Git hooks remain inactive`,
+          ? `GoodVibes trusts ${path} now: its skills are on, and its Git hooks run when you commit`
+          : `GoodVibes doesn't trust ${path}: its skills stay off, and its Git hooks don't run`,
         trusted ? 'success' : 'info',
       );
     } catch (err) {
@@ -1543,7 +1543,7 @@ export function App() {
           <button
             type="button"
             className="gv-mobile-backdrop"
-            aria-label="Close navigation drawer"
+            aria-label="Close the menu"
             onClick={() => {
               setSidebarOpen(false);
               setInspectorOpen(false);
@@ -1646,12 +1646,12 @@ export function App() {
             <div
               className="gv-banner"
               role="region"
-              aria-label="Workspace trust prompt"
+              aria-label="Do you trust this folder?"
               style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, padding: '8px 12px', fontSize: 12, flexWrap: 'wrap' }}
             >
               <span>
-                <strong>Trust workspace {workspaceTrustPrompt.path}?</strong>{' '}
-                Its repo-local skills and Git hooks stay inactive until you trust this folder once.
+                <strong>Do you trust the folder {workspaceTrustPrompt.path}?</strong>{' '}
+                Until you do, its skills stay off and its Git hooks don't run.
               </span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                 <button
@@ -1668,7 +1668,7 @@ export function App() {
                   disabled={workspaceTrustBusy}
                   onClick={() => void decideWorkspaceTrust(workspaceTrustPrompt.path, false)}
                 >
-                  Keep Restricted
+                  Not This Folder
                 </button>
               </span>
             </div>
@@ -1852,7 +1852,7 @@ export function App() {
         </main>
 
         {inspectorOpen && clientRef.current && (
-          <Suspense fallback={<aside className="gv-inspector"><div className="gv-lazy-fallback">Loading Cockpit…</div></aside>}>
+          <Suspense fallback={<aside className="gv-inspector"><div className="gv-lazy-fallback">Loading the Side Panel…</div></aside>}>
             <ClientStateBridge store={clientStore}>
               {(state) => (
                 <InspectorPanels

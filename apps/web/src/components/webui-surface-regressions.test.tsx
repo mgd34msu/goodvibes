@@ -1170,15 +1170,15 @@ describe('M14: GitHub PRs Load during Create PR does not wedge the Create PR but
         await flushMicrotasks();
       });
 
-      const repoInput = findInputByPlaceholder(doc.body, 'owner/repo');
-      const titleInput = findInputByPlaceholder(doc.body, 'PR title...');
+      const repoInput = findInputByPlaceholder(doc.body, 'owner/name');
+      const titleInput = findInputByPlaceholder(doc.body, 'New pull request: title');
       await act(async () => {
         fireInputChange(repoInput, 'acme/app');
         fireInputChange(titleInput, 'Fix widget');
       });
 
       // Start Create PR (stays in-flight)
-      const createBtn = findButton(doc.body, 'Create PR');
+      const createBtn = findButton(doc.body, 'Create');
       await act(async () => {
         createBtn.click();
         await flushMicrotasks();
@@ -1199,9 +1199,9 @@ describe('M14: GitHub PRs Load during Create PR does not wedge the Create PR but
         await flushMicrotasks();
       });
       expect(doc.body.textContent).not.toContain('Creating…');
-      expect(findButton(doc.body, 'Create PR').disabled).toBe(true); // disabled only because title cleared to ''
+      expect(findButton(doc.body, 'Create').disabled).toBe(true); // disabled only because title cleared to ''
       expect(titleInput.value).toBe('');
-      expect(notifications.some((n) => n.msg.includes('Created GitHub pull request') && n.tone === 'success')).toBe(true);
+      expect(notifications.some((n) => n.msg.includes('The pull request is on GitHub') && n.tone === 'success')).toBe(true);
     } finally {
       act(() => root.unmount());
     }
@@ -1288,7 +1288,7 @@ describe('L12: BranchCompareDrawer reports session.detail loading & error instea
       });
 
       const bodyText = doc.body.textContent;
-      expect(bodyText).toContain('Failed to load branch transcript: Session branch B not found');
+      expect(bodyText).toContain('The other chat could not be loaded: Session branch B not found');
       expect(bodyText).toContain('Retry');
       expect(bodyText).not.toContain('Hello from Branch A');
       expect(notifications.some((n) => n.msg.includes('Session branch B not found') && n.tone === 'error')).toBe(true);
@@ -1600,7 +1600,7 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
         await flushMicrotasks();
       });
       await act(async () => {
-        fireInputChange(findInputByPlaceholder(doc.body, 'owner/repo'), 'acme/app');
+        fireInputChange(findInputByPlaceholder(doc.body, 'owner/name'), 'acme/app');
       });
       await act(async () => {
         findButton(doc.body, 'Load').click();

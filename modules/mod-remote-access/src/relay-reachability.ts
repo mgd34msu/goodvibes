@@ -1231,7 +1231,7 @@ export function wrapDispatchWithStepUp(
             code: 'STEP_UP_REQUIRED',
             refusalCode: 'binding-mismatch',
             ...describeStepUpRefusal('binding-mismatch'),
-            error: 'Daemon relay identity rotated during step-up verification; mint a fresh challenge and retry.',
+            error: 'The relay got a new key while the passkey was checked. Try again.',
           })),
         };
       }

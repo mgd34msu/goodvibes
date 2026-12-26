@@ -551,8 +551,8 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
       />,
     );
     expect(html).toContain('ABCD-1234');
-    expect(html).toContain('Dismiss &amp; Keep Current Daemon');
-    expect(html).toContain('Pairing handoff ready');
+    expect(html).toContain('Don&#x27;t Connect');
+    expect(html).toContain('You opened a link that pairs this device');
 
     // Same-origin #pair= while connected also renders dismiss action
     const sameOriginHtml = renderToStaticMarkup(
@@ -564,7 +564,7 @@ describe('Modal z-index hierarchy, session fork protection, destructive confirma
       />,
     );
     expect(sameOriginHtml).toContain('LOCAL-9999');
-    expect(sameOriginHtml).toContain('Dismiss &amp; Keep Current Daemon');
+    expect(sameOriginHtml).toContain('Don&#x27;t Connect');
 
     // Without pending pair or notice, connected ConnectionGate stays hidden
     const connectedQuiet = renderToStaticMarkup(

@@ -15,6 +15,7 @@ import {
   type PermissionMode,
   type ProjectRecord,
   type ProjectResolver,
+  type SecretChanges,
 } from '@goodvibes/contracts';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
@@ -500,6 +501,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly secretPort?: {
     get(key: string): string | undefined;
     set(key: string, value: string): void;
+    setAll(changes: SecretChanges): void;
     delete(key: string): boolean;
     has?(key: string): boolean;
   } | undefined;
@@ -763,6 +765,7 @@ export function createDefaultOptInCatalog(deps: {
         get: vaultSecretResolver,
         getAsync: vaultSecretResolverAsync,
         set: (key: string, value: string): void => { deps.secretPort!.set(key, value); },
+        setAll: (changes: SecretChanges): void => { deps.secretPort!.setAll(changes); },
         delete: (key: string): boolean => deps.secretPort!.delete(key),
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
       }
@@ -771,6 +774,7 @@ export function createDefaultOptInCatalog(deps: {
     ? {
         get: vaultSecretResolverAsync,
         set: (key: string, value: string): void => { deps.secretPort!.set(key, value); },
+        setAll: (changes: SecretChanges): void => { deps.secretPort!.setAll(changes); },
         delete: (key: string): boolean => deps.secretPort!.delete(key),
         ...(deps.secretPort.has ? { has: (key: string): boolean => deps.secretPort!.has!(key) } : {}),
       }
@@ -834,23 +838,6 @@ export function createDefaultOptInCatalog(deps: {
         return false;
       }
     };
-  };
-  const resolveHomeAssistantBaseUrl = (): string | undefined => {
-    try {
-      const haTable = deps.db
-        .query<{ name: string }, []>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'mod_homeassistant_config'",
-        )
-        .get();
-      if (!haTable) return undefined;
-      const row = deps.db
-        .query<{ base_url: string }, []>('SELECT base_url FROM mod_homeassistant_config WHERE id = 1')
-        .get();
-      const trimmed = row?.base_url?.trim();
-      return trimmed || undefined;
-    } catch {
-      return undefined;
-    }
   };
   const browserSecretPort = deps.secretPort
     ? {
@@ -1419,14 +1406,17 @@ export function createDefaultOptInCatalog(deps: {
       });
     }),
     entry('mod-channels', async () => {
-      const { createChannelsModule } = await import('@goodvibes/mod-channels');
+      const [{ createChannelsModule }, { SAVED_ADDRESS, savedAddress }] = await Promise.all([
+        import('@goodvibes/mod-channels'),
+        import('@goodvibes/mod-homeassistant'),
+      ]);
       return wrapModuleWithWarmSecrets(createChannelsModule(deps.db, deps.exposure, undefined, {
         secretResolver: vaultSecretResolver,
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
         warmSecrets: warmExternalSecrets,
-        resolveHomeAssistantBaseUrl,
+        resolveHomeAssistantBaseUrl: () => savedAddress(deps.db, vaultSecretResolver(SAVED_ADDRESS)),
         onInboundMessage: deps.onChannelInbound,
         onMessagesLeftOut: deps.onChannelMessagesLeftOut,
         isInSession: deps.isMessageInSession,
@@ -1676,26 +1666,21 @@ export function createDefaultOptInCatalog(deps: {
               if (!deps.secretPort) {
                 throw new Error('Encrypted secrets store is unavailable');
               }
-              const key = peerOutboundTokenSecretKey(p.linkId);
+              const { secretPort } = deps;
+              const names = peerOutboundTokenCandidateKeys({ id: p.linkId });
               if (p.clear === true && !p.bearerToken) {
-                let clearedAny = false;
-                for (const candidateKey of peerOutboundTokenCandidateKeys({ id: p.linkId })) {
-                  if (deps.secretPort.delete(candidateKey)) {
-                    clearedAny = true;
-                  }
-                }
-                return { ok: true, linkId: p.linkId, stored: false, cleared: clearedAny };
+                const cleared = names.some((name) => secretPort.get(name) !== undefined);
+                secretPort.setAll(Object.fromEntries(names.map((name) => [name, null])));
+                return { ok: true, linkId: p.linkId, stored: false, cleared };
               }
               const link = activePeerStore?.getLinkById(p.linkId) ?? undefined;
               if (!link || !link.enabled || link.revokedAt !== undefined) {
                 throw new Error('This computer is no longer linked.');
               }
-              deps.secretPort.set(key, p.bearerToken!);
-              for (const candidateKey of peerOutboundTokenCandidateKeys({ id: link.id })) {
-                if (candidateKey !== key) {
-                  deps.secretPort.delete(candidateKey);
-                }
-              }
+              secretPort.setAll({
+                ...Object.fromEntries(names.map((name) => [name, null])),
+                [peerOutboundTokenSecretKey(link.id)]: p.bearerToken!,
+              });
               return { ok: true, linkId: link.id, stored: true };
             },
           });

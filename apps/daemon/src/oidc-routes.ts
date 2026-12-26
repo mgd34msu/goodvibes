@@ -28,6 +28,7 @@ import {
 import type { DaemonContext } from './daemon-context.ts';
 import type { HttpRequestHelpers } from './http/shared.ts';
 import { rootFrom } from './http/web-page.ts';
+import { saveWithKeys } from './save-with-keys.ts';
 
 export const OIDC_CONFIG_SETTING_KEY = 'auth.oidc.config';
 export const OIDC_REVOKED_USERS_SETTING_KEY = 'auth.oidc.revokedUsers';
@@ -644,14 +645,12 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
         const { OidcSsoService: OidcSsoServiceCtor } = await import('@goodvibes/mod-remote-access');
         new OidcSsoServiceCtor(cfg, { nowFn: daemon.clockNow });
 
-        if (p.clearClientSecret) {
-          daemon.secrets.delete(OIDC_CLIENT_SECRET_KEY);
-        } else if (p.clientSecret !== undefined && p.clientSecret.trim().length > 0) {
-          daemon.secrets.set('oidc.clientSecret', p.clientSecret.trim(), 'daemon-needed');
-        }
-
         const prevCfg = readStoredConfig();
-        daemon.sink.setSetting(OIDC_CONFIG_SETTING_KEY, cfg);
+        saveWithKeys(
+          daemon.sink.db,
+          () => daemon.sink.setSetting(OIDC_CONFIG_SETTING_KEY, cfg),
+          () => daemon.secrets.setAll({ [OIDC_CLIENT_SECRET_KEY]: p.clearClientSecret ? null : p.clientSecret?.trim() || undefined }),
+        );
         cachedService = null;
         cachedConfigJson = '';
         const normalizeList = (items?: readonly string[]): readonly string[] | null =>

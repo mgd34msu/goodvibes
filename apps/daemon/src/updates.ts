@@ -3,9 +3,12 @@ import { compareVersions, type DaemonAutoUpdater, type DaemonUpdateStatus } from
 import type { BootReceipt, BootRollbackCoordinator } from './boot-rollback.ts';
 import type { CheckoutUpdate, CheckoutVersion } from './checkout-update.ts';
 
-/** How long the newest version holds, and how long the end of an update is told after a restart. */
+/** How long the newest version holds. */
 const KNOWN_FOR_MS = 60 * 60_000;
+/** How long the end of an update from before a restart still stands there once somebody has seen it. */
 const RESULT_SHOWN_MS = 5 * 60_000;
+/** An end that says nothing about whether it was shown is new when this start came so soon after it. */
+const JUST_ENDED_MS = 5 * 60_000;
 const IDLE_LOOK_MS = 1_000;
 
 export interface UpdatesHost {
@@ -36,19 +39,27 @@ export class Updates {
   private job: UpdateJob | undefined;
   private known: { readonly until: number; readonly newest: string; readonly isNewer: boolean } | undefined;
   private installedLabel: string | undefined;
-  private readonly startedAt = Date.now();
+  /** How the last update before this start ended, while nobody had seen it yet when this start began. */
+  private readonly endBefore: UpdateJob | undefined;
+  /** When the end that is told now was first shown. */
+  private shownAt: number | undefined;
   /** The user has looked again since the last update ended. */
   private isEndOld = false;
   private switching: Promise<void> | undefined;
   private isEnding = false;
 
-  constructor(private readonly host: UpdatesHost) {}
+  constructor(private readonly host: UpdatesHost) {
+    this.endBefore = this.endBeforeStart();
+  }
 
-  async overview(): Promise<UpdateOverview> {
-    const job = this.job ?? (this.isEndOld ? undefined : this.jobBeforeRestart());
+  /** `isShown`: for the user to see, and not only for a program that asks. */
+  async overview(isShown = false): Promise<UpdateOverview> {
+    const found = this.job ?? (this.isEndOld || (this.shownAt !== undefined && Date.now() - this.shownAt > RESULT_SHOWN_MS) ? undefined : this.endBefore);
+    const job = found && { ...found, ...(found.status !== 'running' && this.shownAt === undefined ? { isUntold: true } : {}) };
     const installed = await this.installed();
     const { newest, isNewer } = this.known ?? this.triedBefore(installed);
     const problem = newest !== undefined && isNewer ? this.problem(newest) : undefined;
+    if (isShown && (job ? job.status !== 'running' : problem)) this.noteShown();
     return {
       installed,
       ...(newest !== undefined ? { newest } : {}),
@@ -56,6 +67,15 @@ export class Updates {
       ...(job ? { job } : {}),
       ...(problem ? { problem } : {}),
     };
+  }
+
+  private noteShown(): void {
+    this.shownAt ??= Date.now();
+    try {
+      this.host.bootRollback.noteNewestReceipt(false);
+    } catch (err) {
+      console.warn(`[goodvibes-daemon] It could not be written down that the end of the update was shown: ${reasonOf(err)}`);
+    }
   }
 
   /** The version this one was last to be updated to, when that has failed. Nobody has looked for a newer one since the start. */
@@ -104,7 +124,7 @@ export class Updates {
         this.know(newest, compareVersions(newest, version) > 0);
       }
     }
-    return this.overview();
+    return this.overview(true);
   }
 
   /** Begins the update and says so at once. One that runs already is joined. */
@@ -132,6 +152,7 @@ export class Updates {
 
   private say(message: string): void {
     this.job = { status: 'running', message };
+    this.shownAt = undefined;
   }
 
   private noteFailure(version: string, reason: string, stayed: string | undefined, more = ''): void {
@@ -149,13 +170,17 @@ export class Updates {
     return this.installedLabel;
   }
 
-  /** An update ends with a restart, so its end is told by the service that runs then. */
-  private jobBeforeRestart(): UpdateJob | undefined {
-    if (Date.now() - this.startedAt > RESULT_SHOWN_MS) return undefined;
-    const last = this.host.bootRollback.getReceipts().at(-1);
-    if (!last || last.at > this.startedAt || this.startedAt - last.at > RESULT_SHOWN_MS) return undefined;
-    if (last.kind === 'update') return { status: 'done', message: last.message };
-    return last.kind === 'update-recovered' ? undefined : { status: 'failed', message: last.message };
+  /** An update ends with a restart, so its end is told by the service that runs then, or by the next one that somebody asks. */
+  private endBeforeStart(): UpdateJob | undefined {
+    const { bootRollback } = this.host;
+    const last = bootRollback.getReceipts().at(-1);
+    if (!last || last.kind === 'update-recovered' || !(last.isUntold ?? Date.now() - last.at <= JUST_ENDED_MS)) return undefined;
+    try {
+      bootRollback.noteNewestReceipt(true);
+    } catch {
+      // Then only this service tells it.
+    }
+    return { status: last.kind === 'update' ? 'done' : 'failed', message: last.message };
   }
 
   private expectAllowed(): void {

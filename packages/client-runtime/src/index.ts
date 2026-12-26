@@ -6,6 +6,7 @@ export * from './ranking.ts';
 export * from './model-options.ts';
 export * from './board.ts';
 export * from './program-state.ts';
+export * from './state-words.ts';
 export * from './saved-rules.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';

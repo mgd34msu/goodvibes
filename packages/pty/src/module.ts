@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { untilSandboxIsKnown } from '@goodvibes/sandbox';
 import { type PtyAccessContext, PtyManager } from './manager.ts';
 
 export interface CreatePtyModuleOptions {
@@ -30,7 +31,10 @@ export function createPtyModule(manager: PtyManager, options?: CreatePtyModuleOp
           rows: z.number().int().positive().optional(),
           sessionId: z.string().min(1).optional(),
         }),
-        handler: async (p) => manager.create(p, caller()),
+        handler: async (p) => {
+          await untilSandboxIsKnown();
+          return manager.create(p, caller());
+        },
       });
       ctx.registerRpc({
         method: 'pty.write',

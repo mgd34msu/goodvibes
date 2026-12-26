@@ -17,6 +17,9 @@ import { isCodexLimitError, type CodexAccountLimits } from './usage-limits.ts';
 
 const needsSignIn = (error: Fields | undefined): boolean => error?.['codexErrorInfo'] === 'unauthorized';
 
+/** Between what Codex says in two turns for a goal. */
+const SEPARATOR = '\n\n';
+
 /** With its reply, stopped by the user, or with an error. */
 export type CodexTurnEnd = 'done' | 'cancelled' | Error;
 
@@ -35,12 +38,14 @@ export class CodexTurn {
   /** Codex has said that the reply came to its end, though it was to be stopped. */
   isComplete = false;
 
-  /** Commands whose end Codex has not reported yet. */
-  private readonly openCommands = new Set<string>();
+  /** What Codex has begun and not reported the end of yet, with its type. */
+  private readonly open = new Map<string, string>();
   private givenId: string | undefined;
   private readonly naming = Promise.withResolvers<void>();
   private readonly settling = Promise.withResolvers<DriverTurnResult>();
   private content = '';
+  /** How much of that is from earlier turns for the goal. */
+  private earlierLength = 0;
   private isSeparatorDue = false;
   private usage: DriverTurnUsage | undefined;
   /** The last error Codex does not get over by itself; the end of the turn can say less. */
@@ -58,6 +63,10 @@ export class CodexTurn {
     return this.givenId;
   }
 
+  get hasFailed(): boolean {
+    return this.lastError !== undefined;
+  }
+
   name(id: string | undefined): void {
     this.givenId ??= id;
     this.naming.resolve();
@@ -68,7 +77,26 @@ export class CodexTurn {
     this.isBetween = false;
     this.givenId = id;
     this.lastError = undefined;
+    this.earlierLength = this.content.length;
     this.isSeparatorDue = this.content !== '';
+  }
+
+  /** Shows what of its last turn never came, from how Codex has stored it. */
+  catchUp(items: readonly Fields[]): void {
+    for (const item of items) {
+      if (item['status'] !== 'inProgress' && this.open.has(String(item['id']))) this.onItemEnd(item);
+    }
+    const stored = items.map(({ type, text }) => (type === 'agentMessage' && typeof text === 'string' ? text : '')).join('');
+    const said = this.content.slice(this.earlierLength && this.earlierLength + SEPARATOR.length);
+    if (stored.startsWith(said)) this.say(stored.slice(said.length));
+  }
+
+  private say(text: string): void {
+    if (!text) return;
+    const delta = this.isSeparatorDue ? `${SEPARATOR}${text}` : text;
+    this.isSeparatorDue = false;
+    this.content += delta;
+    this.tell((callbacks) => { callbacks.onDelta(delta); });
   }
 
   /** What the user's side does with a report must not end the reply. */
@@ -105,15 +133,9 @@ export class CodexTurn {
 
   note(method: string, params: Fields): void {
     switch (method) {
-      case 'item/agentMessage/delta': {
-        const said = params['delta'];
-        if (typeof said !== 'string' || !said) return;
-        const delta = this.isSeparatorDue ? `\n\n${said}` : said;
-        this.isSeparatorDue = false;
-        this.content += delta;
-        this.tell((callbacks) => { callbacks.onDelta(delta); });
+      case 'item/agentMessage/delta':
+        if (typeof params['delta'] === 'string') this.say(params['delta']);
         return;
-      }
       case 'item/started':
         this.onItemStart(record(params['item']) ?? params);
         return;
@@ -152,15 +174,16 @@ export class CodexTurn {
   }
 
   private leaveCommands(): void {
-    for (const callId of this.openCommands) {
+    for (const [callId, type] of this.open) {
+      if (type !== 'commandExecution') continue;
       this.tell((callbacks) => { void callbacks.onToolResult(callId, 'done', 'Still running in the background'); });
     }
-    this.openCommands.clear();
+    this.open.clear();
   }
 
   private onItemStart(item: Fields): void {
     const type = String(item['type'] ?? 'tool');
-    if (type === 'commandExecution') this.openCommands.add(String(item['id']));
+    this.open.set(String(item['id']), type);
     if (type === 'contextCompaction') this.tell((callbacks) => { callbacks.onCompaction?.('running'); });
     this.noteChangedFiles(item);
     if (!isCodexWorkItem(type)) return;
@@ -188,7 +211,7 @@ export class CodexTurn {
     const type = String(item['type'] ?? 'tool');
     if (type === 'contextCompaction') this.tell((callbacks) => { callbacks.onCompaction?.('done'); });
     const callId = String(item['id'] ?? '');
-    this.openCommands.delete(callId);
+    this.open.delete(callId);
     if (!callId || !isCodexWorkItem(type)) return;
     const status = item['status'] === 'failed' || item['status'] === 'declined' ? 'error' : 'done';
     const { detail, error } = codexItemOutcome(item);

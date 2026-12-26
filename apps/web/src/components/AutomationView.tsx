@@ -931,9 +931,9 @@ export function AutomationView(props: {
                 <input className="gv-input" aria-label="What the command does" placeholder="What it does" value={grantDesc} onChange={(e) => setGrantDesc(e.target.value)} />
                 <div className="gv-row">
                   <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="Program" placeholder="Program, such as bun" value={grantCmd} onChange={(e) => setGrantCmd(e.target.value)} />
-                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="What the program is given" placeholder="What it is given, such as run lint (optional)" value={grantArgs} onChange={(e) => setGrantArgs(e.target.value)} />
+                  <input className="gv-input gv-mono" style={{ flex: 1 }} aria-label="What the program is given" placeholder="Such as run lint" value={grantArgs} onChange={(e) => setGrantArgs(e.target.value)} />
                 </div>
-                <input className="gv-input gv-mono" aria-label="Folder the command runs in" placeholder="Folder it runs in (optional, else the trigger's project)" value={grantCwd} onChange={(e) => setGrantCwd(e.target.value)} />
+                <input className="gv-input gv-mono" aria-label="Folder the command runs in" placeholder="Folder, if not the project's" value={grantCwd} onChange={(e) => setGrantCwd(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn gv-btn-accent"
@@ -1012,7 +1012,7 @@ export function AutomationView(props: {
               <div className="gv-card">
                 <strong>Watch a File or Folder</strong>
                 <div className="gv-muted" style={{ fontSize: 12 }}>A folder is watched with everything in it, except .git, node_modules and .goodvibes.</div>
-                <input className="gv-input" aria-label="Path in the project" placeholder="Path in the project, such as package.json" value={watcherPath} onChange={(e) => setWatcherPath(e.target.value)} />
+                <input className="gv-input" aria-label="Path in the project" placeholder="Its path in the project" value={watcherPath} onChange={(e) => setWatcherPath(e.target.value)} />
                 <input className="gv-input" aria-label="Name of what is watched" placeholder="Name (optional)" value={watcherLabel} onChange={(e) => setWatcherLabel(e.target.value)} />
                 <div className="gv-row">
                   <button

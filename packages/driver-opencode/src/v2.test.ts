@@ -32,6 +32,7 @@ function openStandIn(answers: {
   };
   const session: DriverSession = openCodeV2Session({
     server: { baseClean: 'http://127.0.0.1:41902', headers: {}, fetchImpl },
+    isShared: true,
     sessionOpts: { sessionId: 'gv_1', cwd: '/tmp/ws', ...(answers.onOwnTurn ? { onOwnTurn: answers.onOwnTurn } : {}) },
     remoteSessionId: 'ses_own',
     reopened: false,
@@ -46,7 +47,7 @@ function openStandIn(answers: {
     },
     moveTo: async () => {},
     beforeTurn: async () => {},
-    onStop: () => {},
+    stopCalls: () => {},
     systemAppend: '',
     handoffPrefix: '',
     startedAnew: false,

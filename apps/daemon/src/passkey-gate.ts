@@ -2,6 +2,10 @@
 import { toPrincipalKey, type AuthPrincipal } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
 
+export const PASSKEYS_ARE_OFF = 'This needs a passkey, and the module “Remote Access”, which checks passkeys, is switched off.';
+export const PASSKEY_NOT_CHECKED = 'The passkey could not be checked. Try again.';
+export const RELAY_KEY_IS_NEW = 'The relay got a new key while the passkey was checked. Try again.';
+
 export interface CallFromElsewhere {
   readonly method: string;
   readonly riskClass: string;

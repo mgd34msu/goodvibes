@@ -96,7 +96,7 @@ export function RelayedPreview({ client, relayPath, title, viewportMode }: Previ
   if (hasLeft) {
     return (
       <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-        Blocked unexpected relayed preview iframe navigation.
+        The page tried to go to another address. Over a relay that doesn't work, so it is closed. Reload opens it again.
       </div>
     );
   }

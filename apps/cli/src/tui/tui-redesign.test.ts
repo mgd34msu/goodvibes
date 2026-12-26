@@ -1115,7 +1115,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('/skills\r');
       await flushMicrotasks();
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Filter skills');
+      expect(gridText(ctrl!)).toContain('Search skills');
       pressAnew(ctrl!, '\r'); // read SKILL.md into detail pane
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Run bun run validate first');
@@ -1125,8 +1125,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
 
       ctrl!.feedInput('/memory\r');
       // The list is read page by page
-      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Filter memories'); i += 1) await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Filter memories');
+      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Search memories'); i += 1) await flushMicrotasks();
+      expect(gridText(ctrl!)).toContain('Search memories');
       expect(gridText(ctrl!)).toContain('Repo Rule');
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();
@@ -1271,7 +1271,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         { path: 'src/new.ts', oldPath: 'src/old.ts', indexStatus: 'R', worktreeStatus: ' ' },
       ]))).toBe('Rename src/old.ts to src/new.ts');
 
-      // 2. Non-Git directory: `:wq` exits immediately without calling git RPCs
+      // 2. Non-Git directory: `:wq` exits and commits nothing, also when only Git can tell
       const nonGitCalls: string[] = [];
       let nonGitExited = false;
       await executeWriteQuit({
@@ -1279,11 +1279,15 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         write: () => {},
         exit: () => { nonGitExited = true; },
         client: {
-          call: async (method: string) => { nonGitCalls.push(method); return {}; },
+          call: async (method: string) => {
+            nonGitCalls.push(method);
+            throw new Error('git status failed: fatal: not a git repository (or any of the parent directories): .git');
+          },
+          getActiveRoute: () => ({ kind: 'lan' }),
         } as unknown as GoodVibesClient,
       });
       expect(nonGitExited).toBe(true);
-      expect(nonGitCalls).toEqual([]);
+      expect(nonGitCalls).toEqual(['git.status']);
 
       // 3. Git directory with dirty files: `:wq` stages -> commits with generated message -> waits -> exits!
       const gitCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -1314,7 +1318,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       expect(gitCalls.map((c) => c.method)).toEqual(['git.status', 'git.stage', 'git.commit']);
       expect(gitCalls[1]!.params['paths']).toEqual(['.']);
       expect(gitCalls[2]!.params['message']).toBe('Update apps files');
-      expect(wqOut.join('')).toContain('Commit complete: abc1234 Update apps files');
+      expect(wqOut.join('')).toContain('Committed abc1234 Update apps files');
       expect(gitExited).toBe(true);
 
       // 4. Git commit failure: reports error and does NOT exit!
@@ -1336,7 +1340,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
         } as unknown as GoodVibesClient,
       });
       expect(failedExited).toBe(false);
-      expect(failOut.join('')).toContain('[wq] Commit failed: pre-commit hook failed');
+      expect(failOut.join('')).toContain('Not committed: pre-commit hook failed');
 
       // 5. Full-screen TUI routes `:q` -> `/quit` and `:wq` -> `:wq` cleanly without rendering chat bubbles
       const executedLines: string[] = [];

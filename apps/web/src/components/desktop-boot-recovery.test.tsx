@@ -447,8 +447,8 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
     const html = renderToStaticMarkup(
       <ConnectionGate connection="disconnected" lastError="ECONNREFUSED" onReconnect={() => {}} />,
     );
-    expect(html).not.toContain('Desktop Boot Recovery');
-    expect(html).not.toContain('Restart Local Daemon');
+    expect(html).not.toContain('Service on This Computer');
+    expect(html).not.toContain('Restart the Service');
   });
 
   test('renders diagnostics, updates on goodvibes:daemon-boot-error, and restarts + reconnects on button click', async () => {
@@ -516,7 +516,7 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
         await flushMicrotasks();
       });
 
-      expect(doc.body.textContent).toContain('Desktop Boot Recovery');
+      expect(doc.body.textContent).toContain('Service on This Computer');
       expect(doc.body.textContent).toContain('Daemon exited with code 1');
       expect(doc.body.textContent).toContain('desktop-daemon-boot.log');
       expect(doc.body.textContent).toContain('[101] Fatal: SQLite locked');
@@ -536,7 +536,7 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
       expect(invoked).toContain('get_daemon_boot_diagnostics');
 
       // Failed restart updates log tail and error without reconnecting
-      const restartBtn = findButtonByText(doc.body, 'Restart Local Daemon');
+      const restartBtn = findButtonByText(doc.body, 'Restart the Service');
       await act(async () => {
         restartBtn.click();
         await flushMicrotasks();
@@ -553,15 +553,15 @@ describe('Desktop Boot Recovery panel in ConnectionGate', () => {
         await flushMicrotasks();
       });
       expect(doc.body.textContent).toContain('GoodVibes is starting (process 77)…');
-      expect(doc.body.textContent).not.toContain('Desktop Boot Recovery');
+      expect(doc.body.textContent).not.toContain('Service on This Computer');
 
       // Successful restart discovers local daemon and triggers reconnect
       restartShouldSucceed = true;
       await act(async () => {
-        findButtonByText(doc.body, 'Restart Local Daemon').click();
+        findButtonByText(doc.body, 'Restart the Service').click();
         await flushMicrotasks();
       });
-      expect(doc.body.textContent).toContain('daemon reachable');
+      expect(doc.body.textContent).toContain('Started goodvibes-daemon');
       expect(doc.body.textContent).toContain('[104] GoodVibes daemon listening on 127.0.0.1:4878');
       expect(reconnects).toEqual([{ wsUrl: 'ws://127.0.0.1:4878/ws', token: 'recovered_tok' }]);
     } finally {
@@ -796,10 +796,9 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
         await flushMicrotasks();
       });
 
-      expect(doc.body.textContent).toContain('Annotate Screenshot');
+      expect(doc.body.textContent).toContain('Draw on the Screenshot');
       expect(doc.body.textContent).toContain('640×480');
-      expect(doc.body.textContent).toContain('Draw');
-      expect(doc.body.textContent).toContain('Rect');
+      expect(doc.body.textContent).toContain('Box');
       expect(doc.body.textContent).toContain('Arrow');
 
       await act(async () => {
@@ -833,7 +832,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
         onRevertHunk={() => {}}
       />,
     );
-    expect(webDiffHtml).not.toContain('Reveal in Folder');
+    expect(webDiffHtml).not.toContain('Show in Folder');
     expect(webDiffHtml).not.toContain('Open File');
 
     // Desktop shell shows Reveal/Open buttons and invokes reveal_in_file_manager + open_workspace_file
@@ -885,7 +884,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
         await flushMicrotasks();
       });
 
-      const revealDiffBtn = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Reveal src/app.ts in folder')[0];
+      const revealDiffBtn = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Show src/app.ts in its folder')[0];
       const openDiffBtn = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.getAttribute('aria-label') === 'Open src/app.ts')[0];
       expect(revealDiffBtn).toBeDefined();
       expect(openDiffBtn).toBeDefined();
@@ -893,7 +892,7 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
       await act(async () => {
         revealDiffBtn!.click();
         openDiffBtn!.click();
-        findButtonByText(doc.body, 'Reveal in Folder').click();
+        findButtonByText(doc.body, 'Show in Folder').click();
         findButtonByText(doc.body, 'Open File').click();
         await flushMicrotasks();
       });

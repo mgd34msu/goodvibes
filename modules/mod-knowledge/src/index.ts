@@ -10,7 +10,7 @@ import {
   textPiece,
   unrefTimer,
 } from '@goodvibes/contracts';
-import { matchOfWord, rowsWithWord, runSchemaMigrations, searchedWords, type IndexedTexts } from '@goodvibes/kernel';
+import { matchOfWord, rowsWithWord, runSchemaMigrations, searchedWords, wordsOf, type IndexedTexts } from '@goodvibes/kernel';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
 import { connectionsOf, type KnowledgeConnections } from './connections.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
@@ -1559,7 +1559,8 @@ export class KnowledgeGraphStore {
     const terms = searchedWords(query);
     if (terms.length > 0) {
       try {
-        const ftsExpr = terms.map((t) => matchOfWord(this.db, 'mod_knowledge_fts', t)).join(' OR ');
+        const words = wordsOf(this.db, 'mod_knowledge_fts');
+        const ftsExpr = terms.map((t) => matchOfWord(words, t)).join(' OR ');
         const ftsRows = this.db.query<
           RawKnowledgeNodeRow & { readonly bm25_rank: number },
           (string | number)[]

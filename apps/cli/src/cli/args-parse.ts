@@ -239,11 +239,11 @@ export const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
     'Example: goodvibes run "Summarize git status" --output json --max-turns 5',
   ].join('\n'),
   trust: [
-    'goodvibes trust [path] — Trust a workspace folder once to activate its repo-local skills and to run its Git hooks on your commits',
+    'goodvibes trust [path] — Trust a folder once: its skills are on then, and its Git hooks run when you commit',
     'Example: goodvibes trust .',
   ].join('\n'),
   untrust: [
-    'goodvibes untrust [path] — Mark a workspace folder as untrusted (keeps repo-local skills and Git hooks inactive)',
+    'goodvibes untrust [path] — Trust a folder no more: its skills and its Git hooks stay off',
     'Example: goodvibes untrust .',
   ].join('\n'),
   workflows: [
@@ -1059,7 +1059,7 @@ export function formatCliHelpText(parsed: Pick<ParsedCliArgs, 'helpTarget' | 'su
     '  goodvibes import-v3 [--source <dir>] [--archive-v3] One-way read-only migration from v3 (optional archive to ~/.goodvibes/v3)',
     '  goodvibes completion <bash|zsh|fish>       Print shell completions',
     '',
-    'Interactive TUI Shortcuts: Ctrl+K Palette/Modals · Ctrl+R History · Shift+Tab Mode · Ctrl+O Fleet · !cmd Shell · /help',
+    'Keys in the terminal app: Ctrl+K search and actions · Ctrl+R what you wrote · Shift+Tab autonomy · Ctrl+O fleet · !cmd shell · /help',
     'Exit codes: 0 success, 1 error, 2 invalid usage, 3 unsettled/budget, 124 timeout, 130 cancelled.',
     '',
   ].join('\n');

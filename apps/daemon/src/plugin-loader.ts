@@ -160,6 +160,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'skills_read',
   'ssh_hosts',
   'tailscale_status',
+  'workflows_list',
   'workflows_run',
 ]);
 

@@ -37,6 +37,9 @@ export const WorkflowRunViewSchema = z.object({
 });
 export type WorkflowRunView = z.infer<typeof WorkflowRunViewSchema>;
 
+/** A run that starts, waits, goes on or ends says so with a node of the fleet that has this before its id. */
+export const WORKFLOW_NODE_PREFIX = 'svc_workflow_';
+
 export const MessagePartSchema = z.discriminatedUnion('kind', [
   /** Reply text from `at` in the message's content up to the next text; `text` when the content no longer has it. */
   z.object({ kind: z.literal('text'), at: z.number().int().nonnegative(), text: z.string().optional() }),

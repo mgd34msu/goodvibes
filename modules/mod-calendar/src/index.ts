@@ -142,6 +142,24 @@ function clockAsUtcMs(ms: number, timeZone: string): number {
   return Math.abs(clockMs - ms) <= 2 * DAY_MS ? clockMs : ms;
 }
 
+/** The moment the clock in `timeZone` shows what `clockAsUtcMs` made of it. */
+function clockToMs(clockMs: number, timeZone: string): number {
+  const clock = new Date(clockMs);
+  return zonedWallClockToUtcMs({
+    year: clock.getUTCFullYear(), month: clock.getUTCMonth() + 1, day: clock.getUTCDate(),
+    hour: clock.getUTCHours(), minute: clock.getUTCMinutes(), second: clock.getUTCSeconds(),
+  }, timeZone);
+}
+
+const WEEKDAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
+
+/** The rule of a series that has moved by so many days: a weekly one can name its weekdays, and they move along. */
+function moveWeekdays(rrule: string, days: number): string {
+  if (!rrule.includes('FREQ=WEEKLY')) return rrule;
+  return rrule.replace(/BYDAY=((?:SU|MO|TU|WE|TH|FR|SA)(?:,(?:SU|MO|TU|WE|TH|FR|SA))*)/, (_, named: string) =>
+    `BYDAY=${named.split(',').map((day) => WEEKDAYS[(((WEEKDAYS.indexOf(day) + days) % 7) + 7) % 7]).join(',')}`);
+}
+
 /** When an event is, in words for the agent: its dates when it is all day, else its times on the clock of `timeZone`. */
 function describeWhen(ev: CalendarEventRecord, timeZone: string): string {
   if (ev.allDay) {
@@ -312,6 +330,9 @@ function normalizeRsvpStatus(raw?: string): RsvpStatus {
 const MAX_RRULE_INTERVAL = 10_000;
 /** The most events the agent is given for one question. */
 const MAX_AGENT_EVENTS = 500;
+/** So much of the notes of all these events together, but at least the start of each. */
+const AGENT_NOTES_CHARS = 8_000;
+const MIN_AGENT_NOTE_CHARS = 80;
 const MAX_RRULE_LENGTH = 1_024;
 /** How many stored events are looked at in one go for whether their feed still has them. */
 const ROWS_AT_A_STRETCH = 200;
@@ -3022,16 +3043,38 @@ export class CalendarStore {
     return ev.remoteHref ? 'CalDAV' : undefined;
   }
 
+  /** `keptElsewhere` for many events: each calendar is looked up once. */
+  private keepers(): (ev: CalendarEventRecord) => string | undefined {
+    const known = new Map<string, string | undefined>();
+    return (ev) => {
+      const source = `${ev.accountId ?? ''}\0${ev.subscriptionId ?? ''}\0${ev.remoteHref ? 1 : 0}\0${ev.id.startsWith('gcal_') ? 1 : 0}`;
+      if (!known.has(source)) known.set(source, this.keptElsewhere(ev));
+      return known.get(source);
+    };
+  }
+
+  /** The events of `range()` for a screen, each with the other calendar it is kept in, if any: only there can it be changed. */
+  withKeeper(events: readonly CalendarEventRecord[]): Array<CalendarEventRecord & { readonly keptIn?: string }> {
+    const keeperOf = this.keepers();
+    return events.map((ev) => {
+      const keptIn = keeperOf(ev);
+      return keptIn === undefined ? ev : { ...ev, keptIn };
+    });
+  }
+
   /** The events of `range()` as the agent reads them: one line each, with the id to change it by, or the calendar it is kept in. */
   listForAgent(events: readonly CalendarEventRecord[]): string {
     const zone = this.localTimeZone();
     const lines = [`Times are in ${zone}.`];
     const seriesIds = new Set<string>();
-    const elsewhere = new Map<string, string | undefined>();
+    const keeperOf = this.keepers();
+    const notesOf = (ev: CalendarEventRecord): string => ev.notes?.replace(/\s+/g, ' ').trim() ?? '';
+    const withNotes = events.filter(notesOf).length;
+    const areNotesWhole = withNotes === 1 || events.reduce((sum, ev) => sum + notesOf(ev).length, 0) <= AGENT_NOTES_CHARS;
+    const notesRoom = areNotesWhole ? Number.POSITIVE_INFINITY : Math.max(MIN_AGENT_NOTE_CHARS, Math.floor(AGENT_NOTES_CHARS / withNotes));
+    let isNoteCut = false;
     for (const ev of events) {
-      const source = `${ev.accountId ?? ''}\0${ev.subscriptionId ?? ''}\0${ev.remoteHref ? 1 : 0}\0${ev.id.startsWith('gcal_') ? 1 : 0}`;
-      if (!elsewhere.has(source)) elsewhere.set(source, this.keptElsewhere(ev));
-      const keptIn = elsewhere.get(source);
+      const keptIn = keeperOf(ev);
       let id = ev.id;
       if (!keptIn && CalendarStore.isSeries(ev)) {
         // The first date of a series has the plain id of the series. Here every date gets an id of its own.
@@ -3041,8 +3084,12 @@ export class CalendarStore {
         id = `${seriesId}${mark}`;
       }
       const place = ev.location ? ` (${ev.location})` : '';
-      lines.push(`- ${describeWhen(ev, zone)}: ${ev.cancelled ? 'CANCELLED: ' : ''}${ev.title}${place} [${keptIn ? `in "${keptIn}"` : `id ${id}`}]`);
+      const notes = notesOf(ev);
+      const shownNotes = notes.length > notesRoom ? `${notes.slice(0, notesRoom).trimEnd()}…` : notes;
+      isNoteCut ||= shownNotes !== notes;
+      lines.push(`- ${describeWhen(ev, zone)}: ${ev.cancelled ? 'CANCELLED: ' : ''}${ev.title}${place} [${keptIn ? `in "${keptIn}"` : `id ${id}`}]${notes && ` Notes: ${shownNotes}`}`);
     }
+    if (isNoteCut) lines.push('Notes that end with "…" go on. Ask for the time of that one event to read them whole.');
     for (const seriesId of seriesIds) {
       const series = this.get(seriesId);
       if (series) lines.push(`Series ${seriesId}: "${series.title}", ${series.rrule ?? 'listed dates'}, first date ${describeWhen(series, zone)}`);
@@ -3054,20 +3101,12 @@ export class CalendarStore {
    * Change an event that is kept here: one event, one date of a series (by the id of that date), or a whole series, whose
    * start and end are those of its first date. What `changes` leaves out stays as it is; an empty text removes it.
    */
-  changeEvent(id: string, changes: {
-    readonly title: string;
-    readonly start?: AgentTime | undefined;
-    readonly end?: AgentTime | undefined;
-    readonly timeZone?: string | undefined;
-    readonly location?: string | undefined;
-    readonly notes?: string | undefined;
-    readonly rrule?: string | undefined;
-  }): { readonly before: CalendarEventRecord; readonly after: CalendarEventRecord } {
+  changeEvent(id: string, changes: EventChanges): { readonly before: CalendarEventRecord; readonly after: CalendarEventRecord } {
     const found = this.locate(id);
-    if (!found) throw new Error(`There is no event with the id "${id}". List the calendar again for its present id.`);
+    if (!found) throw new CalendarChangeError('This event is no longer in the calendar.', `The id was "${id}". List the calendar again for its present id.`);
     const { stored, dateMs } = found;
     const keptIn = this.keptElsewhere(stored);
-    if (keptIn) throw new Error(`This event is kept in "${keptIn}" and can only be changed there. Do not add a second one here; tell the person.`);
+    if (keptIn) throw new CalendarChangeError(`This event is kept in "${keptIn}" and can only be changed there.`, 'Do not add a second one here; tell the person.');
     if (changes.rrule !== undefined && (dateMs !== undefined || stored.recurrenceId)) {
       throw new Error('This id stands for one date of a series. To change how the series repeats, use the id of the series.');
     }
@@ -3092,7 +3131,7 @@ export class CalendarStore {
     const timeZone = changes.timeZone ?? oldZone ?? (changes.rrule ? this.localTimeZone() : undefined);
     const next = {
       ...rest,
-      title: changes.title,
+      title: changes.title ?? before.title,
       startIso: new Date(startMs).toISOString(),
       endIso: new Date(endMs).toISOString(),
       ...(allDay ? { allDay } : {}),
@@ -3110,24 +3149,52 @@ export class CalendarStore {
     return { before, after: this.changeSeries(stored, next) };
   }
 
+  /**
+   * Change an event the way somebody sees it in a calendar: `id` is that of the date they look at, and the times are those of
+   * this date, also when `scope` is the whole series. The series then moves by as much as the date did, on the clock.
+   */
+  changeShownEvent(id: string, scope: 'date' | 'series' | undefined, changes: EventChanges): CalendarEventRecord {
+    const found = this.locate(id);
+    if (!found) return this.changeEvent(id, changes).after;
+    const series = found.stored.recurrenceId ? this.seriesOf(found.stored) : found.stored;
+    if (!series || !CalendarStore.isSeries(series)) return this.changeEvent(id, changes).after;
+    const firstMs = Date.parse(series.startIso);
+    if (scope !== 'series') return this.changeEvent(found.stored.recurrenceId ? id : `${series.id}#${found.dateMs ?? firstMs}`, changes).after;
+    const { start, end } = changes;
+    if (!start || !end) return this.changeEvent(series.id, changes).after;
+
+    const shownMs = found.dateMs ?? Date.parse(found.stored.startIso);
+    const zone = series.timeZone ?? (series.allDay ? this.localTimeZone() : 'UTC');
+    const onClock = (ms: number, isDate = false): number => {
+      const clockMs = isDate ? ms : clockAsUtcMs(ms, zone);
+      return start.isDate ? Math.floor(clockMs / DAY_MS) * DAY_MS : clockMs;
+    };
+    const firstClockMs = onClock(firstMs, series.allDay) + onClock(start.ms, start.isDate) - onClock(shownMs, found.stored.allDay);
+    const newFirstMs = start.isDate ? firstClockMs : clockToMs(firstClockMs, zone);
+    return this.changeEvent(series.id, {
+      ...changes,
+      start: { ms: newFirstMs, isDate: start.isDate },
+      end: { ms: newFirstMs + end.ms - start.ms, isDate: end.isDate },
+      ...(series.allDay && !start.isDate ? { timeZone: zone } : {}),
+    }).after;
+  }
+
   /** Store a changed series. The dates it leaves out, adds or has changed move along with its start, on the clock of its zone. */
   private changeSeries(stored: CalendarEventRecord, next: CalendarEventRecord): CalendarEventRecord {
     const zoneOf = (ev: { readonly allDay?: boolean | undefined; readonly timeZone?: string | undefined }): string =>
       (ev.allDay ? 'UTC' : ev.timeZone ?? 'UTC');
     const movedByMs = clockAsUtcMs(Date.parse(next.startIso), zoneOf(next)) - clockAsUtcMs(Date.parse(stored.startIso), zoneOf(stored));
-    const moveAlong = (iso: string): string => {
-      const clock = new Date(clockAsUtcMs(Date.parse(iso), zoneOf(stored)) + movedByMs);
-      const ms = zonedWallClockToUtcMs({
-        year: clock.getUTCFullYear(), month: clock.getUTCMonth() + 1, day: clock.getUTCDate(),
-        hour: clock.getUTCHours(), minute: clock.getUTCMinutes(), second: clock.getUTCSeconds(),
-      }, zoneOf(next));
-      return new Date(ms).toISOString();
-    };
+    const moveAlong = (iso: string): string =>
+      new Date(clockToMs(clockAsUtcMs(Date.parse(iso), zoneOf(stored)) + movedByMs, zoneOf(next))).toISOString();
     const lastMoment = next.rrule === stored.rrule ? /UNTIL=(\d{8}T\d{6}Z?)/i.exec(next.rrule ?? '') : null;
     const lastIso = lastMoment ? parseIcsZonedDateTime(lastMoment[1]!, stored.timeZone)?.iso : undefined;
-    const rrule = lastMoment && lastIso
+    let rrule = lastMoment && lastIso
       ? next.rrule!.replace(lastMoment[0], `UNTIL=${moveAlong(lastIso).replace(/[-:]|\.\d{3}/g, '')}`)
       : next.rrule;
+    if (rrule && next.rrule === stored.rrule) {
+      const dayOf = (ev: CalendarEventRecord): number => Math.floor(clockAsUtcMs(Date.parse(ev.startIso), zoneOf(ev)) / DAY_MS);
+      rrule = moveWeekdays(rrule, dayOf(next) - dayOf(stored));
+    }
     const { exdates, rdates } = stored;
     const moved: CalendarEventRecord = {
       ...next,
@@ -3137,7 +3204,7 @@ export class CalendarStore {
     };
     const hasDateAt = (ms: number): boolean => expandRruleOccurrences({ ...moved, exdates: [] }, ms, ms, 200).some((ev) => Date.parse(ev.startIso) === ms);
     if (moved.rrule && (movedByMs !== 0 || moved.rrule !== stored.rrule) && !hasDateAt(Date.parse(moved.startIso))) {
-      throw new Error(`The rule ${moved.rrule} has no date on the new first date. Pass the rrule that goes with it as well.`);
+      throw new CalendarChangeError(`The series repeats by the rule ${moved.rrule}, which has no date on its new first day.`, 'Pass the rrule that goes with it as well.');
     }
 
     const changedDates = this.changedDatesOf(stored);
@@ -3176,19 +3243,44 @@ export class CalendarStore {
   }
 }
 
-/** A time the agent gives: a moment, or for an all-day event a date (in the form those are stored in). */
-interface AgentTime {
+/** A time that is given: a moment, or for an all-day event a date (in the form those are stored in). */
+interface GivenTime {
   readonly ms: number;
   readonly isDate: boolean;
 }
 
+interface EventChanges {
+  readonly title?: string | undefined;
+  readonly start?: GivenTime | undefined;
+  readonly end?: GivenTime | undefined;
+  readonly timeZone?: string | undefined;
+  readonly location?: string | undefined;
+  readonly notes?: string | undefined;
+  readonly rrule?: string | undefined;
+}
+
+/** Why an event cannot be changed, and what the agent can do about it. */
+class CalendarChangeError extends Error {
+  constructor(message: string, readonly advice: string) {
+    super(message);
+  }
+}
+
 const MIXED_TIMES = 'Give the start and the end both as dates (all day) or both as times.';
 
-function readAgentTime(raw: string, label: 'startIso' | 'endIso'): AgentTime {
+function readAgentTime(raw: string, label: 'startIso' | 'endIso'): GivenTime {
   const trimmed = raw.trim();
   const isDate = DATE_ONLY_ISO_RE.test(trimmed);
   const { ms } = parseStrictIso(isDate ? `${trimmed}T00:00:00Z` : trimmed, label);
   return { ms: isDate && label === 'endIso' ? ms + DAY_MS - 1000 : ms, isDate };
+}
+
+function changeForAgent(store: CalendarStore, id: string, changes: EventChanges): ReturnType<CalendarStore['changeEvent']> {
+  try {
+    return store.changeEvent(id, changes);
+  } catch (err) {
+    throw err instanceof CalendarChangeError ? new Error(`${err.message} ${err.advice}`) : err;
+  }
 }
 
 export function createCalendarModule(
@@ -3228,7 +3320,7 @@ export function createCalendarModule(
       kind: 'tool-pack',
       description: 'Multi-account calendar (Google OAuth / Graph / CalDAV), DST-accurate TZID RRULE recurrences, attendee RSVP, ICS subscriptions, and read-time exposure tainting',
       capabilities: [
-        'calendar.upsert', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
+        'calendar.upsert', 'calendar.change', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
         'calendar.syncCalDav', 'calendar.caldav.discover', 'calendar.syncGoogle', 'calendar.syncMicrosoftGraph',
         'calendar.accounts.register', 'calendar.accounts.list', 'calendar.accounts.remove',
         'calendar.subscriptions.add', 'calendar.subscriptions.list', 'calendar.subscriptions.sync', 'calendar.subscriptions.remove',
@@ -3309,6 +3401,28 @@ export function createCalendarModule(
         },
       });
       ctx.registerRpc({
+        method: 'calendar.change',
+        riskClass: 'admin',
+        description: 'Change an event that is kept here. What is left out stays as it is, and an empty location or notes removes it. The id and the times are those of the date that is shown; for a repeating event `scope` says whether this date changes (the default) or the whole series',
+        inputSchema: z.object({
+          id: z.string().min(1),
+          scope: z.enum(['date', 'series']).optional(),
+          title: z.string().trim().min(1).optional(),
+          startIso: z.string().min(1).optional(),
+          endIso: z.string().min(1).optional(),
+          allDay: z.boolean().optional(),
+          location: z.string().optional(),
+          notes: z.string().optional(),
+        }).refine((p) => (p.startIso === undefined) === (p.endIso === undefined), 'Give the start and the end together'),
+        handler: async ({ id, scope, title, startIso, endIso, allDay = false, location, notes }) => {
+          assertOwnerSession('calendar.change');
+          const times = startIso !== undefined && endIso !== undefined
+            ? { start: { ms: parseStrictIso(startIso, 'startIso').ms, isDate: allDay }, end: { ms: parseStrictIso(endIso, 'endIso').ms, isDate: allDay } }
+            : {};
+          return { event: requireStore().changeShownEvent(id, scope, { title, location, notes, ...times }) };
+        },
+      });
+      ctx.registerRpc({
         method: 'calendar.range',
         riskClass: 'admin',
         description: 'Query calendar events overlapping a time range (DST-aware RRULE expansion + read-time exposure tainting)',
@@ -3322,7 +3436,8 @@ export function createCalendarModule(
         }),
         handler: async (p) => {
           const cleanSessionId = assertOwnerSession('calendar.range', p.sessionId);
-          return { events: requireStore().range(p.fromIso, p.toIso, p.calendarId, p.limit ?? 500, cleanSessionId, p.timeZone) };
+          const active = requireStore();
+          return { events: active.withKeeper(active.range(p.fromIso, p.toIso, p.calendarId, p.limit ?? 500, cleanSessionId, p.timeZone)) };
         },
       });
       ctx.registerRpc({
@@ -3567,7 +3682,7 @@ export function createCalendarModule(
           }
           const p = input as { fromIso: string; toIso: string };
           const evs = active.range(p.fromIso, p.toIso, undefined, MAX_AGENT_EVENTS, sid);
-          const cutOff = evs.length === MAX_AGENT_EVENTS ? `\nOnly the first ${MAX_AGENT_EVENTS} events are listed. Ask for a shorter time to see the others.` : '';
+          const cutOff = evs.length === MAX_AGENT_EVENTS ? `\nOnly the first ${MAX_AGENT_EVENTS} events are listed. The next ones: fromIso ${evs.at(-1)!.startIso}.` : '';
           return {
             output: evs.length === 0 ? '(no events)' : `${active.listForAgent(evs)}${cutOff}`,
             detail: `${evs.length} events`,
@@ -3628,7 +3743,7 @@ export function createCalendarModule(
           if (start && end && start.isDate !== end.isDate) throw new Error(MIXED_TIMES);
           const changedId = p.id?.trim();
           if (changedId) {
-            const { before, after } = active.changeEvent(changedId, { ...p, start, end });
+            const { before, after } = changeForAgent(active, changedId, { ...p, start, end });
             const was = describeWhen(before, zone);
             const now = describeWhen(after, zone);
             const when = was === now ? now : `was ${was}; now ${now}`;

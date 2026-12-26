@@ -101,6 +101,7 @@ import { ChannelReplies } from './channel-replies.ts';
 import { CheckoutUpdate } from './checkout-update.ts';
 import { commandFolder } from './command-folder.ts';
 import { Connections } from './connections.ts';
+import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
 import { FormerKeys } from './former-keys.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
@@ -156,11 +157,13 @@ import { createDaemonJudgmentTools } from './judgment-wiring.ts';
 import { KeptDatabases, makeReadable, whatIsKept } from './kept-database.ts';
 import { mainDatabase, otherDatabases } from './known-databases.ts';
 import { createDaemonMcpManager } from './mcp-manager.ts';
+import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
+import { RunningHooks } from './running-hooks.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { Updates } from './updates.ts';
@@ -454,7 +457,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       decisionLog,
       live,
       secretValuesProvider,
-      isNeeded: () => cleanupRefs.engine?.hasRunningTurns() ?? false,
+      runningSince: () => cleanupRefs.engine?.runningSince(),
       onAnswering: (answers) => { cleanupRefs.engine?.noteModelAnswers(answers); },
       onCalibrationApplied: (records, endpoint) => {
         latestCalibrationRecords = records;
@@ -832,6 +835,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       return process.cwd();
     };
 
+    const runningHooks = new RunningHooks({
+      turnOf: (sessionId) => (live.daemonStopped || sink.isClosed() ? undefined : sink.getSession(sessionId)?.activeTurnId ?? undefined),
+      showInReply: (sessionId, turnId, row) => {
+        if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.emitToolCall(sessionId, turnId, row);
+      },
+      tell: (event) => auth.broadcastCustomEvent(event, { adminOnly: true }),
+    });
     const allowedPlugins = extractManagedAllowedPlugins(managedPolicy);
     const pluginHost = new DaemonPluginHost({
       dataDir,
@@ -888,6 +898,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       onNewLogLine: (pluginId) => {
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
       },
+      onHookRun: runningHooks.watch,
       onUiNotify: (notification) => {
         auth.broadcastCustomEvent({ type: 'plugin.notify', ...notification }, { adminOnly: true });
       },
@@ -943,7 +954,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         ...(input.driverId !== undefined ? { driverId: input.driverId } : {}),
         ...(input.model !== undefined ? { model: input.model } : {}),
         ...(input.source !== undefined ? { source: input.source } : {}),
-      });
+      }, daemonShutdownAbort.signal);
       if (!pluginPreSession.allowed) {
         throw new Error(
           `Session creation denied by plugin hook: ${pluginPreSession.reason ?? 'blocked by pre-session hook'}`,
@@ -959,6 +970,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       readonly cwd?: string | undefined;
       readonly prompt: string;
     }): Promise<{ readonly allowed: boolean; readonly prompt: string; readonly reason?: string | undefined }> => {
+      const ofReply = getActiveTurnSignalRef(input.sessionId);
+      const signal = ofReply ? AbortSignal.any([daemonShutdownAbort.signal, ofReply]) : daemonShutdownAbort.signal;
       const res = live.hooksEngine
         ? await live.hooksEngine.dispatchAsync('pre-turn', 'turn', {
             ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
@@ -966,7 +979,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
             summary: input.prompt.slice(0, 200),
             input: { prompt: input.prompt },
             eventPath: 'pre:turn:steer',
-            signal: daemonShutdownAbort.signal,
+            signal,
           })
         : undefined;
       if (res && !res.allowed) {
@@ -980,8 +993,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         target: 'turn',
         ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
         sessionId: input.sessionId,
-        prompt: input.prompt.slice(0, 500),
-      });
+        prompt: input.prompt,
+      }, signal);
       if (!pluginRes.allowed) {
         return {
           allowed: false,
@@ -1185,7 +1198,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         : undefined,
     });
     harnessProviderService.isUpdating = (driverId) => programSetups.busy(driverId) !== undefined;
-    daemonShutdownAbort.signal.addEventListener('abort', () => programSetups.dispose(), { once: true });
+    daemonShutdownAbort.signal.addEventListener('abort', () => {
+      programSetups.dispose();
+      harnessProviderService.dispose();
+    }, { once: true });
     const programServers = new ProgramServers(
       sink,
       drivers,
@@ -1456,7 +1472,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       usageHistory,
       fleet,
       pluginHost,
+      runningHooks,
       exposure,
+      pageContexts: new PageContexts(),
       bootRollback,
       autoUpdater,
       updates,
@@ -1548,6 +1566,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       handleCiFailure: channelBridge.handleCiFailure,
       handleChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: false }),
       connectAndPersistMcpServer: async () => { throw new Error('MCP manager not initialized'); },
+      whenMcpServerIsUp: async (id) => mcpManager.whenMcpServerIsUp(id),
+      whenMcpServerRunsAgain: async (id, signal) => mcpManager.whenMcpServerRunsAgain(id, signal),
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
@@ -1799,6 +1819,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions. Each turn waits by itself
       // for the plugins and MCP servers.
       started.resolve();
+      channelReplies.start();
       void engine.startOutboxDrain();
       cutOffWork.continueAfterStart(cutOffTurns);
       for (const s of sink.listSessions()) {
@@ -1848,6 +1869,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         } catch (err) {
           console.warn(`[goodvibes-daemon] The keys that are no longer used are removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
         }
+        try {
+          new DecisionModel(sink, secrets).dropFormerKeys();
+        } catch (err) {
+          console.warn(`[goodvibes-daemon] The former key of the decision model is removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+        }
         letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
           if (live.daemonStopped) return;
           console.warn(`[goodvibes-daemon] What is left of removed accounts is cleared after the next start: ${err instanceof Error ? err.message : String(err)}`);
@@ -1878,6 +1904,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       engine,
       activeDriverSessions,
       idleDriverSessions,
+      channelReplies,
       nativeDriver,
       claudeDriver,
       drivers,

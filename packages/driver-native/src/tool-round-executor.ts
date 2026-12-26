@@ -1,5 +1,5 @@
 import { MAX_ATTACHMENT_BASE64_CHARS, type ToolOutput } from '@goodvibes/contracts';
-import type { DriverTurnCallbacks } from '@goodvibes/driver-core';
+import type { DriverMcpCall, DriverTurnCallbacks } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { parseToolInput, toolAttachments, toolFailureText, withFileIds, type CoreToolDefinition, type ReadImage, type ToolRegistry } from '@goodvibes/tools-core';
@@ -86,6 +86,7 @@ export interface ExecuteToolCallRoundInput {
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   /** Read for each call, as the user can change the level while the reply runs. */
   readonly isReadOnlySession?: (() => boolean) | undefined;
+  readonly workingCopiesDir?: string | undefined;
   readonly maxParallelToolCalls: number;
   readonly activeRepairContext: string | undefined;
   readonly signal: AbortSignal;
@@ -133,6 +134,7 @@ export async function executeToolCallRound(
     additionalWorkspaceRoots,
     readOnlyWorkspaceRoots,
     isReadOnlySession,
+    workingCopiesDir,
     maxParallelToolCalls,
     activeRepairContext,
     signal,
@@ -157,6 +159,14 @@ export async function executeToolCallRound(
       callbacks.onToolCall(entry);
     } catch {
       // Never let UI/activity callback throws abort tool preparation or orphan tool_use blocks
+    }
+  };
+  const safeOnMcpCall = (callId: string, call: DriverMcpCall): void => {
+    if (!call.toolName.startsWith('mcp:')) return;
+    try {
+      callbacks.onMcpCall?.(callId, call);
+    } catch {
+      // Neither does what a page is told
     }
   };
   const safeOnToolResult = (
@@ -285,6 +295,7 @@ export async function executeToolCallRound(
         preparedCalls.push({ kind: 'error', callId: call.id, toolName: tool.name, errMsg });
         continue;
       }
+      safeOnMcpCall(call.id, { toolName: tool.name, arguments: parsed.data });
       safeOnToolCall({
         callId: call.id,
         toolName: tool.name,
@@ -554,8 +565,10 @@ export async function executeToolCallRound(
                   ...(additionalWorkspaceRoots && additionalWorkspaceRoots.length > 0 ? { additionalWorkspaceRoots } : {}),
                   ...(readOnlyWorkspaceRoots && readOnlyWorkspaceRoots.length > 0 ? { readOnlyWorkspaceRoots } : {}),
                   ...(isReadOnlySession?.() ? { isReadOnlySession: true } : {}),
+                  workingCopiesDir,
                   signal,
                   onProgress: (said, since) => callbacks.onToolProgress?.(item.callId, said, since),
+                  passMcpResult: (result) => safeOnMcpCall(item.callId, { toolName: tool.name, arguments: effectiveData, result }),
                   exposure,
                   taintLedger,
                   judgmentPort: typeof judgmentPort === 'function' ? judgmentPort() : judgmentPort,

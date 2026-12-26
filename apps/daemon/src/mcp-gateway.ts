@@ -27,7 +27,6 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
-import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
 import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
 import {
@@ -37,6 +36,7 @@ import {
   SandboxedHtmlHardeningError,
   SandboxedHtmlTooLargeError,
 } from './mcp-app-html.ts';
+import { folderWithoutChat } from './mcp-pages.ts';
 import { projectFolderOf } from './work-project.ts';
 
 // ---------------------------------------------------------------------------
@@ -80,12 +80,14 @@ export async function readBoundedMcpResource(input: {
   readonly uri: string;
   readonly cleanText?: ((raw: string) => string) | undefined;
   readonly maxBytes?: number | undefined;
+  /** The usual ones when it is missing. */
+  readonly allowedSchemes?: readonly string[] | undefined;
 }): Promise<ReadBoundedMcpResourceOk | ReadBoundedMcpResourceErr> {
   const maxBytes = input.maxBytes ?? MAX_APP_HTML_BYTES;
   const cleanText = input.cleanText ?? ((raw: string): string => raw);
   let readRes: McpReadResourceResult;
   try {
-    readRes = await input.client.readResource(input.uri, { maxBytes });
+    readRes = await input.client.readResource(input.uri, { maxBytes, allowedSchemes: input.allowedSchemes });
   } catch (err) {
     const msg = cleanText(err instanceof Error ? err.message : String(err));
     if (/exceeded maximum allowed size|exceeds 2 MiB/i.test(msg)) {
@@ -171,6 +173,8 @@ interface JsonRpcRequest {
 function sha256Digest(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
 }
+
+const CHAT_IS_OVER = 'The chat this program works for has ended.';
 
 function jsonRpcError(id: string | number | null, code: number, message: string): Response {
   return Response.json(
@@ -499,14 +503,9 @@ export class McpUpstreamGateway {
     };
   }
 
-  private async awaitPendingServerReconnect(serverName: string): Promise<void> {
-    const pending = this.daemon.mcpServerLocks.get(serverName);
-    if (pending) {
-      await pending.catch(() => {});
-    }
-    if (this.daemon.mcpClients.get(serverName)?.client.endedBecause !== undefined) {
-      await this.daemon.whenToolsReady([`mcp:${serverName}:`], AbortSignal.timeout(MCP_RESTART_WAIT_MS));
-    }
+  private async untilServerRuns(serverName: string, signal: AbortSignal): Promise<void> {
+    const entry = this.daemon.mcpClients.get(serverName);
+    if (!entry || entry.client.endedBecause !== undefined) await this.daemon.whenMcpServerRunsAgain(serverName, signal);
   }
 
   private async handleGatewayJsonRpc(
@@ -516,11 +515,9 @@ export class McpUpstreamGateway {
   ): Promise<Response> {
     const id = rpcReq.id ?? null;
     const method = typeof rpcReq.method === 'string' ? rpcReq.method : '';
-    await this.awaitPendingServerReconnect(record.serverName);
+    await this.untilServerRuns(record.serverName, signal);
     const entry = this.daemon.mcpClients.get(record.serverName);
-    if (!entry) {
-      return new Response('Unauthorized', { status: 401 });
-    }
+    if (!entry) return jsonRpcError(id, -32000, `The MCP server "${record.serverName}" is not connected any more.`);
 
     if (method === 'initialize') {
       return jsonRpcResult(id, {
@@ -536,7 +533,9 @@ export class McpUpstreamGateway {
       return jsonRpcResult(id, {});
     }
     if (method === 'tools/list') {
-      const offered = new Set(entry.toolNames.map((name) => readToolNameSuffix(name, record.serverName)));
+      const offered = new Set(entry.toolNames
+        .filter((name) => !this.daemon.tools.get(name)?.isForPagesOnly)
+        .map((name) => readToolNameSuffix(name, record.serverName)));
       // A program that starts up doesn't wait for the calls of others.
       const listed = await this.daemon.useMcpServer(record.serverName, (client) => client.listRawTools(), { signal, waits: false });
       const rawTools = listed.filter((tool) => offered.has(tool.name));
@@ -572,14 +571,14 @@ export class McpUpstreamGateway {
         (n) => n === requestedName || readToolNameSuffix(n, record.serverName) === requestedName,
       );
       const tool = registeredName ? this.daemon.tools.get(registeredName) : undefined;
-      if (!tool) {
+      if (!tool || tool.isForPagesOnly) {
         return jsonRpcError(id, -32601, `Tool "${requestedName}" is not registered on MCP server "${record.serverName}"`);
       }
 
       const sess = this.daemon.sink.getSession(record.sessionId);
       if (!sess || sess.status === 'closed' || sess.status === 'suspended') {
         this.deleteRecord(record);
-        return new Response('Unauthorized', { status: 401 });
+        return jsonRpcError(id, -32000, CHAT_IS_OVER);
       }
       reclampSessionCeilingForLiveGlobal(
         this.daemon.sink,
@@ -673,7 +672,7 @@ export class McpUpstreamGateway {
       const sess = this.daemon.sink.getSession(record.sessionId);
       if (!sess || sess.status === 'closed' || sess.status === 'suspended') {
         this.deleteRecord(record);
-        return new Response('Unauthorized', { status: 401 });
+        return jsonRpcError(id, -32000, CHAT_IS_OVER);
       }
       reclampSessionCeilingForLiveGlobal(
         this.daemon.sink,
@@ -1023,7 +1022,7 @@ export class McpUpstreamGateway {
         ),
       );
     }
-    await this.awaitPendingServerReconnect(serverName);
+    await this.untilServerRuns(serverName, req.signal);
     if (!this.daemon.mcpClients.has(serverName)) {
       return helpers.withCors(
         Response.json(
@@ -1071,7 +1070,7 @@ export class McpUpstreamGateway {
         explicitSessionId,
       );
     }
-    const wsRoot = this.daemon.resolveSessionCwd(sessionId) ?? this.daemon.dataDir;
+    const wsRoot = this.daemon.resolveSessionCwd(sessionId) ?? folderWithoutChat();
     const ov = this.daemon.engine.getSessionOverrides(sessionId);
     let effectiveUri = uri;
     // The page belongs to a tool the program ran: in a session of another program it is not judged

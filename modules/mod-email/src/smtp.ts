@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { unrefTimer } from '@goodvibes/contracts';
-import type { DnsLookupFn } from '@goodvibes/sandbox';
+import { SILENCE_MS, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
   assertNoHeaderInjection,
   parseRecipients,
@@ -15,6 +15,9 @@ import {
   createLineSocketReader,
   resolveSafeMailDestination,
 } from './pinned-transport.ts';
+
+/** Some servers let a sender wait before they answer. This is how long they may (RFC 5321, 4.5.3.2). */
+const SMTP_ANSWER_MS = 5 * 60_000;
 
 /** Real RFC 5321 SMTP client supporting implicit TLS (port 465) and mandatory STARTTLS (port 587). */
 export async function sendViaSmtp(config: {
@@ -69,7 +72,7 @@ export async function sendViaSmtp(config: {
 
   let io: ReturnType<typeof createLineSocketReader> | null = null;
   try {
-    io = createLineSocketReader(sock, { signal: config.signal });
+    io = createLineSocketReader(sock, { silenceMs: SMTP_ANSWER_MS, signal: config.signal });
     const greet = await io.readSmtpResponse();
     if (greet.code !== 220) throw new Error(`SMTP greeting failed (${greet.code})`);
 
@@ -111,7 +114,7 @@ export async function sendViaSmtp(config: {
             upgraded.destroy();
             reject(new Error('SMTP STARTTLS handshake aborted'));
           };
-          const timer = setTimeout(() => { cleanup(); upgraded.destroy(); reject(new Error('SMTP STARTTLS handshake timed out')); }, 12_000);
+          const timer = setTimeout(() => { cleanup(); upgraded.destroy(); reject(new Error('SMTP STARTTLS handshake timed out')); }, SILENCE_MS);
           unrefTimer(timer);
           if (config.signal) {
             if (config.signal.aborted) { onAbort(); return; }
@@ -125,7 +128,7 @@ export async function sendViaSmtp(config: {
         throw err;
       }
       sock = upgraded;
-      io = createLineSocketReader(sock, { signal: config.signal });
+      io = createLineSocketReader(sock, { silenceMs: SMTP_ANSWER_MS, signal: config.signal });
       io.sendLine('EHLO goodvibes.local');
       ehlo = await io.readSmtpResponse();
       if (ehlo.code !== 250) throw new Error(`SMTP post-TLS EHLO failed (${ehlo.code})`);
@@ -158,7 +161,7 @@ export async function sendViaSmtp(config: {
       ?? composeRfc5322Message({ messageId: msgId, from: fromAddr, to, subject, body: config.body }).raw)
       .replace(/\r\n|\r|\n/g, '\r\n')
       .replace(/^\./gm, '..');
-    sock.write(`${rawMsg}\r\n.\r\n`);
+    await io.sendAll(Buffer.from(`${rawMsg}\r\n.\r\n`));
     const doneRes = await io.readSmtpResponse();
     if (doneRes.code !== 250) throw new Error(`SMTP message rejected (${doneRes.code})`);
     io.sendLine('QUIT');

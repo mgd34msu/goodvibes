@@ -23,6 +23,8 @@ interface FormerKey {
 interface Choice {
   readonly providerId: string;
   readonly slotId: string | null;
+  /** The name its key is stored under. That of a connection says which address it is for, which may change later. */
+  readonly target?: string | undefined;
 }
 
 interface FormerKeysFile {
@@ -45,7 +47,6 @@ function listedBy(names: ReadonlySet<string>): FormerKeysFile | undefined {
   return slots.length > 0 ? { slots, choices: [] } : undefined;
 }
 
-/** With the name its key is stored under. */
 type ChosenKey = Choice & { readonly target: string };
 
 export class FormerKeys {
@@ -85,7 +86,7 @@ export class FormerKeys {
       if (!target || keys.length === 0) continue;
       const before = file.choices.find(({ providerId }) => providerId === id);
       if (before && (before.slotId === null || stored.has(nameOf(id, before.slotId)))) {
-        this.chosen.set(id, { ...before, target });
+        this.chosen.set(id, { ...before, target: before.target ?? target });
         continue;
       }
       const hasOwn = [keySecret, apiKeyEnv, altApiKeyEnv].some((name) => name !== undefined
@@ -154,7 +155,8 @@ export class FormerKeys {
       return {
         slots: slots.filter((slot): slot is FormerKey => typeof slot?.providerId === 'string' && typeof slot.slotId === 'string'),
         choices: (choices ?? []).filter((choice): choice is Choice =>
-          typeof choice?.providerId === 'string' && (typeof choice.slotId === 'string' || choice.slotId === null)),
+          typeof choice?.providerId === 'string' && (typeof choice.slotId === 'string' || choice.slotId === null)
+          && (choice.target === undefined || typeof choice.target === 'string')),
       };
     } catch {
       return undefined;
@@ -166,7 +168,7 @@ export class FormerKeys {
       slots,
       choices: [
         ...choices.filter(({ providerId }) => !this.chosen.has(providerId)),
-        ...[...this.chosen.values()].map(({ providerId, slotId }) => ({ providerId, slotId })),
+        ...this.chosen.values(),
       ],
     });
   }

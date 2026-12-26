@@ -212,11 +212,15 @@ export interface PluginCallbackHookDefinition {
   readonly callback: (payload: Readonly<Record<string, unknown>>) => PluginHookResult | unknown | Promise<PluginHookResult | unknown>;
 }
 
-/** Command hooks require `trusted` tier and run through contained execution + never-run checks. */
+/**
+ * Command hooks require `trusted` tier and run through contained execution + never-run checks. The payload is on the
+ * command's standard input as JSON.
+ */
 export interface PluginCommandHookDefinition {
   readonly type: 'command';
   readonly command: string;
   readonly match?: PluginHookMatchPredicate | undefined;
+  /** When the command is ended. Without it, the command runs to its end. */
   readonly timeoutMs?: number | undefined;
   readonly action?: PluginHookAction | undefined;
   readonly message?: string | undefined;

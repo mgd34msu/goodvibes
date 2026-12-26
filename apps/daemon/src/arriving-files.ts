@@ -1,0 +1,153 @@
+/**
+ * Files for a message that are too large to stand in it. They come in pieces, which are added to a file in the session's
+ * folder, so that nothing of them stays in memory and a broken connection costs only the piece that was on its way.
+ */
+import { createHash, type Hash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { appendFile, open, readdir, rm, stat, statfs } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileSizeText, type AttachmentRecord } from '@goodvibes/contracts';
+import { mediaTypeOf } from '@goodvibes/documents/picture-types';
+import { beginningOf } from '@goodvibes/tools-core';
+import { attachmentFilesDir, isPictureOrPdf } from './attachment-files.ts';
+import { withKeyedLock } from './auth-principals.ts';
+import { heldFilePath, keepWholeFile, seenFilePath } from './seen-files.ts';
+
+const PREFIX = 'arriving-';
+/** A file whose rest has not come for so long is given up. Its sender begins anew. */
+const GIVEN_UP_AFTER_MS = 7 * 24 * 60 * 60_000;
+
+export interface FilePiece {
+  /** The same for all pieces of a file. */
+  readonly fileId: string;
+  readonly name: string;
+  readonly sizeBytes: number;
+  /** Where in the file it belongs. */
+  readonly offset: number;
+  /** Missing when the file is not to be sent after all. What came of it is removed then. */
+  readonly dataBase64?: string | undefined;
+}
+
+export interface ArrivedPart {
+  /** How much of the file is here. The next piece begins there. */
+  readonly received: number;
+  /** For `AttachmentRecord`, once all of it is here. */
+  readonly storedAs?: string | undefined;
+}
+
+const locks = new Map<string, Promise<void>>();
+
+/** The hash of what is there of a file, so that it need not be read once more at the end. */
+const hashes = new Map<string, { readonly hash: Hash; readonly sizeBytes: number }>();
+/** What became of the files that are here whole, for a client that did not get the last answer, or sends the message later. */
+const finished = new Map<string, string>();
+
+const sizeOf = async (path: string): Promise<number> => (await stat(path).catch(() => undefined))?.size ?? 0;
+
+async function hashOf(path: string, sizeBytes: number): Promise<Hash> {
+  const known = hashes.get(path);
+  if (known?.sizeBytes === sizeBytes) return known.hash;
+  const hash = createHash('sha256');
+  if (sizeBytes === 0) return hash;
+  for await (const chunk of createReadStream(path, { highWaterMark: 1024 * 1024 })) hash.update(chunk as Buffer);
+  return hash;
+}
+
+const noRoom = (name: string, sizeBytes: number, free: number): Error =>
+  new Error(`"${name}" has ${fileSizeText(sizeBytes)}, and only ${fileSizeText(free)} are free on the drive with GoodVibes' data.`);
+
+/** Adds a piece to its file. One that is here already, or comes too early, changes nothing: the answer says where to go on. */
+export async function addPiece(dataDir: string, sessionId: string, piece: FilePiece): Promise<ArrivedPart> {
+  const { fileId, name, sizeBytes, offset, dataBase64 } = piece;
+  const dir = attachmentFilesDir(dataDir, sessionId);
+  const path = join(dir, `${PREFIX}${createHash('sha256').update(`${fileId}\n${sizeBytes}`).digest('hex').slice(0, 32)}`);
+  return withKeyedLock(locks, path, async () => {
+    if (dataBase64 === undefined) {
+      hashes.delete(path);
+      await rm(path, { force: true });
+      return { received: 0 };
+    }
+    const done = finished.get(path);
+    if (done !== undefined && seenFilePath(dataDir, sessionId, done) !== undefined) return { received: sizeBytes, storedAs: done };
+    const bytes = Buffer.from(dataBase64, 'base64');
+    if (offset + bytes.length > sizeBytes) throw new Error(`"${name}" is larger than it was said to be.`);
+    const before = await sizeOf(path);
+    if (offset !== before) return { received: before };
+    const { bavail, bsize } = await statfs(dir);
+    const free = bavail * bsize;
+    if (sizeBytes - before > free) throw noRoom(name, sizeBytes, free);
+    const hash = await hashOf(path, before);
+    hashes.delete(path);
+    await appendFile(path, bytes, { mode: 0o600 });
+    hash.update(bytes);
+    const received = before + bytes.length;
+    if (received < sizeBytes) {
+      hashes.set(path, { hash, sizeBytes: received });
+      return { received };
+    }
+    const storedAs = hash.digest('hex');
+    keepWholeFile(dataDir, sessionId, path, storedAs);
+    finished.set(path, storedAs);
+    return { received, storedAs };
+  });
+}
+
+/**
+ * The files of a message as they are kept: with the size and the kind that those really have which came in pieces.
+ * @param isFromAnywhere whether a file may be one that only another session has, as when a message is sent again in a branch
+ */
+export async function storedFiles(
+  dataDir: string,
+  sessionId: string,
+  files: readonly AttachmentRecord[] | undefined,
+  isFromAnywhere: boolean,
+): Promise<AttachmentRecord[] | undefined> {
+  return files && Promise.all(files.map(async (file) => {
+    if (file.storedAs === undefined) return file;
+    const path = (isFromAnywhere ? heldFilePath : seenFilePath)(dataDir, sessionId, file.storedAs);
+    if (path === undefined) throw new Error(`"${file.name}" is not here any more. Attach it once more.`);
+    const { dataBase64: _none, ...rest } = file;
+    const { head, sizeBytes } = await beginningOf(path);
+    const kind = mediaTypeOf(head) ?? (/\.pdf$/i.test(file.name) && head.includes('%PDF-') ? 'application/pdf' : undefined);
+    return { ...rest, sizeBytes, mimeType: kind ?? (isPictureOrPdf(file) ? 'application/octet-stream' : file.mimeType) };
+  }));
+}
+
+/** A multiple of three, so that the base64 of the pieces is that of the file when they are put together. */
+const PIECE_BYTES = 1536 * 1024;
+
+export interface FilePart {
+  readonly dataBase64: string;
+  /** Where the next piece begins; missing after the last one. */
+  readonly nextOffset?: number | undefined;
+}
+
+/** A piece of a file that came in pieces, for a client. */
+export async function readPiece(dataDir: string, sessionId: string, file: AttachmentRecord, offset: number): Promise<FilePart> {
+  const path = file.storedAs === undefined ? undefined : seenFilePath(dataDir, sessionId, file.storedAs);
+  if (path === undefined) throw new Error(`"${file.name}" is not here any more.`);
+  const opened = await open(path, 'r');
+  try {
+    const { size } = await opened.stat();
+    const length = Math.min(PIECE_BYTES, Math.max(0, size - offset));
+    const { buffer, bytesRead } = await opened.read(Buffer.allocUnsafe(length), 0, length, offset);
+    const next = offset + bytesRead;
+    return { dataBase64: buffer.toString('base64', 0, bytesRead), ...(bytesRead > 0 && next < size ? { nextOffset: next } : {}) };
+  } finally {
+    await opened.close();
+  }
+}
+
+/** Removes the files that never arrived whole. */
+export async function removeGivenUpFiles(dataDir: string): Promise<void> {
+  const all = join(dataDir, 'attachments');
+  for (const folder of await readdir(all).catch(() => [])) {
+    if (!folder.startsWith('s-')) continue;
+    for (const name of await readdir(join(all, folder)).catch(() => [])) {
+      if (!name.startsWith(PREFIX)) continue;
+      const path = join(all, folder, name);
+      const touched = (await stat(path).catch(() => undefined))?.mtimeMs;
+      if (touched !== undefined && Date.now() - touched > GIVEN_UP_AFTER_MS) await rm(path, { force: true });
+    }
+  }
+}

@@ -13,6 +13,7 @@ import {
   type GoodVibesModule,
   type PermissionMode,
   type RiskClass,
+  type RpcCall,
   type RpcMethodRegistration,
   unrefTimer,
 } from '@goodvibes/contracts';
@@ -174,6 +175,8 @@ export function bindDualStackLoopbackCallbackServer(
       const srv = Bun.serve({
         hostname: bindHost,
         port: resolvedPort,
+        // The page waits until the provider has answered.
+        idleTimeout: 255,
         fetch: fetchHandler,
       });
       if (resolvedPort === 0 && typeof srv.port === 'number' && srv.port > 0) {
@@ -438,6 +441,8 @@ export interface WsData {
   transport?: RequestTransportKind | undefined;
   isRelayed?: boolean | undefined;
   compactWire?: boolean | undefined;
+  /** The client asked for large files to be left out of messages (`files=later`). It loads them by itself. */
+  loadsFilesLater?: boolean | undefined;
   allowedOrigin?: string | undefined;
   boundPort?: number | undefined;
   outbox?: WebSocketOutbox | undefined;
@@ -482,6 +487,7 @@ export const PEER_ALLOWED_WRITE_METHODS = new Set([
   'session.fork',
   'session.rewind',
   'session.delete',
+  'session.addFile',
   'turn.send',
   'turn.cancel',
   'turn.steer',
@@ -623,6 +629,7 @@ function findForeignSessionIdInParams(
 }
 
 const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
+  'session.addFile',
   'session.agentRuns',
   'session.attachedPdf',
   'session.attachedPicture',
@@ -631,6 +638,7 @@ const SESSION_SCOPED_REQUIRED_SESSION_ID_METHODS = new Set<string>([
   'session.tree',
   'session.branch.switch',
   'session.branch.summarize',
+  'mcp.apps.ofCall',
   'mcp.apps.updateModelContext',
   'session.detail',
   'session.file',
@@ -672,6 +680,9 @@ const SESSION_SCOPED_FILTERED_READ_METHODS = new Set<string>([
   'models.catalog',
   'daemon.health',
   'stepup.challenge.mint',
+  // Everyone asks only after calls of their own
+  'calls.follow',
+  'calls.stop',
 ]);
 
 const SESSION_SCOPED_FLEET_CONTROL_METHODS = new Set<string>([
@@ -2478,7 +2489,7 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
           }
           ctx.registerRpc({
             ...reg,
-            handler: async (input: TInput): Promise<TOutput> => {
+            handler: async (input: TInput, call?: RpcCall): Promise<TOutput> => {
               if (input && typeof input === 'object' && !Array.isArray(input)) {
                 const rec = { ...(input as Record<string, unknown>) };
                 let changed = false;
@@ -2565,9 +2576,9 @@ export function createWorkspaceContainmentTools(sink: EventSink): WorkspaceConta
                     }
                   }
                 }
-                return reg.handler((changed ? rec : input) as TInput);
+                return reg.handler((changed ? rec : input) as TInput, call);
               }
-              return reg.handler(input);
+              return reg.handler(input, call);
             },
           });
         },

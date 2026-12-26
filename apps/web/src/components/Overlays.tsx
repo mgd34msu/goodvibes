@@ -6,6 +6,7 @@ import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.t
 import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { RelayPairForm } from './RelayPairForm.tsx';
 import {
+  foundText,
   relayBase64UrlDecode,
   type GoodVibesClient,
   type ParsedRelayPairingPayload,
@@ -30,6 +31,7 @@ import {
 import { savePushDeviceId } from '../lib/push-client.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
+import { useChatSearch } from '../lib/use-chat-search.ts';
 import {
   encodeWebAuthnStepUpAssertion,
   extractStepUpPrompt,
@@ -91,7 +93,9 @@ export function CommandPalette(props: {
 }) {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
-  const [searchResults, setSearchResults] = useState<Array<{ sessionId: string; title: string; snippet: string }>>([]);
+  const found = useChatSearch(props.open ? props.client : null, query);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const movedByKey = useRef(false);
   const portalTarget = useModalPortalTarget();
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -105,62 +109,20 @@ export function CommandPalette(props: {
   });
 
   useEffect(() => {
-    if (!props.open) {
-      setQuery('');
-      setActiveIndex(0);
-      setSearchResults([]);
-      return;
-    }
-    const q = query.trim();
-    if (!q || !props.client) {
-      setSearchResults([]);
-      return;
-    }
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      void props.client!
-        .call<{
-          sessions: Array<{ id: string; title: string }>;
-          messages: Array<{ sessionId: string; sessionTitle: string; message: { content: string } }>;
-        }>(
-          'session.search',
-          { query: q, limit: 10 },
-        )
-        .then((res) => {
-          if (cancelled) return;
-          const items: Array<{ sessionId: string; title: string; snippet: string }> = [];
-          for (const s of res.sessions ?? []) {
-            items.push({ sessionId: s.id, title: s.title, snippet: 'Session match' });
-          }
-          for (const m of res.messages ?? []) {
-            if (!items.some((x) => x.sessionId === m.sessionId)) {
-              items.push({
-                sessionId: m.sessionId,
-                title: m.sessionTitle || m.sessionId,
-                snippet: (m.message?.content ?? '').slice(0, 90),
-              });
-            }
-          }
-          setSearchResults(items.slice(0, 8));
-        })
-        .catch(() => {
-          if (!cancelled) setSearchResults([]);
-        });
-    }, 120);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [query, props.open, props.client]);
+    if (!props.open) setQuery('');
+  }, [props.open]);
 
   const q = query.trim();
-  const visibleSessionResults = q
-    ? searchResults
+  const chats = q
+    ? found.chats.map((chat) => ({ ...chat, excerpt: chat.excerpt ?? '', pill: foundText(chat) }))
     : (props.recentSessions ?? []).slice(0, 5).map((s) => ({
         sessionId: s.id,
         title: s.title,
-        snippet: 'Recent chat',
+        excerpt: 'Recent chat',
+        pill: 'Chat',
       }));
+  const chatsLeft = q ? found.left : 0;
+  const actionsAt = chats.length + (chatsLeft > 0 ? 1 : 0);
   const filteredActions = q
     ? props.actions
         .map((a) => ({ a, score: Math.max(fuzzyScoreWeb(q, a.label), fuzzyScoreWeb(q, `${a.group} ${a.label}`)) }))
@@ -168,28 +130,39 @@ export function CommandPalette(props: {
         .sort((x, y) => y.score - x.score)
         .map((x) => x.a)
     : [...props.actions];
-  const totalItems = visibleSessionResults.length + filteredActions.length;
+  const totalItems = actionsAt + filteredActions.length;
 
   useEffect(() => {
     setActiveIndex(0);
-  }, [query, visibleSessionResults.length, props.open]);
+  }, [query, found.query, props.open]);
+
+  useEffect(() => {
+    if (movedByKey.current) listRef.current?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
+    movedByKey.current = false;
+  }, [activeIndex]);
 
   if (!props.open) return null;
 
   const executeIndex = (idx: number): void => {
-    if (idx < visibleSessionResults.length) {
-      const hit = visibleSessionResults[idx];
-      if (hit) {
-        props.onSelectSession(hit.sessionId);
-        props.onClose();
-      }
+    const chat = chats[idx];
+    if (chat) {
+      props.onSelectSession(chat.sessionId);
+      props.onClose();
       return;
     }
-    const action = filteredActions[idx - visibleSessionResults.length];
+    if (idx < actionsAt) {
+      found.showMore();
+      return;
+    }
+    const action = filteredActions[idx - actionsAt];
     if (action) {
       action.run();
       props.onClose();
     }
+  };
+  const move = (by: number): void => {
+    movedByKey.current = true;
+    setActiveIndex((i) => (i + by + totalItems) % totalItems);
   };
 
   const modal = (
@@ -211,10 +184,10 @@ export function CommandPalette(props: {
                 props.onClose();
               } else if (e.key === 'ArrowDown' && totalItems > 0) {
                 e.preventDefault();
-                setActiveIndex((i) => (i + 1) % totalItems);
+                move(1);
               } else if (e.key === 'ArrowUp' && totalItems > 0) {
                 e.preventDefault();
-                setActiveIndex((i) => (i - 1 + totalItems) % totalItems);
+                move(-1);
               } else if (e.key === 'Enter' && totalItems > 0) {
                 e.preventDefault();
                 executeIndex(activeIndex);
@@ -224,11 +197,13 @@ export function CommandPalette(props: {
           <kbd className="gv-kbd">Esc</kbd>
         </div>
 
-        <div className="gv-palette-list">
-          {visibleSessionResults.length > 0 && (
+        <div ref={listRef} className="gv-palette-list">
+          {q && found.problem && <div role="alert" style={{ color: 'var(--warn)', padding: '4px 10px' }}>{found.problem}</div>}
+          {q && found.query !== q && chats.length === 0 && <div role="status" className="gv-section-label">Searching chats…</div>}
+          {chats.length > 0 && (
             <>
-              <div className="gv-section-label">{q ? 'Matching Chats' : 'Recent Chats'}</div>
-              {visibleSessionResults.map((r, idx) => (
+              <div className="gv-section-label">{q ? `Matching Chats (${chats.length + chatsLeft})` : 'Recent Chats'}</div>
+              {chats.map((r, idx) => (
                 <button
                   key={r.sessionId}
                   type="button"
@@ -237,16 +212,28 @@ export function CommandPalette(props: {
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => executeIndex(idx)}
                 >
-                  <span><strong>{r.title}</strong> — <span className="gv-muted">{r.snippet}</span></span>
-                  <span className="gv-pill">Chat</span>
+                  <span><strong>{r.title || r.sessionId}</strong>{r.excerpt && <> — <span className="gv-muted">{r.excerpt}</span></>}</span>
+                  <span className="gv-pill">{r.pill}</span>
                 </button>
               ))}
+              {chatsLeft > 0 && (
+                <button
+                  type="button"
+                  className={`gv-palette-item ${activeIndex === chats.length ? 'active' : ''}`}
+                  style={activeIndex === chats.length ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
+                  onMouseEnter={() => setActiveIndex(chats.length)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => executeIndex(chats.length)}
+                >
+                  <span className="gv-muted">Show more ({chatsLeft} left)</span>
+                </button>
+              )}
             </>
           )}
 
           <div className="gv-section-label">Actions ({filteredActions.length})</div>
           {filteredActions.map((a, idx) => {
-            const globalIdx = visibleSessionResults.length + idx;
+            const globalIdx = actionsAt + idx;
             return (
               <button
                 key={a.id}

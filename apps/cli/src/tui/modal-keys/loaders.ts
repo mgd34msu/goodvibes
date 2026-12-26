@@ -1,15 +1,17 @@
 import { relative, resolve } from 'node:path';
 import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
+  hookEndText,
   parseDiffLines,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
+  takesTime,
   unrefTimer,
-  type ListedSchedule,
-  type McpServerAfterCalls,
-  type McpServerSignIn,
+  type ListedHook,
+  type McpServerStanding,
   type McpServerVariable,
   type ProjectRecord,
+  type ScheduleList,
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { runContained } from '@goodvibes/sandbox';
@@ -59,18 +61,13 @@ export function projectFolder(tui: TuiSessionState): string {
   return projects.find((project) => project.id === projectId)?.path ?? tui.cwd;
 }
 
-interface RpcMcpServer extends McpServerSignIn {
+interface RpcMcpServer extends McpServerStanding {
   readonly id: string;
   readonly project?: string | undefined;
   readonly transport?: string | undefined;
   readonly toolCount?: number | undefined;
-  readonly status?: string | undefined;
   readonly target?: string | undefined;
   readonly lastError?: string | undefined;
-  readonly lastAttemptAt?: number | undefined;
-  readonly nextRetryAt?: number | undefined;
-  readonly attemptCount?: number | undefined;
-  readonly afterCalls?: McpServerAfterCalls | undefined;
   readonly changedTools?: readonly string[] | undefined;
   readonly variables?: readonly McpServerVariable[] | undefined;
 }
@@ -91,6 +88,8 @@ export function showMcpServers(wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }
 }
 
 const MCP_REFRESH_MS = 3_000;
+/** While a server is being started. */
+const MCP_STARTING_REFRESH_MS = 500;
 
 /** A server can end or come back at any time: the open window shows it. */
 export function keepMcpModalUpToDate(
@@ -99,13 +98,16 @@ export function keepMcpModalUpToDate(
   renderNow: () => void,
 ): void {
   let isReading = false;
+  let readAt = Date.now();
   const timer = setInterval(() => {
     if (tui.closed || tui.activeWorkspaceModal !== wm) {
       clearInterval(timer);
       return;
     }
     if (isReading || wm.mode !== 'browse') return;
+    if (Date.now() - readAt < MCP_REFRESH_MS && !wm.servers.some((srv) => srv.isStarting)) return;
     isReading = true;
+    readAt = Date.now();
     const { hostGen, mcpLoadSeq } = tui;
     void readMcpServers(tui)
       .then((servers) => {
@@ -117,7 +119,7 @@ export function keepMcpModalUpToDate(
       .finally(() => {
         isReading = false;
       });
-  }, MCP_REFRESH_MS);
+  }, MCP_STARTING_REFRESH_MS);
   unrefTimer(timer);
 }
 
@@ -131,22 +133,13 @@ function mapRpcMcpServerEntry(
       : srv.transport === 'sse' || srv.transport === 'http-sse'
         ? 'sse'
         : 'stdio';
-  const status: McpWorkspaceServerEntry['status'] =
-    srv.status === 'reconnecting'
-      ? 'reconnecting'
-      : srv.status === 'offline'
-        ? 'offline'
-        : srv.status === 'error'
-          ? 'error'
-          : srv.status === 'disconnected'
-            ? 'disconnected'
-            : 'connected';
   return {
     id: srv.id,
     scope: srv.project ? 'project' : 'global',
     ...(srv.project && srv.project !== here ? { otherProject: srv.project } : {}),
     transport,
-    status,
+    status: srv.status === 'reconnecting' || srv.status === 'offline' ? srv.status : 'connected',
+    isStarting: srv.isStarting,
     toolCount: srv.toolCount ?? 0,
     target: redactLocalText(srv.target ?? ''),
     needsSignIn: srv.needsSignIn,
@@ -159,9 +152,7 @@ function mapRpcMcpServerEntry(
     ...(typeof srv.lastError === 'string' && srv.lastError.length > 0
       ? { lastError: redactLocalText(srv.lastError) }
       : {}),
-    ...(typeof srv.lastAttemptAt === 'number' ? { lastAttemptAt: srv.lastAttemptAt } : {}),
     ...(typeof srv.nextRetryAt === 'number' ? { nextRetryAt: srv.nextRetryAt } : {}),
-    ...(typeof srv.attemptCount === 'number' ? { attemptCount: srv.attemptCount } : {}),
     ...(srv.changedTools ? { changedTools: srv.changedTools } : {}),
   };
 }
@@ -238,12 +229,13 @@ function channelItem(channel: MessagingChannel, projects: readonly ProjectRecord
     // Two names would leave no room for the label.
     right: missingSecretsText({ missingSecrets: channel.missingSecrets?.slice(0, 1) })
       ?? (needsAccount(channel) ? 'no account' : !enabled ? 'off' : !channelListener(channel) ? 'on' : channel.listenerActive ? 'listening' : 'not listening'),
-    status: missing || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
+    status: missing || channel.missedProblem || needsAccount(channel) ? 'warn' : enabled ? 'ok' : 'off',
     channel,
     detailLines: [
       ...(missing ? [`${missing}.`] : []),
+      ...(channel.missedProblem ? [channel.missedProblem] : []),
       ...accountLines,
-      ...(missing || accountLines.length > 0 ? [''] : []),
+      ...(missing || channel.missedProblem || accountLines.length > 0 ? [''] : []),
       projectId ? (project === 'project is gone' ? 'Its project is no longer in GoodVibes.' : `Project: ${project}`) : 'Project: Auto, the one you used last',
       `Kind: ${kind}`,
       `ID: ${id}`,
@@ -345,22 +337,35 @@ async function readResourceInspector(
     case 'knowledge': {
       const list = await readWholeList(async (offset) => {
         const res = await callAutoEnableRpc<{
-          nodes: Array<{ id: string; title: string; revision: number; body?: string }>;
+          nodes: Array<{
+            id: string; title: string; body: string; revision: number; updatedAt: number; writtenBy?: string; sourceUri?: string;
+            // Missing from a service of 4.4.0
+            links?: ReadonlyArray<{ title: string; relation: string; direction: 'outgoing' | 'incoming' }>;
+            aliases?: readonly string[];
+          }>;
           total: number;
-        }>(tui, 'mod-knowledge', 'knowledge.list', { limit: 500, offset });
+        }>(tui, 'mod-knowledge', 'knowledge.list', { limit: 500, offset, withConnections: true });
         return { items: res.nodes, total: res.total };
       }).catch(otherwise([]));
       return {
-        title: 'Knowledge Graph',
-        emptyMessage: 'No knowledge nodes yet. Use /knowledge save <title> :: <body>.',
+        title: 'Knowledge',
+        emptyMessage: 'No entries yet. Use /knowledge save <title> :: <text>.',
         deleteHint: 'delete',
         items: list.map((n) => ({
           id: n.id,
           label: n.title,
           desc: n.id,
-          right: `rev ${n.revision}`,
+          right: `version ${n.revision}`,
           status: 'ok' as const,
-          detailLines: [...(n.body ? [n.body, ''] : []), `Revision: ${n.revision}`, `ID: ${n.id}`, 'Press Ctrl+D to delete this node.'],
+          detailLines: [
+            ...(n.body ? [n.body, ''] : []),
+            ...(n.aliases?.length ? [`Also called ${n.aliases.join(', ')}`] : []),
+            ...(n.links ?? []).map((link) => (link.direction === 'outgoing' ? `${link.relation} → ${link.title}` : `← ${link.relation} ${link.title}`)),
+            `${n.revision > 1 ? `Version ${n.revision}, changed` : 'Saved'} ${new Date(n.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}${n.writtenBy && n.writtenBy !== 'owner' ? ` by ${n.writtenBy}` : ''}`,
+            ...(n.sourceUri ? [`From ${n.sourceUri}`] : []),
+            `ID: ${n.id}`,
+            'Press Ctrl+D to delete this entry.',
+          ],
         })),
       };
     }
@@ -409,22 +414,32 @@ async function readResourceInspector(
       };
     }
     case 'hooks': {
-      const res = await callAutoEnableRpc<{
-        rules?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
-        hooks?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
-      }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [], hooks: [] }));
-      const list = Array.isArray(res?.rules) ? res.rules : (Array.isArray(res?.hooks) ? res.hooks : []);
+      const { rules } = await callAutoEnableRpc<{ rules: ListedHook[] }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [] }));
       return {
         title: 'Lifecycle Hooks',
-        emptyMessage: 'No lifecycle hooks registered. Use /hooks add <stage> <pattern> <action> <msg>.',
+        emptyMessage: 'No lifecycle hooks registered.',
+        primaryHint: 'when it ends and more',
         deleteHint: 'remove',
-        items: list.map((h) => ({
+        items: rules.map((h) => ({
           id: h.id,
           label: `${h.stage}: ${h.toolPattern}`,
-          desc: h.action,
+          desc: `${h.action} · ${h.name}`,
           right: h.stage,
           status: 'ok' as const,
-          detailLines: [`Stage: ${h.stage}`, `Tool pattern: ${h.toolPattern}`, `Action: ${h.action}`, `ID: ${h.id}`, '', 'Press Ctrl+D to remove this hook.'],
+          hook: h,
+          detailLines: [
+            `Name: ${h.name}`,
+            `Stage: ${h.stage}`,
+            `Tool pattern: ${h.toolPattern}`,
+            `Action: ${h.action}`,
+            `Message: ${h.message}`,
+            ...(h.command ? [`Command: ${h.command}`] : []),
+            ...(h.url ? [`Address: ${h.url}`] : []),
+            ...(takesTime(h) ? [`It ${hookEndText(h.timeout)}`] : []),
+            `ID: ${h.id}`,
+            '',
+            'Press Ctrl+D to remove this hook.',
+          ],
         })),
       };
     }
@@ -446,17 +461,13 @@ async function readResourceInspector(
       };
     }
     case 'schedules': {
-      const res = await callAutoEnableRpc<{
-        schedules?: Array<ListedSchedule & { id: string; name: string; projectId?: string; enabled: boolean }>;
-        defaultTimeZone?: string;
-        areOn?: boolean;
-      }>(tui, 'mod-schedules', 'schedules.list', {}).catch(otherwise(undefined));
+      const res = await callAutoEnableRpc<Partial<ScheduleList>>(tui, 'mod-schedules', 'schedules.list', {}).catch(otherwise(undefined));
       const list = Array.isArray(res?.schedules) ? res.schedules : [];
       const areOff = res?.areOn === false;
       return {
         title: 'Schedules',
-        emptyMessage: 'No schedules configured.',
-        primaryHint: 'toggle on/off',
+        emptyMessage: 'There are no schedules yet.',
+        primaryHint: 'history and more',
         deleteHint: 'delete',
         items: list.map((s) => {
           const when = scheduleTimeText(s, res?.defaultTimeZone);
@@ -466,14 +477,15 @@ async function readResourceInspector(
             desc: `${when} · ${projectName(tui, s.projectId) ?? 'project used last'}`,
             right: s.enabled ? 'on' : 'off',
             status: s.enabled ? ('ok' as const) : ('off' as const),
+            schedule: s,
             detailLines: [
               `When: ${when}`,
               `Runs in: ${projectName(tui, s.projectId) ?? 'the project used last'}`,
-              `Status: ${s.enabled ? 'enabled' : 'disabled'}`,
+              `Status: ${s.enabled ? 'on' : 'off'}`,
               ...(areOff ? [`${SCHEDULES_AND_WATCHERS.whenOff} You turn them on in Settings.`] : []),
               `ID: ${s.id}`,
               '',
-              'Press Enter to toggle enabled state, or Ctrl+D to delete.',
+              ...s.prompt.split('\n'),
             ],
           };
         }),

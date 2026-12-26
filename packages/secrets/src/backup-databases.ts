@@ -253,6 +253,7 @@ function dropVec0AndRebuildFtsForPortability(db: Database): {
   }> = [
     { baseTable: 'mod_memories', ftsTable: 'mod_memories_fts', prefix: 'mod_memories', cols: ['title', 'content', 'tags_json'] },
     { baseTable: 'mod_knowledge_nodes', ftsTable: 'mod_knowledge_fts', prefix: 'mod_knowledge', cols: ['title', 'body', 'slug'] },
+    { baseTable: 'mod_emails', ftsTable: 'mod_emails_fts', prefix: 'mod_emails', cols: ['body'] },
   ];
   for (const spec of externalFtsSpecs) {
     if (!sqlTableExists(db, spec.baseTable)) continue;
@@ -273,7 +274,7 @@ function dropVec0AndRebuildFtsForPortability(db: Database): {
     db.exec(`
       CREATE TRIGGER ${spec.prefix}_ai AFTER INSERT ON ${spec.baseTable} BEGIN INSERT INTO ${spec.ftsTable}(rowid, ${colList}) VALUES (new.rowid, ${newVals}); END;
       CREATE TRIGGER ${spec.prefix}_ad AFTER DELETE ON ${spec.baseTable} BEGIN INSERT INTO ${spec.ftsTable}(${spec.ftsTable}, rowid, ${colList}) VALUES ('delete', old.rowid, ${oldVals}); END;
-      CREATE TRIGGER ${spec.prefix}_au AFTER UPDATE ON ${spec.baseTable} BEGIN
+      CREATE TRIGGER ${spec.prefix}_au AFTER UPDATE OF ${colList} ON ${spec.baseTable} BEGIN
         INSERT INTO ${spec.ftsTable}(${spec.ftsTable}, rowid, ${colList}) VALUES ('delete', old.rowid, ${oldVals});
         INSERT INTO ${spec.ftsTable}(rowid, ${colList}) VALUES (new.rowid, ${newVals});
       END;

@@ -10,11 +10,11 @@ import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
 
 /** So much of a file in base64 says what kind of picture it is. */
 const HEAD_CHARS = 172;
-/** Reading a file with many pages takes long the first time. */
-const READ_TIMEOUT_MS = 5 * 60_000;
 
 /** The kind of an attached picture, by what is in it: many come without a kind, or with a wrong one. */
-export function attachedPictureType({ mimeType, dataBase64 }: Pick<AttachmentRecord, 'mimeType' | 'dataBase64'>): string | undefined {
+export function attachedPictureType({ mimeType, dataBase64, storedAs }: Pick<AttachmentRecord, 'mimeType' | 'dataBase64' | 'storedAs'>): string | undefined {
+  // The service has looked into it.
+  if (storedAs !== undefined) return mimeType.startsWith('image/') ? mimeType : undefined;
   if (typeof dataBase64 !== 'string' || !dataBase64) return undefined;
   const head = safeAtob(dataBase64.slice(0, HEAD_CHARS));
   const type = head === null ? undefined : pictureTypeOf(Uint8Array.from(head, (letter) => letter.charCodeAt(0)));
@@ -146,7 +146,7 @@ export function AttachedPicture({ client, sessionId, messageId, attachment, maxH
   const picture: ServicePicture = {
     name: attachment.name,
     file: attachment,
-    read: (service, page) => service.call('session.attachedPicture', { sessionId, messageId, attachmentId: attachment.id, page }, { timeoutMs: READ_TIMEOUT_MS }),
+    read: (service, page) => service.call('session.attachedPicture', { sessionId, messageId, attachmentId: attachment.id, page }),
   };
   return <PictureFromService client={client} picture={picture} maxHeight={maxHeight} />;
 }

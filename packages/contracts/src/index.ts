@@ -39,10 +39,13 @@ import { SessionNoteSchema, WorkflowRunViewSchema } from './transcript.ts';
 
 export * from './command-line.ts';
 export * from './connections.ts';
+export * from './decision-model.ts';
+export * from './hook-runs.ts';
 export * from './key-hold.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
 export * from './schedules.ts';
+export * from './server-address.ts';
 export * from './program-conversations.ts';
 export * from './updates.ts';
 export * from './purchases.ts';
@@ -52,6 +55,7 @@ export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';
 export * from './rpc-parts.ts';
+export * from './files-along.ts';
 export * from './pdf-question.ts';
 export type * from './commits.ts';
 export * from './message-parts.ts';
@@ -59,10 +63,12 @@ export * from './own-turn.ts';
 export * from './search-text.ts';
 export * from './speech-language.ts';
 export * from './spoken-text.ts';
+export * from './stored-keys.ts';
 export * from './text-piece.ts';
 export * from './character-sets.ts';
 export * from './file-text.ts';
 export * from './mail-pieces.ts';
+export type * from './mcp-pages.ts';
 export * from './time-zone.ts';
 export * from './transcript.ts';
 export * from './handoff-and-rooms.ts';
@@ -222,7 +228,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('project.deleted'), projectId: z.string() }),
   /** `agent` when a reply of the parent session started it; forks and branches have a parent too. */
   z.object({ type: z.literal('session.created'), session: SessionRecordSchema, agent: z.boolean().optional() }),
-  z.object({ type: z.literal('session.updated'), session: SessionRecordSchema }),
+  /** `branchSwitched` when other messages of its tree are shown from now on. */
+  z.object({ type: z.literal('session.updated'), session: SessionRecordSchema, branchSwitched: z.literal(true).optional() }),
   z.object({ type: z.literal('session.deleted'), sessionId: z.string() }),
   z.object({
     type: z.literal('session.rewound'),
@@ -230,6 +237,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     upToMessageId: z.string().optional(),
     clearAll: z.boolean().optional(),
     removedCount: z.number().int().nonnegative(),
+    /** The marked place in a session with branches from now on. */
+    activeLeafId: z.string().optional(),
   }),
   z.object({ type: z.literal('message.upserted'), message: MessageRecordSchema }),
   z.object({ type: z.literal('session.noted'), note: SessionNoteSchema }),
@@ -320,6 +329,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('channels.updated') }),
   /** A purchase was opened, or something about one changed. A screen that shows the purchases loads them again. Not stored. */
   z.object({ type: z.literal('purchases.updated') }),
+  /** Mails came in, were changed or went. A screen that lists them reads its list again. Not stored. */
+  z.object({ type: z.literal('mail.updated') }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -458,6 +469,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'contract.updated':
     case 'channels.updated':
     case 'purchases.updated':
+    case 'mail.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':
@@ -520,9 +532,12 @@ export function getEventDomain(event: SessionEvent): EventDomain {
 }
 
 export const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
+/** What a client may send in one message. */
 export const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
+/** What the service sends in one message at most. A browser holds little more than this in one text. */
+export const WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS = 500 * 1024 * 1024;
 
-export const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
+export const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
 
 export const WsChunkFrameSchema = z.object({
   type: z.literal('chunk'),
@@ -540,6 +555,8 @@ export const WsClientFrameSchema = z.discriminatedUnion('kind', [
     method: z.string().min(1).max(256),
     params: z.unknown().optional(),
     idempotencyKey: z.string().max(256).optional(),
+    /** The client's own name for this call, with which it can ask after it (`calls.follow`). */
+    callId: z.string().max(256).optional(),
     stepUpAssertion: z.string().max(4096).optional(),
   }),
   z.object({
@@ -627,6 +644,12 @@ export interface RpcAuthPolicy {
   readonly stepUp?: RpcStepUpMode | undefined;
 }
 
+/** What a handler can know about the call it works on. */
+export interface RpcCall {
+  /** Aborted when the person stops the call. Only a call whose handler has asked for it can be stopped. */
+  readonly signal: AbortSignal;
+}
+
 export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
   readonly method: string;
   readonly riskClass: RiskClass;
@@ -634,7 +657,7 @@ export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
   readonly authPolicy?: RpcAuthPolicy | undefined;
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
-  readonly handler: (input: TInput) => Promise<TOutput> | TOutput;
+  readonly handler: (input: TInput, call?: RpcCall) => Promise<TOutput> | TOutput;
 }
 
 export interface ModuleManifest {

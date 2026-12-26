@@ -1458,6 +1458,7 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
       if (method === 'payments.listProfiles') return { profiles: [...profiles] };
       if (method === 'payments.standing.list') return { rules: [] };
       if (method === 'payments.addresses.list') return { addresses: [] };
+      if (method === 'payments.windows.list') return { windows: [] };
       if (method === 'payments.checkSpendCap') return { allowed: true, reason: 'within daily cap' };
       if (method === 'payments.budgetStatus') {
         return { dailySpentUsd: 42.5, monthlySpentUsd: 120.0, recent: [] };

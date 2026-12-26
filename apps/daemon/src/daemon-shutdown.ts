@@ -15,6 +15,7 @@ import {
 } from '@goodvibes/tools-core';
 import type { DaemonAuthManager, WsData } from './auth-principals.ts';
 import type { DaemonAutoUpdater } from './auto-updater.ts';
+import type { ChannelReplies } from './channel-replies.ts';
 import type { SubscriptionFlowTracker } from './daemon-boot.ts';
 import type {
   ActiveDriverSessionEntry,
@@ -120,6 +121,7 @@ export function createDaemonStopper(deps: {
   readonly engine: SessionEngine;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
   readonly idleDriverSessions: IdleDriverSessions;
+  readonly channelReplies: Pick<ChannelReplies, 'allSent'>;
   readonly nativeDriver: NativeAgentDriver | undefined;
   readonly claudeDriver: ClaudeCodeAgentDriver | undefined;
   readonly drivers: DriverRegistry;
@@ -156,6 +158,7 @@ export function createDaemonStopper(deps: {
     engine,
     activeDriverSessions,
     idleDriverSessions,
+    channelReplies,
     nativeDriver,
     claudeDriver,
     drivers,
@@ -273,6 +276,7 @@ export function createDaemonStopper(deps: {
       await runBoundedPhase([
         // Programs closed before now, and starts that were stopped.
         idleDriverSessions.allEnded(),
+        channelReplies.allSent(),
         ...activeDriverEntries.map((ds) =>
           Promise.resolve()
             .then(() => ds.session.stop())

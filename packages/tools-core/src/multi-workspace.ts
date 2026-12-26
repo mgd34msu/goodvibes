@@ -15,6 +15,8 @@ export interface MultiWorkspaceContextLike {
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   readonly isReadOnlySession?: boolean | undefined;
+  /** Where the copies of the session's files are that its commands can work with. */
+  readonly workingCopiesDir?: string | undefined;
 }
 
 export interface ContainedWorkspaceBindOptions {
@@ -229,6 +231,7 @@ export function resolveContainedWorkspaceBinds(
     addRo(cwdAbs);
     for (const p of wsRoots.extraRoBinds) addRo(p);
     for (const p of wsRoots.extraRwBinds) addRo(p);
+    if (ctx.workingCopiesDir) addRo(ctx.workingCopiesDir);
     return { readOnlyCwd: true, extraRwBinds: [], extraRoBinds: roList };
   }
 
@@ -237,7 +240,7 @@ export function resolveContainedWorkspaceBinds(
     addRo(cwdAbs);
   }
 
-  const rwList: string[] = [];
+  const rwList: string[] = ctx.workingCopiesDir ? [ctx.workingCopiesDir] : [];
   for (const p of wsRoots.extraRwBinds) {
     const pCanon = canonicalizeRootBestEffort(p, baseDir);
     const pKey = normalizeComparePath(pCanon);

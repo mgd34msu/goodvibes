@@ -83,8 +83,8 @@ describe('mod-channels RPC coverage', () => {
       expect(delivered).toEqual([{ id: 'ops_slack', target: '#ops', text: 'Deploy alert' }]);
 
       // Replaying an already replayed or unknown item fails
-      await expect(harness.call('channels.dlq.replay', { id: item1.id })).rejects.toThrow(/not found or not queued/);
-      await expect(harness.call('channels.dlq.replay', { id: 'missing-dlq' })).rejects.toThrow(/not found or not queued/);
+      await expect(harness.call('channels.dlq.replay', { id: item1.id })).rejects.toThrow(/already sent/);
+      await expect(harness.call('channels.dlq.replay', { id: 'missing-dlq' })).rejects.toThrow(/already sent, or it is no longer kept/);
 
       // Second failed send, then retarget profile -> replay refuses without toCurrent: true
       shouldFail = true;

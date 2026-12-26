@@ -1,10 +1,12 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { removeTreeSync } from './fs-safety.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { BUN_START, PERL_ANSWERS } from './mount-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 
 /**
  * The programs that run a command under Landlock and do for it what Landlock can't allow.
@@ -20,6 +22,8 @@ import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
  * - `shared`: a folder that belongs to nobody. What the commands of the session have made there is theirs, by the number
  *   and the time of birth of each thing, as `names` lists them. Everything else is closed. Names that the command wanted
  *   to use and that are taken are written to `taken`.
+ * - `trees`: the folder with the worktrees of a repository. Of all but the command's own, the command has no rights to
+ *   anything, so each change comes here (`tree-answers.ts`).
  *
  * Every other call goes on as if nobody had looked, and Landlock decides. So nothing closed depends on this process.
  *
@@ -40,7 +44,7 @@ export const PERL_LANDLOCK = String.raw`
 my ($numbers, $filter, $parts) = splice @ARGV, 0, 3;
 my %n;
 { my @all = split /[=,]/, $numbers; while (@all) { my $name = shift @all; $n{$name} = 0 + shift @all } }
-my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $scope, $has_right) = ('', (1 << 13) - 1);
+my ($itself, $rights, @rules, @held, @above, @pools, $shared, $names, $names_read, $names_number, $taken, $tmux, $databases, $scope, $has_right) = ('', (1 << 13) - 1);
 for (split /\n/, join '', splice @ARGV, 0, $parts) {
   my ($kind, $value) = split / /, $_, 2;
   $value =~ s/\\(.)/$1 eq 'n' ? "\n" : $1/ge if index($value, '\\') >= 0;
@@ -48,12 +52,14 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   elsif ($kind eq 'later') { $held[-1]{never}{$value} = 2 }
   elsif ($kind eq 'unread') { $held[-1]{unread} = 1 }
   elsif ($kind eq 'settings') { $held[-1]{copy} = { path => $value, never => {}, is_copy => 1 } }
+  elsif ($kind eq 'trees') { @{$held[-1]}{'in_trees', 'trees'} = (1, $value) }
   elsif ($kind eq 'held') { push @held, { path => $value, never => {} } }
   elsif ($kind eq 'shared') { push @held, $shared = { path => $value, never => {}, own => {} } }
   elsif ($kind eq 'above') { push @above, [$value, ''] }
   elsif ($kind eq 'instead') { $above[-1][1] = $value }
   elsif ($kind eq 'names') { $names = $value }
   elsif ($kind eq 'taken') { $taken = $value }
+  elsif ($kind eq 'databases') { $databases = $value }
   elsif ($kind eq 'tmux') { $ENV{TMUX_TMPDIR} = $tmux = $value }
   elsif ($kind eq 'pool' || $kind eq 'brief') { push @pools, { path => $value, brief => $kind eq 'brief' } }
   elsif ($kind eq 'abi') {
@@ -119,7 +125,7 @@ open STDIN, '<', '/dev/null';
 open STDOUT, '>', '/dev/null';
 open STDERR, '>', '/dev/null';
 syswrite $tell_done, pack 'l', $command;
-my ($listener, $calls, $asker, $request, $elsewhere, $folder_name, %untold, %known, %folder_at, %above, %given, @terminals, @waiting, @opened) = (-1);
+my ($listener, $calls, $asker, $request, $elsewhere, $folder_name, $has_worktrees, %untold, %known, %folder_at, %above, %given, @terminals, @waiting, @opened) = (-1);
 my $sockets = '';
 # Told when somebody opens a file that is just being cleared.
 $SIG{IO} = 'IGNORE';
@@ -148,6 +154,7 @@ $SIG{IO} = 'IGNORE';
       look_after(open_exactly($_->{path}), $_);
       if ($_->{copy}) { $_->{copy}{open} = open_exactly($_->{copy}{path}); delete $_->{copy} if $_->{copy}{open} < 0 }
     }
+    $has_worktrees = grep { defined $_->{trees} } @held;
     for (@above) { my @s = stat $_->[0]; $above{"$s[0] $s[1]"} = $_->[1] if @s }
     # Where nothing is looked after, a path needs no second look.
     my $all = join "\n", '', (map { $_->{path} } @held), (map { $_->[0] } @above), '';
@@ -163,9 +170,10 @@ my ($ended, $junk) = (syscall($n{signalfd4}, -1, $signals, 8, 0x80000), "\0" x 1
 my $poll = pack 'l s s l s s l s s', $ended, 1, 0, $listener, 1, 0, $has_new ? -1 : $changes, 1, 0;
 while (1) {
   my $all = join '', $poll, map { pack 'l s s', $_->{socket}, $_->{again} ? 0 : 4, 0 } @waiting;
-  my $until = @waiting ? until_then() : 0;
+  my $until = @waiting ? until_then() : @pending ? pack 'q2', 0, 50_000_000 : 0;
   my $count = syscall($n{ppoll}, $all, 3 + @waiting, $until, 0, 0);
   go_on() if @waiting;
+  settle_trees() if !$count && @pending;
   next if $count <= 0;
   my (undef, undef, $signal, undef, undef, $asks, undef, undef, $tells) = unpack 'l s s l s s l s s', $all;
   see_all() if $tells && !$has_new && something_new();
@@ -178,11 +186,14 @@ while (1) {
   my $who;
   while (($who = waitpid -1, 1) > 0) {
     next if $who != $command;
-    syswrite $tell_done, pack 'l', $? & 127 ? 128 + ($? & 127) : $? >> 8;
+    my $code = $? & 127 ? 128 + ($? & 127) : $? >> 8;
+    finish_trees() if @trees;
+    syswrite $tell_done, pack 'l', $code;
     close $tell_done;
     $command = 0;
   }
   next if $who >= 0;
+  finish_trees() if @trees;
   for (@pools) {
     rmdir $_ or unlink $_ for keys %{$_->{aside} || {}};
     if ($_->{brief} && defined $_->{disk}) { empty($_->{path}); rmdir $_->{brief} }
@@ -261,7 +272,7 @@ sub become {
   }
   # What other commands have made since the list was. Everything that is closed is there by its name.
   for my $f ($say >= 0 ? @held : ()) {
-    next if $f->{own};
+    next if $f->{own} || $f->{in_trees};
     opendir my $all, $f->{path} or next;
     for (readdir $all) {
       my $path = "$f->{path}/$_";
@@ -491,12 +502,63 @@ sub adopt {
       my $id = id_of($top) // return;
       return if $given{$id};
       if (!is_own($f, $name, "/proc/self/fd/$f->{open}")) { tell_taken($f, $name, $changed) if $changed; return }
+      return adopt_in_trees($f, $path) if $f->{in_trees};
       return if !is_new($id);
     }
     look_after(open_exactly($path), { never => {}, unread => $f->{unread} || $f->{own}, new => 1 });
     return $folder_at{$path};
   }
   return;
+}
+
+${PERL_TREES_WHEN_NEEDED}
+# A folder somewhere in the one of a worktree, or that one itself.
+sub adopt_in_trees {
+  my ($f, $path) = @_;
+  read_trees();
+  my $t = $f->{inside} || $f;
+  if (defined $f->{trees}) { $t = tree_in($f, (split m{/}, substr $path, 1 + length tree_path($f))[0]) || return }
+  my $rest = substr $path, length tree_path($t);
+  return $t if $rest eq '';
+  return if is_closed_to($t, $rest);
+  look_after(open_exactly($path), { in_trees => 1, inside => $t, never => {} });
+  return $folder_at{$path};
+}
+sub tree_at { return "/proc/self/fd/$_[0]{open}" }
+sub tree_path { return readlink tree_at($_[0]) }
+sub begin_tree {
+  my ($t) = @_;
+  my $open = open_exactly_in(tree_at($t->{above}), $t->{tree});
+  return 0 if $open < 0;
+  look_after($open, $t);
+  return 1;
+}
+sub real_at { return -e $_[0] ? $_[0] : undef }
+sub may_change { return may_use($_[0], 2) }
+# What the command writes there, in a file without a name. Here it is only open to be read, to see whether anybody writes.
+sub make_scratch {
+  my ($t, $name, $text) = @_;
+  if (!$t->{scratch}{$name}) {
+    my $open = syscall($n{memfd_create}, $name, 1);
+    return if $open < 0;
+    my $path = "/proc/self/fd/$open";
+    my $again = syscall($n{openat}, -100, $path, 0x80000, 0);
+    syscall($n{close}, $open);
+    return if $again < 0;
+    $t->{scratch}{$name} = "/proc/self/fd/$again";
+  }
+  my $path = $t->{scratch}{$name};
+  open my $out, '>', $path or return;
+  return (syswrite($out, $text) // -1) == length $text && close $out ? $path : undef;
+}
+# With what the command has said, as for the names in /tmp.
+my %told_kept;
+sub tell_kept {
+  my ($text) = @_;
+  return if !defined $taken || $told_kept{$text}++;
+  $text =~ s/([\\\n])/$1 eq "\n" ? '\\n' : '\\\\'/ge;
+  open my $out, '>>', $taken or return;
+  print $out "$text\n";
 }
 
 ${PERL_ANSWERS}
@@ -787,7 +849,7 @@ sub open_here {
   if (!$has_new && !@terminals && !($flags & (3 | $n{directory}))) {
     # As long as nothing has come, only the folders are left.
     my $path = path_at($at) // return;
-    return unless $path =~ $folder_name;
+    return unless $path =~ $folder_name || $has_worktrees && $path =~ m{/\.git\z};
   }
   my $open = refer($folder, $at, $flags) // return;
   my $path = "/proc/self/fd/$open";
@@ -803,12 +865,28 @@ sub open_here {
   } elsif (-c _) { $path = terminal($open, @s) // return }
   elsif (!-f _) { return }
   elsif (defined(my $copy = settings_at($open, $flags & 3))) { $path = $copy }
+  elsif ($has_worktrees && !($flags & 3) && is_of_worktree(readlink($path) // '')) {}
   else { return unless () = place_of_open($open, $flags & 3) }
   $open = syscall($n{openat}, -100, $path, $flags & ~($n{nofollow} | 0100) | 0x80100, 0);
   return $! + 0 if $open < 0;
   note_terminal($path, $open) if $path =~ m{/ptmx\z};
   my $value = hand_over($id, $open, $flags);
   return defined $value ? (0, $value) : ();
+}
+# Whether this is the .git of a worktree of the repository, which only says where its folder in there is. Landlock lets the
+# command see that the file is there. When Git can't read it, git worktree repair takes it for broken and gives up.
+sub is_of_worktree {
+  my ($path) = @_;
+  return 0 unless $path =~ m{/\.git\z};
+  read_trees();
+  my ($to) = (small_text($path) // '') =~ /\Agitdir: ([^\n]+)\n?\z/ or return 0;
+  $to = $path =~ s{[^/]*\z}{$to}r if ord $to != 47;
+  my $open = syscall($n{openat}, -100, $to, 0x280000, 0);
+  return 0 if $open < 0;
+  push @opened, $open;
+  my ($above, $id) = readlink("/proc/self/fd/$open") =~ m{\A(.*)/([^/]+)\z}s or return 0;
+  my $f = $folder_at{$above};
+  return $f && defined $f->{trees} && (whole_path($f, $id, small_text("$above/$id/gitdir") // '') // '') eq $path;
 }
 # The command can make terminals, as tmux does. It gets no rights to all that there are, so its own ones are opened here.
 sub terminal {
@@ -847,7 +925,8 @@ sub make_file {
   for ($flags & 0100 ? 1 .. 5 : ()) {
     my ($f, $name, $dir, $is_closed) = place_of($folder, $at) or last;
     last if $is_closed && $f->{copy} && $name eq 'config' && !($flags & 0200);
-    return if $is_closed;
+    return defined $f->{tree} ? open_in_tree($id, $f, $name, $flags) : () if $is_closed;
+    return if defined $f->{trees};
     my $path = "$dir/$name";
     if ($flags & 0200 ? is_there($f, $name, $dir) : lstat $path) { return 17 if $flags & 0200; last }
     my $was = umask umask_of();
@@ -961,6 +1040,7 @@ sub make_folder {
   my ($folder, $at, $mode) = @_;
   my ($f, $name, $dir, $is_closed) = place_of($folder, $at) or return;
   return if ($is_closed || 0) == 1;
+  if ($f->{in_trees}) { read_trees(); return make_tree($f, $name, $mode) if defined $f->{trees}; return 1 if is_shut($f) }
   my ($path, $umask, $error, $next) = ("$dir/$name", umask_of());
   return 17 if is_there($f, $name, $dir);
   if ($is_closed) { ($next) = grep { $_->{path} eq "$f->{path}/$name" } @held; return unless $next }
@@ -986,13 +1066,18 @@ sub open_exactly_in {
 
 sub remove {
   my ($folder, $at, $flags) = @_;
-  my ($f, $name, $dir) = allowed($folder, $at) or return;
+  my ($f, $name, $dir, $is_closed) = place_of($folder, $at) or return;
+  return if $is_closed && !defined $f->{tree};
   my $is_own = is_own($f, $name, $dir);
   return 2 unless defined $is_own;
   if (!$is_own) { tell_taken($f, $name); return }
   my $path = "$dir/$name";
   my @s = lstat $path;
-  if ($flags & 0x200) {
+  my $error;
+  if ($f->{in_trees}) { read_trees(); $error = remove_in_tree($f, $name, $flags & 0x200) }
+  if ($error) { return $error }
+  elsif (defined $error) { return 0 if $is_closed || !($flags & 0x200) }
+  elsif ($flags & 0x200) {
     my $error = remove_folder($path);
     return $error if defined $error;
     rmdir $path or return $! + 0;
@@ -1012,6 +1097,11 @@ sub move {
   my ($f, $from, $dir, $is_closed) = place_of($folder, $at);
   my ($g, $to, $to_dir, $is_closed_to) = place_of($to_folder, $to_at);
   if ($is_closed_to && $g->{copy} && $to eq 'config' && !$flags) { ($g, $to_dir) = copy_of($g); $is_closed_to = 0 }
+  if ($f && $f->{in_trees} || $g && $g->{in_trees}) {
+    read_trees();
+    my $error = $f && $g && $f == $g ? move_in_tree($f, $from, $to, $flags) : grep({ $_ && $_->{in_trees} && is_shut($_) } $f, $g) ? 1 : undef;
+    return $error if defined $error;
+  }
   return if $is_closed || $is_closed_to || !$f && !$g;
   if (!$f || !$g) {
     # The rights of a folder stay behind when something leaves it. A file is opened here then, but another folder can't be
@@ -1079,11 +1169,14 @@ sub change_mode {
   return chmod($mode & 07777, $path) ? 0 : $! + 0;
 }
 
+# In a worktree that belongs to another session, there is nothing but files to be made.
+sub no_more_there { my ($f) = @_; return 0 unless $f->{in_trees}; read_trees(); return is_shut($f) }
+
 sub make_link {
   my ($folder, $at, $to_folder, $to_at, $flags) = @_;
   my ($f, $from, $dir, $is_closed) = place_of($folder, $at);
   my ($g, $to, $to_dir, $is_closed_to) = place_of($to_folder, $to_at);
-  return if $is_closed || $is_closed_to || !$f && !$g;
+  return if $is_closed || $is_closed_to || !$f && !$g || $g && no_more_there($g);
   return 18 unless $f && $g;
   my ($path, $path_to) = ("$dir/$from", "$to_dir/$to");
   my $is_own = is_own($f, $from, $dir);
@@ -1098,7 +1191,7 @@ sub make_pointer {
   my ($text_at, $folder, $at) = @_;
   my ($f, $name, $dir) = allowed($folder, $at) or return;
   my $text = path_at($text_at);
-  return unless defined $text;
+  return if !defined $text || no_more_there($f);
   return 17 if is_there($f, $name, $dir);
   my $path = "$dir/$name";
   symlink $text, $path or return $! + 0;
@@ -1111,6 +1204,7 @@ sub make_node {
   my $kind = $mode & 0170000;
   my $letter = $kind == 0010000 ? 'p' : $kind == 0 || $kind == 0100000 ? 'f' : return;
   my ($f, $name, $dir) = allowed($folder, $at) or return;
+  return if no_more_there($f);
   my $path = "$dir/$name";
   return 17 if is_there($f, $name, $dir);
   $mode &= 07777 & ~umask_of();
@@ -1142,7 +1236,7 @@ sub name_socket {
     return 0;
   }
   my ($f, $name, $dir) = place_in(0xffffff9c, $path) or return;
-  return if $f->{never}{$name};
+  return if $f->{never}{$name} || no_more_there($f);
   return 98 if is_there($f, $name, $dir);
   my $seen = readlink($dir) . "/$name";
   $seen = "$dir/$name" if length $seen > 107;
@@ -1212,7 +1306,8 @@ sub socket_at {
   return $! + 0 if $open < 0;
   push @opened, $open;
   $path = "/proc/self/fd/$open";
-  return 13 unless $has_right ? (() = place_of_open($open, 1)) : may_use(readlink($path) // '');
+  my $real = readlink($path) // '';
+  return 13 unless defined $databases && $real =~ /\A$databases\z/ || ($has_right ? (() = place_of_open($open, 1)) : may_use($real));
   return (0, pack 'S Z*', 1, $path);
 }
 # Whether a socket of the session still has this name, and not one of another program by now.
@@ -1226,9 +1321,10 @@ sub has_name {
   while ($of_session =~ /^(\d+) $text$/mg) { return 1 if index($all, " $1 $name\n") >= 0 }
   return 0;
 }
-# Whether the command has all rights to what is at this path, or, without $changes, may read it.
+# Whether the command has all rights to what is at this path, or, without $changes, may read it. With 2, nobody has asked.
 sub may_use {
   my ($path, $changes) = @_;
+  my ($folder, $last) = $path =~ m{\A(.*)/([^/]+)\z}s or return 0;
   while ($path =~ m{\A(.*)/([^/]+)\z}s) {
     my ($above, $name) = ($1, $2);
     my @s = stat $path;
@@ -1236,8 +1332,9 @@ sub may_use {
     return !$changes || $kind eq 'rw' if $kind;
     if (my $f = $folder_at{$above}) {
       return 0 if $f->{never}{$name};
+      if (defined $f->{trees}) { $f = $folder_at{$folder} || adopt($folder, 0) or return 0; return !$f->{never}{$last} && !no_more_there($f) }
       return 1 if !$f->{own} || is_own($f, $name, $above);
-      tell_taken($f, $name);
+      tell_taken($f, $name) if ($changes || 0) != 2;
       return 0;
     }
     $path = $above;
@@ -1297,11 +1394,13 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
  * One line of the list. `ro`, `rw`: a file or a folder with everything in it. `read`: only to read files in it. `list`: only
  * to list it and the folders in it. `above`: a folder that can be listed, but not what is in it. `instead`: which one is
  * shown in its place. `settings`: after a Git folder that is `held`, the folder with the copy of its settings that the
- * command changes instead. `set`: a variable for the command. `tmpdir`: where the command's temporary files go. `tmux`: a
- * folder in `/tmp` to be made, for the sockets of tmux.
+ * command changes instead. `trees`: the folder that is `held` is the one with the worktrees of a repository, and this is the
+ * name of the command's own, or nothing. `set`: a variable for the command. `tmpdir`: where the command's temporary files go. `tmux`: a
+ * folder in `/tmp` to be made, for the sockets of tmux. `databases`: a regular expression for the sockets of other programs
+ * that can be connected to all the same, also when they come later.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'settings' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
+  kind: 'abi' | 'databases' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'settings' | 'trees' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
   value: string,
 ];
 
@@ -1394,6 +1493,6 @@ function works(helper: LandlockHelper, abiVersion: number): boolean {
   } catch {
     return false;
   } finally {
-    if (folder) rmSync(folder, { recursive: true, force: true });
+    if (folder) removeTreeSync(folder);
   }
 }

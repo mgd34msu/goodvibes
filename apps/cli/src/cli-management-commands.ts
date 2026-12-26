@@ -21,6 +21,7 @@ import {
   GoodVibesRpcError,
   groupProgramModels,
   loadProgramSetups,
+  newIdempotencyKey,
   readUpdate,
   versionLine,
   type ProgramRpcCall,
@@ -64,7 +65,7 @@ import {
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
-import { confirmDestructiveCliAction, readHiddenSecretFromTty } from './subcommands.ts';
+import { confirmDestructiveCliAction, deleteStoredKey, readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 export interface DoctorDbDiagnostics {
@@ -597,7 +598,10 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError(`Usage: goodvibes drivers models <${programs}|acp:<agent>>`, parsed.output, out, errOut);
       }
       let list: ProgramModels | undefined;
-      await loadPrograms(client, { driverId, acpAgentId: agent }, (next) => { list = next; });
+      await loadPrograms(client, { driverId, acpAgentId: agent }, (next, isAsking) => {
+        list = next;
+        if (isAsking && parsed.output !== 'json') errOut(`Asking ${sanitizeDisplayText(named)} for its models…\n`);
+      });
       if (parsed.output === 'json') { out(`${JSON.stringify(list, null, 2)}\n`); return list?.models.length ? 0 : 1; }
       for (const group of groupProgramModels(list?.models ?? [])) {
         if (group.name) out(`${sanitizeDisplayText(group.name)}:\n`);
@@ -796,11 +800,11 @@ export async function handleDaemonManagementCommand(input: {
         prompt: `Delete encrypted secret "${sanitizeDisplayText(parsed.subArgs[1])}"?`,
       });
       if (!confirmed) return 2;
-      await client.call('secrets.delete', { key: parsed.subArgs[1] });
+      const note = await deleteStoredKey(client, parsed.subArgs[1]);
       out(
         parsed.output === 'json'
-          ? `${JSON.stringify({ ok: true, deleted: parsed.subArgs[1] })}\n`
-          : `Deleted secret "${sanitizeDisplayText(parsed.subArgs[1])}".\n`,
+          ? `${JSON.stringify({ ok: true, deleted: parsed.subArgs[1], ...(note ? { note } : {}) })}\n`
+          : `Deleted secret "${sanitizeDisplayText(parsed.subArgs[1])}".${note ? ` ${sanitizeDisplayText(note)}` : ''}\n`,
       );
       return 0;
     }
@@ -1416,6 +1420,7 @@ export async function handleAcpCommand(input: {
           void client!.call<{ queued?: boolean; messageId?: string; turnId?: string } | null>(
             'turn.send',
             { sessionId: sid, content: prompt },
+            { idempotencyKey: newIdempotencyKey() },
           ).then((sendRes) => {
             turnSendAcked = true;
             if (sendRes?.queued && sendRes.messageId) {

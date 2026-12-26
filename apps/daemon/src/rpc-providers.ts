@@ -13,11 +13,12 @@ import {
   type McpServerKey,
   type McpServerVariable,
   type ModuleContext,
+  type PageOfServer,
   type ProgramModels,
   type ProgramSignIn,
   unrefTimer,
 } from '@goodvibes/contracts';
-import { assertProviderDriverCompatible, type AgentDriver } from '@goodvibes/driver-core';
+import { assertProviderDriverCompatible, orAborted, type AgentDriver } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
   createOpenAiCodexPkceFlow,
@@ -25,6 +26,7 @@ import {
   parseOpenAiCodexCallbackInput,
   pollCopilotDeviceAuth,
   pollDeviceCodeOAuth,
+  ProviderHttpError,
   startCopilotDeviceAuth,
   startDeviceCodeOAuth,
   SUBSCRIPTION_PROVIDERS,
@@ -56,7 +58,7 @@ import {
   sanitizeDriverStatusesForPrincipal,
   validateWorkspacePath,
 } from './auth-principals.ts';
-import type { ActiveSubscriptionFlow, DaemonContext, McpServerConnectionState } from './daemon-context.ts';
+import type { ActiveSubscriptionFlow, DaemonContext, McpConnectConfig, McpServerConnectionState } from './daemon-context.ts';
 import { savedMcpFolder } from './daemon-migrations.ts';
 import { shownKey, shownNames, shownVariables } from './mcp-keys.ts';
 import {
@@ -65,9 +67,11 @@ import {
   parseSaved,
   resolveMcpRecordSecretRefs,
   runWithMcpServerLock,
+  sameStringRecord,
   storedMcpSignIn,
   valueContainsMcpSecretRef,
 } from './mcp-manager.ts';
+import { pagesOf } from './mcp-pages.ts';
 import { mcpSignInKey, registerMcpSignInRpcs } from './mcp-sign-ins.ts';
 import { askingDevice } from './rpc-program-sign-ins.ts';
 import {
@@ -75,10 +79,13 @@ import {
   registerPluginAdminRpcs,
   sanitizeRenderedPanelForRpc,
 } from './rpc-plugin-admin.ts';
+import { registerRunningHooksRpcs } from './running-hooks.ts';
 import { projectFolderFor } from './work-project.ts';
 
 const MAX_SUBSCRIPTION_FLOWS = 64;
 const TERMINAL_SUBSCRIPTION_FLOW_RETENTION_MS = 5 * 60 * 1000;
+const SIGN_IN_TOO_LATE = 'The sign-in took too long. Start it again.';
+const SIGN_IN_GONE = 'This sign-in is no longer open. Start it again.';
 
 /** With `false` the answer has what is there now. `plugin.changed` says when a plugin has come up that was still being loaded. */
 const WAIT_FOR_PLUGINS = z.boolean().optional();
@@ -494,8 +501,12 @@ export function registerProviderRpcs(
         readonly variables?: readonly McpServerVariable[] | undefined;
         /** It connects anew when its running calls have ended, for a change or because the user wants that. */
         readonly afterCalls?: 'change' | 'reconnect' | undefined;
+        /** It is being started, or tried with changed settings while it is connected. */
+        readonly isStarting?: true | undefined;
         readonly toolCount: number;
         readonly tools: readonly string[];
+        /** The pages its tools have; absent when it has none. */
+        readonly pages?: readonly PageOfServer[] | undefined;
         readonly digest: string;
       }> = [];
 
@@ -524,6 +535,7 @@ export function registerProviderRpcs(
         const transport = row ? row.transport : entry?.client.config.transport ?? (url ? 'http' : 'stdio');
         const key = url ? shownKey(given(id, 'headers', entry?.client.config.headers), row?.key_header ?? undefined) : undefined;
         const env = url ? {} : given(id, 'env', entry?.client.config.env);
+        const pages = pagesOf(entry?.client.getDiscoveredToolInfos() ?? []);
         servers.push({
           id,
           transport: transport === 'http' || transport === 'sse' ? transport : 'stdio',
@@ -535,12 +547,14 @@ export function registerProviderRpcs(
           ...(connState?.nextRetryAt !== undefined ? { nextRetryAt: connState.nextRetryAt } : {}),
           ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
           ...(connState?.afterCalls ? { afterCalls: connState.afterCalls } : {}),
+          ...(connState?.isStarting ? { isStarting: true } : {}),
           ...(url ? signInOf(id, connState) : {}),
           ...(key ? { key } : {}),
           ...(Object.keys(env).length > 0 ? { variables: shownVariables(env, shownNames(row?.shown_variables_json, env)) } : {}),
           attemptCount: connState?.attemptCount ?? 0,
           toolCount: entry?.toolNames.length ?? 0,
           tools: entry?.toolNames ?? [],
+          ...(pages.length > 0 ? { pages } : {}),
           digest: (entry ? entry.client.getToolsDigest() : row?.expected_digest) ?? '',
         });
       }
@@ -576,10 +590,14 @@ export function registerProviderRpcs(
     return { removed: true };
   });
 
+  const waitForStartSchema = z.boolean().optional()
+    .describe('false: answer as soon as a server that does not run yet is saved, with isStarting. mcp.servers.list tells what comes of it');
+  const reasonIn = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
   ctx.registerRpc({
     method: 'mcp.servers.add',
     riskClass: 'admin',
-    description: 'Connect an out-of-process stdio or HTTP MCP server, persist config, and register its tools',
+    description: 'Save an out-of-process stdio or HTTP MCP server, start it, and register its tools',
     inputSchema: z.object({
       id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
       transport: z.enum(['stdio', 'http', 'sse']).optional(),
@@ -604,8 +622,9 @@ export function registerProviderRpcs(
       replace: z.boolean().optional().describe('Change the saved server; what is not named stays as it is'),
       renames: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional()
         .describe('The saved server that gets this name, with its sign-in and everything else that is not named'),
+      waitForStart: waitForStartSchema,
     }),
-    handler: async (p) => {
+    handler: async ({ waitForStart, ...p }) => {
       const oldId = p.renames === p.id ? undefined : p.renames;
       const saved = await daemon.connectAndPersistMcpServer({
         ...p,
@@ -615,29 +634,46 @@ export function registerProviderRpcs(
         savesBeforeSignIn: true,
       });
       if (oldId) await removeMcpServer(oldId, true);
-      return saved;
+      if (!saved.isStarting || waitForStart === false) return saved;
+      return { ...await daemon.whenMcpServerIsUp(p.id), ...(saved.notKept ? { notKept: saved.notKept } : {}) };
     },
   });
 
-  /** The name for a server of this project's .mcp.json; nothing when it is there and connected. */
-  const nameForProjectServer = (id: string, project: string): string | undefined => {
+  type ProjectServer = Pick<McpConnectConfig, 'command' | 'url' | 'headers' | 'env'>;
+
+  /**
+   * The name for a server of this project's .mcp.json, and whether it takes the place of what was saved from there and
+   * never ran; nothing when it is there already.
+   */
+  const placeForProjectServer = (id: string, project: string, root: string, spec: ProjectServer): { readonly name: string; readonly replace: boolean } | undefined => {
     const folder = basename(project).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 24) || 'project';
     for (let count = 0; ; count += 1) {
       const ending = count === 0 ? '' : `-${folder}${count === 1 ? '' : `-${count}`}`;
       const name = `${id.slice(0, 64 - ending.length)}${ending}`;
-      const saved = sink.db.query<{ project: string }, [string]>('SELECT project FROM mcp_servers WHERE id = ?').get(name);
+      const saved = sink.db
+        .query<{ command_json: string | null; url: string | null; cwd: string; expected_digest: string | null; project: string }, [string]>(
+          'SELECT command_json, url, cwd, expected_digest, project FROM mcp_servers WHERE id = ?',
+        )
+        .get(name);
       const connected = mcpClients.get(name);
-      if (!saved && !connected) return name;
+      if (!saved && !connected) return { name, replace: false };
       const owner = connected ? connected.project : saved?.project;
-      if (!owner || owner === project) return connected ? undefined : name;
+      if (owner && owner !== project) continue;
+      if (connected) return undefined;
+      const isAsSaved = saved?.command_json === (spec.command ? JSON.stringify(spec.command) : null)
+        && saved.url === (spec.url ?? null)
+        && (!spec.env || sameStringRecord(parseSaved(secrets.get(`mcp.${name}.env`)), spec.env))
+        && (!spec.headers || sameStringRecord(parseSaved(secrets.get(`mcp.${name}.headers`)), spec.headers));
+      if (isAsSaved && daemon.mcpServerStates.get(name)?.isStarting) return undefined;
+      return { name, replace: saved?.project === project && saved.cwd === root && saved.expected_digest === null };
     }
   };
 
   ctx.registerRpc({
     method: 'mcp.servers.importProjectConfig',
     riskClass: 'admin',
-    description: 'Load and connect MCP servers declared in a workspace .mcp.json file',
-    inputSchema: z.object({ workspaceRoot: z.string().min(1) }),
+    description: 'Save and start the MCP servers declared in a workspace .mcp.json file',
+    inputSchema: z.object({ workspaceRoot: z.string().min(1), waitForStart: waitForStartSchema }),
     handler: async (p) => {
       const safeRoot = validateWorkspacePath(p.workspaceRoot);
       const cfgPath = assertWithinWorkspace(safeRoot, '.mcp.json');
@@ -705,31 +741,36 @@ export function registerProviderRpcs(
           );
           continue;
         }
-        const name = nameForProjectServer(id, project);
-        if (name === undefined) continue;
+        const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
+        const { url, headers, env } = spec;
         try {
-          const command = spec.command ? [spec.command, ...(spec.args ?? [])] : undefined;
-          const needs = await daemon.connectAndPersistMcpServer({
+          const place = placeForProjectServer(id, project, safeRoot, { command, url, headers, env });
+          if (!place) continue;
+          const { name, replace } = place;
+          await daemon.connectAndPersistMcpServer({
             id: name,
-            transport: spec.url ? 'http' : 'stdio',
+            transport: url ? 'http' : 'stdio',
             command,
-            url: spec.url,
-            headers: spec.headers,
-            env: spec.env,
+            url,
+            headers,
+            env,
             cwd: safeRoot,
             project,
             useBubblewrap: true,
-            savesBeforeSignIn: true,
+            replace,
           });
           imported.push(name);
-          const line = mcpServerSignInLine(needs);
-          if (line) warnings.push(`${name}: ${line}`);
           if (name !== id) warnings.push(`${id}: saved as ${name}, because another project has a server called ${id}`);
         } catch (err) {
-          warnings.push(`${id}: ${err instanceof Error ? err.message : String(err)}`);
+          warnings.push(`${id}: ${reasonIn(err)}`);
         }
       }
-      return { imported, warnings };
+      if (p.waitForStart === false) return { imported, warnings };
+      const notes = await Promise.all(imported.map(async (name) => {
+        const line = await daemon.whenMcpServerIsUp(name).then(mcpServerSignInLine, reasonIn);
+        return line === undefined ? [] : [`${name}: ${line}`];
+      }));
+      return { imported, warnings: [...warnings, ...notes.flat()] };
     },
   });
 
@@ -737,8 +778,8 @@ export function registerProviderRpcs(
     method: 'mcp.servers.reconnect',
     riskClass: 'admin',
     description: 'Reconnect a persisted or offline out-of-process MCP server on demand',
-    inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/) }),
-    handler: async (p) => daemon.reconnectMcpServer(p.id),
+    inputSchema: z.object({ id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/), waitForStart: waitForStartSchema }),
+    handler: async (p) => daemon.reconnectMcpServer(p.id, 'reconnect', { waitsForStart: p.waitForStart }),
   });
 
   ctx.registerRpc({
@@ -767,7 +808,7 @@ export function registerProviderRpcs(
       })).optional(),
       reconnect: z.boolean().optional(),
     }),
-    handler: async (p) => runWithMcpServerLock(mcpServerLocks, p.id, async () => {
+    handler: async (p) => runWithMcpServerLock(mcpServerLocks, p.id, async (isWanted) => {
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
         throw new Error('Daemon shutting down');
       }
@@ -911,12 +952,13 @@ export function registerProviderRpcs(
                 boundary: effectiveBoundary,
                 isolateNetwork: effectiveIsolateNetwork,
               });
+          const end = AbortSignal.any([daemonShutdownAbort.signal, isWanted]);
           try {
-            await probeClient.start();
+            await orAborted(probeClient.start(), end);
             if (!p.endpoint) {
               resolvedEndpoint = canonicalizeMcpPinEndpoint(probeClient.getPinEndpoint());
             }
-            toolsToPin = [...(await probeClient.listRawTools())];
+            toolsToPin = [...(await orAborted(probeClient.listRawTools(), end))];
           } finally {
             await probeClient.stop().catch(() => {});
           }
@@ -965,6 +1007,7 @@ export function registerProviderRpcs(
               persist: Boolean(persisted),
               isPersistedServer: Boolean(persisted),
               replace: true,
+              waitsUnderLock: true,
             }
           : null;
 
@@ -1059,24 +1102,18 @@ export function registerProviderRpcs(
       const redactionCtx = isRestrictedDevicePrincipal(caller)
         ? getPrincipalRedactionContext(caller, buildDefaultExportRedactionContext({ profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }))
         : undefined;
-      const rawPanels = pluginHost.getSurfaces().panels;
-      const panels = await Promise.all(
-        rawPanels.map(async (panel) => {
-          const hasUiHtml = panel.hasUiHtml === true || await pluginHost.detectPanelHasUiHtml(panel.pluginId, panel.id);
-          return {
-            pluginId: panel.pluginId,
-            panelId: panel.id,
-            title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
-            hasActions: panel.hasActions,
-            ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
-            ...(panel.description !== undefined
-              ? { description: redactionCtx ? redactExportText(panel.description, redactionCtx) : panel.description }
-              : {}),
-            ...(hasUiHtml ? { hasUiHtml: true } : {}),
-          };
-        }),
-      );
-      return { panels };
+      return {
+        panels: pluginHost.getSurfaces().panels.map((panel) => ({
+          pluginId: panel.pluginId,
+          panelId: panel.id,
+          title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
+          hasActions: panel.hasActions,
+          ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
+          ...(panel.description !== undefined
+            ? { description: redactionCtx ? redactExportText(panel.description, redactionCtx) : panel.description }
+            : {}),
+        })),
+      };
     },
   });
 
@@ -1105,6 +1142,7 @@ export function registerProviderRpcs(
   });
 
   registerPluginAdminRpcs(ctx, daemon);
+  registerRunningHooksRpcs(ctx, daemon.runningHooks);
 
   ctx.registerRpc({
     method: 'plugins.invokeCommand',
@@ -1218,7 +1256,7 @@ export function registerProviderRpcs(
       }
       // Include declared models for plugin-registered providers instead of returning `[]`
       await pluginHost.whenLoaded(['register.provider']);
-      const pluginProv =pluginHost.listProviders().find(
+      const pluginProv = pluginHost.listProviders().find(
         (prov) => prov.name.toLowerCase() === p.providerId.trim().toLowerCase(),
       );
       if (pluginProv) {
@@ -1546,7 +1584,7 @@ export function registerProviderRpcs(
       if (flow.status === 'pending' && nowMs > flow.expiresAt) {
         flow.status = 'expired';
         flow.completedAt = flow.completedAt ?? nowMs;
-        flow.message = flow.message ?? 'Sign-in flow expired; restart to try again.';
+        flow.message = flow.message ?? SIGN_IN_TOO_LATE;
         cleanupSubscriptionFlow(id);
       }
     }
@@ -1592,7 +1630,7 @@ export function registerProviderRpcs(
       if (rec.status === 'pending') {
         rec.status = 'expired';
         rec.completedAt = Date.now();
-        rec.message = 'Sign-in flow expired; restart to try again.';
+        rec.message = SIGN_IN_TOO_LATE;
       }
       cleanupSubscriptionFlow(flowId);
       pruneSubscriptionFlows();
@@ -1671,7 +1709,7 @@ export function registerProviderRpcs(
               if (rec.status === 'pending' && Date.now() > rec.expiresAt) {
                 rec.status = 'expired';
                 rec.completedAt = Date.now();
-                rec.message = 'Sign-in flow expired; restart to try again.';
+                rec.message = SIGN_IN_TOO_LATE;
                 cleanupSubscriptionFlow(flowId, { graceful: true });
               }
               return new Response(
@@ -1777,6 +1815,7 @@ export function registerProviderRpcs(
         userCode: flow.userCode,
         deviceCode: flow.deviceCode,
         domain: p.domain,
+        askEverySec: flow.intervalSec,
         expiresAt: Date.now() + ttlMs,
       };
       flowEpochs.set(rec, flowEpoch);
@@ -1804,22 +1843,28 @@ export function registerProviderRpcs(
       pruneSubscriptionFlows();
       const rec = activeSubscriptionFlows.get(p.flowId);
       if (!rec) {
-        return { flowId: p.flowId, status: 'expired' as const, message: 'Sign-in flow not found or expired.' };
+        return { flowId: p.flowId, status: 'expired' as const, message: SIGN_IN_GONE };
       }
       if (rec.status === 'pending' && Date.now() > rec.expiresAt) {
         rec.status = 'expired';
         rec.completedAt = Date.now();
-        rec.message = 'Sign-in flow expired.';
+        rec.message = SIGN_IN_TOO_LATE;
         cleanupSubscriptionFlow(p.flowId);
       }
-      if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode && !rec.completing) {
+      if (rec.status === 'pending' && rec.kind === 'device-code' && rec.deviceCode && !rec.completing && Date.now() >= (rec.askAgainAt ?? 0)) {
         const expectedEpoch = flowEpochs.get(rec) ?? (providerFlowEpochs.get(rec.provider) ?? 0);
         rec.completing = true;
         try {
-          const polled = await pollCopilotDeviceAuthFn({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err) => ({
-            status: 'error' as const,
-            error: err instanceof Error ? err.message : String(err),
-          }));
+          const polled = await pollCopilotDeviceAuthFn({ domain: rec.domain, deviceCode: rec.deviceCode }).catch((err: unknown) => (
+            // GitHub that can't be reached for a moment has not refused anything.
+            err instanceof ProviderHttpError && err.statusCode < 500 && err.statusCode !== 429
+              ? { status: 'error' as const, error: err.message }
+              : { status: 'pending' as const }
+          ));
+          if (polled.status === 'slow_down') {
+            rec.askEverySec = (rec.askEverySec ?? 5) + (polled.extraIntervalSec ?? 5);
+            rec.askAgainAt = Date.now() + rec.askEverySec * 1000;
+          }
           // Re-verify post-await so cancelled, superseded, expired, or post-logout flows NEVER persist tokens.
           if (isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
             if (polled.status === 'authorized') {
@@ -1872,21 +1917,25 @@ export function registerProviderRpcs(
     handler: async (p) => {
       pruneSubscriptionFlows();
       const rec = activeSubscriptionFlows.get(p.flowId);
-      if (!rec) throw new Error('Sign-in flow not found or expired');
+      if (!rec) throw new Error(SIGN_IN_GONE);
+      // The browser may have come back to this computer before the address was pasted.
+      if (rec.status === 'authorized') {
+        return { status: 'authorized' as const, provider: rec.provider, message: rec.message };
+      }
       if (Date.now() > rec.expiresAt) {
         if (rec.status === 'pending') {
           rec.status = 'expired';
           rec.completedAt = Date.now();
-          rec.message = 'Sign-in flow expired; restart to try again.';
+          rec.message = SIGN_IN_TOO_LATE;
           cleanupSubscriptionFlow(p.flowId);
         }
-        throw new Error('Sign-in flow has expired; restart to try again');
+        throw new Error(SIGN_IN_TOO_LATE);
       }
       if (rec.status !== 'pending') {
-        throw new Error(`Sign-in flow "${p.flowId}" is no longer pending (status: ${rec.status})`);
+        throw new Error(rec.message ?? SIGN_IN_GONE);
       }
       if (rec.completing) {
-        throw new Error(`Sign-in flow "${p.flowId}" is already being completed`);
+        return { status: 'pending' as const, provider: rec.provider, message: 'The sign-in is being finished.' };
       }
       const expectedEpoch = flowEpochs.get(rec) ?? (providerFlowEpochs.get(rec.provider) ?? 0);
       rec.completing = true;
@@ -1932,6 +1981,8 @@ export function registerProviderRpcs(
     handler: async (p) => {
       const rec = activeSubscriptionFlows.get(p.flowId);
       if (!rec) return { cancelled: false };
+      // What is signed in already is not undone by this. Signing out is another button.
+      if (rec.status === 'authorized') return { cancelled: false, status: rec.status, message: rec.message };
       rec.status = 'cancelled';
       rec.completedAt = Date.now();
       rec.message = 'Sign-in cancelled.';
@@ -1951,15 +2002,13 @@ export function registerProviderRpcs(
     handler: async (p) => {
       bumpProviderFlowEpoch(p.provider);
       cancelActiveFlowsForProvider(p.provider, 'Cancelled by sign-out.', true);
-      if (p.provider === 'openai-codex') {
-        secrets.delete('OPENAI_CODEX_ACCESS_TOKEN');
-        secrets.delete('OPENAI_CODEX_REFRESH_TOKEN');
-        nativeDriver?.providerHealth.clearProvider('openai-codex');
-        return { loggedOut: true, provider: p.provider };
-      }
-      secrets.delete('GITHUB_COPILOT_TOKEN');
-      nativeDriver?.providerHealth.clearProvider('github-copilot');
-      return { loggedOut: true, provider: p.provider };
+      const names = p.provider === 'openai-codex'
+        ? ['OPENAI_CODEX_ACCESS_TOKEN', 'OPENAI_CODEX_REFRESH_TOKEN']
+        : ['GITHUB_COPILOT_TOKEN', 'COPILOT_GITHUB_TOKEN'];
+      for (const name of names) secrets.delete(name);
+      nativeDriver?.providerHealth.clearProvider(p.provider);
+      const inEnvironment = names.find((name) => process.env[name]?.trim());
+      return { loggedOut: inEnvironment === undefined, provider: p.provider, ...(inEnvironment ? { inEnvironment } : {}) };
     },
   });
 

@@ -4,6 +4,7 @@ import * as net from 'node:net';
 import type { ModuleContext } from '@goodvibes/contracts';
 import { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { EmailAccountRegistry } from './accounts.ts';
+import { syncGmail } from './gmail-sync.ts';
 import {
   EmailService,
   InboundMailSupervisor,
@@ -1629,7 +1630,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('(Finding 6): syncGmailDelta holds startHistoryId cursor on nextPageToken truncation, limit truncation, or failed message fetch', async () => {
+  test('(Finding 6): syncGmail holds startHistoryId cursor on nextPageToken truncation, limit truncation, or failed message fetch', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     let mode: 'nextPage' | 'overLimit' | 'failedFetch' | 'complete' = 'nextPage';
@@ -1689,25 +1690,26 @@ describe('mod-email', () => {
 
       // 1. Truncated by nextPageToken -> cursor MUST stay at '100'
       mode = 'nextPage';
-      const rNext = await svc.accounts.syncGmailDelta('gm-r15', '100', 20);
+      const request = await svc.accounts.accountRequest('gm-r15', 'gmail-oauth');
+      const rNext = await syncGmail(request, '100', 20);
       expect(rNext.messages.length).toBe(1);
       expect(rNext.nextHistoryId).toBe('100');
 
       // 2. Truncated by messageIds.size > limit -> cursor MUST stay at '100'
       mode = 'overLimit';
-      const rLimit = await svc.accounts.syncGmailDelta('gm-r15', '100', 2);
+      const rLimit = await syncGmail(request, '100', 2);
       expect(rLimit.messages.length).toBe(2);
       expect(rLimit.nextHistoryId).toBe('100');
 
       // 3. Partial fetch failure (HTTP 500 on m2) -> cursor MUST stay at '100'
       mode = 'failedFetch';
-      const rFail = await svc.accounts.syncGmailDelta('gm-r15', '100', 20);
+      const rFail = await syncGmail(request, '100', 20);
       expect(rFail.messages.length).toBe(1);
       expect(rFail.nextHistoryId).toBe('100');
 
       // 4. Clean complete fetch -> cursor advances to '200'
       mode = 'complete';
-      const rOk = await svc.accounts.syncGmailDelta('gm-r15', '100', 20);
+      const rOk = await syncGmail(request, '100', 20);
       expect(rOk.messages.length).toBe(2);
       expect(rOk.nextHistoryId).toBe('200');
     } finally {
@@ -1716,7 +1718,7 @@ describe('mod-email', () => {
     }
   });
 
-  test('(Findings 4 & 8): syncGmailDelta paginates & advances contiguous watermark; fetchRecentViaImap rejects SELECT/FETCH NO/BAD', async () => {
+  test('(Findings 4 & 8): syncGmail paginates & advances contiguous watermark; fetchRecentViaImap rejects SELECT/FETCH NO/BAD', async () => {
     // --- Finding 4 [P2]: Gmail delta pagination & safe contiguous watermark ---
     const db = new Database(':memory:');
     const secrets = memorySecrets();
@@ -1797,20 +1799,21 @@ describe('mod-email', () => {
 
       // 1. Multi-page nextPageToken fetches page 1 + page 2 and advances to top-level '300'
       scenario = 'multipage';
-      const rMulti = await svc.accounts.syncGmailDelta('gm-r16', '100', 20);
-      expect(rMulti.messages.map((m) => m.externalId)).toEqual(['gmail:gm-r16:mp1', 'gmail:gm-r16:mp2']);
+      const request = await svc.accounts.accountRequest('gm-r16', 'gmail-oauth');
+      const rMulti = await syncGmail(request, '100', 20);
+      expect(rMulti.messages.map((m) => m.remoteId)).toEqual(['mp1', 'mp2']);
       expect(rMulti.nextHistoryId).toBe('300');
 
       // 2. Limit cut (limit=2 out of 3 history records) advances watermark to '102' (no livelock, keeps '103' for next run)
       scenario = 'limitCut';
-      const rCut = await svc.accounts.syncGmailDelta('gm-r16', '100', 2);
-      expect(rCut.messages.map((m) => m.externalId)).toEqual(['gmail:gm-r16:lc1', 'gmail:gm-r16:lc2']);
+      const rCut = await syncGmail(request, '100', 2);
+      expect(rCut.messages.map((m) => m.remoteId)).toEqual(['lc1', 'lc2']);
       expect(rCut.nextHistoryId).toBe('102');
 
       // 3. Failure on middle record ('202') advances only to '201' (never skips failed '202'!)
       scenario = 'midFailure';
-      const rMid = await svc.accounts.syncGmailDelta('gm-r16', '200', 20);
-      expect(rMid.messages.map((m) => m.externalId)).toEqual(['gmail:gm-r16:mf1', 'gmail:gm-r16:mf3']);
+      const rMid = await syncGmail(request, '200', 20);
+      expect(rMid.messages.map((m) => m.remoteId)).toEqual(['mf1', 'mf3']);
       expect(rMid.nextHistoryId).toBe('201');
     } finally {
       svc.dispose();
@@ -3070,27 +3073,42 @@ describe('mod-email', () => {
     }
   });
 
-  test('Gmail 404 history reset replaces higher expired cursor and re-seeds watermark via profile when messages are already ingested', async () => {
+  test('every mail comes in when Gmail no longer knows what changed since the last sync', async () => {
     const db = new Database(':memory:');
     const secrets = memorySecrets();
     let historyCalls = 0;
-    let profileCalls = 0;
+    let reached = 42_000;
+    let mailCount = 1;
+    const start = Date.now() - 90 * 24 * 3600_000;
 
     const fakeFetch = (async (input: string | URL | Request) => {
-      const url = String(input);
-      if (url.includes('/gmail/v1/users/me/history')) {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/history')) {
         historyCalls += 1;
         // Expired cursor returns 404
         return new Response('history expired', { status: 404 });
       }
-      if (url.includes('/gmail/v1/users/me/messages?')) {
-        return Response.json({ messages: [{ id: 'msg-older-1' }] });
-      }
-      if (url.includes('/gmail/v1/users/me/messages/msg-older-1')) {
+      if (url.pathname.endsWith('/messages')) {
+        const query = url.searchParams.get('q') ?? '';
+        const bound = (name: string, other: number): number => Number(new RegExp(`${name}:(\\d+)`).exec(query)?.[1] ?? other) * 1000;
+        const ids = Array.from({ length: mailCount }, (_, i) => mailCount - i).filter((n) => {
+          const at = start + n * 24 * 3600_000;
+          return at >= bound('after', 0) && at < bound('before', Infinity);
+        });
+        const from = Number(url.searchParams.get('pageToken') ?? 0);
+        const to = from + Number(url.searchParams.get('maxResults'));
         return Response.json({
-          id: 'msg-older-1',
-          historyId: '42000',
-          internalDate: String(Date.now()),
+          messages: ids.slice(from, to).map((n) => ({ id: `msg-${n}` })),
+          ...(to < ids.length ? { nextPageToken: String(to) } : {}),
+        });
+      }
+      const n = Number(/\/messages\/msg-(\d+)$/.exec(url.pathname)?.[1] ?? 0);
+      if (n > 0) {
+        // Changed after the list was read, as another mail may have come in too
+        return Response.json({
+          id: `msg-${n}`,
+          historyId: String(reached + 7),
+          internalDate: String(start + n * 24 * 3600_000),
           snippet: 'Hello world',
           payload: {
             headers: [
@@ -3101,9 +3119,8 @@ describe('mod-email', () => {
           },
         });
       }
-      if (url.includes('/gmail/v1/users/me/profile')) {
-        profileCalls += 1;
-        return Response.json({ emailAddress: 'me@gmail.com', historyId: '55000' });
+      if (url.pathname.endsWith('/profile')) {
+        return Response.json({ emailAddress: 'me@gmail.com', historyId: String(reached) });
       }
       return new Response('not found', { status: 404 });
     }) as unknown as typeof fetch;
@@ -3118,20 +3135,25 @@ describe('mod-email', () => {
         credentials: { accessToken: 'gm-tok-reset', expiresAt: Date.now() + 600_000 },
       });
 
-      // Seed an expired cursor higher than the latest message's historyId ("50000" > "42000")
+      // An expired cursor, higher than what Gmail gives now
       svc.supervisor.saveCursor({ accountId: 'gm-reset', mailbox: 'INBOX', historyId: '50000' });
 
-      // Sync 1: 404 triggers reset; msg-older-1 has historyId "42000" -> cursor MUST reset to "42000" (not stay at "50000")
       const r1 = await svc.syncAccount('gm-reset', 20);
       expect(r1.synced).toBe(1);
       expect(historyCalls).toBe(1);
       expect(svc.supervisor.getCursor('gm-reset', 'INBOX')?.historyId).toBe('42000');
 
-      // Sync 2: simulate another 404 when msg-older-1 is already ingested locally -> profile re-seeds cursor to "55000" instead of NULL
-      const r2 = await svc.syncAccount('gm-reset', 20);
-      expect(r2.synced).toBe(0);
-      expect(profileCalls).toBe(1);
+      // Once more, with the mail here already
+      reached = 55_000;
+      expect((await svc.syncAccount('gm-reset', 20)).synced).toBe(0);
       expect(svc.supervisor.getCursor('gm-reset', 'INBOX')?.historyId).toBe('55000');
+
+      // And with more new mails than one sync fetches
+      mailCount = 61;
+      expect((await svc.syncAccount('gm-reset', 20)).synced).toBe(20);
+      const stored = (): number => db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM mod_emails').get()!.n;
+      for (let turn = 0; turn < 100_000 && stored() < mailCount; turn += 1) await new Promise((resolve) => { setImmediate(resolve); });
+      expect(stored()).toBe(mailCount);
     } finally {
       svc.dispose();
       db.close();
@@ -3376,16 +3398,16 @@ describe('mod-email', () => {
           const line = buf.slice(0, end);
           buf = buf.slice(end + 2);
           const tag = line.split(' ')[0]!;
-          if (line.includes(' SELECT ')) sock.write(`* ${mailbox.size} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n`);
+          if (/ (?:SELECT|EXAMINE) /.test(line)) sock.write(`* ${mailbox.size} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n`);
           const wanted = /UID FETCH ([\d,]+|\d+:\*) /.exec(line)?.[1];
-          // Attachments are looked up beside this, by the structure alone
-          if (wanted && !wanted.includes(':') && line.includes('BODY.PEEK[')) fetched.push(wanted);
+          const section = /BODY\.PEEK\[(TEXT|1)\]/.exec(line)?.[1];
+          if (wanted && section) fetched.push(wanted);
           let seq = 0;
           for (const [uid, text] of line.includes(' FETCH ') ? mailbox : []) {
             seq += 1;
             if (wanted?.includes(':') ? uid < Number.parseInt(wanted, 10) : wanted && !wanted.split(',').includes(String(uid))) continue;
             const header = `From: s${uid}@example.test\r\nTo: me@example.test\r\nSubject: Mail ${uid}\r\nDate: Mon, 0${uid} Jun 2026 08:00:00 +0000\r\nMessage-ID: <${uid}@example.test>\r\n\r\n`;
-            sock.write(`* ${seq} FETCH (UID ${uid} FLAGS () BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" ${text.length} 1) BODY[HEADER.FIELDS (FROM)]<0> {${header.length}}\r\n${header} BODY[TEXT]<0> {${text.length}}\r\n${text})\r\n`);
+            sock.write(`* ${seq} FETCH (UID ${uid} FLAGS () BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" ${text.length} 1) BODY[HEADER.FIELDS (FROM)]<0> {${header.length}}\r\n${header} BODY[${section ?? 'TEXT'}]<0> {${text.length}}\r\n${text})\r\n`);
           }
           sock.write(`${tag} OK done\r\n`);
           if (line.includes(' LOGOUT')) sock.end();
@@ -3417,8 +3439,8 @@ describe('mod-email', () => {
       svc.dispose();
       // What 4.3.0 left behind: the date of the fetch, a cut text, and no mark. Mail 3 is from before a renumbering.
       db.exec("UPDATE mod_emails SET received_at = 1796000000000, body = 'The whole'; UPDATE mod_emails SET id = 'ext_earlier' WHERE uid = 3");
-      db.exec("DROP INDEX idx_emails_attachment_tries; ALTER TABLE mod_emails DROP COLUMN attachment_tries; ALTER TABLE mod_email_attachments DROP COLUMN remote_place");
-      db.exec("DROP INDEX idx_emails_reread; ALTER TABLE mod_emails DROP COLUMN reread_tries; DELETE FROM schema_migrations WHERE namespace = 'mod-email' AND version >= 2");
+      db.exec("DROP INDEX idx_emails_to_ask_for; ALTER TABLE mod_emails DROP COLUMN refusals; ALTER TABLE mod_emails DROP COLUMN ask_at; ALTER TABLE mod_emails DROP COLUMN reread_tries");
+      db.exec("ALTER TABLE mod_email_attachments DROP COLUMN remote_place; DELETE FROM schema_migrations WHERE namespace = 'mod-email' AND version >= 2");
       mailbox.delete(2);
       mailbox.set(4, 'A new mail');
 
@@ -3426,15 +3448,15 @@ describe('mod-email', () => {
       svc.supervisor.addExpectation({ label: 'an old sender', fromPattern: 's1@example.test' });
       expect((await svc.syncAccount('home')).synced).toBe(1);
       expect(stored(4)?.body).toBe('A new mail');
-      const isDone = (): boolean => db.query('SELECT 1 FROM mod_emails WHERE reread_tries > 0').get() === null;
+      const isDone = (): boolean => db.query('SELECT 1 FROM mod_emails WHERE refusals IS NOT NULL').get() === null;
       for (let turn = 0; turn < 100_000 && !isDone(); turn += 1) await new Promise((resolve) => { setImmediate(resolve); });
 
       expect(stored(1)).toEqual({ body: 'The whole text of mail 1', at: '2026-06-01', status: 'new' });
       expect(stored(2)).toEqual({ body: 'The whole', at: '2026-11-30', status: 'new' });
       expect(stored(3)).toEqual({ body: 'The whole', at: '2026-11-30', status: 'new' });
       expect(notices).toEqual([]);
-      // The new mail comes first
-      expect(fetched).toEqual(['4', '2,1']);
+      // The new mail comes first; the text of one that is gone is not asked for
+      expect(fetched).toEqual(['4', '1']);
 
       fetched = [];
       await svc.syncAccount('home');

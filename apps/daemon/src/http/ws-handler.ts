@@ -3,9 +3,10 @@ import { compactWireIds } from '@goodvibes/client-runtime';
 import {
   MIN_COMPATIBLE_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
+  WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
   type RiskClass,
 } from '@goodvibes/contracts';
-import { WebSocketOutbox } from '@goodvibes/kernel';
+import { WebSocketOutbox, WS_FRAME_TOO_LARGE } from '@goodvibes/kernel';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
   callNeedsStepUp,
@@ -421,8 +422,9 @@ export function createBunWebsocketHandler(
               snapshot: sanitizeSnapshotForPrincipal(frame.snapshot, liveWsPrincipal),
             };
           }
-          const payload = ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame;
-          outbox.send(JSON.stringify(payload));
+          const payload = JSON.stringify(ws.data.compactWire === true ? compactWireIds(outFrame) : outFrame);
+          if (payload.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS) return WS_FRAME_TOO_LARGE;
+          outbox.send(payload);
           return true;
         },
         ...(isOwnerPrincipal(principal) && !isSessionScopedPrincipal(principal) && ws.data.compactWire !== true
@@ -444,6 +446,7 @@ export function createBunWebsocketHandler(
         close: () => {
           detachAndClose(4003, 'Device revoked');
         },
+        loadsFilesLater: ws.data.loadsFilesLater,
         ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
         ...(principal.sessionId ? { sessionId: principal.sessionId } : {}),
         getPrincipalScope: () => toPrincipalIdempotencyScope(ws.data.principal),

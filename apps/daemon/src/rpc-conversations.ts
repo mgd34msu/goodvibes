@@ -44,8 +44,9 @@ export function registerConversationRpcs(ctx: ModuleContext, daemon: DaemonConte
       cwd: CONVERSATION.cwd.refine(isAbsolute, 'The folder must be a full path').optional(),
       search: z.string().max(200).optional(),
       cursor: z.string().max(65_536).optional(),
+      isAnew: z.boolean().optional().describe('Ends a program that does not answer, and starts it again'),
     }),
-    handler: async ({ cwd, search, cursor, ...program }): Promise<ConversationPage> => conversations.list(program, { cwd, search, cursor }),
+    handler: async ({ cwd, search, cursor, isAnew, ...program }): Promise<ConversationPage> => conversations.list(program, { cwd, search, cursor, isAnew }),
   });
 
   ctx.registerRpc({

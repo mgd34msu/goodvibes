@@ -12,8 +12,9 @@ import type {
   SessionRecord,
   AutonomyLevel,
 } from '@goodvibes/contracts';
-import { foldedSearchTerms, foldSearchText, holdsEveryTerm } from '@goodvibes/contracts/search-text';
+import { foldedSearchTerms, foldSearchText, holdsEveryTerm, type FoundChats } from '@goodvibes/contracts/search-text';
 import { endWithout, unrefTimer } from '@goodvibes/sandbox';
+import type { ChatSearch, FoundTexts } from './chat-search.ts';
 import type { SessionPart } from './session-tree-and-durable.ts';
 
 export interface SearchSessionsAndMessagesResult {
@@ -54,6 +55,21 @@ export type ReadWorkerRequest =
       readonly fts5Enabled: boolean;
     }
   | {
+      readonly kind: 'searchChats';
+      readonly id: number;
+      readonly dbPath: string;
+      readonly search: ChatSearch;
+      readonly fts5Enabled: boolean;
+    }
+  | {
+      readonly kind: 'foundTexts';
+      readonly id: number;
+      readonly dbPath: string;
+      readonly query: string;
+      readonly after: number;
+      readonly fts5Enabled: boolean;
+    }
+  | {
       readonly kind: 'readEventsSince';
       readonly id: number;
       readonly dbPath: string;
@@ -76,6 +92,20 @@ export type ReadWorkerResponse =
       readonly ok: true;
       readonly result: SearchSessionsAndMessagesResult;
       readonly ftsCorrupt?: boolean | undefined;
+    }
+  | {
+      readonly kind: 'searchChats';
+      readonly id: number;
+      readonly ok: true;
+      readonly result: FoundChats;
+      readonly ftsCorrupt: boolean;
+    }
+  | {
+      readonly kind: 'foundTexts';
+      readonly id: number;
+      readonly ok: true;
+      readonly result: FoundTexts;
+      readonly ftsCorrupt: boolean;
     }
   | {
       readonly kind: 'readEventsSince';
@@ -242,7 +272,8 @@ function resolveReadWorkerSpecifier(): string | URL {
 
 /**
  * A thread that reads a WAL database, one request after the other. It is only for a database in a file, and it starts with
- * the first request. How long one takes depends on the size of the database and on the disk, so there is no limit.
+ * the first request. How long one takes depends on the size of the database and on the disk, so there is no limit. A
+ * search ends with the signal of its caller.
  */
 export class SqliteReadWorkerClient {
   private worker: Worker | null = null;
@@ -294,8 +325,7 @@ export class SqliteReadWorkerClient {
       job.resolve(resp);
     };
     worker.onerror = (ev: ErrorEvent): void => {
-      const err = new Error(ev.message || 'SQLite read worker crashed');
-      this.resetWorker(err);
+      if (this.worker === worker) this.resetWorker(new Error(ev.message || 'SQLite read worker crashed'));
     };
     setWorkerRef(worker, false);
     this.worker = worker;
@@ -324,15 +354,33 @@ export class SqliteReadWorkerClient {
     }
   }
 
-  private dispatch(buildRequest: (id: number) => ReadWorkerRequest): Promise<ReadWorkerResponse> {
+  /** Nobody waits for this answer any more. The thread ends with it, unless it works for others too. */
+  private drop(id: number, reason: unknown): void {
+    const job = this.pending.get(id);
+    if (!job) return;
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    if (this.pending.size === 1) {
+      this.resetWorker(err);
+      return;
+    }
+    this.pending.delete(id);
+    job.reject(err);
+  }
+
+  private dispatch(
+    buildRequest: (id: number) => ReadWorkerRequest,
+    signal?: AbortSignal,
+  ): Promise<ReadWorkerResponse> {
     if (this.closed) {
       return Promise.reject(new SqliteReadWorkerClosedError());
     }
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const worker = this.ensureWorker();
     const id = this.nextId++;
     const req = buildRequest(id);
+    const onAbort = (): void => this.drop(id, signal?.reason);
 
-    return new Promise<ReadWorkerResponse>((resolve, reject) => {
+    const answer = new Promise<ReadWorkerResponse>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       setWorkerRef(worker, true);
       try {
@@ -345,6 +393,9 @@ export class SqliteReadWorkerClient {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+    if (!signal) return answer;
+    signal.addEventListener('abort', onAbort, { once: true });
+    return answer.finally(() => signal.removeEventListener('abort', onAbort));
   }
 
   async searchSessionsAndMessages(
@@ -364,6 +415,18 @@ export class SqliteReadWorkerClient {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     }
     return { result: resp.result, ftsCorrupt: resp.ftsCorrupt === true };
+  }
+
+  async searchChats(search: ChatSearch, fts5Enabled: boolean, signal?: AbortSignal): Promise<{ readonly result: FoundChats; readonly ftsCorrupt: boolean }> {
+    const resp = await this.dispatch((id) => ({ kind: 'searchChats', id, dbPath: this.dbPath, search, fts5Enabled }), signal);
+    if (resp.kind !== 'searchChats') throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    return resp;
+  }
+
+  async foundTexts(query: string, after: number, fts5Enabled: boolean, signal?: AbortSignal): Promise<{ readonly result: FoundTexts; readonly ftsCorrupt: boolean }> {
+    const resp = await this.dispatch((id) => ({ kind: 'foundTexts', id, dbPath: this.dbPath, query, after, fts5Enabled }), signal);
+    if (resp.kind !== 'foundTexts') throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    return resp;
   }
 
   async readEventsSince(sinceSeq: number, sessionId?: string): Promise<ReadEventsSinceResult> {
@@ -389,13 +452,7 @@ export class SqliteReadWorkerClient {
   }
 
   async getSessionDetail(sessionId: string, part?: SessionPart): Promise<SessionDetailSnapshot | undefined> {
-    const resp = await this.dispatch((id) => ({
-      kind: 'sessionDetail',
-      id,
-      dbPath: this.dbPath,
-      sessionId,
-      part,
-    }));
+    const resp = await this.dispatch((id) => ({ kind: 'sessionDetail', id, dbPath: this.dbPath, sessionId, part }));
     if (resp.kind !== 'sessionDetail') {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     }

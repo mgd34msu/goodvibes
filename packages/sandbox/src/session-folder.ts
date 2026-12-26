@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, type Dirent } from 'node:fs';
-import { chmod, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
+import { openFolder } from './held-folder.ts';
 import type { Mount } from './mounts.ts';
 import { isPathAtOrInside, isProtectedCoverRoot, listStandInRoots } from './paths.ts';
 
@@ -81,7 +81,10 @@ export const sharedTmp = (folder: string): SharedTmp => ({
   above: join(folder, 'above'),
 });
 
-/** What to say with the output of a command that wanted to use names in `/tmp` which something else has. */
+/**
+ * What to say with the output of a command that wanted to use names in `/tmp` which something else has. What the helper has
+ * to say about the worktrees of a repository is in the same file, and begins with a whole path.
+ */
 export function noteOnTaken({ path, taken }: SharedTmp): readonly string[] {
   let text: string;
   try {
@@ -90,9 +93,12 @@ export function noteOnTaken({ path, taken }: SharedTmp): readonly string[] {
   } catch {
     return [];
   }
-  const names = text.split('\n').filter(Boolean).map((name) => join(path, unescaped(name)));
+  const lines = text.split('\n').filter(Boolean).map(unescaped);
+  const others = lines.filter((line) => line.startsWith('/'));
+  const names = lines.filter((line) => !line.startsWith('/')).map((name) => join(path, name));
+  if (names.length === 0) return others;
   const [is, it] = names.length === 1 ? ['belongs', 'it'] : ['belong', 'them'];
-  return [`${names.join(', ')} ${is} to another session or program, so this command could not use ${it}. $TMPDIR is a folder of this session's own, and other names in ${path} work too.`];
+  return [...others, `${names.join(', ')} ${is} to another session or program, so this command could not use ${it}. $TMPDIR is a folder of this session's own, and other names in ${path} work too.`];
 }
 
 /**
@@ -112,19 +118,14 @@ export function showWay(above: string, project: string): (path: string) => strin
   return (path) => (existsSync(join(above, path)) ? join(above, path) : null);
 }
 
-/** Lets the owner change every folder in `folder`: Go, for one, takes that right away from the folders of its packages. */
-async function openUp(folder: string): Promise<void> {
-  await chmod(folder, 0o700);
-  for (const entry of await readdir(folder, { withFileTypes: true })) if (entry.isDirectory()) await openUp(join(folder, entry.name));
-}
-
+/** Deletes something that lies in a folder commands can't replace, while they may still be at work in it. */
 export async function removeWithContents(path: string): Promise<void> {
+  if (!lstatSync(path, { throwIfNoEntry: false })) return;
+  const folder = openFolder(realpathSync(dirname(path)));
   try {
-    await rm(path, { recursive: true, force: true });
-  } catch (err) {
-    if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) throw err;
-    await openUp(path);
-    await rm(path, { recursive: true, force: true });
+    await folder.removeAll(basename(path));
+  } finally {
+    folder.close();
   }
 }
 

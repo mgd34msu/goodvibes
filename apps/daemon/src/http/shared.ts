@@ -26,6 +26,9 @@ import type { HttpRequestContext } from './loopback-uid.ts';
 
 export { MAX_RPC_BODY_BYTES } from '@goodvibes/contracts';
 
+/** What a service may send in one webhook: GitHub up to 25 MB, WhatsApp up to 3 MB. */
+export const MAX_WEBHOOK_BODY_BYTES = 25 * 1024 * 1024;
+
 export class BodyTooLargeError extends Error {
   readonly maxBytes: number;
   constructor(maxBytes: number, message = 'Request body exceeds limit') {

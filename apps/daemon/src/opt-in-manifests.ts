@@ -123,7 +123,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     version: '4.4.0',
     kind: 'tool-pack',
     description: 'Pre/post tool and turn hook rules supporting effect/event-path matchers, rich JSON decisions, bounded trace logs, and async post-hooks',
-    capabilities: ['hooks.register', 'hooks.list', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
+    capabilities: ['hooks.register', 'hooks.list', 'hooks.update', 'hooks.remove', 'hooks.dispatch', 'hooks.traces'],
   },
   'mod-email': {
     id: 'mod-email',
@@ -132,7 +132,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'channel',
     description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting and redaction',
     capabilities: [
-      'email.ingest', 'email.sync', 'email.list', 'email.read', 'email.send', 'email.thread.get',
+      'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send', 'email.thread.get',
       'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete', 'email.attachments.list',
       'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture', 'email.accounts.register', 'email.accounts.list', 'email.accounts.remove',
       'email.accounts.sync', 'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
@@ -145,7 +145,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Multi-account calendar (Google OAuth / Graph / CalDAV), DST-accurate TZID RRULE recurrences, attendee RSVP, ICS subscriptions, and read-time exposure tainting',
     capabilities: [
-      'calendar.upsert', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
+      'calendar.upsert', 'calendar.change', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
       'calendar.syncCalDav', 'calendar.caldav.discover', 'calendar.syncGoogle', 'calendar.syncMicrosoftGraph',
       'calendar.accounts.register', 'calendar.accounts.list', 'calendar.accounts.remove',
       'calendar.subscriptions.add', 'calendar.subscriptions.list', 'calendar.subscriptions.sync',

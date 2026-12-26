@@ -92,7 +92,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
     const schedulesHtml = renderToStaticMarkup(
       <PlacesView client={null} state={state} initialTab="schedules" onNotify={noop} />,
     );
-    expect(schedulesHtml).toContain('Schedule Run History');
+    expect(schedulesHtml).toContain('New Schedule');
 
     const remoteHtml = renderToStaticMarkup(
       <PlacesView client={null} state={state} initialTab="remote" onNotify={noop} />,
@@ -127,7 +127,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
     expect(html).toContain('Add Step');
     expect(html).toContain('approval');
     expect(html).toContain('Step 1');
-    expect(html).toContain('Schedule Runs');
+    expect(html).toContain('Schedules');
 
     const hooksHtml = renderToStaticMarkup(
       <AutomationView client={null} state={state} activeCwd="." initialTab="hooks" onNotify={noop} />,
@@ -146,7 +146,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
     const schedHtml = renderToStaticMarkup(
       <AutomationView client={null} state={state} activeCwd="." initialTab="schedules" onNotify={noop} />,
     );
-    expect(schedHtml).toContain('Schedule Run History');
+    expect(schedHtml).toContain('New Schedule');
   });
 
   test('OidcAdminPanel renders role, roleMapping, workspaceIds, email/domain allowlist fields, and sign-out warning', () => {

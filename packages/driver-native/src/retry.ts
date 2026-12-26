@@ -475,6 +475,7 @@ export class ProviderHealthTracker {
   private readonly entries = new Map<string, ProviderHealthEntry>();
   private readonly waiters = new Set<() => void>();
   private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  private changeCount = 0;
 
   constructor(options?: ProviderHealthTrackerOptions) {
     this.secretValuesProvider = options?.secretValuesProvider;
@@ -555,7 +556,13 @@ export class ProviderHealthTracker {
     return entry;
   }
 
+  /** Goes up whenever a key or an address was changed: what a request before that came to says nothing about the new one. */
+  get changes(): number {
+    return this.changeCount;
+  }
+
   clearProvider(provider: string): void {
+    this.changeCount += 1;
     const key = normalizeHealthProviderKey(provider);
     if (this.entries.delete(key)) {
       this.notifyWaiters();
@@ -563,6 +570,7 @@ export class ProviderHealthTracker {
   }
 
   clearAll(): void {
+    this.changeCount += 1;
     if (this.entries.size > 0) {
       this.entries.clear();
       this.notifyWaiters();

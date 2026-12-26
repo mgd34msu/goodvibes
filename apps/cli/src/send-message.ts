@@ -1,0 +1,230 @@
+import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import type { AttachmentRecord } from '@goodvibes/contracts';
+import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
+import { readSentPrompt } from './tui-helpers.ts';
+
+export interface OutgoingMessage {
+  readonly sessionId: string;
+  readonly content: string;
+  readonly attachments?: readonly AttachmentRecord[] | undefined;
+}
+
+/** A message that got no answer, so that nobody here knows whether it is in the conversation. */
+export interface UnansweredMessage {
+  /** It went out with this key. Sent again with it, it is there once. */
+  readonly key: string;
+  /** What was typed. */
+  readonly text: string;
+  /** The messages with the same text that were there before it. Unset when the conversation wasn't loaded. */
+  readonly before?: readonly string[] | undefined;
+}
+
+/** What an app does about a message that is not there at once. */
+export interface MessageHooks {
+  /** The message waits for a connection. What is entered after it does not. */
+  readonly onWaiting?: (() => void) | undefined;
+  /** How far the files are that are too large for the message and go before it. Undefined once they are there. */
+  readonly onFiles?: ((files: FilesOnTheWay | undefined) => void) | undefined;
+  readonly onFailed: (err: unknown) => void;
+}
+
+export interface FilesOnTheWay {
+  readonly sentBytes: number;
+  readonly totalBytes: number;
+  readonly stop: () => void;
+}
+
+/** The person stopped the files of a message, so that it did not go out. */
+export class SendingStoppedError extends Error {
+  override readonly name = 'SendingStoppedError';
+}
+
+type Sender = Pick<GoodVibesClient, 'call' | 'getState' | 'subscribeState'>;
+
+interface Outbox {
+  unanswered: readonly UnansweredMessage[];
+  /** Ids of messages that were sent and have not shown up here yet. */
+  notShown: readonly string[];
+  last: Promise<unknown>;
+}
+
+interface Outboxes {
+  giveUp: AbortController;
+  readonly bySession: Map<string, Outbox>;
+}
+
+const outboxesOfClients = new WeakMap<object, Outboxes>();
+
+function outboxesOf(client: Sender): Outboxes {
+  const own = outboxesOfClients.get(client) ?? { giveUp: new AbortController(), bySession: new Map<string, Outbox>() };
+  outboxesOfClients.set(client, own);
+  return own;
+}
+
+function outboxOf(client: Sender, sessionId: string): Outbox {
+  const { bySession } = outboxesOf(client);
+  const outbox = bySession.get(sessionId) ?? { unanswered: [], notShown: [], last: Promise.resolve() };
+  bySession.set(sessionId, outbox);
+  return outbox;
+}
+
+/** What the person has sent in a conversation, with what waits in its queue, or undefined when it isn't loaded. */
+function sentMessages(client: Sender, sessionId: string): readonly { readonly id: string; readonly content: string }[] | undefined {
+  const { loadedSessions, messagesBySession, queuedBySession } = client.getState();
+  if (!loadedSessions?.[sessionId]) return undefined;
+  return [...(messagesBySession[sessionId] ?? []).filter(({ role }) => role === 'user'), ...(queuedBySession[sessionId] ?? [])];
+}
+
+/** The id of a message that is in the conversation although its answer never came. */
+function arrivedAs(client: Sender, sessionId: string, { text, before }: UnansweredMessage): string | undefined {
+  if (!before) return undefined;
+  return sentMessages(client, sessionId)
+    ?.find(({ id, content }) => !before.includes(id) && readSentPrompt(content).text === text)?.id;
+}
+
+/** Goes on with a message that got no answer before the app was closed. */
+export function rememberUnanswered(client: Sender, sessionId: string, message: UnansweredMessage): void {
+  const outbox = outboxOf(client, sessionId);
+  if (!outbox.unanswered.some(({ key }) => key === message.key)) outbox.unanswered = [...outbox.unanswered, message];
+}
+
+/** The message with this text that got no answer. */
+export function unansweredMessage(client: Sender, sessionId: string, text: string): UnansweredMessage | undefined {
+  return outboxesOf(client).bySession.get(sessionId)?.unanswered.find((message) => message.text === text);
+}
+
+/** The messages without an answer that have turned up in their conversation since this was last asked. */
+export function arrivedMessages(client: Sender): readonly { readonly sessionId: string; readonly text: string }[] {
+  return [...outboxesOf(client).bySession].flatMap(([sessionId, outbox]) => {
+    const arrived = outbox.unanswered.filter((message) => arrivedAs(client, sessionId, message) !== undefined);
+    if (arrived.length > 0) outbox.unanswered = outbox.unanswered.filter((message) => !arrived.includes(message));
+    return arrived.map(({ text }) => ({ sessionId, text }));
+  });
+}
+
+/** Gives up on the messages that still wait. Ends once `onFailed` of each was called. */
+export async function stopSending(client: Sender): Promise<void> {
+  const own = outboxesOf(client);
+  own.giveUp.abort(new Error('GoodVibes was closed before the connection was back'));
+  await Promise.all([...own.bySession.values()].map(({ last }) => last));
+  own.giveUp = new AbortController();
+}
+
+/** The files of a message as they stand in it, once the large ones among them are with the service. */
+async function sendFiles(
+  client: Sender,
+  { sessionId, attachments = [] }: OutgoingMessage,
+  onFiles: MessageHooks['onFiles'],
+): Promise<readonly AttachmentRecord[]> {
+  const inMessage: AttachmentRecord[] = [];
+  for (const file of attachments) if (standsInMessage(file.sizeBytes, inMessage)) inMessage.push(file);
+  const large = attachments.filter((file) => !inMessage.includes(file));
+  if (large.length === 0) return attachments;
+  const { sendLargeFile } = await import('@goodvibes/client-runtime/large-files');
+  const stopper = new AbortController();
+  const signal = AbortSignal.any([stopper.signal, outboxesOf(client).giveUp.signal]);
+  const totalBytes = large.reduce((sum, { sizeBytes }) => sum + sizeBytes, 0);
+  const sent = new Map<AttachmentRecord, AttachmentRecord>();
+  let before = 0;
+  const onBytes = (bytes: number): void => onFiles?.({ sentBytes: before + bytes, totalBytes, stop: () => stopper.abort() });
+  try {
+    onBytes(0);
+    for (const file of large) {
+      const bytes = Buffer.from(file.dataBase64 ?? '', 'base64');
+      const read = async (from: number, to: number): Promise<string> => bytes.toString('base64', from, to);
+      sent.set(file, await sendLargeFile(client, sessionId, { ...file, read }, { onBytes, signal }));
+      before += file.sizeBytes;
+    }
+  } catch (err) {
+    throw stopper.signal.aborted ? new SendingStoppedError('Stopped before the message went out') : err;
+  } finally {
+    onFiles?.(undefined);
+  }
+  return attachments.map((file) => sent.get(file) ?? file);
+}
+
+async function send(
+  client: Sender,
+  method: 'turn.send' | 'turn.steer',
+  withFiles: OutgoingMessage,
+  outbox: Outbox,
+  onFiles: MessageHooks['onFiles'],
+): Promise<string> {
+  const { sessionId } = withFiles;
+  const message = withFiles.attachments ? { ...withFiles, attachments: await sendFiles(client, withFiles, onFiles) } : withFiles;
+  const text = readSentPrompt(message.content).text.trim();
+  const there = sentMessages(client, sessionId);
+  outbox.notShown = outbox.notShown.filter((id) => !there?.some((shown) => shown.id === id));
+  // The same text once more is a message of its own when the one before has arrived meanwhile.
+  const again = outbox.unanswered.find((one) => one.text === text && arrivedAs(client, sessionId, one) === undefined);
+  outbox.unanswered = outbox.unanswered.filter((one) => one.text !== text);
+  const sent: UnansweredMessage = again ?? {
+    key: newIdempotencyKey(),
+    text,
+    before: there && [...there.filter(({ content }) => readSentPrompt(content).text === text).map(({ id }) => id), ...outbox.notShown],
+  };
+  try {
+    const { messageId } = await client.call<{ readonly messageId: string }>(method, message, {
+      idempotencyKey: sent.key,
+      signal: outboxesOf(client).giveUp.signal,
+    });
+    outbox.notShown = [...outbox.notShown, messageId];
+    return messageId;
+  } catch (err) {
+    // An error of the service itself always has a code
+    if (!(err instanceof GoodVibesRpcError) || err.code === undefined) {
+      const arrived = arrivedAs(client, sessionId, sent);
+      if (arrived !== undefined) return arrived;
+      outbox.unanswered = [...outbox.unanswered, sent];
+    }
+    throw err;
+  }
+}
+
+/** How long what is entered after a message waits for the answer to it, when the connection works. */
+const HOLDS_UP_MS = 30_000;
+
+/**
+ * Sends a message, after those sent before it in the same session. When the connection breaks it goes out by itself on
+ * the next one, and is in the conversation once.
+ *
+ * With hooks it ends when the message is there (true), and also when it waits for a connection or failed (false).
+ * Without, it ends when the message is there, or throws.
+ */
+export async function sendMessage(
+  client: Sender,
+  method: 'turn.send' | 'turn.steer',
+  message: OutgoingMessage,
+  hooks?: MessageHooks & { readonly onSent?: ((messageId: string) => void) | undefined },
+): Promise<boolean> {
+  const outbox = outboxOf(client, message.sessionId);
+  const sending = outbox.last.then(() => send(client, method, message, outbox, hooks?.onFiles)).then((messageId) => {
+    hooks?.onSent?.(messageId);
+    return true;
+  });
+  const ended = hooks ? sending.catch((err: unknown) => {
+    hooks.onFailed(err);
+    return false;
+  }) : sending;
+  outbox.last = ended.catch(() => {});
+  if (!hooks) return ended;
+  let stopLooking = (): void => {};
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waits = new Promise<'waits'>((resolve) => {
+    const look = (): void => {
+      if (client.getState().connection !== 'connected') resolve('waits');
+    };
+    stopLooking = client.subscribeState(look);
+    timer = setTimeout(() => resolve('waits'), HOLDS_UP_MS);
+    look();
+  });
+  try {
+    const result = await Promise.race([ended, waits]);
+    if (result !== 'waits') return result;
+    hooks.onWaiting?.();
+    return false;
+  } finally {
+    clearTimeout(timer);
+    stopLooking();
+  }
+}

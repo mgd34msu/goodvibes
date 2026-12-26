@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { PluginLog, RiskClass } from '@goodvibes/contracts';
+import type { HookRunWatcher, PluginLog, RiskClass } from '@goodvibes/contracts';
 import { doneOrAborted, inferProviderFamily } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
@@ -160,6 +160,7 @@ const RESERVED_FIRST_PARTY_TOOL_NAMES: ReadonlySet<string> = new Set([
   'skills_read',
   'ssh_hosts',
   'tailscale_status',
+  'workflows_list',
   'workflows_run',
 ]);
 
@@ -200,7 +201,6 @@ export interface DaemonPluginSurfacesSnapshot {
     readonly slot?: PluginPanelSlot | undefined;
     readonly description?: string | undefined;
     readonly hasActions: boolean;
-    readonly hasUiHtml?: boolean | undefined;
   }[];
   readonly events: readonly { readonly pluginId: string; readonly eventName: string }[];
   readonly uiNotifications: readonly PluginRuntimeUiNotification[];
@@ -311,6 +311,7 @@ export interface DaemonPluginHostOptions {
   readonly onPluginSettled?: ((pluginId: string) => void) | undefined;
   /** A plugin wrote to its log for the first time since the log was read. */
   readonly onNewLogLine?: ((pluginId: string) => void) | undefined;
+  readonly onHookRun?: HookRunWatcher | undefined;
   readonly onUiNotify?: ((notification: PluginRuntimeUiNotification) => void) | undefined;
   readonly onUiPrompt?: ((prompt: DaemonPluginUiPromptEvent) => void) | undefined;
   readonly uiPromptTimeoutMs?: number | undefined;
@@ -440,7 +441,8 @@ export class DaemonPluginHost {
   private readonly gatewayMethods = new Map<string, PluginRuntimeGatewayMethodRegistration>();
   private readonly channelPlugins = new Map<string, PluginRuntimeChannelRegistration>();
   private readonly panels = new Map<string, PluginRuntimePanelRegistration>();
-  private readonly panelHasUiHtml = new Map<string, boolean>();
+  /** Pages of panels that were made and not fetched yet. */
+  private readonly madePages = new Map<string, string>();
   private readonly eventSubscriptions = new Map<string, Set<PluginRuntimeEventSubscription>>();
   private readonly uiNotifications: PluginRuntimeUiNotification[] = [];
   private readonly pendingUiPrompts = new Map<string, {
@@ -891,12 +893,12 @@ export class DaemonPluginHost {
             }
           }
           this.panels.set(`${panel.pluginId}:${lowerPanelId}`, panel);
-          this.panelHasUiHtml.delete(`${panel.pluginId}:${lowerPanelId}`);
+          this.madePages.delete(`${panel.pluginId}:${lowerPanelId}`);
         },
         unregisterPanel: (id, pluginId) => {
           const lowerPanelId = id.trim().toLowerCase();
           this.panels.delete(`${pluginId}:${lowerPanelId}`);
-          this.panelHasUiHtml.delete(`${pluginId}:${lowerPanelId}`);
+          this.madePages.delete(`${pluginId}:${lowerPanelId}`);
           if (lowerPanelId !== id) {
             this.panels.delete(`${pluginId}:${id}`);
           }
@@ -959,6 +961,7 @@ export class DaemonPluginHost {
         onDeactivatePolicyPackBundle: (bundleId) => this.handleDeactivatePolicyPackBundle(bundleId),
         log: (pluginId, level, message) => this.recordLog(pluginId, level, message),
         attachedFoldersOf: options.attachedFoldersOf,
+        onHookRun: options.onHookRun,
         getConfig: (pluginId, key) => options.readSetting?.(`plugins.${pluginId}.${key}`),
         checkNeverRun: (command, cwd) => {
           const policyGate = this.getPolicyGate?.();
@@ -2251,23 +2254,19 @@ export class DaemonPluginHost {
         ...(scopedWorkspaceRoot !== undefined ? { workspaceRoot: scopedWorkspaceRoot } : {}),
       }),
     );
-    const hasHtml = Boolean(rendered.structured?.uiHtml && rendered.structured.uiHtml.trim().length > 0);
-    this.panelHasUiHtml.set(`${rendered.pluginId}:${rendered.id.trim().toLowerCase()}`, hasHtml);
+    const key = `${rendered.pluginId}:${rendered.id.trim().toLowerCase()}`;
+    const html = rendered.structured?.uiHtml;
+    if (html?.trim()) this.madePages.set(key, html);
+    else this.madePages.delete(key);
     return rendered;
   }
 
-  /** Detect whether a registered panel currently renders `structured.uiHtml` (cached per panel registration). */
-  async detectPanelHasUiHtml(pluginId: string, panelId: string): Promise<boolean> {
-    if (this.disposed) return false;
+  /** The page of its own that a panel has. A client asks for the panel first, so the page made then is the one it gets. */
+  async panelPage(pluginId: string, panelId: string): Promise<string | undefined> {
     const key = `${pluginId}:${panelId.trim().toLowerCase()}`;
-    const cached = this.panelHasUiHtml.get(key);
-    if (cached !== undefined) return cached;
-    try {
-      const rendered = await this.renderPanel(`${pluginId}:${panelId}`);
-      return Boolean(rendered.structured?.uiHtml && rendered.structured.uiHtml.trim().length > 0);
-    } catch {
-      return false;
-    }
+    const made = this.madePages.get(key) ?? (await this.renderPanel(`${pluginId}:${panelId}`)).structured?.uiHtml;
+    this.madePages.delete(key);
+    return made;
   }
 
   /** Invoke an interactive action on a plugin-registered panel using 3-tier selector precedence. */
@@ -2512,19 +2511,14 @@ export class DaemonPluginHost {
         surface: c.surface,
         webhookPath: c.webhookPath,
       })),
-      panels: [...this.panels.values()].map((p) => {
-        const key = `${p.pluginId}:${p.id.trim().toLowerCase()}`;
-        const hasUiHtml = this.panelHasUiHtml.get(key) === true;
-        return {
-          pluginId: p.pluginId,
-          id: p.id,
-          title: p.title,
-          ...(p.slot !== undefined ? { slot: p.slot } : {}),
-          ...(p.description !== undefined ? { description: p.description } : {}),
-          hasActions: Boolean(p.onAction || p.hasActions),
-          ...(hasUiHtml ? { hasUiHtml: true } : {}),
-        };
-      }),
+      panels: [...this.panels.values()].map((p) => ({
+        pluginId: p.pluginId,
+        id: p.id,
+        title: p.title,
+        ...(p.slot !== undefined ? { slot: p.slot } : {}),
+        ...(p.description !== undefined ? { description: p.description } : {}),
+        hasActions: Boolean(p.onAction || p.hasActions),
+      })),
       events: [...this.eventSubscriptions.values()].flatMap((set) =>
         [...set].map((s) => ({ pluginId: s.pluginId, eventName: s.eventName })),
       ),
@@ -2574,9 +2568,10 @@ export class DaemonPluginHost {
   async runHooks(
     stage: PluginHookStage,
     payload: Readonly<Record<string, unknown>> = {},
+    signal?: AbortSignal,
   ): Promise<PluginHookRunResult> {
     // A plugin that is still being loaded may have a say in this.
-    await this.whenLoaded(['register.hook']);
+    await this.whenLoaded(['register.hook'], signal);
     if (this.disposed) {
       return { stage, allowed: true, invoked: 0, results: [] };
     }
@@ -2593,7 +2588,7 @@ export class DaemonPluginHost {
       hasNonEmptyCwd || hasNonEmptyWorkspaceRoot
         ? payload
         : { ...payload, workspaceRoot: effectiveWorkspaceRoot };
-    return runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () => this.host.runHooks(stage, effectivePayload));
+    return runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () => this.host.runHooks(stage, effectivePayload, signal));
   }
 
   /**
@@ -2640,7 +2635,7 @@ export class DaemonPluginHost {
     this.gatewayMethods.clear();
     this.channelPlugins.clear();
     this.panels.clear();
-    this.panelHasUiHtml.clear();
+    this.madePages.clear();
     this.eventSubscriptions.clear();
     this.activatedSkillBundles.clear();
     this.skillBundleSkillIds.clear();

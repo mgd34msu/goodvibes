@@ -156,6 +156,15 @@ const SCOPED_WRITE_PEER_SESSION_REQUIRED: RpcAuthPolicy = Object.freeze({
   stepUp: 'relay',
 });
 
+/** For a file that comes in many calls. It does nothing until a message is sent with it, which asks. */
+const SCOPED_WRITE_PEER_SESSION_REQUIRED_NO_STEPUP: RpcAuthPolicy = Object.freeze({
+  access: 'scoped',
+  requiredScopes: Object.freeze(['session:write']),
+  peerAllowed: true,
+  sessionScoped: 'required',
+  stepUp: 'never',
+});
+
 /**
  * Exhaustive, fail-closed authorization policy map covering every registered RPC method
  * across `apps/daemon/`, `packages/`, and all 35 `modules/`.
@@ -206,6 +215,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'calendar.accounts.register': ADMIN_FORBIDDEN_RELAY,
   'calendar.accounts.remove': ADMIN_FORBIDDEN_RELAY,
   'calendar.caldav.discover': ADMIN_FORBIDDEN_RELAY,
+  'calendar.change': ADMIN_FORBIDDEN_RELAY,
   'calendar.delete': ADMIN_FORBIDDEN_RELAY,
   'calendar.exportIcs': ADMIN_FORBIDDEN_RELAY,
   'calendar.importIcs': ADMIN_FORBIDDEN_RELAY,
@@ -220,6 +230,9 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'calendar.syncMicrosoftGraph': ADMIN_FORBIDDEN_RELAY,
   'calendar.upsert': ADMIN_FORBIDDEN_RELAY,
   'calibration.reload': ADMIN_FORBIDDEN_RELAY,
+  // Everyone asks only after calls of their own
+  'calls.follow': SCOPED_READ_PEER_SESSION_FILTERED,
+  'calls.stop': SCOPED_READ_PEER_SESSION_FILTERED,
   'channels.createAccountCode': ADMIN_FORBIDDEN_RELAY,
   'channels.delegated.list': ADMIN_FORBIDDEN_RELAY,
   'channels.delegated.resolve': ADMIN_FORBIDDEN_RELAY,
@@ -349,6 +362,9 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'daemon.update.status': SCOPED_READ_FORBIDDEN,
   'decision.calibration': ADMIN_FORBIDDEN_RELAY,
   'decision.drift': SCOPED_READ_FORBIDDEN,
+  'decision.model.get': SCOPED_READ_FORBIDDEN,
+  'decision.model.save': ADMIN_FORBIDDEN_RELAY,
+  'decision.model.test': ADMIN_FORBIDDEN_RELAY,
   'delegate.spawn': SCOPED_WRITE_PEER_FORBIDDEN,
   'device.commandResult': SCOPED_WRITE_FORBIDDEN,
   'drivers.accounts.change': ADMIN_FORBIDDEN_RELAY,
@@ -389,6 +405,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'email.expectations.list': ADMIN_FORBIDDEN_RELAY,
   'email.ingest': ADMIN_FORBIDDEN_RELAY,
   'email.list': ADMIN_FORBIDDEN_RELAY,
+  'email.older': ADMIN_FORBIDDEN_RELAY,
   'email.read': ADMIN_FORBIDDEN_RELAY,
   'email.send': ADMIN_FORBIDDEN_RELAY,
   'email.styleProfile': ADMIN_FORBIDDEN_RELAY,
@@ -453,7 +470,10 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'hooks.list': ADMIN_FORBIDDEN_RELAY,
   'hooks.register': ADMIN_FORBIDDEN_RELAY,
   'hooks.remove': ADMIN_FORBIDDEN_RELAY,
+  'hooks.running': ADMIN_FORBIDDEN_RELAY,
+  'hooks.stop': ADMIN_FORBIDDEN_RELAY,
   'hooks.traces': ADMIN_FORBIDDEN_RELAY,
+  'hooks.update': ADMIN_FORBIDDEN_RELAY,
   'jira.issues.create': SCOPED_NETWORK_FORBIDDEN,
   'jira.issues.search': SCOPED_NETWORK_FORBIDDEN,
   'jira.issues.transition': SCOPED_NETWORK_FORBIDDEN,
@@ -693,6 +713,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'secrets.has': SCOPED_READ_FORBIDDEN,
   'secrets.list': SCOPED_READ_FORBIDDEN,
   'secrets.set': ADMIN_FORBIDDEN_RELAY,
+  'session.addFile': SCOPED_WRITE_PEER_SESSION_REQUIRED_NO_STEPUP,
   'session.agentRuns': SCOPED_READ_SESSION_REQUIRED,
   'session.attachedPdf': SCOPED_READ_SESSION_REQUIRED,
   'session.attachedPicture': SCOPED_READ_SESSION_REQUIRED,
@@ -830,6 +851,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'acp.agents.remove': ADMIN_FORBIDDEN_RELAY,
   'mcp.apps.readResource': ADMIN_FORBIDDEN_RELAY,
   'mcp.apps.callTool': ADMIN_FORBIDDEN_RELAY,
+  'mcp.apps.ofCall': SCOPED_READ_SESSION_REQUIRED,
   'mcp.apps.updateModelContext': ADMIN_SESSION_REQUIRED_RELAY,
   'secretPrompt.submit': OWNER_ONLY_FORBIDDEN_RELAY,
   'secretPrompt.cancel': OWNER_ONLY_FORBIDDEN_RELAY,

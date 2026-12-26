@@ -16,4 +16,4 @@ const { runCli } = await import('./cli/runner.ts');
 const { outputWritten } = await import('./cli/output-written.ts');
 const code = await runCli({ argv, typedAhead, openAgentPaneByDefault: true });
 await outputWritten();
-process.exit(code);
+process.exit(code && (process.exitCode ?? code));

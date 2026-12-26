@@ -1,10 +1,11 @@
-import { Database } from 'bun:sqlite';
+import { Database, type SQLQueryBindings } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { chmodPrivateFile, ensurePrivateDir } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
+import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
 import { CLAUDE_COST_MIGRATIONS, CLAUDE_COST_MIGRATIONS_NAMESPACE } from './claude-cost-migration.ts';
 import { detectFilesystemTypeForPath, isWalUnsafeFilesystem } from './home-lock.ts';
 import {
@@ -49,8 +50,10 @@ import {
   foldSearchText,
   holdsEveryTerm,
   permissionModeToAutonomyLevel,
+  RPC_RESEND_WITHIN_MS,
   withProgress,
   withToolAttachments,
+  WORKFLOW_NODE_PREFIX,
   type AcpAgentRecord,
   type AgentRunRecord,
   type ApprovalRecord,
@@ -65,6 +68,7 @@ import {
   type DriverStatusRecord,
   type EventEnvelope,
   type FleetNodeRecord,
+  type FoundChats,
   type MessageRecord,
   type OneUseSecretPromptRecord,
   type PermissionMode,
@@ -96,6 +100,8 @@ export interface CommitEntry {
   /** When it happened, if that was before now. */
   readonly at?: number | undefined;
 }
+
+type StartedTurn = Omit<Extract<SessionEvent, { type: 'turn.started' }>, 'type' | 'branchId' | 'goesOnFrom'>;
 
 export interface OutboxEffectInput {
   readonly kind: string;
@@ -222,8 +228,10 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private retentionPolicy: EventRetentionPolicy;
   private secretValuesProvider: (() => readonly string[]) | undefined;
   private readonly readWorker: SqliteReadWorkerClient | null;
-  /** What can take long with a large database has threads of its own, so that nothing else waits for it. */
-  private readonly searchWorker: SqliteReadWorkerClient | null;
+  /** Another thread for what may take long, searches and waiting for the disk, so that it holds up nobody who opens a conversation. */
+  private readonly longWorker: SqliteReadWorkerClient | null;
+  private lastLongJob: Promise<unknown> = Promise.resolve();
+  /** One more for the check, which reads the whole database. */
   private readonly checkWorker: SqliteReadWorkerClient | null;
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly fanoutQueue: EventEnvelope[] = [];
@@ -305,13 +313,17 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.isToBeChecked = dbAlreadyExists && !wasClosedAtTheEnd(this.db);
     this.bumpRuntimeEpoch();
     this.initFts5();
-    const isRead = dbPath !== ':memory:' && this.journalMode === 'wal';
-    this.readWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
-    this.searchWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
-    this.checkWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
+    const hasThreads = dbPath !== ':memory:' && this.journalMode === 'wal';
+    this.readWorker = hasThreads ? new SqliteReadWorkerClient(dbPath) : null;
+    this.checkWorker = hasThreads ? new SqliteReadWorkerClient(dbPath) : null;
     // Without a log nothing can be written while another thread reads the file, so there the start waits for it.
-    if (this.isToBeChecked && !isRead) this.noteCheck(quickCheck(this.db));
-    this.stepwise = new StepwiseWrites(this.db, () => this.closed, this.readWorker);
+    if (this.isToBeChecked && !hasThreads) this.noteCheck(quickCheck(this.db));
+    const longWorker = hasThreads ? new SqliteReadWorkerClient(dbPath) : null;
+    this.longWorker = longWorker;
+    this.stepwise = new StepwiseWrites(this.db, () => this.closed, longWorker && {
+      syncLog: () => this.inTurn(longWorker, (worker) => worker.syncLog()),
+      checkpoint: () => this.inTurn(longWorker, (worker) => worker.checkpoint()),
+    });
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
       chmodPrivateFile(`${dbPath}-wal`);
@@ -654,8 +666,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       });
     }
 
-    const stuckFleet = this.listFleetNodes().filter(
-      (f) => f.status === 'running' && !f.isBackgroundService && !(f.sessionId !== undefined && preservedSessionIds.has(f.sessionId)),
+    const runningFleet = this.listFleetNodes().filter((f) => f.status === 'running');
+    // A workflow run that goes on says so itself. One that ended up to version 4.4.0 was left as running.
+    for (const f of runningFleet) {
+      if (f.id.startsWith(WORKFLOW_NODE_PREFIX)) eventsToCommit.push({ event: { type: 'fleet.removed', nodeId: f.id } });
+    }
+    const stuckFleet = runningFleet.filter(
+      (f) => !f.isBackgroundService && !(f.sessionId !== undefined && preservedSessionIds.has(f.sessionId)),
     );
     for (const f of stuckFleet) {
       eventsToCommit.push({
@@ -910,7 +927,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       // Best-effort flush; always clear timer and close DB handle to avoid FD leaks
     } finally {
       this.deltaCoalescer.clearTimers();
-      for (const worker of [this.readWorker, this.searchWorker, this.checkWorker]) worker?.close();
+      for (const worker of [this.readWorker, this.longWorker, this.checkWorker]) worker?.close();
       this.noteClosing();
       if (this.journalMode === 'wal') {
         try {
@@ -933,7 +950,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       // Best-effort flush
     } finally {
       this.deltaCoalescer.clearTimers();
-      const haveLetGo = await Promise.all([this.readWorker, this.searchWorker, this.checkWorker]
+      const haveLetGo = await Promise.all([this.readWorker, this.longWorker, this.checkWorker]
         .map((worker) => worker?.closeAsync(workerAckTimeoutMs) ?? true));
       this.noteClosing();
       if (this.journalMode === 'wal') {
@@ -1878,19 +1895,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     if (!sess || sess.status === 'closed' || sess.status === 'suspended') return;
     this.flushStreamingDeltas();
     this.deltaCoalescer.clearTurn(sessionId, turnId, assistantMessageId);
-    this.commit([{
-      sessionId,
-      event: {
-        type: 'turn.started',
-        sessionId,
-        turnId,
-        userMessageId,
-        assistantMessageId,
-        driverId,
-      },
-    }]);
+    this.commit([this.turnRestarted({ sessionId, turnId, userMessageId, assistantMessageId, driverId })]);
     this.db.query("UPDATE messages SET content = '', thinking = NULL, tools_json = '[]', parts_json = '[]', error = NULL, delivery_state = 'streaming', updated_at = ? WHERE id = ?")
       .run(Date.now(), assistantMessageId);
+  }
+
+  /** A turn that runs again. Its reply stays on its branch. */
+  private turnRestarted(turn: StartedTurn): CommitEntry {
+    const branchId = this.getMessage(turn.userMessageId)?.branchId;
+    return { sessionId: turn.sessionId, event: { type: 'turn.started', ...turn, ...(branchId ? { branchId } : {}) } };
   }
 
   requeueDeadLetterOutbox(id: number): boolean {
@@ -1899,7 +1912,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   private requeueOutboxRowFromStatus(id: number, expectedStatus: 'dead_letter' | 'unknown'): boolean {
     if (this.closed) return false;
-    let turnRestartInfo: { sessionId: string; turnId: string; userMessageId: string; assistantMessageId: string; driverId: SessionRecord['driverId'] } | null = null;
+    let turnRestartInfo: StartedTurn | null = null;
     const ok = this.db.transaction(() => {
       const row = this.db.query<{ kind: string; payload_json: string }, [number, string]>(
         'SELECT kind, payload_json FROM outbox WHERE id = ? AND status = ?',
@@ -1944,48 +1957,29 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return res.changes > 0;
     })();
     if (ok && turnRestartInfo) {
-      const info = turnRestartInfo as { sessionId: string; turnId: string; userMessageId: string; assistantMessageId: string; driverId: SessionRecord['driverId'] };
-      this.commit([{
-        sessionId: info.sessionId,
-        event: {
-          type: 'turn.started',
-          sessionId: info.sessionId,
-          turnId: info.turnId,
-          userMessageId: info.userMessageId,
-          assistantMessageId: info.assistantMessageId,
-          driverId: info.driverId,
-        },
-      }]);
+      this.commit([this.turnRestarted(turnRestartInfo as StartedTurn)]);
     }
     return ok;
   }
 
-  getIdempotentResponse(key: string, method?: string): unknown | undefined {
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-    const row = method !== undefined
-      ? this.db.query<{ response_json: string }, [string, string, number]>(
-          'SELECT response_json FROM idempotency WHERE key = ? AND method = ? AND created_at >= ?',
-        ).get(key, method, cutoff)
-      : this.db.query<{ response_json: string }, [string, number]>(
-          'SELECT response_json FROM idempotency WHERE key = ? AND created_at >= ?',
-        ).get(key, cutoff);
-    return row ? (JSON.parse(row.response_json) as unknown) : undefined;
+  /** What is known of a call made with this key: its answer as JSON, or '' when it was done but its answer is not kept. */
+  getIdempotentResponse(key: string, method: string): string | undefined {
+    return this.db.query<{ response_json: string }, [string, string, number]>(
+      'SELECT response_json FROM idempotency WHERE key = ? AND method = ? AND created_at >= ?',
+    ).get(key, method, Date.now() - 24 * 60 * 60 * 1000)?.response_json;
   }
 
-  saveIdempotentResponse(key: string, method: string, response: unknown): void {
-    const serialized = JSON.stringify(response ?? null);
-    // Bound entry size (64 KB) and total rows (512) so idempotency never causes unbounded SQLite growth,
-    // and refuse persisting responses containing GoodVibes bearer tokens.
-    if (Buffer.byteLength(serialized, 'utf8') > 64 * 1024) return;
-    if (/\bgv(?:dev|cont|pair|tok|sess)?_[A-Za-z0-9_-]{8,}/.test(serialized)) return;
+  /** Keeps that a call was done, with its answer as JSON, or '' for one that must not be written down. */
+  saveIdempotentResponse(key: string, method: string, response: string): void {
     const now = Date.now();
     this.db.transaction(() => {
       this.db.query('INSERT OR REPLACE INTO idempotency (key, method, response_json, created_at) VALUES (?, ?, ?, ?)')
-        .run(key, method, serialized, now);
+        .run(key, method, response, now);
       this.db.query('DELETE FROM idempotency WHERE created_at < ?').run(now - 24 * 60 * 60 * 1000);
+      // Of the older ones the last 512, so that they stay few. A call can still come again as long as a client repeats it.
       this.db.query(
-        'DELETE FROM idempotency WHERE rowid IN (SELECT rowid FROM idempotency ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 512)',
-      ).run();
+        'DELETE FROM idempotency WHERE created_at < ? AND rowid IN (SELECT rowid FROM idempotency ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET 512)',
+      ).run(now - 2 * RPC_RESEND_WITHIN_MS);
     })();
   }
 
@@ -2211,7 +2205,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   listSessions(): SessionRecord[] {
     const wsBySession = treeDurable.listAllSessionWorkspacesBySessionInDb(this.db);
-    return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
+    return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
   }
 
   getSession(id: string): SessionRecord | undefined {
@@ -2258,12 +2252,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     return kept;
   }
 
-  /** The calls of a turn that still run. */
-  runningCalls(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
+  callsOfTurn(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
     const row = this.db.query<{ tools_json: string | null }, [string, string]>(
       "SELECT tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = 'assistant' LIMIT 1",
     ).get(sessionId, turnId);
-    return (JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[]).filter(({ status }) => status === 'running');
+    return JSON.parse(row?.tools_json ?? '[]') as ToolActivitySummary[];
+  }
+
+  /** The calls of a turn that still run. */
+  runningCalls(sessionId: string, turnId: string): readonly ToolActivitySummary[] {
+    return this.callsOfTurn(sessionId, turnId).filter(({ status }) => status === 'running');
   }
 
   /** What a turn said it used, and whether a later one of the session has said so too. */
@@ -2391,7 +2389,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       for (const row of rows) {
         const files = JSON.parse(row.attachments_json) as AttachmentRecord[];
         const found = files.find(({ id }) => id === idOrName) ?? files.find(({ name }) => name === idOrName);
-        if (found?.dataBase64 !== undefined) return found;
+        if (found?.dataBase64 !== undefined || found?.storedAs !== undefined) return found;
       }
       at = this.getSession(at)?.parentSessionId;
     }
@@ -2669,24 +2667,73 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   async searchSessionsAndMessagesAsync(query: string, limit = 50): Promise<SearchSessionsAndMessagesResult> {
     if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas();
-    if (!this.searchWorker) {
+    if (!this.longWorker) {
       return this.searchSessionsAndMessages(query, limit);
     }
     try {
-      const { result, ftsCorrupt } = await this.searchWorker.searchSessionsAndMessages(
+      const { result, ftsCorrupt } = await this.inTurn(this.longWorker, (worker) => worker.searchSessionsAndMessages(
         query,
         limit,
         this.fts5Enabled,
-      );
+      ));
       if (ftsCorrupt) {
         this.fts5Enabled = false;
         this.disableBrokenFts5Triggers();
       }
       return result;
     } catch (err) {
-      if (this.closed) throw err;
+      if (this.longWorker.isClosed()) throw err;
       return this.searchSessionsAndMessages(query, limit);
     }
+  }
+
+  /** The chats that a search finds, page by page, each with the number of its messages that hold the words. */
+  searchChats(search: ChatSearch, signal?: AbortSignal): Promise<FoundChats> {
+    return this.findApart(
+      (worker) => worker.searchChats(search, this.fts5Enabled, signal),
+      (all, onBroken) => findChats(all, search, this.fts5Enabled, onBroken),
+      signal,
+    );
+  }
+
+  /** The texts of all messages that hold the words of a search, piece by piece. */
+  foundTexts(query: string, after: number, signal?: AbortSignal): Promise<FoundTexts> {
+    return this.findApart(
+      (worker) => worker.foundTexts(query, after, this.fts5Enabled, signal),
+      (all, onBroken) => foundTexts(all, query, after, this.fts5Enabled, onBroken),
+      signal,
+    );
+  }
+
+  /** Hands over one long job after the other, so that the thread can end with a stopped search. */
+  private inTurn<T>(worker: SqliteReadWorkerClient, job: (worker: SqliteReadWorkerClient) => Promise<T>): Promise<T> {
+    const own = this.lastLongJob.then(() => job(worker));
+    this.lastLongJob = own.catch(() => {});
+    return own;
+  }
+
+  /** Searches in the thread for long jobs, or here when there is none. */
+  private async findApart<T>(
+    there: (worker: SqliteReadWorkerClient) => Promise<{ readonly result: T; readonly ftsCorrupt: boolean }>,
+    here: (all: <Row>(sql: string, params: readonly SQLQueryBindings[]) => Row[], onBroken: () => void) => T,
+    signal: AbortSignal | undefined,
+  ): Promise<T> {
+    if (this.closed) throw new Error('EventSink is closed');
+    this.flushStreamingDeltas();
+    const onBroken = (): void => {
+      this.fts5Enabled = false;
+      this.disableBrokenFts5Triggers();
+    };
+    if (this.longWorker) {
+      try {
+        const { result, ftsCorrupt } = await this.inTurn(this.longWorker, there);
+        if (ftsCorrupt) onBroken();
+        return result;
+      } catch (err) {
+        if (signal?.aborted || this.longWorker.isClosed()) throw err;
+      }
+    }
+    return here((sql, params) => this.db.query<never, SQLQueryBindings[]>(sql).all(...params), onBroken);
   }
 
   /**

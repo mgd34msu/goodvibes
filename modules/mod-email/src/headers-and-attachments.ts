@@ -46,6 +46,8 @@ export interface EmailMessageRecord {
   readonly flags?: readonly string[] | undefined;
   readonly triageStatus?: string | undefined;
   readonly attachments?: readonly ListedAttachment[] | undefined;
+  /** Only of a mail that is read: whether its mail server has not sent all of its text or said what is attached. */
+  readonly isIncomplete?: boolean | undefined;
 }
 
 export interface StoredEmailAttachment extends ListedAttachment {
@@ -81,6 +83,8 @@ export interface EmailTransportOptions {
   readonly onTriageNotice?: ((notice: InboundTriageNotice) => void) | undefined;
   /** Gets the connected accounts at the start, whenever they change, and when the module ends. */
   readonly onAccounts?: ((accounts: readonly EmailAccountRecord[]) => void) | undefined;
+  /** Called after stored mails were added, changed or taken away, once for all that happens in one go. */
+  readonly onMailsChanged?: (() => void) | undefined;
   readonly pollIntervalMs?: number | undefined;
   readonly imapSocketFactory?: ((host: string, port: number) => Promise<net.Socket | tls.TLSSocket>) | undefined;
   readonly smtpSocketFactory?: ((host: string, port: number, implicitTls: boolean) => Promise<net.Socket | tls.TLSSocket>) | undefined;
@@ -93,6 +97,8 @@ export interface EmailTransportOptions {
   readonly pdfAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, question: PdfQuestion) => Promise<object>) | undefined;
   /** Gives a viewer one page of a picture as PNG or JPEG. */
   readonly pictureAnswer?: ((attachmentId: string, fetchFile: () => Promise<Uint8Array>, page: number) => Promise<object>) | undefined;
+  /** Nobody can open these files any more: their mail or its account is gone. Without ids, all of them, as the module ends. */
+  readonly onFilesGone?: ((attachmentIds?: readonly string[]) => void) | undefined;
 }
 
 export const VALID_FOLDERS: ReadonlySet<EmailFolder> = new Set(EMAIL_FOLDERS);

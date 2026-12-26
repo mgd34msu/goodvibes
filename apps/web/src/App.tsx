@@ -1744,7 +1744,7 @@ export function App() {
             <Suspense fallback={<div className="gv-lazy-fallback">Loading Personal…</div>}>
               <ClientStateBridge store={clientStore}>
                 {(state) => (
-                  <PersonalView key={hostMountKey} client={clientRef.current} state={state} onNotify={notify} />
+                  <PersonalView key={hostMountKey} client={clientRef.current} state={state} hostId={activeEnvId} onNotify={notify} />
                 )}
               </ClientStateBridge>
             </Suspense>

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
@@ -10,6 +10,7 @@ import {
   buildAcpHarnessEnv,
   buildClaudeHarnessEnv,
   createStderrRingBuffer,
+  doneOrAborted,
   drainStream,
   extractHarnessApprovalTargets,
   formatHandoffPrefix,
@@ -45,9 +46,10 @@ import {
   type DriverTurnUsage,
   type DriverUsageLimits,
   type DriverUsageWindow,
+  type ProgramQuestion,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
+import { removeTree, stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import type { AcpAgentTraits } from './agent-traits.ts';
 import { readClientFile } from './client-files.ts';
 import { acpChildEnvironment, acpConnectionParty } from './connection-party.ts';
@@ -68,8 +70,6 @@ import {
   ACP_AUTH_REQUIRED_CODE,
   ACP_CHILD_FORCED_EXIT_MS,
   ACP_CHILD_GRACE_MS,
-  ACP_HANDSHAKE_TIMEOUT_MS,
-  ACP_SIGN_IN_TIMEOUT_MS,
   acpInitializeParams,
   AcpRequestError,
   acpSuggestedPrompt,
@@ -99,7 +99,7 @@ import {
 } from './protocol-v2.ts';
 import { hasRawInputCommandPayload, hasRawInputWritePayload, runnerCeilingRefusal, type AcpRunnerCeilingTask } from './runner-ceiling.ts';
 import { AcpSessionSettings } from './session-settings.ts';
-import { ACP_REOPEN_TIMEOUT_MS, MODEL_LIST_FOLDER, openAcpConversations } from './stored-conversations.ts';
+import { MODEL_LIST_FOLDER, openAcpConversations } from './stored-conversations.ts';
 import {
   acpFinalStatus,
   acpRequestToolCall,
@@ -118,7 +118,6 @@ export {
   ACP_AUTH_REQUIRED_CODE,
   ACP_CHILD_FORCED_EXIT_MS,
   ACP_CHILD_GRACE_MS,
-  ACP_HANDSHAKE_TIMEOUT_MS,
   ACP_PROTOCOL_VERSION,
   acpInitializeParams,
   AcpRequestError,
@@ -232,7 +231,6 @@ export interface AcpDriverOptions {
   /** Where running programs are recorded, so that the next daemon start can stop ones left behind. */
   readonly stateDir?: string | undefined;
   readonly runnerCeiling?: AcpRunnerCeilingTask | undefined;
-  readonly handshakeTimeoutMs?: number | undefined;
   /** Sign-in method to use before the session is set up, for an agent that must be told up front. */
   readonly signInFirst?: string | undefined;
   readonly onStarted?: ((program: AcpSubprocessLike) => void) | undefined;
@@ -323,7 +321,10 @@ const PROMPT_ACTIVITY: ReadonlySet<string> = new Set([
 const MAX_ACP_ERROR_CHARS = 512;
 /** Of a line on stderr that has not ended yet. A sign-in address has at most half of this. */
 const MAX_SIGN_IN_LINE_CHARS = 32_768;
-const ACP_MODELS_TIMEOUT_MS = 60_000;
+/** An agent that has not said that it can reopen a conversation may leave the request for it unanswered. */
+const UNANNOUNCED_REQUEST_MS = 15_000;
+/** For what is asked beside the replies of an agent that has started. */
+const SIDE_REQUEST_MS = 15_000;
 const ACP_LATE_MODELS_MS = 5_000;
 const ACP_DELETE_TIMEOUT_MS = 5_000;
 /** A reply between two turns that does not end is handed over after this long. */
@@ -526,16 +527,16 @@ export class AcpAgentDriver implements AgentDriver {
   }
 
   /** Asks the agent for its models by opening a session, in an empty folder, that nothing is sent to. */
-  async probeModels(): Promise<DriverModelList> {
-    return this.modelsOfSession(ACP_LATE_MODELS_MS, AbortSignal.timeout(ACP_MODELS_TIMEOUT_MS));
+  async probeModels({ signal }: ProgramQuestion = {}): Promise<DriverModelList> {
+    return this.modelsOfSession(ACP_LATE_MODELS_MS, signal);
   }
 
   /** Opens a session, in an empty folder, and ends it. Throws when the agent needs a sign-in for that. */
   async openConversation(signal: AbortSignal): Promise<void> {
-    await this.modelsOfSession(0, AbortSignal.any([signal, AbortSignal.timeout(ACP_MODELS_TIMEOUT_MS)]));
+    await this.modelsOfSession(0, signal);
   }
 
-  private async modelsOfSession(waitForModelsMs: number, startSignal: AbortSignal): Promise<DriverModelList> {
+  private async modelsOfSession(waitForModelsMs: number, startSignal: AbortSignal | undefined): Promise<DriverModelList> {
     let list: DriverModelList = { models: [] };
     let gotModels: () => void = () => {};
     const listed = new Promise<void>((done) => { gotModels = done; });
@@ -568,20 +569,17 @@ export class AcpAgentDriver implements AgentDriver {
       }
       throw err;
     } finally {
-      await rm(cwd, { recursive: true, force: true });
+      await removeTree(cwd);
     }
   }
 
-  async openConversations({ cwd }: { readonly cwd?: string | undefined } = {}): Promise<StoredConversations> {
+  async openConversations({ cwd, signal }: ProgramQuestion & { readonly cwd?: string | undefined } = {}): Promise<StoredConversations> {
     if (!this.options.spawnImpl && !resolveHarnessBinary(this.command()[0]!)) {
       throw new ProgramNotInstalledError(`${this.displayName} is not installed.`);
     }
+    signal?.throwIfAborted();
     const { proc } = this.launch({ sessionId: 'conversations', cwd: cwd ?? resolveSafeProbeCwd() });
-    return openAcpConversations({
-      program: proc,
-      name: this.displayName,
-      handshakeTimeoutMs: this.options.handshakeTimeoutMs,
-    });
+    return openAcpConversations({ program: proc, name: this.displayName, signal });
   }
 
   /** Starts the program in the folder of a session, with what that session may open. */
@@ -692,7 +690,7 @@ export class AcpAgentDriver implements AgentDriver {
             ...movedRoBinds,
             ...(sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : []),
           ],
-          extraRwBinds: optionRwBinds,
+          extraRwBinds: [...optionRwBinds, ...(sessionOpts.workingCopiesDir ? [sessionOpts.workingCopiesDir] : [])],
           stateDir: this.options.stateDir,
           spawnContainedImpl: this.options.spawnContainedImpl,
         }));
@@ -708,7 +706,6 @@ export class AcpAgentDriver implements AgentDriver {
     await this.options.beforeStart?.(sessionOpts);
     const { proc, baseEnv, level, folderMarks, extraWorkspaceRoots, combinedReadOnlyRoots, isNonOwnerSession } = this.launch(sessionOpts);
 
-    const handshakeTimeoutMs = Math.max(500, this.options.handshakeTimeoutMs ?? ACP_HANDSHAKE_TIMEOUT_MS);
     const permissionWire = new AcpPermissionWire();
     const { traits } = this.options;
     const { reports, longWork } = traits?.program?.() ?? {};
@@ -736,7 +733,7 @@ export class AcpAgentDriver implements AgentDriver {
       decidesOnModels: traits?.decidesOnModels === true,
       hasModelRequest: () => !version2 && !traits?.decidesOnModels,
       request: async (method, params) => {
-        const answer = await request(method, { sessionId: acpSessionId, ...params }, handshakeTimeoutMs);
+        const answer = await request(method, { sessionId: acpSessionId, ...params });
         return version2 ? setupFromVersion2(answer) : answer;
       },
       isGone: () => closed || stopping || disconnected,
@@ -878,7 +875,7 @@ export class AcpAgentDriver implements AgentDriver {
           timer = setTimeout(() => {
             if (pending.delete(id)) {
               onSettle?.();
-              reject(new Error(`ACP request "${method}" timed out after ${timeoutMs}ms`));
+              reject(new Error(`${this.displayName} did not answer within ${Math.round(timeoutMs / 1000)} seconds (${method}).`));
             }
           }, timeoutMs);
           unrefTimer(timer);
@@ -1201,7 +1198,11 @@ export class AcpAgentDriver implements AgentDriver {
         return;
       }
       if (method === 'fs/read_text_file' && traits?.readsFilesThroughUs) {
-        const roots = [sessionOpts.cwd, ...extraWorkspaceRoots, ...(sessionOpts.attachmentsDir ? [sessionOpts.attachmentsDir] : [])];
+        const roots = [
+          sessionOpts.cwd,
+          ...extraWorkspaceRoots,
+          ...[sessionOpts.attachmentsDir, sessionOpts.workingCopiesDir].filter((dir) => dir !== undefined),
+        ];
         const answer = await readClientFile(params, sessionOpts.cwd, roots).then(
           (result) => ({ result }),
           (err: unknown) => ({
@@ -1362,6 +1363,11 @@ export class AcpAgentDriver implements AgentDriver {
         const { label: title } = call;
         const toolName = call.kind ?? 'tool';
         const finalStatus = acpFinalStatus(call.status);
+        activeCallbacks.onMcpCall?.(callId, {
+          toolName: call.title ?? toolName,
+          arguments: call.rawInput,
+          ...(finalStatus && call.rawOutput !== undefined ? { result: call.rawOutput } : {}),
+        });
         if (!finalStatus || (finalStatus === 'done' && openTurn?.holdsRow(callId))) {
           openRows.add(callId);
           activeCallbacks.onToolCall({
@@ -1604,12 +1610,13 @@ export class AcpAgentDriver implements AgentDriver {
       await stopChildGracefully(proc, { graceMs: PROGRAM_STOP_GRACE_MS, forcedExitMs: ACP_CHILD_FORCED_EXIT_MS });
     };
 
+    // An agent has as long as it runs: to start, to connect its servers and to load what it needs.
     // A stopped start, one that waits for a sign-in included, ends the program and every wait with it.
     const onStartAbort = (): void => { void cleanupOnStartupError().catch(() => {}); };
     sessionOpts.startSignal?.addEventListener('abort', onStartAbort, { once: true });
     if (sessionOpts.startSignal?.aborted) onStartAbort();
     const authenticate = async (methodId: string): Promise<void> => {
-      await request('authenticate', { methodId }, ACP_SIGN_IN_TIMEOUT_MS);
+      await request('authenticate', { methodId });
     };
     const signInNeeded = (err: AcpRequestError): ProgramSignInNeededError => {
       this.options.onSignInSeen?.(false);
@@ -1624,7 +1631,7 @@ export class AcpAgentDriver implements AgentDriver {
         version: GOODVIBES_VERSION,
         readsFiles: traits?.readsFilesThroughUs === true,
         promptSuggestions: sessionOpts.promptSuggestions === true,
-      }), handshakeTimeoutMs));
+      })));
       if (answer && speaksVersion2(answer)) version2 = new ReportsFromVersion2();
       initResult = answer && version2 ? answerFromVersion2(answer) : answer;
       this.options.onInitialized?.(initResult ?? {});
@@ -1724,7 +1731,7 @@ export class AcpAgentDriver implements AgentDriver {
                 mcpServers: acpMcpServers,
                 ...folderParams,
                 ...setupExtras(true),
-              }, isAnnounced ? this.options.handshakeTimeoutMs ?? ACP_REOPEN_TIMEOUT_MS : handshakeTimeoutMs);
+              }, isAnnounced ? undefined : UNANNOUNCED_REQUEST_MS);
               return { created: asRecord(version2 ? setupFromVersion2(rawResumed) : rawResumed), resumed: true };
             } catch (err) {
               if (closed || stopping || disconnected) throw err;
@@ -1737,7 +1744,7 @@ export class AcpAgentDriver implements AgentDriver {
           mcpServers: acpMcpServers,
           ...folderParams,
           ...setupExtras(false),
-        }, handshakeTimeoutMs);
+        });
         return { created: asRecord(version2 ? setupFromVersion2(created) : created), resumed: false };
       };
       let setup: Awaited<ReturnType<typeof setUpSession>>;
@@ -1819,13 +1826,13 @@ export class AcpAgentDriver implements AgentDriver {
     const sessionUsageProber = async (): Promise<DriverUsageLimits | undefined> => {
       if (closed || stopping || disconnected || !supportsUsageProbe) return undefined;
       try {
-        const raw = await request('session/usage', { sessionId: acpSessionId }, handshakeTimeoutMs);
+        const raw = await request('session/usage', { sessionId: acpSessionId }, SIDE_REQUEST_MS);
         return normalizeAcpUsageLimits(this.id, raw);
       } catch (err) {
         if (closed || stopping || disconnected) return undefined;
         if (!isAcpMethodUnsupportedError(err)) throw err;
         try {
-          const rawFallback = await request('usage/probe', { sessionId: acpSessionId }, handshakeTimeoutMs);
+          const rawFallback = await request('usage/probe', { sessionId: acpSessionId }, SIDE_REQUEST_MS);
           return normalizeAcpUsageLimits(this.id, rawFallback);
         } catch (fallbackErr) {
           if (isAcpMethodUnsupportedError(fallbackErr)) return undefined;
@@ -1907,13 +1914,16 @@ export class AcpAgentDriver implements AgentDriver {
         }
         turnInFlight = true;
         if (settings.isDue && !own) {
+          let isSet = false;
           try {
-            await settings.apply(undefined, chosen);
+            await doneOrAborted(settings.apply(undefined, chosen).then(() => { isSet = true; }), signal);
           } catch (err) {
             turnInFlight = false;
             throw err;
           }
           if (signal.aborted) {
+            // An agent that has not answered yet would take the next message without what was to be set.
+            if (!isSet) await endProgram(false);
             turnInFlight = false;
             return { content: '', cancelled: true };
           }
@@ -2287,7 +2297,7 @@ export class AcpAgentDriver implements AgentDriver {
             sessionId: acpSessionId,
             prompt: acpPromptBlocks(trimmed, attachments, promptCaps, this.id === 'antigravity'),
           },
-          handshakeTimeoutMs,
+          SIDE_REQUEST_MS,
         );
       },
       setModel: async (model: string, next: DriverChoice = chosen) => {

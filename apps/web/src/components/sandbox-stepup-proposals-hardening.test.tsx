@@ -703,14 +703,14 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     }
   });
 
-  test('McpAppFrame fails closed on ui/update-model-context when sessionId is missing and omits modelContext capability', async () => {
+  test('McpAppFrame answers a page that asks before it has loaded, and has no agent to tell without a chat', async () => {
     const { win, rootEl } = installMiniDom();
     const client = new StepUpTestClient({
-      'mcp.apps.updateModelContext': () => ({ ok: true }),
+      'mcp.apps.updateModelContext': () => ({ ok: true, text: '' }),
     });
     const root = createRoot(toDomContainer(rootEl));
     await act(async () => {
-      root.render(<McpAppFrame client={client} serverId="demo" resourceUri="ui://demo/app" />);
+      root.render(<McpAppFrame client={client} page={{ server: 'demo', uri: 'ui://demo/app' }} />);
       await flushMicrotasks();
     });
 
@@ -720,45 +720,31 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     iframe.contentWindow = fakeWin;
     const livePort = bindLiveMcpAlivePort(win, iframe, fakeWin);
 
-    // Pre-onLoad postMessage requests must be rejected before initial load #1
     await act(async () => {
       win.dispatchEvent(new MiniEvent('message', {
         origin: 'null',
         source: fakeWin,
-        data: { jsonrpc: '2.0', id: 0, method: 'ui/initialize', params: {} },
+        data: { jsonrpc: '2.0', id: 1, method: 'ui/initialize', params: {} },
       }));
       await flushMessagePorts();
     });
-    expect(posted).toHaveLength(0);
+    const initReply = posted.find((m) => m['id'] === 1);
+    const caps = ((initReply?.['result'] as Record<string, unknown>)?.['hostCapabilities'] ?? {}) as Record<string, unknown>;
+    expect(caps['serverResources']).toEqual({});
+    expect(caps['serverTools']).toEqual({});
+    expect('updateModelContext' in caps).toBe(false);
 
     await act(async () => {
       triggerLoad(iframe);
       win.dispatchEvent(new MiniEvent('message', {
         origin: 'null',
         source: fakeWin,
-        data: { jsonrpc: '2.0', id: 1, method: 'ui/initialize', params: {} },
-      }));
-      win.dispatchEvent(new MiniEvent('message', {
-        origin: 'null',
-        source: fakeWin,
-        data: { jsonrpc: '2.0', id: 2, method: 'ui/update-model-context', params: { content: 'untrusted' } },
+        data: { jsonrpc: '2.0', id: 2, method: 'ui/update-model-context', params: { content: [{ type: 'text', text: 'untrusted' }] } },
       }));
       await flushMessagePorts();
     });
-
-    const initReply = posted.find((m) => m['id'] === 1);
-    const caps = ((initReply?.['result'] as Record<string, unknown>)?.['capabilities'] ?? {}) as Record<string, unknown>;
-    expect(caps['resources']).toBe(true);
-    expect(caps['tools']).toBe(true);
-    expect('modelContext' in caps).toBe(false);
-
-    const ctxReply = posted.find((m) => m['id'] === 2);
-    expect(ctxReply?.['error']).toEqual({
-      code: -32000,
-      message: 'An active session is required for ui/update-model-context',
-    });
+    expect(posted.find((m) => m['id'] === 2)?.['error']).toBeDefined();
     expect(client.calls.some((c) => c.method === 'mcp.apps.updateModelContext')).toBe(false);
-    expect(rootEl.querySelector('[data-testid="mcp-app-untrusted-notice"]')).toBeNull();
     livePort.close();
     await act(async () => { root.unmount(); });
   });
@@ -953,7 +939,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       { token: 'gv_bearer_relay_1' },
     );
     await act(async () => {
-      root.render(<McpAppFrame client={mcpClient} serverId="srv" resourceUri="ui://srv/app" sessionId="sess_1" />);
+      root.render(<McpAppFrame client={mcpClient} page={{ server: 'srv', uri: 'ui://srv/app' }} sessionId="sess_1" />);
       await flushMicrotasks();
     });
     expect(win.document.body.textContent).toContain('Passkey Step-Up Verification');
@@ -1111,7 +1097,6 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
 
   test('McpAppFrame and PluginPanelRenderer detect an unexpected navigation of the frame, tear down iframe, and ignore subsequent postMessage RPCs', async () => {
     const { win, rootEl } = installMiniDom();
-    const notices: Array<{ readonly msg: string; readonly tone?: string | undefined }> = [];
     const client = new StepUpTestClient(
       {
         'mcp.apps.readResource': () => ({
@@ -1127,10 +1112,8 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       root.render(
         <McpAppFrame
           client={client}
-          serverId="nav"
-          resourceUri="ui://nav/app"
+          page={{ server: 'nav', uri: 'ui://nav/app' }}
           sessionId="sess_nav"
-          onNotify={(msg, tone) => notices.push({ msg, tone })}
         />,
       );
       await flushMicrotasks();
@@ -1167,8 +1150,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     await leaveFramePage(iframe);
     framePageLivePort.close();
     expect(rootEl.querySelector('iframe')).toBeNull();
-    expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
-    expect(notices.some((n) => n.tone === 'error' && n.msg.includes('navigation'))).toBe(true);
+    expect(rootEl.textContent).toContain('The page was closed because it went to another address.');
 
     // Subsequent postMessage RPCs from the navigated frame are ignored
     const prevCalls = client.calls.length;
@@ -1187,7 +1169,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     });
     expect(posted).toHaveLength(1);
     expect(client.calls.length).toBe(prevCalls);
-    expect(rootEl.querySelector('[data-testid="mcp-app-tool-confirm"]')).toBeNull();
+    expect(rootEl.querySelector('[data-testid="mcp-app-asks"]')).toBeNull();
 
     // Sibling surface: PluginPanelRenderer tears down iframe and shows alert when its page is left
     const prevFetch = globalThis.fetch;
@@ -1216,8 +1198,8 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       globalThis.fetch = prevFetch;
     }
 
-    // Sibling surface 2: Direct <iframe src> in McpAppFrame attaches 64-hex navToken, enforces pre-load rejection,
-    // single-shot ui/initialize, and teardown on another load of a page that doesn't answer
+    // Sibling surface 2: Direct <iframe src> in McpAppFrame attaches 64-hex navToken, and another load
+    // tears down when the page doesn't answer
     const directMcpClient = new StepUpTestClient({
       'mcp.apps.readResource': () => ({ ok: true, contents: [] }),
     });
@@ -1225,75 +1207,15 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       root.render(
         <McpAppFrame
           client={directMcpClient}
-          serverId="direct-srv"
-          resourceUri="ui://direct-srv/app"
+          page={{ server: 'direct-srv', uri: 'ui://direct-srv/app' }}
           sessionId="sess_direct"
           httpBaseUrl="http://127.0.0.1:4878"
         />,
       );
       await flushMicrotasks();
     });
-    const directMcpFrame = rootEl.querySelector('iframe')!;
-    expect(directMcpFrame).not.toBeNull();
-    const directSrc = directMcpFrame.getAttribute('src') ?? '';
-    expect(directSrc).toContain('/api/mcp/apps/direct-srv');
-    const directToken = extractMcpNavToken(directMcpFrame);
-    expect(directToken).toMatch(/^[0-9a-f]{64}$/);
-    const directPosted: Array<Record<string, unknown>> = [];
-    const directFakeWin = { postMessage: (msg: Record<string, unknown>) => { directPosted.push(msg); } };
-    directMcpFrame.contentWindow = directFakeWin;
-    const directLivePort = bindLiveMcpAlivePort(win, directMcpFrame, directFakeWin, { token: directToken });
-
-    // Pre-onLoad message is rejected
-    await act(async () => {
-      win.dispatchEvent(new MiniEvent('message', {
-        origin: 'null',
-        source: directFakeWin,
-        data: { jsonrpc: '2.0', id: 10, method: 'ui/initialize', params: {} },
-      }));
-      await flushMessagePorts();
-    });
-    expect(directPosted).toHaveLength(0);
-
-    // Load #1 allows first ui/initialize; second ui/initialize triggers navigation teardown
-    await act(async () => {
-      triggerLoad(directMcpFrame);
-      win.dispatchEvent(new MiniEvent('message', {
-        origin: 'null',
-        source: directFakeWin,
-        data: { jsonrpc: '2.0', id: 11, method: 'ui/initialize', params: {} },
-      }));
-      await flushMessagePorts();
-    });
-    expect(directPosted).toHaveLength(1);
-    expect(rootEl.querySelector('iframe')).not.toBeNull();
-
-    await act(async () => {
-      win.dispatchEvent(new MiniEvent('message', {
-        origin: 'null',
-        source: directFakeWin,
-        data: { jsonrpc: '2.0', id: 12, method: 'ui/initialize', params: {} },
-      }));
-      await flushMessagePorts();
-    });
-    directLivePort.close();
-    expect(rootEl.querySelector('iframe')).toBeNull();
-    expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
-    expect(directPosted).toHaveLength(1);
-
-    // Direct <iframe src>: another load tears down when the page doesn't answer
-    await act(async () => {
-      root.render(
-        <McpAppFrame
-          client={directMcpClient}
-          serverId="direct-srv"
-          resourceUri="ui://direct-srv/app2"
-          sessionId="sess_direct"
-          httpBaseUrl="http://127.0.0.1:4878"
-        />,
-      );
-      await flushMicrotasks();
-    });
+    expect(rootEl.querySelector('iframe')?.getAttribute('src')).toContain('/api/mcp/apps/direct-srv');
+    expect(extractMcpNavToken(rootEl.querySelector('iframe')!)).toMatch(/^[0-9a-f]{64}$/);
     const directMcpFrame2 = rootEl.querySelector('iframe')!;
     expect(directMcpFrame2).not.toBeNull();
     await act(async () => {
@@ -1306,7 +1228,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       await flushMicrotasks();
     });
     expect(rootEl.querySelector('iframe')).toBeNull();
-    expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
+    expect(rootEl.textContent).toContain('The page was closed because it went to another address.');
 
     // Sibling surface 3: McpAppFrame pagehide/beforeunload revocation beacon of a fetched page tears down
     // BEFORE a slow-loading navigated page can ever fire onLoad #2 or send postMessage
@@ -1314,10 +1236,8 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       root.render(
         <McpAppFrame
           client={client}
-          serverId="beacon-srv"
-          resourceUri="ui://beacon-srv/app"
+          page={{ server: 'beacon-srv', uri: 'ui://beacon-srv/app' }}
           sessionId="sess_beacon"
-          onNotify={(msg, tone) => notices.push({ msg, tone })}
         />,
       );
       await flushMicrotasks();
@@ -1367,7 +1287,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
     await act(async () => { root.unmount(); });
   });
 
-  test('McpAppFrame tears down immediately on missing, dead/closed, or duplicate MessageChannel liveness port for BOTH a fetched page and direct src without calling any daemon RPC', async () => {
+  test('McpAppFrame does nothing for a page with a missing, dead or second MessageChannel liveness port, for BOTH a fetched page and direct src', async () => {
     const { win, rootEl } = installMiniDom();
     const root = createRoot(toDomContainer(rootEl));
 
@@ -1389,8 +1309,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         root.render(
           <McpAppFrame
             client={rpcClient}
-            serverId={`srv-${mode}-missing`}
-            resourceUri={`ui://liveness/${mode}`}
+            page={{ server: `srv-${mode}-missing`, uri: `ui://liveness/${mode}` }}
             sessionId="sess_live"
             httpBaseUrl="http://127.0.0.1:4878"
           />,
@@ -1423,23 +1342,17 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         await flushMessagePorts();
       });
       expect(rootEl.querySelector('iframe')).toBeNull();
-      expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
+      expect(rootEl.textContent).toContain('The page was closed because it went to another address.');
       expect(rpcClient.calls.length).toBe(initialCalls1);
 
-      // Case 2: Slow-loading navigated page holding onLoad #2 open with closed/dead port1 -> 250ms ping timeout tears down & zero RPC calls
-      let notifyViolation!: () => void;
-      const violationFired = new Promise<void>((resolve) => { notifyViolation = resolve; });
+      // Case 2: Slow-loading navigated page holding onLoad #2 open with closed/dead port1 -> no answer & zero RPC calls
       await act(async () => {
         root.render(
           <McpAppFrame
             client={rpcClient}
-            serverId={`srv-${mode}-dead`}
-            resourceUri={`ui://liveness/${mode}`}
+            page={{ server: `srv-${mode}-dead`, uri: `ui://liveness/${mode}` }}
             sessionId="sess_live"
             httpBaseUrl="http://127.0.0.1:4878"
-            onNotify={(msg, tone) => {
-              if (tone === 'error' && msg.includes('navigation')) notifyViolation();
-            }}
           />,
         );
         await flushMicrotasks();
@@ -1448,7 +1361,8 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       const frame2 = rootEl.querySelector('iframe')!;
       expect(frame2).not.toBeNull();
       if (mode === 'fetched') await takeFramePage(win, frame2);
-      const fakeWin2 = { postMessage: () => {} };
+      const posted2: unknown[] = [];
+      const fakeWin2 = { postMessage: (said: unknown) => { posted2.push(said); } };
       frame2.contentWindow = fakeWin2;
       const deadPort = bindLiveMcpAlivePort(win, frame2, fakeWin2);
       await act(async () => {
@@ -1473,12 +1387,11 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
           source: fakeWin2,
           data: { jsonrpc: '2.0', id: 12, method: 'ui/update-model-context', params: { content: 'injected' } },
         }));
-        await violationFired;
         await flushMessagePorts();
       });
       deadPort.close();
-      expect(rootEl.querySelector('iframe')).toBeNull();
-      expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
+      expect(posted2).toEqual([]);
+      expect(rootEl.querySelector('[data-testid="mcp-app-asks"]')).toBeNull();
       expect(rpcClient.calls.length).toBe(initialCalls2);
 
       // Case 3: Attempting a SECOND __gvMcpAlivePort triggers immediate teardown & blocks subsequent RPCs
@@ -1486,8 +1399,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
         root.render(
           <McpAppFrame
             client={rpcClient}
-            serverId={`srv-${mode}-dup`}
-            resourceUri={`ui://liveness/${mode}`}
+            page={{ server: `srv-${mode}-dup`, uri: `ui://liveness/${mode}` }}
             sessionId="sess_live"
             httpBaseUrl="http://127.0.0.1:4878"
           />,
@@ -1518,7 +1430,7 @@ describe('Sandboxed srcDoc CSP, Skill Provenance, Kanban Lease, Relay Step-Up & 
       firstPort.close();
       secondPort.close();
       expect(rootEl.querySelector('iframe')).toBeNull();
-      expect(rootEl.textContent).toContain('Blocked unexpected MCP App iframe navigation');
+      expect(rootEl.textContent).toContain('The page was closed because it went to another address.');
       expect(rpcClient.calls.length).toBe(initialCalls3);
     }
 

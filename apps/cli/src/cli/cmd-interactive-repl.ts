@@ -15,8 +15,8 @@ import {
   type ApprovalScope,
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
+  costText,
   DRIVER_IDS,
-  mcpServerNeedLabel,
   MISSING_OWN_TURN_NOTE,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
@@ -25,7 +25,6 @@ import {
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
-  type McpServerSignIn,
   type OneUseSecretPromptRecord,
   type PermissionMode,
   type ProgramModels,
@@ -47,6 +46,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
+import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
 import {
   formatPluginNotifyLine,
   formatPluginPromptLines,
@@ -78,6 +78,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
@@ -104,8 +105,12 @@ import {
   type TuiThemePalette,
 } from '../tui/themes.ts';
 import { expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
+import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import { isLineEditor, LinesTogether, PastesInLine } from './pasted-lines.ts';
+
+/** After this the picker opens without the list of a program that is still starting. */
+const MODELS_WAIT_MS = 15_000;
 
 export interface PendingLineScopeConfirm {
   readonly approvalId: string;
@@ -130,6 +135,7 @@ export interface InteractiveMutableState {
 export interface ExecuteSharedInteractiveLineHooks {
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
+  readonly messageHooks: MessageHooks;
   readonly getSessionId: () => string;
   readonly buildContext: () => SlashCommandContext;
   readonly getApprovalShownAt?: ((approvalId: string) => number | undefined) | undefined;
@@ -371,6 +377,28 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     }
   };
   let repaintPromptFn: (() => void) | null = null;
+  /** What is said about a message that is not in the conversation at once. */
+  const messageHooksFor = (typed: string): MessageHooks => {
+    const sessionId = state.activeSessionId;
+    const text = typed.trim();
+    return {
+      onWaiting: () => {
+        if (activeClient.getState().connection !== 'connected') writeInline('\nNo connection. Your message goes out once it is back.\n');
+      },
+      onFailed: (err) => {
+        const reason = stripAllAnsi(err instanceof Error ? err.message : String(err));
+        const start = sanitizeDisplayText(text.length > 80 ? `${text.slice(0, 80)}…` : text);
+        writeInlineErr(unansweredMessage(activeClient, sessionId, text)
+          ? `\nNo answer to "${start}": ${reason}. If it is not in the conversation, send it again.\n`
+          : `Error: ${reason}\n`);
+        repaintPromptFn?.();
+      },
+    };
+  };
+  const stopNotingWaiting = noteWaiting(activeClient, (text) => {
+    writeInlineErr(`\n${text}`);
+    repaintPromptFn?.();
+  });
   const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
     const env = inlineDeltaDedup.process(rawEnv);
     if (!env) return;
@@ -427,6 +455,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const { userMessageId } = env.event;
       const asked = activeClient.getState().messagesBySession[state.activeSessionId]?.findLast((m) => m.id === userMessageId);
       if (asked?.ownTurn) writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(shownMessage(asked)))}\n`);
+    } else if (env.event.type === 'session.updated' && env.event.branchSwitched) {
+      writeInline(`\n${ansiWrap(theme.muted, 'Switched to another branch of this session.')}\n`);
+      repaintPromptFn?.();
     } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
       writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);
     } else if (env.event.type === 'turn.thinking_delta') {
@@ -484,7 +515,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     } else if (env.event.type === 'turn.usage') {
       if (!parsed.quiet) {
         const u = env.event.usage;
-        const usageLine = `\n[usage: ${u.inputTokens} in / ${u.outputTokens} out${u.costUsd !== undefined ? ` · $${u.costUsd.toFixed(4)}` : ''}]\n`;
+        const cost = costText(u);
+        const usageLine = `\n[usage: ${u.inputTokens} in / ${u.outputTokens} out${cost ? ` · ${cost}` : ''}]\n`;
         if (inlineTurnActive) {
           pendingInlineUsage = usageLine;
         } else {
@@ -553,7 +585,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       for (const w of expanded.warnings) writeInlineErr(`${w}\n`);
       promptToSend = expanded.expanded;
     }
-    await activeClient.call('turn.send', { sessionId: state.activeSessionId, content: promptToSend });
+    await sendMessage(activeClient, 'turn.send', { sessionId: state.activeSessionId, content: promptToSend }, messageHooksFor(parsed.prompt));
   }
 
   await new Promise<void>((resolveLoop) => {
@@ -821,18 +853,25 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const answered = activeSession();
       let list: ProgramModels | undefined;
       let loadError: string | undefined;
+      let isStarting = true;
       await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, MODELS_WAIT_MS);
+        const show = (): void => {
+          isStarting = false;
+          clearTimeout(timer);
+          resolve();
+        };
         void loadPrograms(activeClient, program, (next, isAsking) => {
           list = next;
-          if (!isAsking || (!forceRefresh && next.models.length > 0)) resolve();
+          if (!isAsking || (!forceRefresh && next.models.length > 0)) show();
         }, forceRefresh).catch((err: unknown) => {
           loadError = err instanceof Error ? err.message : String(err);
-          resolve();
+          show();
         });
       });
       const picked = await invokePicker({
         title: `${programTitle(program)}: models of your account`,
-        items: programModelItems(program, answered, list, false, loadError),
+        items: programModelItems(program, answered, list, isStarting, loadError),
         placeholder: 'Filter models...',
         theme: getEffectiveTheme(),
         out: writeInline,
@@ -903,17 +942,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline('Local MCP servers are disabled while --ssh remote-only isolation is active.\n');
           return;
         }
-        const mcpRes = await activeClient.call<{
-          servers?: Array<McpServerSignIn & { id: string; transport?: string; status?: string; lastError?: string; toolCount?: number }>;
-        }>('mcp.servers.list', {}).catch(() => ({ servers: [] }));
-        const list = mcpRes.servers ?? [];
-        writeInline(list.length === 0
-          ? 'MCP Workspace: no servers configured.\n'
-          : `MCP Workspace (${list.length}):\n${list.map((s) => {
-              const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
-              const errSuffix = status !== 'connected' && s.lastError ? ` — ${sanitizeDisplayText(s.lastError)}` : '';
-              return `  - ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport ?? 'stdio')}) [${sanitizeDisplayText(status)}] · ${s.toolCount ?? 0} tools${errSuffix}`;
-            }).join('\n')}\n`);
+        try {
+          const { servers } = await activeClient.call<{ servers: readonly ListedMcpServer[] }>('mcp.servers.list', {});
+          writeInline(mcpServerListText(servers));
+        } catch (err) {
+          writeInline(`The MCP servers could not be read: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+        }
       } else if (kind === 'model') {
         await runWithModalPaused(async () => {
           const program = programOf(activeSession());
@@ -966,7 +1000,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       } else if (kind === 'theme') {
         const lines = getAllTuiThemes(dataDir).map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
-      } else if (kind === 'sessions') {
+      } else if (kind === 'sessions' && !opts?.initialQuery) {
         const { sessions, pendingSecretPrompts } = activeClient.getState();
         writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
       } else if (kind === 'modules') {
@@ -985,9 +1019,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         const cmdName =
           kind === 'checkpoints'
             ? 'checkpoint'
-            : kind === 'permissions' && opts?.initialTab === 'exposure'
-              ? 'exposure'
-              : kind;
+            : kind === 'sessions'
+              ? 'search'
+              : kind === 'permissions' && opts?.initialTab === 'exposure'
+                ? 'exposure'
+                : kind;
         const cmd = slashMap.get(cmdName);
         if (cmd) {
           const fallbackArgs =
@@ -1001,6 +1037,20 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           await cmd.run(fallbackArgs, { ...buildCmdContext(), openWorkspaceModal: undefined });
         }
       }
+    };
+
+    const runLine = async (line: string): Promise<void> => {
+      const messageHooks = messageHooksFor(line);
+      await executeSharedInteractiveLine(line, {
+        out: writeInline,
+        errOut: writeInlineErr,
+        messageHooks,
+        getSessionId: () => state.activeSessionId,
+        buildContext: () => ({ ...buildCmdContext(), messageHooks }),
+        getApprovalShownAt: (id) => approvalShownAtById.get(id),
+        markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
+        onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
+      });
     };
 
     const buildCmdContext = (): SlashCommandContext => ({
@@ -1443,15 +1493,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         await pickedAction.cmd.run([], buildCmdContext());
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'execLine') {
-        await executeSharedInteractiveLine(pickedAction.line, {
-          out: writeInline,
-          errOut: writeInlineErr,
-          getSessionId: () => state.activeSessionId,
-          getApprovalShownAt: (id) => approvalShownAtById.get(id),
-          markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
-          onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
-          buildContext: buildCmdContext,
-        });
+        await runLine(pickedAction.line);
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
         putInLine(pickedAction.text);
@@ -1483,15 +1525,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return { kind: 'prefill', line: cleanLine };
       });
       if (pickedAction?.kind === 'execLine') {
-        await executeSharedInteractiveLine(pickedAction.line, {
-          out: writeInline,
-          errOut: writeInlineErr,
-          getSessionId: () => state.activeSessionId,
-          getApprovalShownAt: (id) => approvalShownAtById.get(id),
-          markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
-          onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
-          buildContext: buildCmdContext,
-        });
+        await runLine(pickedAction.line);
         if (!inlineAccessible) safePrompt();
       } else if (pickedAction?.kind === 'prefill' && !inlineAccessible) {
         // Load into prompt buffer for inspection/editing before pressing Enter
@@ -1725,7 +1759,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           ? '\n[Interrupted active turn]\n'
           : '\n[Stopping. Press Ctrl+C again to end the program at once.]\n');
         safePrompt();
-      } else {
+      } else if (!stopWaiting(activeClient)) {
         rl.close();
       }
     };
@@ -1798,17 +1832,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         return;
       }
       try {
-        await executeSharedInteractiveLine(line, {
-          out: writeInline,
-          errOut: writeInlineErr,
-          getSessionId: () => state.activeSessionId,
-          buildContext: buildCmdContext,
-          getApprovalShownAt: (id) => approvalShownAtById.get(id),
-          markApprovalShown: (id, at) => { approvalShownAtById.set(id, at); },
-          onApprovalResolved: (id) => { approvalShownAtById.delete(id); },
-        });
+        await runLine(line);
       } catch (err) {
-        writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+        writeInlineErr(`${failureText(err)}\n`);
       }
       safePrompt();
     };
@@ -1818,6 +1844,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (loopResolved) return;
       loopResolved = true;
       unsubInlineEvents();
+      stopNotingWaiting();
       while (pendingPluginPrompts.length > 0) {
         const unanswered = pendingPluginPrompts.shift()!;
         void activeClient.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});
@@ -1828,7 +1855,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       process.off('SIGTERM', onSigterm);
       process.off('SIGHUP', onSighup);
       try { saveCliHistory(dataDir, liveHistory, slashMap); } catch { /* ignore history write errors */ }
-      resolveLoop();
+      void stopSending(activeClient).finally(resolveLoop);
     };
     const drainAccessibleLines = (): void => {
       if (!inlineAccessible) return;

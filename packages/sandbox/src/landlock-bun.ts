@@ -1,5 +1,6 @@
 import { BUN_ANSWERS, BUN_CALLS } from './mount-helper.ts';
 import { LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { BUN_TREES } from './tree-answers.ts';
 
 /**
  * The first process of a command that `BUN_LANDLOCK` runs. Bun can't fork, and a third one would take too long to start, so
@@ -47,7 +48,7 @@ const argv = rest.slice(Number(count));
 const plain = (text) => (text.includes("\\") ? text.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char)) : text);
 const written = (text) => text.replace(/[\\\n]/g, (char) => (char === "\n" ? "\\n" : "\\\\"));
 
-let [every, scope, hasRight, shared, names, takenAt, tmux] =[(1 << 13) - 1, 0n, false];
+let [every, scope, hasRight, databases, shared, names, takenAt, tmux] = [(1 << 13) - 1, 0n, false, null];
 const [rules, held, outer, pools] = [[], [], [], []];
 const env = new Map(environment().map((one) => { const cut = one.indexOf("="); return [one.slice(0, cut), one.slice(cut + 1)]; }));
 env.delete("BUN_BE_BUN");
@@ -59,12 +60,14 @@ for (const line of rest.slice(0, Number(count)).join("").split("\n")) {
   else if (kind === "later") held.at(-1).never.set(value, "later");
   else if (kind === "unread") held.at(-1).isUnread = true;
   else if (kind === "settings") held.at(-1).copy = { path: value, never: new Map(), isCopy: true };
+  else if (kind === "trees") Object.assign(held.at(-1), { inTrees: true, trees: value });
   else if (kind === "held") held.push({ path: value, never: new Map() });
   else if (kind === "shared") held.push(shared = { path: value, never: new Map(), own: new Map() });
   else if (kind === "above") outer.push([value, ""]);
   else if (kind === "instead") outer.at(-1)[1] = value;
   else if (kind === "names") names = value;
   else if (kind === "taken") takenAt = value;
+  else if (kind === "databases") databases = new RegExp("^" + value + "$");
   else if (kind === "tmux") env.set("TMUX_TMPDIR", tmux = value);
   else if (kind === "pool" || kind === "brief") pools.push({ path: value, isBrief: kind === "brief" });
   else if (kind === "abi") {
@@ -139,7 +142,7 @@ const become = (sayTo) => {
   const taken = stores.flatMap(([path, names]) => names.filter((name) => !allow(set, path + "/" + name, RIGHTS.rw[/^(r\d+-)?d/.test(name) ? 0 : 1])));
   // What other commands have made since the list was. Everything that is closed is there by its name.
   for (const f of sayTo ? held : []) {
-    for (const name of f.own ? [] : namesIn(f.path)) {
+    for (const name of f.own || f.inTrees ? [] : namesIn(f.path)) {
       const path = f.path + "/" + name;
       const s = f.never.has(name) || has.has(path) ? null : lstat(path);
       if (!s || s.isLink || !allow(set, path, RIGHTS.rw[s.isFolder ? 0 : 1])) continue;
@@ -382,12 +385,61 @@ const adopt = (path, changed) => {
       const its = f.never.has(name) ? null : idOf(top);
       if (!its || given.has(its.id)) return;
       if (!isOwn({ f, name, dir: "/proc/self/fd/" + f.open })) { if (changed) tellTaken(f, name, changed); return; }
+      if (f.inTrees) return adoptInTrees(f, path);
       if (!isNew(its)) return;
     }
     lookAfter(openExactly(path), { never: new Map(), isUnread: f.isUnread || Boolean(f.own), isNew: true });
     return folderAt.get(path);
   }
 };
+const openIn = (dir, name) => call("openat2", Number(dir.slice(14)), name, new BigUint64Array([BigInt(0x280000 | n.nofollow), 0n, 4n]), 24);
+${BUN_TREES}
+// A folder somewhere in the one of a worktree, or that one itself.
+const adoptInTrees = (f, path) => {
+  const t = f.trees === undefined ? f.inside ?? f : treeIn(f, path.slice(1 + treePath(f).length).split("/")[0]);
+  const rest = t ? path.slice(treePath(t).length) : "";
+  if (rest === "") return t ?? undefined;
+  if (isClosedTo(t, rest)) return;
+  lookAfter(openExactly(path), { inTrees: true, inside: t, never: new Map() });
+  return folderAt.get(path);
+};
+const treeAt = (t) => "/proc/self/fd/" + t.open;
+const treePath = (t) => readlink(treeAt(t)) ?? "";
+const beginTree = (t) => {
+  const open = openIn(treeAt(t.above), t.tree);
+  lookAfter(open, t);
+  return open >= 0;
+};
+const realAt = (path) => (stat(path) ? path : null);
+const mayChange = (path) => mayUse(path, true, true);
+// What the command writes there, in a file without a name. Here it is only open to be read, to see whether anybody writes.
+const makeScratch = (t, name, text) => {
+  t.scratch ??= new Map();
+  if (!t.scratch.has(name)) {
+    const open = call("memfd_create", name, 1);
+    const again = open < 0 ? -1 : call("openat", -100, "/proc/self/fd/" + open, 0x80000, 0);
+    if (open >= 0) call("close", open);
+    if (again < 0) return null;
+    t.scratch.set(name, "/proc/self/fd/" + again);
+  }
+  const path = t.scratch.get(name);
+  const out = call("open", path, 0o2001001, 0);
+  const all = Buffer.from(text, "latin1");
+  const isWritten = out >= 0 && (!all.length || call("write", out, all, all.length) === all.length);
+  if (out >= 0) call("close", out);
+  return isWritten ? path : null;
+};
+// With what the command has said, as for the names in /tmp.
+const toldKept = new Set();
+const tellKept = (text) => {
+  if (takenAt === undefined || toldKept.has(text)) return;
+  toldKept.add(text);
+  const out = call("open", takenAt, 0o2002101, 0o600);
+  const line = Buffer.from(written(text) + "\n", "latin1");
+  if (out >= 0) { call("write", out, line, line.length); call("close", out); }
+};
+const closeOpened = () => { for (const one of opened) call("close", one); opened = []; };
+const hasWorktrees = held.some(({ trees }) => trees !== undefined);
 ${BUN_ANSWERS}
 // The path to the folder something lies in, as this process can follow it, and the name.
 const cutPath = (folder, whole) => {
@@ -649,7 +701,7 @@ const placeOfOpen = (open, isChanged) => {
 const openHere = (id, folder, at, flags) => {
   const text = textAt(at);
   // As long as nothing has come, only the folders are left.
-  if (!text || !hasNew && !terminals.length && !(flags & (3 | n.directory)) && !folderName.test(text)) return;
+  if (!text || !hasNew && !terminals.length && !(flags & (3 | n.directory)) && !folderName.test(text) && !(hasWorktrees && text.endsWith("/.git"))) return;
   const open = refer(folder, at, flags, text);
   let path = "/proc/self/fd/" + open;
   const s = open < 0 ? null : stat(path);
@@ -665,13 +717,22 @@ const openHere = (id, folder, at, flags) => {
     if (!path) return;
   } else {
     const copy = s.isFile ? settingsAt(open, flags & 3) : null;
-    if (!copy && (!s.isFile || !placeOfOpen(open, Boolean(flags & 3)))) return;
+    if (!copy && (!s.isFile || !(hasWorktrees && !(flags & 3) && isOfWorktree(readlink(path) ?? "")) && !placeOfOpen(open, Boolean(flags & 3)))) return;
     path = copy ?? path;
   }
   const shown = call("openat", -100, path, flags & ~(n.nofollow | 0o100) | 0x80100, 0);
   if (shown < 0) return error;
   if (path.endsWith("/ptmx")) noteTerminal(path, shown);
   return handOver(id, shown, flags);
+};
+// Whether this is the .git of a worktree of the repository, which only says where its folder in there is. Landlock lets the
+// command see that the file is there. When Git can't read it, git worktree repair takes it for broken and gives up.
+const isOfWorktree = (path) => {
+  const to = path.endsWith("/.git") ? /^gitdir: ([^\n]+)\n?$/.exec(smallText(path) ?? "")?.[1] : undefined;
+  const dir = to === undefined ? null : openFolder(to.startsWith("/") ? to : path.slice(0, -4) + to);
+  const [, above, id] = /^(.*)\/([^/]+)$/s.exec(dir ? readlink(dir) ?? "" : "") ?? [];
+  const f = above === undefined ? undefined : folderAt.get(above);
+  return f?.trees !== undefined && wholePath(f, id, smallText(above + "/" + id + "/gitdir")) === path;
 };
 // The command can make terminals, as tmux does. It gets no rights to all that there are, so its own ones are opened here.
 const terminal = (open, s) => {
@@ -703,7 +764,8 @@ const createFile = (id, folder, at, flags, mode) => {
   for (let i = flags & 0o100 ? 0 : 5; i < 5; i += 1) {
     const found = placeOf(folder, at);
     if (!found || found.closed && found.f.copy && found.name === "config" && !(flags & 0o200)) break;
-    if (found.closed) return;
+    if (found.closed) return found.f.tree === undefined ? undefined : openInTree(id, found.f, found.name, flags);
+    if (found.f.trees !== undefined) return;
     const path = found.dir + "/" + found.name;
     if (flags & 0o200 ? isThere(found) : lstat(path)) {
       if (flags & 0o200) return 17;
@@ -801,6 +863,8 @@ const makeFolder = (folder, at, mode) => {
   const found = placeOf(folder, at);
   if (!found || found.closed === true) return;
   const { f, name, dir, closed } = found;
+  if (f.trees !== undefined) return makeTree(f, name, mode);
+  if (noMoreThere(f)) return 1;
   const [path, umask] = [dir + "/" + name, umaskOf()];
   if (isThere(found)) return 17;
   const next = closed ? held.find((one) => one.path === f.path + "/" + name) : undefined;
@@ -809,7 +873,7 @@ const makeFolder = (folder, at, mode) => {
   if (taken !== undefined) return taken;
   if (!withUmask(umask, () => does("mkdir", path, mode & 0o7777))) return error;
   // The command has no rights there, so what it makes in it is made here too.
-  const open = call("openat2", Number(dir.slice(14)), name, new BigUint64Array([BigInt(0x280000 | n.nofollow), 0n, 4n]), 24);
+  const open = openIn(dir, name);
   if (open < 0) return 0;
   if (f.own) claim(f, name, idOf(open).id);
   lookAfter(open, next ?? { never: new Map(), isUnread: f.isUnread || Boolean(f.own), isNew: true });
@@ -817,18 +881,20 @@ const makeFolder = (folder, at, mode) => {
 };
 
 const remove = (folder, at, flags) => {
-  const found = allowed(folder, at);
-  if (!found) return;
+  const found = placeOf(folder, at);
+  if (!found || found.closed && found.f.tree === undefined) return;
   const isIts = isOwn(found);
   if (isIts === undefined) return 2;
   if (!isIts) return tellTaken(found.f, found.name);
   const path = found.dir + "/" + found.name;
+  const s = lstat(path);
+  let result = found.f.inTrees ? removeInTree(found.f, found.name, Boolean(flags & 0x200)) : undefined;
+  if (result || result === 0 && (found.closed || !(flags & 0x200))) return result;
   if (!(flags & 0x200)) {
     const aside = putAside(path);
     return after(does("unlink", path) ? 0 : error, aside);
   }
-  const s = lstat(path);
-  const result = removeFolder(path) ?? (does("rmdir", path) ? 0 : error);
+  result ??= removeFolder(path) ?? (does("rmdir", path) ? 0 : error);
   if (result) return result;
   const gone = s ? known.get(folderKey(s)) : undefined;
   if (gone) { known.delete(folderKey(s)); lookWhere(); call("close", gone.open); }
@@ -838,6 +904,10 @@ const remove = (folder, at, flags) => {
 const move = (folder, at, toFolder, toAt, flags) => {
   let [from, to] = [placeOf(folder, at), placeOf(toFolder, toAt)];
   if (to?.closed && to.f.copy && to.name === "config" && !flags) to = copyOf(to.f);
+  if (from?.f.inTrees || to?.f.inTrees) {
+    if (from?.f !== to?.f) { if ([from, to].some((one) => one && noMoreThere(one.f))) return 1; }
+    else { const result = moveInTree(from.f, from.name, to.name, flags); if (result !== undefined) return result; }
+  }
   if (from?.closed || to?.closed || !from && !to) return;
   if (!from || !to) {
     // The rights of a folder stay behind when something leaves it. A file is opened here then, but another folder can't be
@@ -904,9 +974,12 @@ const changeMode = (folder, at, mode, flags) => {
   return does("chmod", path, mode & 0o7777) ? 0 : error;
 };
 
+// In a worktree that belongs to another session, there is nothing but files to be made.
+const noMoreThere = (f) => Boolean(f.inTrees) && isShut(f);
+
 const makeLink = (folder, at, toFolder, toAt, flags) => {
   const [from, to] = [placeOf(folder, at), placeOf(toFolder, toAt)];
-  if (from?.closed || to?.closed || !from && !to) return;
+  if (from?.closed || to?.closed || !from && !to || to && noMoreThere(to.f)) return;
   if (!from || !to) return 18;
   const [path, pathTo] = [from.dir + "/" + from.name, to.dir + "/" + to.name];
   const isIts = isOwn(from);
@@ -920,7 +993,7 @@ const makeLink = (folder, at, toFolder, toAt, flags) => {
 const makePointer = (textIsAt, folder, at) => {
   const found = allowed(folder, at);
   const text = found ? textAt(textIsAt) : null;
-  if (text === null) return;
+  if (text === null || noMoreThere(found.f)) return;
   if (isThere(found)) return 17;
   const path = found.dir + "/" + found.name;
   if (!does("symlink", text, path)) return error;
@@ -932,7 +1005,7 @@ const makeNode = (folder, at, whole) => {
   const kind = whole & 0o170000;
   const letter = kind === 0o010000 ? "p" : kind === 0 || kind === 0o100000 ? "f" : null;
   const found = letter ? allowed(folder, at) : null;
-  if (!found) return;
+  if (!found || noMoreThere(found.f)) return;
   const path = found.dir + "/" + found.name;
   if (isThere(found)) return 17;
   const mode = whole & 0o7777 & ~umaskOf();
@@ -963,7 +1036,7 @@ const nameSocket = (number, at, length) => {
     return 0;
   }
   const found = placeIn(0xffffff9cn, path);
-  if (!found || found.closed) return;
+  if (!found || found.closed || noMoreThere(found.f)) return;
   const { f, name, dir } = found;
   if (isThere(found)) return 98;
   const seen = readlink(dir) + "/" + name;
@@ -1018,7 +1091,8 @@ const socketAt = (address) => {
   if (whole.startsWith("\0")) return /^\0\/tmp\/\.X11-unix\/X\d+$/.test(whole) || hasName(whole) ? address : 1;
   const path = openFolder(asSeen(0xffffff9cn, whole.replace(/\0.*/s, "")));
   if (!path) return error;
-  if (!(hasRight ? placeOfOpen(opened.at(-1), true) : mayUse(readlink(path) ?? ""))) return 13;
+  const real = readlink(path) ?? "";
+  if (!databases?.test(real) && !(hasRight ? placeOfOpen(opened.at(-1), true) : mayUse(real))) return 13;
   return Buffer.from("\x01\0" + path + "\0", "latin1");
 };
 // Whether a socket of the session still has this name, and not one of another program by now.
@@ -1028,17 +1102,22 @@ const hasName = (name) => {
   return Array.from(ofSession.matchAll(new RegExp("^(\\d+) " + Buffer.from(name, "latin1").toString("hex") + "$", "mg")))
     .some(([, number]) => all.includes(" " + number + " " + name.replaceAll("\0", "@") + "\n"));
 };
-// Whether the command has all rights to what is at this path, or, without isChanged, may read it.
-const mayUse = (path, isChanged) => {
-  for (let cut; (cut = path.lastIndexOf("/")) >= 0; path = path.slice(0, cut)) {
+// Whether the command has all rights to what is at this path, or, without isChanged, may read it. With isQuiet, nobody asked.
+const mayUse = (whole, isChanged, isQuiet = false) => {
+  for (let [path, cut] = [whole, 0]; (cut = path.lastIndexOf("/")) >= 0; path = path.slice(0, cut)) {
     const [above, name, s] = [path.slice(0, cut), path.slice(cut + 1), stat(path)];
     const kind = s ? onList(s) : undefined;
     if (kind) return !isChanged || kind === "rw";
     const f = folderAt.get(above);
     if (!f) continue;
     if (f.never.has(name)) return false;
+    if (f.trees !== undefined) {
+      const at = whole.lastIndexOf("/");
+      const t = folderAt.get(whole.slice(0, at)) ?? adopt(whole.slice(0, at));
+      return Boolean(t && !t.never.has(whole.slice(at + 1)) && !noMoreThere(t));
+    }
     if (!f.own || isOwn({ f, name, dir: above })) return true;
-    tellTaken(f, name);
+    if (!isQuiet) tellTaken(f, name);
     return false;
   }
   return false;
@@ -1136,12 +1215,13 @@ let [isDone, isAlone] = [false, above < 0];
 for (;;) {
   if (waiting.length || poll.length > 40) poll = Buffer.concat([poll.subarray(0, 40), pollFor(waiting)]);
   // Nothing tells when the other program has taken a connection, or when a signal comes.
-  wait[1] = BigInt(Math.floor(Math.max(0, Math.min(500, ...waiting.map(({ again, until }) => Math.min(again ? 20 : 100, until === undefined ? 100 : until - performance.now())))) * 1e6));
+  wait[1] = BigInt(Math.floor(Math.max(0, Math.min(pending.size ? 50 : 500, ...waiting.map(({ again, until }) => Math.min(again ? 20 : 100, until === undefined ? 100 : until - performance.now())))) * 1e6));
   const count = call("ppoll", poll, 5 + waiting.length, wait, 0, 0);
   if (waiting.length) goOn();
+  if (count === 0 && pending.size) settleTrees();
   const [ended, asks, gone, isLeft, tells] = count > 0 ? [6, 14, 22, 30, 38].map((at) => poll.readInt16LE(at)) : [0, 0, 0, 0, 0];
   if (tells && !hasNew && somethingNew()) seeAll();
-  if (asks & 1) { answer(); for (const one of opened) call("close", one); opened = []; }
+  if (asks & 1) { answer(); closeOpened(); }
   else if (asks) poll.writeInt32LE(-1, 8);
   if (gone) {
     isAlone = true;
@@ -1157,10 +1237,12 @@ for (;;) {
     if (who !== command) continue;
     isDone = true;
     poll.writeInt32LE(-1, 0);
+    if (trees.length) finishTrees();
     call("prctl", 15, String(status[0] & 127 ? 128 + (status[0] & 127) : status[0] >> 8 & 255), 0, 0, 0);
     call("pidfd_send_signal", above, 12, 0, 0);
   }
   if (who === 0 || !isAlone) continue;
+  if (trees.length) finishTrees();
   for (const { aside } of pools) for (const path of aside.keys()) drop(path);
   for (const { path, above: folder, disk } of pools) if (folder && disk !== undefined) { empty(path); call("rmdir", folder); }
   call("exit", 0);

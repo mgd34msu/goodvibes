@@ -48,6 +48,7 @@ import {
   type DriverTurnResult,
   type DriverTurnUsage,
   type DriverUsageLimits,
+  type RequestTokens,
   type SignInRun,
   type StderrRingBuffer,
 } from '@goodvibes/driver-core';
@@ -94,11 +95,12 @@ import {
 import { ClaudeAttachmentBudget, claudePromptContent, type ClaudePrompt } from './prompt-content.ts';
 import { ReopenedTotal, replyCost, type ReplyCost } from './reopened-total.ts';
 import { claudeRequestHandlers, type ClaudeAsker } from './requests.ts';
+import { requestsOfResult, SeenRequests, type TokenCounts } from './seen-requests.ts';
 import { claudeServerSignIn } from './server-sign-in.ts';
 import { claudeSettingsVariables } from './claude-settings.ts';
 import { SteerMoves } from './steer-moves.ts';
 import { isClaudeTaskTool, noteTaskCall, storedClaudeTasks, type ClaudeTasks } from './task-list.ts';
-import { claudeToolLabel, claudeToolOutput } from './tool-display.ts';
+import { claudeMcpResult, claudeToolLabel, claudeToolOutput } from './tool-display.ts';
 
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 /** How long Claude has to end a stopped reply before its program is closed anyway. */
@@ -196,12 +198,6 @@ interface Steer extends ClaudePrompt {
   readonly size: DriverAttachedSize;
 }
 
-interface TokenCounts {
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens?: number | undefined;
-}
-
 /** A turn that is being stopped. It is over only once its program is gone. */
 interface Stopping {
   /** Why GoodVibes gives the reply up; without one the user stopped it. */
@@ -231,8 +227,10 @@ interface Turn extends TokenCounts {
   outputTruncated: boolean;
   sawStreamDelta: boolean;
   costUsd?: number | undefined;
-  /** How many of its results have a cost that is still to come. */
-  awaitedCosts: number;
+  /** The requests Claude Code has not said the cost of, or not yet. */
+  withoutCost: readonly RequestTokens[];
+  /** Its requests since the last result. */
+  readonly seen: SeenRequests;
   /** Its usage has been given to GoodVibes. */
   hasReported: boolean;
   /** `fast` or `standard`, as the last part of the reply says it ran. */
@@ -256,6 +254,8 @@ interface Turn extends TokenCounts {
   readonly toolCallStarts: Map<string, number>;
   /** Calls that change Claude's task list, until they have ended. */
   readonly taskCalls: Map<string, { readonly name: string; readonly input: unknown }>;
+  /** The names of the MCP tools that are still called. */
+  readonly mcpCalls: Map<string, string>;
   readonly moves: SteerMoves;
   /** What Claude Code has said besides the reply. */
   readonly notices: Set<string>;
@@ -510,7 +510,7 @@ export class ClaudeConversation implements DriverSession {
 
   // --- The program -----------------------------------------------------------------------------
 
-  private ensureRunning({ continuesCutOff = false, promptSuggestions = false }: DriverTurnCallbacks): Running {
+  private ensureRunning({ continuesCutOff = false, promptSuggestions = false, onStarting }: DriverTurnCallbacks): Running {
     if (this.running) return this.running;
     if (this.claudeSessionId === undefined) this.lastTotalCostUsd = 0;
     let settleReady!: (isReady: boolean) => void;
@@ -558,6 +558,7 @@ export class ClaudeConversation implements DriverSession {
       () => this.read(running),
       (err: unknown) => this.ended(running, err instanceof Error ? err : new Error(String(err)), true),
     );
+    isolated(() => { onStarting?.(running.ready); });
     return running;
   }
 
@@ -692,7 +693,7 @@ export class ClaudeConversation implements DriverSession {
       supportedDialogKinds: ['resume_return'],
       hooks: { Stop: [{ hooks: [onStop] }] },
       // Claude Code would ask before it reads what the user attached.
-      additionalDirectories: [session.cwd, ...extraRoots, ...(session.attachmentsDir ? [session.attachmentsDir] : [])],
+      additionalDirectories: [session.cwd, ...extraRoots, ...[session.attachmentsDir, session.workingCopiesDir].filter((dir) => dir !== undefined)],
     };
   }
 
@@ -762,6 +763,7 @@ export class ClaudeConversation implements DriverSession {
     const turn = this.turn;
     if (wasCurrent && !turn && !this.closed) isolated(() => { this.setup.session.onProgramGone?.(); });
     if (!turn || turn.running !== running) return;
+    this.countUnfinished(turn);
     if (turn.stopping) {
       await this.closeStopped(turn);
       return;
@@ -1193,7 +1195,7 @@ export class ClaudeConversation implements DriverSession {
         inputTokens: count(usage?.['input_tokens']) ?? 0,
         outputTokens: count(usage?.['output_tokens']) ?? 0,
         ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
-        ...(costUsd !== undefined ? { costUsd } : {}),
+        ...(costUsd !== undefined ? { costUsd } : { withoutCost: requestsOfResult(frame, undefined) }),
       });
     });
   }
@@ -1246,7 +1248,7 @@ export class ClaudeConversation implements DriverSession {
         const held = turn.heldFrames.splice(0);
         turn.lastAssistantError = undefined;
         if (held.length === 0) {
-          this.addCost(turn, cost);
+          this.addCost(turn, cost, requestsOfResult(frame, undefined));
           return;
         }
         // Claude had begun a reply of its own just before it got the message.
@@ -1398,19 +1400,26 @@ export class ClaudeConversation implements DriverSession {
     return replyCost(known === undefined || isLess ? undefined : total - known);
   }
 
-  /** Counts the cost of a result for the turn, once it is known: that can be after the reply has ended. */
-  private addCost(turn: Turn, cost: ReplyCost): void {
-    if (cost.isAwaited) {
-      turn.awaitedCosts += 1;
-      cost.whenKnown = () => {
-        turn.awaitedCosts -= 1;
-        this.addCost(turn, cost);
-        const { costUsd } = turn;
-        if (turn.hasReported && turn.awaitedCosts === 0 && costUsd !== undefined) isolated(() => { turn.callbacks.onLateCost?.(costUsd); });
-      };
+  /** Counts the cost of a result, which can become known after the reply has ended, or never. */
+  private addCost(turn: Turn, cost: ReplyCost, requests: readonly RequestTokens[]): void {
+    const add = (usd: number): void => { turn.costUsd = (turn.costUsd ?? 0) + usd; };
+    if (cost.usd !== undefined) {
+      add(cost.usd);
       return;
     }
-    if (cost.usd !== undefined) turn.costUsd = (turn.costUsd ?? 0) + cost.usd;
+    turn.withoutCost = [...turn.withoutCost, ...requests];
+    if (!cost.isAwaited) return;
+    cost.whenKnown = () => {
+      if (cost.usd === undefined) return;
+      add(cost.usd);
+      turn.withoutCost = turn.withoutCost.filter((request) => !requests.includes(request));
+      if (turn.hasReported) isolated(() => { turn.callbacks.onLateCost?.(this.costOf(turn)); });
+    };
+  }
+
+  private costOf({ costUsd, withoutCost, seen }: Turn): Pick<DriverTurnUsage, 'costUsd' | 'withoutCost'> {
+    const all = [...withoutCost, ...seen.all()];
+    return { ...(costUsd !== undefined ? { costUsd } : {}), ...(all.length > 0 ? { withoutCost: all } : {}) };
   }
 
   private tellRetry(turn: Turn, frame: Frame): void {
@@ -1503,6 +1512,7 @@ export class ClaudeConversation implements DriverSession {
   }
 
   private applyFrame(turn: Turn, frame: Frame): void {
+    if (turn.seen.note(frame)) this.report(turn);
     if (frame['type'] === 'user' || frame['type'] === 'assistant') this.noteReplyEnd(turn, frame);
     if (frame['type'] === 'stream_event') this.applyStreamEvent(turn, frame);
     else if (frame['type'] === 'user') this.applyToolResults(turn, frame);
@@ -1575,6 +1585,11 @@ export class ClaudeConversation implements DriverSession {
         }
         continue;
       }
+      const mcpTool = turn.mcpCalls.get(callId);
+      if (mcpTool !== undefined) {
+        turn.mcpCalls.delete(callId);
+        isolated(() => { turn.callbacks.onMcpCall?.(callId, { toolName: mcpTool, result: claudeMcpResult(block['content'], isError) }); });
+      }
       const detail = said?.slice(0, 200);
       const output = claudeToolOutput(structured, said, this.setup.session.cwd);
       isolated(() => {
@@ -1603,6 +1618,10 @@ export class ClaudeConversation implements DriverSession {
         if (name === 'TodoWrite' && isRoot) this.showTasks(turn, asPlainRecord(input)?.['todos']);
         continue;
       }
+      if (name.startsWith('mcp__')) {
+        turn.mcpCalls.set(callId, name);
+        isolated(() => { turn.callbacks.onMcpCall?.(callId, { toolName: name, arguments: input }); });
+      }
       const label = claudeToolLabel(name, input, this.setup.session.cwd);
       // The stream only names a call as it starts; what it was asked to do comes with this message.
       if (label || !turn.toolCallStarts.has(callId)) this.showCall(turn, callId, name, label);
@@ -1624,6 +1643,22 @@ export class ClaudeConversation implements DriverSession {
       outputTokens: (held?.outputTokens ?? 0) + turn.outputTokens,
       ...(cached !== undefined ? { cacheReadTokens: cached } : {}),
     };
+  }
+
+  /** Says what the turn has used so far, so that it is known however the turn ends. */
+  private report(turn: Turn): DriverTurnUsage {
+    const usage: DriverTurnUsage = { ...turn.seen.addedTo(this.usageOf(turn)), ...this.costOf(turn) };
+    isolated(() => { turn.callbacks.onUsage?.(usage); });
+    turn.hasReported = true;
+    return usage;
+  }
+
+  /** Counts what a program has used that ended without a result to say it. */
+  private countUnfinished(turn: Turn): void {
+    if (turn.seen.all().length === 0) return;
+    turn.heldUsage = turn.seen.addedTo(turn.heldUsage ?? { inputTokens: 0, outputTokens: 0 });
+    turn.withoutCost = [...turn.withoutCost, ...turn.seen.take()];
+    this.report(turn);
   }
 
   /** Keeps the turn open for the answer still to come, and what this result used. */
@@ -1682,7 +1717,7 @@ export class ClaudeConversation implements DriverSession {
     turn.inputTokens = count(usage?.['input_tokens']) ?? turn.inputTokens;
     turn.outputTokens = count(usage?.['output_tokens']) ?? turn.outputTokens;
     turn.cacheReadTokens = count(usage?.['cache_read_input_tokens']) ?? turn.cacheReadTokens;
-    this.addCost(turn, cost);
+    this.addCost(turn, cost, turn.seen.take(frame));
     // A steer that cuts the reply off ends Claude's turn, not this one.
     const isCutOff = frame['terminal_reason'] === 'aborted_streaming' || frame['terminal_reason'] === 'aborted_tools';
     if (!stopping && isCutOff && turn.pendingSteers.size > 0) {
@@ -1703,10 +1738,8 @@ export class ClaudeConversation implements DriverSession {
       this.holdResult(turn);
       return;
     }
-    const turnUsage: DriverTurnUsage = { ...this.usageOf(turn), ...(turn.costUsd !== undefined && turn.awaitedCosts === 0 ? { costUsd: turn.costUsd } : {}) };
     // A turn that ends in an error cost money too.
-    isolated(() => { turn.callbacks.onUsage?.(turnUsage); });
-    turn.hasReported = true;
+    const turnUsage = this.report(turn);
     if (!isFailed && !stopping) this.sayNormalSpeed(turn, frame, usage?.['speed']);
     if (stopping) {
       stopping.usage = turnUsage;
@@ -1729,6 +1762,7 @@ export class ClaudeConversation implements DriverSession {
 
   private settle(turn: Turn, result: DriverTurnResult | Error): void {
     if (this.turn !== turn) return;
+    this.countUnfinished(turn);
     this.turn = null;
     clearTimeout(turn.silence);
     clearTimeout(turn.beginTimer);
@@ -1819,7 +1853,8 @@ export class ClaudeConversation implements DriverSession {
         output: '',
         outputTruncated: false,
         sawStreamDelta: false,
-        awaitedCosts: 0,
+        withoutCost: [],
+        seen: new SeenRequests(),
         hasReported: false,
         inputTokens: 0,
         outputTokens: 0,
@@ -1835,6 +1870,7 @@ export class ClaudeConversation implements DriverSession {
         segmentHasText: false,
         toolCallStarts: new Map(),
         taskCalls: new Map(),
+        mcpCalls: new Map(),
         moves: new SteerMoves(
           (callId) => turn.running?.claude?.query.backgroundTasks(callId) ?? Promise.resolve(false),
           () => {

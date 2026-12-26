@@ -268,7 +268,7 @@ interface FileResult {
 const results: FileResult[] = [];
 let cursor = 0;
 /** Variables that hold a credential, by their name. No test gets those of whoever runs it; one that needs such a variable sets it itself. */
-const CREDENTIAL_NAME_RE = /(?:^|_)(?:KEYS?|TOKEN|SECRET|PASSWORD|PASSWD|PAT|CREDENTIALS)\d*(?:_|$)/;
+const CREDENTIAL_NAME_RE = /PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|CREDENTIAL|APIKEY|(?:^|_)(?:KEYS?|PAT)\d*(?:_|$)|_PWD$/;
 
 const startedAll = Date.now();
 

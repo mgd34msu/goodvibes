@@ -9,6 +9,7 @@
  * `packages/`, `modules/`, or `apps/`. Add new declarations alongside the real
  * code that reads or stores them.
  */
+import { createHash } from 'node:crypto';
 
 export type CredentialScopeClass = 'daemon-needed' | 'surface-local';
 
@@ -173,6 +174,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
 
   // Active namespaced prefixes
   { key: 'provider.connection.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys of the proxies and model servers the user added, sent to their address alone by daemon driver-native.' },
+  { key: 'decision.key:', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Keys of the decision model and its fallbacks, each sent by the daemon to the server it was given for alone.' },
   { key: 'cluster.worker.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon cluster worker node authentication tokens and credentials managed by mod-cluster.' },
   { key: 'push.apns.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon APNs signing keys and certificates for native iOS/macOS push notifications.' },
   { key: 'push.fcm.', match: 'prefix', scope: 'daemon-needed', blockInternalSecretRef: true, why: 'Daemon FCM service-account credentials for native Android push notifications.' },
@@ -213,6 +215,7 @@ const INTERNAL_SECRET_REF_BLOCKED_PREFIXES: readonly string[] = [
   'oidc.',
   'provider.pool.',
   'provider.connection.',
+  'decision.key:',
   'email.account.',
   'calendar.account.',
   'calendar.subscription.',
@@ -261,6 +264,17 @@ export function isBlockedInternalSecretRefKey(key: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * What the name of a key ends with that is for one server only: `<name>:<serverKeyPart(address)>`. Under another address
+ * it isn't found, so it isn't sent there, and it is found again when the address is changed back.
+ */
+export function serverKeyPart(address: string): string {
+  const { protocol, hostname, port } = new URL(address);
+  const part = `${hostname.replace(/[[\]]/g, '')}:${port || (protocol === 'https:' ? '443' : '80')}`;
+  // The name of a stored key has at most 128 characters, and not every one a server may have.
+  return /^[A-Za-z0-9._:-]{1,43}$/.test(part) ? part : createHash('sha256').update(part).digest('hex').slice(0, 43);
 }
 
 export function classifyCredentialScope(key: string): CredentialScopeDeclaration | undefined {

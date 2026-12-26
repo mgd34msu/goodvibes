@@ -4,7 +4,7 @@ import {
   type UsageAnswer, type UsageConversation, type UsageFigures, type UsageHistory, type UsageOwner,
   type UsageProgramState, type UsageProject, type UsageReadingProgress, type UsageRequest, type UsageRow, type UsageSpeed,
 } from '@goodvibes/contracts/usage';
-import { isUnknownMethod, USAGE_TIMEOUT_MS, type UsageClient, type UsageMachine } from './usage-machines.ts';
+import { isUnknownMethod, type UsageClient, type UsageMachine } from './usage-machines.ts';
 import { usageAmount, type UsageMeasure } from './usage-words.ts';
 
 export type { UsageClient, UsageMachine } from './usage-machines.ts';
@@ -80,7 +80,7 @@ export class UsageHistories {
       try {
         answer = await client.call('usage.history', {
           ...request, ...(known ? { known: known.mark } : {}), ...(wait === 0 ? { read: true } : {}),
-        }, { timeoutMs: USAGE_TIMEOUT_MS }) as UsageAnswer;
+        }) as UsageAnswer;
       } catch (err) {
         if (isOver()) return;
         const isTooOld = isUnknownMethod(err);

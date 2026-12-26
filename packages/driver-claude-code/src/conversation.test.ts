@@ -125,7 +125,12 @@ describe('a conversation with Claude Code', () => {
       },
     }, stop.signal);
     expect(isGone).toBe(true);
-    expect(first).toEqual({ content: 'one two', cancelled: true, usage: { inputTokens: 7, outputTokens: 2 } });
+    // Without a cost in Claude Code's own words, what it is for is told.
+    expect(first).toMatchObject({
+      content: 'one two',
+      cancelled: true,
+      usage: { inputTokens: 7, outputTokens: 2, withoutCost: [{ inputTokens: 7, outputTokens: 2 }] },
+    });
     expect(refusals).toMatchObject([{ behavior: 'deny', interrupt: true, toolUseID: 'tu' }]);
     expect(asked(starts[0]?.claude, 'interrupt')).toHaveLength(1);
 

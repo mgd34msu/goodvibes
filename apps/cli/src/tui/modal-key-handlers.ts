@@ -164,6 +164,10 @@ export function handleWorkspaceModalKey(
       leavePurchases(tui, actions, wm);
       return;
     }
+    if (wm.kind === 'pages' && !(ev.ctrl && ev.name === 'c')) {
+      wm.escape();
+      return;
+    }
     if (wm.kind === 'contract-change' && !(ev.ctrl && ev.name === 'c')) {
       leaveContractChange(tui, actions, wm);
       return;
@@ -296,6 +300,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'purchases':
       handlePurchaseKey(tui, actions, wm, ev, nav);
+      return;
+    case 'pages':
+      wm.press(ev, nav);
       return;
     case 'contract-change':
       handleContractChangeKey(tui, actions, wm, ev, nav);

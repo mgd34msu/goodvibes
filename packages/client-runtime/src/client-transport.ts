@@ -28,21 +28,22 @@ import {
   type ClientRoute,
 } from './routes.ts';
 import {
-  applyCompactParam,
   buildRelativeSsePath,
   computeReconnectDelayMs,
   decodeIncomingWirePayload,
   detachRelayTunnel,
   endOldStream,
+  eventSeqIn,
   reassembleIncomingWsMessage,
   resetChunkState,
   stopHeartbeat,
+  withWireParams,
   type ClientTransportContext,
 } from './ws-framing.ts';
 
 function buildWsUrl(ctx: ClientTransportContext): string {
   // Never embed bearer tokens in URL query strings (prevents leakage into logs/history/diagnostics)
-  return applyCompactParam(ctx.options.compact, ctx.resolveCurrentWsUrl());
+  return withWireParams(ctx.options, ctx.resolveCurrentWsUrl());
 }
 
 export function resolvePendingPongWaiters(ctx: ClientTransportContext, alive: boolean): void {
@@ -106,7 +107,8 @@ export function startHeartbeat(ctx: ClientTransportContext, ws: WebSocket): void
   stopHeartbeat(ctx);
   const interval = ctx.options.heartbeatIntervalMs ?? 25_000;
   if (interval <= 0) return;
-  ctx.lastPongAt = Date.now();
+  ctx.lastHeardAt = Date.now();
+  let leaving = 0;
   ctx.heartbeatTimer = setInterval(() => {
     if (ctx.ws !== ws) {
       stopHeartbeat(ctx);
@@ -148,7 +150,10 @@ export function startHeartbeat(ctx: ClientTransportContext, ws: WebSocket): void
       }
       return;
     }
-    if (Date.now() - ctx.lastPongAt > interval * 2.5) {
+    // On a slow line the question waits behind a large message that is still leaving
+    if (ws.bufferedAmount < leaving) ctx.lastHeardAt = Date.now();
+    leaving = ws.bufferedAmount;
+    if (Date.now() - ctx.lastHeardAt > interval * 2.5) {
       try { ws.close(); } catch { /* ignore */ }
       return;
     }
@@ -385,7 +390,7 @@ export async function dialWsRoute(
   const routeToken = ctx.getTokenForRoute(route);
   let protocols: string[] | undefined;
   if (hasBrowserWindow() && routeToken) {
-    const preAuthTimeoutMs = ctx.options.rpcTimeoutMs ?? 15_000;
+    const preAuthTimeoutMs = ctx.options.preAuthTimeoutMs ?? 15_000;
     const preAuthSignal = preAuthTimeoutMs > 0
       ? AbortSignal.any([signal, AbortSignal.timeout(preAuthTimeoutMs)])
       : signal;
@@ -395,7 +400,7 @@ export async function dialWsRoute(
     throw new Error('WebSocket dial aborted');
   }
   const WsCtor = resolveWebSocketCtor(ctx.options.webSocketImpl);
-  const targetUrl = applyCompactParam(ctx.options.compact, route.url);
+  const targetUrl = withWireParams(ctx.options, route.url);
   return new Promise<WebSocket>((resolve, reject) => {
     let settled = false;
     let ws: WebSocket;
@@ -501,6 +506,7 @@ export function adoptConnectedWebSocket(
   ctx.ws = ws;
   ws.addEventListener('message', (ev) => {
     if (ctx.ws !== ws) return;
+    ctx.lastHeardAt = Date.now();
     const raw = typeof ev.data === 'string' ? ev.data : '';
     if (!raw) return;
     const assembled = reassembleIncomingWsMessage(ctx.chunkState, raw);
@@ -509,7 +515,8 @@ export function adoptConnectedWebSocket(
       const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
       ctx.handleFrame(decoded.payload as WsServerFrame, decoded.effectiveBytes);
     } catch {
-      // Ignore malformed, decompression-bomb, or excessively nested server frame
+      // A malformed, decompression-bomb, or excessively nested server frame
+      ctx.skipEvent(eventSeqIn(assembled.frame));
     }
   });
   ws.addEventListener('close', () => {
@@ -963,7 +970,7 @@ export function openSocket(ctx: ClientTransportContext, singleAttempt = false): 
     };
     const prevRaceAbort = ctx.activeRaceAbort;
     ctx.activeRaceAbort = abortPreAuth;
-    const preAuthTimeoutMs = ctx.options.rpcTimeoutMs ?? 15_000;
+    const preAuthTimeoutMs = ctx.options.preAuthTimeoutMs ?? 15_000;
     const preAuthSignal = preAuthTimeoutMs > 0
       ? AbortSignal.any([preAuthAbort.signal, AbortSignal.timeout(preAuthTimeoutMs)])
       : preAuthAbort.signal;
@@ -1139,6 +1146,7 @@ function attachSocket(
 
   ws.addEventListener('message', (ev) => {
     if (ctx.ws !== ws) return;
+    ctx.lastHeardAt = Date.now();
     const raw = typeof ev.data === 'string' ? ev.data : '';
     if (!raw) return;
     const assembled = reassembleIncomingWsMessage(ctx.chunkState, raw);
@@ -1147,7 +1155,8 @@ function attachSocket(
       const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
       ctx.handleFrame(decoded.payload as WsServerFrame, decoded.effectiveBytes);
     } catch {
-      // Ignore malformed, decompression-bomb, or excessively nested server frame so WS message listener never throws uncaught
+      // A malformed, decompression-bomb, or excessively nested server frame. The listener never throws.
+      ctx.skipEvent(eventSeqIn(assembled.frame));
     }
   });
 

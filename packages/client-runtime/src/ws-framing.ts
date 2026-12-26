@@ -8,7 +8,9 @@ import type {
 
 const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
 const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
-const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
+/** What the service sends in one message or event at most, see the constant of this name in the contracts. */
+export const WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS = 500 * 1024 * 1024;
+const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
 
 function parseWsChunkFrame(value: unknown): WsChunkFrame | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -69,13 +71,17 @@ export interface GoodVibesClientOptions {
   readonly domains?: readonly EventDomain[] | undefined;
   readonly reconnect?: boolean | undefined;
   readonly maxReconnectDelayMs?: number | undefined;
-  readonly rpcTimeoutMs?: number | undefined;
+  /** How long a browser waits for the ticket for its socket, which is then tried without one. 0 for no limit. */
+  readonly preAuthTimeoutMs?: number | undefined;
   /**
    * How many characters of a session to load at once, newest messages first; `loadOlderMessages` loads the ones before.
    * Unset, and on the daemon's own computer, a session comes whole.
    */
   readonly sessionPartChars?: number | undefined;
-  /** Whether the files in messages are shown. Large ones that come without their contents are then loaded. */
+  /**
+   * Whether the files in messages are shown. With `true` or `false` messages come without the contents of large ones, and
+   * with `true` those are then loaded. Unset, messages come whole.
+   */
   readonly showsFiles?: boolean | undefined;
   readonly heartbeatIntervalMs?: number | undefined;
   readonly stateFlushMode?: ClientStateFlushMode | undefined;
@@ -164,7 +170,7 @@ export function reassembleIncomingWsMessage(
   chunkState: PendingChunkStream,
   raw: string,
 ): { readonly frame: unknown; readonly byteLength: number } | undefined {
-  if (raw.length > WEBSOCKET_MAX_MESSAGE_CHARS) return undefined;
+  if (raw.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS) return undefined;
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(raw);
@@ -183,12 +189,12 @@ export function reassembleIncomingWsMessage(
     return undefined;
   }
   const { id, index, final, data } = chunk;
-  const maxChunkParts = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS) + 16;
+  const maxChunkParts = WEBSOCKET_MAX_CHUNKS + 16;
   if (
     data.length > WEBSOCKET_CHUNK_CHARS
     || index !== chunkState.parts.length
     || (chunkState.id !== undefined && id !== chunkState.id)
-    || chunkState.chars + data.length > WEBSOCKET_MAX_MESSAGE_CHARS
+    || chunkState.chars + data.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS
     || (!final && data.length === 0)
     || chunkState.parts.length >= maxChunkParts
   ) {
@@ -206,6 +212,12 @@ export function reassembleIncomingWsMessage(
   } catch {
     return undefined;
   }
+}
+
+/** The number of the event in a frame of the service; 0 when it is none, or has none. */
+export function eventSeqIn(frame: unknown): number {
+  const { kind, envelope } = frame as { readonly kind?: unknown; readonly envelope?: { readonly seq?: unknown } | null };
+  return kind === 'event' && typeof envelope?.seq === 'number' ? envelope.seq : 0;
 }
 
 export function decodeIncomingWirePayload<T>(
@@ -226,22 +238,27 @@ export function decodeIncomingWirePayload<T>(
   return { payload: rawPayload, effectiveBytes: rawByteLength };
 }
 
-export function applyCompactParam(compact: boolean | undefined, rawUrl: string): string {
-  if (!compact) return rawUrl;
-  try {
-    const parsed = new URL(rawUrl);
-    if (!parsed.searchParams.has('compact')) {
-      parsed.searchParams.set('compact', '1');
+/** The address of a socket, which tells the service what this client can do. */
+export function withWireParams(
+  { compact, showsFiles }: Pick<GoodVibesClientOptions, 'compact' | 'showsFiles'>,
+  rawUrl: string,
+): string {
+  const wanted = { ...(compact ? { compact: '1' } : {}), ...(showsFiles !== undefined ? { files: 'later' } : {}) };
+  let url = rawUrl;
+  for (const [name, value] of Object.entries(wanted)) {
+    if (URL.canParse(url)) {
+      const parsed = new URL(url);
+      if (!parsed.searchParams.has(name)) parsed.searchParams.set(name, value);
+      url = parsed.toString();
+    } else if (!new RegExp(`(?:^|[?&])${name}=`).test(url)) {
+      url = `${url}${url.includes('?') ? '&' : '?'}${name}=${value}`;
     }
-    return parsed.toString();
-  } catch {
-    if (/(?:^|[?&])compact=/.test(rawUrl)) return rawUrl;
-    return `${rawUrl}${rawUrl.includes('?') ? '&' : '?'}compact=1`;
   }
+  return url;
 }
 
 export function buildRelativeSsePath(
-  options: Pick<GoodVibesClientOptions, 'sessionId' | 'domains' | 'compact'>,
+  options: Pick<GoodVibesClientOptions, 'sessionId' | 'domains' | 'compact' | 'showsFiles'>,
   cursor: number,
 ): string {
   const params = new URLSearchParams();
@@ -255,7 +272,8 @@ export function buildRelativeSsePath(
   if (options.compact) {
     params.set('compact', '1');
   }
-  params.set('files', 'later');
+  // Clients up to 4.4.0 don't have this one, and can't take a long event
+  params.set('files', options.showsFiles === undefined ? 'whole' : 'later');
   return `/api/events?${params.toString()}`;
 }
 
@@ -293,7 +311,8 @@ export interface ClientTransportContext {
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
   relayCheckTimer: ReturnType<typeof setTimeout> | null;
-  lastPongAt: number;
+  /** When something came over the socket, a piece of a large message too. */
+  lastHeardAt: number;
   snapshotResyncInFlight: boolean;
   openResolve: (() => void) | null;
   openReject: ((err: Error) => void) | null;
@@ -318,6 +337,8 @@ export interface ClientTransportContext {
   handleFrame(frame: WsServerFrame, rawByteLength?: number): void;
   sendFrame(frame: WsClientFrame): void;
   triggerSnapshotResync(): void;
+  /** Goes on behind an event that can't be taken in, and has what is shown loaded anew. 0 for one without a number. */
+  skipEvent(seq: number): void;
   scheduleMultiRouteReconnect(): void;
   /** Looks for a socket to take over from an event stream, until that ends. */
   seekSocket(stream: AbortSignal): void;

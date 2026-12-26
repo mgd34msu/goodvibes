@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, ShieldAlert, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  deletedKeyNote,
   DRIVER_IDS,
   KEEPS_CONVERSATIONS,
   PERMISSION_MODES,
@@ -14,17 +15,18 @@ import { keyHoldLine } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
-import { getDesktopInfo, openExternalUrl, type DesktopInfo } from '../lib/desktop-actions.ts';
+import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
-import { validateOAuthAuthorizationUrl } from '../lib/oauth-url.ts';
 import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';
 import { onPluginChanged } from '../lib/plugin-slash-commands.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeGetLocalStorage, safeSetLocalStorage } from '../lib/safe-browser.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { emptied } from '../lib/typed-text.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
+import { useSubscriptionSignIn } from '../lib/use-subscription-sign-in.ts';
 import {
   getStoredWakePhrase,
   isWakeEnabledInStorage,
@@ -32,6 +34,7 @@ import {
 } from '../lib/voice/wake-settings.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
 import { Connections } from './Connections.tsx';
+import { DecisionModel, useDecisionModel } from './DecisionModel.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
@@ -41,7 +44,6 @@ import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import {
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
-  type DecisionFallbackEntry,
   type DriverUsageEntry,
   type ModuleEntry,
   type NeverRunEntry,
@@ -130,8 +132,10 @@ export function SettingsModal(props: {
   // Inline provider API key form
   const [editingKeyEnv, setEditingKeyEnv] = useState<string | null>(null);
   const [editingKeyValue, setEditingKeyValue] = useState('');
+  const typedKey = useRef({ name: editingKeyEnv, value: editingKeyValue });
+  typedKey.current = { name: editingKeyEnv, value: editingKeyValue };
 
-  // Permissions rule + never-run + Jev System One + ordered fallbacks forms
+  // Permissions rule + never-run forms
   const [ruleTool, setRuleTool] = useState('exec');
   const [ruleAction, setRuleAction] = useState<'allow' | 'deny'>('allow');
   const [ruleScope, setRuleScope] = useState<'always' | 'workspace' | 'session'>('workspace');
@@ -139,33 +143,30 @@ export function SettingsModal(props: {
   const [rulePathPrefix, setRulePathPrefix] = useState('');
   const [neverRunInput, setNeverRunInput] = useState('');
   const [neverRunLabel, setNeverRunLabel] = useState('');
-  // `undefined` until loaded (or, for the two fields, typed into): saving writes only what is known.
-  const [jevEndpoint, setJevEndpoint] = useState<string | undefined>(undefined);
-  const [jevModel, setJevModel] = useState<string | undefined>(undefined);
-  const [jevApiKey, setJevApiKey] = useState('');
-  const [jevFallbacks, setJevFallbacks] = useState<DecisionFallbackEntry[] | undefined>(undefined);
-  const [jevFallbacksFailed, setJevFallbacksFailed] = useState(false);
-  const [fbBaseUrl, setFbBaseUrl] = useState('');
-  const [fbModel, setFbModel] = useState('');
 
   // Voice & Remote Pairing state
-  const [maxToolRoundsInput, setMaxToolRoundsInput] = useState('200');
+  const [storedToolRounds, setStoredToolRounds] = useState('200');
+  /** What stands in a field and isn't saved yet: what is stored doesn't go over it. */
+  const [typedToolRounds, setTypedToolRounds] = useState<string>();
+  const maxToolRoundsInput = typedToolRounds ?? storedToolRounds;
   const [savingMaxToolRounds, setSavingMaxToolRounds] = useState(false);
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [voicePrefProvider, setVoicePrefProvider] = useState('');
-  const [voicePrefName, setVoicePrefName] = useState('');
+  const [storedVoiceName, setStoredVoiceName] = useState('');
+  const [typedVoiceName, setTypedVoiceName] = useState<string>();
+  const voicePrefName = typedVoiceName ?? storedVoiceName;
+  /** Counts the choices of a voice and a language: what was read before one of them doesn't go over it. */
+  const voiceChoices = useRef(0);
   const [voiceLanguage, setVoiceLanguage] = useState('');
   const [savingVoice, setSavingVoice] = useState(false);
   const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(isWakeEnabledInStorage);
   const [wakeWordPhrase, setWakeWordPhrase] = useState<string>(getStoredWakePhrase);
   const [showMemProvenance, setShowMemProvenance] = useState<boolean>(() => safeGetLocalStorage('gv_show_memory_provenance') === '1');
-  const [copilotFlow, setCopilotFlow] = useState<{ deviceCode: string; userCode: string; verificationUri: string } | null>(null);
-  const [codexSubFlow, setCodexSubFlow] = useState<{ flowId: string; authorizationUrl: string; localCallbackListening?: boolean | undefined } | null>(null);
-  const [codexSubCode, setCodexSubCode] = useState('');
   const [pairingBaseOrigin, setPairingBaseOrigin] = useState<string>(() => getDefaultPairingOrigin(client));
   const [pairCode, setPairCode] = useState('');
   const [pairQrSvg, setPairQrSvg] = useState('');
   const [pairUrl, setPairUrl] = useState('');
+  const pairingAsked = useRef(0);
   const usageReqGenRef = useRef(0);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
@@ -193,7 +194,6 @@ export function SettingsModal(props: {
   const mountedRef = useRef(true);
   const openRef = useRef(open);
   openRef.current = open;
-  const activeCodexFlowRef = useRef<{ readonly flowId: string; readonly client: GoodVibesClient } | null>(null);
   const [confirmSecurityAction, setConfirmSecurityAction] = useState<{
     readonly title: string;
     readonly message: string;
@@ -208,18 +208,25 @@ export function SettingsModal(props: {
   const isCurrentHost = (reqClient: GoodVibesClient | null, reqHostGen: number): boolean =>
     mountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen;
 
-  const cancelCodexSubFlow = (notifyUser = false): void => {
-    const active = activeCodexFlowRef.current;
-    activeCodexFlowRef.current = null;
-    if (active) {
-      void active.client.call('auth.subscription.cancel', { flowId: active.flowId }).catch(() => {});
-    }
-    if (mountedRef.current) {
-      setCodexSubFlow(null);
-      setCodexSubCode('');
-      if (notifyUser && active) {
-        onNotify('Cancelled OpenAI sign-in flow and closed localhost callback listener.', 'info');
-      }
+  const refreshProviders = async (): Promise<void> => {
+    if (!client) return;
+    const reqHostGen = hostGenRef.current;
+    const { providers: refreshed } = await client.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
+    if (isCurrentHost(client, reqHostGen)) setProviders(refreshed);
+  };
+  const signInInput = { client, onNotify, onError: notifyRpcErr, onSignedIn: () => void refreshProviders().catch(notifyRpcErr) };
+  const chatGptSignIn = useSubscriptionSignIn({ ...signInInput, provider: 'openai-codex', name: 'ChatGPT' });
+  const copilotSignIn = useSubscriptionSignIn({ ...signInInput, provider: 'github-copilot', name: 'GitHub Copilot' });
+  const signOutOf = async (provider: 'openai-codex' | 'github-copilot', name: string): Promise<void> => {
+    if (!client) return;
+    const reqHostGen = hostGenRef.current;
+    try {
+      const { inEnvironment } = await callWithStepUp<{ inEnvironment?: string }>('auth.subscription.logout', { provider });
+      if (!isCurrentHost(client, reqHostGen)) return;
+      onNotify((inEnvironment && deletedKeyNote(inEnvironment, { deleted: false, inEnvironment: true })) || `Signed out of ${name}.`, 'info');
+      await refreshProviders();
+    } catch (err) {
+      if (isCurrentHost(client, reqHostGen)) notifyRpcErr(err);
     }
   };
 
@@ -231,6 +238,14 @@ export function SettingsModal(props: {
     onError: notifyRpcErr,
     onChanged: (driverId) => void refreshUsageOf(driverId),
   });
+  const decisionModel = useDecisionModel({
+    client,
+    isShown: open && section === 'permissions',
+    isConnected: state.connection === 'connected',
+    callWithStepUp,
+    onNotify,
+    onError: notifyRpcErr,
+  });
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
@@ -239,7 +254,6 @@ export function SettingsModal(props: {
       setHostEpoch(hostGenRef.current);
       usageReqGenRef.current += 1;
       stopActiveAudio();
-      cancelCodexSubFlow(false);
       setConfirmSecurityAction(null);
       setModules([]);
       setProviders([]);
@@ -251,22 +265,14 @@ export function SettingsModal(props: {
       setConfirmYoloMode(false);
       setEditingKeyEnv(null);
       setEditingKeyValue('');
-      setJevEndpoint(undefined);
-      setJevModel(undefined);
-      setJevApiKey('');
-      setJevFallbacks(undefined);
-      setJevFallbacksFailed(false);
-      setFbBaseUrl('');
-      setFbModel('');
-      setMaxToolRoundsInput('200');
+      setStoredToolRounds('200');
+      setTypedToolRounds(undefined);
       setSavingMaxToolRounds(false);
       setVoiceProviders([]);
       setVoicePrefProvider('');
-      setVoicePrefName('');
+      setStoredVoiceName('');
+      setTypedVoiceName(undefined);
       setSavingVoice(false);
-      setCopilotFlow(null);
-      setCodexSubFlow(null);
-      setCodexSubCode('');
       setPairingBaseOrigin(getDefaultPairingOrigin(client));
       setPairCode('');
       setPairQrSvg('');
@@ -282,20 +288,19 @@ export function SettingsModal(props: {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      cancelCodexSubFlow(false);
       stopActiveAudio();
     };
   }, []);
 
   useEffect(() => {
     if (!open) {
-      cancelCodexSubFlow(false);
+      chatGptSignIn.drop();
+      copilotSignIn.drop();
       stopActiveAudio();
       setConfirmYoloMode(false);
       setConfirmSecurityAction(null);
       setEditingKeyEnv(null);
       setEditingKeyValue('');
-      setJevApiKey('');
     }
     return () => {
       stopActiveAudio();
@@ -306,9 +311,6 @@ export function SettingsModal(props: {
     if (section !== 'providers') {
       setEditingKeyEnv(null);
       setEditingKeyValue('');
-    }
-    if (section !== 'permissions') {
-      setJevApiKey('');
     }
   }, [section]);
 
@@ -390,25 +392,6 @@ export function SettingsModal(props: {
           }
         });
     }
-    void client.call<{ value: unknown }>('settings.get', { key: 'decision.baseUrl' }).then((r) => {
-      if (!cancelled) setJevEndpoint(typeof r.value === 'string' ? r.value : '');
-    }).catch(() => {});
-    void client.call<{ value: unknown }>('settings.get', { key: 'decision.model' }).then((r) => {
-      if (!cancelled) setJevModel(typeof r.value === 'string' ? r.value : '');
-    }).catch(() => {});
-    void client.call<{ value: unknown }>('settings.get', { key: 'decision.fallbacks' }).then((r) => {
-      if (cancelled) return;
-      setJevFallbacksFailed(false);
-      if (Array.isArray(r.value)) {
-        setJevFallbacks(
-          r.value.filter((x): x is DecisionFallbackEntry => Boolean(x && typeof x === 'object' && typeof (x as Record<string, unknown>)['baseUrl'] === 'string')),
-        );
-      } else {
-        setJevFallbacks([]);
-      }
-    }).catch(() => {
-      if (!cancelled) setJevFallbacksFailed(true);
-    });
     void client.call<{ providers: Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }> }>('voice.providers', {})
       .then((r) => {
         if (!cancelled) setVoiceProviders(r.providers ?? []);
@@ -416,14 +399,15 @@ export function SettingsModal(props: {
       .catch(() => {
         if (!cancelled) setVoiceProviders([]);
       });
+    const choices = voiceChoices.current;
     void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).then((r) => {
-      if (!cancelled) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
+      if (!cancelled && voiceChoices.current === choices) setVoicePrefProvider(typeof r.value === 'string' ? r.value : '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => {
-      if (!cancelled) setVoicePrefName(typeof r.value === 'string' ? r.value : '');
+      if (!cancelled) setStoredVoiceName(typeof r.value === 'string' ? r.value : '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).then((r) => {
-      if (!cancelled) setVoiceLanguage(speechLanguage(r.value) ?? '');
+      if (!cancelled && voiceChoices.current === choices) setVoiceLanguage(speechLanguage(r.value) ?? '');
     }).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'agent.maxToolRounds' }).then((r) => {
       if (cancelled) return;
@@ -431,7 +415,7 @@ export function SettingsModal(props: {
       const parsed = typeof raw === 'number'
         ? raw
         : (typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN);
-      setMaxToolRoundsInput(Number.isInteger(parsed) && parsed >= 0 && parsed <= 1000 ? String(parsed) : '200');
+      setStoredToolRounds(Number.isInteger(parsed) && parsed >= 0 && parsed <= 1000 ? String(parsed) : '200');
     }).catch(() => {});
     void refreshUsage();
     return () => {
@@ -697,12 +681,12 @@ export function SettingsModal(props: {
                       style={{ width: 120 }}
                       value={maxToolRoundsInput}
                       disabled={!client || state.connection !== 'connected' || savingMaxToolRounds}
-                      onChange={(e) => setMaxToolRoundsInput(e.target.value)}
+                      onChange={(e) => setTypedToolRounds(e.target.value)}
                     />
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
-                      disabled={!client || state.connection !== 'connected' || savingMaxToolRounds}
+                      disabled={!client || state.connection !== 'connected' || savingMaxToolRounds || typedToolRounds === undefined}
                       onClick={async () => {
                         const reqClient = client;
                         if (!reqClient || state.connection !== 'connected' || savingMaxToolRounds) return;
@@ -717,7 +701,8 @@ export function SettingsModal(props: {
                         try {
                           await callWithStepUp('settings.set', { key: 'agent.maxToolRounds', value: parsed });
                           if (isCurrentHost(reqClient, reqHostGen)) {
-                            setMaxToolRoundsInput(String(parsed));
+                            setStoredToolRounds(String(parsed));
+                            setTypedToolRounds((now) => (now === typedToolRounds ? undefined : now));
                             onNotify(
                               parsed === 0
                                 ? 'Saved Max Tool Rounds: unlimited (0)'
@@ -791,92 +776,11 @@ export function SettingsModal(props: {
                 </div>
                 <SubscriptionCard
                   title="ChatGPT subscription for GoodVibes' own agent"
-                  description="Apart from the sign-in of the program Codex. Returns to localhost:1455, or paste the address or code."
-                  signedIn={providers.some((p) => p.id === 'openai-codex' && p.configured)}
-                  signInLabel="Sign In with OpenAI"
-                  onSignOut={async () => {
-                    const reqClient = client;
-                    if (!reqClient) return;
-                    const reqHostGen = hostGenRef.current;
-                    try {
-                      await callWithStepUp('auth.subscription.logout', { provider: 'openai-codex' });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setProviders(refreshed.providers);
-                      onNotify('Signed out of OpenAI Codex subscription.', 'info');
-                    } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                  }}
-                  onSignIn={async () => {
-                    const reqClient = client;
-                    if (!reqClient) return;
-                    const reqHostGen = hostGenRef.current;
-                    // Cancel any prior pending OpenAI OAuth PKCE listener before starting a new flow
-                    cancelCodexSubFlow(false);
-                    try {
-                      const flow = await reqClient.call<{ flowId: string; authorizationUrl?: string; localCallbackListening?: boolean }>('auth.subscription.start', { provider: 'openai-codex' });
-                      if (!isCurrentHost(reqClient, reqHostGen) || !openRef.current) {
-                        if (flow?.flowId) {
-                          void reqClient.call('auth.subscription.cancel', { flowId: flow.flowId }).catch(() => {});
-                        }
-                        return;
-                      }
-                      if (flow.authorizationUrl) {
-                        const safeAuthUrl = validateOAuthAuthorizationUrl(flow.authorizationUrl);
-                        if (!safeAuthUrl) {
-                          void reqClient.call('auth.subscription.cancel', { flowId: flow.flowId }).catch(() => {});
-                          onNotify('Refused unsafe OAuth authorization URL (must be https:// or loopback http://).', 'error');
-                          return;
-                        }
-                        activeCodexFlowRef.current = { flowId: flow.flowId, client: reqClient };
-                        setCodexSubFlow({ flowId: flow.flowId, authorizationUrl: safeAuthUrl, localCallbackListening: flow.localCallbackListening });
-                        setCodexSubCode('');
-                        const opened = await openExternalUrl(safeAuthUrl);
-                        if (!isCurrentHost(reqClient, reqHostGen) || !openRef.current) return;
-                        onNotify(
-                          opened
-                            ? 'Opened OpenAI sign-in in your browser. Complete sign-in or paste the callback URL below.'
-                            : 'Could not launch browser automatically. Use the OpenAI sign-in link below or paste the callback URL.',
-                          'info',
-                        );
-                      }
-                    } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                  }}
-                  flow={codexSubFlow ? {
-                    authorizationUrl: codexSubFlow.authorizationUrl,
-                    linkLabel: 'Open OpenAI Sign-In Link',
-                    note: codexSubFlow.localCallbackListening ? ' · Listening on localhost:1455/auth/callback' : '',
-                    placeholder: 'Paste callback URL or authorization code (if not auto-completed)...',
-                  } : null}
-                  onOpenLink={(url) => void openExternalUrl(url)}
-                  code={codexSubCode}
-                  onCodeChange={setCodexSubCode}
-                  onComplete={async () => {
-                    const reqClient = client;
-                    if (!reqClient || !codexSubFlow) return;
-                    const reqHostGen = hostGenRef.current;
-                    try {
-                      if (codexSubCode.trim()) {
-                        await reqClient.call('auth.subscription.complete', { flowId: codexSubFlow.flowId, codeOrUrl: codexSubCode.trim() });
-                      } else {
-                        const st = await reqClient.call<{ status: string; message?: string }>('auth.subscription.status', { flowId: codexSubFlow.flowId });
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        if (st.status !== 'authorized') {
-                          onNotify(`Sign-in status: ${st.status}${st.message ? ` (${st.message})` : ''}`, 'info');
-                          return;
-                        }
-                      }
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      activeCodexFlowRef.current = null;
-                      setCodexSubFlow(null);
-                      setCodexSubCode('');
-                      const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
-                      if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setProviders(refreshed.providers);
-                      onNotify('OpenAI ChatGPT / Codex subscription connected!', 'success');
-                    } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                  }}
-                  onCancel={() => cancelCodexSubFlow(true)}
+                  description="Apart from the sign-in of the program Codex."
+                  isSignedIn={providers.some((p) => p.id === 'openai-codex' && p.configured)}
+                  provider="OpenAI"
+                  signIn={chatGptSignIn}
+                  onSignOut={() => void signOutOf('openai-codex', 'ChatGPT')}
                 />
                 {client && (
                   <>
@@ -886,73 +790,16 @@ export function SettingsModal(props: {
                     <ProgramAccounts client={client} live={state.programAccounts} project={activeProject} onNotify={onNotify} />
                   </>
                 )}
-                <div className="gv-card">
-                  <div className="gv-row-between">
-                    <strong>GitHub Copilot OAuth Sign-In</strong>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-accent"
-                      onClick={async () => {
-                        const reqClient = client;
-                        if (!reqClient) return;
-                        const reqHostGen = hostGenRef.current;
-                        try {
-                          const flow = await reqClient.call<{ deviceCode: string; userCode: string; verificationUri: string }>('auth.deviceFlow.start', { provider: 'github-copilot' });
-                          if (!isCurrentHost(reqClient, reqHostGen)) return;
-                          setCopilotFlow(flow);
-                          onNotify(`Enter code ${flow.userCode} at ${flow.verificationUri}`, 'info');
-                        } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                      }}
-                    >
-                      Start Device Sign-In
-                    </button>
-                  </div>
-                  {copilotFlow && (
-                    <div className="gv-row-between" style={{ fontSize: 12 }}>
-                      <span>
-                        Open <code>{copilotFlow.verificationUri}</code> and enter code <strong>{copilotFlow.userCode}</strong>
-                      </span>
-                      <button
-                        type="button"
-                        className="gv-btn"
-                        onClick={async () => {
-                          const reqClient = client;
-                          if (!reqClient) return;
-                          const reqHostGen = hostGenRef.current;
-                          try {
-                            const poll = await reqClient.call<{ status: string; error?: string }>('auth.deviceFlow.poll', {
-                              provider: 'github-copilot',
-                              deviceCode: copilotFlow.deviceCode,
-                            });
-                            if (!isCurrentHost(reqClient, reqHostGen)) return;
-                            if (poll.status === 'authorized') {
-                              setCopilotFlow(null);
-                              const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
-                              if (!isCurrentHost(reqClient, reqHostGen)) return;
-                              setProviders(refreshed.providers);
-                              onNotify('GitHub Copilot authenticated and saved securely!', 'success');
-                            } else {
-                              onNotify(`Device flow status: ${poll.status}${poll.error ? ` (${poll.error})` : ''}`, 'info');
-                            }
-                          } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                        }}
-                      >
-                        Verify Sign-In
-                      </button>
-                    </div>
-                  )}
-                </div>
+                <SubscriptionCard
+                  title="GitHub Copilot"
+                  description="Uses the models of your Copilot subscription."
+                  isSignedIn={providers.some((p) => p.id === 'github-copilot' && p.configured)}
+                  provider="GitHub"
+                  signIn={copilotSignIn}
+                  onSignOut={() => void signOutOf('github-copilot', 'GitHub Copilot')}
+                />
                 {client && (
-                  <Connections
-                    client={client}
-                    onNotify={onNotify}
-                    onChanged={() => {
-                      const reqHostGen = hostGenRef.current;
-                      void client.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false }).then((r) => {
-                        if (isCurrentHost(client, reqHostGen)) setProviders(r.providers);
-                      }).catch(() => {});
-                    }}
-                  />
+                  <Connections client={client} onNotify={onNotify} onChanged={() => void refreshProviders().catch(notifyRpcErr)} />
                 )}
                 <div className="gv-card">
                   <strong>Built-In Native Providers ({filteredProviders.length})</strong>
@@ -1002,8 +849,11 @@ export function SettingsModal(props: {
                               try {
                                 await callWithStepUp('secrets.set', { key: p.apiKeyEnv!, value: editingKeyValue.trim() });
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
-                                setEditingKeyEnv(null);
-                                setEditingKeyValue('');
+                                // Another key may be typed by now.
+                                if (typedKey.current.name === p.apiKeyEnv && typedKey.current.value === editingKeyValue) {
+                                  setEditingKeyEnv(null);
+                                  setEditingKeyValue('');
+                                }
                                 const refreshed = await reqClient.call<{ providers: ProviderEntry[] }>('providers.list', { waitForPlugins: false });
                                 if (!isCurrentHost(reqClient, reqHostGen)) return;
                                 setProviders(refreshed.providers ?? []);
@@ -1079,108 +929,7 @@ export function SettingsModal(props: {
                     </select>
                   </div>
                 </div>
-                <div className="gv-card">
-                  <strong>Decisions System (Jev / Local System One Model)</strong>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Configure hosted Jev or any self-hosted System One-compatible endpoint for <code>jev-decides</code> mode.
-                    Local endpoints (e.g. <code>http://127.0.0.1:11434/v1</code>) work without an API key.
-                  </div>
-                  <input className="gv-input" placeholder="Primary Endpoint URL (e.g. http://127.0.0.1:11434/v1)" value={jevEndpoint ?? ''} onChange={(e) => setJevEndpoint(e.target.value)} />
-                  <input className="gv-input" placeholder="Decision model ID (e.g. jev-s1-7b)" value={jevModel ?? ''} onChange={(e) => setJevModel(e.target.value)} />
-                  <input className="gv-input" type="password" placeholder="Optional GOODVIBES_DECISION_API_KEY (not required for local endpoints)" value={jevApiKey} onChange={(e) => setJevApiKey(e.target.value)} />
-
-                  <div className="gv-section-label">Ordered Fallback Endpoints{jevFallbacks ? ` (${jevFallbacks.length})` : ''}</div>
-                  {!jevFallbacks && jevFallbacksFailed && (
-                    <div className="gv-muted" style={{ fontSize: 12 }}>Could not load the fallback endpoints</div>
-                  )}
-                  {jevFallbacks?.map((fb, idx) => (
-                    <div key={`${fb.baseUrl}-${idx}`} className="gv-row-between" style={{ fontSize: 12 }}>
-                      <span className="gv-mono">#{idx + 1} {fb.baseUrl}{fb.model ? ` (${fb.model})` : ''}</span>
-                      <div className="gv-row">
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          aria-label={`Move fallback endpoint ${fb.baseUrl} up`}
-                          disabled={idx === 0}
-                          onClick={() => setJevFallbacks((prev) => {
-                            if (!prev) return prev;
-                            const next = [...prev];
-                            const tmp = next[idx - 1]!;
-                            next[idx - 1] = next[idx]!;
-                            next[idx] = tmp;
-                            return next;
-                          })}
-                        >
-                          ↑
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          aria-label={`Move fallback endpoint ${fb.baseUrl} down`}
-                          disabled={idx === (jevFallbacks?.length ?? 0) - 1}
-                          onClick={() => setJevFallbacks((prev) => {
-                            if (!prev) return prev;
-                            const next = [...prev];
-                            const tmp = next[idx + 1]!;
-                            next[idx + 1] = next[idx]!;
-                            next[idx] = tmp;
-                            return next;
-                          })}
-                        >
-                          ↓
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          aria-label={`Remove fallback endpoint ${fb.baseUrl}`}
-                          onClick={() => setJevFallbacks((prev) => prev?.filter((_, i) => i !== idx))}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                  <div className="gv-row">
-                    <input className="gv-input" style={{ flex: 1 }} placeholder="Fallback baseUrl (e.g. http://127.0.0.1:8080/v1)" value={fbBaseUrl} onChange={(e) => setFbBaseUrl(e.target.value)} />
-                    <input className="gv-input" style={{ width: 140 }} placeholder="Model (optional)" value={fbModel} onChange={(e) => setFbModel(e.target.value)} />
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      disabled={!jevFallbacks || !fbBaseUrl.trim()}
-                      onClick={() => {
-                        setJevFallbacks((prev) => prev && [...prev, { baseUrl: fbBaseUrl.trim(), ...(fbModel.trim() ? { model: fbModel.trim() } : {}) }]);
-                        setFbBaseUrl('');
-                        setFbModel('');
-                      }}
-                    >
-                      <Plus size={12} /> Add Fallback
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-accent"
-                    onClick={async () => {
-                      const reqClient = client;
-                      if (!reqClient) return;
-                      const reqHostGen = hostGenRef.current;
-                      try {
-                        if (jevApiKey.trim()) {
-                          await callWithStepUp('secrets.set', { key: 'GOODVIBES_DECISION_API_KEY', value: jevApiKey.trim() });
-                          if (!isCurrentHost(reqClient, reqHostGen)) return;
-                          setJevApiKey('');
-                        }
-                        if (jevEndpoint !== undefined) await callWithStepUp('settings.set', { key: 'decision.baseUrl', value: jevEndpoint.trim() });
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        if (jevModel !== undefined) await callWithStepUp('settings.set', { key: 'decision.model', value: jevModel.trim() });
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        if (jevFallbacks !== undefined) await callWithStepUp('settings.set', { key: 'decision.fallbacks', value: jevFallbacks });
-                        if (isCurrentHost(reqClient, reqHostGen)) onNotify('Saved & reloaded Decisions System + fallbacks', 'success');
-                      } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                    }}
-                  >
-                    Save Decision Model Settings
-                  </button>
-                </div>
+                <DecisionModel {...decisionModel} />
 
                 <div className="gv-card">
                   <strong>Durable Allow / Deny Rules ({rules.length})</strong>
@@ -1223,8 +972,8 @@ export function SettingsModal(props: {
                           });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setRules(res.rules ?? []);
-                          setRuleCmdPrefix('');
-                          setRulePathPrefix('');
+                          setRuleCmdPrefix(emptied(ruleCmdPrefix));
+                          setRulePathPrefix(emptied(rulePathPrefix));
                           onNotify('Added durable permission rule', 'success');
                         } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
@@ -1295,8 +1044,8 @@ export function SettingsModal(props: {
                           });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           setNeverRunPatterns(res.patterns ?? []);
-                          setNeverRunInput('');
-                          setNeverRunLabel('');
+                          setNeverRunInput(emptied(neverRunInput));
+                          setNeverRunLabel(emptied(neverRunLabel));
                           onNotify('Added never-run safety pattern', 'success');
                         } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
                       }}
@@ -1411,6 +1160,7 @@ export function SettingsModal(props: {
                         const next = e.target.value;
                         const reqClient = client;
                         const reqHostGen = hostGenRef.current;
+                        voiceChoices.current += 1;
                         setVoiceLanguage(next);
                         try {
                           await callWithStepUp('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: next });
@@ -1456,6 +1206,7 @@ export function SettingsModal(props: {
                         const v = e.target.value;
                         const reqClient = client;
                         const reqHostGen = hostGenRef.current;
+                        voiceChoices.current += 1;
                         setVoicePrefProvider(v);
                         if (!reqClient) return;
                         try {
@@ -1476,12 +1227,12 @@ export function SettingsModal(props: {
                       style={{ flex: 1 }}
                       placeholder="Voice name (optional)"
                       value={voicePrefName}
-                      onChange={(e) => setVoicePrefName(e.target.value)}
+                      onChange={(e) => setTypedVoiceName(e.target.value)}
                     />
                     <button
                       type="button"
                       className="gv-btn"
-                      disabled={!client || state.connection !== 'connected' || savingVoice}
+                      disabled={!client || state.connection !== 'connected' || savingVoice || typedVoiceName === undefined}
                       onClick={async () => {
                         const reqClient = client;
                         if (!reqClient || state.connection !== 'connected' || savingVoice) return;
@@ -1494,6 +1245,8 @@ export function SettingsModal(props: {
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           await callWithStepUp('settings.set', { key: 'voice.ttsVoice', value: nextVoice });
                           if (isCurrentHost(reqClient, reqHostGen)) {
+                            setStoredVoiceName(nextVoice);
+                            setTypedVoiceName((now) => (now === typedVoiceName ? undefined : now));
                             onNotify('Saved voice preferences', 'success');
                           }
                         } catch (err) {
@@ -1595,7 +1348,14 @@ export function SettingsModal(props: {
                       aria-label="Settings pairing base origin URL"
                       placeholder="https://my-box.tailnet.ts.net"
                       value={pairingBaseOrigin}
-                      onChange={(e) => setPairingBaseOrigin(e.target.value)}
+                      onChange={(e) => {
+                        // A code is for the address it was made with.
+                        pairingAsked.current += 1;
+                        setPairingBaseOrigin(e.target.value);
+                        setPairCode('');
+                        setPairQrSvg('');
+                        setPairUrl('');
+                      }}
                     />
                   </label>
                   {pairingAssessment.warning && (
@@ -1619,12 +1379,13 @@ export function SettingsModal(props: {
                           return;
                         }
                         const effectiveOrigin = savePairingOrigin(assessment.origin, reqClient) ?? assessment.origin;
+                        const turn = ++pairingAsked.current;
                         try {
                           const qr = await callWithStepUp<{ code: string; url: string; svg: string }>('remote.pairingQr', {
                             baseUrl: effectiveOrigin,
                             ttlMs: 300_000,
                           });
-                          if (!isCurrentHost(reqClient, reqHostGen)) return;
+                          if (!isCurrentHost(reqClient, reqHostGen) || pairingAsked.current !== turn) return;
                           setPairCode(qr.code);
                           setPairUrl(qr.url);
                           setPairQrSvg(qr.svg);

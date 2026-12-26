@@ -5,8 +5,8 @@ import { extractCanonicalEmailAddress } from './inbound-supervisor.ts';
 import { readMailContent, type MailContent, type MailPart } from './mail-content.ts';
 import {
   cutText,
-  MAIL_FETCH_MS,
   MailTextError,
+  MAX_LIST_BYTES,
   MAX_TEXT_BYTES,
   noteMissing,
   readLongTextJson,
@@ -15,8 +15,8 @@ import {
 import { buildContainedUrl } from './pinned-transport.ts';
 import { placedAttachments, receivedAttachment, type ReceivedAttachment } from './received-attachments.ts';
 
-/** Asks Gmail for one URL, with the authorization of the account it is for; it may take 15 seconds unless told otherwise. */
-export type GmailRequest = (url: string, maxMs?: number) => Promise<Response>;
+/** Asks Gmail for one URL, with the authorization of the account it is for. */
+export type GmailRequest = (url: string) => Promise<Response>;
 
 /** The labels that decide where a mail lies; Gmail's others (read state, categories, own labels) are not kept. */
 const FOLDER_LABELS: ReadonlySet<string> = new Set(['INBOX', 'SENT', 'DRAFT', 'SPAM', 'TRASH']);
@@ -62,15 +62,24 @@ export interface GmailMailChange {
   readonly deleted?: boolean | undefined;
 }
 
-/** The address of the mailbox. */
-export async function readGmailAddress(request: GmailRequest): Promise<string | undefined> {
-  const resp = await request('https://gmail.googleapis.com/gmail/v1/users/me/profile');
+/** A few words about the mailbox; the shortest answer Gmail has. */
+export const GMAIL_PROFILE = 'https://gmail.googleapis.com/gmail/v1/users/me/profile';
+
+/** The address of the mailbox, and up to where its history goes. */
+export async function readGmailProfile(request: GmailRequest): Promise<{
+  readonly address?: string | undefined;
+  readonly historyId?: string | undefined;
+}> {
+  const resp = await request(GMAIL_PROFILE);
   if (!resp.ok) {
     await resp.body?.cancel().catch(() => {});
-    return undefined;
+    return {};
   }
-  const { emailAddress } = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail profile')) as { emailAddress?: unknown };
-  return typeof emailAddress === 'string' ? emailAddress : undefined;
+  const profile = (await readBoundedJsonStrict(resp, 64 * 1024, 'Gmail profile')) as { emailAddress?: unknown; historyId?: unknown };
+  return {
+    ...(typeof profile.emailAddress === 'string' ? { address: profile.emailAddress } : {}),
+    ...(typeof profile.historyId === 'string' && /^\d+$/.test(profile.historyId) ? { historyId: profile.historyId } : {}),
+  };
 }
 
 export interface GmailMessagePart {
@@ -178,7 +187,6 @@ export async function fetchGmailMail(
   id: string,
   options: { readonly mayWait: boolean },
 ): Promise<GmailMail | 'gone' | 'failed'> {
-  const deadlineAt = Date.now() + MAIL_FETCH_MS;
   let mailUrl: string;
   try {
     mailUrl = buildContainedUrl(MESSAGES_URL, id, '', 'Gmail messageId');
@@ -189,38 +197,42 @@ export async function fetchGmailMail(
   const loadPart = async (attachmentId: string): Promise<string | undefined> => {
     try {
       const url = buildContainedUrl(`${mailUrl}/attachments/`, attachmentId, '', 'Gmail attachmentId');
-      const resp = await request(url, Math.max(1, deadlineAt - Date.now()));
+      const resp = await request(url);
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
         throw new MailTextError('refused', resp.status === 429 || resp.status >= 500);
       }
       return ((await readLongTextJson(resp, MAX_BASE64_BYTES)) as { data?: string }).data ?? '';
     } catch (err) {
-      const mayPass = !(err instanceof MailTextError) || err.mayPass;
-      if (options.mayWait && mayPass) throw err;
-      isIncomplete ||= mayPass;
+      const fault = err instanceof MailTextError ? err : undefined;
+      if (options.mayWait && fault?.mayPass !== false) throw err;
+      isIncomplete ||= fault?.missing !== 'too-long';
       return undefined;
     }
   };
 
-  const resp = await request(`${mailUrl}?format=full`, MAIL_FETCH_MS);
-  if (!resp.ok) {
-    await resp.body?.cancel().catch(() => {});
-    return resp.status === 404 ? 'gone' : 'failed';
-  }
+  const resp = await request(`${mailUrl}?format=full`);
   let mail: GmailMessageJson | undefined;
   let content: MailContent<GmailPart> | undefined;
   let missing: MissingText | undefined;
-  try {
-    mail = (await readLongTextJson(resp, MAX_BASE64_BYTES)) as GmailMessageJson;
-    content = await readGmailContent(mail?.payload ?? {}, loadPart);
-    if (content.isUnread && !content.hasText) missing = 'refused';
-  } catch (err) {
-    const fault = err instanceof MailTextError ? err : undefined;
-    // An answer that broke off early, or a mail that can wait for a better moment
-    if ((!fault && !mail) || (fault?.mayPass !== false && options.mayWait)) return 'failed';
-    missing = fault?.missing ?? 'refused';
-    isIncomplete = fault?.mayPass !== false;
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => {});
+    if (resp.status === 404) return 'gone';
+    if (options.mayWait || resp.status < 500) return 'failed';
+    missing = 'refused';
+    isIncomplete = true;
+  } else {
+    try {
+      mail = (await readLongTextJson(resp, MAX_BASE64_BYTES)) as GmailMessageJson;
+      content = await readGmailContent(mail?.payload ?? {}, loadPart);
+      if (content.isUnread && !content.hasText) missing = 'refused';
+    } catch (err) {
+      const fault = err instanceof MailTextError ? err : undefined;
+      // An answer that broke off early, or a mail that can wait for a better moment
+      if ((!fault && !mail) || (fault?.mayPass !== false && options.mayWait)) return 'failed';
+      missing = fault?.missing ?? 'refused';
+      isIncomplete = missing !== 'too-long';
+    }
   }
   if (missing && !mail) {
     try {
@@ -251,35 +263,45 @@ export async function fetchGmailMail(
 }
 
 const LIST_PAGE_SIZE = 500;
-const MAX_LIST_PAGES = 50;
 
-/**
- * The ids of all mails with a label, newest first; for sent mail also those thrown away since.
- * `complete` is false when there are more than were listed.
- */
-export async function listGmailIds(
+/** The ids of the mails a list is about, the newest first, page by page. */
+export async function* gmailIdPages(
   request: GmailRequest,
-  label: 'INBOX' | 'SENT' | 'DRAFT',
-  afterMs?: number,
-): Promise<{ readonly ids: readonly string[]; readonly complete: boolean }> {
-  const ids: string[] = [];
-  const filter = `${afterMs !== undefined ? `&q=after:${Math.max(0, Math.floor(afterMs / 1000))}` : ''}${label === 'SENT' ? '&includeSpamTrash=true' : ''}`;
+  list: Readonly<Record<string, string>>,
+): AsyncGenerator<{ readonly ids: readonly string[]; readonly isLast: boolean }> {
+  const seenPageTokens = new Set<string>();
   let pageToken: string | undefined;
-  for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
-    const resp = await request(
-      `https://gmail.googleapis.com/gmail/v1/users/me/messages?labelIds=${label}&maxResults=${LIST_PAGE_SIZE}${filter}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`,
-    );
+  for (;;) {
+    const resp = await request(`https://gmail.googleapis.com/gmail/v1/users/me/messages?${new URLSearchParams({
+      maxResults: String(LIST_PAGE_SIZE), ...list, ...(pageToken ? { pageToken } : {}),
+    })}`);
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(`Gmail message list failed: HTTP ${resp.status}`);
     }
-    const data = (await readBoundedJsonStrict(resp, 256 * 1024, 'Gmail list')) as {
+    const data = (await readBoundedJsonStrict(resp, MAX_LIST_BYTES, 'Gmail list')) as {
       messages?: Array<{ id?: string }>;
       nextPageToken?: string;
     };
-    for (const m of data.messages ?? []) if (m.id) ids.push(m.id);
-    if (!data.nextPageToken || data.nextPageToken === pageToken) return { ids, complete: !data.nextPageToken };
     pageToken = data.nextPageToken;
+    yield { ids: (data.messages ?? []).flatMap(({ id }) => id ?? []), isLast: !pageToken };
+    if (!pageToken) return;
+    if (seenPageTokens.has(pageToken)) throw new Error('Gmail sent the same page of its message list twice');
+    seenPageTokens.add(pageToken);
   }
-  return { ids, complete: false };
+}
+
+/** The ids of all mails with a label, newest first; for sent mail also those thrown away since. */
+export async function listGmailIds(
+  request: GmailRequest,
+  label: 'INBOX' | 'SENT' | 'DRAFT',
+  afterMs?: number,
+): Promise<readonly string[]> {
+  const ids: string[] = [];
+  for await (const page of gmailIdPages(request, {
+    labelIds: label,
+    ...(afterMs !== undefined ? { q: `after:${Math.max(0, Math.floor(afterMs / 1000))}` } : {}),
+    ...(label === 'SENT' ? { includeSpamTrash: 'true' } : {}),
+  })) ids.push(...page.ids);
+  return ids;
 }

@@ -658,17 +658,14 @@ exports.activate = function(api) {
       expect(trustList.ok).toBe(true);
       expect(trustList.result?.records.find((r) => r.pluginName === 'rich-demo')?.effectiveTier).toBe('trusted');
 
-      // 7. plugins.listPanels includes slot, description (redacted for restricted devices), and hasUiHtml
+      // 7. plugins.listPanels includes slot and description (redacted for restricted devices)
       const ownerPanels = await callRpc<{
         readonly panels: ReadonlyArray<Record<string, unknown>>;
       }>(daemon.url, daemon.token, 'plugins.listPanels', {});
       expect(ownerPanels.ok).toBe(true);
       const dashDesc = ownerPanels.result?.panels.find((p) => p['pluginId'] === 'rich-demo' && p['panelId'] === 'dashboard');
-      const plainDesc = ownerPanels.result?.panels.find((p) => p['pluginId'] === 'rich-demo' && p['panelId'] === 'plain');
       expect(dashDesc?.['slot']).toBe('page');
       expect(typeof dashDesc?.['description']).toBe('string');
-      expect(dashDesc?.['hasUiHtml']).toBe(true);
-      expect(plainDesc?.['hasUiHtml']).toBeUndefined();
 
       const devicePanels = await callRpc<{
         readonly panels: ReadonlyArray<Record<string, unknown>>;
@@ -676,7 +673,6 @@ exports.activate = function(api) {
       expect(devicePanels.ok).toBe(true);
       const devDashDesc = devicePanels.result?.panels.find((p) => p['pluginId'] === 'rich-demo' && p['panelId'] === 'dashboard');
       expect(devDashDesc?.['slot']).toBe('page');
-      expect(devDashDesc?.['hasUiHtml']).toBe(true);
       expect(String(devDashDesc?.['description'] ?? '')).not.toContain(homedir());
 
       // 8. plugins.renderPanel propagates all declarative widgets & omits raw uiHtml in favor of uiHtmlUrl

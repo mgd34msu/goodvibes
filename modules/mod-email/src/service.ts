@@ -45,20 +45,20 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
     db.exec('CREATE INDEX IF NOT EXISTS idx_emails_thread ON mod_emails(thread_id, received_at ASC)');
   },
 }, {
-  // Only mails from IMAP servers have a uid. Those stored so far may be cut and carry a wrong date; see imap-reread.ts.
+  // Only mails from IMAP servers have a uid. Those stored so far may be cut and carry a wrong date; see old-mails.ts.
   version: 2,
   name: 'mod_email_v2_reread_imap_mails',
   checksumSource: '-- additive-v2:reread_tries',
   up(db: Database): void {
     const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_emails)').all().map((c) => c.name));
     if (!cols.has('reread_tries')) db.exec('ALTER TABLE mod_emails ADD COLUMN reread_tries INTEGER');
-    db.query('UPDATE mod_emails SET reread_tries = ? WHERE uid IS NOT NULL').run(REREAD_TRIES);
+    db.exec('UPDATE mod_emails SET reread_tries = 3 WHERE uid IS NOT NULL');
     db.exec(
       'CREATE INDEX IF NOT EXISTS idx_emails_reread ON mod_emails(account_id, reread_tries DESC, uid DESC) WHERE reread_tries > 0',
     );
   },
 }, {
-  // What a fetched mail has attached is listed with it. For those stored so far it is looked up; see old-mails.ts.
+  // What a fetched mail has attached is listed with it.
   version: 3,
   name: 'mod_email_v3_received_attachments',
   checksumSource: '-- additive-v3:mod_email_attachments.remote_place,mod_emails.attachment_tries',
@@ -67,32 +67,53 @@ const MOD_EMAIL_MIGRATIONS: readonly SchemaMigrationSpec[] = [{
       db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
     if (!has('mod_email_attachments', 'remote_place')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN remote_place TEXT');
     if (!has('mod_emails', 'attachment_tries')) db.exec('ALTER TABLE mod_emails ADD COLUMN attachment_tries INTEGER');
-    db.query("UPDATE mod_emails SET attachment_tries = ? WHERE id LIKE 'ext\\_%' ESCAPE '\\'").run(LOOK_AGAIN_TRIES);
-    db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_emails_attachment_tries ON mod_emails(account_id, attachment_tries DESC, received_at DESC) WHERE attachment_tries > 0',
-    );
   },
 }, {
-  // All texts of a mail are kept, and where its files stand between them. Those stored so far are read again for that.
+  // All texts of a mail are kept, and where its files stand between them.
   version: 4,
   name: 'mod_email_v4_whole_mails',
   checksumSource: '-- additive-v4:mod_email_attachments.text_at',
   up(db: Database): void {
     const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_email_attachments)').all();
     if (!cols.some((c) => c.name === 'text_at')) db.exec('ALTER TABLE mod_email_attachments ADD COLUMN text_at INTEGER');
-    db.query("UPDATE mod_emails SET attachment_tries = ? WHERE id LIKE 'ext\\_%' ESCAPE '\\'").run(LOOK_AGAIN_TRIES);
   },
 }, {
-  // Where a mail wants its answers to go. Those stored so far are asked for it with their texts.
+  // Where a mail wants its answers to go.
   version: 5,
   name: 'mod_email_v5_reply_to',
   checksumSource: '-- additive-v5:mod_emails.reply_to',
   up(db: Database): void {
     const cols = db.query<{ name: string }, []>('PRAGMA table_info(mod_emails)').all();
     if (!cols.some((c) => c.name === 'reply_to')) db.exec('ALTER TABLE mod_emails ADD COLUMN reply_to TEXT');
-    db.query("UPDATE mod_emails SET attachment_tries = ? WHERE id LIKE 'ext\\_%' ESCAPE '\\'").run(LOOK_AGAIN_TRIES);
   },
-}];
+}, MAIL_LIST_MIGRATION, {
+  // Every mail fetched so far is asked for again, until it is here or gone, for what versions 3 to 5 added; see
+  // old-mails.ts.
+  version: 7,
+  name: 'mod_email_v7_ask_until_answered',
+  checksumSource: '-- additive-v7:mod_emails.refusals,mod_emails.ask_at',
+  up(db: Database): void {
+    db.exec(`
+      DROP INDEX IF EXISTS idx_emails_reread;
+      DROP INDEX IF EXISTS idx_emails_attachment_tries;
+      ALTER TABLE mod_emails RENAME COLUMN attachment_tries TO refusals;
+      ALTER TABLE mod_emails ADD COLUMN ask_at INTEGER;
+      UPDATE mod_emails SET refusals = 0, ask_at = 0 WHERE id LIKE 'ext\\_%' ESCAPE '\\';
+      CREATE INDEX idx_emails_to_ask_for ON mod_emails(account_id, refusals, received_at DESC, ask_at) WHERE refusals IS NOT NULL;
+    `);
+  },
+}, {
+  // The mails of a removed account go to the one its mailbox is connected as later; see former-accounts.ts.
+  version: 8,
+  name: 'mod_email_v8_former_accounts',
+  checksumSource: '-- additive-v8:mod_email_former_accounts,idx_emails_account',
+  up(db: Database): void {
+    db.exec(EMAIL_ACCOUNTS_DDL);
+    db.exec(MAIL_WALKS_DDL);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_emails_account ON mod_emails(account_id, received_at)');
+    findFormerAccounts(db);
+  },
+}, MAIL_WALKS_MIGRATION];
 import {
   askGmailForThread,
   askOutlookForSentId,
@@ -104,6 +125,7 @@ import {
   type MailThread,
 } from './answered-mail.ts';
 import {
+  EMAIL_ACCOUNTS_DDL,
   EmailAccountRegistry,
   runSingleFlight,
   type EmailAccountProvider,
@@ -116,19 +138,22 @@ import {
   findGmailMail,
   findOutlookMail,
   mailApi,
+  OUTLOOK_MAILBOX,
   type AccountRequest,
   type MailApi,
 } from './api-attachments.ts';
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
+import { findFormerAccounts, otherNames, takeOverMails } from './former-accounts.ts';
 import {
   fetchGmailMail,
-  gmailFolder,
+  GMAIL_PROFILE,
   listGmailIds,
-  readGmailAddress,
+  readGmailProfile,
   storedGmailFolder,
   type GmailMailChange,
   type GmailRequest,
 } from './gmail.ts';
+import { syncGmail, walkGmail } from './gmail-sync.ts';
 import {
   ALLOWED_OP_MAIL_SECRET_REF_RE,
   assertNoHeaderInjection,
@@ -151,22 +176,33 @@ import {
   type EmailTransportOptions,
   type StoredEmailAttachment,
 } from './headers-and-attachments.ts';
-import { fetchImapFile, readStoredImapMails } from './imap-known-mail.ts';
-import { rereadOldImapMails, REREAD_TRIES } from './imap-reread.ts';
-import { appendDraftViaImap, fetchRecentViaImap, type ImapMailbox } from './imap.ts';
+import { fetchNewViaImap, walkInbox } from './imap-inbox.ts';
+import { fetchImapFile, isOtherMail, readStoredImapMails } from './imap-known-mail.ts';
+import { appendDraftViaImap, type ImapFetchedMessage, type ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
+import { MAIL_LIST_MIGRATION, pageOfMails } from './mail-list.ts';
+import {
+  dropWalks,
+  GAP,
+  MAIL_WALKS_DDL,
+  MAIL_WALKS_MIGRATION,
+  openGap,
+  readWalk,
+  saveWalk,
+  type FetchedMail,
+  type Reached,
+  type WalkWish,
+} from './mail-walks.ts';
 import {
   composeRfc5322Message,
   decodeRfc2047,
   isComposedMessageId,
   type MimeAttachmentSpec,
 } from './mime.ts';
-import { lookAtOldMails, LOOK_AGAIN_TRIES, type FoundMail, type OldMail, type OldMailLookUp } from './old-mails.ts';
-import {
-  combineEmailSignals,
-  MAIL_SESSION_DEADLINE_MS,
-  pinnedEmailHttpsFetch,
-} from './pinned-transport.ts';
+import { incompleteMail, keepAnswers, lookAtOldMails, type FoundMail, type MailAnswer, type OldMail, type OldMailLookUp } from './old-mails.ts';
+import { OlderMails, type MailboxOnServer, type OnServer } from './older-mails.ts';
+import { readOutlookMail, syncOutlook, walkOutlook } from './outlook-sync.ts';
+import { pinnedEmailHttpsFetch } from './pinned-transport.ts';
 import {
   attachmentsOfMails,
   keepReceivedAttachments,
@@ -180,8 +216,6 @@ import { sendViaSmtp } from './smtp.ts';
 const FILE_PIECE_BYTES = 24 * 1024 * 1024;
 /** An opened file stays in memory this long, for its next piece or for saving it after a look. */
 const KEEP_OPENED_MS = 2 * 60_000;
-/** A mail server that is being repaired says no for a while; a mail it refused is asked for a few times, so far apart. */
-const ASK_REFUSED_AGAIN_MS = 60 * 60_000;
 /** So much of a file is compared with what a session sends out later. */
 const MAX_COMPARED_BYTES = 192 * 1024;
 
@@ -194,6 +228,11 @@ interface AttachmentRow extends ListedAttachment {
 /** The id under which a fetched mail is stored; the same mail always gets the same one. */
 function externalMailId(externalId: string): string {
   return `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
+}
+
+/** What a mail in Gmail is known as here, of which `externalMailId` makes its id. */
+function gmailExternalId(accountId: string, gmailId: string): string {
+  return accountId === 'default' ? `gmail_${gmailId}` : `gmail:${accountId}:${gmailId}`;
 }
 
 /** The id of a mail sent from here through Gmail, by the id Gmail gave it, so that its copy there is recognized. */
@@ -209,27 +248,69 @@ function describeAccount(account: EmailAccountRecord): string {
   return `${account.label} (${account.emailAddress})`;
 }
 
+const SETTINGS_MAILBOX = 'the mailbox set up in the settings';
+
+/** A mailbox on an IMAP server. */
+interface ImapSource {
+  readonly mailbox: ImapMailbox;
+  /** Whether a stored mail had this number there. */
+  readonly hadNumber: (mailId: string, numbering: number, uid: number) => boolean;
+}
+
+/** A mailbox that mails are fetched from: a connected account, or the one set up in the settings. */
+type ConnectedMailbox = {
+  /** As it is written in its mails; `default` is the one set up in the settings. */
+  readonly accountId: string;
+  /** Up to where it was fetched is kept under this name. */
+  readonly key: string;
+  readonly address?: string | undefined;
+  /** What a mail is known as here; see `namesOfMails`. */
+  readonly nameOf: (externalId: (name: string) => string, messageId?: string) => string;
+  /** Whether it is not connected any more, or as something else. */
+  readonly isGone: () => boolean;
+} & ({ readonly kind: 'gmail' | 'outlook' } | { readonly kind: 'imap'; readonly source: ImapSource });
+
+type NewMail = Pick<ImapFetchedMessage, 'receivedAt' | 'arrivedAt'>;
+
+/** A mail that came in while nobody looked can carry an earlier date than the last one that was here. */
+const GAP_MARGIN_MS = 2 * 24 * 3600_000;
+
 export class EmailService {
   readonly accounts: EmailAccountRegistry;
   readonly supervisor: InboundMailSupervisor;
+  /** The mails that are still only on their server. */
+  readonly older: OlderMails;
   private readonly disposeController = new AbortController();
-  private readonly inFlightAccountSyncs = new Map<string, SingleFlightEntry<{ readonly synced: number; readonly provider: EmailAccountProvider }>>();
+  private readonly inFlightAccountSyncs = new Map<string, SingleFlightEntry<Awaited<ReturnType<EmailService['syncAccount']>>>>();
   private readonly accountPollBackoff = new Map<string, { consecutiveFailures: number; nextEligibleAt: number }>();
   /** Accounts whose stored mails without labels were put into the folders Gmail has them in, since this service started. */
   private readonly gmailFoldersChecked = new Set<string>();
   /** Accounts for which Gmail could not say what changed since the last sync. */
   private readonly gmailChangesMissed = new Set<string>();
-  /** What is being done for stored mails from before this version, and for which account. */
+  /** Accounts that are being asked for what their stored mails miss. */
   private readonly catchingUp = new Set<string>();
-  /** By account, until when the stored mails are left alone that its mail server refused. */
-  private readonly refusedMailsWaitUntil = new Map<string, number>();
+  /** Mailboxes from which the mails are being fetched that came in while they were not followed. */
+  private readonly closingGaps = new Set<string>();
+  private readonly completingMails = new Map<string, SingleFlightEntry<void>>();
   private readonly openingFiles = new Map<string, SingleFlightEntry<Buffer>>();
   /** Every file that is being sent in pieces, and of those sent whole the last one, by attachment. */
   private readonly openedFiles = new Map<string, {
     readonly bytes: Buffer; readonly isSentWhole: boolean; readonly timer: ReturnType<typeof setTimeout>;
   }>();
-  private autoSyncCursor = 0;
+  private readonly pollingAccounts = new Set<string>();
+  private pollIntervalMs = 60_000;
   private disposed = false;
+  private isChangeOnItsWay = false;
+
+  /** Lets the lists of mails read theirs anew. */
+  readonly mailsChanged = (): void => {
+    if (this.isChangeOnItsWay || !this.transport?.onMailsChanged) return;
+    this.isChangeOnItsWay = true;
+    setImmediate(() => {
+      this.isChangeOnItsWay = false;
+      if (!this.disposed) this.transport?.onMailsChanged?.();
+    });
+  };
 
   private hasSessionsTable(): boolean {
     try {
@@ -289,6 +370,17 @@ export class EmailService {
         warmSecrets: this.transport?.warmSecrets,
       },
     );
+    this.older = new OlderMails({
+      db: this.db,
+      mailboxes: this.mailboxesOnServer,
+      firstFetched: (key) => {
+        const account = this.accounts.getAccount(key);
+        return account
+          ? this.firstFetched(key, account.provider === 'imap-smtp')
+          : this.firstFetched('default', !key.startsWith('default-gmail'));
+      },
+      step: (key, wish, signal) => this.stepToOlder(key, wish, signal),
+    });
     if (typeof this.transport?.pollIntervalMs === 'number' && this.transport.pollIntervalMs > 0) {
       this.startAutoSync(this.transport.pollIntervalMs);
     }
@@ -298,72 +390,41 @@ export class EmailService {
   startAutoSync(intervalMs = 60_000): void {
     if (this.disposed) return;
     const clampedInterval = Math.max(15_000, Number.isFinite(intervalMs) ? Math.floor(intervalMs) : 60_000);
-    const perAccountTimeoutMs = MAIL_SESSION_DEADLINE_MS + 5_000;
-    const MAX_CONCURRENT_ACCOUNT_SYNCS = 3;
-    this.supervisor.startPolling(clampedInterval, async (tickSignal) => {
+    this.pollIntervalMs = clampedInterval;
+    // Every account goes on for as long as its server answers. Nothing waits for it, and none is asked twice at a time.
+    this.supervisor.startPolling(clampedInterval, async () => {
       const allAccounts = this.accounts.listAccounts();
-      if (allAccounts.length === 0) return;
       // Clean backoff entries for removed accounts
       const liveIds = new Set(allAccounts.map((a) => a.id));
       for (const staleId of this.accountPollBackoff.keys()) {
         if (!liveIds.has(staleId)) this.accountPollBackoff.delete(staleId);
       }
-      // Rotate starting offset every tick so hanging accounts can never starve later accounts
-      const startOffset = this.autoSyncCursor % allAccounts.length;
-      this.autoSyncCursor = (startOffset + 1) % allAccounts.length;
-      const rotated = [
-        ...allAccounts.slice(startOffset),
-        ...allAccounts.slice(0, startOffset),
-      ];
       const now = Date.now();
-      // Prioritize healthy/due accounts before backed-off failing accounts
-      const eligible = rotated.filter((acc) => {
-        const st = this.accountPollBackoff.get(acc.id);
-        return !st || now >= st.nextEligibleAt;
-      });
-      const queue = eligible.length > 0 ? eligible : rotated;
-      let nextIdx = 0;
-      const workerCount = Math.min(MAX_CONCURRENT_ACCOUNT_SYNCS, queue.length);
-      const runWorker = async (): Promise<void> => {
-        while (!this.disposed && !tickSignal.aborted) {
-          const idx = nextIdx;
-          nextIdx += 1;
-          if (idx >= queue.length) break;
-          const acc = queue[idx]!;
-          const accAc = new AbortController();
-          const onTickAbort = (): void => {
-            try { accAc.abort(tickSignal.reason ?? new Error('Inbound mail tick aborted')); } catch { /* ignore */ }
-          };
-          if (tickSignal.aborted) break;
-          tickSignal.addEventListener('abort', onTickAbort, { once: true });
-          const timer = setTimeout(() => {
-            try { accAc.abort(new Error(`Account "${acc.id}" sync exceeded overall deadline (${perAccountTimeoutMs}ms)`)); } catch { /* ignore */ }
-          }, perAccountTimeoutMs);
-          unrefTimer(timer);
-          try {
-            await this.syncAccount(acc.id, 20, accAc.signal);
-            this.accountPollBackoff.delete(acc.id);
-          } catch {
-            // Isolate per-account timeouts/errors and back off repeatedly failing accounts so healthy accounts never starve
-            const prev = this.accountPollBackoff.get(acc.id);
-            const failures = (prev?.consecutiveFailures ?? 0) + 1;
-            const backoffMs = Math.min(15 * 60_000, clampedInterval * (2 ** Math.min(failures - 1, 4)));
-            this.accountPollBackoff.set(acc.id, {
-              consecutiveFailures: failures,
-              nextEligibleAt: Date.now() + backoffMs,
-            });
-          } finally {
-            clearTimeout(timer);
-            tickSignal.removeEventListener('abort', onTickAbort);
-          }
-        }
-      };
-      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+      const due = allAccounts.filter((acc) => now >= (this.accountPollBackoff.get(acc.id)?.nextEligibleAt ?? 0));
+      for (const { id } of due.length > 0 ? due : allAccounts) {
+        void this.pollAccount(id);
+      }
     });
   }
 
-  stopAutoSync(): void {
-    this.supervisor.stop();
+  /** Fetches everything that came in for an account, or for the mailbox set up in the settings (`default`). */
+  private async pollAccount(accountId: string): Promise<void> {
+    if (this.pollingAccounts.has(accountId)) return;
+    this.pollingAccounts.add(accountId);
+    try {
+      let goesOn: boolean | undefined = true;
+      while (goesOn && !this.disposed) {
+        ({ goesOn } = accountId === 'default' ? await this.syncInbound(20) : await this.syncAccount(accountId, 20));
+      }
+      this.accountPollBackoff.delete(accountId);
+    } catch {
+      // Back off repeatedly failing accounts
+      const failures = (this.accountPollBackoff.get(accountId)?.consecutiveFailures ?? 0) + 1;
+      const backoffMs = Math.min(15 * 60_000, this.pollIntervalMs * (2 ** Math.min(failures - 1, 4)));
+      this.accountPollBackoff.set(accountId, { consecutiveFailures: failures, nextEligibleAt: Date.now() + backoffMs });
+    } finally {
+      this.pollingAccounts.delete(accountId);
+    }
   }
 
   private mapEmailRow(r: {
@@ -422,7 +483,14 @@ export class EmailService {
     this.disposed = true;
     this.disposeController.abort(new Error('EmailService disposed'));
     this.supervisor.stop();
-    for (const id of this.openedFiles.keys()) this.forgetOpened(id);
+    this.forgetFiles();
+  }
+
+  /** Lets go of what was fetched of these files, or of all. */
+  private forgetFiles(ids?: readonly string[]): void {
+    if (ids?.length === 0) return;
+    for (const id of ids ?? this.openedFiles.keys()) this.forgetOpened(id);
+    this.transport?.onFilesGone?.(ids);
   }
 
   private isUnresolvedSecretRef(value: string | undefined): boolean {
@@ -583,7 +651,13 @@ export class EmailService {
     return this.resolveDefaultMailConfigAsync('SMTP', 587);
   }
 
-  ingestInbound(input: {
+  ingestInbound(input: Parameters<EmailService['storeInbound']>[0]): EmailMessageRecord {
+    const mail = this.storeInbound(input);
+    this.mailsChanged();
+    return mail;
+  }
+
+  private storeInbound(input: {
     readonly fromAddr: string;
     readonly rawFromAddr?: string | undefined;
     readonly alreadyDecodedRfc2047?: boolean | undefined;
@@ -654,12 +728,13 @@ export class EmailService {
         ? (this.db.query<{ thread_id: string | null }, [string, string]>('SELECT thread_id FROM mod_emails WHERE message_id = ? AND account_id = ? LIMIT 1').get(inReplyTo, acctScope)?.thread_id
           ?? localThread(acctScope, inReplyTo))
         : localThread(acctScope, bareSubject(subject) || finalId));
+    const missesSomething = input.received === 'not known' || input.isIncomplete === true;
 
     this.db.transaction(() => {
       this.db.query(
         `INSERT OR IGNORE INTO mod_emails
-         (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status, attachment_tries, reply_to)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, folder, from_addr, to_addr, subject, body, received_at, account_id, thread_id, message_id, in_reply_to, references_hdr, uid, flags_json, triage_status, refusals, ask_at, reply_to)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         finalId,
         folder,
@@ -676,9 +751,15 @@ export class EmailService {
         input.uid ?? null,
         input.flags ? JSON.stringify(input.flags) : null,
         isReceived ? 'new' : null,
-        input.received === 'not known' || input.isIncomplete ? LOOK_AGAIN_TRIES : null,
+        missesSomething ? 0 : null,
+        missesSomething ? 0 : null,
         input.replyTo ?? null,
       );
+      if (messageId && !input.threadId) {
+        // An older mail can come in after its answers, which then wait under its id.
+        this.db.query('UPDATE mod_emails SET thread_id = ? WHERE thread_id = ? AND account_id = ?')
+          .run(derivedThreadId, localThread(acctScope, messageId), acctScope);
+      }
       for (const att of input.attachments ?? []) this.storeAttachment(finalId, att);
       if (input.received !== undefined && input.received !== 'not known') keepReceivedAttachments(this.db, finalId, input.received);
     })();
@@ -705,6 +786,42 @@ export class EmailService {
 
   private isStored(id: string): boolean {
     return this.db.query<{ x: number }, [string]>('SELECT 1 AS x FROM mod_emails WHERE id = ?').get(id) !== null;
+  }
+
+  /** The accounts under which mails of this one can be stored: itself, and those its mailbox was connected as before. */
+  private namesOf(accountId: string): readonly string[] {
+    const account = this.accounts.getAccount(accountId);
+    return account ? [accountId, ...otherNames(this.db, account).earlier] : [accountId];
+  }
+
+  /**
+   * Gives what a fetched mail is known as here, made with the account it was stored under first. `messageId` tells
+   * mails apart whose number is not theirs alone. When a mail came from an account that was removed, the mailbox is the
+   * same, and this account gets all its mails.
+   */
+  private namesOfMails(account: EmailAccountRecord): (externalId: (name: string) => string, messageId?: string) => string {
+    const { earlier, possible } = otherNames(this.db, account);
+    const names = [account.id, ...earlier];
+    let others = possible;
+    const isIt = (id: string, messageId: string | undefined, isSure: boolean): boolean => {
+      const stored = this.db.query<{ messageId: string | null }, [string, string]>(
+        'SELECT message_id AS messageId FROM mod_emails WHERE id IN (?, ?)',
+      ).get(externalMailId(id), sentMailId(id));
+      if (!stored || messageId === undefined) return stored !== null;
+      return !isOtherMail(stored.messageId, messageId) && (isSure || (stored.messageId !== null && messageId !== ''));
+    };
+    return (externalId, messageId) => {
+      if (names.length === 1 && others.length === 0) return externalId(account.id);
+      const known = names.find((name) => isIt(externalId(name), name === account.id ? undefined : messageId, true));
+      if (known !== undefined) return externalId(known);
+      const former = others.find((name) => isIt(externalId(name), messageId, false));
+      if (former === undefined) return externalId(account.id);
+      takeOverMails(this.db, former, account.id);
+      this.mailsChanged();
+      others = others.filter((name) => name !== former);
+      names.push(former);
+      return externalId(former);
+    };
   }
 
   /** The date of the oldest mail fetched for an account, as an ISO time. */
@@ -764,12 +881,14 @@ export class EmailService {
     return row;
   }
 
-  /** The mailbox on an IMAP server that a mail came from, and what stands for it in the ids of its mails. */
-  private async imapMailboxOf(accountId: string): Promise<{ readonly mailbox: ImapMailbox; readonly externalScope: string } | undefined> {
+  /** The mailbox on an IMAP server that the mails of an account come from. */
+  private async imapMailboxOf(accountId: string): Promise<ImapSource | undefined> {
     const sockets = { dnsLookupFn: this.transport?.dnsLookupFn, socketFactory: this.transport?.imapSocketFactory };
+    const hadNumberIn = (names: readonly string[]) => (mailId: string, numbering: number, uid: number): boolean =>
+      names.some((name) => mailId === externalMailId(`imap:${name}:${numbering}:${uid}`));
     if (accountId === 'default') {
       const configured = await this.resolveDefaultImapConfigAsync();
-      return configured ? { mailbox: { ...configured, ...sockets }, externalScope: configured.host } : undefined;
+      return configured ? { mailbox: { ...configured, ...sockets }, hadNumber: hadNumberIn([configured.host]) } : undefined;
     }
     const account = this.accounts.getAccount(accountId);
     if (account?.provider !== 'imap-smtp' || !account.imapHost) return undefined;
@@ -777,7 +896,7 @@ export class EmailService {
     if (!creds?.username || !creds.password) return undefined;
     return {
       mailbox: { host: account.imapHost, port: account.imapPort ?? 993, user: creds.username, pass: creds.password, ...sockets },
-      externalScope: accountId,
+      hadNumber: hadNumberIn(this.namesOf(accountId)),
     };
   }
 
@@ -806,7 +925,7 @@ export class EmailService {
         return fetchImapFile({ ...source.mailbox, signal }, {
           uid,
           messageId,
-          isNumberedBy: (numbering) => row.emailId === externalMailId(`imap:${source.externalScope}:${numbering}:${uid}`),
+          isNumberedBy: (numbering) => source.hadNumber(row.emailId, numbering, uid),
         }, place);
       }
       const request = await this.apiRequestOf(accountId, place.in === 'gmail' ? 'gmail-oauth' : 'msgraph-oauth', signal);
@@ -871,10 +990,10 @@ export class EmailService {
   }
 
   /** An attachment with its file; a very large one comes in pieces, each from its `offset` on. */
-  async getAttachment(attachmentId: string, sessionId?: string, offset = 0): Promise<AttachmentPiece> {
+  async getAttachment(attachmentId: string, sessionId?: string, offset = 0, signal?: AbortSignal): Promise<AttachmentPiece> {
     const row = this.attachmentRow(attachmentId);
     const end = offset + FILE_PIECE_BYTES;
-    const bytes = await this.attachmentBytes(row, end);
+    const bytes = await this.attachmentBytes(row, end, signal);
     this.recordOpened(sessionId, row, bytes);
     const { id, emailId, filename, contentType, createdAt } = row;
     return {
@@ -983,6 +1102,7 @@ export class EmailService {
       givenInReplyTo !== undefined ? 1 : 0,
       givenInReplyTo !== undefined || givenReferences !== undefined ? 1 : 0,
     );
+    this.mailsChanged();
     return this.readRawRow(id)!;
   }
 
@@ -1078,11 +1198,24 @@ export class EmailService {
   }
 
   private deleteMail(id: string, folder: EmailFolder): boolean {
-    return this.db.transaction(() => {
-      if (this.db.query('DELETE FROM mod_emails WHERE id = ? AND folder = ?').run(id, folder).changes === 0) return false;
-      this.db.query('DELETE FROM mod_email_attachments WHERE email_id = ?').run(id);
-      return true;
+    const files = this.db.transaction(() => {
+      if (this.db.query('DELETE FROM mod_emails WHERE id = ? AND folder = ?').run(id, folder).changes === 0) return undefined;
+      return this.db.query<{ id: string }, [string]>('DELETE FROM mod_email_attachments WHERE email_id = ? RETURNING id').all(id);
     })();
+    if (!files) return false;
+    this.forgetFiles(files.map((file) => file.id));
+    this.mailsChanged();
+    return true;
+  }
+
+  removeAccount(id: string): boolean {
+    // Its mails can go to another account of the same mailbox, so they are looked up before.
+    const files = this.db.query<{ id: string }, [string]>(
+      'SELECT a.id FROM mod_email_attachments a JOIN mod_emails m ON m.id = a.email_id WHERE m.account_id = ?',
+    ).all(id);
+    const removed = this.accounts.removeAccount(id);
+    this.forgetFiles(files.map((file) => file.id));
+    return removed;
   }
 
   deleteDraft(id: string): boolean {
@@ -1103,6 +1236,7 @@ export class EmailService {
   private placeGmailMail(row: { readonly id: string; readonly from_addr: string; readonly to_addr: string }, labels: readonly string[]): void {
     this.db.query('UPDATE mod_emails SET folder = ?, flags_json = ? WHERE id = ?')
       .run(storedGmailFolder(labels, { from: row.from_addr, to: row.to_addr }), JSON.stringify(labels), row.id);
+    this.mailsChanged();
   }
 
   /** Follow what happened in Gmail to mails that are stored here. */
@@ -1131,25 +1265,23 @@ export class EmailService {
     readonly externalId: (gmailId: string) => string;
     readonly request: GmailRequest;
     readonly mails: 'without labels' | 'with labels';
-    /** Only mails received since then. */
-    readonly since?: number | undefined;
     /** Set where the stored dates of these mails are not their own. */
     readonly ignoreDates?: boolean | undefined;
     /** The address of the mailbox. */
-    readonly ownAddress: () => Promise<string | undefined>;
+    readonly ownAddress?: string | undefined;
     readonly isStale: () => boolean;
   }): Promise<void> {
     const isFirstLook = input.mails === 'without labels';
     const rows = this.db.query<
       { id: string; folder: string; from_addr: string; to_addr: string; flags_json: string | null; received_at: number },
-      [string, number]
+      [string]
     >(
       `SELECT id, folder, from_addr, to_addr, flags_json, received_at FROM mod_emails
-       WHERE account_id = ? AND received_at >= ? AND uid IS NULL AND id LIKE 'ext\\_%' ESCAPE '\\'
+       WHERE account_id = ? AND uid IS NULL AND id LIKE 'ext\\_%' ESCAPE '\\'
          AND flags_json IS ${isFirstLook ? 'NULL' : 'NOT NULL'}`,
-    ).all(input.accountId, input.since ?? 0);
+    ).all(input.accountId);
     if (rows.length === 0) return;
-    const own = new Set([extractCanonicalEmailAddress((await input.ownAddress()) ?? '')]);
+    const own = new Set([extractCanonicalEmailAddress(input.ownAddress ?? '')]);
     const after = input.ignoreDates
       ? undefined
       : rows.reduce((min, r) => Math.min(min, r.received_at), Number.MAX_SAFE_INTEGER) - 24 * 3600_000;
@@ -1158,7 +1290,7 @@ export class EmailService {
     if (input.isStale()) return;
     const found = new Map<string, string[]>();
     lists.forEach((list, i) => {
-      for (const gmailId of list.ids) {
+      for (const gmailId of list) {
         const id = externalMailId(input.externalId(gmailId));
         const known = found.get(id);
         if (known) known.push(labels[i]!);
@@ -1171,7 +1303,6 @@ export class EmailService {
     }
     own.delete('');
     const isOwn = (row: { readonly from_addr: string }): boolean => own.has(extractCanonicalEmailAddress(row.from_addr));
-    const complete = lists.every((list) => list.complete);
     this.db.transaction(() => {
       for (const row of rows) {
         const before = this.storedGmailLabels(row.flags_json);
@@ -1179,13 +1310,14 @@ export class EmailService {
         const now = found.get(row.id);
         if (now) {
           this.placeGmailMail(row, now);
-        } else if (!complete || row.folder === 'sent') {
+        } else if (row.folder === 'sent') {
           continue;
         } else if (before?.includes('DRAFT')) {
           if (isOwn(row)) this.deleteDraft(row.id);
         } else if (isFirstLook && isOwn(row)) {
           // Gmail stores a draft anew at each change and forgets the version before, which 4.3.0 kept as a mail.
           this.db.query("UPDATE mod_emails SET folder = 'drafts', flags_json = ? WHERE id = ?").run(JSON.stringify(['\\Draft']), row.id);
+          this.mailsChanged();
         } else {
           this.placeGmailMail(row, []);
         }
@@ -1197,7 +1329,7 @@ export class EmailService {
     accountId: string,
     limit = 20,
     signal?: AbortSignal,
-  ): Promise<{ readonly synced: number; readonly provider: EmailAccountProvider }> {
+  ): Promise<{ readonly synced: number; readonly provider: EmailAccountProvider; readonly goesOn?: boolean | undefined }> {
     if (this.disposed) {
       throw new Error('EmailService has been disposed');
     }
@@ -1206,287 +1338,432 @@ export class EmailService {
     return runSingleFlight(
       this.inFlightAccountSyncs,
       key,
-      (sharedSignal) => this.syncAccountInner(accountId, limit, sharedSignal),
+      async (sharedSignal) => {
+        const account = this.accounts.getAccount(accountId);
+        if (!account) throw new Error(`Unknown email account: ${accountId}`);
+        const mailbox = await this.mailboxOfAccount(account);
+        return { provider: account.provider, ...(await this.syncMailbox(mailbox, limit, AbortSignal.any([this.disposeController.signal, sharedSignal]))) };
+      },
       signal,
     );
   }
 
-  private async syncAccountInner(
-    accountId: string,
-    limit = 20,
-    signal?: AbortSignal,
-  ): Promise<{ readonly synced: number; readonly provider: EmailAccountProvider }> {
-    if (this.disposed) {
-      throw new Error('EmailService has been disposed');
-    }
-    const effectiveSignal = signal
-      ? AbortSignal.any([this.disposeController.signal, signal])
-      : this.disposeController.signal;
-    const account = this.accounts.getAccount(accountId);
-    if (!account) throw new Error(`Unknown email account: ${accountId}`);
-    const startGen = this.accounts.getAccountGeneration(accountId);
-    const isAccountStale = (): boolean => effectiveSignal.aborted || isAccountChanged();
-    const isAccountChanged = (): boolean => {
-      if (this.disposed) return true;
-      if (this.accounts.getAccountGeneration(accountId) !== startGen) return true;
-      const current = this.accounts.getAccount(accountId);
-      if (
-        !current
-        || current.provider !== account.provider
-        || current.emailAddress !== account.emailAddress
-        || current.imapHost !== account.imapHost
-        || current.imapPort !== account.imapPort
-        || current.tokenEndpoint !== account.tokenEndpoint
-        || current.tenantId !== account.tenantId
-        || current.updatedAt !== account.updatedAt
-      ) {
-        return true;
-      }
-      return false;
-    };
-    let synced = 0;
-    if (account.provider === 'gmail-oauth') {
-      const cursor = this.supervisor.getCursor(accountId, 'INBOX');
-      const externalId = (gmailId: string): string => `gmail:${accountId}:${gmailId}`;
-      const delta = await this.accounts.syncGmailDelta(accountId, cursor?.historyId, limit, {
-        isAlreadyIngested: (gmailId) => this.isStored(externalMailId(externalId(gmailId))),
-        signal: effectiveSignal,
-      });
-      if (isAccountStale()) return { synced: 0, provider: 'gmail-oauth' };
-      for (const m of delta.messages) {
-        if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
-        // Sent from here, so it is in the Sent folder already
-        if (m.folder === 'sent' && this.isStored(sentMailId(m.externalId))) continue;
-        const isNew = !this.isStored(externalMailId(m.externalId));
-        this.ingestInbound({ ...m, accountId });
-        if (isNew) synced += 1;
-      }
-      if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
-      this.applyGmailChanges(delta.changes ?? [], externalId);
-      if (delta.nextHistoryId) {
-        this.supervisor.saveCursor({
-          accountId,
-          mailbox: 'INBOX',
-          historyId: delta.nextHistoryId,
-          ...(delta.historyReset ? { resetHistoryId: true } : {}),
-        });
-      } else if (delta.historyReset) {
-        this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: null });
-      }
-      this.catchUpOldMails(accountId, this.gmailLookUp(externalId, accountId), isAccountChanged);
-      if (delta.historyReset) this.gmailChangesMissed.add(accountId);
-      if (this.gmailChangesMissed.has(accountId) || !this.gmailFoldersChecked.has(accountId)) {
-        try {
-          const input = {
-            accountId,
-            externalId,
-            request: await this.accounts.gmailRequest(accountId, effectiveSignal),
-            ownAddress: async () => account.emailAddress,
-            isStale: isAccountStale,
-          };
-          await this.alignGmailFolders({ ...input, mails: 'without labels' });
-          if (this.gmailChangesMissed.has(accountId)) await this.alignGmailFolders({ ...input, mails: 'with labels' });
-          if (isAccountStale()) return { synced, provider: 'gmail-oauth' };
-          this.gmailFoldersChecked.add(accountId);
-          this.gmailChangesMissed.delete(accountId);
-        } catch { /* the mails are here; their folders are looked at again with the next sync */ }
-      }
-      return { synced, provider: 'gmail-oauth' };
-    }
-    if (account.provider === 'msgraph-oauth') {
-      // An account synced by 4.3.0 or before has mails but no mark; the oldest of them is where to go on from,
-      // which also brings in what was skipped then.
-      const syncedUntil = this.supervisor.getCursor(accountId, 'INBOX')?.historyId ?? this.oldestFetchedAt(accountId);
-      const inbox = await this.accounts.syncMicrosoftGraph(accountId, limit, {
-        ...(syncedUntil !== undefined ? { syncedUntil } : {}),
-        isAlreadyIngested: (id) => this.isStored(externalMailId(`msgraph:${accountId}:${id}`)),
-        signal: effectiveSignal,
-      });
-      if (isAccountStale()) return { synced: 0, provider: 'msgraph-oauth' };
-      for (const m of inbox.messages) {
-        if (isAccountStale()) return { synced, provider: 'msgraph-oauth' };
-        const isNew = !this.isStored(externalMailId(m.externalId));
-        this.ingestInbound({ ...m, accountId });
-        if (isNew) synced += 1;
-      }
-      if (isAccountStale()) return { synced, provider: 'msgraph-oauth' };
-      if (inbox.syncedUntil !== undefined) {
-        this.supervisor.saveCursor({ accountId, mailbox: 'INBOX', historyId: inbox.syncedUntil });
-      }
-      this.catchUpOldMails(accountId, this.apiLookUp(accountId, 'msgraph-oauth', async (api, mail, signal) => {
-        const id = mail.messageId ? await findOutlookMail(api, mail.messageId) : undefined;
-        return id === undefined ? undefined : this.accounts.readOutlookMail(accountId, id, signal);
-      }), isAccountChanged);
-      return { synced, provider: 'msgraph-oauth' };
-    }
-    const creds = await this.accounts.readCredentialsAsync(accountId);
-    if (isAccountStale()) return { synced: 0, provider: 'imap-smtp' };
-    if (!account.imapHost || !creds?.username || !creds.password) {
-      throw new Error(`IMAP credentials incomplete for account "${accountId}"`);
-    }
-    const cursor = this.supervisor.getCursor(accountId, 'INBOX');
-    const mailbox: ImapMailbox = {
-      host: account.imapHost,
-      port: account.imapPort ?? 993,
-      user: creds.username,
-      pass: creds.password,
-      dnsLookupFn: this.transport?.dnsLookupFn,
-      socketFactory: this.transport?.imapSocketFactory,
-    };
-    const fetched = await fetchRecentViaImap({
-      ...mailbox,
-      limit,
-      ...(cursor?.lastUid !== undefined ? { sinceUid: cursor.lastUid } : {}),
-      ...(cursor?.uidValidity !== undefined ? { expectedUidValidity: cursor.uidValidity } : {}),
-      signal: effectiveSignal,
-    });
-    if (isAccountStale()) return { synced: 0, provider: 'imap-smtp' };
-    let maxUid = cursor?.lastUid ?? 0;
-    let uidValidity = cursor?.uidValidity;
-    let uidValidityReset = false;
-    for (const m of fetched) {
-      if (isAccountStale()) return { synced, provider: 'imap-smtp' };
-      if (m.uidValidity !== undefined) {
-        if (!uidValidityReset && cursor?.uidValidity !== undefined && m.uidValidity !== cursor.uidValidity) {
-          maxUid = 0;
-          uidValidityReset = true;
-        }
-        uidValidity = m.uidValidity;
-      }
-      if (m.uid !== undefined && m.uid > maxUid) maxUid = m.uid;
-      const externalId = m.uid !== undefined
-        ? `imap:${accountId}:${uidValidity ?? 0}:${m.uid}`
-        : `imap:${accountId}:${m.fromAddr}|${m.subject}|${m.body.slice(0, 256)}`;
-      const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
-      const before = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
-      this.ingestInbound({
-        externalId,
-        accountId,
-        fromAddr: m.fromAddr,
-        ...(m.rawFromAddr ? { rawFromAddr: m.rawFromAddr } : {}),
-        alreadyDecodedRfc2047: true,
-        toAddr: m.toAddr,
-        ...(m.replyTo ? { replyTo: m.replyTo } : {}),
-        subject: m.subject,
-        body: m.body,
-        ...(m.receivedAt !== undefined ? { receivedAt: m.receivedAt } : {}),
-        ...(m.arrivedAt !== undefined ? { arrivedAt: m.arrivedAt } : {}),
-        ...(m.messageId ? { messageId: m.messageId } : {}),
-        ...(m.inReplyTo ? { inReplyTo: m.inReplyTo } : {}),
-        ...(m.references ? { references: m.references } : {}),
-        ...(m.uid !== undefined ? { uid: m.uid } : {}),
-        ...(m.flags ? { flags: m.flags } : {}),
-        ...(m.attachments ? { received: m.attachments } : {}),
-        isIncomplete: m.incomplete !== undefined,
-      });
-      if (before === 0) synced += 1;
-    }
-    if (isAccountStale()) return { synced, provider: 'imap-smtp' };
-    if (maxUid > 0 || uidValidity !== undefined || uidValidityReset) {
-      this.supervisor.saveCursor({
-        accountId,
-        mailbox: 'INBOX',
-        ...(uidValidity !== undefined ? { uidValidity } : {}),
-        ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
-      });
-    }
-    this.catchUpImap({ accountId, mailbox, uidValidity: uidValidity ?? 0, externalScope: accountId, isStopped: isAccountChanged });
-    return { synced, provider: 'imap-smtp' };
-  }
-
-  /** Do something for the stored mails of an account beside its syncs, once at a time. */
-  private catchUp(what: string, work: () => Promise<void>): void {
-    if (this.catchingUp.has(what)) return;
-    this.catchingUp.add(what);
-    void work()
-      .catch(() => { /* the next sync goes on with it */ })
-      .finally(() => this.catchingUp.delete(what));
-  }
-
-  /** Put the mails right that earlier versions stored from an IMAP mailbox, without making the sync wait for it. */
-  private catchUpImap(input: {
-    readonly accountId: string;
-    readonly mailbox: ImapMailbox;
-    readonly uidValidity: number;
-    /** What stands for the mailbox in the ids of its mails. */
-    readonly externalScope: string;
-    readonly isStopped: () => boolean;
-  }): void {
-    const { accountId, uidValidity, isStopped } = input;
-    const mailbox = { ...input.mailbox, signal: this.disposeController.signal };
-    const storedId = (uid: number, numbering = uidValidity): string => externalMailId(`imap:${input.externalScope}:${numbering}:${uid}`);
-    this.catchUp(`texts of ${accountId}`, () => rereadOldImapMails({ db: this.db, accountId, mailbox, uidValidity, storedId, isStopped }));
-    this.catchUpOldMails(accountId, {
-      isImap: true,
-      // Every look logs in anew
-      atOnce: 25,
-      pauseMs: 5_000,
-      lookUp: async (mails) => {
-        const known = mails.flatMap((mail) => (mail.uid === null ? [] : [{
-          mail, uid: mail.uid, messageId: mail.messageId, isTextBroken: mail.isTextBroken,
-          isNumberedBy: (numbering: number) => mail.id === storedId(mail.uid!, numbering),
-        }]));
-        const found = await readStoredImapMails(mailbox, known);
-        return new Map([...found].map(([{ mail }, now]) => [mail, now]));
+  private async mailboxOfAccount(account: EmailAccountRecord): Promise<ConnectedMailbox> {
+    const startGen = this.accounts.getAccountGeneration(account.id);
+    const common = {
+      accountId: account.id,
+      key: account.id,
+      address: account.emailAddress,
+      nameOf: this.namesOfMails(account),
+      isGone: (): boolean => {
+        if (this.disposed || this.accounts.getAccountGeneration(account.id) !== startGen) return true;
+        const current = this.accounts.getAccount(account.id);
+        return !current
+          || current.provider !== account.provider
+          || current.emailAddress !== account.emailAddress
+          || current.imapHost !== account.imapHost
+          || current.imapPort !== account.imapPort
+          || current.tokenEndpoint !== account.tokenEndpoint
+          || current.tenantId !== account.tenantId
+          || current.updatedAt !== account.updatedAt;
       },
-    }, isStopped);
+    };
+    if (account.provider !== 'imap-smtp') return { ...common, kind: account.provider === 'gmail-oauth' ? 'gmail' : 'outlook' };
+    const source = await this.imapMailboxOf(account.id);
+    if (!source) throw new Error(`IMAP credentials incomplete for account "${account.id}"`);
+    return { ...common, kind: 'imap', source };
   }
 
-  /** Looks up mails in Gmail or Outlook, one after the other. */
-  private apiLookUp(
-    accountId: string,
-    provider: 'gmail-oauth' | 'msgraph-oauth',
-    lookUp: (api: MailApi, mail: OldMail, signal: AbortSignal, request: AccountRequest) => Promise<FoundMail | undefined>,
-  ): OldMailLookUp {
+  /** The mailbox set up in the settings. */
+  private async defaultMailbox(): Promise<ConnectedMailbox | undefined> {
+    const isGone = (): boolean => this.disposed;
+    const gmail = await this.configuredGmail();
+    if (gmail) {
+      const { address } = await readGmailProfile((url) => gmail(url, this.disposeController.signal));
+      return {
+        kind: 'gmail', accountId: 'default', key: address ? `default-gmail:${address.toLowerCase()}` : 'default-gmail', address, isGone,
+        nameOf: (externalId) => externalId('default'),
+      };
+    }
+    const source = await this.imapMailboxOf('default');
+    if (!source) return undefined;
+    const { host, user } = source.mailbox;
+    return { kind: 'imap', accountId: 'default', key: `default-imap:${host}:${user}`, isGone, nameOf: (externalId) => externalId(host), source };
+  }
+
+  /**
+   * Fetches what came in since the last time, up to `limit` mails. `goesOn` when there is more; the next call goes on
+   * with it.
+   */
+  private async syncMailbox(mailbox: ConnectedMailbox, limit: number, signal: AbortSignal): Promise<{ readonly synced: number; readonly goesOn: boolean }> {
+    const synced = mailbox.kind === 'imap' ? await this.syncImapMailbox(mailbox, limit, signal)
+      : mailbox.kind === 'gmail' ? await this.syncGmailMailbox(mailbox, limit, signal)
+        : await this.syncOutlookMailbox(mailbox, limit, signal);
+    if (this.older.answersAgain(mailbox.key)) this.mailsChanged();
+    return synced;
+  }
+
+  /** Asks Gmail or Outlook for a mailbox. */
+  private async askerOf(mailbox: ConnectedMailbox, signal: AbortSignal): Promise<AccountRequest> {
+    const request = await this.apiRequestOf(mailbox.accountId, mailbox.kind === 'gmail' ? 'gmail-oauth' : 'msgraph-oauth', signal);
+    if (!request) throw new Error('This mailbox is not connected any more');
+    return request;
+  }
+
+  private async syncGmailMailbox(mailbox: ConnectedMailbox, limit: number, signal: AbortSignal): Promise<{ readonly synced: number; readonly goesOn: boolean }> {
+    const { accountId, key } = mailbox;
+    const isStale = (): boolean => signal.aborted || mailbox.isGone();
+    const externalId = (gmailId: string): string => mailbox.nameOf((name) => gmailExternalId(name, gmailId));
+    const cursor = this.supervisor.getCursor(key, 'INBOX');
+    const ask = await this.askerOf(mailbox, signal);
+    const request: GmailRequest = (url) => ask(url, signal);
+    const delta = await syncGmail(request, cursor?.historyId, limit, {
+      isStored: (gmailId) => this.isStored(externalMailId(externalId(gmailId))), signal,
+    });
+    if (isStale()) return { synced: 0, goesOn: false };
+    const isFollowed = cursor?.historyId !== undefined && !delta.historyReset;
+    if (this.noteGap(mailbox, isFollowed, delta.messages) && !isFollowed) this.gmailChangesMissed.add(key);
+    const synced = this.keepFetched(mailbox, delta.messages);
+    if (isStale()) return { synced, goesOn: false };
+    this.applyGmailChanges(delta.changes, externalId);
+    if (delta.nextHistoryId) {
+      this.supervisor.saveCursor({ accountId: key, mailbox: 'INBOX', historyId: delta.nextHistoryId, resetHistoryId: delta.historyReset });
+    } else if (delta.historyReset) {
+      this.supervisor.saveCursor({ accountId: key, mailbox: 'INBOX', historyId: null });
+    }
+    this.catchUp(mailbox);
+    if (this.gmailChangesMissed.has(key) || !this.gmailFoldersChecked.has(key)) {
+      try {
+        const input = { accountId, externalId, request, ownAddress: mailbox.address, isStale };
+        // Mails of the mailbox in the settings that 4.3.0 and before stored carry the time they were fetched as their date.
+        await this.alignGmailFolders({ ...input, mails: 'without labels', ignoreDates: accountId === 'default' });
+        if (this.gmailChangesMissed.has(key)) await this.alignGmailFolders({ ...input, mails: 'with labels' });
+        if (isStale()) return { synced, goesOn: false };
+        this.gmailFoldersChecked.add(key);
+        this.gmailChangesMissed.delete(key);
+      } catch { /* the mails are here; their folders are looked at again with the next sync */ }
+    }
+    return { synced, goesOn: delta.goesOn };
+  }
+
+  private async syncOutlookMailbox(mailbox: ConnectedMailbox, limit: number, signal: AbortSignal): Promise<{ readonly synced: number; readonly goesOn: boolean }> {
+    const { accountId, key } = mailbox;
+    const isStale = (): boolean => signal.aborted || mailbox.isGone();
+    // Up to where it was fetched before it was connected again. An account synced by 4.3.0 or before has mails but no
+    // mark; the oldest of them is where to go on from, which also brings in what was skipped then.
+    const before = readWalk(this.db, key, GAP)?.until;
+    const syncedUntil = this.supervisor.getCursor(key, 'INBOX')?.historyId
+      ?? (before !== undefined ? new Date(before).toISOString() : this.oldestFetchedAt(accountId));
+    const inbox = await syncOutlook(await this.askerOf(mailbox, signal), {
+      limit, syncedUntil, isStored: this.isKnownIn(mailbox), signal,
+    });
+    if (isStale()) return { synced: 0, goesOn: false };
+    if (syncedUntil === undefined) this.noteFirstMails(key, inbox.messages);
+    const synced = this.keepFetched(mailbox, inbox.messages);
+    if (isStale()) return { synced, goesOn: false };
+    if (inbox.syncedUntil !== undefined) {
+      this.supervisor.saveCursor({ accountId: key, mailbox: 'INBOX', historyId: inbox.syncedUntil });
+      if (before !== undefined) dropWalks(this.db, key, GAP);
+    }
+    this.catchUp(mailbox);
+    return { synced, goesOn: inbox.goesOn };
+  }
+
+  private async syncImapMailbox(
+    mailbox: Extract<ConnectedMailbox, { kind: 'imap' }>, limit: number, signal: AbortSignal,
+  ): Promise<{ readonly synced: number; readonly goesOn: boolean }> {
+    const { key, source } = mailbox;
+    const isStale = (): boolean => signal.aborted || mailbox.isGone();
+    if (isStale()) return { synced: 0, goesOn: false };
+    const cursor = this.supervisor.getCursor(key, 'INBOX');
+    const { messages, goesOn } = await fetchNewViaImap({
+      ...source.mailbox, limit, sinceUid: cursor?.lastUid, expectedUidValidity: cursor?.uidValidity, signal,
+    });
+    if (isStale()) return { synced: 0, goesOn: false };
+    const numbering = messages.findLast((m) => m.uidValidity !== undefined)?.uidValidity ?? cursor?.uidValidity;
+    const isRenumbered = cursor?.uidValidity !== undefined && numbering !== cursor.uidValidity;
+    this.noteGap(mailbox, cursor?.lastUid !== undefined && !isRenumbered, messages);
+    const synced = this.keepFetchedViaImap(mailbox, messages, numbering ?? 0);
+    if (isStale()) return { synced, goesOn: false };
+    const lastUid = Math.max(isRenumbered ? 0 : cursor?.lastUid ?? 0, ...messages.map(({ uid }) => uid ?? 0));
+    if (lastUid > 0 || numbering !== undefined) {
+      this.supervisor.saveCursor({
+        accountId: key,
+        mailbox: 'INBOX',
+        ...(numbering !== undefined ? { uidValidity: numbering } : {}),
+        ...(lastUid > 0 || isRenumbered ? { lastUid } : {}),
+      });
+    }
+    this.catchUp(mailbox);
+    return { synced, goesOn };
+  }
+
+  /** Whether a mail in Gmail or Outlook is stored here, also as one that was sent from here. */
+  private isKnownIn(mailbox: ConnectedMailbox): (remoteId: string) => boolean {
+    return (remoteId) => {
+      const externalId = this.remoteName(mailbox, remoteId);
+      return this.isStored(externalMailId(externalId)) || this.isStored(sentMailId(externalId));
+    };
+  }
+
+  private remoteName({ kind, nameOf }: ConnectedMailbox, remoteId: string): string {
+    return nameOf((name) => (kind === 'gmail' ? gmailExternalId(name, remoteId) : `msgraph:${name}:${remoteId}`));
+  }
+
+  /** Stores mails from Gmail or Outlook; returns how many were not here yet. The lists hear of them unless `isQuiet`. */
+  private keepFetched(mailbox: ConnectedMailbox, mails: readonly FetchedMail[], isQuiet = false): number {
+    const isKnown = this.isKnownIn(mailbox);
+    let kept = 0;
+    for (const mail of mails) {
+      if (mailbox.isGone()) break;
+      if (isKnown(mail.remoteId)) continue;
+      this.storeInbound({ ...mail, externalId: this.remoteName(mailbox, mail.remoteId), accountId: mailbox.accountId });
+      kept += 1;
+    }
+    if (kept > 0 && !isQuiet) this.mailsChanged();
+    return kept;
+  }
+
+  /** The same for mails from an IMAP server. */
+  private keepFetchedViaImap(
+    mailbox: Extract<ConnectedMailbox, { kind: 'imap' }>, mails: readonly ImapFetchedMessage[], numbering: number, isQuiet = false,
+  ): number {
+    let kept = 0;
+    for (const mail of mails) {
+      if (mailbox.isGone()) break;
+      const { uidValidity: _, attachments, ...rest } = mail;
+      const externalId = mailbox.nameOf(
+        (name) => (mail.uid !== undefined ? `imap:${name}:${numbering}:${mail.uid}` : `imap:${name}:${mail.fromAddr}|${mail.subject}|${mail.body.slice(0, 256)}`),
+        mail.messageId ?? '',
+      );
+      if (this.isStored(externalMailId(externalId)) || this.hadOtherNumber(mailbox, numbering, mail)) continue;
+      this.storeInbound({ ...rest, received: attachments, externalId, accountId: mailbox.accountId, alreadyDecodedRfc2047: true });
+      kept += 1;
+    }
+    if (kept > 0 && !isQuiet) this.mailsChanged();
+    return kept;
+  }
+
+  /** Whether a mail was stored before its server numbered the mailbox anew. */
+  private hadOtherNumber(
+    { accountId, source }: Extract<ConnectedMailbox, { kind: 'imap' }>,
+    numbering: number,
+    mail: { readonly messageId?: string | undefined } & Partial<Pick<ImapFetchedMessage, 'fromAddr' | 'subject' | 'receivedAt'>>,
+  ): boolean {
+    const alike = mail.messageId
+      ? this.db.query<{ id: string; uid: number }, [string, string]>(
+        'SELECT id, uid FROM mod_emails WHERE message_id = ? AND account_id = ? AND uid IS NOT NULL',
+      ).all(mail.messageId, accountId)
+      : this.db.query<{ id: string; uid: number }, [string, number, string, string]>(
+        `SELECT id, uid FROM mod_emails
+         WHERE account_id = ? AND received_at = ? AND from_addr = ? AND subject = ? AND message_id IS NULL AND uid IS NOT NULL`,
+      ).all(accountId, mail.receivedAt ?? 0, mail.fromAddr ?? '', mail.subject ?? '');
+    return alike.some(({ id, uid }) => !source.hadNumber(id, numbering, uid));
+  }
+
+  /**
+   * Called before the mails of a sync are stored. When it could not go on from where the last one ended (`isFollowed`),
+   * mails between the two can be missing. In 4.4.0 and before that went unnoticed, so a mailbox from then is looked
+   * through once, back to when it was connected. Returns whether mails were here before.
+   */
+  private noteGap({ accountId, key, kind }: ConnectedMailbox, isFollowed: boolean, mails: readonly NewMail[]): boolean {
+    const isLookedThrough = readWalk(this.db, key, GAP) !== undefined;
+    if (isFollowed && isLookedThrough) return true;
+    const last = this.newestFetched(accountId, kind === 'imap', 'received_at DESC LIMIT 1');
+    if (last === undefined) {
+      if (!isLookedThrough) this.noteFirstMails(key, mails);
+      return false;
+    }
+    const connectedAt = isLookedThrough ? last : this.firstFetched(accountId, kind === 'imap') ?? last;
+    openGap(this.db, key, (isFollowed ? connectedAt : Math.min(last, connectedAt)) - GAP_MARGIN_MS);
+    return true;
+  }
+
+  /** The first sync of a mailbox brought its newest mails, so nothing is missing above the lowest of them. */
+  private noteFirstMails(key: string, mails: readonly NewMail[]): void {
+    const times = mails.flatMap((mail) => mail.arrivedAt ?? mail.receivedAt ?? []);
+    saveWalk(this.db, key, GAP, { ...(times.length > 0 ? { place: { at: Math.min(...times) } } : {}), isDone: true });
+  }
+
+  private newestFetched(accountId: string, isImap: boolean, some: string): number | undefined {
+    return this.db.query<{ at: number | null }, [string]>(
+      `SELECT MAX(at) AS at FROM (
+         SELECT received_at AS at FROM mod_emails
+         WHERE account_id = ? AND id LIKE 'ext\\_%' ESCAPE '\\' AND uid IS ${isImap ? 'NOT NULL' : 'NULL'} ORDER BY ${some})`,
+    ).get(accountId)?.at ?? undefined;
+  }
+
+  /** When the newest mail came in of the first ones that were stored for an account; those were its newest then. */
+  private firstFetched(accountId: string, isImap: boolean): number | undefined {
+    return this.newestFetched(accountId, isImap, 'rowid LIMIT 10');
+  }
+
+  /** The next step of a list or a search through the older mails; see `OlderMails`. */
+  private async stepToOlder(key: string, wish: WalkWish, signal: AbortSignal): Promise<(Reached & { readonly kept: number }) | undefined> {
+    const account = this.accounts.getAccount(key);
+    const mailbox = account ? await this.mailboxOfAccount(account) : await this.defaultMailbox();
+    if (mailbox?.key !== key) {
+      // The settings name another mailbox now.
+      dropWalks(this.db, key);
+      return undefined;
+    }
+    // Who asked for them reads its list again; the others get them when they come to them.
+    const reached = await this.stepDown(mailbox, wish, AbortSignal.any([this.disposeController.signal, signal]), true);
+    return mailbox.isGone() ? undefined : reached;
+  }
+
+  /** The mailboxes that older mails can come from. */
+  private readonly mailboxesOnServer = (): readonly MailboxOnServer[] => [
+    ...this.db.query<{ key: string }, []>("SELECT DISTINCT mailbox AS key FROM mod_email_walks WHERE mailbox >= 'default-' AND mailbox < 'default.'")
+      .all().map(({ key }) => ({ key, name: SETTINGS_MAILBOX, isInboxOnly: !key.startsWith('default-gmail') })),
+    ...this.accounts.listAccounts().map((account) => ({ key: account.id, name: describeAccount(account), isInboxOnly: account.provider !== 'gmail-oauth' })),
+  ];
+
+  /** Fetches the next mails further down a mailbox that are not here yet, and stores them. */
+  private async stepDown(
+    mailbox: ConnectedMailbox, wish: WalkWish, signal: AbortSignal, isQuiet = false,
+  ): Promise<Reached & { readonly kept: number }> {
+    if (mailbox.kind === 'imap') {
+      const { mails, place, isDone } = await walkInbox({ ...mailbox.source.mailbox, signal }, wish, (uid, numbering, messageId) => (
+        this.isStored(externalMailId(mailbox.nameOf((name) => `imap:${name}:${numbering}:${uid}`, messageId)))
+        || (messageId !== '' && this.hadOtherNumber(mailbox, numbering, { messageId }))
+      ));
+      return { place, isDone, kept: this.keepFetchedViaImap(mailbox, mails, place.numbering ?? 0, isQuiet) };
+    }
+    const ask = await this.askerOf(mailbox, signal);
+    const isKnown = this.isKnownIn(mailbox);
+    const { mails, place, isDone } = mailbox.kind === 'gmail'
+      ? await walkGmail((url) => ask(url, signal), wish, isKnown, signal)
+      : await walkOutlook(ask, wish, isKnown, signal);
+    return { place, isDone, kept: this.keepFetched(mailbox, mails, isQuiet) };
+  }
+
+  /** Fetches the mails that came in while a mailbox was not followed. */
+  private async closeGap(mailbox: ConnectedMailbox): Promise<void> {
+    let walk = readWalk(this.db, mailbox.key, GAP);
+    while (walk && !walk.isDone && !mailbox.isGone()) {
+      const { place, isDone, kept } = await this.stepDown(mailbox, { ...walk, words: [] }, this.disposeController.signal);
+      if (mailbox.isGone()) return;
+      const now = readWalk(this.db, mailbox.key, GAP);
+      if (Bun.deepEquals(now, walk)) {
+        const isStuck = !isDone && kept === 0 && Bun.deepEquals(place, walk.place);
+        // Everything is here now down to where it began.
+        walk = { ...walk, place: isDone ? { at: Math.min(place.at, walk.until ?? place.at) } : place, isDone };
+        saveWalk(this.db, mailbox.key, GAP, walk);
+        if (isStuck) return;
+      } else {
+        // The mailbox was lost sight of once more meanwhile, so it is walked down again from the top.
+        walk = now;
+      }
+    }
+  }
+
+  /** What is still missing of a mailbox comes beside its syncs. */
+  private catchUp(mailbox: ConnectedMailbox): void {
+    this.catchUpOldMails(mailbox.accountId, mailbox.kind === 'imap', mailbox.isGone);
+    if (mailbox.kind === 'outlook' || this.closingGaps.has(mailbox.key)) return;
+    this.closingGaps.add(mailbox.key);
+    void this.closeGap(mailbox)
+      .catch(() => { /* the next sync goes on with it */ })
+      .finally(() => this.closingGaps.delete(mailbox.key));
+  }
+
+  /** How the stored mails of an account are looked up in it: those that came from an IMAP server, or the others. */
+  private oldMailLookUp(accountId: string, isImap: boolean): OldMailLookUp {
+    const notConnected = (): Error => new Error(`The email account "${accountId}" is not connected any more`);
+    if (isImap) {
+      return {
+        isImap,
+        // Every look logs in anew
+        atOnce: 25,
+        pauseMs: 5_000,
+        lookUp: async (mails, signal) => {
+          const source = await this.imapMailboxOf(accountId);
+          if (!source) throw notConnected();
+          const answers = await readStoredImapMails({ ...source.mailbox, signal }, mails.map((mail) => ({
+            mail, uid: mail.uid ?? 0, messageId: mail.messageId, isTextBroken: mail.isTextBroken,
+            isNumberedBy: (numbering: number) => source.hadNumber(mail.id, numbering, mail.uid ?? 0),
+          })));
+          return new Map([...answers].map(([{ mail }, answer]) => [mail, answer]));
+        },
+      };
+    }
     return {
-      isImap: false,
+      isImap,
       atOnce: 1,
       pauseMs: 0,
-      lookUp: async (mails) => {
-        const { signal } = this.disposeController;
-        const request = await this.apiRequestOf(accountId, provider, signal);
-        if (!request) throw new Error(`The email account "${accountId}" is not connected any more`);
-        const found = new Map<OldMail, FoundMail>();
+      lookUp: async (mails, signal) => {
+        const isGmail = accountId === 'default' || this.accounts.getAccount(accountId)?.provider === 'gmail-oauth';
+        const request = await this.apiRequestOf(accountId, isGmail ? 'gmail-oauth' : 'msgraph-oauth', signal);
+        if (!request) throw notConnected();
+        const api = mailApi(isGmail ? 'Gmail' : 'Outlook', request, signal);
+        const answers = new Map<OldMail, MailAnswer>();
         for (const mail of mails) {
-          const now = await lookUp(mailApi(provider === 'gmail-oauth' ? 'Gmail' : 'Outlook', request, signal), mail, signal, request);
-          if (now) found.set(mail, now);
+          try {
+            const found = isGmail ? await this.findInGmail(accountId, mail, api, request, signal) : await this.findInOutlook(mail, api, request, signal);
+            answers.set(mail, found ?? 'gone');
+          } catch (err) {
+            // It is the mail only when the service answers at all.
+            await api.json(isGmail ? GMAIL_PROFILE : `${OUTLOOK_MAILBOX}/messages?$top=1&$select=id`).catch(() => { throw err; });
+            answers.set(mail, 'refused');
+          }
         }
-        return found;
+        return answers;
       },
     };
   }
 
-  private gmailLookUp(externalId: (gmailId: string) => string, accountId: string): OldMailLookUp {
-    return this.apiLookUp(accountId, 'gmail-oauth', async (api, mail, signal, request) => {
-      const id = await findGmailMail(api, {
-        until: mail.receivedAt,
-        isIt: (gmailId) => externalMailId(externalId(gmailId)) === mail.id,
-      });
-      if (id === undefined) return undefined;
-      const now = await fetchGmailMail((url, maxMs = 15_000) => request(url, combineEmailSignals(maxMs, signal)), id, { mayWait: true });
-      if (now === 'gone') return undefined;
-      if (now === 'failed') throw new Error('Gmail did not send the mail');
-      const address = (name: string): string => formatDecodedAddressHeader(now.header(name) ?? '');
-      return {
-        ...(now.isTextRead ? { text: now.text } : {}),
-        isUnread: !now.isTextRead,
-        attachments: now.attachments ?? [],
-        from: address('from'),
-        to: address('to'),
-        replyTo: replyAddresses(now.header('reply-to'), now.header('from') ?? ''),
-        subject: sanitizeInboundHeader(decodeRfc2047(now.header('subject') ?? '')),
-      };
+  private async findInGmail(
+    accountId: string, mail: OldMail, api: MailApi, request: AccountRequest, signal: AbortSignal,
+  ): Promise<FoundMail | undefined> {
+    const names = this.namesOf(accountId);
+    const id = await findGmailMail(api, {
+      until: mail.receivedAt,
+      isIt: (gmailId) => names.some((name) => externalMailId(gmailExternalId(name, gmailId)) === mail.id),
     });
+    if (id === undefined) return undefined;
+    const now = await fetchGmailMail((url) => request(url, signal), id, { mayWait: true });
+    if (now === 'gone') return undefined;
+    if (now === 'failed') throw new Error('Gmail did not send the mail');
+    const address = (name: string): string => formatDecodedAddressHeader(now.header(name) ?? '');
+    return {
+      ...(now.isTextRead ? { text: now.text } : {}),
+      isIncomplete: now.isIncomplete,
+      attachments: now.attachments ?? [],
+      from: address('from'),
+      to: address('to'),
+      replyTo: replyAddresses(now.header('reply-to'), now.header('from') ?? ''),
+      subject: sanitizeInboundHeader(decodeRfc2047(now.header('subject') ?? '')),
+    };
   }
 
-  private catchUpOldMails(accountId: string, lookUp: OldMailLookUp, isStopped: () => boolean): void {
-    const refusedWait = Date.now() < (this.refusedMailsWaitUntil.get(accountId) ?? 0);
-    this.catchUp(`mails of ${accountId}`, async () => {
-      const isDone = await lookAtOldMails({
-        ...lookUp, db: this.db, accountId, signal: this.disposeController.signal, isStopped, refusedWait,
-      });
-      if (!isDone && !refusedWait) this.refusedMailsWaitUntil.set(accountId, Date.now() + ASK_REFUSED_AGAIN_MS);
-    });
+  private async findInOutlook(mail: OldMail, api: MailApi, request: AccountRequest, signal: AbortSignal): Promise<FoundMail | undefined> {
+    const id = mail.messageId ? await findOutlookMail(api, mail.messageId) : undefined;
+    return id === undefined ? undefined : readOutlookMail(request, id, signal);
+  }
+
+  /** Ask an account for what its stored mails miss. Runs beside its syncs, once at a time. */
+  private catchUpOldMails(accountId: string, isImap: boolean, isStopped: () => boolean): void {
+    if (this.catchingUp.has(accountId)) return;
+    this.catchingUp.add(accountId);
+    void lookAtOldMails({
+      ...this.oldMailLookUp(accountId, isImap), db: this.db, accountId, signal: this.disposeController.signal, isStopped, onChanged: this.mailsChanged,
+    })
+      .catch(() => { /* the next sync goes on with it */ })
+      .finally(() => this.catchingUp.delete(accountId));
+  }
+
+  /** Ask the mail server at once for what a stored mail misses, as somebody wants to read it now. */
+  async completeMail(id: string, signal?: AbortSignal): Promise<void> {
+    const incomplete = incompleteMail(this.db, id);
+    if (!incomplete) return;
+    const { mail, accountId } = incomplete;
+    await runSingleFlight(this.completingMails, id, async (shared) => {
+      const within = AbortSignal.any([this.disposeController.signal, shared]);
+      const answers = await this.oldMailLookUp(accountId, mail.uid !== null).lookUp([mail], within)
+        .catch(() => new Map<OldMail, MailAnswer>()); // It stays as it is, and says what is missing.
+      if (!this.disposed && keepAnswers(this.db, answers, 'opened')) this.mailsChanged();
+    }, signal);
   }
 
   /** Classify the owner's preferred reply register from recent sent emails using `emailStyleProfileBattery`. */
@@ -1565,25 +1842,30 @@ export class EmailService {
    * Fetch new mail for every connected account and for the mailbox set up in the settings, if there is one.
    * One that fails does not keep the others from being fetched; it fails as a whole only when nothing could be.
    */
-  async syncAll(limit = 10): Promise<{
+  async syncAll(limit = 10, signal?: AbortSignal): Promise<{
     readonly synced: number;
     readonly provider: string;
     /** How many mailboxes there are. */
     readonly mailboxes: number;
     readonly failed: ReadonlyArray<{ readonly mailbox: string; readonly error: string }>;
+    /** Whether more mails came in than these; they are being fetched. */
+    readonly goesOn: boolean;
   }> {
-    const jobs: ReadonlyArray<{ readonly mailbox: string; readonly run: () => Promise<{ readonly synced: number; readonly provider: string }> }> = [
-      { mailbox: 'the mailbox set up in the settings', run: () => this.syncInbound(limit) },
-      ...this.accounts.listAccounts().map((a) => ({ mailbox: describeAccount(a), run: () => this.syncAccount(a.id, limit) })),
+    type Synced = Awaited<ReturnType<EmailService['syncInbound'] | EmailService['syncAccount']>>;
+    const jobs: ReadonlyArray<{ readonly id: string; readonly mailbox: string; readonly run: () => Promise<Synced> }> = [
+      { id: 'default', mailbox: SETTINGS_MAILBOX, run: () => this.syncInbound(limit, signal) },
+      ...this.accounts.listAccounts().map((a) => ({ id: a.id, mailbox: describeAccount(a), run: () => this.syncAccount(a.id, limit, signal) })),
     ];
     const results = await Promise.allSettled(jobs.map((job) => job.run()));
-    const done: Array<{ readonly synced: number; readonly provider: string }> = [];
+    const done: Synced[] = [];
     const failed: Array<{ readonly mailbox: string; readonly error: string }> = [];
     results.forEach((r, i) => {
+      const { id, mailbox } = jobs[i]!;
       if (r.status === 'rejected') {
-        failed.push({ mailbox: jobs[i]!.mailbox, error: r.reason instanceof Error ? r.reason.message : String(r.reason) });
+        failed.push({ mailbox, error: r.reason instanceof Error ? r.reason.message : String(r.reason) });
       } else if (r.value.provider !== 'none') {
         done.push(r.value);
+        if (r.value.goesOn) void this.pollAccount(id);
       }
     });
     if (done.length === 0 && failed.length > 0) {
@@ -1594,6 +1876,7 @@ export class EmailService {
       provider: [...new Set(done.map((r) => r.provider))].join(', ') || 'none',
       mailboxes: done.length + failed.length,
       failed,
+      goesOn: done.some((r) => r.goesOn),
     };
   }
 
@@ -1607,173 +1890,71 @@ export class EmailService {
     });
   }
 
-  /** Sync inbound mail from the IMAP or Gmail mailbox set up in the settings into the local inbox store. */
-  async syncInbound(limit = 10): Promise<{ readonly synced: number; readonly provider: 'imap' | 'gmail' | 'none' }> {
+  /** Fetches what came in for the IMAP or Gmail mailbox set up in the settings. */
+  async syncInbound(limit = 10, signal?: AbortSignal): Promise<{
+    readonly synced: number; readonly provider: 'imap' | 'gmail' | 'none'; readonly goesOn?: boolean | undefined;
+  }> {
     if (this.disposed) {
       throw new Error('EmailService has been disposed');
     }
-    const gmail = await this.configuredGmail();
-    if (this.disposed) return { synced: 0, provider: 'none' };
-    if (gmail) {
-      const request: GmailRequest = (url, maxMs = 15_000) => gmail(url, combineEmailSignals(maxMs, this.disposeController.signal));
-      const listResp = await request(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${Math.min(25, Math.max(1, limit))}`,
-      );
-      if (this.disposed) {
-        await listResp.body?.cancel().catch(() => {});
-        return { synced: 0, provider: 'gmail' };
-      }
-      if (!listResp.ok) {
-        await listResp.body?.cancel().catch(() => {});
-        throw new Error(`Gmail list failed: HTTP ${listResp.status}`);
-      }
-      const listData = (await readBoundedJsonStrict(listResp, 256 * 1024, 'Gmail list')) as { messages?: Array<{ id?: string }> };
-      if (this.disposed) return { synced: 0, provider: 'gmail' };
-      let synced = 0;
-      const externalId = (gmailId: string): string => `gmail_${gmailId}`;
-      for (const item of listData.messages ?? []) {
-        if (this.disposed) return { synced, provider: 'gmail' };
-        const rawId = item.id?.trim();
-        if (!rawId || rawId === '.' || rawId === '..' || /[/\\?#@%\x00-\x1f\x7f\s]/.test(rawId)) continue;
-        if (this.isStored(externalMailId(externalId(rawId)))) continue;
-        // The newest come first here and are stored one by one, so a mail that waited would wait behind every newer one.
-        const mail = await fetchGmailMail(request, rawId, { mayWait: false });
-        if (this.disposed) return { synced, provider: 'gmail' };
-        if (typeof mail === 'string') continue;
-        const from = mail.header('from') ?? '';
-        const to = mail.header('to') ?? '';
-        const folder = gmailFolder(mail.labels, { from, to });
-        if (!folder || (folder === 'sent' && this.isStored(sentMailId(externalId(rawId))))) continue;
-        this.ingestInbound({
-          externalId: externalId(rawId),
-          threadId: mail.threadId,
-          messageId: mail.header('message-id'),
-          inReplyTo: mail.header('in-reply-to'),
-          references: mail.header('references'),
-          fromAddr: from || 'unknown@gmail.com',
-          toAddr: to || (folder === 'sent' || folder === 'drafts' ? '' : 'me@gmail.com'),
-          replyTo: replyAddresses(mail.header('reply-to'), from),
-          subject: mail.header('subject') || '(no subject)',
-          body: mail.text,
-          ...(mail.receivedAt !== undefined ? { receivedAt: mail.receivedAt } : {}),
-          folder,
-          flags: mail.labels,
-          received: mail.attachments ?? 'not known',
-          isIncomplete: mail.isIncomplete,
-        });
-        synced += 1;
-      }
-      this.catchUpOldMails('default', this.gmailLookUp(externalId, 'default'), () => this.disposed);
-      try {
-        const input = {
-          accountId: 'default',
-          externalId,
-          request,
-          ownAddress: () => readGmailAddress(request),
-          isStale: () => this.disposed,
-        };
-        // Mails stored by 4.3.0 and before carry the time they were fetched as their date.
-        await this.alignGmailFolders({ ...input, mails: 'without labels', ignoreDates: true });
-        // Only the newest mails are listed above, so moves of the others within the last month are looked up here.
-        await this.alignGmailFolders({ ...input, mails: 'with labels', since: Date.now() - 30 * 24 * 3600_000 });
-      } catch { /* the mails are here; their folders are looked at again with the next sync */ }
-      return { synced, provider: 'gmail' };
-    }
-
-    const defaultImap = await this.resolveDefaultImapConfigAsync();
-    if (this.disposed) return { synced: 0, provider: 'none' };
-    if (defaultImap) {
-      const { host: imapHost, port: imapPort, user: imapUser, pass: imapPass } = defaultImap;
-      const defaultAccountId = `default-imap:${imapHost}:${imapUser}`;
-      const cursor = this.supervisor.getCursor(defaultAccountId, 'INBOX');
-      const mailbox: ImapMailbox = {
-        host: imapHost,
-        port: imapPort,
-        user: imapUser,
-        pass: imapPass,
-        dnsLookupFn: this.transport?.dnsLookupFn,
-        socketFactory: this.transport?.imapSocketFactory,
-      };
-      const fetched = await fetchRecentViaImap({
-        ...mailbox,
-        limit,
-        ...(cursor?.lastUid !== undefined ? { sinceUid: cursor.lastUid } : {}),
-        ...(cursor?.uidValidity !== undefined ? { expectedUidValidity: cursor.uidValidity } : {}),
-        signal: this.disposeController.signal,
-      });
-      if (this.disposed) return { synced: 0, provider: 'imap' };
-      let maxUid = cursor?.lastUid ?? 0;
-      let uidValidity = cursor?.uidValidity;
-      let uidValidityReset = false;
-      let synced = 0;
-      for (const m of fetched) {
-        if (this.disposed) return { synced, provider: 'imap' };
-        if (m.uidValidity !== undefined) {
-          if (!uidValidityReset && cursor?.uidValidity !== undefined && m.uidValidity !== cursor.uidValidity) {
-            maxUid = 0;
-            uidValidityReset = true;
-          }
-          uidValidity = m.uidValidity;
-        }
-        if (m.uid !== undefined && m.uid > maxUid) maxUid = m.uid;
-        const externalId = m.uid !== undefined
-          ? `imap:${imapHost}:${uidValidity ?? 0}:${m.uid}`
-          : `imap:${imapHost}:${m.fromAddr}|${m.subject}|${m.body.slice(0, 256)}`;
-        const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
-        const beforeCount = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
-        this.ingestInbound({
-          externalId,
-          fromAddr: m.fromAddr || 'unknown@imap',
-          ...(m.rawFromAddr ? { rawFromAddr: m.rawFromAddr } : {}),
-          alreadyDecodedRfc2047: true,
-          toAddr: m.toAddr || imapUser,
-          ...(m.replyTo ? { replyTo: m.replyTo } : {}),
-          subject: m.subject || '(no subject)',
-          body: m.body,
-          ...(m.receivedAt !== undefined ? { receivedAt: m.receivedAt } : {}),
-          ...(m.arrivedAt !== undefined ? { arrivedAt: m.arrivedAt } : {}),
-          ...(m.messageId ? { messageId: m.messageId } : {}),
-          ...(m.inReplyTo ? { inReplyTo: m.inReplyTo } : {}),
-          ...(m.references ? { references: m.references } : {}),
-          ...(m.uid !== undefined ? { uid: m.uid } : {}),
-          ...(m.flags ? { flags: m.flags } : {}),
-          ...(m.attachments ? { received: m.attachments } : {}),
-          isIncomplete: m.incomplete !== undefined,
-        });
-        if (beforeCount === 0) synced += 1;
-      }
-      if (this.disposed) return { synced, provider: 'imap' };
-      if (maxUid > 0 || uidValidity !== undefined || uidValidityReset) {
-        this.supervisor.saveCursor({
-          accountId: defaultAccountId,
-          mailbox: 'INBOX',
-          ...(uidValidity !== undefined ? { uidValidity } : {}),
-          ...(maxUid > 0 || uidValidityReset ? { lastUid: maxUid } : {}),
-        });
-      }
-      this.catchUpImap({ accountId: 'default', mailbox, uidValidity: uidValidity ?? 0, externalScope: imapHost, isStopped: () => this.disposed });
-      return { synced, provider: 'imap' };
-    }
-
-    return { synced: 0, provider: 'none' };
+    const mailbox = await this.defaultMailbox();
+    if (this.disposed || !mailbox) return { synced: 0, provider: 'none' };
+    const until = AbortSignal.any([this.disposeController.signal, ...(signal ? [signal] : [])]);
+    return { provider: mailbox.kind === 'gmail' ? 'gmail' : 'imap', ...(await this.syncMailbox(mailbox, limit, until)) };
   }
 
-  /** Listing received messages records external exposure for the calling session. */
-  list(folder?: EmailFolder, limit = 50, sessionId?: string): EmailMessageRecord[] {
+  /**
+   * One page of the mails, the newest first, and how many there are in all; with a query, of those that hold every word
+   * of it. Listing received messages records external exposure for the calling session.
+   */
+  page(wanted: {
+    readonly folder?: EmailFolder | undefined;
+    readonly query?: string | undefined;
+    readonly limit: number;
+    readonly offset?: number | undefined;
+    /** So much of each text is given, with "…" where it goes on; all of it when left out. */
+    readonly previewChars?: number | undefined;
+    readonly sessionId?: string | undefined;
+  }): { readonly messages: EmailMessageRecord[]; readonly total: number } {
+    const { folder, query, limit, offset = 0, previewChars, sessionId } = wanted;
     if (folder !== undefined && !VALID_FOLDERS.has(folder)) {
       throw new Error(`Invalid email folder: "${String(folder)}"`);
     }
-    const clampedLimit = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
-    const rows = this.db.query<
-      {
-        id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number;
-        account_id: string | null; thread_id: string | null; message_id: string | null; in_reply_to: string | null;
-        references_hdr: string | null; uid: number | null; flags_json: string | null; triage_status: string | null;
-      },
-      [string | null, string | null, number]
-    >('SELECT * FROM mod_emails WHERE (? IS NULL OR folder = ?) ORDER BY received_at DESC LIMIT ?')
-      .all(folder ?? null, folder ?? null, clampedLimit);
-    return this.mailsFor(rows, normalizeEmailSessionId(sessionId));
+    const { rowIds, total } = pageOfMails(this.db, { folder, query, limit, offset });
+    const chars = previewChars === undefined ? undefined : Math.max(0, Math.floor(previewChars) || 0);
+    const body = chars === undefined
+      ? 'body'
+      : `CASE WHEN length(body) > ${chars} THEN rtrim(substr(body, 1, ${chars})) || '…' ELSE body END AS body`;
+    const rows = this.db.query<Parameters<EmailService['mapEmailRow']>[0] & { readonly r: number }, [string]>(
+      `SELECT rowid AS r, id, folder, from_addr, to_addr, reply_to, subject, ${body}, received_at, account_id, thread_id, message_id,
+              in_reply_to, references_hdr, uid, flags_json, triage_status
+       FROM mod_emails WHERE rowid IN (SELECT value FROM json_each(?))`,
+    ).all(JSON.stringify(rowIds));
+    const byRowId = new Map(rows.map((row) => [row.r, row]));
+    return { messages: this.mailsFor(rowIds.flatMap((r) => byRowId.get(r) ?? []), normalizeEmailSessionId(sessionId)), total };
+  }
+
+  /**
+   * One page of the mails, for which older ones are fetched from their servers until it is full or there are no more.
+   * `hasOlder` tells that some are left there, `problems` which mailboxes could not be asked for this page.
+   */
+  async wholePage(wanted: Parameters<EmailService['page']>[0], signal?: AbortSignal): Promise<ReturnType<EmailService['page']> & {
+    readonly hasOlder: boolean;
+    readonly problems: readonly OnServer[];
+  }> {
+    for (let isFirst = true; ; isFirst = false) {
+      const { rowIds, lastAt = 0 } = pageOfMails(this.db, { ...wanted, offset: wanted.offset ?? 0 });
+      const missing = this.older.missingIn(wanted);
+      const isFull = rowIds.length >= wanted.limit;
+      const inPage = missing.filter(({ before }) => !isFull || lastAt < before);
+      const problems = inPage.filter(({ error }) => error !== undefined);
+      if (inPage.length === (isFirst ? 0 : problems.length)) return { ...this.page(wanted), hasOlder: missing.length > problems.length, problems };
+      await this.older.fetchNext(wanted, { retry: isFirst, signal });
+    }
+  }
+
+  list(folder?: EmailFolder, limit = 50, sessionId?: string): EmailMessageRecord[] {
+    return this.page({ folder, limit: Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50))), sessionId }).messages;
   }
 
   /** Reading an inbound email marks the reading session as externally exposed (prompt-injection defense). */
@@ -1787,7 +1968,8 @@ export class EmailService {
       [string]
     >('SELECT * FROM mod_emails WHERE id = ?').get(id);
     if (!r) throw new Error(`Email not found: ${id}`);
-    return this.mailsFor([r], normalizeEmailSessionId(sessionId))[0]!;
+    const mail = this.mailsFor([r], normalizeEmailSessionId(sessionId))[0]!;
+    return incompleteMail(this.db, id) ? { ...mail, isIncomplete: true } : mail;
   }
 
   private async configuredFromAddress(): Promise<string | undefined> {
@@ -1864,11 +2046,11 @@ export class EmailService {
     try {
       if (provider === 'gmail-oauth' && (!mail.messageId || hasMadeUpId || mail.threadId?.startsWith(LOCAL_THREAD))) {
         const request = await this.apiRequestOf(accountId, provider, signal);
-        const externalId = (gmailId: string): string => (accountId === 'default' ? `gmail_${gmailId}` : `gmail:${accountId}:${gmailId}`);
+        const names = this.namesOf(accountId);
         found = request && await askGmailForThread(mailApi('Gmail', request, signal), {
           receivedAt: mail.receivedAt,
           isSentFromHere: hasMadeUpId,
-          isIt: (gmailId) => mail.id === externalMailId(externalId(gmailId)) || mail.id === sentMailId(externalId(gmailId)),
+          isIt: (gmailId) => names.map((name) => gmailExternalId(name, gmailId)).some((id) => mail.id === externalMailId(id) || mail.id === sentMailId(id)),
         });
       } else if (provider === 'msgraph-oauth' && mail.messageId && (hasMadeUpId || !(mail.references ?? mail.inReplyTo))) {
         const request = await this.apiRequestOf(accountId, provider, signal);
@@ -1903,7 +2085,7 @@ export class EmailService {
       {
         method: 'POST',
         headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
-        signal: combineEmailSignals(15_000, this.disposeController.signal),
+        signal: this.disposeController.signal,
         body: JSON.stringify({ raw: Buffer.from(raw, 'utf8').toString('base64url'), ...conversation }),
       },
     );
@@ -2078,6 +2260,7 @@ export class EmailService {
     if (safeAttachments) {
       for (const att of safeAttachments) this.storeAttachment(rowId, att);
     }
+    this.mailsChanged();
     return {
       id: rowId,
       folder: 'sent',

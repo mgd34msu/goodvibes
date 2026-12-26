@@ -6,13 +6,17 @@ import {
   commitAndWatch,
   commitDoneLine,
   commitRunLine,
+  foundText,
   lookForUpdate,
+  newIdempotencyKey,
   readWholeList,
+  searchChats,
   sendToChannel,
   unofferedApprovalText,
   versionLine,
   type GoodVibesClient,
   type ProgramRpcCall,
+  type RestoreAnswer,
 } from '@goodvibes/client-runtime';
 import {
   type ApprovalRecord,
@@ -20,25 +24,26 @@ import {
   AUTONOMY_LEVELS,
   AUTONOMY_LEVEL_SPECS,
   type CommitResult,
+  type DeletedKey,
+  deletedKeyNote,
   DRIVER_IDS,
   eachListPage,
+  hookTimeoutOf,
   keyHoldLine,
   mcpServerAfterCallsLine,
-  mcpServerNeedLabel,
-  mcpServerSignInLine,
   parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   shownMessage,
+  toolCountText,
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
   type KeyHold,
   type ListedSchedule,
-  type McpServerSignIn,
   type MessageRecord,
   type PermissionMode,
   type ProgramRef,
@@ -57,6 +62,7 @@ import {
   type CliHostSwitchResult,
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
+import { mcpImportText, mcpServerListText, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
 import {
 runPluginsSlashCommand,
   summarizePluginsReloadResponse,
@@ -71,6 +77,7 @@ import {
   type LineTerminal,
 } from './program-login.ts';
 import { effortItems, setSessionEffort, setSessionModel } from './program-models.ts';
+import { sendMessage, type MessageHooks } from './send-message.ts';
 import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
@@ -86,7 +93,6 @@ import {
   formatMultiRepoCheckpointList,
   formatUndoSummary,
   runTreeSlashCommand,
-  type RollbackAnswer,
 } from './tree-and-checkpoints.ts';
 import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
@@ -185,6 +191,8 @@ export interface WorkspaceModalOptions {
 
 export interface SlashCommandContext {
   readonly client: GoodVibesClient;
+  /** Where a message may wait for a connection. Without them a command waits itself. */
+  readonly messageHooks?: MessageHooks | undefined;
   readonly sessionId: string;
   /** The project and the folder of the session, which can be others than those the window was started in. */
   readonly projectId: string;
@@ -228,10 +236,58 @@ export interface SlashCommandDef {
   readonly run: (args: string[], ctx: SlashCommandContext) => Promise<void> | void;
 }
 
+/** Sends a message for a command. True when it is there, false when it waits for a connection or failed. */
+async function sendFrom(
+  { client, sessionId, messageHooks }: SlashCommandContext,
+  method: 'turn.send' | 'turn.steer',
+  content: string,
+  onFailed: () => void = () => {},
+): Promise<boolean> {
+  const message = { sessionId, content };
+  if (messageHooks) {
+    return sendMessage(client, method, message, {
+      ...messageHooks,
+      onFailed: (err) => {
+        onFailed();
+        messageHooks.onFailed(err);
+      },
+    });
+  }
+  try {
+    return await sendMessage(client, method, message);
+  } catch (err) {
+    onFailed();
+    throw err;
+  }
+}
+
 /** The folder of the project, also while the session works in a worktree of it. */
 function projectFolder(ctx: SlashCommandContext): string {
   return ctx.client.getState().projects?.find((project) => project.id === ctx.projectId)?.path ?? ctx.cwd;
 }
+
+/** The words of a typed command, with what stands in quotes as one: `--command "sleep 5"` has two. */
+function wordsWithQuotes(typed: readonly string[]): string[] {
+  const words: string[] = [];
+  let quote: string | undefined;
+  for (const word of typed) {
+    if (quote === undefined) {
+      const [, before = '', opened, rest = ''] = /^(--[\w-]+=)?(["'])(.*)$/s.exec(word) ?? [];
+      quote = opened;
+      words.push(opened === undefined ? word : before + rest);
+    } else {
+      words.push(`${words.pop()} ${word}`);
+    }
+    const last = words.at(-1) ?? '';
+    if (quote !== undefined && last.endsWith(quote)) {
+      words[words.length - 1] = last.slice(0, -1);
+      quote = undefined;
+    }
+  }
+  return quote === undefined ? words : [...typed];
+}
+
+const SEE_STARTS = 'See how it goes in /mcp.';
 
 /** The session a command works on, with the program that answers it. */
 function answeredSession(ctx: SlashCommandContext): Pick<SessionRecord, 'id' | 'driverId' | 'model' | 'options'> {
@@ -549,7 +605,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const res = await ctx.client.call<{ removedMessages: number }>('session.rewind', {
           sessionId: ctx.sessionId,
           upToMessageId: msgId,
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         await ctx.client.loadSessionDetail(ctx.sessionId);
         ctx.write(`Rewound session (${res.removedMessages} messages removed).\n`);
       },
@@ -573,12 +629,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           workspaceRestored?: boolean;
           restoredGroupId?: string;
           restoredRepos?: readonly string[];
-          leftAlone?: readonly string[];
-        }>('session.rewind', {
+        } & RestoreAnswer>('session.rewind', {
           sessionId: ctx.sessionId,
           ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         // Nobody typed what a program went on with by itself, so there is nothing to send again.
         if (undonePrompt) ctx.pushUndoPrompt?.(undonePrompt);
         await ctx.client.loadSessionDetail(ctx.sessionId);
@@ -598,8 +653,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         const prompt = ctx.popUndoPrompt?.();
         if (!prompt) { ctx.write('Nothing to redo.\n'); return; }
-        await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
-        ctx.write(`Re-sent undone prompt.\n`);
+        if (await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt))) ctx.write(`Re-sent undone prompt.\n`);
       },
     }),
     defineCommand({
@@ -614,14 +668,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (!turn) { ctx.write('No prior user prompt to retry.\n'); return; }
         const replacement = args.join(' ').trim();
         const prompt = replacement || turn.prompt;
-        const rewound = await ctx.client.call<RollbackAnswer>('session.rewind', {
+        const rewound = await ctx.client.call<RestoreAnswer>('session.rewind', {
           sessionId: ctx.sessionId,
           ...backToBefore(msgs, turn.start),
           restoreWorkspace: !ctx.sshActive,
-        });
+        }, { idempotencyKey: newIdempotencyKey() });
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
-        ctx.write(`${replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n'}${formatLeftAlone(rewound)}`);
+        const leftAlone = formatLeftAlone(rewound);
+        if (leftAlone) ctx.write(leftAlone);
+        // The prompt is no longer in the conversation, so /redo has to know it when it can't be sent.
+        const isSent = await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt));
+        if (isSent) ctx.write(replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n');
       },
     }),
     defineCommand({
@@ -632,8 +689,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const content = args.join(' ').trim();
         if (!content) { ctx.write('Usage: /steer <instruction>\n'); return; }
-        await ctx.client.call('turn.steer', { sessionId: ctx.sessionId, content });
-        ctx.write('Steered active turn.\n');
+        if (await sendFrom(ctx, 'turn.steer', content)) ctx.write('Steered active turn.\n');
       },
     }),
     defineCommand({
@@ -721,16 +777,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const query = args.join(' ').trim();
         if (!query) { ctx.write('Usage: /search <query>\n'); return; }
-        const res = await ctx.client.call<{
-          sessions: Array<{ id: string; title: string }>;
-          messages: Array<{ sessionId: string; sessionTitle: string; message: { content: string } }>;
-        }>('session.search', { query, limit: 15 });
-        if (res.sessions.length === 0 && res.messages.length === 0) {
-          ctx.write('No matches found.\n');
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('sessions', { initialQuery: query });
           return;
         }
-        for (const s of res.sessions) ctx.write(`  [session] ${sanitizeDisplayText(s.id)}: ${sanitizeDisplayText(s.title)}\n`);
-        for (const m of res.messages) ctx.write(`  [msg]     ${sanitizeDisplayText(m.sessionId)} (${sanitizeDisplayText(m.sessionTitle)}): ${sanitizeDisplayText(m.message.content).slice(0, 80)}\n`);
+        for (let offset = 0; ;) {
+          const { chats, total } = await searchChats(ctx.client, query, { offset, limit: 50 });
+          if (offset === 0) ctx.write(chats.length === 0 ? 'No matches found.\n' : `${total} ${total === 1 ? 'chat' : 'chats'}:\n`);
+          for (const chat of chats) {
+            ctx.write(`  ${sanitizeDisplayText(chat.sessionId)}  ${sanitizeDisplayText(chat.title)} (${foundText(chat)})\n`);
+            if (chat.excerpt) ctx.write(`      ${sanitizeDisplayText(chat.excerpt)}\n`);
+          }
+          offset += chats.length;
+          if (chats.length === 0 || offset >= total) return;
+        }
       },
     }),
     defineCommand({
@@ -1343,7 +1403,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
-          const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
+          const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
           ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
           return;
         }
@@ -1373,7 +1433,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
         const target = cps.find((c) => c.id === id || c.commitSha.startsWith(id));
         if (!target) { ctx.write(`No matching checkpoint to roll back to: ${sanitizeDisplayText(id)}\n`); return; }
-        const res = await ctx.client.call<RollbackAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
+        const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
         ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
       },
     }),
@@ -1458,8 +1518,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write('Refused /mcp import while --ssh is active: local MCP server import would spawn local processes outside the remote SSH workspace.\n');
             return;
           }
-          const res = await ctx.client.call<{ imported: string[]; warnings: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: ctx.cwd });
-          ctx.write(`Imported ${res.imported.length} MCP server(s) from .mcp.json.${res.warnings.length ? ` Warnings: ${res.warnings.map(sanitizeDisplayText).join('; ')}` : ''}\n`);
+          const res = await ctx.client.call<McpImport>('mcp.servers.importProjectConfig', { workspaceRoot: ctx.cwd, waitForStart: false });
+          ctx.write(`${mcpImportText(res)}\n${res.imported.length > 0 ? `${SEE_STARTS}\n` : ''}`);
           return;
         }
         if (args[0] === 'reconnect' && args[1]) {
@@ -1467,9 +1527,16 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ctx.write('Refused /mcp reconnect while --ssh is active: local MCP server management is disabled under remote-only SSH isolation.\n');
             return;
           }
-          const res = await ctx.client.call<{ id: string; toolNames: string[]; afterCalls?: boolean }>('mcp.servers.reconnect', { id: args[1] });
+          const res = await ctx.client.call<{ id: string; toolNames: string[]; afterCalls?: boolean; isStarting?: boolean }>('mcp.servers.reconnect', {
+            id: args[1],
+            waitForStart: false,
+          });
           const name = `MCP server "${sanitizeDisplayText(res.id)}"`;
-          ctx.write(res.afterCalls ? `${name}: ${mcpServerAfterCallsLine('reconnect')}\n` : `Reconnected ${name} (${res.toolNames.length} tools).\n`);
+          ctx.write(
+            res.isStarting ? `Starting ${name}… ${SEE_STARTS}\n`
+              : res.afterCalls ? `${name}: ${mcpServerAfterCallsLine('reconnect')}\n`
+              : `Reconnected ${name} (${toolCountText(res.toolNames.length)}).\n`,
+          );
           return;
         }
         if (args[0] === 'remove' && args[1]) {
@@ -1488,13 +1555,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           const isHttp = /^https?:\/\//i.test(args[2]);
           const project = projectFolder(ctx);
-          const need = mcpServerSignInLine(await ctx.client.call<McpServerSignIn>('mcp.servers.add', {
+          await ctx.client.call('mcp.servers.add', {
             id: args[1],
             project,
             ...(isHttp ? { transport: 'http', url: args[2] } : { transport: 'stdio', command: args.slice(2), cwd: project }),
-          }));
-          const name = `MCP server "${sanitizeDisplayText(args[1])}"`;
-          ctx.write(need ? `Saved ${name} for this project. ${need} Press Enter at it in /mcp.\n` : `Connected ${name} for this project.\n`);
+            waitForStart: false,
+          });
+          ctx.write(`Saved MCP server "${sanitizeDisplayText(args[1])}" for this project. Starting… ${SEE_STARTS}\n`);
           return;
         }
         if (!args[0] && ctx.openWorkspaceModal) {
@@ -1505,24 +1572,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('mcp');
           return;
         }
-        const res = await ctx.client.call<{
-          servers: Array<McpServerSignIn & {
-            id: string;
-            transport: string;
-            project?: string;
-            toolCount: number;
-            status?: string;
-            lastError?: string;
-          }>;
-        }>('mcp.servers.list', {});
-        if (res.servers.length === 0) { ctx.write('No MCP servers configured.\n'); return; }
-        for (const s of res.servers) {
-          const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
-          const detail = status === 'connected'
-            ? `${s.toolCount} tools`
-            : `${sanitizeDisplayText(status)}${s.lastError ? `: ${sanitizeDisplayText(s.lastError)}` : ''}`;
-          ctx.write(`  ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport)},${sanitizeDisplayText(s.project ?? 'all projects')}) — ${detail}\n`);
-        }
+        const { servers } = await ctx.client.call<{ servers: readonly ListedMcpServer[] }>('mcp.servers.list', {});
+        ctx.write(mcpServerListText(servers));
       },
     }),
     defineCommand({
@@ -1539,8 +1590,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'delete' && args[1]) {
-          await ctx.client.call('secrets.delete', { key: args[1] });
-          ctx.write(`Deleted secret "${sanitizeDisplayText(args[1])}".\n`);
+          const res = await ctx.client.call<DeletedKey>('secrets.delete', { key: args[1] });
+          const said = [res.deleted ? `Deleted secret "${args[1]}".` : undefined, deletedKeyNote(args[1], res)].filter(Boolean).join(' ');
+          ctx.write(`${sanitizeDisplayText(said)}\n`);
           return;
         }
         const res = await ctx.client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
@@ -1719,7 +1771,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'hooks',
       category: 'modules',
       summary: 'List, register, or remove lifecycle hooks',
-      usage: '/hooks [list|add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--allow-internal] [--async] <msg...>|remove <id>]',
+      usage: '/hooks [list|add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--timeout <seconds>] [--allow-internal] [--async] <msg...>|remove <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove'] : []),
       async run(args, ctx) {
         if (args[0] === 'remove' && args[1]) {
@@ -1728,13 +1780,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'add') {
-          const [, stage, toolPattern, action, ...rest] = args;
+          const [, stage, toolPattern, action, ...rest] = wordsWithQuotes(args);
           if (!stage || !toolPattern || !action) {
-            ctx.write('Usage: /hooks add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--allow-internal] [--async] [msg...]\n');
+            ctx.write('Usage: /hooks add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--timeout <seconds>] [--allow-internal] [--async] [msg...]\n');
             return;
           }
           let command: string | undefined;
           let httpUrl: string | undefined;
+          let timeout: number | null | undefined = null;
           let allowInternal = false;
           let asyncBackground = false;
           const msgParts: string[] = [];
@@ -1752,6 +1805,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
               httpUrl = tok.slice('--http='.length);
             } else if (tok.startsWith('--url=')) {
               httpUrl = tok.slice('--url='.length);
+            } else if (tok === '--timeout') {
+              timeout = hookTimeoutOf(rest[i + 1] ?? '-');
+              i += 1;
+            } else if (tok.startsWith('--timeout=')) {
+              timeout = hookTimeoutOf(tok.slice('--timeout='.length));
             } else if (tok === '--allow-internal') {
               allowInternal = true;
             } else if (tok === '--async') {
@@ -1762,6 +1820,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           if (command && httpUrl) {
             ctx.write('Error: specify either --command or --http, not both.\n');
+            return;
+          }
+          if (timeout === undefined) {
+            ctx.write('Error: --timeout takes the seconds after which the hook is ended, such as --timeout 30.\n');
             return;
           }
           const runner: 'command' | 'http' | undefined = command ? 'command' : httpUrl ? 'http' : undefined;
@@ -1782,6 +1844,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ...(httpUrl ? { url: httpUrl } : {}),
             ...(allowInternal ? { allowInternal: true } : {}),
             ...(asyncBackground ? { asyncBackground: true } : {}),
+            ...(timeout === null ? {} : { timeout }),
           });
           ctx.write(`Registered ${runner ?? 'pattern'} hook ${sanitizeDisplayText(h.id)}.\n`);
           return;
@@ -1832,9 +1895,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'runs') {
-          const res = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }> }>(ctx, 'mod-workflows', 'workflows.runs', { limit: 500 });
-          if (res.runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
-          for (const r of res.runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
+          const runs = await readWholeList(async (offset) => {
+            const page = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }>; total?: number }>(
+              ctx, 'mod-workflows', 'workflows.runs', { limit: 500, offset, withOutput: false },
+            );
+            return { items: page.runs.map((r) => ({ ...r, id: r.runId })), total: page.total ?? page.runs.length };
+          });
+          if (runs.length === 0) { ctx.write('No workflow has run yet.\n'); return; }
+          for (const r of runs) ctx.write(`  ${sanitizeDisplayText(r.runId)}  ${sanitizeDisplayText(r.workflowId)} [${sanitizeDisplayText(r.status)}]\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -1849,7 +1917,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'schedules',
       category: 'modules',
-      summary: 'List, toggle, or delete schedules',
+      summary: 'Create, switch and delete schedules, and see when they ran',
       usage: '/schedules [list|toggle <id> <on|off>|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'toggle', 'delete'] : []),
       async run(args, ctx) {

@@ -1118,10 +1118,12 @@ export function rewindSessionMessagesWithBridge(
     if (!sess) throw new Error(`Session not found: ${sessionId}`);
     if (sess.status === 'closed') throw new Error(`Session "${sessionId}" is closed`);
     if (sess.status === 'suspended') throw new Error(`Session "${sessionId}" is suspended`);
+    let activeLeafId: string | undefined;
     if (upToMessageId !== null) {
       const target = computeRewindTargetIdsInDb(bridge.db, sessionId, upToMessageId);
       if (!target.found) throw new Error(`Message not found in session: ${upToMessageId}`);
       removedCount = target.idsToDelete.length;
+      if (target.hasTreeState) activeLeafId = upToMessageId;
     } else {
       removedCount = bridge.db.query<{ c: number }, [string]>(
         'SELECT COUNT(*) AS c FROM messages WHERE session_id = ?',
@@ -1136,6 +1138,7 @@ export function rewindSessionMessagesWithBridge(
           sessionId,
           ...(upToMessageId !== null ? { upToMessageId } : { clearAll: true }),
           removedCount,
+          ...(activeLeafId ? { activeLeafId } : {}),
         },
       }],
     };
@@ -1357,6 +1360,7 @@ export function switchSessionBranchWithBridge(
         event: {
           type: 'session.updated',
           session: { ...session, activeLeafId: targetLeafId, updatedAt: now },
+          branchSwitched: true,
         },
       }],
     };

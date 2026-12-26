@@ -1,6 +1,7 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, type Stats } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { removeTreeSync } from './fs-safety.ts';
 import { parseIpv4AnyForm, parseIpv6Hextets } from './ssrf.ts';
 
 function joinRawPath(base: string, tail: string): string {
@@ -840,7 +841,7 @@ function registerFallbackPrivateTmpCleanup(dirPath: string): void {
   fallbackCleanupRegistered = true;
   process.once('exit', () => {
     for (const d of fallbackPrivateTmpDirs) {
-      try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { removeTreeSync(d); } catch { /* ignore */ }
     }
   });
 }
@@ -935,7 +936,7 @@ export function ensurePrivateSafeTmpCwd(prefix: string): string {
   try { chmodSync(fallbackDir, 0o700); } catch { /* verified below */ }
   const verifiedFallback = tryVerifyPrivateSafeTmpDir(fallbackDir);
   if (verifiedFallback === null) {
-    try { rmSync(fallbackDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    try { removeTreeSync(fallbackDir); } catch { /* ignore */ }
     throw new Error(`Refused private temp cwd "${fallbackDir}": failed ownership/0700 verification`);
   }
   registerFallbackPrivateTmpCleanup(verifiedFallback);

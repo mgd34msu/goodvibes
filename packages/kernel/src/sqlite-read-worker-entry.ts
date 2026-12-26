@@ -23,6 +23,7 @@ import {
   type TurnUsage,
 } from '@goodvibes/contracts';
 import { readApprovalExtra } from './approval-extra.ts';
+import { findChats, foundTexts } from './chat-search.ts';
 import {
   listAllSessionWorkspacesBySessionInDb,
   listSessionWorkspacesInDb,
@@ -162,7 +163,7 @@ function listSessions(db: Database): SessionRecord[] {
   const wsBySession = listAllSessionWorkspacesBySessionInDb(db);
   return queryAllFinalize<RawSessionRow>(
     db,
-    'SELECT * FROM sessions ORDER BY updated_at DESC',
+    'SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id',
   ).map((r) => rowToSession(r, wsBySession.get(r.id)));
 }
 
@@ -432,6 +433,7 @@ function executeSessionDetail(
     const roots = listSessionWorkspacesInDb(db, sessionId);
     const session = rowToSession(sessionRow, roots.length > 0 ? roots : undefined);
     const cursor = readCurrentSeqFromDb(db);
+
     const read = readMessagesInDb(db, sessionId, part);
     if (part?.before !== undefined) return withTranscript(db, { cursor, session, ...read, queued: [], checkpoints: [] }, part);
 
@@ -584,6 +586,16 @@ if (isWorkerRuntime) {
             result,
             ...(ftsCorrupt ? { ftsCorrupt: true } : {}),
           });
+          break;
+        }
+        case 'searchChats':
+        case 'foundTexts': {
+          let ftsCorrupt = false;
+          const onBroken = (): void => { ftsCorrupt = true; };
+          const all = <Row>(sql: string, params: readonly SQLQueryBindings[]): Row[] => queryAllFinalize<Row>(db, sql, params);
+          workerPostMessage(withReadSnapshot(db, (): ReadWorkerResponse => (req.kind === 'searchChats'
+            ? { kind: req.kind, id: req.id, ok: true, result: findChats(all, req.search, req.fts5Enabled, onBroken), ftsCorrupt }
+            : { kind: req.kind, id: req.id, ok: true, result: foundTexts(all, req.query, req.after, req.fts5Enabled, onBroken), ftsCorrupt })));
           break;
         }
         case 'readEventsSince': {

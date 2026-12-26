@@ -3,6 +3,7 @@ import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { GoodVibesClient } from './client.ts';
 import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere } from './host-address.ts';
 import { whyNotDone } from './not-reached.ts';
+import { PairingRefusedError, refusedCode } from './pairing-refused.ts';
 import { parseRelayPairingPayload } from './relay-client.ts';
 import { redeemPairingCodeOverRelay } from './relay-pair-redeem.ts';
 import { inferRouteKindFromUrl, type ClientRoute, type RouteKind } from './routes.ts';
@@ -59,23 +60,6 @@ export function readPairingCode(typed: string): { readonly code: string; readonl
   return link ? { code: decodeURIComponent(link[2]!), address: link[1]! } : { code: text };
 }
 
-/** The other computer was reached and didn't take the code. */
-class CodeRefusedError extends Error {
-  constructor(status: number, said?: string) {
-    super(
-      // 400 is for a text that is too short or too long for a code
-      status === 401 || status === 400
-        ? 'This code is wrong, too old or was used already. "goodvibes pair" on the other computer shows a new one.'
-        : status === 404
-          ? 'GoodVibes on the other computer takes no pairing codes yet. "goodvibes pair" there switches that on and shows one.'
-          : status === 429
-            ? 'The other computer was sent too many wrong codes. It takes one again in a minute.'
-            : said ?? `The other computer refused the code (HTTP ${status}).`,
-    );
-    this.name = 'CodeRefusedError';
-  }
-}
-
 interface Device {
   readonly deviceName: string;
   readonly principalId: string;
@@ -94,7 +78,7 @@ async function redeemDirectly(address: string, code: string, device: Device, sig
   const said = await response.json().catch(() => undefined) as
     { readonly ok?: boolean; readonly bearerToken?: string; readonly message?: string; readonly device?: { readonly id?: string } } | undefined;
   if (typeof said?.ok !== 'boolean') throw new Error('Something else than GoodVibes answers at this address.');
-  if (!said.ok || !said.bearerToken) throw new CodeRefusedError(response.status, said.message);
+  if (!said.ok || !said.bearerToken) throw refusedCode(response.status, said.message);
   return { token: said.bearerToken, deviceId: said.device?.id };
 }
 
@@ -103,10 +87,8 @@ async function redeemOverRelay(relay: string, code: string, device: Device, sign
     const { token, deviceId } = await redeemPairingCodeOverRelay({ pairing: relay, pairCode: code, ...device, ...(signal ? { signal } : {}) });
     return { token, deviceId, relay };
   } catch (err) {
-    const said = err instanceof Error ? err.message : String(err);
-    const status = /\(HTTP (\d+)\)/.exec(said)?.[1];
-    if (status) throw new CodeRefusedError(Number(status));
-    throw signal?.aborted ? err : new Error(`The other computer can't be reached over the relay: ${said}`, { cause: err });
+    if (err instanceof PairingRefusedError || signal?.aborted) throw err;
+    throw new Error(`The other computer can't be reached over the relay: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
   }
 }
 
@@ -118,7 +100,7 @@ async function redeemHostCode(host: SavedHost, way: { readonly code: string; rea
     try {
       return await redeemOverRelay(relay, code, device, signal);
     } catch (err) {
-      if (isOverRelayOnly(host) || signal?.aborted || err instanceof CodeRefusedError) throw err;
+      if (isOverRelayOnly(host) || signal?.aborted || err instanceof PairingRefusedError) throw err;
     }
   }
   return { ...await redeemDirectly(host.url, code, device, signal), relay };

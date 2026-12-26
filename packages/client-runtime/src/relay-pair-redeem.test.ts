@@ -289,7 +289,7 @@ describe('redeemPairingCodeOverRelay', () => {
         socketFactory: peer401.socketFactory,
         keepTunnelOpen: true,
       }),
-    ).rejects.toThrow('Pairing code is invalid, expired, or already used');
+    ).rejects.toMatchObject({ status: 401, message: expect.stringContaining('This code is wrong, too old or was used already') });
     expect(peer401.allSocketsClosed()).toBe(true);
 
     // 2. 200 OK missing bearer token / deviceId / scopes

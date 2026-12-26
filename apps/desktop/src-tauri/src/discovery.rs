@@ -308,7 +308,7 @@ pub fn home_holder(data_dir: &Path) -> Option<HomeHolder> {
                 pid,
                 service: Some("waiting".to_string()),
                 why: Some(format!(
-                    "GoodVibes waits for room on the disk, as {why}. As soon as there is room, it starts by itself."
+                    "GoodVibes waits for room: {why}. As soon as there is room, it starts by itself."
                 )),
                 way_out: None,
             });

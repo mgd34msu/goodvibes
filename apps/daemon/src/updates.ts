@@ -2,6 +2,7 @@ import type { UpdateJob, UpdateOverview, UpdateProblem } from '@goodvibes/contra
 import { compareVersions, type DaemonAutoUpdater, type DaemonUpdateStatus } from './auto-updater.ts';
 import type { BootReceipt, BootRollbackCoordinator } from './boot-rollback.ts';
 import type { CheckoutUpdate, CheckoutVersion } from './checkout-update.ts';
+import { logProblem } from './log-problem.ts';
 
 /** How long the newest version holds. */
 const KNOWN_FOR_MS = 60 * 60_000;
@@ -75,7 +76,7 @@ export class Updates {
     try {
       this.host.bootRollback.noteNewestReceipt(false);
     } catch (err) {
-      console.warn(`[goodvibes-daemon] It could not be written down that the end of the update was shown: ${reasonOf(err)}`);
+      logProblem('That the end of the update was shown could not be written down', err, this.host.dataDir);
     }
   }
 
@@ -163,7 +164,7 @@ export class Updates {
       this.host.bootRollback.appendReceipt({ at: Date.now(), kind: 'update-error', message: `The update to ${version} failed: ${reason}.${more}`, failed: { version, reason, stayed } });
     } catch (err) {
       // A full disk, say, which may be why it has failed.
-      console.warn(`[goodvibes-daemon] The update to ${version} failed: ${reason}. That could not be written down: ${reasonOf(err)}`);
+      logProblem(`The update to ${version} failed: ${reason}. That could not be written down`, err, this.host.dataDir);
     }
   }
 
@@ -265,7 +266,7 @@ export class Updates {
     }
     this.say(`Installing ${newest.label}`);
     this.switching = this.switchCheckout(checkout, installed, newest).catch((err) => {
-      console.error(`[goodvibes-daemon] The end of the update could not be written down: ${reasonOf(err)}`);
+      logProblem('The end of the update could not be written down', err, this.host.dataDir);
     });
     await this.switching;
     // The service that runs next tells the end.

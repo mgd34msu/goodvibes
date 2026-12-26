@@ -27,7 +27,7 @@ Runs on Linux and macOS (`x64` / `arm64`), and on Windows via WSL2. A release ne
 curl -fsSL https://raw.githubusercontent.com/mgd34msu/goodvibes/main/scripts/install.sh | sh
 ```
 
-The same command brings an existing installation to the newest release. From then on GoodVibes [updates itself](docs/installation.md#updating), and so does the [desktop app](docs/web-desktop-and-remote.md#packaged-desktop-install-images).
+The same command brings an existing installation to the newest release. From then on you update GoodVibes [from within its apps](docs/installation.md#updating), and the [desktop app](docs/web-desktop-and-remote.md#packaged-desktop-install-images) as well.
 
 ### From a Git Checkout
 

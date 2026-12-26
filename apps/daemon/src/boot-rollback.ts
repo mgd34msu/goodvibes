@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { accessSync, constants, existsSync, lstatSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { unrefTimer } from '@goodvibes/contracts';
-import { canCloneIn, removeTreeSync } from '@goodvibes/sandbox';
+import { canCloneIn, removeTreeSync, withReason } from '@goodvibes/sandbox';
 import { copyNeeds, DatabaseBackup, isRegularNonSymlinkFile, type DatabaseBackupMeta } from './database-backup.ts';
 import { installPackageBefore, packageFile } from './desktop-package.ts';
 import { keptDatabaseSince, whatIsKept, type PutBack } from './kept-database.ts';
@@ -19,6 +19,7 @@ import {
   writeLifecycle,
   type LifecycleMarker,
 } from './lifecycle-marker.ts';
+import { logProblem } from './log-problem.ts';
 import {
   asideOf,
   endInstallation,
@@ -236,11 +237,6 @@ export function decideCrashLoopRollback(input: CrashLoopRollbackInput): CrashLoo
   return { rollback: true, failedStarts: input.failedStarts };
 }
 
-export function formatReceiptTimestamp(at: number): string {
-  const d = new Date(at);
-  return d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
-}
-
 export interface RollbackTargetFile {
   readonly label: string;
   readonly path: string;
@@ -326,16 +322,16 @@ function assertParentDirCustody(targetPath: string): void {
   const parentDir = dirname(targetPath);
   const st = lstatSync(parentDir);
   if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error(`Refused rollback: parent directory ${parentDir} is a symlink or not a directory`);
+    throw new Error(`${parentDir} is not a folder`);
   }
   if (process.platform !== 'win32') {
     const isWorldWritableNonSticky = (st.mode & 0o002) !== 0 && (st.mode & 0o1000) === 0;
     if (isWorldWritableNonSticky) {
-      throw new Error(`Refused rollback: parent directory ${parentDir} is world-writable without sticky bit`);
+      throw new Error(`${parentDir} is open for every account of this computer to write into`);
     }
     const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
     if (uid !== undefined && st.uid !== uid && st.uid !== 0) {
-      throw new Error(`Refused rollback: parent directory ${parentDir} is owned by untrusted uid ${st.uid}`);
+      throw new Error(`${parentDir} does not belong to your account`);
     }
   }
 }
@@ -352,9 +348,7 @@ function deduplicateRollbackTargets(targets: readonly RollbackTargetFile[]): rea
       && target.previousVersion !== undefined
       && normalizeVersion(existing.previousVersion) !== normalizeVersion(target.previousVersion)
     ) {
-      throw new Error(
-        `Refused rollback: duplicate canonical target ${canonical} with conflicting previousVersion`,
-      );
+      throw new Error(`two versions are noted as the one before in ${canonical}`);
     }
   }
   return [...seen.values()];
@@ -380,9 +374,13 @@ const isPlainProgram = (path: string, isAlone: boolean | undefined): boolean => 
 /** Before anything is changed, so that nothing is left half done where it cannot be done. */
 function assertCanBeExchanged(path: string, kept: string, isAlone?: boolean): void {
   assertParentDirCustody(path);
-  accessSync(dirname(path), constants.W_OK);
-  if (!isPlainProgram(kept, isAlone)) throw new Error(`Refused rollback: ${kept} is not a regular file`);
-  if (lstatPathState(path) === 'invalid' && !isPlainProgram(path, isAlone)) throw new Error(`Refused rollback: ${path} is not a regular file`);
+  try {
+    accessSync(dirname(path), constants.W_OK);
+  } catch (err) {
+    throw new Error(`GoodVibes can't write into ${dirname(path)}`, { cause: err });
+  }
+  if (!isPlainProgram(kept, isAlone)) throw new Error(`${kept} is not a program`);
+  if (lstatPathState(path) === 'invalid' && !isPlainProgram(path, isAlone)) throw new Error(`${path} is not a program`);
 }
 
 /** The version before, as far as it is written down. The system may have installed one while the service did not run. */
@@ -517,7 +515,7 @@ export class BootRollbackCoordinator {
         await copy(backup, (db) => backup.database.structureOf(db) === 'older');
       } catch (err) {
         // The version before makes an empty one then, and takes over what it has a place for.
-        console.warn(`[goodvibes-daemon] ${backup.database.path} could not be copied before the update: ${err instanceof Error ? err.message : String(err)}`);
+        logProblem(`${backup.database.path} could not be copied before the update`, err, dirname(backup.database.path));
       }
     }
     if (!this.mainBackup) return false;
@@ -893,15 +891,8 @@ export class BootRollbackCoordinator {
       const recordRollbackFailureAndAllowBoot = (err: unknown): BootAttemptResult => {
         const ts = this.now();
         const autoRollbackAt = rolledBackAt(prev, this.currentVersion);
-        const errCode = (err as NodeJS.ErrnoException | undefined)?.code;
-        const errMsg = err instanceof Error ? err.message : String(err);
-        const receipt: BootReceipt = {
-          at: ts,
-          kind: 'update-error',
-          message:
-            `Automatic rollback could not complete at ${formatReceiptTimestamp(ts)} `
-            + `(${errCode ? `${errCode}: ` : ''}${errMsg}); proceeding with current build ${this.currentVersion}.`,
-        };
+        const told = withReason('The version before could not be brought back', err, dirname(this.markerPath)).replace(/\.$/, '');
+        const receipt: BootReceipt = { at: ts, kind: 'update-error', message: `${told}. GoodVibes goes on with ${this.currentVersion}.` };
         try {
           this.writeMarker({
             version: this.currentVersion,

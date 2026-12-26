@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { existsSync, rmSync, statSync, watch } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
@@ -169,6 +170,7 @@ import { hasConversation } from './driver-reopen.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
 import { storedContextEdits } from './model-conversation.ts';
+import { logProblem } from './log-problem.ts';
 import { ModuleStartError } from './module-start.ts';
 import { NewerDataError, newerVersionIn } from './newer-data.ts';
 import { NextMessages } from './next-message.ts';
@@ -434,7 +436,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
             bootRollback.recordBootAttempt();
             isNoted = true;
           } catch (attemptErr) {
-            console.warn(`[goodvibes-daemon] The start could not be noted: ${attemptErr instanceof Error ? attemptErr.message : String(attemptErr)}`);
+            logProblem('The start could not be noted', attemptErr, dataDir);
           }
         }
       }
@@ -465,9 +467,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       } catch (backupErr) {
         // Without the copy the update could not be undone.
         if (backupErr instanceof NoRoomForCopyError) throw backupErr;
-        console.warn(
-          `[goodvibes-daemon] Pre-migration DB rollback backup skipped: ${backupErr instanceof Error ? backupErr.message : String(backupErr)}`,
-        );
+        logProblem('The data could not be copied before the update', backupErr, dataDir);
       }
     }
 
@@ -528,7 +528,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           const done = makeReadable(database, bootRollback.laterVersion());
           if (done) console.warn(`[goodvibes-daemon] ${database.path} is from a later version. ${whatIsKept([done], DAEMON_VERSION)}`);
         } catch (err) {
-          console.warn(`[goodvibes-daemon] ${database.path} could not be made ready: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem(`${database.path} could not be made ready`, err, dataDir);
         }
       }
     }
@@ -1217,12 +1217,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       try {
         takeOverSecretsOfNamedAccounts({ secrets, sink });
       } catch (err) {
-        console.warn(`[goodvibes-daemon] The stored values of a program are brought along at the next start: ${err instanceof Error ? err.message : String(err)}`);
+        logProblem('The stored values of a program are brought along at the next start', err, dataDir);
       }
       try {
         formerKeys.useOneEach();
       } catch (err) {
-        console.warn(`[goodvibes-daemon] The keys of providers that had several are sorted out at the next start: ${err instanceof Error ? err.message : String(err)}`);
+        logProblem('The keys of providers that had several are sorted out at the next start', err, dataDir);
       }
     }
     const programAccounts = new ProgramAccounts({
@@ -1999,12 +1999,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {
-          console.warn(`[goodvibes-daemon] What an earlier start left half written is removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('What an earlier start left half written is removed after the next start', err, dataDir);
         });
       }
       if (isDaemonSupervised()) {
         completeServiceEntry('this version').catch((err: unknown) => {
-          console.warn(`[goodvibes-daemon] The entry of the service could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('The entry of the service could not be brought up to date', err, homedir());
         });
       }
     }
@@ -2020,22 +2020,22 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         try {
           autoUpdater.dropOldPackages();
         } catch (err) {
-          console.warn(`[goodvibes-daemon] The packages of earlier versions are removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('The packages of earlier versions are removed after the next start', err, dataDir);
         }
         // Until now the version before could have come back, and it still needed these.
         try {
           formerKeys.removeOthers();
         } catch (err) {
-          console.warn(`[goodvibes-daemon] The keys that are no longer used are removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('The keys that are no longer used are removed after the next start', err, dataDir);
         }
         try {
           new DecisionModel(sink, secrets).dropFormerKeys();
         } catch (err) {
-          console.warn(`[goodvibes-daemon] The former key of the decision model is removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('The former key of the decision model is removed after the next start', err, dataDir);
         }
         letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
           if (live.daemonStopped) return;
-          console.warn(`[goodvibes-daemon] What is left of removed accounts is cleared after the next start: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('What is left of removed accounts is cleared after the next start', err, dataDir);
         });
       });
     }
@@ -2133,7 +2133,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     // While the data folder is still taken.
     const goesBack = mayGoBack && (startupErr instanceof ModuleStartError || startupErr instanceof NoRoomForCopyError)
       ? await noteGoingBack?.(startupErr).catch((undoErr) => {
-          console.warn(`[goodvibes-daemon] The update cannot be undone: ${undoErr instanceof Error ? undoErr.message : String(undoErr)}`);
+          logProblem('The update cannot be undone', undoErr, dataDir);
           return undefined;
         })
       : undefined;
@@ -2145,7 +2145,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (hasFailed) bootRollbackRef.noteStartFailed();
         else if (isNoted) bootRollbackRef.dropStart();
       } catch (noteErr) {
-        console.warn(`[goodvibes-daemon] How this start ended could not be noted: ${noteErr instanceof Error ? noteErr.message : String(noteErr)}`);
+        logProblem('How this start ended could not be noted', noteErr, dataDir);
       }
     }
     await cleanupFailedStartup({
@@ -2169,6 +2169,7 @@ export { startWhenThereIsRoom } from './room-to-start.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isStartCheck,
+  notStartedAgain,
   ownCheckout,
   relaunchWhenUnwatched,
   resolveDaemonRelaunchArgs,

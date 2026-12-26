@@ -231,7 +231,7 @@ export async function refreshService(dataDir: string, say: Say): Promise<number>
   const copy = new BootRollbackCoordinator({ dataDir, currentVersion: GOODVIBES_VERSION, dbPath: join(dataDir, 'goodvibes.db') }).dbBackupNeeds(dataDir);
   const noRoom = whyNoRoom(dataDir, copy || undefined);
   if (noRoom !== undefined) {
-    say(`GoodVibes ${service.version} goes on running, as ${noRoom}. When there is room, start ${GOODVIBES_VERSION} with: goodvibes service restart`);
+    say(`GoodVibes ${GOODVIBES_VERSION} can't start yet, as ${noRoom}. ${service.version} goes on running. When there is room, run: goodvibes service restart`);
     return 0;
   }
   // It may have ended meanwhile, and then nobody knows.

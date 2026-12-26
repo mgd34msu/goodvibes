@@ -53,7 +53,7 @@ export { endProgram, endWithout } from './program-end.ts';
 export { bytesMoved, Progress, STUCK_AFTER_MS, Unanswered, waitsForDisk } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { exchangePaths } from './exchange-paths.ts';
-export { freeSpaceIn, freeText, isDiskFull, liesInMemory, sizeText, whyDiskFull, whyNoRoom } from './free-space.ts';
+export { freeSpaceIn, freeText, isDiskFull, liesInMemory, roomAndWhy, sizeText, waitsForRoom, whyDiskFull, whyNoRoom, withReason } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
 export { fillMessageIndex, giveMessageIndexUp, keepMessageIndex, renewMessageIndex, UNINDEXED_ROWS } from './message-index.ts';
 export {

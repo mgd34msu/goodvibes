@@ -18,6 +18,7 @@ import {
   isStartCheck,
   KEEPS_COPY,
   NewerDataError,
+  notStartedAgain,
   ownCheckout,
   relaunchUntilItRuns,
   relaunchWhenUnwatched,
@@ -873,7 +874,7 @@ export async function handleDaemonOrWebCommand(input: {
         if (running) {
           await running.stop();
         }
-        const { ok, reason = 'Failed to relaunch updated daemon binary', whenItRuns } = relaunchDaemonFn(effectiveDataDir);
+        const { ok, reason = 'the new version could not be started', whenItRuns } = relaunchDaemonFn(effectiveDataDir);
         if (!ok) return { ok, reason };
         restartHandoverRequested = true;
         exitCode = 0;
@@ -881,7 +882,7 @@ export async function handleDaemonOrWebCommand(input: {
         return { ok };
       },
       onIncompleteHandover: (reason, stopStarted) => {
-        console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);
+        console.error(`[goodvibes-daemon] ${notStartedAgain(reason)}`);
         if (stopStarted) {
           restartHandoverRequested = true;
           exitCode = START_AGAIN;

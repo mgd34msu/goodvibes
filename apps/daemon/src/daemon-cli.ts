@@ -6,7 +6,7 @@ import { endProgram } from '@goodvibes/sandbox';
 import { SecretStoreUnreadableError } from '@goodvibes/secrets';
 import { BootRollbackTriggeredError } from './boot-rollback.ts';
 import { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
-import { isStartCheck, ownCheckout, relaunchWhenUnwatched } from './relaunch.ts';
+import { isStartCheck, notStartedAgain, ownCheckout, relaunchWhenUnwatched } from './relaunch.ts';
 import { startWhenThereIsRoom } from './room-to-start.ts';
 import type { RunningDaemon } from './server.ts';
 import type { ServiceStart } from './service-start.ts';
@@ -108,14 +108,14 @@ export async function runDaemonCli(start: ServiceStart | undefined): Promise<voi
           if (daemon) {
             await daemon.stop();
           }
-          const { ok, reason = 'Failed to relaunch updated daemon binary', whenItRuns } = relaunchUntilItRuns(resolveGoodVibesV4Home());
+          const { ok, reason = 'the new version could not be started', whenItRuns } = relaunchUntilItRuns(resolveGoodVibesV4Home());
           if (!ok) return { ok, reason };
           process.exitCode = 0;
           void whenItRuns?.finally(() => endProgram(0));
           return { ok };
         },
         onIncompleteHandover: (reason, stopStarted) => {
-          console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);
+          console.error(`[goodvibes-daemon] ${notStartedAgain(reason)}`);
           if (stopStarted) {
             process.exitCode = START_AGAIN;
             setTimeout(() => endProgram(START_AGAIN), 50);

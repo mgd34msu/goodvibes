@@ -10,6 +10,7 @@ import {
   giveMessageIndexUp,
   keepMessageIndex,
   UNINDEXED_ROWS,
+  withReason,
 } from '@goodvibes/sandbox';
 import { approvalExtraJson, readApprovalExtra } from './approval-extra.ts';
 import { findChats, foundTexts, type ChatSearch, type FoundTexts } from './chat-search.ts';
@@ -407,7 +408,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return torn.length > 0;
     } catch (err) {
       if (!this.closed && !(err instanceof SqliteReadWorkerClosedError)) {
-        console.error(`[goodvibes:event-sink] The texts that were stored wrong could not be mended: ${err instanceof Error ? err.message : String(err)}`);
+        console.error(`[goodvibes:event-sink] ${withReason('The texts that were stored wrong could not be mended', err, dirname(this.db.filename))}`);
       }
       return false;
     }
@@ -476,7 +477,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     } catch (err) {
       if (this.closed) return;
       this.disableBrokenFts5Triggers();
-      console.error(`[goodvibes:event-sink] The index for searches could not be made, so they take longer: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[goodvibes:event-sink] ${withReason('Searches take longer until the index for them can be made', err, dirname(this.db.filename))}`);
     }
   }
 

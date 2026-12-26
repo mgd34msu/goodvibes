@@ -97,6 +97,10 @@ function ownLog(output: 1 | 2): 'inherit' | 'ignore' {
   }
 }
 
+/** For the log, when an update is installed but the version that is there now does not run. */
+export const notStartedAgain = (reason: string): string =>
+  `The update is installed, but GoodVibes could not start itself again: ${reason.replace(/\.$/, '')}.`;
+
 /**
  * Spawn the swapped daemon binary detached in its own session (`setsid`) and `unref()` it
  * so an unsupervised daemon can hand over cleanly after releasing its port and SQLite lock.
@@ -108,7 +112,7 @@ export function relaunchDaemonDetached(opts?: RelaunchDaemonDetachedOptions): Re
   const envSource = opts?.env ?? process.env;
   const spawnFn = opts?.spawnImpl ?? spawnChildProcess;
   if (!executable || !executable.trim()) {
-    return { ok: false, reason: 'Daemon executable path is empty' };
+    return { ok: false, reason: 'the place of its program is not known' };
   }
   const cleanEnv = { ...stripInheritedSupervisorEnv(envSource), [UNWATCHED_ENV]: String(process.pid) };
   try {

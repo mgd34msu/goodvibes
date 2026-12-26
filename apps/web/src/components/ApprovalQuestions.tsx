@@ -1,6 +1,20 @@
 /** The questions of a card an external program asks with: its options, a text field, Send and Decline. */
 import { useState } from 'react';
 import { answerProblem, choiceLimitText, type ApprovalAnswer, type ApprovalQuestion } from '@goodvibes/contracts';
+import { SecretInput } from './SecretInput.tsx';
+
+const MOST_ROWS = 8;
+
+function AnswerField({ question, text, onText }: {
+  readonly question: ApprovalQuestion;
+  readonly text: string;
+  readonly onText: (text: string) => void;
+}) {
+  const looks = { className: 'gv-input', style: { width: '100%', marginTop: 6 }, 'aria-label': question.question, placeholder: 'Enter response…' };
+  return question.secret
+    ? <SecretInput {...looks} autoComplete="off" value={text} onText={onText} />
+    : <textarea {...looks} rows={Math.min(MOST_ROWS, text.split('\n').length)} value={text} onChange={(e) => onText(e.target.value)} />;
+}
 
 export function ApprovalQuestions(props: {
   readonly questions: readonly ApprovalQuestion[];
@@ -9,9 +23,11 @@ export function ApprovalQuestions(props: {
 }) {
   const [chosen, setChosen] = useState<Readonly<Record<number, readonly number[]>>>({});
   const [typed, setTyped] = useState<Readonly<Record<number, string>>>({});
-  const answers: ApprovalAnswer[] = props.questions.map((_, i) => {
-    const text = typed[i]?.trim();
-    return { options: [...(chosen[i] ?? [])], ...(text ? { text } : {}) };
+  /** What was typed goes out as it is. Only a visible answer of nothing but spaces is none. */
+  const answers: ApprovalAnswer[] = props.questions.map((question, i) => {
+    const text = typed[i] ?? '';
+    const isGiven = question.secret ? text !== '' : text.trim() !== '';
+    return { options: [...(chosen[i] ?? [])], ...(isGiven ? { text } : {}) };
   });
   const complete = props.questions.every((question, i) => !answerProblem(question, answers[i]!));
 
@@ -63,18 +79,10 @@ export function ApprovalQuestions(props: {
             })}
           </div>
           {(question.allowText || question.options.length === 0) && (
-            <input
-              type={question.secret ? 'password' : 'text'}
-              className="gv-input"
-              style={{ width: '100%', marginTop: 6 }}
-              aria-label={question.question}
-              placeholder="Enter response…"
-              value={typed[index] ?? ''}
-              onChange={(e) => {
-                setTyped({ ...typed, [index]: e.target.value });
-                if (!question.multiSelect) setChosen({ ...chosen, [index]: [] });
-              }}
-            />
+            <AnswerField question={question} text={typed[index] ?? ''} onText={(text) => {
+              setTyped({ ...typed, [index]: text });
+              if (!question.multiSelect) setChosen({ ...chosen, [index]: [] });
+            }} />
           )}
         </div>
       ))}

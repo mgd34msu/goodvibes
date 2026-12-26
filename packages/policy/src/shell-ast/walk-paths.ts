@@ -127,7 +127,7 @@ function followSymlinks(baseDir: string, rawPath: string): string {
 const segmentsFromTheEnd = (path: string): string[] => path.split('/').filter((seg) => seg.length > 0 && seg !== '.').reverse();
 
 /** The same path with every link in it followed, as the system does it. */
-export function resolvePathThroughSymlinks(path: string): string {
+export function realPathOf(path: string): string {
   return remembered('real path of', path, () => throughSymlinks(path));
 }
 
@@ -1700,7 +1700,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           ? classified.resolved
           : resolvePathFollowSymlinks(targetState.cwd, classified.value);
       targetState.writtenPaths.add(followed);
-      targetState.writtenPaths.add(resolvePathThroughSymlinks(resolved));
+      targetState.writtenPaths.add(realPathOf(resolved));
     } catch {
       // keep lexical path when target or parent cannot be resolved
     }
@@ -2089,7 +2089,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     }
     let realResolved = resolved;
     try {
-      realResolved = resolvePathThroughSymlinks(resolved);
+      realResolved = realPathOf(resolved);
     } catch {
       // keep lexical path if not yet resolvable
     }

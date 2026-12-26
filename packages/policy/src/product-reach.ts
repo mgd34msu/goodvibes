@@ -1,9 +1,10 @@
 import { homedir } from 'node:os';
 import { basename, isAbsolute, resolve } from 'node:path';
-import { inPlainLetters, isCaseInsensitivePlatform, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { inPlainLetters, isCaseInsensitivePlatform } from '@goodvibes/sandbox';
 import { canDynamicWordBeFlag, type GlobHint } from './shell-ast/option-flag-specs.ts';
 import { getWrapperValueFlags, walkShellCommand, type WalkedProgram } from './shell-ast/command-walk.ts';
 import { REDIRECT_FD_PREFIX_RE, stripRedirectFdPrefix, type ShellWord } from './shell-ast/tokenizer.ts';
+import { realPathOf } from './shell-ast/walk-paths.ts';
 import { checkCliExecToolArgs } from './product-reach-cli-exec-rules.ts';
 import {
   extractBindingStringsForTool,
@@ -500,7 +501,7 @@ function checkWalkedProgram(
     const normProg = normalizeCandidatePath(prog.rawProgram, cmdBase, homeDir);
     if (normProg !== null) {
       try {
-        const realProg = resolvePathThroughSymlinks(normProg);
+        const realProg = realPathOf(normProg);
         if (pathTouchesOrContainsHome(realProg, gvHomes, false)) {
           return { reachesProduct: true, reason: `Command executable "${prog.rawProgram}" resolves inside GoodVibes state directory.` };
         }
@@ -1432,7 +1433,7 @@ function findReach(
           ...resolveDefaultGoodVibesHomes(trustedEnv),
           ...input.goodvibesHomes.flatMap((h) => {
             const list = [resolve(h)];
-            try { list.push(resolvePathThroughSymlinks(h)); } catch { /* ignore */ }
+            try { list.push(realPathOf(h)); } catch { /* ignore */ }
             return list;
           }),
         ])]
@@ -1669,7 +1670,7 @@ function findReach(
       if (unsandboxed && walked.binaryExecutables.length > 0) {
         for (const binPath of walked.binaryExecutables) {
           let realBin = binPath;
-          try { realBin = resolvePathThroughSymlinks(binPath); } catch { /* ignore */ }
+          try { realBin = realPathOf(binPath); } catch { /* ignore */ }
           const inSystemFolder = SYSTEM_PROGRAM_FOLDERS.some((folder) => realBin.startsWith(folder));
           if (!inSystemFolder) {
             return {

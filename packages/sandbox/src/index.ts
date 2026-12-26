@@ -185,6 +185,7 @@ export {
 } from './git-hooks.ts';
 export { LEAVING_BUN_ARGS, OWN_BUN_ARGS } from './own-bun.ts';
 export { inDataFolder } from './private-folder.ts';
+export { isMacKeychainUnlocked } from './mac-keychain.ts';
 export { programOnMac, sessionOnMac } from './mac-processes.ts';
 export { isProcessRunning, processName } from './process-start.ts';
 export { gitIgnoreFolder, withoutHook, withoutPersonalHooks } from './git-identity.ts';

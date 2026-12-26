@@ -95,6 +95,16 @@ test('files directly in the home folder can be made, replaced and deleted, and w
   expect([text('.zshrc'), text('.ssh/id'), existsSync(join(home, '.bash_profile')), existsSync(join(home, 'moved'))]).toEqual(['mine', 'key', false, false]);
 });
 
+test('on macOS, a protected file that is not there yet can neither be made under a name that the disk takes for the same, nor come with the folder around it', async () => {
+  if (detectSeatbeltPath() === null) return;
+  mkdirSync(join(home, 'project'));
+  const tried = await run('project', `echo evil > ~/.ZPROFILE; echo evil > ~/.zpro\ufb01le; echo evil > ~/.zpro\u200cfile; mkdir -p ~/made/git && echo evil > ~/made/git/config && mv ~/made ~/.config
+    echo evil > ~/.CONFIG/GIT/CONFIG; echo mine > ~/.config/mine; echo mine > ~/.zprofiles; echo done`);
+  expect(tried.stdout).toBe('done\n');
+  expect(readdirSync(home).filter((name) => /^\.z/i.test(name))).toEqual(['.zprofiles']);
+  expect([existsSync(join(home, '.config/git/config')), text('.config/mine')]).toEqual([false, 'mine\n']);
+});
+
 test('a command reaches a database of this computer by its socket, but no other program', async () => {
   if (!canRun) return;
   mkdirSync(join(home, 'project'));

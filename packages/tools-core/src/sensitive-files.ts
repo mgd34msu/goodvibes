@@ -1,3 +1,5 @@
+import { foldCase } from '@goodvibes/sandbox';
+
 /** Which files hold passwords and keys, by their names in small letters. A program on another computer goes by the same. */
 export const SENSITIVE_NAMES = {
   /** These only show what such a file looks like. */
@@ -48,7 +50,7 @@ export const SENSITIVE_RIPGREP_EXCLUDE_GLOBS: readonly string[] = [
  * another computer leave out.
  */
 export function isSensitiveWorkspaceFilePath(relPath: string): boolean {
-  const names = relPath.toLowerCase().split(/[\\/]/).filter((name) => name !== '' && name !== '.');
+  const names = foldCase(relPath).split(/[\\/]/).filter((name) => name !== '' && name !== '.');
   const name = names.pop();
   if (name === undefined) return false;
   if (names.some((folder) => FOLDERS.has(folder))) return true;

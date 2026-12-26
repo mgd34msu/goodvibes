@@ -47,10 +47,10 @@ class FakeSpeechRecognition implements SpeechRecognitionLike {
 }
 
 describe('wake-word phrase matcher & audio MIME negotiation', () => {
-  test('selects Safari/iOS audio/mp4 fallback and returns undefined if none supported', () => {
-    expect(selectSupportedAudioMimeType((m) => m === 'audio/mp4')).toBe('audio/mp4');
+  test('takes WebM or Ogg from the recorder of the browser, and never MP4, which some speech services can\'t read', () => {
+    expect(selectSupportedAudioMimeType((m) => m === 'audio/mp4')).toBeUndefined();
+    expect(selectSupportedAudioMimeType((m) => m === 'audio/mp4' || m === 'audio/ogg')).toBe('audio/ogg');
     expect(selectSupportedAudioMimeType((m) => m === 'audio/webm;codecs=opus')).toBe('audio/webm;codecs=opus');
-    expect(selectSupportedAudioMimeType(() => false)).toBeUndefined();
   });
 
   test('normalizes punctuation, casing, and whitespace', () => {

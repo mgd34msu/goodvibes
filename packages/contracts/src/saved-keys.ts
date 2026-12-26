@@ -46,15 +46,22 @@ export const notEncrypted = (tokenKey: string, host: string): string =>
 export const cantBe = (typed: string, what: string, service: string): string =>
   `"${firstChars(typed, 120)}" can't be the ${what} at ${service}.`;
 
-const REFUSALS:Readonly<Record<number, string>> = {
+const REFUSALS: Readonly<Record<number, string>> = {
   401: 'does not accept the token',
   403: 'does not let this token do that',
   404: 'finds nothing there, or the token may not see it',
   429: 'got too many requests, so try again later',
 };
 
-export const serviceRefused = (service: string, status: number): string =>
-  `${service} ${REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')} (HTTP ${status}).`;
+export class ServiceRefusedError extends Error {
+  constructor(service: string, readonly status: number) {
+    super(`${service} ${REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')} (HTTP ${status}).`);
+  }
+}
+
+/** It is not there, or the token may not read it. */
+export const isNotReadable = (err: unknown): boolean =>
+  err instanceof ServiceRefusedError && (err.status === 403 || err.status === 404);
 
 export const serviceMoved = (service: string, status: number): string =>
   `${service} leads on to another address (HTTP ${status}). Enter the one it really has.`;

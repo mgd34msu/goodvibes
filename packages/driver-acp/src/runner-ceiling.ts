@@ -1,11 +1,12 @@
 import { homedir } from 'node:os';
-import { isAbsolute, relative, sep } from 'node:path';
+import { isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   hasRawInputCommandPayload,
   parsePatchTargetPaths,
   resolvePathPreservingSymlinksBeforeDotDot,
 } from '@goodvibes/driver-core';
+import { isPathAtOrInside } from '@goodvibes/sandbox';
 export { hasRawInputCommandPayload };
 
 /**
@@ -253,16 +254,7 @@ function parseCeilingPath(raw: string, baseDir: string): { readonly ok: true; re
 }
 
 function withinAnyRoot(target: string, canonicalRoots: readonly string[]): boolean {
-  const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
-  const normTarget = caseInsensitive ? target.toLowerCase() : target;
-  for (const root of canonicalRoots) {
-    const normRoot = caseInsensitive ? root.toLowerCase() : root;
-    const rel = relative(normRoot, normTarget);
-    if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
-      return true;
-    }
-  }
-  return false;
+  return canonicalRoots.some((root) => isPathAtOrInside(target, root));
 }
 
 function exceedsRawInputNestingDepth(rawInput: unknown, maxDepth = 4): boolean {

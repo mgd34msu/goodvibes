@@ -6,13 +6,14 @@ import {
   defineModule,
   type GoodVibesModule,
   hasLineBreak,
+  isNotReadable,
   type ListPage,
   notEncrypted,
   notEntered,
   readListPage,
   sayMorePages,
   serviceMoved,
-  serviceRefused,
+  ServiceRefusedError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -264,11 +265,12 @@ export class GitLabForgeService {
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(serviceRefused('GitLab', resp.status));
+        throw new ServiceRefusedError('GitLab', resp.status);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_GL_RESPONSE_BYTES, 'GitLab response');
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
+      if (err instanceof ServiceRefusedError) throw err;
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
     }
   }
@@ -526,7 +528,7 @@ export class GitLabForgeService {
     try {
       return await read();
     } catch (err) {
-      if (err instanceof Error && /HTTP 40[34]$/.test(err.message)) return undefined;
+      if (isNotReadable(err)) return undefined;
       throw err;
     }
   }

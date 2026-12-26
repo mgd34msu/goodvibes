@@ -158,6 +158,7 @@ import {
   dropSentPrompt,
   showSentPrompt,
   type SentPrompt,
+  takeBackEntered,
   updateSentPrompt,
   createInitialTuiState,
   drawsAtOnce,
@@ -172,7 +173,6 @@ import {
   isSessionScopedWorkspaceModal,
   isTurnRunning,
   mapRpcModelToEntry,
-  moveSelectedRows,
   noteAsked,
   openQuestionCard,
   readSafeSavedBookmarkFile,
@@ -209,6 +209,9 @@ const AUTOMATIC_LANGUAGE = 'Automatic';
 
 /** The service of a host that doesn't know a call this app makes. */
 const OLDER_SERVICE = 'An older GoodVibes runs on this host. Update it to have this.';
+
+/** Copying more rows than this takes a moment, and says so. */
+const LONG_COPY_ROWS = 2_000;
 
 /** How often what a running command writes is drawn at most. */
 const COMMAND_REFRESH_MS = 100;
@@ -2748,20 +2751,25 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return { sent, onSend };
   };
 
-  /** Put a message that could not be sent back where it was written, unless something else is being written there. */
-  const putBackDraft = (sessionId: string, draft: ComposerDraft, sent: SentPrompt | undefined): void => {
+  /** Put a command that could not be begun back where it was written, unless something else is being written there. */
+  const putBackCommand = (sessionId: string, draft: ComposerDraft): void => {
     if (sessionId !== tui.activeSessionId) {
       if (!tui.drafts.get(sessionId)?.text) keepDraft(tui, sessionId, draft);
     } else if (!tui.composer.getDraft().text) {
       tui.composer.setDraft(draft);
-      if (sent) dropSentPrompt(tui, sent);
     }
   };
 
+  /** How messages that are on their way are shown in the conversation. */
+  const shownAs = new WeakMap<EnteredLine, SentPrompt>();
+  const takenBack = new WeakSet<EnteredLine>();
+
   /** What happens when a message can't be sent. */
   const messageHooksFor = (line: EnteredLine, draft?: ComposerDraft, sent?: SentPrompt): MessageHooks => {
+    if (sent) shownAs.set(line, sent);
     return {
       onQueued: () => noteEntered(tui, line, { isQueued: true }),
+      isTakenBack: () => takenBack.has(line),
       onBegun: (unanswered) => noteEntered(tui, line, { unanswered }),
       onSent: () => noteEntered(tui, line, undefined),
       onFiles: (files) => {
@@ -2770,22 +2778,25 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       },
       onFailed: (err) => {
         const { sessionId } = line;
+        const isMessage = tui.entered.some((message) => message.line === line);
         // It is kept with what else is not sent.
-        if (tui.closed && tui.entered.some((message) => message.line === line)) return;
-        noteEntered(tui, line, undefined);
-        if (draft) putBackDraft(sessionId, draft, sent);
+        if (tui.closed && isMessage) return;
+        if (draft && isMessage) {
+          for (const one of takeBackEntered(tui, line, draft)) {
+            takenBack.add(one);
+            const shown = shownAs.get(one);
+            if (shown) dropSentPrompt(tui, shown);
+          }
+        } else if (draft) {
+          putBackCommand(sessionId, draft);
+        }
         if (tui.closed) return;
         if (err instanceof SendingStoppedError) {
           setTransientStatus('Stopped. The message was not sent.');
           return;
         }
-        const reason = stripAllAnsi(err instanceof Error ? err.message : String(err));
-        if (sessionId === tui.activeSessionId) {
-          showNote(tui, failureText(err), true);
-        } else {
-          const title = tui.client.getState().sessions.find((session) => session.id === sessionId)?.title;
-          setTransientStatus(`A message was not sent${title ? ` in ${sanitizeDisplayText(title)}` : ''}: ${reason}`);
-        }
+        // In its own chat, also when another one is open now
+        showNote(tui, failureText(err), true, undefined, sessionId);
         renderNow();
       },
     };
@@ -2926,11 +2937,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     };
     renderNow();
     void tui.lines
-      .add(line, (hasBegun) => deps.executeLine(trimmed, {
-        ...hooksFor(line, hasBegun),
-        ...(sending ? { onSend: sending.onSend } : {}),
-        messageHooks,
-      }, images), kindOf)
+      .add(line, async (hasBegun) => {
+        if (takenBack.has(line)) return;
+        await deps.executeLine(trimmed, {
+          ...hooksFor(line, hasBegun),
+          ...(sending ? { onSend: sending.onSend } : {}),
+          messageHooks,
+        }, images);
+      }, kindOf)
       .then(() => endLine(line), messageHooks.onFailed);
   };
 
@@ -2947,21 +2961,26 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     submitPromptText(expanded, images, draft);
   };
 
-  const copyActiveSelection = (): boolean => {
+  /** What is being copied. The next copy takes its place. */
+  let copying: AbortController | undefined;
+  const copyActiveSelection = (): void => {
     const frame = tui.compositor.getLastFrame();
     const selected = tui.selection.hasSelection() ? tui.selection.getNormalized() : null;
-    if (!frame || !selected) return false;
-    tui.compositor.settleBetween(selected.start.row, selected.end.row, (from, by) => moveSelectedRows(tui, from, by));
-    const text = tui.selection.getSelectedText(frame.historyLines);
-    if (!text) return false;
-    void copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
-      .then((outcome) => {
-        setTransientStatus(formatCopyReceipt(outcome, text.length));
-      })
-      .catch(() => {
-        setTransientStatus(formatCopyReceipt('failed', text.length));
-      });
-    return true;
+    if (!frame || !selected) return;
+    const isLong = selected.end.row - selected.start.row > LONG_COPY_ROWS;
+    if (isLong) setTransientStatus('Copying…', 60 * 60_000);
+    const saysSo = isLong || copying !== undefined;
+    copying?.abort();
+    const own = new AbortController();
+    copying = own;
+    void (async () => {
+      const text = await tui.selection.getSelectedText(frame.historyLines, own.signal);
+      const outcome = text ? await copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd }) : undefined;
+      if (own.signal.aborted) return;
+      copying = undefined;
+      if (outcome) setTransientStatus(formatCopyReceipt(outcome, text.length));
+      else if (saysSo) setTransientStatus('There is no text in what you selected');
+    })().catch((err: unknown) => setTransientStatus(`Could not copy: ${err instanceof Error ? err.message : String(err)}`));
   };
 
   /** Said once the chat is there, also when it was asked for once more meanwhile. */
@@ -3221,6 +3240,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const onResize = (): void => {
     borrower?.onResize();
+    // The rows have other numbers on a window of another width, so other text would be marked.
+    tui.selection.clear();
+    tui.kbSelCursor = null;
     redrawStreamedReply(tui);
     rebuildTranscriptLines(tui);
     tui.compositor.invalidate();
@@ -3416,6 +3438,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.onePress.stopWaiting();
     frameScheduler.dispose();
     clearTimeout(againTimer);
+    copying?.abort();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
     if (tui.escapeFlushTimer) { clearTimeout(tui.escapeFlushTimer); tui.escapeFlushTimer = null; }

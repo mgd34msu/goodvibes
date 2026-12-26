@@ -371,7 +371,7 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
     sel.updateDrag(10, 1);
     sel.endDrag(10, 1);
     expect(sel.hasSelection()).toBe(true);
-    const extracted = sel.getSelectedText(grid.cells);
+    const extracted = await sel.getSelectedText(grid.cells);
     expect(extracted).toBe('hello world');
 
     // SSH guard forces empty local clipboard programs and uses bare OSC 52
@@ -827,7 +827,7 @@ describe('Selection, Clipboard, Bookmarks, Palette Probe, Keybindings, KillRing 
       const drag = new SelectionManager();
       drag.startDrag(0, removedRow - 1);
       drag.endDrag(100, removedRow + 2);
-      expect(drag.getSelectedText(history)).toBe('one\nconst limit = 100;\nconst limit = 250;\nthree');
+      expect(await drag.getSelectedText(history)).toBe('one\nconst limit = 100;\nconst limit = 250;\nthree');
       emit(10, { type: 'turn.delta', sessionId: 'sess-1', turnId: 't1', assistantMessageId: 'am-2', delta: 'The file is fine.' });
       emit(11, { type: 'turn.completed', sessionId: 'sess-1', turnId: 't1', assistantMessageId: 'am-2', content: 'The file is fine.' });
       emit(12, { type: 'turn.completed', sessionId: 'sess-1', turnId: 't2', assistantMessageId: 'am-3', content: 'A later reply' });

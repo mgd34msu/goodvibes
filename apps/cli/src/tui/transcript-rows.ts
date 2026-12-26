@@ -2,18 +2,55 @@ import type { Line } from './cell-grid.ts';
 import { isRowGroup, type GroupLink, type RowGroup } from './row-group.ts';
 import { TranscriptWrapCache, type TranscriptRow, type WrappedTranscriptRow } from './wrap-cache.ts';
 
-/** The rows of the transcript by their number, each drawn when it is asked for. An array of rows is one too. */
-export interface LineList {
-  readonly length: number;
-  at(row: number): Line | undefined;
-  map<T>(use: (line: Line, row: number) => T): T[];
-  indexOf(line: Line): number;
-}
-
 /** A row that a search found, by the item it is in: that keeps its place while others are drawn. */
 export interface FoundRow {
   readonly item: number;
   readonly nth: number;
+}
+
+/** From which item of the transcript on a message or note stands there. `id` is the same when it is laid out again. */
+export interface BlockStart {
+  readonly id: unknown;
+  readonly item: number;
+}
+
+const NO_BLOCKS = (): readonly BlockStart[] => [];
+
+/** Where something stands in what the transcript says, which another width or look doesn't change. */
+interface Place {
+  readonly block: unknown;
+  /** The last group that begins at or before it in the block. It is counted from there, or else from the beginning of the block. */
+  readonly group: string | undefined;
+  /** How many groups of the block before that one have the same key. */
+  readonly groupsBefore: number;
+  readonly chars: number;
+  /** What it says there. */
+  readonly text: string;
+  /** It is the empty row before that. */
+  readonly isBlank: boolean;
+}
+
+const PLACE_TEXT_CHARS = 24;
+/** Rows that say how long something has taken can have some characters more or less than before. */
+const PLACE_REACH_CHARS = 400;
+
+/** What a row says without what depends on the width: spaces, frames and the marks beside the text. */
+const saidIn = (line: Line): string => {
+  let said = '';
+  for (const { char, chrome } of line) {
+    const code = char.charCodeAt(0);
+    if (chrome !== true && code > 0x20 && code !== 0xa0 && !(code >= 0x2500 && code <= 0x257f)) said += char;
+  }
+  return said;
+};
+
+/** Where `text` stands nearest to `at`, or -1. */
+function nearest(all: string, text: string, at: number): number {
+  if (!text) return -1;
+  const before = all.lastIndexOf(text, at);
+  const after = all.indexOf(text, at);
+  const near = before < 0 || (after >= 0 && after - at < at - before) ? after : before;
+  return near >= 0 && Math.abs(near - at) <= PLACE_REACH_CHARS ? near : -1;
 }
 
 /**
@@ -21,7 +58,7 @@ export interface FoundRow {
  * How many rows a group takes is only known once it was drawn, so numbers of rows can still change
  * when somebody scrolls to one; what is on the screen stays where it is then.
  */
-export class TranscriptRows implements LineList {
+export class TranscriptRows {
   private readonly items: TranscriptRow[] = [];
   /** The rows of each item that isn't a group. */
   private readonly wrapped: Array<readonly WrappedTranscriptRow[] | undefined> = [];
@@ -29,8 +66,18 @@ export class TranscriptRows implements LineList {
   private readonly starts: number[] = [0];
   private groups = 0;
   private cols = -1;
-  /** The item at the top of the screen. */
-  private topItem: number | undefined;
+  /** What is at the top of the screen, once somebody has scrolled up. */
+  private top: FoundRow | undefined;
+  /** How many rows are below the screen then. */
+  private offset = 0;
+  /** The blocks as they were when `top` was noted. */
+  private blocks: readonly BlockStart[] = [];
+  /** Where `top` is in the text. It stays while only the width changes, however often, so that nothing drifts. */
+  private place: (Place & { readonly at?: FoundRow | undefined }) | undefined;
+  /** Everything is laid out anew with the next update, and `place` tells what is at the top. */
+  private isAnew = false;
+  /** Where the last update has found again what was at the top. */
+  private kept: FoundRow | undefined;
   /** What the last update brought: from which item on something changed, and how many more rows there are now. */
   private changedFrom = 0;
   private grown = 0;
@@ -41,18 +88,23 @@ export class TranscriptRows implements LineList {
     return this.starts[this.items.length]!;
   }
 
+  /** Forgets the rows. When the same transcript comes again, wherever it is wrapped then, the screen finds its place in it. */
   clear(): void {
+    if (this.top) {
+      this.place ??= this.placeOf(this.top);
+      this.isAnew = this.place !== undefined;
+    }
     this.items.length = 0;
     this.wrapped.length = 0;
     this.starts.length = 1;
     this.groups = 0;
-    this.topItem = undefined;
+    this.top = undefined;
     this.changedFrom = 0;
     this.grown = 0;
   }
 
   /** Takes over the transcript as it is now. Only what is new in it is wrapped. */
-  update(next: readonly TranscriptRow[], cols: number): void {
+  update(next: readonly TranscriptRow[], cols: number, blocks: () => readonly BlockStart[] = NO_BLOCKS): void {
     const { items, wrapped } = this;
     if (cols !== this.cols) {
       this.clear();
@@ -63,6 +115,17 @@ export class TranscriptRows implements LineList {
     const before = this.length;
     let same = 0;
     while (same < items.length && same < next.length && items[same] === next[same]) same += 1;
+    const { top } = this;
+    this.kept = undefined;
+    if (top && same <= top.item) {
+      const row = items[top.item]!;
+      const item = typeof row === 'string' ? -1 : next.indexOf(row, same);
+      if (item >= 0) this.kept = { item, nth: top.nth };
+      else this.place ??= this.placeOf(top);
+    }
+    const isLost = this.isAnew || (top !== undefined && same <= top.item && !this.kept);
+    const isOtherWidth = this.isAnew;
+    this.isAnew = false;
     for (let i = same; i < items.length; i += 1) if (isRowGroup(items[i])) this.groups -= 1;
     items.length = same;
     wrapped.length = same;
@@ -78,8 +141,66 @@ export class TranscriptRows implements LineList {
     }
     this.cache.noteKept(same);
     this.count(same);
+    if (isLost && this.place) {
+      this.kept = this.find(this.place, blocks(), isOtherWidth);
+      this.place = this.kept && { ...this.place, at: this.kept };
+    }
     this.changedFrom = same;
     this.grown = this.length - before;
+  }
+
+  private placeOf({ item, nth }: FoundRow): Place | undefined {
+    const at = this.blocks.findLastIndex((block) => block.item <= item);
+    const block = this.blocks[at];
+    if (!block) return undefined;
+    const end = Math.min(this.blocks[at + 1]?.item ?? this.items.length, this.items.length);
+    let from = item;
+    while (from > block.item && !isRowGroup(this.items[from])) from -= 1;
+    const first = this.items[from];
+    let chars = 0;
+    for (let i = from; i <= item; i += 1) {
+      const rows = this.rowsOf(i);
+      for (let row = 0; row < (i === item ? nth : rows.length); row += 1) chars += saidIn(rows[row]!.line).length;
+    }
+    const top = this.rowsOf(item)[nth];
+    let text = '';
+    for (let i = item; i < end && text.length < PLACE_TEXT_CHARS; i += 1) {
+      const rows = this.rowsOf(i);
+      for (let row = i === item ? nth : 0; row < rows.length && text.length < PLACE_TEXT_CHARS; row += 1) text += saidIn(rows[row]!.line);
+    }
+    const group = isRowGroup(first) ? first.key : undefined;
+    const groupsBefore = group === undefined ? 0 : this.items.slice(block.item, from).filter((row) => isRowGroup(row) && row.key === group).length;
+    return { block: block.id, group, groupsBefore, chars, text: text.slice(0, PLACE_TEXT_CHARS), isBlank: top !== undefined && saidIn(top.line) === '' };
+  }
+
+  /** The row a place is in now. What it says has to be there, unless only the width is another one. */
+  private find(place: Place, blocks: readonly BlockStart[], isOtherWidth: boolean): FoundRow | undefined {
+    const at = blocks.findIndex((block) => block.id === place.block);
+    if (at < 0) return undefined;
+    const end = Math.min(blocks[at + 1]?.item ?? this.items.length, this.items.length);
+    let from = blocks[at]!.item;
+    for (let before = place.groupsBefore; place.group !== undefined && from < end; from += 1) {
+      const item = this.items[from];
+      if (!isRowGroup(item) || item.key !== place.group) continue;
+      if (before === 0) break;
+      before -= 1;
+    }
+    if (from >= end) return undefined;
+    const rows: Array<FoundRow & { readonly at: number; readonly isBlank: boolean }> = [];
+    let said = '';
+    for (let item = from; item < end && said.length <= place.chars + PLACE_REACH_CHARS; item += 1) {
+      this.rowsOf(item).forEach(({ line }, nth) => {
+        const text = saidIn(line);
+        rows.push({ item, nth, at: said.length, isBlank: text === '' });
+        said += text;
+      });
+    }
+    this.count(from);
+    const near = nearest(said, place.text, place.chars);
+    if (near < 0 && !isOtherWidth) return undefined;
+    const wanted = near < 0 ? place.chars : near;
+    const row = (place.isBlank ? rows.find((one) => one.isBlank && one.at === wanted) : undefined) ?? rows.findLast((one) => one.at <= wanted);
+    return row && { item: row.item, nth: row.nth };
   }
 
   private count(from: number): void {
@@ -152,22 +273,67 @@ export class TranscriptRows implements LineList {
   }
 
   /**
-   * How far from the end the screen is after `update`, when it was `offset` rows from it before.
-   * What came in below the top of the screen doesn't move what somebody has scrolled up to read.
+   * How far from the end a screen of `height` rows is after `update`, when it was `offset` rows from it before.
+   * What came in doesn't move what somebody has scrolled up to read, nor does another width or look.
    */
-  follow(offset: number): number {
-    if (offset <= 0 || this.topItem === undefined || this.changedFrom < this.topItem) return offset;
+  follow(offset: number, height: number): number {
+    if (offset <= 0) return offset;
+    if (this.kept) return Math.max(0, this.length - height - this.starts[this.kept.item]! - this.kept.nth + offset - this.offset);
+    if (!this.top || this.changedFrom < this.top.item) return offset;
     return Math.max(0, offset + this.grown);
   }
 
-  /** The screen begins with this row now. */
-  noteTop(row: number): void {
-    this.topItem = this.length > 0 ? this.itemAt(row) : undefined;
+  /** Whether the first row of the screen was found again and nobody has scrolled since. Then it stays the first while what is under it is drawn. */
+  keepsTop(offset: number): boolean {
+    return this.kept !== undefined && offset === this.offset;
   }
 
-  /** The screen shows something else next, so there is no place to keep. */
+  /** The screen begins with this row now and ends so many rows above the end. */
+  noteTop(row: number, offset: number, blocks: () => readonly BlockStart[] = NO_BLOCKS): void {
+    if (this.length === 0) {
+      this.forgetTop();
+      return;
+    }
+    const item = this.itemAt(row);
+    const nth = row - this.starts[item]!;
+    this.top = { item, nth };
+    this.offset = offset;
+    this.blocks = blocks();
+    if (this.place?.at?.item !== item || this.place.at.nth !== nth) this.place = undefined;
+  }
+
+  /** The screen shows the same, with another number of rows below it. */
+  noteOffset(offset: number): void {
+    this.offset = offset;
+  }
+
+  /** The screen shows the end, or something else next, so there is no place to keep. */
   forgetTop(): void {
-    this.topItem = undefined;
+    this.top = undefined;
+    this.place = undefined;
+    this.isAnew = false;
+    this.kept = undefined;
+  }
+
+  /**
+   * The rows from one to the other, item by item, for reading them once. What was drawn only for that isn't kept, and
+   * it stays as it is now when the transcript changes meanwhile.
+   */
+  between(from: number, to: number): Iterable<readonly Line[]> {
+    if (this.length === 0 || to < from) return [];
+    const first = this.itemAt(Math.max(0, from));
+    const last = this.itemAt(Math.min(to, this.length - 1));
+    const skipped = Math.max(0, from) - this.starts[first]!;
+    const wanted = Math.min(to, this.length - 1) - this.starts[last]! + 1;
+    const items = this.items.slice(first, last + 1);
+    const wrapped = this.wrapped.slice(first, last + 1);
+    const { cols } = this;
+    return (function* read() {
+      for (let i = 0; i < items.length; i += 1) {
+        const rows = wrapped[i] ?? (items[i] as RowGroup).readRows(cols);
+        yield rows.slice(i === 0 ? skipped : 0, i === items.length - 1 ? wanted : rows.length).map(({ line }) => line);
+      }
+    })();
   }
 
   /**

@@ -553,7 +553,7 @@ describe('All 12 Findings', () => {
     const sel = new SelectionManager();
     sel.startDrag(0, 0);
     sel.endDrag(frame.cols, frame.historyLines.length - 1);
-    const extracted = sel.getSelectedText(frame.historyLines);
+    const extracted = await sel.getSelectedText(frame.historyLines);
     expect(extracted).toContain(lineTrailingSpace);
     expect(extracted).toContain(lineLeadingSpace);
 

@@ -12,7 +12,7 @@ import {
   readListPage,
   sayMorePages,
   serviceMoved,
-  serviceRefused,
+  ServiceRefusedError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -194,7 +194,7 @@ export class JiraTrackerService {
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(serviceRefused('Jira', resp.status));
+        throw new ServiceRefusedError('Jira', resp.status);
       }
       if (resp.status === 204) {
         await resp.body?.cancel().catch(() => {});

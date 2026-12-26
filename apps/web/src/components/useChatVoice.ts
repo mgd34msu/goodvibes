@@ -276,7 +276,6 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
             return;
           }
           const { done, ...task } = beginRecording('command');
-          task.onStart();
           const onEnd = (): void => {
             task.onEnd();
             onRecorded();

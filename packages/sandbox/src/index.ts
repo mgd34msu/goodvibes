@@ -52,6 +52,7 @@ export { bytesMoved, Progress, STUCK_AFTER_MS } from './progress.ts';
 export { canCloneIn, cloneFile } from './clone-file.ts';
 export { freeSpaceIn, isDiskFull, liesInMemory, sizeText } from './free-space.ts';
 export { runStatements } from './sql-statements.ts';
+export { fillMessageIndex, giveMessageIndexUp, keepMessageIndex, renewMessageIndex, UNINDEXED_ROWS } from './message-index.ts';
 export {
   commitHomeReplacement,
   dropHomeReplacement,
@@ -91,8 +92,10 @@ export {
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
   ensurePrivateSafeTmpCwd,
+  foldCase,
   FORBIDDEN_SYSTEM_PREFIXES,
   FORBIDDEN_SYSTEM_ROOTS,
+  inPlainLetters,
   isCaseInsensitivePlatform,
   isGoodVibesDatabaseFile,
   isInOneOf,
@@ -106,6 +109,7 @@ export {
   resolvePathThroughSymlinks,
   startIn,
 } from './paths.ts';
+export { stopCommand } from './stop-command.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { keepBrowserFoldersIn, knownBrowserFolders } from './browser-profiles.ts';
 export { assertLeadsWhereAdded, placesClosedToCommands, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';

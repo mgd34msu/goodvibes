@@ -373,6 +373,17 @@ async function refusalOf(resp: Response): Promise<Error> {
     : `Home Assistant answered HTTP ${resp.status}${said ? `: ${said}` : ''}`);
 }
 
+/** Home Assistant has a page for every address below that of a dashboard, so it answers there with a web page instead of refusing. */
+async function assertIsNoPage(resp: Response, { origin, pathname }: URL): Promise<void> {
+  const isPage = resp.ok && /^text\/html\b/i.test(resp.headers.get('content-type') ?? '');
+  const isBelowPage = pathname !== '/' && (isPage || resp.status === 405);
+  if (!isPage && !isBelowPage) return;
+  await resp.body?.cancel().catch(() => {});
+  throw new Error(isBelowPage
+    ? `The address of Home Assistant leads to one of its pages. Enter ${origin} instead.`
+    : `A web page answered at ${origin}, not Home Assistant. Check the address.`);
+}
+
 /** What the rooms template gives: each room's name with the entity_ids in it. */
 const roomListSchema = z.array(z.tuple([z.string(), z.array(z.string())]));
 
@@ -785,6 +796,7 @@ export class HomeAssistantClient {
         const to = location ? URL.parse(location, targetUrl.href) : null;
         throw new Error(`The address of Home Assistant leads on to ${to ? firstChars(to.origin + to.pathname, MAX_ADDRESS_CHARS) : 'another one'} (HTTP ${resp.status}). It is not followed, for the access token would go there too. Enter the address it has now.`);
       }
+      await assertIsNoPage(resp, dest.url);
       return resp;
     }
     const resp = await send((within) => this.fetchImpl(targetUrl.toString(), {
@@ -795,6 +807,7 @@ export class HomeAssistantClient {
       ...(init.body !== undefined ? { body: init.body } : {}),
     }));
     this.assertRequestActive(signal, gen);
+    await assertIsNoPage(resp, dest.url);
     return resp;
   }
 

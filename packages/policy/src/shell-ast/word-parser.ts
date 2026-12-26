@@ -886,12 +886,14 @@ function stripLineContinuationsOutsideSingleQuotes(
 
 /**
  * Tokenize a POSIX shell script/command into operator and word tokens (bounded by `maxTokens`).
- * `text` is the input the words were read from, without its line continuations.
+ * `text` is the input the words were read from, without its line continuations. When it is `truncated`, the first `readable`
+ * tokens are right all the same: those in the lines before the one that can't be read, or all when only a here-document is open
+ * to the end or has a mark at its end that not every shell reads the same way.
  */
 export function tokenizeShell(
   rawInput: string,
   maxTokens = 8_192,
-): { readonly tokens: readonly ShellToken[]; readonly truncated: boolean; readonly text: string } {
+): { readonly tokens: readonly ShellToken[]; readonly truncated: boolean; readonly readable: number; readonly text: string } {
   const stripOverflow = { truncated: false };
   const input = stripLineContinuationsOutsideSingleQuotes(rawInput, false, 0, stripOverflow, true);
   const memo = pinParenMemo(input);
@@ -906,6 +908,8 @@ export function tokenizeShell(
   let suppressHeredocUntil = -1;
   let i = 0;
   let truncated = stripOverflow.truncated;
+  let isHeredocUnclear = false;
+  let wholeLines = 0;
 
   const pushToken = (tok: ShellToken): boolean => {
     if (tokens.length >= maxTokens) {
@@ -1003,12 +1007,13 @@ export function tokenizeShell(
     if (ch === '\n') {
       awaitingHeredocOp = undefined;
       if (!pushToken({ kind: 'op', op: '\n' })) break;
+      if (!truncated) wholeLines = tokens.length;
       i += 1;
       if (pendingHeredocs.length > 0) {
         const queued = pendingHeredocs.splice(0, pendingHeredocs.length);
         const consumed = consumePendingHeredocs(input, i, queued);
         i = consumed.nextIndex;
-        if (consumed.unterminated) truncated = true;
+        if (consumed.unterminated) isHeredocUnclear = true;
         for (let hi = 0; hi < queued.length; hi += 1) {
           const hd = queued[hi]!;
           const body = consumed.bodies[hi] ?? '';
@@ -1311,7 +1316,7 @@ export function tokenizeShell(
         if (hasDollarQuotedHeredocDelimiter(parsedWord.raw)) {
           // Bash decodes `<<$'EOF'`/`<<$"EOF"` to `EOF`, while POSIX `/bin/sh` (`dash`/`ash`)
           // keeps the literal `$` (`$EOF`). Fail closed on cross-shell heredoc delimiter differentials.
-          truncated = true;
+          isHeredocUnclear = true;
         }
         pendingHeredocs.push({
           delimiter: parsedWord.value,
@@ -1324,7 +1329,7 @@ export function tokenizeShell(
     }
   }
 
-  return { tokens, truncated, text: input };
+  return { tokens, truncated: truncated || isHeredocUnclear, readable: truncated ? wholeLines : tokens.length, text: input };
   } finally {
     unpinParenMemo(memo);
   }

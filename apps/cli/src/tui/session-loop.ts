@@ -145,10 +145,10 @@ import {
   sweepPaletteReplies,
   type OscReplyEvent,
 } from './palette-probe.ts';
-import { openProgramAccounts, refreshProgramAccounts } from './program-accounts.ts';
+import { noteProgramAccounts, openProgramAccounts, refreshProgramAccounts } from './program-accounts.ts';
 import { openPurchases, refreshPurchases } from './purchase-screen.ts';
 import { openSshScreen } from './ssh-screen.ts';
-import { showProgramSetups } from './program-setups.ts';
+import { noteDriverStatuses, showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
@@ -3181,6 +3181,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
     if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     else if (st.listChanges?.models !== prevState.listChanges?.models) void refreshOpenModelList();
+    if (st.drivers !== prevState.drivers) noteDriverStatuses(tui, st.drivers);
+    if (!reconnectedNow && st.programAccounts !== prevState.programAccounts) noteProgramAccounts(tui, actions);
     if (reconnectedNow) {
       refreshDecisionModel(tui, actions);
       refreshUsage(tui, actions);

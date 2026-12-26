@@ -435,7 +435,7 @@ export function ProgramAccountCard(props: {
   };
 
   return (
-    <div className="gv-card">
+    <div className="gv-card" data-row={programKey(program.driverId, program.acpAgentId)}>
       <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
         <div style={{ minWidth: 0 }}>
           <strong>{name}</strong>

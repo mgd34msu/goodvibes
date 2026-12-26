@@ -421,7 +421,7 @@ describe('AutomationView non-blocking workflows.start and Watchers pause/resume'
       // Refreshes workflows.runs immediately after workflows.start
       expect(methods.slice(startIdx + 1)).toContain('workflows.runs');
       expect(notifications.some((n) => n.msg === 'Started workflow run wfrun_async_123' && n.tone === 'success')).toBe(true);
-      expect(rootEl.textContent).toContain('wfrun_async_');
+      expect(rootEl.textContent).toContain('Runs (1)');
     } finally {
       await act(async () => {
         root.unmount();

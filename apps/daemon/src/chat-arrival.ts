@@ -209,12 +209,15 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
   };
 
   const arriving = new Map<string, Promise<HandoffCommitResult>>();
-  /** One whose answer got lost is sent again: it joins the first one, or gets the same answer. */
+  /**
+   * One whose answer got lost is sent again: it joins the first one, or gets the same answer. A file that a person takes in
+   * once more gives another chat.
+   */
   const once = (chat: ChatToRead, file: string | undefined, opts: ArrivalOptions): Promise<HandoffCommitResult> => {
-    const { id, files } = chat.end;
+    const { id, files, holdsFiles } = chat.end;
     const pending = arriving.get(id);
     if (pending) return pending;
-    const known = arrivedBefore(({ handoffId }) => handoffId === id);
+    const known = holdsFiles ? undefined : arrivedBefore(({ handoffId }) => handoffId === id);
     const arrival = (known ? Promise.resolve(known) : takeIn(chat, file, opts))
       .then(async (result) => {
         await dropOnTheWay(dataDir, [...files.map(({ sha256 }) => sha256), ...(file ? [file] : [])]).catch(() => {});
@@ -258,6 +261,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
 
     const now = daemon.clockNow();
     const warnings = new Set<string>();
+    const isFromFile = end.holdsFiles === true;
     const rootSent = head.sessions[0]!.session;
     let folders: ArrivedHandoffFolders | undefined;
     let placeOf: (sentId: string) => ArrivedPlace;
@@ -273,6 +277,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
           if (path === undefined) throw new Error('The files of the session did not arrive as a whole.');
           return path;
         },
+        isFromFile,
         signal,
       });
       for (const warning of folders.warnings) warnings.add(warning);
@@ -372,7 +377,7 @@ export function createChatArrivals(daemon: DaemonContext): ChatArrivals {
         daemon.engine.addNote({
           sessionId: root.id,
           id: `handoff_${end.id}`,
-          text: `This session moved here from another computer.\n${leftBehind.join('\n')}`,
+          text: `${isFromFile ? 'This session was taken in from a file.' : 'This session moved here from another computer.'}\n${leftBehind.join('\n')}`,
           tone: 'plain',
         });
       }

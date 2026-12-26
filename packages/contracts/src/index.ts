@@ -404,6 +404,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('settings.program_servers'), programServers: z.array(ProgramServerSchema) }),
   z.object({ type: z.literal('settings.program_accounts'), programAccounts: z.array(ProgramAccountSettingsSchema) }),
+  z.object({ type: z.literal('settings.driver_statuses'), drivers: z.array(DriverStatusRecordSchema) }),
   z.object({ type: z.literal('settings.failed_modules'), failedModules: z.array(FailedModuleSchema) }),
   /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. Not stored. */
   z.object({ type: z.literal('service.ending'), waitsFor: z.string() }),
@@ -578,6 +579,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'settings.updated':
     case 'settings.program_servers':
     case 'settings.program_accounts':
+    case 'settings.driver_statuses':
     case 'settings.failed_modules':
     case 'service.ending':
       return 'settings';

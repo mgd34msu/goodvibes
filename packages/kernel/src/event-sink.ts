@@ -1742,6 +1742,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'settings.updated':
       case 'settings.program_servers':
       case 'settings.program_accounts':
+      case 'settings.driver_statuses':
       case 'settings.failed_modules':
       case 'service.ending':
         break;

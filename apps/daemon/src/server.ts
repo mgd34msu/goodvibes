@@ -168,6 +168,7 @@ import { CutOffWork } from './cut-off-work.ts';
 import { DeviceRequests } from './device-requests.ts';
 import { createAskDeviceTool } from './device-tool.ts';
 import { hasConversation } from './driver-reopen.ts';
+import { DriverStatuses } from './driver-statuses.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { LentDevices } from './lent-devices.ts';
 import { ModelChoices } from './model-choices.ts';
@@ -1256,11 +1257,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       changed: () => {
         if (sink.isClosed()) return;
         usageHistory.foldersChanged();
-        auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...programAccounts.list()] });
+        auth.broadcastCustomEvent({ type: 'settings.program_accounts', programAccounts: [...programAccounts.list()] }, { adminOnly: true });
       },
       setAnew: ({ driverId, acpAgentId }) => {
         harnessProviderService.accountSetAnew(driverId, { acpAgentId });
-        readDriverStatuses();
+        driverStatuses.readInBackground();
       },
       stop: (program) => programActivities.closeProgram(program),
     });
@@ -1345,23 +1346,19 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     // A driver may have to ask its program, so the start does not wait; clients ask `drivers.status`
     // while the list is empty.
-    const readDriverStatuses = (): void => {
-      void drivers.probeAll().then(
-        (statuses) => {
-          if (!live.daemonStopped && !sink.isClosed()) sink.setDriverStatuses(statuses);
-        },
-        (err: unknown) => {
-          console.warn(`[goodvibes-daemon] Could not read the drivers' status: ${err instanceof Error ? err.message : String(err)}`);
-        },
-      );
-    };
+    const driverStatuses = new DriverStatuses(
+      drivers,
+      sink,
+      () => live.daemonStopped || sink.isClosed(),
+      (statuses) => { auth.broadcastCustomEvent({ type: 'settings.driver_statuses', drivers: statuses }); },
+    );
 
     const programSetups = new ProgramSetups((id) => drivers.get(id), {
       closeIdle: (driverId) => idleDriverSessions.closeIdle(driverId),
       changed: (driverId) => {
         if (live.daemonStopped || sink.isClosed()) return;
         harnessProviderService.programUpdated(driverId);
-        readDriverStatuses();
+        driverStatuses.readInBackground();
       },
       mayLookForUpdates: () => isSwitchOn(LOOK_FOR_UPDATES, sink.getSetting<unknown>(LOOK_FOR_UPDATES.key, undefined)),
       forbidden: () => policy.requiresOsContainment()
@@ -1379,7 +1376,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       harnessProviderService,
       activeDriverSessions,
       resolveSessionCwd,
-      (servers) => { auth.broadcastCustomEvent({ type: 'settings.program_servers', programServers: servers }); },
+      (servers) => { auth.broadcastCustomEvent({ type: 'settings.program_servers', programServers: servers }, { adminOnly: true }); },
     );
     daemonShutdownAbort.signal.addEventListener('abort', () => { void programServers.dispose(); }, { once: true });
 
@@ -1643,6 +1640,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       nativeDriver,
       connections,
       harnessProviderService,
+      driverStatuses,
       programSetups,
       programServers,
       programAccounts,
@@ -1779,7 +1777,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     daemonCtxRef = daemonCtx;
     attachDistributedAndExecutionServices(daemonCtx, cleanupRefs);
     // Only now is the list of ACP agents there.
-    readDriverStatuses();
+    driverStatuses.readInBackground();
     connections?.start();
 
     const mcpManager = createDaemonMcpManager(daemonCtx);

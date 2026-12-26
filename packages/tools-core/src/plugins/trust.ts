@@ -402,8 +402,11 @@ export const MAX_PLUGIN_BYTES = 64 * 1024 * 1024;
 
 const DEFAULT_MAX_CAPTURE_FILE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CAPTURE_TOTAL_BYTES = 8 * 1024 * 1024;
-const MAX_SNAPSHOT_ENTRIES = 10_000;
+/** How many files and folders one may have, when it is installed and when it is loaded. */
+export const MAX_PLUGIN_ENTRIES = 10_000;
 const SNAPSHOT_STREAM_CHUNK_BYTES = 64 * 1024;
+
+export const tooManyPluginFiles = (): Error => new Error(`It has more than ${MAX_PLUGIN_ENTRIES} files and folders, the most a plugin may have.`);
 
 /** What a plugin's files come to with `relPosix` is more than it may be. */
 export function pluginTooLarge(relPosix: string, bytes: number): Error {
@@ -516,9 +519,7 @@ function walkPluginDirectorySnapshot(
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       totalEntries += 1;
-      if (totalEntries > MAX_SNAPSHOT_ENTRIES) {
-        throw new Error(`Plugin directory exceeded ${MAX_SNAPSHOT_ENTRIES} entry snapshot limit.`);
-      }
+      if (totalEntries > MAX_PLUGIN_ENTRIES) throw tooManyPluginFiles();
       const absPath = join(absDir, entry.name);
       const lst = lstatSync(absPath);
       if (lst.isSymbolicLink()) {

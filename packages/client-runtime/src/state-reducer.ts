@@ -1706,6 +1706,8 @@ export function applySessionEvent(
       return { ...state, programServers: ev.programServers };
     case 'settings.program_accounts':
       return { ...state, programAccounts: ev.programAccounts };
+    case 'settings.driver_statuses':
+      return { ...state, drivers: ev.drivers };
     case 'settings.failed_modules':
       return { ...state, failedModules: ev.failedModules };
     case 'service.ending':

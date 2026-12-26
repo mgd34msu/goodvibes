@@ -81,6 +81,7 @@ import type { McpKeyChange, McpVariableChange } from './mcp-keys.ts';
 import type { PageContexts } from './mcp-pages.ts';
 import type { Connections } from './connections.ts';
 import type { DaemonBootTiming, DaemonRpcBudgetMonitor } from './daemon-perf.ts';
+import type { DriverStatuses } from './driver-statuses.ts';
 import type { DaemonOptInRuntimes } from './opt-in-ports.ts';
 import type { DaemonHandoffV2Service } from './handoff-v2.ts';
 import type { ExternalProtocolsHandler } from './external-protocols.ts';
@@ -523,6 +524,7 @@ export interface DaemonContext {
   /** The proxies and model servers the user added, for GoodVibes' own agent. */
   readonly connections: Connections | undefined;
   readonly harnessProviderService: HarnessProviderService;
+  readonly driverStatuses: DriverStatuses;
   /** Installs and updates Claude Code and Antigravity. */
   readonly programSetups: ProgramSetups;
   /** The MCP servers Codex and Claude Code have in their own settings. */

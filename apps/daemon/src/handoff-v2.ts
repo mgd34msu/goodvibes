@@ -1,6 +1,7 @@
 /**
- * How chats come from another computer and go to one. They come as files in many calls, which are kept until the chat is
- * there. GoodVibes 4.4.0 and older sends a chat as one file instead, in numbered pieces or in one request.
+ * How chats come from another computer and go to one, and how they are saved. They come as files in many calls, which are
+ * kept until the chat is there. GoodVibes 4.4.0 and older sends a chat as one file instead, in numbered pieces or in one
+ * request.
  */
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -20,6 +21,7 @@ import {
 } from './auth-principals.ts';
 import { createChatArrivals } from './chat-arrival.ts';
 import { addOnTheWay, dropOnTheWay, putStreamOnTheWay, type PartOnTheWay } from './chat-on-the-way.ts';
+import { createChatSaves } from './chat-saving.ts';
 import { createChatMoves, type ChatMoves } from './chat-sending.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { prepareForChat, PrepareSchema, Sha256Schema } from './handoff-folders.ts';
@@ -80,6 +82,7 @@ function assertCanReceiveHandoff(principal: AuthPrincipal | undefined): void {
 export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHandoffV2Service {
   const { dataDir } = daemon;
   const arrivals = createChatArrivals(daemon);
+  const saves = createChatSaves(daemon);
   const transfers = new Map<string, Transfer>();
 
   /** Who calls, once it is said that they may send a chat here. */
@@ -112,6 +115,34 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
   };
 
   const registerRpcs = (ctx: ModuleContext): void => {
+    ctx.registerRpc({
+      method: 'session.handoff.save',
+      riskClass: 'read',
+      description: 'Save a chat with its agents and files as one file, which session.handoff.piece then gives out. The home folder, user name and profile of the owner are left out of what was written',
+      inputSchema: z.object({
+        sessionId: z.string().min(1),
+        /** With the files and the history of its folders. */
+        includeGit: z.boolean().default(true),
+      }),
+      handler: ({ sessionId, includeGit = true }, call) => saves.save(sessionId, { includeGit, signal: call.signal }),
+    });
+
+    ctx.registerRpc({
+      method: 'session.handoff.piece',
+      riskClass: 'read',
+      description: 'Get a piece of a chat that session.handoff.save has saved. Without an offset the file is removed: the app has all of it, or needs it no more',
+      inputSchema: z.object({
+        file: z.string().min(1).max(256),
+        /** Where to go on, as `nextOffset` said. */
+        offset: z.number().int().min(0).optional(),
+      }),
+      handler: async ({ file, offset }) => {
+        if (offset !== undefined) return saves.piece(file, offset);
+        await saves.drop(file);
+        return { dataBase64: '' };
+      },
+    });
+
     ctx.registerRpc({
       method: 'session.handoff.prepare',
       // Asks for the passkey where one is needed, before anything is sent.

@@ -1,7 +1,7 @@
 import { Suspense, useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, FileText } from 'lucide-react';
 import { whyNotDone } from '@goodvibes/client-runtime';
-import { noteMark, type OfficeKind, type ParsedDocxDocument } from '@goodvibes/documents';
+import { noteText, type OfficeKind, type ParsedDocxDocument, type PptxSlide } from '@goodvibes/documents';
 import {
   decodeBase64Bytes,
   readDocument,
@@ -104,7 +104,7 @@ function WordTable({ rows }: { readonly rows: readonly (readonly string[])[] }) 
   );
 }
 
-/** What a Word file says, with its footnotes, endnotes and comments below. */
+/** What a Word file says, with its headers, footers, footnotes, endnotes and comments below. */
 function WordText({ blocks, notes }: Pick<ParsedDocxDocument, 'blocks' | 'notes'>) {
   const { part, end } = useDrawnPart([...blocks, ...notes]);
   return (
@@ -115,13 +115,31 @@ function WordText({ blocks, notes }: Pick<ParsedDocxDocument, 'blocks' | 'notes'
         }
         if (block.kind === 'table') return <WordTable key={idx} rows={block.rows} />;
         if (block.kind === 'paragraph') return <p key={idx} style={WORD_PARAGRAPH}>{block.text}</p>;
-        return (
-          <p key={idx} className="gv-muted" style={WORD_PARAGRAPH}>
-            {noteMark(block.kind, block.id)} {block.author ? `${block.author}: ` : ''}{block.text}
-          </p>
-        );
+        return <p key={idx} className="gv-muted" style={WORD_PARAGRAPH}>{noteText(block)}</p>;
       })}
       {end}
+    </>
+  );
+}
+
+/** Comments, text boxes and what else there is on a sheet besides its cells. */
+function BesideSheet({ lines }: { readonly lines: readonly string[] }) {
+  const { part, end } = useDrawnPart(lines);
+  return (
+    <div data-testid="xlsx-beside" style={{ maxHeight: '30vh', overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+      {part.map((line, i) => <p key={i} className="gv-muted" style={WORD_PARAGRAPH}>{line}</p>)}
+      {end}
+    </div>
+  );
+}
+
+function SlideText({ index, title, paragraphs, notes, comments = [], background }: PptxSlide) {
+  return (
+    <>
+      <h4 style={{ margin: 0, whiteSpace: 'pre-wrap' }}>{title ?? `Slide ${index}`}</h4>
+      {paragraphs.map((text, i) => <p key={i} style={WORD_PARAGRAPH}>{text}</p>)}
+      {[...(notes ? [`Notes: ${notes.join('\n')}`] : []), ...comments, ...(background ? [`In the background: ${background.join(' | ')}`] : [])]
+        .map((text, i) => <p key={i} className="gv-muted" style={WORD_PARAGRAPH}>{text}</p>)}
     </>
   );
 }
@@ -177,7 +195,7 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
 
   return (
     <>
-      {loading && <div className="gv-muted" style={{ fontSize: 12 }}>Parsing {kind.toUpperCase()} locally…</div>}
+      {loading && <div className="gv-muted" style={{ fontSize: 12 }}>Opening…</div>}
       {error && (
         <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
           {whyNotDone(`This ${kind.toUpperCase()} can't be shown here`, error)}
@@ -224,7 +242,8 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
               </div>
             )}
             {activeSheet && rowCount > 0 && <SheetTable key={clampedSheetIdx} rows={activeSheet.rows} />}
-            {rowCount === 0 && !isReading && parsed.problem === undefined && (
+            {activeSheet && activeSheet.beside.length > 0 && <BesideSheet key={`beside_${clampedSheetIdx}`} lines={activeSheet.beside} />}
+            {rowCount === 0 && activeSheet?.beside.length === 0 && !isReading && parsed.problem === undefined && (
               <div className="gv-muted" style={{ fontSize: 12 }}>Empty worksheet.</div>
             )}
             {parsed.hasMissingResults && (
@@ -275,10 +294,7 @@ function OfficeDocument({ kind, dataBase64OrUri, file, stored, preParsed }: { re
                   gap: 8,
                 }}
               >
-                <h4 style={{ margin: 0 }}>{slide.title}</h4>
-                {slide.paragraphs.map((p, i) => (
-                  <p key={i} style={{ margin: 0, fontSize: 13, lineHeight: 1.5 }}>{p}</p>
-                ))}
+                <SlideText {...slide} />
               </div>
             )}
           </div>

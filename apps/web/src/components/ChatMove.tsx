@@ -1,10 +1,9 @@
-/** Moving a chat to GoodVibes on another computer, and taking in one from there. */
+/** Moving a chat to GoodVibes on another computer, saving it as a file and taking in one from there. */
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRightLeft, Square } from 'lucide-react';
+import { ArrowRightLeft, Download, Square } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
-import { takeInChat } from '@goodvibes/client-runtime/chat-handover';
 import { fileSizeText, type SessionRecord } from '@goodvibes/contracts';
-import { fileAtHand } from '../lib/file-at-hand.ts';
+import { saveChatFile, takeInChatFile, useChatFile, type ChatFileNow } from '../lib/chat-files.ts';
 import { isRead, useReadings, type WhyRead } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
@@ -31,14 +30,6 @@ interface MoveNow {
   readonly isLost?: boolean;
 }
 
-/** A file with a chat that is on its way to the service. */
-interface FileNow {
-  readonly name: string;
-  readonly sentBytes: number;
-  readonly totalBytes: number;
-  readonly stop: () => void;
-}
-
 /** Stands for a computer that is not linked. */
 const BY_ADDRESS = '';
 const READ_EVERY_MS = 2_000;
@@ -56,6 +47,23 @@ function howFar({ to, isWaiting, isTakenIn, isLost, sentBytes, totalBytes }: Mov
   return `It is on its way to ${to}${sent}.${isLost ? ' There is no connection right now. It goes on by itself when there is one again.' : ''}`;
 }
 
+/** How much of a file is there, with what stops it. */
+function FileLine({ file: { name = '', doneBytes, totalBytes, stop }, does, before }: {
+  readonly file: ChatFileNow;
+  readonly does: string;
+  /** Shown as long as nothing is known of the file. */
+  readonly before?: string;
+}) {
+  return (
+    <div className="gv-row-wrap" role="status" style={{ ...SMALL, overflowWrap: 'anywhere' }}>
+      <span>{totalBytes === undefined ? before : `${does} ${name}: ${share(doneBytes, totalBytes)}`}</span>
+      <button type="button" className="gv-icon-btn" aria-label={`Stop ${does.toLowerCase()} ${name || 'the chat'}`} title="Stop" onClick={stop}>
+        <Square size={11} />
+      </button>
+    </div>
+  );
+}
+
 export function ChatMove({ client, call, isConnected, session, onNotify }: {
   readonly client: GoodVibesClient | null;
   /** Asks for the passkey when the host wants that. */
@@ -70,8 +78,10 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
   const [address, setAddress] = useState('');
   const [token, setToken] = useState('');
   const [withFiles, setWithFiles] = useState(true);
+  const [savesFiles, setSavesFiles] = useState(true);
   const [moveNow, setMoveNow] = useState<MoveNow>();
-  const [fileNow, setFileNow] = useState<FileNow>();
+  const saved = useChatFile(client, sessionId);
+  const takenIn = useChatFile(client);
   const wasKept = useRef(false);
   const { readings, read } = useReadings(client);
   const { run } = useClientCalls(client, onNotify);
@@ -81,7 +91,6 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
     setToken('');
     setMoveNow(undefined);
   });
-  const { act: actWithFile, isBusy: isTakingIn } = useAct(client, onNotify, () => setFileNow(undefined));
   const isOnTheWay = moveNow !== undefined || isBusy;
 
   const loadLinks = (why?: WhyRead): Promise<void> => read<{ readonly links: readonly LinkedComputer[] }>(
@@ -116,7 +125,7 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
           includeDiff: withFiles,
           includeGit: withFiles,
           version: 2,
-        }) as { readonly waiting?: boolean; readonly warnings?: readonly string[] };
+        }, { isShown: true }) as { readonly waiting?: boolean; readonly warnings?: readonly string[] };
         return waiting ? 'The chat moves as soon as nothing runs in it.' : ['The chat moved.', ...warnings].join(' ');
       } catch (err) {
         if (wasKept.current) return STAYS;
@@ -136,22 +145,6 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
     });
     void loadMove();
   };
-  const takeIn = (picked: File): Promise<boolean> => actWithFile(async () => {
-    if (!client) throw new Error('There is no connection to GoodVibes.');
-    const file = fileAtHand(picked);
-    const stopper = new AbortController();
-    const show = (sentBytes: number): void => setFileNow({ name: file.name, sentBytes, totalBytes: file.sizeBytes, stop: () => stopper.abort() });
-    show(0);
-    try {
-      await takeInChat(client, call, { ...file, id: `${picked.lastModified}:${file.sizeBytes}:${file.name}`.slice(0, 256) }, { onBytes: show, signal: stopper.signal });
-      return 'The chat is here now, in the list of your chats.';
-    } catch (err) {
-      if (stopper.signal.aborted) return `"${file.name}" was not taken in.`;
-      throw err;
-    } finally {
-      setFileNow(undefined);
-    }
-  });
 
   return (
     <div className="gv-dest-stack" data-testid="chat-move">
@@ -195,27 +188,43 @@ export function ChatMove({ client, call, isConnected, session, onNotify }: {
         )}
       </div>
       <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
+        <strong className="gv-row"><Download size={13} /> Save this chat as a file</strong>
+        <div className="gv-muted" style={SMALL}>
+          All of it, with its agents and attached files, to keep it or to take it in again, here or on another computer. Your home folder, user name and profile are left out of what was written. Passwords in the chat stay readable in the file.
+        </div>
+        <label className="gv-check-label">
+          <input type="checkbox" checked={savesFiles} onChange={(event) => setSavesFiles(event.target.checked)} />
+          With the files and the Git history of its folders
+        </label>
+        <span>
+          <button type="button" className="gv-btn" disabled={!isConnected || !client || saved?.stop !== undefined} onClick={() => { if (client) void saveChatFile(client, sessionId, savesFiles, onNotify); }}>
+            <Download size={12} /> {saved?.stop ? 'Saving…' : 'Save it'}
+          </button>
+        </span>
+        {saved?.stop && <FileLine file={saved} does="Saving" before="The chat is put together." />}
+        {saved && !saved.stop && (
+          <div style={SMALL}>
+            Not in the file:
+            <ul style={{ margin: 0, paddingLeft: 18, overflowWrap: 'anywhere' }}>
+              {saved.leftOut.map((what) => <li key={what}>{what}</li>)}
+            </ul>
+          </div>
+        )}
+      </div>
+      <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
         <strong>Take in a chat from a file</strong>
-        <div className="gv-muted" style={SMALL}>For a chat that another GoodVibes gave out as a JSON file.</div>
+        <div className="gv-muted" style={SMALL}>For a chat that was saved here or on another computer, or exported as JSON.</div>
         <input
           type="file"
-          accept="application/json,.json"
           aria-label="File with the chat"
-          disabled={!isConnected || isTakingIn}
+          disabled={!isConnected || !client || takenIn !== undefined}
           onChange={(event) => {
             const input = event.target;
             const file = input.files?.[0];
-            if (file) void takeIn(file).finally(() => { input.value = ''; });
+            if (file && client) void takeInChatFile(client, call, file, onNotify).finally(() => { input.value = ''; });
           }}
         />
-        {fileNow && (
-          <div className="gv-row-wrap" role="status" style={SMALL}>
-            <span>Taking in {fileNow.name}: {share(fileNow.sentBytes, fileNow.totalBytes)}</span>
-            <button type="button" className="gv-icon-btn" aria-label={`Stop taking in ${fileNow.name}`} title="Stop" onClick={fileNow.stop}>
-              <Square size={11} />
-            </button>
-          </div>
-        )}
+        {takenIn && <FileLine file={takenIn} does="Taking in" />}
       </div>
     </div>
   );

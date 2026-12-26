@@ -13,11 +13,12 @@ import {
   notEncrypted,
   notEntered,
   readListPage,
+  RefusedError,
   type RepositoryFinder,
   sayMorePages,
   type SecretChanges,
   serviceMoved,
-  ServiceRefusedError,
+  SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -29,6 +30,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
+  serviceRefusal,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -92,22 +94,22 @@ function normalizeGitRef(branch: string): string {
 
 function assertResolvedToken(raw: string | undefined, envKey: string): string {
   if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak(envKey));
+    throw new SignInNeededError(hasLineBreak(envKey));
   }
   const token = raw?.trim();
-  if (!token) throw new Error(notEntered(envKey));
+  if (!token) throw new SignInNeededError(notEntered(envKey));
   if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(cantBeRead(envKey));
+    throw new SignInNeededError(cantBeRead(envKey));
   }
   return token;
 }
 
 function validateAzureDevOpsBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak('AZURE_DEVOPS_API_BASE'));
+    throw new SignInNeededError(hasLineBreak('AZURE_DEVOPS_API_BASE'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error(cantBeRead('AZURE_DEVOPS_API_BASE'));
+    throw new SignInNeededError(cantBeRead('AZURE_DEVOPS_API_BASE'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'Azure DevOps API base');
   const parsed = new URL(safe);
@@ -115,7 +117,7 @@ function validateAzureDevOpsBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(notEncrypted('AZURE_DEVOPS_PAT', host));
+      throw new SignInNeededError(notEncrypted('AZURE_DEVOPS_PAT', host));
     }
   }
   return safe;
@@ -209,11 +211,11 @@ export class AzureDevOpsForgeService {
       : this.options?.secretStore?.get?.(key);
     const rawEnv = this.env[key];
     if (rawVault !== undefined && /[\r\n\0]/.test(rawVault)) {
-      throw new Error(hasLineBreak(key));
+      throw new SignInNeededError(hasLineBreak(key));
     }
     const vaultVal = rawVault?.trim();
     if (vaultHas && !vaultVal) {
-      throw new Error(cantBeRead(key));
+      throw new SignInNeededError(cantBeRead(key));
     }
     const fromVault = Boolean(vaultVal);
     const value = assertResolvedToken(fromVault ? rawVault : rawEnv, key);
@@ -242,20 +244,20 @@ export class AzureDevOpsForgeService {
       ? this.options.vaultSecretResolver('AZURE_DEVOPS_API_BASE')
       : this.options?.secretStore?.get?.('AZURE_DEVOPS_API_BASE');
     if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new Error(hasLineBreak('AZURE_DEVOPS_API_BASE'));
+      throw new SignInNeededError(hasLineBreak('AZURE_DEVOPS_API_BASE'));
     }
     const vaultBase = rawVaultBase?.trim();
     if (vaultHasBase && !vaultBase) {
-      throw new Error(cantBeRead('AZURE_DEVOPS_API_BASE'));
+      throw new SignInNeededError(cantBeRead('AZURE_DEVOPS_API_BASE'));
     }
     const rawEnvBase = this.env['AZURE_DEVOPS_API_BASE'];
     const envBase = rawEnvBase?.trim();
     const effectiveConfiguredBase = this.configuredApiBase ?? (vaultBase ? rawVaultBase : undefined);
     if (patFromVault && !effectiveConfiguredBase && envBase) {
-      throw new Error(addressNotSaved('AZURE_DEVOPS_PAT', 'AZURE_DEVOPS_API_BASE'));
+      throw new SignInNeededError(addressNotSaved('AZURE_DEVOPS_PAT', 'AZURE_DEVOPS_API_BASE'));
     }
     if (!patFromVault && !effectiveConfiguredBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new Error(hasLineBreak('AZURE_DEVOPS_API_BASE'));
+      throw new SignInNeededError(hasLineBreak('AZURE_DEVOPS_API_BASE'));
     }
     const selectedRawBase = effectiveConfiguredBase ?? (patFromVault ? undefined : rawEnvBase);
     const rawBase = selectedRawBase?.trim() ? selectedRawBase : 'https://dev.azure.com';
@@ -267,7 +269,7 @@ export class AzureDevOpsForgeService {
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(notEncrypted('AZURE_DEVOPS_PAT', dest.url.hostname));
+          throw new SignInNeededError(notEncrypted('AZURE_DEVOPS_PAT', dest.url.hostname));
         }
       }
       const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
@@ -297,13 +299,11 @@ export class AzureDevOpsForgeService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Azure DevOps', resp.status));
       }
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new ServiceRefusedError('Azure DevOps', resp.status);
-      }
+      if (!resp.ok) throw await serviceRefusal('Azure DevOps', resp, (said) => redactKnownValues(said, [pat, basicAuth]));
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
       return readPage ? readPage(json, baseUrl) : json as T;
     } catch (err) {
+      if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [pat, basicAuth]));
     }
   }

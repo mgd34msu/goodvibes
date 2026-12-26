@@ -112,11 +112,11 @@ export function UnknownSenderMessages(props: PanelProps & { readonly children?: 
   return (
     <div className="gv-card" data-testid="telegram-quarantine-panel">
       <div className="gv-row-between">
-        <strong>Telegram Unknown-Sender Quarantine{reading?.isShown ? ` (${list.total} pending)` : ''}</strong>
+        <strong>Messages Waiting for Your Decision{reading?.isShown ? ` (${list.total})` : ''}</strong>
         <button type="button" className="gv-btn" onClick={() => load()}>Refresh</button>
       </div>
       {children}
-      <WaitingList waiting={waiting} whenNone="No quarantined Telegram messages awaiting review.">
+      <WaitingList waiting={waiting} whenNone="No message from another Telegram account is waiting.">
         {(message) => (
           <div key={message.id} className="gv-row-between" style={{ gap: 8, fontSize: 12 }}>
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>

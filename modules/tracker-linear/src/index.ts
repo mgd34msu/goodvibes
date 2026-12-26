@@ -11,9 +11,11 @@ import {
   notEncrypted,
   notEntered,
   readListPage,
+  RefusedError,
   sayMorePages,
   serviceMoved,
   ServiceRefusedError,
+  SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -46,12 +48,12 @@ const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z
 
 function assertResolvedToken(raw: string | undefined, envKey: string): string {
   if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak(envKey));
+    throw new SignInNeededError(hasLineBreak(envKey));
   }
   const token = raw?.trim();
-  if (!token) throw new Error(notEntered(envKey));
+  if (!token) throw new SignInNeededError(notEntered(envKey));
   if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(cantBeRead(envKey));
+    throw new SignInNeededError(cantBeRead(envKey));
   }
   return token;
 }
@@ -62,10 +64,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function validateLinearUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak('LINEAR_API_URL'));
+    throw new SignInNeededError(hasLineBreak('LINEAR_API_URL'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error(cantBeRead('LINEAR_API_URL'));
+    throw new SignInNeededError(cantBeRead('LINEAR_API_URL'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'Linear API URL', { preserveTrailingSlash: true });
   const parsed = new URL(safe);
@@ -73,7 +75,7 @@ function validateLinearUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(notEncrypted('LINEAR_API_KEY', host));
+      throw new SignInNeededError(notEncrypted('LINEAR_API_KEY', host));
     }
   }
   return safe;
@@ -108,11 +110,11 @@ export class LinearTrackerService {
     const rawVaultKey = this.options?.vaultSecretResolver?.('LINEAR_API_KEY');
     const rawEnvKey = this.env['LINEAR_API_KEY'];
     if (rawVaultKey !== undefined && /[\r\n\0]/.test(rawVaultKey)) {
-      throw new Error(hasLineBreak('LINEAR_API_KEY'));
+      throw new SignInNeededError(hasLineBreak('LINEAR_API_KEY'));
     }
     const vaultKey = rawVaultKey?.trim();
     if (vaultHasKey && !vaultKey) {
-      throw new Error(cantBeRead('LINEAR_API_KEY'));
+      throw new SignInNeededError(cantBeRead('LINEAR_API_KEY'));
     }
     const keyFromVault = Boolean(vaultKey);
     const apiKey = assertResolvedToken(keyFromVault ? rawVaultKey : rawEnvKey, 'LINEAR_API_KEY');
@@ -120,18 +122,18 @@ export class LinearTrackerService {
     const rawVaultUrl = this.options?.vaultSecretResolver?.('LINEAR_API_URL');
     const rawEnvUrl = this.env['LINEAR_API_URL'];
     if (rawVaultUrl !== undefined && /[\r\n\0]/.test(rawVaultUrl)) {
-      throw new Error(hasLineBreak('LINEAR_API_URL'));
+      throw new SignInNeededError(hasLineBreak('LINEAR_API_URL'));
     }
     const vaultUrl = rawVaultUrl?.trim();
     if (vaultHasUrl && !vaultUrl) {
-      throw new Error(cantBeRead('LINEAR_API_URL'));
+      throw new SignInNeededError(cantBeRead('LINEAR_API_URL'));
     }
     const envUrl = rawEnvUrl?.trim();
     if (keyFromVault && !vaultUrl && envUrl) {
-      throw new Error(addressNotSaved('LINEAR_API_KEY', 'LINEAR_API_URL'));
+      throw new SignInNeededError(addressNotSaved('LINEAR_API_KEY', 'LINEAR_API_URL'));
     }
     if (!keyFromVault && !vaultUrl && rawEnvUrl !== undefined && /[\r\n\0]/.test(rawEnvUrl)) {
-      throw new Error(hasLineBreak('LINEAR_API_URL'));
+      throw new SignInNeededError(hasLineBreak('LINEAR_API_URL'));
     }
     const selectedRawUrl = keyFromVault ? rawVaultUrl : (vaultUrl ? rawVaultUrl : rawEnvUrl);
     const rawUrl = selectedRawUrl?.trim() ? selectedRawUrl : 'https://api.linear.app/graphql';
@@ -142,7 +144,7 @@ export class LinearTrackerService {
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(notEncrypted('LINEAR_API_KEY', dest.url.hostname));
+          throw new SignInNeededError(notEncrypted('LINEAR_API_KEY', dest.url.hostname));
         }
       }
       const headers: Record<string, string> = {
@@ -196,6 +198,7 @@ export class LinearTrackerService {
       }
       return (parsed.data ?? {}) as T;
     } catch (err) {
+      if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [apiKey]));
     }
   }

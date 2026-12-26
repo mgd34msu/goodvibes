@@ -15,7 +15,7 @@ When a module that is switched on does not start, GoodVibes runs without it, and
 | `forge-gitlab` | `@goodvibes/forge-gitlab` | GitLab projects, issues, merge requests, pipelines |
 | `forge-forgejo` | `@goodvibes/forge-forgejo` | Forgejo / Gitea repositories, issues, pull requests |
 | `forge-azure-devops` | `@goodvibes/forge-azure-devops` | Azure DevOps repositories, work items, pull requests, pipelines |
-| `forge-bitbucket` | `@goodvibes/forge-bitbucket` | Bitbucket repositories, issues, pull requests, pipelines |
+| `forge-bitbucket` | `@goodvibes/forge-bitbucket` | Bitbucket pull requests, checks of a branch, and issues, at bitbucket.org or on a Bitbucket Data Center, which has no issues |
 | `tracker-linear` | `@goodvibes/tracker-linear` | Linear teams, cycles, issues, state updates |
 | `tracker-jira` | `@goodvibes/tracker-jira` | Jira projects, JQL search, issue transitions |
 | `mod-ci-watch` | `@goodvibes/mod-ci-watch` | Continuous CI workflow & check monitoring |
@@ -23,6 +23,8 @@ When a module that is switched on does not start, GoodVibes runs without it, and
 | `mod-hooks` | `@goodvibes/mod-hooks` | Lifecycle hooks (`pre-session`, pre/post tool, custom actions) |
 | `mod-observe` | `@goodvibes/mod-observe` | Telemetry, spans and metrics (tier-3 redacted). The [usage history](providers-and-models.md#usage-history) works without it |
 | `mod-ssh` | `@goodvibes/mod-ssh` | Remote SSH hosts, remote tool execution, and `--ssh` workspaces |
+
+GitHub needs no module. It can also be a GitHub Enterprise Server or a company's own address at `ghe.com`: enter the address as it stands in the browser, together with an access token made there. The token goes only to that address. Lists, checks, new pull requests, reviews and the watch on what you push then are of that server.
 
 ### Memory, Knowledge & Reuse (6)
 

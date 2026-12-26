@@ -91,6 +91,8 @@
 }
 
 .gv-diff-file-head > .gv-row {
+  flex-wrap: wrap;
+  justify-content: flex-end;
   margin-left: auto;
 }
 

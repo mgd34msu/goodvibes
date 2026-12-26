@@ -1409,6 +1409,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
+      savedKeys: { get: (k) => secrets.resolveRef(k, {}), savedAt: (k) => secrets.savedAt(k) },
       requireOsContainment: () => policy.requiresOsContainment(),
     });
 

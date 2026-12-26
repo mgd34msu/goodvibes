@@ -85,7 +85,7 @@ describe('WebUI workstream 3 controls & helpers', () => {
     );
     expect(channelsHtml).toContain('Target project: Auto');
     expect(channelsHtml).toContain('Messages That Did Not Arrive');
-    expect(channelsHtml).toContain('Telegram Unknown-Sender Quarantine');
+    expect(channelsHtml).toContain('Messages Waiting for Your Decision');
     expect(channelsHtml).toContain('Quarantine unknown senders on Telegram Start Polling');
     expect(channelsHtml).not.toMatch(/\b\d{18}\b/);
 

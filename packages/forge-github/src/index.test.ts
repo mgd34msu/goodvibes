@@ -138,7 +138,7 @@ describe('forge-github', () => {
         return new Response(makeStream(() => { errorCancelled = true; }), { status: 500 });
       },
     });
-    await expect(svc.listPullRequests('org', 'repo')).rejects.toThrow(/redirect/i);
+    await expect(svc.listPullRequests('org', 'repo')).rejects.toThrow(/HTTP 302/);
     expect(redirectCancelled).toBe(true);
     await expect(svc.listIssues('org', 'repo')).rejects.toThrow(/HTTP 500/);
     expect(errorCancelled).toBe(true);
@@ -678,6 +678,50 @@ describe('forge-github', () => {
     expect(checks[134]?.name).toBe('job-135');
     expect(checks[134]?.conclusion).toBe('failure');
     expect(checks[135]).toMatchObject({ name: 'ci/other', status: 'in_progress', conclusion: null });
+  });
+
+  test('a saved token goes only to the server it was saved for, which is asked for every page', async () => {
+    const saved = new Map<string, { readonly value?: string; readonly at: number }>();
+    const asked: string[] = [];
+    const svc = new GitHubForgeService({
+      secretResolver: (key) => saved.get(key)?.value,
+      savedKeys: { get: (key) => saved.get(key)?.value, savedAt: (key) => saved.get(key)?.at },
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        asked.push(`${url} ${new Headers(init?.headers).get('authorization')}`);
+        if (!url.includes('/check-runs')) return Response.json({});
+        const isLast = url.includes('page=2');
+        return Response.json({ check_runs: [{ name: isLast ? 'second' : 'first', status: 'in_progress', conclusion: null }] }, {
+          // An Enterprise Server names the repository by its number here, and itself as it is called inside.
+          headers: isLast ? {} : { link: '<http://ghe.inside.example.test/api/v3/repositories/7/check-runs?per_page=100&page=2>; rel="next"' },
+        });
+      },
+    });
+    const askedNow = async () => {
+      asked.length = 0;
+      expect((await svc.getChecks('org', 'repo', 'main')).map(({ name }) => name)).toEqual(['first', 'second']);
+      return [...new Set(asked.map((line) => line.replace(/\/repos\/org\/repo\/commits\/main\/\S*/, '')))];
+    };
+
+    saved.set('GITHUB_TOKEN', { value: 'for-github-com', at: 1 });
+    expect(await askedNow()).toEqual(['https://api.github.com Bearer for-github-com']);
+
+    for (const [entered, askedThere] of [
+      ['https://ghe.example.test', 'https://ghe.example.test/api/v3'],
+      ['https://ghe.example.test:8443/api/v3/', 'https://ghe.example.test:8443/api/v3'],
+      ['https://octo.ghe.com', 'https://api.octo.ghe.com'],
+    ] as const) {
+      saved.set('GITHUB_TOKEN', { value: 'for-mine', at: 2 });
+      saved.set('GITHUB_API_BASE', { value: entered, at: 2 });
+      expect(await askedNow()).toEqual([`${askedThere} Bearer for-mine`]);
+    }
+
+    asked.length = 0;
+    saved.set('GITHUB_API_BASE', { value: 'https://another.example.test', at: 3 });
+    await expect(svc.getChecks('org', 'repo', 'main')).rejects.toThrow('was saved before the address');
+    saved.set('GITHUB_API_BASE', { at: 3 });
+    await expect(svc.getChecks('org', 'repo', 'main')).rejects.toThrow("can't be read from where it is kept (GITHUB_API_BASE)");
+    expect(asked).toEqual([]);
   });
 
   test('forge git-hardening syncs HTTP delegation/TLS key-type blocks, submodule core.worktree, commonDir, and Git 2.55+ submodulePathConfig/gitdir', async () => {

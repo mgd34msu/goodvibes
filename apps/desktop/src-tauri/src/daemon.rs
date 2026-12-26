@@ -98,6 +98,100 @@ pub fn daemon_binary_candidates(
     candidates
 }
 
+/// Its three numbers, and whether it was released: `4.5.0-rc.1` comes before `4.5.0`.
+pub type Version = (u64, u64, u64, bool);
+
+/// The version in `goodvibes 4.5.0` and the like.
+pub fn version_in(said: &str) -> Option<Version> {
+    let word = said.split_whitespace().last()?.trim_start_matches('v');
+    let (numbers, is_release) = match word.split_once('-') {
+        Some((numbers, _)) => (numbers, false),
+        None => (word.split('+').next()?, true),
+    };
+    let mut parts = numbers.split('.').map(|part| part.parse::<u64>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??, is_release))
+}
+
+/// The file behind a candidate, also of one that is only a name on the search path.
+fn file_of(program: &Path) -> Option<PathBuf> {
+    if program.components().count() > 1 {
+        return fs::canonicalize(program).ok();
+    }
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(program))
+        .find(|path| path.is_file())
+        .and_then(|path| fs::canonicalize(path).ok())
+}
+
+/// What the programs in a folder say about their version. Only `goodvibes` is asked: a
+/// `goodvibes-daemon` of 4.4.0 and earlier would start the service instead.
+fn version_in_folder(folder: &Path) -> Option<Version> {
+    let program = folder.join("goodvibes");
+    if !program.is_file() {
+        return None;
+    }
+    // The programs up to 4.4.0 run what a `bunfig.toml` names in the folder they are started in.
+    let said = Command::new(program)
+        .arg("--version")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    version_in(&String::from_utf8_lossy(&said.stdout))
+}
+
+/// The newest one comes first, since an older version can't read data that a newer one has used.
+/// Where there are several of the same version, their order stays. `own_daemon` came with this app.
+pub fn newest_first(
+    candidates: Vec<(PathBuf, bool)>,
+    own_daemon: Option<&Path>,
+) -> Vec<(PathBuf, bool)> {
+    let own_daemon = own_daemon.and_then(file_of);
+    let mut programs: Vec<(PathBuf, bool, PathBuf)> = Vec::new();
+    for (program, needs_arg) in candidates {
+        if let Some(file) = file_of(&program) {
+            if !programs.iter().any(|(_, _, known)| *known == file) {
+                programs.push((program, needs_arg, file));
+            }
+        }
+    }
+    let folder_of = |file: &Path| file.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut folders: Vec<PathBuf> = programs
+        .iter()
+        .filter(|(_, _, file)| Some(file) != own_daemon.as_ref())
+        .map(|(_, _, file)| folder_of(file))
+        .collect();
+    folders.sort();
+    folders.dedup();
+    let versions: Vec<(PathBuf, Option<Version>)> = std::thread::scope(|scope| {
+        let asked: Vec<_> = folders
+            .iter()
+            .map(|folder| (folder, scope.spawn(|| version_in_folder(folder))))
+            .collect();
+        asked
+            .into_iter()
+            .map(|(folder, answer)| (folder.clone(), answer.join().ok().flatten()))
+            .collect()
+    });
+    let version_of = |file: &PathBuf| {
+        if Some(file) == own_daemon.as_ref() {
+            return version_in(env!("CARGO_PKG_VERSION"));
+        }
+        let folder = folder_of(file);
+        versions
+            .iter()
+            .find(|(asked, _)| *asked == folder)
+            .and_then(|(_, version)| *version)
+    };
+    programs.sort_by_key(|(_, _, file)| std::cmp::Reverse(version_of(file)));
+    programs
+        .into_iter()
+        .map(|(program, needs_arg, _)| (program, needs_arg))
+        .collect()
+}
+
 fn find_checkout_daemon_entry(start_dir: Option<&Path>) -> Option<PathBuf> {
     let mut cur = start_dir?.to_path_buf();
     for _ in 0..8 {
@@ -345,7 +439,11 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         .ok()
         .filter(|h| !h.trim().is_empty())
         .map(PathBuf::from);
-    let candidates = daemon_binary_candidates(exe_dir.as_deref(), home_dir.as_deref());
+    let own_daemon = exe_dir.as_deref().map(|dir| dir.join("goodvibes-daemon"));
+    let candidates = newest_first(
+        daemon_binary_candidates(exe_dir.as_deref(), home_dir.as_deref()),
+        own_daemon.as_deref(),
+    );
 
     for (bin, needs_daemon_arg) in candidates {
         let mut cmd = Command::new(&bin);
@@ -528,11 +626,18 @@ pub(crate) fn ensure_local_daemon_and_notify(
                     .describe(),
                 ),
                 (Some(s), Some(code)) if code != Some(START_AGAIN) => {
-                    let err = format!(
-                        "The local daemon ended before it could be reached ({}). Its log: {}",
-                        s.message,
-                        daemon_boot_log_path(data_dir).display()
-                    );
+                    // What it says last is why it has ended, when it knows that itself.
+                    let last = read_daemon_boot_log_tail(data_dir, 1);
+                    let why = last
+                        .first()
+                        .and_then(|line| line.strip_prefix("[goodvibes-daemon] "));
+                    let err = why.map(str::to_string).unwrap_or_else(|| {
+                        format!(
+                            "The local daemon ended before it could be reached ({}). Its log: {}",
+                            s.message,
+                            daemon_boot_log_path(data_dir).display()
+                        )
+                    });
                     append_daemon_boot_log_line(data_dir, &format!("Boot error: {err}"));
                     return report_boot_error(app, data_dir, err);
                 }

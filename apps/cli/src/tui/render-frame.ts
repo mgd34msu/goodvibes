@@ -1,8 +1,8 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, begunMention, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
-import { completeAtFileCandidates } from '../tui-helpers.ts';
+import { completeAtFileCandidates } from '../mentioned-files.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
@@ -133,16 +133,15 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
       s.slashSelectionMoved = false;
       s.lastSlashQuery = raw;
     }
-    const items = pool.slice(0, 12).map((c) => ({ command: c.name, summary: c.summary }));
+    const items = pool.map((c) => ({ command: c.name, summary: c.summary }));
     const selectedIndex = Math.max(0, Math.min(items.length - 1, s.slashCompletionIndex));
     return { items, selectedIndex };
   }
   // 2. `@file` workspace picker popup (`main:file-picker-overlay.ts`)
-  const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(raw);
-  if (atMatch) {
+  const partial = begunMention(raw);
+  if (partial !== undefined) {
     if (s.deps.sshActive) return undefined;
-    const partial = atMatch[1] ?? '';
-    const files = completeAtFileCandidates(partial, sessionFolderHere(s)).slice(0, 10);
+    const files = completeAtFileCandidates(partial, sessionFolderHere(s));
     if (files.length === 0) return undefined;
     if (raw !== s.lastSlashQuery) {
       s.slashCompletionIndex = 0;

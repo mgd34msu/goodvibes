@@ -411,17 +411,16 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     expect(rpcReports[0]?.params['output']).toBe('daemon-requested-clip');
     expect('result' in (rpcReports[0]?.params ?? {})).toBe(false);
 
-    // 3. Denied `phone.command` (camera) NEVER invokes binding, reports structured failure
+    // 3. Denied `phone.command` (camera) NEVER invokes binding, and the agent hears why, which needs no passkey
     emitEvent({
       seq: 3,
       event: { type: 'phone.command', targetDeviceId: 'dev_pixel_9', workId: 'w_cam_deny', capability: 'camera' },
     });
     await waitForReports(2);
     expect(cameraCalls).toBe(0);
-    expect(rpcReports[1]?.method).toBe('phone.commandResult');
+    expect(rpcReports[1]?.method).toBe('phone.decline');
     expect(rpcReports[1]?.params['commandId']).toBe('w_cam_deny');
-    expect(rpcReports[1]?.params['ok']).toBe(false);
-    expect(rpcReports[1]?.params['error']).toBe(NOT_ALLOWED);
+    expect(rpcReports[1]?.params['why']).toBe('never');
 
     // 4. `node.dispatch` with `ask` grant (screen -> approved) executes and reports via `device.commandResult`
     emitEvent({
@@ -1069,9 +1068,21 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
       },
       async call<T>(method: string, params?: unknown): Promise<T> {
         reported.push({ method, params: (params ?? {}) as Record<string, unknown> });
+        for (const look of waiting) look();
         return {} as T;
       },
     };
+    const waiting = new Set<() => void>();
+    const reportOf = (commandId: string): Promise<Record<string, unknown>> => new Promise((resolve) => {
+      const look = (): void => {
+        const found = reported.find(({ params }) => params['commandId'] === commandId);
+        if (!found) return;
+        waiting.delete(look);
+        resolve(found.params);
+      };
+      waiting.add(look);
+      look();
+    });
 
     // 1. Pre-dispatch expired command via daemon envelope fails closed without calling binding
     const parsedExpired = parseDispatchEnvelope({
@@ -1103,12 +1114,10 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
         expiresAtMs: now - 1_000,
       });
     }
-    await Promise.resolve();
-    await Promise.resolve();
+    const preExpReport = await reportOf('cmd_pre_expired');
     expect(clipboardCalls).toBe(0);
-    const preExpReport = reported.find((r) => r.params['commandId'] === 'cmd_pre_expired');
-    expect(preExpReport?.params['ok']).toBe(false);
-    expect(preExpReport?.params['error']).toBe(TOO_LATE);
+    expect(preExpReport['ok']).toBe(false);
+    expect(preExpReport['error']).toBe(TOO_LATE);
 
     // 2. Command that expires WHILE confirmAsk is pending fails closed even if confirmAsk resolves true
     for (const h of handlers) {
@@ -1123,13 +1132,10 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     await Promise.resolve();
     now += 10_000;
     confirmResolver?.(true);
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    const midExpReport = await reportOf('cmd_mid_expired');
     expect(cameraCalls).toBe(0);
-    const midExpReport = reported.find((r) => r.params['commandId'] === 'cmd_mid_expired');
-    expect(midExpReport?.params['ok']).toBe(false);
-    expect(midExpReport?.params['error']).toBe(TOO_LATE);
+    expect(midExpReport['ok']).toBe(false);
+    expect(midExpReport['error']).toBe(TOO_LATE);
 
     // 3. Grant changed to 'deny' WHILE confirmAsk is pending fails closed even if confirmAsk resolves true
     for (const h of handlers) {
@@ -1144,13 +1150,9 @@ describe('PhoneNodeExecutor attachDaemonDispatch and real camera/screen frame ca
     await Promise.resolve();
     executor.setGrant('camera', 'deny');
     confirmResolver?.(true);
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    const revokedReport = await reportOf('cmd_revoked_in_ask');
     expect(cameraCalls).toBe(0);
-    const revokedReport = reported.find((r) => r.params['commandId'] === 'cmd_revoked_in_ask');
-    expect(revokedReport?.params['ok']).toBe(false);
-    expect(revokedReport?.params['error']).toBe(NOT_ALLOWED);
+    expect(revokedReport['why']).toBe('never');
 
     detach();
   });

@@ -875,6 +875,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         };
       },
       onPostTurn: async (hctx) => {
+        daemon.deviceRequests.endOf(hctx.sessionId);
         const postCwd = resolveSessionCwd(hctx.sessionId);
         const { signal } = daemonShutdownAbort;
         await live.hooksEngine?.dispatchAsync('post-turn', hctx.status, {

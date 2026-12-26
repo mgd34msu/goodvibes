@@ -22,8 +22,8 @@ import type {
   DaemonLiveServices,
   DaemonOptions,
   McpClientEntry,
-  PendingPhoneCommandRecord,
 } from './daemon-context.ts';
+import type { DeviceRequests } from './device-requests.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
@@ -73,7 +73,7 @@ export interface DaemonCleanupRefs {
   auth: DaemonAuthManager | null;
   activeDriverSessions: Map<string, ActiveDriverSessionEntry> | null;
   activePreviewTunnels: Set<PreviewTunnelSession> | null;
-  pendingPhoneCommands: Map<string, PendingPhoneCommandRecord> | null;
+  deviceRequests: DeviceRequests | null;
   codeIndexSchedulers: Map<string, CodeIndexReindexScheduler> | null;
   codeIndexStores: Map<string, CodeIndexStore> | null;
   nativeDriver: NativeAgentDriver | undefined;
@@ -109,7 +109,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     auth: null,
     activeDriverSessions: null,
     activePreviewTunnels: null,
-    pendingPhoneCommands: null,
+    deviceRequests: null,
     codeIndexSchedulers: null,
     codeIndexStores: null,
     nativeDriver: undefined,
@@ -122,7 +122,6 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
 export function createDaemonStopper(deps: {
   readonly options: DaemonOptions;
   readonly discoveryPath: string;
-  readonly clockNow: () => number;
   readonly live: DaemonLiveServices;
   readonly daemonShutdownAbort: AbortController;
   readonly cleanupRefs: DaemonCleanupRefs;
@@ -136,7 +135,7 @@ export function createDaemonStopper(deps: {
   readonly activePreviewTunnels: Set<PreviewTunnelSession>;
   readonly server: ReturnType<typeof Bun.serve<WsData>>;
   readonly hub: KernelWsHub;
-  readonly pendingPhoneCommands: Map<string, PendingPhoneCommandRecord>;
+  readonly deviceRequests: DeviceRequests;
   readonly pluginHost: DaemonPluginHost;
   readonly engine: SessionEngine;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
@@ -161,7 +160,6 @@ export function createDaemonStopper(deps: {
   const {
     options,
     discoveryPath,
-    clockNow,
     live,
     daemonShutdownAbort,
     cleanupRefs,
@@ -175,7 +173,7 @@ export function createDaemonStopper(deps: {
     activePreviewTunnels,
     server,
     hub,
-    pendingPhoneCommands,
+    deviceRequests,
     pluginHost,
     engine,
     activeDriverSessions,
@@ -273,21 +271,7 @@ export function createDaemonStopper(deps: {
       // Stop listening for new HTTP/WS connections and detach live WS hub clients immediately before async teardown
       try { server.stop(false); } catch { /* ignore */ }
       try { hub.dispose(); } catch { /* ignore */ }
-      const shutdownAt = clockNow();
-      for (const pending of [...pendingPhoneCommands.values()]) {
-        clearTimeout(pending.timer);
-        try {
-          pending.resolve({
-            commandId: pending.commandId,
-            deviceId: pending.deviceId,
-            command: pending.command,
-            ok: false,
-            error: 'GoodVibes was closed before an answer came from the phone.',
-            completedAt: shutdownAt,
-          });
-        } catch { /* ignore */ }
-      }
-      pendingPhoneCommands.clear();
+      deviceRequests.stop();
       try { pluginHost.dispose(); } catch { /* ignore */ }
       try { sink.markTurnsStopped(); } catch { /* ignore */ }
       try { engine.dispose(); } catch { /* ignore */ }
@@ -407,9 +391,8 @@ export async function cleanupFailedStartup(deps: {
   readonly daemonShutdownAbort: AbortController;
   readonly cleanupRefs: DaemonCleanupRefs;
   readonly subscriptionFlows: SubscriptionFlowTracker;
-  readonly clockNow: () => number;
 }): Promise<void> {
-  const { live, daemonShutdownAbort, cleanupRefs, subscriptionFlows, clockNow } = deps;
+  const { live, daemonShutdownAbort, cleanupRefs, subscriptionFlows } = deps;
   live.daemonStopped = true;
   await cleanupRefs.startNotice?.stop();
   try { cleanupRefs.server?.stop(true); cleanupRefs.server = null; } catch { /* ignore */ }
@@ -459,23 +442,7 @@ export async function cleanupFailedStartup(deps: {
     }
     cleanupRefs.activePreviewTunnels.clear();
   }
-  if (cleanupRefs.pendingPhoneCommands) {
-    const abortAt = clockNow();
-    for (const pending of [...cleanupRefs.pendingPhoneCommands.values()]) {
-      clearTimeout(pending.timer);
-      try {
-        pending.resolve({
-          commandId: pending.commandId,
-          deviceId: pending.deviceId,
-          command: pending.command,
-          ok: false,
-          error: 'GoodVibes was closed before an answer came from the phone.',
-          completedAt: abortAt,
-        });
-      } catch { /* ignore */ }
-    }
-    cleanupRefs.pendingPhoneCommands.clear();
-  }
+  cleanupRefs.deviceRequests?.stop();
   try { cleanupRefs.pluginHost?.dispose(); } catch { /* ignore */ }
   try { cleanupRefs.engine?.dispose(); } catch { /* ignore */ }
   if (cleanupRefs.activeDriverSessions) {

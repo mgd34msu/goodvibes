@@ -44,6 +44,16 @@ CREATE INDEX IF NOT EXISTS idx_daemon_phone_commands_expires
   ON daemon_phone_commands (status, expires_at_ms);
 `;
 
+const DAEMON_LENT_DEVICES_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_lent_devices (
+  device_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  is_paired INTEGER NOT NULL,
+  never_json TEXT NOT NULL,
+  lent_at_ms INTEGER NOT NULL
+);
+`;
+
 export const DAEMON_SESSION_PROVENANCE_DDL = `
 CREATE TABLE IF NOT EXISTS daemon_session_provenance (
   session_id TEXT PRIMARY KEY,
@@ -479,6 +489,9 @@ function giveMcpServersTheirProject(db: Database): void {
 
 export function ensurePhoneCommandsSchema(db: Database): void {
   runStatements(db, DAEMON_PHONE_COMMANDS_DDL);
+  runStatements(db, DAEMON_LENT_DEVICES_DDL);
+  const columns = db.query<{ name: string }, []>('PRAGMA table_info(daemon_phone_commands)').all();
+  if (!columns.some(({ name }) => name === 'session_id')) db.exec('ALTER TABLE daemon_phone_commands ADD COLUMN session_id TEXT');
 }
 
 export function ensureSessionProvenanceSchema(db: Database): void {
@@ -896,6 +909,12 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN tried_at INTEGER');
       db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN is_notice INTEGER NOT NULL DEFAULT 0');
     },
+  },
+  {
+    version: 18,
+    name: 'daemon_lent_devices_v18',
+    checksumSource: `${DAEMON_LENT_DEVICES_DDL}\nWhat the agent asks of a device belongs to the session that waits for it.`,
+    up: ensurePhoneCommandsSchema,
   },
 ];
 

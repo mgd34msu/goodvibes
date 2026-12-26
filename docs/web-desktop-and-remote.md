@@ -101,7 +101,11 @@ The **desktop app** has a list of its own under **Hosts** in its settings, where
 - **On This Computer**: GoodVibes writes a key to `~/.goodvibes/v4/daemon.json` that only your account can read.
 - **Pairing a Device**: **Places → Remote Access** in the app, **Remote Access** in the menu of the terminal app, or `goodvibes pair` shows a picture and a code that work once and for a short time. Scan the picture with the device, or enter the code there. Choose what the device can do: chat, answer approvals, and change settings. The same page lists all paired devices, with a new name, notifications and **Remove** for each.
 - **Every Sign-In Is You**: A message, steer or edit from a paired phone, a share link, SSO or a linked machine is your own. The session keeps its autonomy level, and your words do not count as untrusted content.
-- **What the Agent Can Ask a Device For**: **Places → Phone**, opened on the device, says what the agent can ask it for when a chat needs it, such as a picture or its location. What it asked for waits until the device is there, also when GoodVibes is restarted meanwhile. Where an answer needs your passkey, the phone shows what the agent asked for and what would be sent, with **Send** and **Don't send**.
+- **What the Agent Can Ask a Device For**: Under **Places → Phone**, opened on the device, you lend it to GoodVibes' own agent under a name, and decide what the agent gets: a picture from the camera or of the screen, the location, what was copied last, or that a notification is shown. Each is set to **Ask each time**, **Allow** or **Never**.
+  - When a chat needs it, the agent asks the device by that name (`ask_device`, a tool it only has while a device is lent). "Ask each time" brings up the question on the device, with **Allow** and **Don't allow**.
+  - It waits until the device is there and has answered, also when GoodVibes is restarted meanwhile. Stopping the reply ends the question on the device too.
+  - Where an answer needs your passkey, the device shows what would be sent, with **Send** and **Don't send**.
+  - **Stop it** takes a device back: there, under **Places → Phone** on another device, or in the terminal app under **Remote Access**. Removing a paired device does the same.
 - **Passkeys**: **Places → Remote Access** makes and removes them, and says when GoodVibes asks for one before something is changed from another device (setting `remote.stepUpScope`):
   - `off`: never.
   - `relay`: when the device is connected through the relay.

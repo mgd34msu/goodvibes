@@ -596,9 +596,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     void loadPart(() => import('../lib/phone-node.ts')).then((mod) => {
       if (cancelled) return;
       const hostScope = mod.resolvePhoneNodeHostScope(activeClient);
-      const identity = mod.loadPhoneNodeIdentity(activeClient, {
-        allowLegacyDefault: activeEnvId === 'default',
-      });
+      const kept = { allowLegacyDefault: activeEnvId === 'default' };
+      const identity = mod.loadPhoneNodeIdentity(activeClient, kept);
       if (!identity) {
         setActivePhoneExecutor(undefined);
         return;
@@ -609,23 +608,24 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       const isPushOwnerHost = pushOwnerScope
         ? (hostScope !== null && pushOwnerScope === hostScope)
         : (activeEnvId === 'default' && isPushOwnedByClient(activeClient));
-      detach = mod.attachDaemonDispatch(activeClient, {
+      const detachDispatch = mod.attachDaemonDispatch(activeClient, {
         deviceId: identity.nodeId,
         ...(hostScope ? { hostScope } : {}),
         isPushOwnerHost,
         executor,
-        confirmAsk: async (cap) => {
-          if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-            return window.confirm(`${mod.askedOfPhone(cap)} Allow it?`);
-          }
-          return false;
-        },
-        onOutcome: (outcome) => {
-          if (outcome.status === 'failed' && outcome.error) {
-            notify(`What the agent asked of this device didn't work: ${outcome.error}`, 'error');
-          }
+        confirmAsk: (_ability, command) => executor.askOnPage(command),
+        onOutcome: ({ status, why, error }) => {
+          // What the person just refused needs no message.
+          if (status === 'failed' && why !== 'notAllowed' && error) notify(`What the agent asked of this device didn't work: ${error}`, 'error');
         },
       });
+      const leaveList = mod.followLentList(activeClient, executor, kept, () => {
+        notify('The agent can no longer use this device. It can be lent again under Places > Phone.', 'info');
+      });
+      detach = () => {
+        leaveList();
+        detachDispatch();
+      };
       phoneDispatchDetachRef.current = detach;
     }).catch(() => {});
     return () => {

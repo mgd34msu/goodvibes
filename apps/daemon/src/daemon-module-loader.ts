@@ -925,6 +925,7 @@ export function populateOptInCatalog(deps: {
       auth.disconnectWsDevice(deviceId, authKind);
       auth.disconnectSseDevice(deviceId, authKind);
       if (authKind !== 'peer') {
+        if (daemonCtx.lentDevices.takeBack(deviceId)) daemonCtx.deviceRequests.takenBack(deviceId);
         auth.severRevokedRelayPipes('device-revoked');
         authoritySync.syncClusterDevices(deviceId);
       }

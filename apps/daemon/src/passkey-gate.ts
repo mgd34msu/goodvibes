@@ -28,6 +28,10 @@ const PARTS: ReadonlySet<string> = new Set([
   'email.drafts.gone',
   // Ends what was opened with a passkey
   'email.attachments.close',
+  // Whether the agent may ask a device is set on that device, and it answers with "no" by itself. What it gives the agent asks.
+  'phone.decline',
+  'phone.lend',
+  'phone.takeBack',
   // A file in many calls. It does nothing until a mail or a message is sent with it.
   'email.files.add',
   'session.addFile',

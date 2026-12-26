@@ -50,6 +50,7 @@ export * from './failed-modules.ts';
 export * from './forge-repositories.ts';
 export * from './hook-runs.ts';
 export * from './key-hold.ts';
+export * from './lent-devices.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
 export * from './schedules.ts';

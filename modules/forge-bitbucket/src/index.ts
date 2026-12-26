@@ -36,6 +36,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
+  serviceRefusal,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -291,10 +292,7 @@ export class BitbucketForgeService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Bitbucket', resp.status));
       }
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new ServiceRefusedError('Bitbucket', resp.status);
-      }
+      if (!resp.ok) throw await serviceRefusal('Bitbucket', resp, (said) => redactKnownValues(said, [token]));
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_BB_RESPONSE_BYTES, 'Bitbucket response');
       return readPage ? readPage(json) : json as T;
     } catch (err) {

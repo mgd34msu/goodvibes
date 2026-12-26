@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { deflateSync } from 'node:zlib';
 import { NdjsonLineBuffer, readJsonLine, tooLargeText } from '@goodvibes/driver-core';
 import {
   DANGEROUS_INJECTION_ENV_KEYS,
@@ -8,19 +9,17 @@ import {
   type ContainedProcessHandle,
 } from '@goodvibes/sandbox';
 import {
+  ATTACHMENT_PATH,
   MAX_EXEC_OUTPUT_BYTES,
-  MAX_READ_OUTPUT_CHARS,
-  rangeOf,
   remoteExecInput,
   resolveEditText,
-  showFolder,
-  showLines,
   type CoreToolDefinition,
-  type ReadInput,
+  type ToolExecutionContext,
   type ToolRegistry,
   type ToolRunOutput,
 } from '@goodvibes/tools-core';
 import { unrefTimer } from '@goodvibes/contracts';
+import { createRemoteReader, PYTHON_SSH_FILES } from './ssh-files.ts';
 import {
   PYTHON_SSH_COMMANDS,
   readRemoteCommand,
@@ -248,68 +247,7 @@ def scrub_env(extra):
       env[str(k)] = str(v)
   return env
 
-def pieces_of(fd):
-  # A text file in pieces, as UTF-8.
-  decoder = None
-  is_first = True
-  while True:
-    piece = os.read(fd, 1024 * 1024)
-    if is_first and piece[:2] in (b"\\xff\\xfe", b"\\xfe\\xff"):
-      decoder = codecs.getincrementaldecoder("utf-16-le" if piece[:1] == b"\\xff" else "utf-16-be")("replace")
-      piece = piece[2:] if len(piece) > 2 else os.read(fd, 1024 * 1024)
-    is_first = False
-    if not piece:
-      return
-    yield decoder.decode(piece).encode("utf-8", errors="replace") if decoder else piece
-
-LINE_COUNTS = {}
-
-def lines_of(fd, start, column, end, room):
-  # The lines from start to end as one text, the first from this column on, and how many lines the file has. No more of
-  # them than there is room for, but then so much that it can be seen. Characters count as in JavaScript.
-  st = os.fstat(fd)
-  key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-  counted = LINE_COUNTS.get(key)
-  line = 1
-  last = b""
-  skip = column - 1
-  in_first = codecs.getincrementaldecoder("utf-8")("replace")
-  taken = bytearray()
-  is_done = is_cut = False
-  for piece in pieces_of(fd):
-    if is_done and counted is not None:
-      break
-    last = piece
-    count = piece.count(b"\\n")
-    if not is_done and line + count >= start:
-      rest = piece.split(b"\\n", start - line)[-1] if line < start else piece
-      at = max(line, start)
-      if skip and at == start:
-        first, ends, after = rest.partition(b"\\n")
-        units = in_first.decode(first, bool(ends)).encode("utf-16-le", errors="surrogatepass")
-        rest = ends + after
-        if len(units) >= 2 * skip:
-          rest = units[2 * skip:].decode("utf-16-le", errors="replace").encode("utf-8", errors="replace") + in_first.getstate()[0] + rest
-        skip = 0 if ends else max(0, skip - len(units) // 2)
-      left = end - at + 1
-      found = rest.split(b"\\n", left)
-      if len(found) > left:
-        rest = rest[:len(rest) - len(found[-1]) - 1]
-        is_done = True
-      taken += rest
-      # No character takes more than three bytes for each one of JavaScript.
-      if len(taken) > 3 * (room + 2):
-        is_done = is_cut = True
-        del taken[3 * (room + 2):]
-    line += count
-  if counted is None:
-    counted = 0 if not last else line - (1 if last.endswith(b"\\n") else 0)
-    if len(LINE_COUNTS) >= 256:
-      LINE_COUNTS.clear()
-    LINE_COUNTS[key] = counted
-  if not is_done and taken.endswith(b"\\n"):
-    del taken[-1:]
-  return codecs.getincrementaldecoder("utf-8")("replace").decode(bytes(taken), not is_cut), counted
+${PYTHON_SSH_FILES}
 
 def kill_proc_group(proc, wait_s=1.0):
   try:
@@ -435,6 +373,8 @@ def handle(req):
       send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "cwd": ROOT, "runId": RUN_ID, "pid": os.getpid()}})
       return
     if method == "cancel":
+      if params.get("requestId") in READS:
+        READS[params["requestId"]] = True
       end_command(params.get("requestId"), "stopped")
       send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}})
       return
@@ -442,24 +382,15 @@ def handle(req):
       send({"jsonrpc": "2.0", "id": rid, "result": {"ended": end_run(params["runId"], int(params["pid"]), params["requests"])}})
       return
     if method == "read":
-      full = kept_output(params["path"]) or check_gv_path(params["path"])
-      if os.path.islink(full):
-        raise PermissionError("Refused symlink read")
-      start_line = max(1, int(params.get("startLine", 1)))
-      end_line = max(1, int(params.get("endLine", start_line + 399)))
-      if os.path.isdir(full):
-        with os.scandir(full) as found:
-          names = sorted(entry.name + ("/" if entry.is_dir(follow_symlinks=False) else "") for entry in found)
-        send({"jsonrpc": "2.0", "id": rid, "result": {"isFolder": True, "lines": names[start_line - 1:end_line], "totalLines": len(names)}})
-        return
-      fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+      THIS_READ.rid = rid
       try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-          raise PermissionError("Refused non-regular file read")
-        text, total_lines = lines_of(fd, start_line, max(1, int(params.get("startColumn", 1))), end_line, int(params.get("maxChars", 49152)))
+        full = kept_output(params["path"]) or check_gv_path(params["path"])
+        result = read_path(full, params)
+      except OSError as err:
+        raise NotRead(why_not_read(params["path"], err))
       finally:
-        os.close(fd)
-      send({"jsonrpc": "2.0", "id": rid, "result": {"lines": text.split("\\n"), "totalLines": total_lines}})
+        READS.pop(rid, None)
+      send({"jsonrpc": "2.0", "id": rid, "result": result})
       return
     if method == "write":
       full = check_gv_path(params["path"])
@@ -1007,6 +938,8 @@ try:
       break
     if req.get("method") == "exec":
       COMMANDS[req.get("id")] = new_command()
+    if req.get("method") == "read":
+      READS[req.get("id")] = False
     threading.Thread(target=handle, args=(req,), daemon=True).start()
 finally:
   cleanup_all_children()
@@ -1015,8 +948,9 @@ finally:
 `.trim();
 
 export function buildSshToolShimRemoteCommand(remoteCwd?: string): string {
-  const b64 = Buffer.from(PYTHON_SSH_TOOL_SHIM, 'utf8').toString('base64');
-  const pyCmd = `python3 -u -c "import base64; exec(base64.b64decode('${b64}').decode('utf-8'))"`;
+  // One argument can have 128 KB, which the program would soon not fit into as it is.
+  const packed = deflateSync(PYTHON_SSH_TOOL_SHIM).toString('base64');
+  const pyCmd = `python3 -u -c "import base64, zlib; exec(zlib.decompress(base64.b64decode('${packed}')))"`;
   if (remoteCwd) {
     return `cd -- ${posixSingleQuote(remoteCwd)} && ${pyCmd}`;
   }
@@ -1329,7 +1263,14 @@ export class SshToolShimClient {
       this.pending.get(id)?.reject(new Error(`SSH remote "${method}" ${why}`));
       this.pending.delete(id);
     };
-    const onAbort = (): void => giveUp('aborted');
+    const onAbort = (): void => {
+      giveUp('aborted');
+      if (method !== 'read') return;
+      // A large file is read there for a while.
+      try {
+        this.send('cancel', { requestId: id }).answer.catch(() => {});
+      } catch { /* the connection is gone, and with it the reading */ }
+    };
     const timer = timeoutMs === undefined ? undefined : setTimeout(() => giveUp(`timed out after ${timeoutMs}ms`), timeoutMs);
     unrefTimer(timer);
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -1489,7 +1430,7 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
   const overridden: string[] = [];
   const wrapTool = (
     name: string,
-    handler: (input: Record<string, unknown>, signal?: AbortSignal) => Promise<ToolRunOutput>,
+    handler: (input: Record<string, unknown>, signal: AbortSignal | undefined, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
     differs: Partial<Pick<CoreToolDefinition, 'inputSchema' | 'description'>> = {},
   ): void => {
     const existing = registry.get(name);
@@ -1501,7 +1442,7 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
       execute: async (rawInput, ctx) => {
         const input = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Record<string, unknown>;
         try {
-          return await handler(input, ctx.signal);
+          return await handler(input, ctx.signal, ctx);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           return { ok: false, output: msg, error: msg };
@@ -1512,29 +1453,25 @@ export function installSshToolOverrides(registry: ToolRegistry, sshClient: SshTo
     overridden.push(name);
   };
 
-  wrapTool('read', async (input, signal) => {
+  const readHere = registry.get('read');
+  const readThere = createRemoteReader((params, signal) => sshClient.invokeTool('read', params, signal), sshClient.target.destination);
+  wrapTool('read', async (input, _signal, ctx) => {
     const path = String(input['path'] ?? '');
+    // What is attached to the conversation is on this computer.
+    if (readHere && path.startsWith(ATTACHMENT_PATH)) return readHere.execute(input, ctx);
     const numberIn = (...names: readonly string[]): number | undefined => {
       const value = names.map((name) => input[name]).find((one): one is number => typeof one === 'number' && one >= 1);
       return value === undefined ? undefined : Math.floor(value);
     };
     const startLine = numberIn('startLine', 'offset') ?? 1;
     const limit = numberIn('limit');
-    const asked: ReadInput = {
+    const shown = await readThere({
       path,
       startLine,
       startColumn: numberIn('startColumn'),
       endLine: numberIn('endLine') ?? (limit === undefined ? undefined : startLine + limit - 1),
-    };
-    if (typeof input['pages'] === 'string') return { ok: false, output: '', error: `Pages can't be read over SSH. Use startLine and endLine, or a command.` };
-    const range = rangeOf(asked);
-    const res = await sshClient.invokeTool('read', {
-      path, startLine: range.start, startColumn: range.column, endLine: range.end, maxChars: MAX_READ_OUTPUT_CHARS,
-    }, signal) as { lines?: unknown; totalLines?: unknown; isFolder?: unknown } | undefined;
-    const lines = Array.isArray(res?.lines) ? res.lines.map(String) : [];
-    const total = typeof res?.totalLines === 'number' && Number.isFinite(res.totalLines) ? res.totalLines : lines.length;
-    // An empty file has one empty line, as it does on this computer.
-    const shown = res?.isFolder ? showFolder(asked, { lines, total }) : showLines(asked, { lines, total: Math.max(1, total) });
+      pages: typeof input['pages'] === 'string' ? input['pages'] : undefined,
+    }, ctx);
     return shown.ok ? { ...shown, summary: `${shown.summary ?? path} over SSH` } : shown;
   });
 

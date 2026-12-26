@@ -75,9 +75,11 @@ export interface SomeLines {
   readonly total: number;
 }
 
+export const fromColumn = (lines: readonly string[], column: number): string[] => lines.map((line, i) => (i === 0 ? line.slice(column - 1) : line));
+
 export function linesOfText(text: string, { start, column, end }: LineRange): SomeLines {
   const all = text.split('\n');
-  return { lines: all.slice(start - 1, end).map((line, i) => (i === 0 ? line.slice(column - 1) : line)), total: all.length };
+  return { lines: fromColumn(all.slice(start - 1, end), column), total: all.length };
 }
 
 /** As many lines as there is room for, each with its number before it. A first line that is too long is cut. */

@@ -98,7 +98,7 @@ def is_shim(pid):
         said = f.read()
     else:
       said = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
-    return b"exec(base64.b64decode(" in said
+    return b"zlib.decompress(base64.b64decode(" in said
   except OSError:
     return False
 

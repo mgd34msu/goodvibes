@@ -7,6 +7,7 @@ import { bringsResult } from '@goodvibes/driver-core';
 import { importedHome, type EventSink, type SessionEngine } from '@goodvibes/kernel';
 import { CUT_OFF_BY_BACKUP_SETTING } from '@goodvibes/secrets';
 import type { DriverConversations } from './driver-reopen.ts';
+import { BEGUN_SETTING } from './shared-chats.ts';
 
 /** Room for the first line and for what is said about files. */
 const TEXT_CHARS = MAX_SESSION_NOTE_CHARS - 4_096;
@@ -87,5 +88,7 @@ export function settleAfterImport(
       })();
     }
   }
+  // The replies that other machines had begun by then: they say again what they are at when they are linked.
+  sink.deleteSetting(BEGUN_SETTING);
   sink.deleteSetting(CUT_OFF_BY_BACKUP_SETTING);
 }

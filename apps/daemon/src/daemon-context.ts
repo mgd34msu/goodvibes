@@ -97,6 +97,7 @@ import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { RunningHooks } from './running-hooks.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
+import type { SharedChats } from './shared-chats.ts';
 import type { Updates } from './updates.ts';
 import type { DaemonUsageHistory } from './usage-history.ts';
 
@@ -528,6 +529,7 @@ export interface DaemonContext {
   readonly idleDriverSessions: IdleDriverSessions;
   readonly programActivities: ProgramActivities;
   readonly cutOffWork: CutOffWork;
+  readonly sharedChats: SharedChats;
   readonly ownTurns: OwnTurns;
   readonly nextMessages: NextMessages;
   readonly modelChoices: ModelChoices;

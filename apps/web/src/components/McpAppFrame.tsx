@@ -1,7 +1,7 @@
 /** The page an MCP server has for one of its tools, in a frame kept apart from the web app. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { AppWindow, Code, RefreshCw } from 'lucide-react';
-import { isRefused, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
+import { isRefused, whyNotDone, type GoodVibesClient, type ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { CallOfPage, McpCallResult, ToolActivitySummary } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
@@ -424,7 +424,7 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
           </div>
         </div>
       )}
-      {problem && <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>The page could not be loaded: {problem}</div>}
+      {problem && <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>{whyNotDone('The page could not be loaded', problem)}</div>}
       {hasLeft || unopened ? (
         <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
           <span>{unopened ?? 'The page was closed because it went to another address.'}</span>
@@ -545,7 +545,7 @@ export function McpAppFrame({ client, page, sessionId, call, httpBaseUrl, isClos
       {isMissing
         ? problem === undefined
           ? <div className="gv-muted" style={{ fontSize: 12 }}>Loading the page…</div>
-          : <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>The page could not be loaded: {problem}</div>
+          : <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>{whyNotDone('The page could not be loaded', problem)}</div>
         : (
           <Page
             key={`${opened} ${host.current.count} ${server} ${uri} ${sessionId ?? ''} ${callId ?? ''}`}
@@ -563,7 +563,7 @@ export function McpAppFrame({ client, page, sessionId, call, httpBaseUrl, isClos
           />
         )}
       {problem && !isMissing && (
-        <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>The page could not be told about its call: {problem}</div>
+        <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>{whyNotDone('The page could not be told about its call', problem)}</div>
       )}
       <StepUpVerificationModal
         open={pendingPrompt !== null}

@@ -118,12 +118,21 @@ export function emitPluginChangedEvent(
   reason: string,
   pluginId?: string,
 ): void {
+  const id = pluginId?.trim().replace(/^plugin:/, '');
   daemon.auth?.broadcastCustomEvent?.({
     type: 'plugin.changed',
     reason,
-    ...(pluginId !== undefined && pluginId.trim().length > 0 ? { pluginId: pluginId.trim() } : {}),
+    ...(id ? { pluginId: id } : {}),
     timestamp: typeof daemon.clockNow === 'function' ? daemon.clockNow() : Date.now(),
   });
+}
+
+/**
+ * Another one for another content. An app fetches a plugin's style sheet once, and the page of a panel without it each
+ * time it is made.
+ */
+export function styleSheetVersion(styleSheet: string): string {
+  return Bun.hash(styleSheet).toString(36);
 }
 
 /**
@@ -157,6 +166,7 @@ export function sanitizeRenderedPanelForRpc(rendered: PluginPanelRenderResult, t
       ? {
           hasUiHtml: true,
           uiHtmlUrl: `/api/plugins/panel-html/${encodeURIComponent(rendered.pluginId)}/${encodeURIComponent(rendered.id)}`,
+          ...(rendered.styleSheet !== undefined ? { styleSheetVersion: styleSheetVersion(rendered.styleSheet) } : {}),
         }
       : {}),
     width: rendered.width,
@@ -645,7 +655,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         trustTier,
       });
 
-      const plugins = await pluginHost.reload();
+      const plugins = await pluginHost.reload([`${receipt.kind}:${receipt.id}`]);
       emitPluginChangedEvent(daemon, 'install', receipt.id);
 
       return {
@@ -683,14 +693,8 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       const effectiveKind = matched?.kind ?? p.kind ?? split.kind;
       const targetId = matched?.id ?? split.bareId;
 
-      if (matched) {
-        await pluginHost.unloadPlugin(`${matched.kind}:${matched.id}`);
-        if (matched.kind === 'plugin') {
-          await pluginHost.unloadPlugin(matched.id);
-        }
-      } else {
-        await pluginHost.unloadPlugin(effectiveKind ? `${effectiveKind}:${targetId}` : targetId);
-      }
+      const key = effectiveKind ? `${effectiveKind}:${targetId}` : targetId;
+      await pluginHost.unloadPlugin(key);
 
       const removed = uninstallBundle(ecosystemDir, targetId, {
         ...(effectiveKind !== undefined ? { kind: effectiveKind } : {}),
@@ -701,7 +705,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       }
       // A plugin that is installed again starts without them, also while they are still being deleted.
       if (removed && effectiveKind !== undefined) void removePluginFolders(daemon.dataDir, effectiveKind, targetId).catch(() => {});
-      const plugins = await pluginHost.reload();
+      const plugins = await pluginHost.reload(removed ? [] : [key]);
       if (removed) {
         if (!listInstalledBundles(ecosystemDir).some(({ id }) => id === targetId)) pluginHost.clearLog(targetId);
         emitPluginChangedEvent(daemon, 'uninstall', targetId);
@@ -877,7 +881,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         ...(operatorConfirmed !== undefined ? { operatorConfirmed } : {}),
       });
 
-      const plugins = await pluginHost.reload();
+      const plugins = await pluginHost.reload([trustKey]);
       emitPluginChangedEvent(daemon, 'trust.set', split.bareId);
 
       return {
@@ -904,12 +908,9 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       const effectiveKind = p.kind ?? split.kind;
       const revoked = trustStore.revoke(split.bareId, effectiveKind);
 
-      const unloadTarget = effectiveKind ? `${effectiveKind}:${split.bareId}` : split.bareId;
-      await pluginHost.unloadPlugin(unloadTarget);
-      if (!effectiveKind || effectiveKind === 'plugin') {
-        await pluginHost.unloadPlugin(split.bareId);
-      }
-      const plugins = await pluginHost.reload();
+      const key = effectiveKind ? `${effectiveKind}:${split.bareId}` : split.bareId;
+      await pluginHost.unloadPlugin(key);
+      const plugins = await pluginHost.reload([key]);
       emitPluginChangedEvent(daemon, 'trust.revoke', split.bareId);
 
       return {

@@ -10,6 +10,7 @@ import {
   secretEndText,
   secretPromptIn,
   unofferedApprovalText,
+  whyNotDone,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
@@ -63,10 +64,12 @@ import {
   formatPluginPromptLines,
   formatQuestionLines,
   HIDDEN_QUESTION_HINT,
+  isBesidePluginPrompt,
   isOwnText,
   parsePluginNotifyEvent,
   parsePluginPromptAnswer,
   parsePluginPromptEvent,
+  pluginPromptAgain,
   QUESTION_HINT,
   takeQuestionLine,
   type ParsedPluginPromptEvent,
@@ -94,6 +97,7 @@ import { withMentionedFiles } from '../mentioned-files.ts';
 import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
+import type { TakenBackMessages } from '../taken-back.ts';
 import { InlineViewportRenderer, sanitizeTerminalPlainText } from '../tui/accessible.ts';
 import { sanitizeDisplayText, stripAllAnsi, stripDangerousAnsi } from '../tui/ansi-sanitize.ts';
 import { createPasteBurstGuard, trackPasteFloodGuard } from '../tui/composer.ts';
@@ -122,16 +126,17 @@ import {
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { CommandView, RunningCommand } from '../typed-command.ts';
 import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
+import { GOES_TO_CHAT, isYes, isYesNo } from '../yes-no.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import { commandInLines, endsLine } from './command-in-lines.ts';
-import { isLineEditor, LinesTogether, PastesInLine } from './pasted-lines.ts';
+import { isLineEditor, LinesTogether, PastesInLine, type TypedLines } from './pasted-lines.ts';
 
 /** After this the picker opens without the list of a program that is still starting. */
 const MODELS_WAIT_MS = 15_000;
 const AGENTS_NOT_READ = 'The agents could not be read';
 
 /** What didn't work, and why. */
-const failedLine = (what: string, err: unknown): string => `${what}: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`;
+const failedLine = (what: string, err: unknown): string => `${sanitizeDisplayText(whyNotDone(what, err))}\n`;
 
 export interface PendingLineScopeConfirm {
   readonly approvalId: string;
@@ -188,7 +193,7 @@ export interface InlineReplSessionInput {
   ) => Promise<Awaited<ReturnType<CliMultiHostController['switchHost']>> & { readonly switchedSessionId?: string | undefined }>;
   readonly getEffectiveTheme: (tid?: string, probedMode?: 'light' | 'dark') => TuiThemePalette;
   readonly executeSharedInteractiveLine: (line: string, hooks: ExecuteSharedInteractiveLineHooks) => Promise<void>;
-  readonly undoStack: string[];
+  readonly takenBack: TakenBackMessages;
   readonly commands: readonly SlashCommandDef[];
   readonly slashMap: ReadonlyMap<string, SlashCommandDef>;
   readonly persistedHistory: readonly EarlierPrompt[];
@@ -198,6 +203,7 @@ export interface InlineReplSessionInput {
   readonly startNote?: string | undefined;
   /** What was typed before the chat was open. */
   readonly typedAhead?: string | undefined;
+  readonly typedLines?: TypedLines | undefined;
   /** Told what the window can do as long as nobody uses it. */
   readonly onOpen?: ((window: OpenedWindow) => void) | undefined;
 }
@@ -220,7 +226,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     switchInteractiveHost,
     getEffectiveTheme,
     executeSharedInteractiveLine,
-    undoStack,
+    takenBack,
     commands,
     slashMap,
     persistedHistory,
@@ -428,11 +434,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (activeClient.getState().connection !== 'connected') writeInline('\nNo connection. Your message goes out once it is back.\n');
       },
       onFailed: (err) => {
-        const reason = stripAllAnsi(err instanceof Error ? err.message : String(err));
+        const reason = stripAllAnsi(err instanceof Error ? err.message : String(err)).replace(/\.$/, '');
         const start = sanitizeDisplayText(text.length > 80 ? `${firstChars(text, 80)}…` : text);
         writeInlineErr(unansweredMessage(activeClient, sessionId, text)
-          ? `\nNo answer to "${start}": ${reason}. If it is not in the conversation, send it again.\n`
-          : `Error: ${reason}\n`);
+          ? `\n${whyNotDone(`No answer to "${start}"`, reason)}. If it is not in the conversation, send it again.\n`
+          : `${failureText(err)}\n`);
         repaintPromptFn?.();
       },
     };
@@ -645,7 +651,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
     let pendingYoloConfirmUntil = 0;
     let pendingAccessibleLineResolver: ((line: string | null) => void) | null = null;
     /** A command waits for the next line, which is no message then. */
-    let lineAsked: { readonly isHidden: boolean; readonly take: (line: string | undefined) => void } | undefined;
+    let lineAsked: {
+      readonly isHidden: boolean;
+      /** It takes only yes or no. */
+      readonly isYesNo: boolean;
+      readonly take: (line: string | undefined) => void;
+    } | undefined;
+    /** What was typed at a question for yes or no and doesn't answer it. It goes to the chat after what is asked about. */
+    const typedForChat: string[] = [];
     /** Stops the command that is running, instead of the turn. */
     let runningCommand: AbortController | undefined;
     /** What was typed with `!` and runs now. */
@@ -822,7 +835,22 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     };
 
-    const askLine: LineTerminal['ask'] = async (question, { isHidden = false, signal }) => {
+    /** Whether a line answers a question for yes or no. Any other one is kept for the chat. */
+    const answersYesNo = (line: string): boolean => {
+      if (isYesNo(line)) return true;
+      typedForChat.push(line);
+      writeInline(`${GOES_TO_CHAT}\n`);
+      return false;
+    };
+
+    const askLine = async (
+      question: string,
+      { isHidden = false, isYesNo: takesYesNo = false, signal }: {
+        readonly isHidden?: boolean | undefined;
+        readonly isYesNo?: boolean | undefined;
+        readonly signal: AbortSignal;
+      },
+    ): Promise<string | undefined> => {
       if (signal.aborted) return undefined;
       if (inlineAccessible && isHidden && isTyped && queuedAccessibleLines.length === 0) return readHiddenLine(question, signal);
       const { promise, resolve } = Promise.withResolvers<string | undefined>();
@@ -830,11 +858,31 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       signal.addEventListener('abort', giveUp, { once: true });
       try {
         if (inlineAccessible) {
-          writeInline(`${question}: `);
-          void readAccessibleLine().then((line) => resolve(line ?? undefined));
+          const read = async (): Promise<void> => {
+            writeInline(`${question}: `);
+            const line = await readAccessibleLine();
+            if (line !== null && takesYesNo && !answersYesNo(line) && !signal.aborted) await read();
+            else resolve(line ?? undefined);
+          };
+          void read();
         } else {
           if (rlClosed) return undefined;
-          lineAsked = { isHidden, take: resolve };
+          lineAsked = {
+            isHidden,
+            isYesNo: takesYesNo,
+            take: (line) => {
+              if (line !== undefined && takesYesNo && !answersYesNo(line)) {
+                safePrompt();
+                return;
+              }
+              if (takesYesNo) {
+                // What comes in the same moment as the answer is for the chat too, after what was typed before.
+                lineAsked = undefined;
+                sendTypedForChat();
+              }
+              resolve(line);
+            },
+          };
           rl.setPrompt(`${question}: `);
           safePrompt();
         }
@@ -849,13 +897,20 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           }
         }
         lineAsked = undefined;
-        if (!inlineAccessible) rl.setPrompt('gv> ');
+        if (!inlineAccessible) {
+          rl.setPrompt('gv> ');
+          sendTypedForChat();
+        }
       }
     };
 
     const lineTerminal: LineTerminal = {
       write: (text) => writeInline(text),
       ask: askLine,
+      askYesNo: async (question, signal) => {
+        const line = await askLine(question, { isYesNo: true, signal });
+        return line === undefined ? undefined : isYes(line);
+      },
       choose: async (title, choices) => (await runWithModalPaused(() => invokePicker({
         title,
         items: choices,
@@ -919,7 +974,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline(value === null ? '[Refused]\n' : '[Secret sent]\n');
         } catch (err) {
           answeredSecrets.delete(prompt.id);
-          writeInlineErr(`That didn't reach the agent: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          writeInlineErr(failedLine("That didn't reach the agent", err));
         }
       }
       const next = wantedSecret();
@@ -1284,8 +1339,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         inlineViewport.clearInline();
         if (!inlineAccessible) out('\x1b[2J\x1b[H');
       },
-      pushUndoPrompt: (p) => { undoStack.push(p); },
-      popUndoPrompt: () => undoStack.pop(),
+      takenBack,
       refreshStatus: printStatus,
       untilClosed,
       exit: () => {
@@ -1420,7 +1474,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               state.activeAutonomyLevel = prevAutonomy;
               state.activeModeOverride = prevMode;
               printStatus();
-              writeInline(`The autonomy level stays as it was: ${err instanceof Error ? err.message : String(err)}\n`);
+              writeInline(failedLine('The autonomy level stays as it was', err));
             }
           }
           return null;
@@ -1510,7 +1564,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               state.activeAutonomyLevel = prevAutonomy;
               state.activeModeOverride = prevMode;
               printStatus();
-              writeInline(`The permission mode stays as it was: ${err instanceof Error ? err.message : String(err)}\n`);
+              writeInline(failedLine('The permission mode stays as it was', err));
             }
           }
           return null;
@@ -1657,11 +1711,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (!picked) return null;
         const cleanLine = stripAllAnsi(textOfPrompt(prompts[Number(picked.id)] ?? ''));
         if (inlineAccessible) {
-          writeInline(`Selected history: ${withoutMiddle(cleanLine, 2_000, 'not shown')}\nRun this line? (y/N): `);
-          const confirm = await readAccessibleLine();
-          if (confirm && /^(y|yes)$/i.test(confirm.trim())) {
-            return { kind: 'execLine', line: cleanLine };
-          }
+          writeInline(`Selected history: ${withoutMiddle(cleanLine, 2_000, 'not shown')}\n`);
+          let answer: string | null;
+          do {
+            writeInline('Run this line? (y/N): ');
+            answer = await readAccessibleLine();
+          } while (answer !== null && !answersYesNo(answer));
+          if (answer !== null && isYes(answer)) return { kind: 'execLine', line: cleanLine };
           writeInline('Cancelled.\n');
           return null;
         }
@@ -1718,7 +1774,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         .catch((err) => {
           state.activeAutonomyLevel = prevAutonomy;
           state.activeModeOverride = prevMode;
-          writeInlineErr(`\nThe autonomy level stays as it was: ${err instanceof Error ? err.message : String(err)}\n`);
+          writeInlineErr(`\n${failedLine('The autonomy level stays as it was', err)}`);
         })
         .finally(() => {
           printStatus();
@@ -1816,7 +1872,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             writeInline(`\n${exactCh === 'n' ? 'Denied' : approvedText(res?.scope)}: ${sanitizeDisplayText(candidateApproval.toolName)}\n`);
             safePrompt();
           }).catch((err) => {
-            writeInlineErr(`\nYour answer didn't arrive: ${err instanceof Error ? err.message : String(err)}\n`);
+            writeInlineErr(`\n${failedLine("Your answer didn't arrive", err)}`);
             safePrompt();
           }).finally(() => {
             spendAgain();
@@ -1850,14 +1906,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       if (key.ctrl && (key.name === 'k' || key.name === 'p')) {
         void openCommandPaletteModal().catch((err) => {
-          writeInlineErr(`\nThat didn't work: ${err instanceof Error ? err.message : String(err)}\n`);
+          writeInlineErr(`\n${failedLine("That didn't work", err)}`);
           safePrompt();
         });
         return;
       }
       if (key.ctrl && key.name === 'r') {
         void openHistorySearchModal().catch((err) => {
-          writeInlineErr(`\nWhat you wrote before could not be read: ${err instanceof Error ? err.message : String(err)}\n`);
+          writeInlineErr(`\n${failedLine('What you wrote before could not be read', err)}`);
           safePrompt();
         });
         return;
@@ -1885,7 +1941,8 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
 
     // Redact sensitive slash command args immediately in readline history and persist
     rl.on('history', (history) => {
-      if (history[0] && (lineAsked || secretAsked())) {
+      const isForChat = lineAsked?.isYesNo === true && !isYesNo(history[0] ?? '');
+      if (history[0] && !isForChat && (lineAsked || secretAsked())) {
         history.shift();
         return;
       }
@@ -1950,6 +2007,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       safePrompt();
       if (!inlineAccessible && line) putInLine(line);
     };
+    /** The line stays where it was written, to be corrected. With `--accessible` it is out of reach there. */
+    const correctLine = (line: string): void => {
+      safePrompt();
+      if (!inlineAccessible) putInLine(line);
+    };
+    /** How many messages and commands are being carried out. */
+    let linesRunning = 0;
     /** `askedThen` is the question that was open when the line was entered. A line that was entered before any was is a message. */
     const processTuiLine = async (line: string, askedThen = questionNow()): Promise<void> => {
       const question = questionNow();
@@ -1960,10 +2024,15 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const isMessage = !askedThen;
       if (!isMessage && pendingPluginPrompts.length > 0) {
         const activePrompt = pendingPluginPrompts[0]!;
+        if (isBesidePluginPrompt(activePrompt, line)) {
+          writeInline(`${pluginPromptAgain(activePrompt)}\n`);
+          await processTuiLine(line, null);
+          return;
+        }
         const parsedAnswer = parsePluginPromptAnswer(activePrompt, line);
         if (parsedAnswer.invalidReason) {
           writeInline(`${parsedAnswer.invalidReason}\n`);
-          safePrompt();
+          correctLine(line);
           return;
         }
         pendingPluginPrompts.shift();
@@ -1974,7 +2043,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           });
           writeInline(parsedAnswer.cancelled ? '[The plugin got no answer]\n' : '[The plugin has your answer]\n');
         } catch (err) {
-          writeInlineErr(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          writeInlineErr(failedLine("Your answer didn't arrive", err));
         }
         if (pendingPluginPrompts.length > 0) {
           writeInline(`\n${formatPluginPromptLines(pendingPluginPrompts[0]!)}\n`);
@@ -1991,7 +2060,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         }
         if (step.kind === 'invalid') {
           writeInline(`${step.reason}\n`);
-        } else if (step.kind === 'next') {
+          correctLine(line);
+          return;
+        }
+        if (step.kind === 'next') {
           const index = questionProgress.get(card.id)?.length ?? 0;
           const question = card.questions![index]!;
           writeInline(`\n${formatQuestionLines(question, index, card.questions!.length).join('\n')}\n${questionHint(question)}\n`);
@@ -2005,7 +2077,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             approvalShownAtById.delete(card.id);
             writeInline(step.approved ? '[Answer sent]\n' : '[Question declined]\n');
           } catch (err) {
-            writeInlineErr(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+            writeInlineErr(failedLine("Your answer didn't arrive", err));
           }
         }
         safePrompt();
@@ -2017,10 +2089,13 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         safePrompt();
         return;
       }
+      linesRunning += 1;
       try {
         await runLine(line);
       } catch (err) {
         writeInlineErr(`${failureText(err)}\n`);
+      } finally {
+        linesRunning -= 1;
       }
       safePrompt();
     };
@@ -2042,7 +2117,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       process.off('SIGINT', onSigint);
       process.off('SIGTERM', onSigterm);
       process.off('SIGHUP', onSighup);
-      typedHistory.save();
+      typedHistory.finish();
       void stopSending(activeClient).finally(resolveLoop);
     };
     const drainAccessibleLines = (): void => {
@@ -2057,10 +2132,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       lineChain = lineChain
         .then(() => processTuiLine(next.line, next.askedThen))
         .catch((err) => {
-          writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          writeInlineErr(`${failureText(err)}\n`);
         })
         .finally(() => {
           processingAccessibleLine = false;
+          sendTypedForChat();
           if (queuedAccessibleLines.length > 0 && !pendingAccessibleLineResolver) {
             drainAccessibleLines();
           } else if (rlClosed && queuedAccessibleLines.length === 0) {
@@ -2068,24 +2144,63 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           }
         });
     };
+    /** Takes a line after those that were entered before it. */
+    const takeInTurn = (line: string, askedThen: string | null | undefined): void => {
+      lineChain = lineChain
+        .then(() => processTuiLine(line, askedThen))
+        .catch((err) => {
+          writeInlineErr(`${failureText(err)}\n`);
+          safePrompt();
+        });
+    };
+    /** With `--accessible` a command reads its answers from the lines that wait, so these come only after it. */
+    const sendTypedForChat = (): void => {
+      const lines = typedForChat.splice(0);
+      if (inlineAccessible) {
+        if (isLineShown) for (const line of lines) typedHistory.add(line);
+        queuedAccessibleLines.unshift(...lines.map((line) => ({ line, askedThen: null })));
+      } else {
+        for (const line of lines) takeInTurn(line, null);
+      }
+    };
     /** An answer the agent waits for. */
     const isAnswer = (line: string): boolean => {
       const text = line.trim();
-      return pendingPluginPrompts.length > 0
-        || openQuestionCard() !== undefined
+      const pluginPrompt = pendingPluginPrompts[0];
+      if (pluginPrompt) return !isBesidePluginPrompt(pluginPrompt, line);
+      return openQuestionCard() !== undefined
         || (text === '' && wantedSecret() !== undefined)
         || (/^[yawAn]$/.test(text) && activeClient.getState().approvals.some((a) => a.sessionId === state.activeSessionId));
     };
-    /** Only what the agent waits for doesn't wait for a command that runs. */
-    const isTakenBesideCommand = (line: string): boolean => {
-      if (!shellCommand || !isTyped) return false;
+    /** Takes a line after those that were entered before it, also when a command still runs. */
+    const queueLine = (line: string, askedThen: string | null | undefined): void => {
+      if (!inlineAccessible) {
+        takeInTurn(line, askedThen);
+        return;
+      }
+      // Readline tells nothing of its history where the terminal edits the lines itself.
+      if (isLineShown && !secretAsked()) typedHistory.add(line);
+      queuedAccessibleLines.push({ line, askedThen });
+      drainAccessibleLines();
+    };
+    let answers: Promise<void> = Promise.resolve();
+    /** Only what the agent or a plugin waits for doesn't wait for a command that runs: it may be the command that asks. */
+    const isTakenBesideCommand = (line: string, askedThen: string | null | undefined): boolean => {
+      if ((!shellCommand && linesRunning === 0) || !isTyped) return false;
       if (isAnswer(line)) {
-        void processTuiLine(line).catch((err: unknown) => {
-          writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+        answers = answers.then(() => processTuiLine(line, askedThen)).catch((err: unknown) => {
+          writeInlineErr(`${failureText(err)}\n`);
         });
         return true;
       }
-      if (line.trim()) writeInline('[This waits until the command has ended.]\n');
+      const pluginPrompt = pendingPluginPrompts[0];
+      if (pluginPrompt) {
+        writeInline(`${pluginPromptAgain(pluginPrompt)}\n`);
+        queueLine(line, null);
+        safePrompt();
+        return true;
+      }
+      if (shellCommand && line.trim()) writeInline('[This waits until the command has ended.]\n');
       return false;
     };
     rl.on('line', (typed) => {
@@ -2111,20 +2226,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         askAgain(line);
         return;
       }
-      if (isTakenBesideCommand(line)) return;
-      if (inlineAccessible) {
-        // Readline tells nothing of its history where the terminal edits the lines itself.
-        if (isLineShown && !secretAsked()) typedHistory.add(line);
-        queuedAccessibleLines.push({ line, askedThen });
-        drainAccessibleLines();
-        return;
-      }
-      lineChain = lineChain
-        .then(() => processTuiLine(line, askedThen))
-        .catch((err) => {
-          writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
-          safePrompt();
-        });
+      if (!isTakenBesideCommand(line, askedThen)) queueLine(line, askedThen);
     });
     rl.on('close', () => {
       rlClosed = true;
@@ -2147,6 +2249,14 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
     });
     safePrompt();
+    if (input.typedLines) {
+      const { messages, pasted } = input.typedLines;
+      typedForChat.push(...messages);
+      sendTypedForChat();
+      drainAccessibleLines();
+      if (pasted && linesTogether) linesTogether.keep(pasted);
+      else if (pasted) putInLine(pasted);
+    }
     if (input.onOpen) {
       let isUsed = Boolean(parsed.prompt?.trim());
       const typed: NodeJS.ReadableStream = options.stdin ?? process.stdin;

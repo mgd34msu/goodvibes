@@ -1,14 +1,9 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
-import { removeTreeSync } from '@goodvibes/sandbox';
+import { makeWorkFolder, removeTreeSync } from '@goodvibes/sandbox';
 import { copyIndex, folderOf, listAllGit, listChangedFiles, listGit, look, nameText, placeOf, readGit } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
-import {
-  createTempCheckpointIndexDir,
-  execHardenedGit,
-  type GitExecOptions,
-  type VcsContainmentOptions,
-} from './index.ts';
+import { execHardenedGit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
 import { updateIndex } from './sparse-checkout.ts';
 import { commitsItCameWith, findUntouched } from './untouched-submodules.ts';
 
@@ -84,7 +79,7 @@ async function findChangesNotShown(top: string, entries: readonly string[], c: V
   const { gitDir } = discoverRepoLayout(top);
   if (marked.length === 0 || gitDir === undefined) return [];
   // Without the marks, and in a copy of the index: the user's own keeps them.
-  const dir = createTempCheckpointIndexDir(top);
+  const dir = makeWorkFolder();
   try {
     const copy: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(dir, 'index') }, extraRwBinds: [dir] };
     await copyIndex(join(gitDir, 'index'), join(dir, 'index'));

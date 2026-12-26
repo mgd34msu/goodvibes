@@ -227,7 +227,7 @@ export interface MountHelper {
   readonly args: Fixed;
 }
 
-const PERL = '/usr/bin/perl';
+export const PERL = '/usr/bin/perl';
 
 const realPathOf = (path: string): string | null => {
   try {

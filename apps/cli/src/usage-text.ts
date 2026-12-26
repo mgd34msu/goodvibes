@@ -1,3 +1,4 @@
+import { whyNotDone } from '@goodvibes/client-runtime';
 import {
   joinUsage, UsageHistories, usageCostRemark, usageGaps, usageModelName, usageProgramWords, usageText, usageUnpricedRemark, usageView,
   type UsageClient, type UsageMachineState,
@@ -18,7 +19,10 @@ export async function usageAsText(client: UsageClient, period: UsagePeriod): Pro
   const request = usagePeriod(period, Date.now(), terminalTimeZone());
   const { error, ...state } = await readUsage(client, request);
   const usage = joinUsage([state], request);
-  if (!usage) return `Usage is not known: ${state.status === 'tooOld' ? 'this GoodVibes service is too old for it' : error ?? 'the service did not answer'}.\n`;
+  if (!usage) {
+    const why = state.status === 'tooOld' ? 'this GoodVibes service is too old for it' : error ?? 'the service did not answer';
+    return `${whyNotDone('Usage is not known', why).replace(/\.$/, '')}.\n`;
+  }
 
   const { total, programs, models } = usageView(usage, 'cost', new Set());
   const list = (title: string, lines: readonly string[]): string[] => lines.length > 0 ? ['', title, ...lines.map((line) => `  ${sanitizeDisplayText(line)}`)] : [];

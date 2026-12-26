@@ -39,6 +39,18 @@ export function useProjectPlaces(places: ProjectPlaces): () => void {
   return () => { known.delete(places); };
 }
 
+/** What is known of the places just now, to hand it on to a thread. */
+export type PlacesNow = readonly (Omit<ProjectPlaces, 'isAgentContained'> & { readonly isAgentContained: boolean })[];
+
+export const projectPlacesNow = (): PlacesNow =>
+  [...known].map(({ led, worktrees, isAgentContained }) => ({ led, worktrees, isAgentContained: isAgentContained() }));
+
+/** For a thread, which knows of no places itself. They take the place of those it was told before. */
+export function takeProjectPlaces(places: PlacesNow): void {
+  known.clear();
+  for (const { led, worktrees, isAgentContained } of places) known.add({ led, worktrees, isAgentContained: () => isAgentContained });
+}
+
 function realHomeFolder(): string {
   const home = process.env['HOME']?.trim() || homedir();
   return home ? resolveRealOrParent(home) : '';

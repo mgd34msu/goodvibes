@@ -11,16 +11,6 @@ import {
 import type { TuiThemeTokens } from '../themes.ts';
 import { wrapAnsiLine } from '../width.ts';
 
-export function safeIsoTimestamp(value: unknown): string {
-  const d = new Date(typeof value === 'number' || typeof value === 'string' ? value : NaN);
-  return Number.isNaN(d.getTime()) ? 'invalid-date' : d.toISOString();
-}
-
-export function safeIsoTime(value: unknown): string {
-  const iso = safeIsoTimestamp(value);
-  return iso === 'invalid-date' ? '--:--:--' : iso.slice(11, 19);
-}
-
 /**
  * Full port of GoodVibes v3 (`main:terminal-shell/src/renderer/*`) workspace modals onto
  * `surface-kit.ts`:

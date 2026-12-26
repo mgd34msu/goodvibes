@@ -1,12 +1,16 @@
-import { createHash } from 'node:crypto';
-import { accessSync, chmodSync, closeSync, constants, lstatSync, mkdirSync, mkdtempSync, openSync, read, readlinkSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  accessSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, read, rmSync, writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { Pace } from '@goodvibes/sandbox';
+import { openFolder, Pace, removeTree, type HeldFolder } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import type { ChangedFiles } from './checkpoint-index.ts';
 import { listGit, look, nameLine, nameText, placeOf } from './file-names.ts';
+import { canWriteAlone } from './git-runs.ts';
 import { discoverRepoLayout } from './hardening.ts';
+import { HeldFiles } from './held-files.ts';
 import { execHardenedGit, isGitContained, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
 import { PIECE, type HashSize } from './index-file.ts';
 import { addToIndex, updateIndex } from './sparse-checkout.ts';
@@ -81,12 +85,14 @@ function canRead(path: string | Buffer): boolean {
 const readPiece = promisify(read);
 
 /** The name of what Git has in place of this file when Git LFS keeps its contents. */
-async function lfsPointerName(place: string | Buffer, hashSize: HashSize): Promise<string | undefined> {
+async function lfsPointerName(top: string, name: string, hashSize: HashSize): Promise<string | undefined> {
   const hash = createHash('sha256');
   let size = 0;
-  let fd: number | undefined;
+  const held = new HeldFiles(top);
+  const fd = held.open(name);
+  held.close();
+  if (fd === undefined) return undefined;
   try {
-    fd = openSync(place, 'r');
     const piece = Buffer.allocUnsafe(PIECE);
     for (;;) {
       const { bytesRead } = await readPiece(fd, piece, 0, PIECE, size);
@@ -97,25 +103,9 @@ async function lfsPointerName(place: string | Buffer, hashSize: HashSize): Promi
   } catch {
     return undefined;
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    closeSync(fd);
   }
   return blobName(Buffer.from(`version https://git-lfs.github.com/spec/v1\noid sha256:${hash.digest('hex')}\nsize ${size}\n`), hashSize);
-}
-
-/** Whether files here can be made executable. Some disks take every file for that, or none. */
-function keepsExecutableBit(folder: string): boolean {
-  const file = join(folder, 'executable');
-  try {
-    writeFileSync(file, '', { mode: 0o600 });
-    const before = lstatSync(file).mode;
-    chmodSync(file, 0o700);
-    const after = lstatSync(file).mode;
-    return (before & 0o100) === 0 && (after & 0o100) !== 0;
-  } catch {
-    return false;
-  } finally {
-    rmSync(file, { force: true });
-  }
 }
 
 /** What reading and writing the files of one worktree needs. */
@@ -125,6 +115,30 @@ export interface Worktree {
   readonly tmpDir: string;
   readonly hashSize: HashSize;
   readonly containment: VcsContainmentOptions;
+}
+
+/** What the disk of a worktree does with a file: the time by its clock, and whether it keeps the executable bit. Some take every file for executable, or none. */
+export function tryDisk({ top, tmpDir }: Pick<Worktree, 'top' | 'tmpDir'>): { readonly now: number; readonly keepsBit: boolean } {
+  // `clearLeftovers` knows it.
+  const name = `gv-try-${randomUUID()}`;
+  let folder: HeldFolder | undefined;
+  let fd: number | undefined;
+  try {
+    const { gitDir } = discoverRepoLayout(top);
+    folder = openFolder(gitDir === undefined || lstatSync(tmpDir).dev === lstatSync(top).dev ? tmpDir : gitDir);
+    fd = folder.open(name, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+    const before = fstatSync(fd);
+    fchmodSync(fd, 0o700);
+    return { now: before.ctimeMs, keepsBit: (before.mode & 0o100) === 0 && (fstatSync(fd).mode & 0o100) !== 0 };
+  } catch {
+    return { now: 0, keepsBit: false };
+  } finally {
+    if (fd !== undefined) {
+      closeSync(fd);
+      folder?.remove(name);
+    }
+    folder?.close();
+  }
 }
 
 const optionsFor = ({ containment, tmpDir }: Worktree, index?: string): GitExecOptions =>
@@ -137,35 +151,32 @@ async function readOnDisk(worktree: Worktree, names: readonly string[], known?: 
   const files: string[] = [];
   const modes: string[] = [];
   const pace = new Pace();
-  for (const name of names) {
-    const st = look(placeOf(top, name));
-    if (st?.isSymbolicLink()) {
-      const target = readTarget(placeOf(top, name));
-      if (target) found.set(name, `${LINK} ${blobName(target, hashSize)}`);
-    } else if (st?.isFile()) {
-      const mode = (st.mode & 0o100) === 0 ? FILE : EXECUTABLE;
-      if (known) {
-        found.set(name, `${mode} ${known(name)}`);
-      } else {
-        files.push(name);
-        modes.push(mode);
+  const held = new HeldFiles(top);
+  try {
+    for (const name of names) {
+      const st = look(placeOf(top, name));
+      if (st?.isSymbolicLink()) {
+        const target = held.target(name);
+        if (target) found.set(name, `${LINK} ${blobName(target, hashSize)}`);
+      } else if (st?.isFile()) {
+        const mode = (st.mode & 0o100) === 0 ? FILE : EXECUTABLE;
+        if (known) {
+          found.set(name, `${mode} ${known(name)}`);
+        } else {
+          files.push(name);
+          modes.push(mode);
+        }
       }
+      if (pace.isDue()) await pace.rest();
     }
-    if (pace.isDue()) await pace.rest();
+  } finally {
+    held.close();
   }
   const shas = files.length === 0 ? [] : await hashObjects(top, ['--no-filters'], files, optionsFor(worktree));
   shas.forEach((sha, i) => {
     if (sha !== undefined) found.set(files[i]!, `${modes[i]!} ${sha}`);
   });
   return found;
-}
-
-function readTarget(link: string | Buffer): Buffer | undefined {
-  try {
-    return Buffer.from(readlinkSync(link, 'buffer'));
-  } catch {
-    return undefined;
-  }
 }
 
 /** Stores these files as they are on disk. Those that are gone by now are missing in what it returns. */
@@ -178,11 +189,16 @@ export async function storeAsTheyAre(worktree: Worktree, names: readonly string[
     if (sha === undefined) onDisk.delete(name);
     else onDisk.set(name, onDisk.get(name)! + sha);
   });
-  for (const [name, content] of onDisk) {
-    if (!content.startsWith(LINK)) continue;
-    const input = readTarget(placeOf(worktree.top, name));
-    if (input) onDisk.set(name, `${LINK} ${await run(worktree.top, ['hash-object', '-w', '--stdin'], { ...optionsFor(worktree), input })}`);
-    else onDisk.delete(name);
+  const held = new HeldFiles(worktree.top);
+  try {
+    for (const [name, content] of onDisk) {
+      if (!content.startsWith(LINK)) continue;
+      const input = held.target(name);
+      if (input) onDisk.set(name, `${LINK} ${await run(worktree.top, ['hash-object', '-w', '--stdin'], { ...optionsFor(worktree), input })}`);
+      else onDisk.delete(name);
+    }
+  } finally {
+    held.close();
   }
   return onDisk;
 }
@@ -197,11 +213,11 @@ export async function storeOwnBytes(
   before: OwnBytes,
   canDiffer: { readonly contents: boolean; readonly modes: boolean },
 ): Promise<OwnBytes> {
-  const { top, tmpDir, hashSize, containment } = worktree;
+  const { top, hashSize, containment } = worktree;
   const touched = new Set([...gone, ...changed].map(({ name }) => name));
   const lfs = before.lfs.filter((name) => !touched.has(name));
   const own = new Map<string, string>();
-  const modesDiffer = canDiffer.modes && keepsExecutableBit(tmpDir);
+  const modesDiffer = canDiffer.modes && tryDisk(worktree).keepsBit;
   if (canDiffer.contents || modesDiffer) {
     const files = new Map(changed.flatMap((file) => (file.mode === 0o160000 ? [] : [[file.name, file] as const])));
     const onDisk = await readOnDisk(worktree, [...files.keys()], canDiffer.contents ? undefined : (name) => files.get(name)!.sha);
@@ -213,7 +229,7 @@ export async function storeOwnBytes(
       const isSameMode = ownMode === stored || (!modesDiffer && ownMode !== LINK && stored !== LINK);
       if (ownSha === sha) {
         if (!isSameMode) own.set(name, content);
-      } else if (!isGitContained(containment) && ownMode !== LINK && await lfsPointerName(placeOf(top, name), hashSize) === sha) {
+      } else if (!isGitContained(containment) && ownMode !== LINK && await lfsPointerName(top, name, hashSize) === sha) {
         lfs.push(name);
         if (!isSameMode) own.set(name, `${ownMode} ${sha}`);
       } else {
@@ -238,17 +254,17 @@ export async function storeOwnBytes(
 const FOR_OTHERS = 0o077;
 
 /** Those of the files that only their owner may read. None where every file is made like that. */
-async function findClosed({ top, tmpDir }: Worktree, changed: ChangedFiles['changed']): Promise<readonly string[]> {
+async function findClosed(worktree: Worktree, changed: ChangedFiles['changed']): Promise<readonly string[]> {
   if ((process.umask() & FOR_OTHERS) === FOR_OTHERS) return [];
   const closed: string[] = [];
   const pace = new Pace();
   for (const { name } of changed) {
-    const st = look(placeOf(top, name));
+    const st = look(placeOf(worktree.top, name));
     if (st?.isFile() && (st.mode & FOR_OTHERS) === 0) closed.push(name);
     if (pace.isDue()) await pace.rest();
   }
   // Some disks have the same rights for all files.
-  return closed.length > 0 && keepsExecutableBit(tmpDir) ? closed : [];
+  return closed.length > 0 && tryDisk(worktree).keepsBit ? closed : [];
 }
 
 const isInLfs = (content: string): boolean => content.endsWith(IN_LFS);
@@ -268,7 +284,7 @@ export async function compareWithCheckpoint(
   now: { readonly tree: string; readonly own: OwnBytes },
   below: string,
 ): Promise<Differences> {
-  const { top, tmpDir, hashSize, containment: c } = worktree;
+  const { top, hashSize, containment: c } = worktree;
   const { commit, own } = checkpoint;
   const none = createHash(algorithmOf(hashSize)).update('tree 0\0').digest('hex');
   const [stored, raw] = await whenAllEnded([
@@ -285,7 +301,7 @@ export async function compareWithCheckpoint(
     findInTree(top, commit, [...names].filter((name) => !stored.has(name)), c),
     findInTree(top, now.own.raw, [...names].filter((name) => !raw.has(name)), c),
   ]);
-  const keepsBit = keepsExecutableBit(tmpDir);
+  const { keepsBit } = tryDisk(worktree);
   // A folder can be there where the other has a file.
   const isFile = (content: string | null | undefined): content is string => typeof content === 'string' && !content.startsWith(FOLDER);
   const contentOf = (itsStored: string | null | undefined, itsRaw: string | null | undefined, isLfs: boolean): string | null => {
@@ -306,15 +322,21 @@ export async function compareWithCheckpoint(
 
 /** Those of these files that are not on disk like this. */
 export async function findOthers(worktree: Worktree, files: ReadonlyMap<string, string>): Promise<Map<string, string>> {
-  const { top, tmpDir, hashSize } = worktree;
+  const { top, hashSize } = worktree;
   const inLfs = [...files].flatMap(([name, content]) => (isInLfs(content) ? [name] : []));
   const there = await readOnDisk(worktree, [...files].flatMap(([name, content]) => (isInLfs(content) ? [] : [name])));
   for (const [name, content] of await readOnDisk(worktree, inLfs, () => '')) {
-    if (!content.startsWith(LINK)) there.set(name, `${content}${await lfsPointerName(placeOf(top, name), hashSize)}${IN_LFS}`);
+    if (!content.startsWith(LINK)) there.set(name, `${content}${await lfsPointerName(top, name, hashSize)}${IN_LFS}`);
   }
-  const keepsBit = keepsExecutableBit(tmpDir);
+  const { keepsBit } = tryDisk(worktree);
   return new Map([...files].filter(([name, content]) => comparable(there.get(name), keepsBit) !== comparable(content, keepsBit)));
 }
+
+/**
+ * From so many files on, Git writes them where they belong by itself. To put each one into its place from somewhere else takes the
+ * drive about as long as to write it, and to start Git for that in the sandbox of the commands as long as some hundred of them.
+ */
+const MANY_FILES = 500;
 
 /**
  * Writes files as `compareWithCheckpoint` has them. `own` is what is known of them beside what Git had stored: without it,
@@ -323,34 +345,84 @@ export async function findOthers(worktree: Worktree, files: ReadonlyMap<string, 
 export async function putFilesBack(worktree: Worktree, files: ReadonlyMap<string, string>, own: OwnBytes | undefined): Promise<void> {
   const { top, tmpDir, hashSize } = worktree;
   const closed = new Set(own?.closed);
-  const keepsBit = keepsExecutableBit(tmpDir);
+  const { keepsBit } = tryDisk(worktree);
+  type Files = readonly (readonly [name: string, content: string])[];
   const pace = new Pace();
-  const write = async (these: readonly (readonly [name: string, content: string])[], how: (these: readonly (readonly [string, string])[]) => Promise<void>): Promise<void> => {
-    if (these.length === 0) return;
-    const before = new Map<string, number>();
-    for (const [name] of these) {
-      const st = look(placeOf(top, name));
-      if (st?.isFile()) before.set(name, st.mode);
-      if (pace.isDue()) await pace.rest();
-    }
-    await how(these.map(([name, content]) => [name, content.slice(0, 7 + hashSize * 2)]));
-    for (const [name, content] of these) {
-      const place = placeOf(top, name);
-      const st = look(place);
-      if (!st) throw new Error(`"${nameText(name)}" was not written`);
-      if (pace.isDue()) await pace.rest();
-      if (!st.isFile() || !keepsBit) continue;
-      // Git makes every file anew. One that only its owner may read stays like that.
-      const mode = (before.get(name) ?? st.mode) & (closed.has(name) ? 0o700 : 0o777);
-      const right = content.startsWith(EXECUTABLE) ? mode | ((mode & 0o444) >> 2) : mode & ~0o111;
-      if (right !== (st.mode & 0o777)) chmodSync(place, right);
+  /** From a folder where nothing but Git has written, each of them goes to its place, whole and with its rights. */
+  const moveFrom = async (into: string, these: Files): Promise<void> => {
+    const [made, held] = [new HeldFiles(into), new HeldFiles(top)];
+    try {
+      for (const [name, content] of these) {
+        const wasMade = await held.putIn(name, made, (mode) => {
+          if (!keepsBit) return mode;
+          const own = closed.has(name) ? mode & 0o700 : mode;
+          return content.startsWith(EXECUTABLE) ? own | ((own & 0o444) >> 2) : own & ~0o111;
+        });
+        // `A` and `a` can be the same file. Then the last one is there.
+        const isOneOfTwo = (): boolean => these.some(([other]) => other !== name && other.toLowerCase() === name.toLowerCase());
+        if (!wasMade && !isOneOfTwo()) throw new Error(`"${nameText(name)}" was not written`);
+        if (pace.isDue()) await pace.rest();
+      }
+    } finally {
+      made.close();
+      held.close();
     }
   };
-  const asGitWritesIt = async (these: readonly (readonly [string, string])[]): Promise<void> => {
+  /** Has Git write files into a folder, or without one where they belong. */
+  type Way = (these: Files, into?: string) => Promise<void>;
+  const forGit = (these: Files): Files => these.map(([name, content]) => [name, content.slice(0, 7 + hashSize * 2)]);
+  /** Those that Git leaves as they were but for their content. Of others the rights would be lost, or anybody could read them for a moment. */
+  const findPlain = async (these: Files): Promise<Files> => {
+    const usual = ~process.umask();
+    const held = new HeldFiles(top);
+    const plain: Files[number][] = [];
+    try {
+      for (const file of these) {
+        const [name, content] = file;
+        if (!closed.has(name) && held.isAsNew(name, (content.startsWith(EXECUTABLE) ? 0o777 : 0o666) & usual)) plain.push(file);
+        if (pace.isDue()) await pace.rest();
+      }
+    } finally {
+      held.close();
+    }
+    return plain;
+  };
+  const write = async (these: Files, how: Way): Promise<void> => {
+    const plain = these.length >= MANY_FILES && keepsBit && canWriteAlone(top) ? await findPlain(these) : [];
+    if (plain.length < MANY_FILES) return writeApart(these, how);
+    try {
+      await how(forGit(plain));
+    } catch {
+      // One after the other it turns out what is in the way of which.
+      return writeApart(these, how);
+    }
+    const done = new Set(plain);
+    await writeApart(these.filter((file) => !done.has(file)), how);
+  };
+  const writeApart = async (these: Files, how: Way): Promise<void> => {
+    if (these.length === 0) return;
+    const into = mkdtempSync(join(tmpDir, 'files-'));
+    try {
+      await how(forGit(these), into);
+      await moveFrom(into, these);
+      return;
+    } catch (err) {
+      // Until they are moved, all of them take room besides those that are there. Half of them may have enough.
+      if (these.length === 1 || !(err instanceof Error) || !/unable to (?:create|write) file/.test(err.message)) throw err;
+    } finally {
+      await removeTree(into);
+    }
+    const half = these.length >> 1;
+    await writeApart(these.slice(0, half), how);
+    await writeApart(these.slice(half), how);
+  };
+  // `-f` is for a disk on which two of them are the same file as well.
+  const checkout = (into: string | undefined): readonly string[] => ['checkout-index', '-a', '-f', ...(into === undefined ? [] : [`--prefix=${into}/`])];
+  const asGitWritesIt: Way = async (these, into) => {
     const options = optionsFor(worktree, 'files-index');
     rmSync(join(tmpDir, 'files-index'), { force: true });
     await addToIndex(top, these, options);
-    await run(top, ['checkout-index', '-a', '-f'], options);
+    await run(top, checkout(into), options);
   };
 
   if (!own) {
@@ -370,10 +442,11 @@ export async function putFilesBack(worktree: Worktree, files: ReadonlyMap<string
     return;
   }
 
-  await write([...files].filter(([, content]) => !isInLfs(content)), async (these) => {
+  await write([...files].filter(([, content]) => !isInLfs(content)), async (these, into) => {
     const { folder, options } = makePlainRepository(worktree);
     await addToIndex(folder, these, options);
-    await run(folder, ['checkout-index', '-a', '-f', `--prefix=${top}/`], options);
+    if (into === undefined) await run(top, [`--git-dir=${join(folder, '.git')}`, `--work-tree=${top}`, ...checkout(into)], optionsFor(worktree));
+    else await run(folder, checkout(into), options);
   });
   await write([...files].filter(([, content]) => isInLfs(content)), asGitWritesIt);
 }
@@ -393,5 +466,5 @@ function makePlainRepository({ top, tmpDir, hashSize, containment }: Worktree): 
   // These lines count more than any `.gitattributes`.
   writeFileSync(join(git, 'info', 'attributes'), '* -text -ident -filter !eol !working-tree-encoding\n');
   writeFileSync(join(git, 'objects', 'info', 'alternates'), nameLine(contents));
-  return { folder, options: { ...containment, extraRwBinds: [top, tmpDir], extraRoBinds: [contents] } };
+  return { folder, options: { ...containment, extraRwBinds: [tmpDir], extraRoBinds: [contents] } };
 }

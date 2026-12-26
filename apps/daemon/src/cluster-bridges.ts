@@ -90,9 +90,10 @@ export interface DaemonClusterBridges {
   readonly jobStateOf: JobSessions['stateOf'];
   /** Goes on with the jobs of other machines that a restart cut off. */
   readonly goOnWithJobs: () => void;
+  /** Null when the agent was not meant for another machine; `whyHere` says why one that was is to run here. */
   readonly trySpawnRemoteDelegatedSession: (
     req: SpawnDelegatedSessionRequest & { readonly onSessionCreated?: ((sessionId: string) => void) | undefined },
-  ) => Promise<SpawnDelegatedSessionResult | null>;
+  ) => Promise<SpawnDelegatedSessionResult | { readonly whyHere: string } | null>;
   /**
    * Hands a run of a schedule or the repair of a CI failure to the machine that leads the group. Null when that one
    * can't be reached or does not have the project: nothing has begun there then, so the run belongs here. Rejects when
@@ -147,6 +148,10 @@ const TELL_AGAIN_MS = 3_000;
 const LEASE_RENEWAL_MS = 10_000;
 /** For the name of the method and whatever else a request says. */
 const ROOM_BESIDE_TEXTS = 4 * 1024;
+
+const LINK_IS_OFF = 'The link to the other machines is turned off';
+const NOT_IN_A_GROUP = 'This machine is not in a group with others';
+const NONE_FITS = 'No free machine has what it needs';
 
 function isValidJobClaimFrame(value: unknown): value is JobClaimFrame {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -508,8 +513,14 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     return true;
   };
 
-  const awakeNode = (svc: ClusterService, nodeId: string): ClusterNodeRecord | undefined =>
-    svc.coordinator.listNodes().find((n) => n.id === nodeId && isClusterNodeAwake(n));
+  /** Why that machine can't be given anything now, in the words of the lists of machines; undefined when it can. */
+  const whyNotFree = (svc: ClusterService, nodeId: string, canReach: (nodeId: string) => boolean): string | undefined => {
+    const node = svc.coordinator.listNodes().find(({ id }) => id === nodeId);
+    if (!node) return `There is no machine "${nodeId}" in the group`;
+    if (!canReach(nodeId)) return `${node.label} is not connected`;
+    if (node.draining) return `${node.label} takes no new work`;
+    return isClusterNodeAwake(node) ? undefined : `${node.label} is off or asleep`;
+  };
 
   /** The id of a machine that was named by it or by its name. */
   const machineIdOf = (svc: ClusterService, named: string | undefined): string | undefined => {
@@ -541,8 +552,8 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
   };
 
   /**
-   * The first of these machines that has the project, with the project's id there. Null when none of them has it and the
-   * job may be done here; a machine that was named has it, or nothing is done at all.
+   * The first of these machines that has the project, with the project's id there, or why the job is done here when that
+   * may be. A machine that was named has the project, or nothing is done at all.
    */
   const nodeWithProject = async (job: {
     readonly project: ProjectRecord;
@@ -551,12 +562,13 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     readonly mayRunHere: boolean;
     readonly canReach: (nodeId: string) => boolean;
     readonly signal?: AbortSignal | undefined;
-  }): Promise<{ readonly nodeId: string; readonly projectId: string } | null> => {
+  }): Promise<{ readonly nodeId: string; readonly projectId: string } | { readonly whyNone: string }> => {
     const { project, nodeIds, signal } = job;
     const svc = clusterService;
     const search = projectSearch;
     const elsewhere = jobsElsewhere;
-    if (!svc || !search || !elsewhere || nodeIds.length === 0) return null;
+    if (!svc || !search || !elsewhere) return { whyNone: LINK_IS_OFF };
+    if (nodeIds.length === 0) return { whyNone: NONE_FITS };
     const withProject = async (ids: readonly string[], onlyFirst: boolean) => {
       const { answers, isRecognizable, onlyIn } = await search.ask(ids, project, signal);
       const found: { readonly nodeId: string; readonly projectId: string }[] = [];
@@ -572,9 +584,14 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     const { found, silent, isRecognizable, onlyIn } = await withProject(nodeIds, true);
     if (found[0]) return found[0];
     if (signal?.aborted) throw new Error('Cancelled');
-    // A named machine that says nothing can't be used now, like one that is off.
-    if (job.mayRunHere && (!job.isNamed || silent.length > 0)) return null;
     const labels = (ids: readonly string[]): string => ids.map((id) => elsewhere.labelOf(id)).join(', ');
+    // A named machine that says nothing can't be used now, like one that is off.
+    if (job.mayRunHere && silent.length === nodeIds.length) {
+      return { whyNone: `${labels(nodeIds)} did not say whether it has the project "${project.name}"` };
+    }
+    if (job.mayRunHere && !job.isNamed) {
+      return { whyNone: `No other machine that ${silent.length > 0 ? 'answered' : 'can take this'} has the project "${project.name}"` };
+    }
     const what = `the project "${project.name}" (here in ${project.path})`;
     if (!isRecognizable) {
       throw new Error(`Nothing was started: the Git repository of "${project.name}" has no commit and no remote, so GoodVibes can't tell which project on another machine is the same.`);
@@ -598,49 +615,32 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     if (!targetNodeId && !placement) {
       return null;
     }
-    const effectivePlacement = {
-      ...(placement ?? {}),
-      ...(targetNodeId ? { nodeId: targetNodeId } : {}),
+    // A machine that is named without more is meant, and no other one.
+    const mayRunHere = placement?.fallbackLocal ?? !targetNodeId;
+    const runHere = (why: string, more = ''): { readonly whyHere: string } => {
+      if (mayRunHere) return { whyHere: `${why}, so it runs here.` };
+      throw new Error(`${why}.${more}`);
     };
-    const fallbackLocal = effectivePlacement.fallbackLocal !== false && !targetNodeId;
     const daemon = getDaemon();
-
-    if (!clusterService || !jobLeaseManager || !jobsElsewhere) {
-      if (fallbackLocal) return null;
-      throw new Error('Remote subagent placement requested, but mod-cluster is not enabled');
-    }
-
+    if (!clusterService || !jobLeaseManager || !jobsElsewhere) return runHere(LINK_IS_OFF);
     const svc = clusterService;
-    if (!svc.group.getStatus().inGroup) {
-      if (fallbackLocal) return null;
-      throw new Error('Cannot delegate to remote cluster worker: daemon is not in an active cluster mesh group');
-    }
+    if (!svc.group.getStatus().inGroup) return runHere(NOT_IN_A_GROUP);
 
     const canReach = (nodeId: string): boolean => svc.isPeerReachableOnMesh(nodeId);
     const namedId = machineIdOf(svc, targetNodeId || placement?.nodeId?.trim());
     if (namedId === svc.group.nodeId) return null;
-    if (namedId && !awakeNode(svc, namedId)) {
-      if (fallbackLocal) return null;
-      const nodes = svc.coordinator.listNodes().filter(({ id }) => id !== svc.group.nodeId);
-      if (!nodes.some(({ id }) => id === namedId)) {
-        throw new Error(`There is no machine "${namedId}" in the group. The others are ${nodes.map(({ label }) => label).join(', ') || 'none'}.`);
-      }
-      throw new Error(`${machineName(svc, namedId)} is turned off or asleep, or takes no more work.`);
-    }
-    if (namedId && !canReach(namedId)) {
-      if (fallbackLocal) return null;
-      throw new Error(`${machineName(svc, namedId)} is not connected.`);
+    const why = namedId && whyNotFree(svc, namedId, canReach);
+    if (why) {
+      const others = svc.coordinator.listNodes().filter(({ id }) => id !== svc.group.nodeId);
+      return runHere(why, others.some(({ id }) => id === namedId) ? '' : ` The others are ${others.map(({ label }) => label).join(', ') || 'none'}.`);
     }
     const nodeIds = namedId ? [namedId] : nodesForJob(svc, canReach, placement?.requiredCapabilities);
-    if (nodeIds.length === 0) {
-      if (fallbackLocal) return null;
-      throw new Error('None of the other machines that can be reached has what this agent needs.');
-    }
+    if (nodeIds.length === 0) return runHere(NONE_FITS);
 
     const parent = req.parentSessionId ? daemon.sink.getSession(req.parentSessionId) : undefined;
     const project = daemon.resolveTargetProject(req.projectId ?? parent?.projectId, 'spawn remote delegated subagent');
-    const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere: fallbackLocal, canReach });
-    return at && await placeAgent(at.nodeId, project, req, at.projectId);
+    const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach });
+    return 'whyNone' in at ? runHere(at.whyNone) : await placeAgent(at.nodeId, project, req, at.projectId);
   };
 
   /** Sends the texts an agent or a step goes on from after it, so that it begins without waiting for them. `id` names it there. */
@@ -813,6 +813,7 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
       status: 'running',
       summary: req.title,
       hostNodeId: nodeId,
+      hostName: machineName(clusterService, nodeId),
       remoteSessionId: agent.remoteSessionId,
       fencingToken: lease.fencingEpoch,
     };
@@ -933,20 +934,20 @@ export function createDaemonClusterBridges(getDaemon: () => ClusterBridgeDaemonP
     selectNode: async ({ placement, excludeNodeIds, minFencingToken, mayRunHere, signal, context }) => {
       const svc = clusterService;
       const clusterRt = getDaemon().live.optInRuntimes.cluster;
-      if (!svc || !clusterRt) return null;
+      if (!svc || !clusterRt) return { whyNone: LINK_IS_OFF };
       const fencingToken = Math.max(1, minFencingToken);
       const canReach = (nodeId: string): boolean => svc.isPeerReachableOnMesh(nodeId) || workerTokenOf(clusterRt, nodeId) !== null;
       const namedId = machineIdOf(svc, placement.nodeId?.trim());
       if (namedId === svc.group.nodeId) return null;
-      if (namedId && (excludeNodeIds.includes(namedId) || !awakeNode(svc, namedId))) return null;
-      // One that can't be reached says so when it is given the step.
-      if (namedId && !canReach(namedId)) return { nodeId: namedId, fencingToken };
+      if (namedId && excludeNodeIds.includes(namedId)) return null;
+      const whyNone = namedId && whyNotFree(svc, namedId, canReach);
+      if (whyNone) return { whyNone };
       const nodeIds = namedId ? [namedId] : nodesForJob(svc, canReach, placement.requiredCapabilities, excludeNodeIds);
       const projects = getDaemon().sink.listProjects();
       const project = context?.projectId ? projects.find((p) => p.id === context.projectId) : projects.length === 1 ? projects[0] : undefined;
       if (!project) return null;
       const at = await nodeWithProject({ project, nodeIds, isNamed: Boolean(namedId), mayRunHere, canReach, signal });
-      return at && { nodeId: at.nodeId, fencingToken, projectId: at.projectId };
+      return 'whyNone' in at ? at : { nodeId: at.nodeId, name: machineName(svc, at.nodeId), fencingToken, projectId: at.projectId };
     },
     executeRemoteStep: async ({ runId, step, nodeId, fencingToken, projectId, priorOutputs, signal, context }) => {
       const daemon = getDaemon();

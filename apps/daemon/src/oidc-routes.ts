@@ -509,6 +509,7 @@ export function createDaemonOidcAuthService(daemon: DaemonContext): DaemonOidcAu
       authSource: 'oidc',
       principalKey,
       expiresAt: cookieExpiresAt,
+      before: daemon.auth.replacedBrowserSession(req),
     });
 
     const sessionSetCookie = `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secureAttr}`;

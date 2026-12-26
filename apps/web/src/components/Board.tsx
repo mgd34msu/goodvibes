@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus } from 'lucide-react';
 import {
-  addBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, putOnBoard, takeBoardCard, whyNotLoaded,
+  addBoardCard, giveBackBoardCard, loadBoard, moveBoardCard, putOnBoard, takeBoardCard, whyNotDone, whyNotLoaded,
   type ClientRuntimeState, type GoodVibesClient, type ProgramRpcCall,
 } from '@goodvibes/client-runtime';
 import {
@@ -134,7 +134,7 @@ export function Board({ client, call, state, activeProjectId, activeSessionId, o
           const { status } = await addBoardCard(call, { ...card, projectId: newIn });
           return `The card is under "${BOARD_COLUMN_NAMES[status]}".`;
         })} />
-        {problem && <div className="gv-text-danger" role="alert">The board could not be loaded: {problem}</div>}
+        {problem && <div className="gv-text-danger" role="alert">{whyNotDone('The board could not be loaded', problem)}</div>}
         {!cards && !problem && <div className="gv-muted" role="status">Loading…</div>}
         {cards && shown.length === 0 && <div className="gv-muted">No cards yet.</div>}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(240px, 100%), 1fr))', gap: 12, alignItems: 'start' }}>

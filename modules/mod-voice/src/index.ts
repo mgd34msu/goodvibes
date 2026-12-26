@@ -1,6 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type KeptRecording, speechLanguage, speechRequests, spokenText } from '@goodvibes/contracts';
+import {
+  addressNotSaved,
+  cantBeRead,
+  defineModule,
+  notEntered,
+  speechLanguage,
+  speechRequests,
+  spokenText,
+  type GoodVibesModule,
+  type KeptRecording,
+} from '@goodvibes/contracts';
 import { diagnoseRecorderFailure } from '@goodvibes/contracts/recorder-failure';
 import { spokenLanguage } from '@goodvibes/contracts/text-language';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -347,44 +357,40 @@ export class VoiceService {
     return this.lookupEnvAsync(key);
   }
 
-  private async resolveOpenAiConfigAsync(actionLabel: 'TTS' | 'STT'): Promise<{ readonly apiKey: string; readonly baseUrl: string }> {
+  /** Why none of these keys gave anything: what is set can't be read, or nothing is set. */
+  private async nothingFor(...keys: readonly [string, ...string[]]): Promise<Error> {
+    for (const key of keys) {
+      if (this.env[key]?.trim() || (await this.lookupVaultDetailedAsync(key, URL_CONFIG_KEYS.has(key))).present) return new Error(cantBeRead(key));
+    }
+    return new Error(notEntered(keys[0]));
+  }
+
+  private async resolveOpenAiConfigAsync(): Promise<{ readonly apiKey: string; readonly baseUrl: string }> {
     const vaultKey = await this.lookupVaultDetailedAsync('OPENAI_API_KEY', false);
     if (vaultKey.present) {
-      if (!vaultKey.value) {
-        throw new Error(`OPENAI_API_KEY in vault is malformed or contains an unresolved secret reference for OpenAI ${actionLabel}`);
-      }
+      if (!vaultKey.value) throw new Error(cantBeRead('OPENAI_API_KEY'));
       const vaultBaseUrl = await this.lookupVaultDetailedAsync('OPENAI_BASE_URL', true);
       if (vaultBaseUrl.present) {
-        if (!vaultBaseUrl.value) {
-          throw new Error(`OPENAI_BASE_URL in vault is malformed or contains an unresolved secret reference for OpenAI ${actionLabel}`);
-        }
+        if (!vaultBaseUrl.value) throw new Error(cantBeRead('OPENAI_BASE_URL'));
         return { apiKey: vaultKey.value, baseUrl: vaultBaseUrl.value };
       }
-      if (this.env['OPENAI_BASE_URL']?.trim()) {
-        throw new Error(
-          `Refused OpenAI ${actionLabel}: vault OPENAI_API_KEY cannot be paired with process.env OPENAI_BASE_URL (store OPENAI_BASE_URL in the vault or unset the environment override)`,
-        );
-      }
+      if (this.env['OPENAI_BASE_URL']?.trim()) throw new Error(addressNotSaved('OPENAI_API_KEY', 'OPENAI_BASE_URL'));
       return { apiKey: vaultKey.value, baseUrl: 'https://api.openai.com/v1' };
     }
 
     const envKey = await this.lookupEnvAsync('OPENAI_API_KEY');
-    if (!envKey) throw new Error(`OPENAI_API_KEY is required for OpenAI ${actionLabel}`);
+    if (!envKey) throw await this.nothingFor('OPENAI_API_KEY');
 
     const vaultBaseUrl = await this.lookupVaultDetailedAsync('OPENAI_BASE_URL', true);
     if (vaultBaseUrl.present) {
-      if (!vaultBaseUrl.value) {
-        throw new Error(`OPENAI_BASE_URL in vault is malformed or contains an unresolved secret reference for OpenAI ${actionLabel}`);
-      }
+      if (!vaultBaseUrl.value) throw new Error(cantBeRead('OPENAI_BASE_URL'));
       return { apiKey: envKey, baseUrl: vaultBaseUrl.value };
     }
 
     const rawEnvBaseUrl = this.env['OPENAI_BASE_URL']?.trim();
     if (rawEnvBaseUrl) {
       const resolvedEnvBaseUrl = await this.lookupEnvAsync('OPENAI_BASE_URL');
-      if (!resolvedEnvBaseUrl) {
-        throw new Error(`OPENAI_BASE_URL is malformed or contains an unresolved secret reference for OpenAI ${actionLabel}`);
-      }
+      if (!resolvedEnvBaseUrl) throw new Error(cantBeRead('OPENAI_BASE_URL'));
       return { apiKey: envKey, baseUrl: resolvedEnvBaseUrl };
     }
 
@@ -597,7 +603,7 @@ export class VoiceService {
       const apiKey = await this.lookupAsync('ELEVENLABS_API_KEY');
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
-      if (!apiKey) throw new Error('ELEVENLABS_API_KEY is required for ElevenLabs TTS');
+      if (!apiKey) throw await this.nothingFor('ELEVENLABS_API_KEY');
       try {
         return await synthesizeElevenLabs({
           apiKey,
@@ -617,7 +623,7 @@ export class VoiceService {
       const apiKey = (await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) ?? (await this.lookupAsync('GOOGLE_API_KEY'));
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
-      if (!apiKey) throw new Error('GOOGLE_CLOUD_SPEECH_API_KEY or GOOGLE_API_KEY is required for Google Cloud TTS');
+      if (!apiKey) throw await this.nothingFor('GOOGLE_CLOUD_SPEECH_API_KEY', 'GOOGLE_API_KEY');
       if (voice.model) {
         // A key made for speech alone may not be let in here.
         const ofGemini = (await this.lookupAsync('GEMINI_API_KEY')) ?? (await this.lookupAsync('GOOGLE_API_KEY')) ?? apiKey;
@@ -644,7 +650,7 @@ export class VoiceService {
       const region = await this.lookupAsync('AZURE_SPEECH_REGION');
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
-      if (!apiKey || !region) throw new Error('AZURE_SPEECH_KEY and AZURE_SPEECH_REGION are required for Azure Speech TTS');
+      if (!apiKey || !region) throw await this.nothingFor(apiKey ? 'AZURE_SPEECH_REGION' : 'AZURE_SPEECH_KEY');
       try {
         return await inRequests(text, (part) => synthesizeAzureSpeech({
           apiKey,
@@ -664,7 +670,7 @@ export class VoiceService {
       const rawUrl = await this.lookupAsync('GOODVIBES_PIPER_URL');
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
-      if (!rawUrl) throw new Error('GOODVIBES_PIPER_URL is not configured');
+      if (!rawUrl) throw await this.nothingFor('GOODVIBES_PIPER_URL');
       const dest = await resolveProviderDestination(rawUrl, 'GOODVIBES_PIPER_URL', this.fetchImpl, this.dnsLookupFn);
       this.assertNotDisposed();
       if (opSignal.aborted) throw new Error('Voice synthesis aborted');
@@ -681,7 +687,7 @@ export class VoiceService {
       }
     }
 
-    const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync('TTS');
+    const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync();
     this.assertNotDisposed();
     if (opSignal.aborted) throw new Error('Voice synthesis aborted');
     const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn);
@@ -802,7 +808,7 @@ export class VoiceService {
     if (provider === 'google') {
       const apiKey = (await this.lookupAsync('GOOGLE_CLOUD_SPEECH_API_KEY')) ?? (await this.lookupAsync('GOOGLE_API_KEY'));
       this.assertNotDisposed();
-      if (!apiKey) throw new Error('GOOGLE_CLOUD_SPEECH_API_KEY or GOOGLE_API_KEY is required for Google Cloud STT');
+      if (!apiKey) throw await this.nothingFor('GOOGLE_CLOUD_SPEECH_API_KEY', 'GOOGLE_API_KEY');
       try {
         const res = await transcribeGoogleCloud({
           apiKey,
@@ -823,7 +829,7 @@ export class VoiceService {
       const apiKey = await this.lookupAsync('AZURE_SPEECH_KEY');
       const region = await this.lookupAsync('AZURE_SPEECH_REGION');
       this.assertNotDisposed();
-      if (!apiKey || !region) throw new Error('AZURE_SPEECH_KEY and AZURE_SPEECH_REGION are required for Azure Speech STT');
+      if (!apiKey || !region) throw await this.nothingFor(apiKey ? 'AZURE_SPEECH_REGION' : 'AZURE_SPEECH_KEY');
       try {
         const res = await transcribeAzureSpeech({
           apiKey,
@@ -844,7 +850,7 @@ export class VoiceService {
     if (provider === 'deepgram') {
       const apiKey = await this.lookupAsync('DEEPGRAM_API_KEY');
       this.assertNotDisposed();
-      if (!apiKey) throw new Error('DEEPGRAM_API_KEY is required for Deepgram STT');
+      if (!apiKey) throw await this.nothingFor('DEEPGRAM_API_KEY');
       try {
         const res = await transcribeDeepgram({
           apiKey,
@@ -864,7 +870,7 @@ export class VoiceService {
     if (provider === 'local-whisper') {
       const rawWhisper = await this.lookupAsync('GOODVIBES_WHISPER_URL');
       this.assertNotDisposed();
-      if (!rawWhisper) throw new Error('GOODVIBES_WHISPER_URL is not configured');
+      if (!rawWhisper) throw await this.nothingFor('GOODVIBES_WHISPER_URL');
       const whisperDest = await resolveProviderDestination(rawWhisper, 'GOODVIBES_WHISPER_URL', this.fetchImpl, this.dnsLookupFn);
       this.assertNotDisposed();
       try {
@@ -885,7 +891,7 @@ export class VoiceService {
     }
 
     if (provider === 'openai') {
-      const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync('STT');
+      const { apiKey, baseUrl } = await this.resolveOpenAiConfigAsync();
       this.assertNotDisposed();
       const openaiDest = await resolvePublicHttpsProviderDestination(baseUrl, this.fetchImpl, this.dnsLookupFn);
       this.assertNotDisposed();

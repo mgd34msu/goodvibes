@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { existsSync, rmSync, statSync, watch } from 'node:fs';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
@@ -169,6 +170,7 @@ import { hasConversation } from './driver-reopen.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ModelChoices } from './model-choices.ts';
 import { storedContextEdits } from './model-conversation.ts';
+import { logProblem } from './log-problem.ts';
 import { ModuleStartError } from './module-start.ts';
 import { NewerDataError, newerVersionIn } from './newer-data.ts';
 import { NextMessages } from './next-message.ts';
@@ -295,14 +297,21 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
     options.start?.handOver();
-    if (!options.checkStartOnly) {
-      clearBackupLeftovers(dataDir);
-      // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
-      removeUnfinishedFiles(dataDir);
-      clearWaiting(dataDir);
-      rmSync(discoveryPath, { force: true });
-      cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
-      serviceId = readServiceId(dataDir);
+    try {
+      if (!options.checkStartOnly) {
+        clearBackupLeftovers(dataDir);
+        // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
+        removeUnfinishedFiles(dataDir);
+        clearWaiting(dataDir);
+        rmSync(discoveryPath, { force: true });
+        cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
+        serviceId = readServiceId(dataDir);
+      }
+    } catch (err) {
+      // For the next try, when there is room on the disk again.
+      cleanupRefs.writtenFolders?.close();
+      cleanupRefs.homeLock.release();
+      throw err;
     }
   }
   bootTimer.endPhase('lockMs');
@@ -333,6 +342,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     activeBrowserHandle: null,
     activePaymentsHandle: null,
     recordings: null,
+    mailFiles: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
@@ -392,10 +402,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const bootRollback = new BootRollbackCoordinator({
       dataDir,
       currentVersion: DAEMON_VERSION,
-      targets: resolveDefaultRollbackTargets(options),
+      targets: resolveDefaultRollbackTargets(options, dataDir),
       ...(dbPath !== ':memory:' ? { dbPath } : {}),
       isStartNoted: isNoted,
       runningModules: () => runningModules(),
+      onWaiting: sayWaiting,
     });
     bootRollbackRef = bootRollback;
     const checkout = options.checkout ? new CheckoutUpdate(options.checkout) : undefined;
@@ -426,7 +437,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
             bootRollback.recordBootAttempt();
             isNoted = true;
           } catch (attemptErr) {
-            console.warn(`[goodvibes-daemon] The start could not be noted: ${attemptErr instanceof Error ? attemptErr.message : String(attemptErr)}`);
+            logProblem('The start could not be noted', attemptErr, dataDir);
           }
         }
       }
@@ -457,9 +468,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       } catch (backupErr) {
         // Without the copy the update could not be undone.
         if (backupErr instanceof NoRoomForCopyError) throw backupErr;
-        console.warn(
-          `[goodvibes-daemon] Pre-migration DB rollback backup skipped: ${backupErr instanceof Error ? backupErr.message : String(backupErr)}`,
-        );
+        logProblem('The data could not be copied before the update', backupErr, dataDir);
       }
     }
 
@@ -520,7 +529,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           const done = makeReadable(database, bootRollback.laterVersion());
           if (done) console.warn(`[goodvibes-daemon] ${database.path} is from a later version. ${whatIsKept([done], DAEMON_VERSION)}`);
         } catch (err) {
-          console.warn(`[goodvibes-daemon] ${database.path} could not be made ready: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem(`${database.path} could not be made ready`, err, dataDir);
         }
       }
     }
@@ -830,6 +839,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
+      onSignedOut: (isGone) => { live.mailFiles?.forget(isGone); },
       shareSignIns: {
         restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
         forget: (cookie) => daemonCtxRef?.shareAndRooms?.forgetShareSignIn(cookie),
@@ -1009,6 +1019,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       onPluginSettled: (pluginId) => {
         auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'loaded', pluginId, timestamp: clockNow() });
+      },
+      onPluginEnded: (pluginId) => {
+        auth.broadcastCustomEvent({ type: 'plugin.changed', reason: 'ended', pluginId, timestamp: clockNow() });
       },
       onNewLogLine: (pluginId) => {
         auth.broadcastCustomEvent({ type: PLUGIN_LOGGED, pluginId, timestamp: clockNow() }, { adminOnly: true });
@@ -1209,12 +1222,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       try {
         takeOverSecretsOfNamedAccounts({ secrets, sink });
       } catch (err) {
-        console.warn(`[goodvibes-daemon] The stored values of a program are brought along at the next start: ${err instanceof Error ? err.message : String(err)}`);
+        logProblem('The stored values of a program are brought along at the next start', err, dataDir);
       }
       try {
         formerKeys.useOneEach();
       } catch (err) {
-        console.warn(`[goodvibes-daemon] The keys of providers that had several are sorted out at the next start: ${err instanceof Error ? err.message : String(err)}`);
+        logProblem('The keys of providers that had several are sorted out at the next start', err, dataDir);
       }
     }
     const programAccounts = new ProgramAccounts({
@@ -1715,7 +1728,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
-      stopMcpClient: async (client) => mcpManager.stopMcpClient(client),
+      stopMcpClient: async (client, removed) => mcpManager.stopMcpClient(client, removed),
+      removedMcpServersWithCalls: () => mcpManager.removedMcpServersWithCalls(),
       whyMcpProgramIsLeft: (id) => mcpManager.whyMcpProgramIsLeft(id),
       cancelMcpReconnect: () => {},
       whenToolsReady: async (toolNames, limit) => {
@@ -1949,6 +1963,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }
     if (!options.checkStartOnly) {
       autoUpdater.start();
+      autoUpdater.watchPlace();
 
       // Lift boot outbox drain hold ONLY now that hooks, opt-in modules, packs and HTTP/WS listener are ready, then drain
       // any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions. Each turn waits by itself
@@ -1990,12 +2005,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {
-          console.warn(`[goodvibes-daemon] What an earlier start left half written is removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('What an earlier start left half written is removed after the next start', err, dataDir);
         });
       }
       if (isDaemonSupervised()) {
         completeServiceEntry('this version').catch((err: unknown) => {
-          console.warn(`[goodvibes-daemon] The entry of the service could not be brought up to date: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('The entry of the service could not be brought up to date', err, homedir());
         });
       }
     }
@@ -2008,20 +2023,25 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       unrefTimer(setTimeout(() => options.start?.end(), bootRollback.getStabilityWindowMs()));
       bootRollback.scheduleHealthyBootCommit(undefined, () => {
         void checkout?.settle(dataDir).catch(() => {});
+        try {
+          autoUpdater.dropOldPackages();
+        } catch (err) {
+          logProblem('The packages of earlier versions are removed after the next start', err, dataDir);
+        }
         // Until now the version before could have come back, and it still needed these.
         try {
           formerKeys.removeOthers();
         } catch (err) {
-          console.warn(`[goodvibes-daemon] The keys that are no longer used are removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('The keys that are no longer used are removed after the next start', err, dataDir);
         }
         try {
           new DecisionModel(sink, secrets).dropFormerKeys();
         } catch (err) {
-          console.warn(`[goodvibes-daemon] The former key of the decision model is removed after the next start: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('The former key of the decision model is removed after the next start', err, dataDir);
         }
         letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
           if (live.daemonStopped) return;
-          console.warn(`[goodvibes-daemon] What is left of removed accounts is cleared after the next start: ${err instanceof Error ? err.message : String(err)}`);
+          logProblem('What is left of removed accounts is cleared after the next start', err, dataDir);
         });
       });
     }
@@ -2119,7 +2139,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     // While the data folder is still taken.
     const goesBack = mayGoBack && (startupErr instanceof ModuleStartError || startupErr instanceof NoRoomForCopyError)
       ? await noteGoingBack?.(startupErr).catch((undoErr) => {
-          console.warn(`[goodvibes-daemon] The update cannot be undone: ${undoErr instanceof Error ? undoErr.message : String(undoErr)}`);
+          logProblem('The update cannot be undone', undoErr, dataDir);
           return undefined;
         })
       : undefined;
@@ -2131,7 +2151,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (hasFailed) bootRollbackRef.noteStartFailed();
         else if (isNoted) bootRollbackRef.dropStart();
       } catch (noteErr) {
-        console.warn(`[goodvibes-daemon] How this start ended could not be noted: ${noteErr instanceof Error ? noteErr.message : String(noteErr)}`);
+        logProblem('How this start ended could not be noted', noteErr, dataDir);
       }
     }
     await cleanupFailedStartup({
@@ -2155,14 +2175,13 @@ export { startWhenThereIsRoom } from './room-to-start.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isStartCheck,
+  notStartedAgain,
   ownCheckout,
   relaunchWhenUnwatched,
-  relaunchDaemonDetached,
   resolveDaemonRelaunchArgs,
   stripInheritedSupervisorEnv,
-  type RelaunchDaemonDetachedOptions,
-  type RelaunchDaemonDetachedResult,
 } from './relaunch.ts';
 export type { ServiceStart } from './service-start.ts';
+export { relaunchUntilItRuns } from './start-watched.ts';
 export { isDaemonSupervised, START_AGAIN } from './supervised.ts';
 export { startArgs } from './whole-checkout.ts';

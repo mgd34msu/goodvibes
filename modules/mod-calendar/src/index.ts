@@ -1,7 +1,10 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, firstChars, PageTrail, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
+import {
+  addressNotSaved, cantBeRead, defineModule, firstChars, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, userTimeZone,
+  type GoodVibesModule,
+} from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -160,6 +163,13 @@ function clockToMs(clockMs: number, timeZone: string): number {
     hour: clock.getUTCHours(), minute: clock.getUTCMinutes(), second: clock.getUTCSeconds(),
   }, timeZone);
 }
+
+/** A sign-in is never sent to another server than the one it was entered for. */
+const signInIsFor = (server: string, asked: string): string => `The sign-in for ${server} is not sent to ${asked}.`;
+
+const noAddressStored = ({ label }: CalendarAccountRecord): string => `The address of the calendar "${label}" is missing. Connect it again.`;
+
+const NO_CALDAV_SERVER = 'No CalDAV server is given. Connect the calendar, or enter its address as CALDAV_URL.';
 
 const WEEKDAYS = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
 
@@ -920,10 +930,16 @@ export class CalendarStore {
         changed: this.notice.changed,
         connected: (id) => {
           this.notice.changed();
-          void this.keeper.begin(id);
+          this.beginAnew(id);
         },
       },
     );
+  }
+
+  /** What was known of the calendars of an account does not count any more, now that it was connected or signed in again. */
+  private beginAnew(source: string): void {
+    for (const key of [...this.withUnread.keys()]) if (key === source || key.startsWith(`${source}\0`)) this.withUnread.delete(key);
+    void this.keeper.begin(source);
   }
 
   dispose(): void {
@@ -956,15 +972,16 @@ export class CalendarStore {
     if (!provider) return;
     this.withoutAccount = undefined;
     const accounts = provider === 'caldav' ? this.accounts.listAccounts().filter((acc) => acc.provider === provider) : [];
-    for (const id of [FROM_ENVIRONMENT[provider], ...accounts.map((acc) => acc.id)]) void this.keeper.begin(id);
+    for (const id of [FROM_ENVIRONMENT[provider], ...accounts.map((acc) => acc.id)]) this.beginAnew(id);
   }
 
   /** The kinds of calendars that are set up through secrets or environment values. An account of the same kind takes their place. */
   async calendarsWithoutAccount(): Promise<ReadonlyArray<keyof typeof FROM_ENVIRONMENT>> {
     const now = Date.now();
     if (!this.withoutAccount || hasPassed(this.withoutAccount.at, SYNC_EVERY_MS, now)) {
+      // One whose key can't be read is among them: syncing it gives the reason.
       const isSetUp = async (keys: readonly string[]): Promise<boolean> =>
-        (await Promise.all(keys.map((key) => this.lookupAsync(key).catch(() => undefined)))).every(Boolean);
+        (await Promise.all(keys.map((key) => this.lookupDetailedAsync(key).then(({ present }) => present, () => true)))).every(Boolean);
       const [google, caldav] = await Promise.all([isSetUp(['GOOGLE_CALENDAR_ACCESS_TOKEN']), isSetUp(['CALDAV_URL', 'CALDAV_PASSWORD'])]);
       this.withoutAccount = { at: now, providers: [...(google ? ['google-oauth' as const] : []), ...(caldav ? ['caldav' as const] : [])] };
     }
@@ -1084,14 +1101,14 @@ export class CalendarStore {
 
   private async resolveExplicitCredentialAsync(raw: string, label: string): Promise<string> {
     if (/[\r\n\0]/.test(raw)) {
-      throw new Error(`CalDAV ${label} contains invalid control characters`);
+      throw new Error(partHasLineBreak(label));
     }
     const trimmed = raw.trim();
     if (!trimmed) return raw;
     // Never dereference secret reference URIs (secret://, goodvibes://, op://, env:, file:, etc.)
     // supplied in one-shot RPC credential parameters alongside a caller-chosen endpoint.
     if (CalendarStore.EXTERNAL_SECRET_REF_RE.test(trimmed) || CalendarStore.UNRESOLVED_SECRET_REF_RE.test(trimmed)) {
-      throw new Error(`Refused CalDAV request: ${label} must not contain a secret reference URI`);
+      throw new Error(onlySaysWhere(label, false));
     }
     return raw;
   }
@@ -1119,7 +1136,8 @@ export class CalendarStore {
       const resolved = await this.resolveExternalRefAsync(rawSync, isUrlKey);
       return { present: true, value: resolved };
     }
-    return { present: false, value: undefined };
+    // What is saved only says where the value is kept, and it can't be read from there.
+    return { present: this.options?.secretStore?.has?.(key) ?? false, value: undefined };
   }
 
   private async lookupEnvDetailedAsync(
@@ -1132,18 +1150,15 @@ export class CalendarStore {
     return { present: true, value: resolved };
   }
 
-  private async lookupAsync(key: string): Promise<string | undefined> {
+  private async lookupDetailedAsync(key: string): Promise<{ readonly present: boolean; readonly value: string | undefined }> {
     const isUrlKey = CalendarStore.URL_CONFIG_KEYS.has(key);
     const vault = await this.lookupVaultDetailedAsync(key, isUrlKey);
-    if (vault.present) return vault.value;
+    if (vault.present) return vault;
     if (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
       const rawAsync = (await this.options.secretResolverAsync(key))?.trim();
-      if (rawAsync) {
-        return this.resolveExternalRefAsync(rawAsync, isUrlKey);
-      }
+      if (rawAsync) return { present: true, value: await this.resolveExternalRefAsync(rawAsync, isUrlKey) };
     }
-    const envRes = await this.lookupEnvDetailedAsync(key, isUrlKey);
-    return envRes.value;
+    return this.lookupEnvDetailedAsync(key, isUrlKey);
   }
 
   /** The owner's time zone: the one in their profile, else that of this computer. */
@@ -1481,22 +1496,22 @@ export class CalendarStore {
     const vaultPassword = await this.lookupVaultDetailedAsync('CALDAV_PASSWORD', false);
     if (vaultPassword.present) {
       if (!vaultPassword.value) {
-        throw new Error('Refused CalDAV request: vault CALDAV_PASSWORD contains an unresolved secret reference');
+        throw new Error(cantBeRead('CALDAV_PASSWORD'));
       }
       const vaultUrl = await this.lookupVaultDetailedAsync('CALDAV_URL', true);
       if (vaultUrl.present && !vaultUrl.value) {
-        throw new Error('Refused CalDAV request: vault CALDAV_URL contains an unresolved secret reference');
+        throw new Error(cantBeRead('CALDAV_URL'));
       }
       if (!vaultUrl.value) return null;
       const safeVaultUrl = assertSafeServiceBaseUrl(vaultUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
       if (new URL(safeVaultUrl).origin !== targetOrigin) return null;
       const vaultUser = await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false);
       if (vaultUser.present && !vaultUser.value) {
-        throw new Error('Refused CalDAV request: vault CALDAV_USERNAME contains an unresolved secret reference');
+        throw new Error(cantBeRead('CALDAV_USERNAME'));
       }
       const envUser = vaultUser.present ? { present: false, value: undefined } : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
       if (envUser.present && !envUser.value) {
-        throw new Error('Refused CalDAV request: CALDAV_USERNAME contains an unresolved secret reference');
+        throw new Error(cantBeRead('CALDAV_USERNAME'));
       }
       return {
         username: vaultUser.value ?? envUser.value ?? '',
@@ -1505,11 +1520,11 @@ export class CalendarStore {
     }
     const envPassword = await this.lookupEnvDetailedAsync('CALDAV_PASSWORD', false);
     if (envPassword.present && !envPassword.value) {
-      throw new Error('Refused CalDAV request: CALDAV_PASSWORD contains an unresolved secret reference');
+      throw new Error(cantBeRead('CALDAV_PASSWORD'));
     }
     const envUrl = await this.lookupEnvDetailedAsync('CALDAV_URL', true);
     if (envUrl.present && !envUrl.value) {
-      throw new Error('Refused CalDAV request: CALDAV_URL contains an unresolved secret reference');
+      throw new Error(cantBeRead('CALDAV_URL'));
     }
     if (envPassword.present) {
       if (!envUrl.value) return null;
@@ -1517,7 +1532,7 @@ export class CalendarStore {
       if (new URL(safeEnvUrl).origin !== targetOrigin) return null;
       const envUser = await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
       if (envUser.present && !envUser.value) {
-        throw new Error('Refused CalDAV request: CALDAV_USERNAME contains an unresolved secret reference');
+        throw new Error(cantBeRead('CALDAV_USERNAME'));
       }
       return {
         username: envUser.value ?? '',
@@ -1531,7 +1546,7 @@ export class CalendarStore {
       if (rawCombinedPass) {
         const resolvedPass = await this.resolveExternalRefAsync(rawCombinedPass, false);
         if (!resolvedPass) {
-          throw new Error('Refused CalDAV request: CALDAV_PASSWORD contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_PASSWORD'));
         }
         if (process.env['CALDAV_URL']?.trim()) {
           return null;
@@ -1540,14 +1555,14 @@ export class CalendarStore {
         if (!rawCombinedUrl) return null;
         const resolvedUrl = await this.resolveExternalRefAsync(rawCombinedUrl, true);
         if (!resolvedUrl) {
-          throw new Error('Refused CalDAV request: CALDAV_URL contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_URL'));
         }
         const safeCombinedUrl = assertSafeServiceBaseUrl(resolvedUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
         if (new URL(safeCombinedUrl).origin !== targetOrigin) return null;
         const rawCombinedUser = (await this.options.secretResolverAsync('CALDAV_USERNAME'))?.trim();
         const resolvedUser = rawCombinedUser ? await this.resolveExternalRefAsync(rawCombinedUser, false) : undefined;
         if (rawCombinedUser && !resolvedUser) {
-          throw new Error('Refused CalDAV request: CALDAV_USERNAME contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_USERNAME'));
         }
         return { username: resolvedUser ?? '', password: resolvedPass };
       }
@@ -1557,7 +1572,7 @@ export class CalendarStore {
     if (new URL(safeEnvUrl).origin !== targetOrigin) return null;
     const envUser = await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
     if (envUser.present && !envUser.value) {
-      throw new Error('Refused CalDAV request: CALDAV_USERNAME contains an unresolved secret reference');
+      throw new Error(cantBeRead('CALDAV_USERNAME'));
     }
     return {
       username: envUser.value ?? '',
@@ -1576,18 +1591,10 @@ export class CalendarStore {
     if (acc.provider !== 'caldav') {
       throw new Error(`Calendar account "${acc.id}" is not a CalDAV account (provider="${acc.provider}")`);
     }
-    if (!acc.caldavUrl?.trim()) {
-      throw new Error(
-        `CalDAV account "${acc.id}" is missing a configured caldavUrl; refusing to send credentials to an unpinned endpoint.`,
-      );
-    }
+    if (!acc.caldavUrl?.trim()) throw new Error(noAddressStored(acc));
     const safeBaseUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'CalDAV URL', { preserveTrailingSlash: true });
     const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
-    if (unresolvedFields.length > 0) {
-      throw new Error(
-        `Refused CalDAV request for account "${acc.id}": unresolved secret reference(s) for ${unresolvedFields.join(', ')}.`,
-      );
-    }
+    if (unresolvedFields.length > 0) throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields));
     const pinnedGlobal = creds ? null : await this.resolvePinnedGlobalCaldavCredsAsync(new URL(safeBaseUrl).origin);
     return {
       baseUrl: safeBaseUrl,
@@ -1989,8 +1996,10 @@ export class CalendarStore {
       calendarId: input.calendarId ?? FIRST_CALENDAR.caldav,
       address: isElsewhere ? baseUrl : '',
     };
-    return this.keeper.run(syncKey(calendar), async () =>
-      this.readCaldav(target, input, calendar, await caldavCalendarMark(target.config)));
+    return this.keeper.run(syncKey(calendar), async () => {
+      this.withUnread.delete(syncKey(calendar));
+      return this.readCaldav(target, input, calendar, await caldavCalendarMark(target.config));
+    });
   }
 
   /** Where the events are read, and with which sign-in. */
@@ -2022,29 +2031,21 @@ export class CalendarStore {
       if (acc.provider !== 'caldav') {
         throw new Error(`Calendar account "${input.accountId}" is not a CalDAV account (provider="${acc.provider}")`);
       }
-      if (!acc.caldavUrl?.trim()) {
-        throw new Error(
-          `CalDAV account "${input.accountId}" is missing a configured caldavUrl; refusing to send credentials to an unpinned endpoint.`,
-        );
-      }
+      if (!acc.caldavUrl?.trim()) throw new Error(noAddressStored(acc));
       const pinnedUrl = assertSafeServiceBaseUrl(acc.caldavUrl, 'CalDAV URL', { preserveTrailingSlash: true });
       const pinnedOrigin = new URL(pinnedUrl).origin;
       const rawUrl = input.url ?? pinnedUrl;
       safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
       const targetOrigin = new URL(safeUrl).origin;
       if (targetOrigin !== pinnedOrigin) {
-        throw new Error(
-          `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match account "${acc.id}" pinned CalDAV origin "${pinnedOrigin}".`,
-        );
+        throw new Error(signInIsFor(pinnedOrigin, targetOrigin));
       }
       const { credentials: creds, unresolvedFields } = await this.accounts.readCredentialsStrictAsync(acc.id);
       if (
         (explicitUser === undefined && unresolvedFields.includes('username'))
         || (explicitPass === undefined && unresolvedFields.includes('password'))
       ) {
-        throw new Error(
-          `Refused CalDAV sync for account "${acc.id}": unresolved secret reference(s) for ${unresolvedFields.join(', ')}.`,
-        );
+        throw new Error(partsNotRead(`the calendar "${acc.label}"`, unresolvedFields));
       }
       const pinnedGlobal = creds ? null : await this.resolvePinnedGlobalCaldavCredsAsync(targetOrigin);
       user = explicitUser ?? creds?.username ?? pinnedGlobal?.username ?? '';
@@ -2057,7 +2058,7 @@ export class CalendarStore {
       const hasExplicitCreds = explicitUser !== undefined && explicitPass !== undefined;
       if (hasExplicitCreds) {
         if (!input.url && vaultUrl.present && !vaultUrl.value) {
-          throw new Error('Refused CalDAV sync: vault CALDAV_URL contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_URL'));
         }
         let combinedUrl: string | undefined;
         if (!input.url && !vaultUrl.value && !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
@@ -2065,27 +2066,27 @@ export class CalendarStore {
           if (rawCombinedUrl) {
             combinedUrl = await this.resolveExternalRefAsync(rawCombinedUrl, true);
             if (!combinedUrl) {
-              throw new Error('Refused CalDAV sync: CALDAV_URL contains an unresolved secret reference');
+              throw new Error(cantBeRead('CALDAV_URL'));
             }
           }
         }
         const rawUrl = input.url ?? vaultUrl.value ?? combinedUrl ?? envUrl.value;
         if (!rawUrl) {
-          throw new Error('CalDAV URL is required (provide url, configure CALDAV_URL, or pass a registered caldav accountId)');
+          throw new Error(NO_CALDAV_SERVER);
         }
         safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
         user = explicitUser;
         pass = explicitPass;
       } else if (vaultPassword.present) {
         if (!vaultPassword.value) {
-          throw new Error('Refused CalDAV sync: vault CALDAV_PASSWORD contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_PASSWORD'));
         }
         if (vaultUrl.present && !vaultUrl.value) {
-          throw new Error('Refused CalDAV sync: vault CALDAV_URL contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_URL'));
         }
         if (!vaultUrl.value) {
           throw new Error(
-            'Refused CalDAV sync: vault CALDAV_PASSWORD requires a pinned vault CALDAV_URL (will not send vault password to process.env CALDAV_URL or unpinned URL).',
+            process.env['CALDAV_URL']?.trim() ? addressNotSaved('CALDAV_PASSWORD', 'CALDAV_URL') : notEntered('CALDAV_URL'),
           );
         }
         const rawUrl = input.url ?? vaultUrl.value;
@@ -2094,32 +2095,30 @@ export class CalendarStore {
         const safeVaultUrl = assertSafeServiceBaseUrl(vaultUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
         const pinnedVaultOrigin = new URL(safeVaultUrl).origin;
         if (targetOrigin !== pinnedVaultOrigin) {
-          throw new Error(
-            `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match configured CALDAV_URL origin "${pinnedVaultOrigin}".`,
-          );
+          throw new Error(signInIsFor(pinnedVaultOrigin, targetOrigin));
         }
         const vaultUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false);
         if (vaultUser.present && !vaultUser.value) {
-          throw new Error('Refused CalDAV sync: vault CALDAV_USERNAME contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_USERNAME'));
         }
         const envUser = (explicitUser !== undefined || vaultUser.present)
           ? { present: false, value: undefined }
           : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
         if (envUser.present && !envUser.value) {
-          throw new Error('Refused CalDAV sync: CALDAV_USERNAME contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_USERNAME'));
         }
         user = explicitUser ?? vaultUser.value ?? envUser.value ?? '';
         pass = explicitPass ?? vaultPassword.value;
       } else if (envPassword.present) {
         if (!envPassword.value) {
-          throw new Error('Refused CalDAV sync: CALDAV_PASSWORD contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_PASSWORD'));
         }
         if (envUrl.present && !envUrl.value) {
-          throw new Error('Refused CalDAV sync: CALDAV_URL contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_URL'));
         }
         if (!envUrl.value) {
           throw new Error(
-            'Refused CalDAV sync: env CALDAV_PASSWORD requires a pinned process.env CALDAV_URL (will not send env password to vault CALDAV_URL or unpinned URL).',
+            'The password for the CalDAV server is only set where GoodVibes was started, and no CALDAV_URL with it. Set both there, or save both in GoodVibes.',
           );
         }
         const rawUrl = input.url ?? envUrl.value;
@@ -2128,13 +2127,11 @@ export class CalendarStore {
         const safeEnvUrl = assertSafeServiceBaseUrl(envUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
         const pinnedEnvOrigin = new URL(safeEnvUrl).origin;
         if (targetOrigin !== pinnedEnvOrigin) {
-          throw new Error(
-            `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match configured CALDAV_URL origin "${pinnedEnvOrigin}".`,
-          );
+          throw new Error(signInIsFor(pinnedEnvOrigin, targetOrigin));
         }
         const envUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false);
         if (envUser.present && !envUser.value) {
-          throw new Error('Refused CalDAV sync: CALDAV_USERNAME contains an unresolved secret reference');
+          throw new Error(cantBeRead('CALDAV_USERNAME'));
         }
         user = explicitUser ?? envUser.value ?? '';
         pass = explicitPass ?? envPassword.value;
@@ -2147,32 +2144,22 @@ export class CalendarStore {
         if (rawCombinedPass) {
           const resolvedPass = await this.resolveExternalRefAsync(rawCombinedPass, false);
           if (!resolvedPass) {
-            throw new Error('Refused CalDAV sync: CALDAV_PASSWORD contains an unresolved secret reference');
+            throw new Error(cantBeRead('CALDAV_PASSWORD'));
           }
-          if (process.env['CALDAV_URL']?.trim()) {
-            throw new Error(
-              'Refused CalDAV sync: vault CALDAV_PASSWORD requires a pinned vault CALDAV_URL (will not send vault password to process.env CALDAV_URL or unpinned URL).',
-            );
-          }
+          if (process.env['CALDAV_URL']?.trim()) throw new Error(addressNotSaved('CALDAV_PASSWORD', 'CALDAV_URL'));
           const rawCombinedUrl = (await this.options!.secretResolverAsync!('CALDAV_URL'))?.trim();
           const resolvedCombinedUrl = rawCombinedUrl ? await this.resolveExternalRefAsync(rawCombinedUrl, true) : undefined;
           if (rawCombinedUrl && !resolvedCombinedUrl) {
-            throw new Error('Refused CalDAV sync: CALDAV_URL contains an unresolved secret reference');
+            throw new Error(cantBeRead('CALDAV_URL'));
           }
-          if (!resolvedCombinedUrl) {
-            throw new Error(
-              'Refused CalDAV sync: vault CALDAV_PASSWORD requires a pinned vault CALDAV_URL (will not send vault password to process.env CALDAV_URL or unpinned URL).',
-            );
-          }
+          if (!resolvedCombinedUrl) throw new Error(notEntered('CALDAV_URL'));
           const rawUrl = input.url ?? resolvedCombinedUrl;
           safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
           const targetOrigin = new URL(safeUrl).origin;
           const safeCombinedUrl = assertSafeServiceBaseUrl(resolvedCombinedUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
           const pinnedOrigin = new URL(safeCombinedUrl).origin;
           if (targetOrigin !== pinnedOrigin) {
-            throw new Error(
-              `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match configured CALDAV_URL origin "${pinnedOrigin}".`,
-            );
+            throw new Error(signInIsFor(pinnedOrigin, targetOrigin));
           }
           let resolvedUser: string | undefined;
           if (explicitUser === undefined) {
@@ -2180,7 +2167,7 @@ export class CalendarStore {
             if (rawCombinedUser) {
               resolvedUser = await this.resolveExternalRefAsync(rawCombinedUser, false);
               if (!resolvedUser) {
-                throw new Error('Refused CalDAV sync: CALDAV_USERNAME contains an unresolved secret reference');
+                throw new Error(cantBeRead('CALDAV_USERNAME'));
               }
             }
           }
@@ -2188,36 +2175,32 @@ export class CalendarStore {
           pass = explicitPass ?? resolvedPass;
         } else {
           if (vaultUrl.present && !vaultUrl.value) {
-            throw new Error('Refused CalDAV sync: vault CALDAV_URL contains an unresolved secret reference');
+            throw new Error(cantBeRead('CALDAV_URL'));
           }
           if (!vaultUrl.present && envUrl.present && !envUrl.value) {
-            throw new Error('Refused CalDAV sync: CALDAV_URL contains an unresolved secret reference');
+            throw new Error(cantBeRead('CALDAV_URL'));
           }
           const useVaultTier = Boolean(vaultUrl.value);
           const configuredGlobalUrl = useVaultTier ? vaultUrl.value : envUrl.value;
           const rawUrl = input.url ?? configuredGlobalUrl;
           if (!rawUrl) {
-            throw new Error('CalDAV URL is required (provide url, configure CALDAV_URL, or pass a registered caldav accountId)');
+            throw new Error(NO_CALDAV_SERVER);
           }
           safeUrl = await validateCaldavUrl(rawUrl, 'CalDAV URL');
           const targetOrigin = new URL(safeUrl).origin;
           if (!configuredGlobalUrl) {
-            throw new Error(
-              'Refused CalDAV sync without explicit credentials or CALDAV_URL origin pin: configure CALDAV_URL before sending vault CALDAV_USERNAME/CALDAV_PASSWORD.',
-            );
+            throw new Error(notEntered('CALDAV_URL'));
           }
           const safeGlobalUrl = assertSafeServiceBaseUrl(configuredGlobalUrl, 'CALDAV_URL', { preserveTrailingSlash: true });
           const pinnedGlobalOrigin = new URL(safeGlobalUrl).origin;
           if (targetOrigin !== pinnedGlobalOrigin) {
-            throw new Error(
-              `Refused CalDAV sync: target URL origin "${targetOrigin}" does not match configured CALDAV_URL origin "${pinnedGlobalOrigin}".`,
-            );
+            throw new Error(signInIsFor(pinnedGlobalOrigin, targetOrigin));
           }
           const tierUser = explicitUser !== undefined
             ? { present: false, value: undefined }
             : (useVaultTier ? await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false) : await this.lookupEnvDetailedAsync('CALDAV_USERNAME', false));
           if (tierUser.present && !tierUser.value) {
-            throw new Error('Refused CalDAV sync: CALDAV_USERNAME contains an unresolved secret reference');
+            throw new Error(cantBeRead('CALDAV_USERNAME'));
           }
           user = explicitUser ?? tierUser.value ?? '';
           pass = explicitPass ?? '';
@@ -2433,8 +2416,8 @@ export class CalendarStore {
 
   /** Asks Google with the token set up without an account. Nothing is known to renew it with. */
   private async withConfiguredToken(): Promise<SignedRequest> {
-    const token = await this.lookupAsync('GOOGLE_CALENDAR_ACCESS_TOKEN');
-    if (!token) throw new Error('GOOGLE_CALENDAR_ACCESS_TOKEN is not configured');
+    const { present, value: token } = await this.lookupDetailedAsync('GOOGLE_CALENDAR_ACCESS_TOKEN');
+    if (!token) throw new Error((present ? cantBeRead : notEntered)('GOOGLE_CALENDAR_ACCESS_TOKEN'));
     return async (url, init) => {
       const resp = await this.accounts.askUntilSilent('Google', url, { ...init, headers: { ...init.headers, authorization: `Bearer ${token}` } });
       if (resp.status !== 401) return resp;
@@ -3384,7 +3367,7 @@ export function createCalendarModule(
         method: 'calendar.subscriptions.add',
         riskClass: 'admin',
         description: 'Subscribe to an external ICS feed (URL secret stored encrypted; only masked URL stored in SQLite)',
-        inputSchema: z.object({ label: z.string().min(1), url: z.string().url(), calendarId: z.string().optional() }),
+        inputSchema: z.object({ label: z.string().min(1), url: z.string().min(1), calendarId: z.string().optional() }),
         handler: async (p) => {
           assertOwnerSession('calendar.subscriptions.add');
           return requireStore().accounts.addSubscription(p);

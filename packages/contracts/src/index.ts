@@ -63,6 +63,7 @@ export * from './core-records.ts';
 export * from './tool-output.ts';
 export * from './paged-list.ts';
 export * from './panel-table.ts';
+export * from './plugin-states.ts';
 export * from './pasted-secret.ts';
 export * from './rpc-parts.ts';
 export * from './files-along.ts';
@@ -82,6 +83,7 @@ export * from './file-text.ts';
 export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
 export {
+  assertAddresses,
   KEYS_FOR_SERVERS,
   noteAfter,
   placesOfOlderKeys,

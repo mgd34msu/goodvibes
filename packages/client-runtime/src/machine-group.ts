@@ -1,4 +1,5 @@
 /** The user's machines as a group: what both apps read of it, do in it and say about it. */
+import { StoppedWaitingError } from './not-reached.ts';
 import type { ProgramRpcCall } from './program-models.ts';
 import { isUnknownMethod } from './rpc-error.ts';
 
@@ -28,7 +29,12 @@ export interface MachineGroup {
     /** Why they can't although it is on. */
     readonly problem?: string | undefined;
   };
+  /** Its GoodVibes, up to 4.4.0, knows neither requests nor answers, and doesn't tell when something about the group changes. */
+  readonly isOlder: boolean;
 }
+
+/** Where a machine listens for the others when nothing else is set. */
+const PORT = 4890;
 
 interface ClusterStatus {
   readonly group: {
@@ -40,12 +46,19 @@ interface ClusterStatus {
     readonly members: ReadonlyArray<{ readonly nodeId: string; readonly label: string; readonly revoked: boolean }>;
   };
   readonly mesh: {
-    readonly reachable: MachineGroup['reachable'];
     readonly connectedPeers: readonly string[];
-    readonly waitingPeers: readonly string[];
-    readonly disconnectedPeers: readonly string[];
+    // An older service has none of these but the first of them, and says where it listens instead.
+    readonly waitingPeers?: readonly string[] | undefined;
+    readonly disconnectedPeers?: readonly string[] | undefined;
+    readonly reachable?: MachineGroup['reachable'] | undefined;
+    readonly listening?: { readonly host: string; readonly port: number } | null | undefined;
   };
 }
+
+/** What an older service listens at, as a newer one says it. */
+const reachableAt = ({ listening }: ClusterStatus['mesh']): MachineGroup['reachable'] => (
+  { isOn: Boolean(listening && !/^(localhost|127\.|\[?::1)/.test(listening.host)), port: listening?.port ?? PORT }
+);
 
 export async function readMachineGroup(call: ProgramRpcCall): Promise<MachineGroup> {
   const { group, mesh } = await call('cluster.status', {}) as ClusterStatus;
@@ -65,7 +78,8 @@ export async function readMachineGroup(call: ProgramRpcCall): Promise<MachineGro
       isTried: tried.has(nodeId),
       isDisconnected: disconnected.has(nodeId),
     })),
-    reachable: mesh.reachable,
+    reachable: mesh.reachable ?? reachableAt(mesh),
+    isOlder: mesh.reachable === undefined,
   };
 }
 
@@ -74,6 +88,8 @@ export interface WorkingMachine {
   readonly id: string;
   readonly label: string;
   readonly draining: boolean;
+  /** How busy it is, in percent. */
+  readonly loadScore: number;
 }
 
 export interface Machines {
@@ -141,6 +157,15 @@ export const aboutNoGroup = ({ machine, removedFrom }: MachineGroup): string => 
   ? `This machine, "${machine}", is in no group yet.`
   : `This machine was removed from the group "${removedFrom}".`;
 
+/** Said in place of letting a machine in and joining a group, on a machine whose GoodVibes can't do that yet. */
+export const aboutOlder = ({ machine }: MachineGroup): string =>
+  `GoodVibes on this machine, "${machine}", has to be updated before it can let a machine in or join a group.`;
+
+export const aboutOlderNewMachine = (name: string): string => `GoodVibes on "${name}" has to be updated before you can let it in.`;
+
+export const aboutOlderMember = (name: string, group: string): string =>
+  `"${name}" is in the group "${group}". GoodVibes there has to be updated before this machine can join through it.`;
+
 export const aboutAnswer = (newMachine: string): string => `Copy it, and paste it on "${newMachine}", with the join key.`;
 
 export const aboutRemovingMachine = (name: string): string =>
@@ -153,17 +178,15 @@ export function machineLine({ isThis, isConnected, isTried, isDisconnected }: Gr
   return isTried ? 'not connected; GoodVibes keeps trying' : 'not connected';
 }
 
-/** Said about the machines that have no link with this one, when nothing is known about where they are. */
+/** Said about the machines that have no link with this one. An address of theirs is known also when they aren't reachable. */
 export function unreachableLine({ machines, reachable }: MachineGroup): string | undefined {
-  const away = machines.filter((machine) => !machine.isThis && !machine.isConnected && !machine.isTried && !machine.isDisconnected);
-  if (away.length === 0) return undefined;
+  const away = machines.filter((machine) => !machine.isThis && !machine.isConnected && !machine.isDisconnected);
+  if (away.length === 0 || (reachable.isOn && reachable.problem)) return undefined;
   const names = away.map(({ name }) => `"${name}"`).join(', ');
-  if (!reachable.isOn) return `This machine and ${names} can't reach each other. Make this one reachable, or the other one there.`;
-  if (reachable.problem) return undefined;
-  return `This machine can be reached, but nothing has come from ${names} yet. Either it is off, or it can't reach this one.`;
+  return reachable.isOn
+    ? `Nothing comes from ${names}. Either it is off, or it can't reach this machine.`
+    : `Nothing comes from ${names}. Either it is off, or neither of the two is reachable for the other: make this machine reachable, or the other one there.`;
 }
-
-const PORT = 4890;
 
 /** What the person typed for a machine, as a whole address: `ws://` and the port are filled in where they are missing. */
 export function machineAddress(typed: string): string {
@@ -218,14 +241,40 @@ async function joinInOneGo(newMachine: ProgramRpcCall, member: ProgramRpcCall, j
   await joinWithAnswer(newMachine, text, joinKey);
 }
 
-export async function joinGroupOf(call: ProgramRpcCall, member: ProgramRpcCall, group: string, joinKey: string): Promise<string> {
-  await joinInOneGo(call, member, joinKey);
+/** Another machine the app is connected with. */
+export interface KnownMachine {
+  readonly name: string;
+  readonly call: ProgramRpcCall;
+}
+
+/** Asks another machine. What goes wrong there says which machine that was. */
+const askThere = ({ name, call }: KnownMachine): ProgramRpcCall => async (method, params, options) => {
+  try {
+    return await call(method, params, options);
+  } catch (err) {
+    if (err instanceof StoppedWaitingError) throw err;
+    throw new Error(`"${name}": ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+  }
+};
+
+export async function joinGroupOf(call: ProgramRpcCall, member: KnownMachine, group: string, joinKey: string): Promise<string> {
+  await joinInOneGo(call, askThere(member), joinKey);
   return `This machine is in the group "${group}" now.`;
 }
 
-export async function letMachineIn(call: ProgramRpcCall, newMachine: { readonly name: string; readonly call: ProgramRpcCall; readonly isSwitchedOff: boolean }, joinKey: string): Promise<string> {
-  if (newMachine.isSwitchedOff) await newMachine.call('modules.setEnabled', { moduleId: MACHINE_GROUP_MODULE, enabled: true });
-  await joinInOneGo(newMachine.call, call, joinKey);
+export async function letMachineIn(call: ProgramRpcCall, newMachine: KnownMachine & { readonly isSwitchedOff: boolean }, joinKey: string): Promise<string> {
+  const there = askThere(newMachine);
+  const switchGroups = async (enabled: boolean): Promise<void> => {
+    if (newMachine.isSwitchedOff) await there('modules.setEnabled', { moduleId: MACHINE_GROUP_MODULE, enabled });
+  };
+  await switchGroups(true);
+  try {
+    await joinInOneGo(there, call, joinKey);
+  } catch (err) {
+    if (!(err instanceof Error && isUnknownMethod(err.cause))) throw err;
+    await switchGroups(false);
+    throw new Error(aboutOlderNewMachine(newMachine.name));
+  }
   return `"${newMachine.name}" is in the group now.`;
 }
 
@@ -238,12 +287,12 @@ export async function connectMachine(call: ProgramRpcCall, { id, name }: GroupMa
 
 export async function disconnectMachine(call: ProgramRpcCall, { id, name }: GroupMachine): Promise<string> {
   await call('cluster.mesh.disconnectPeer', { peerId: id });
-  return `"${name}" is disconnected, until you connect it again.`;
+  return `"${name}" is disconnected.`;
 }
 
 export async function changeTakesWork(call: ProgramRpcCall, { id, draining }: WorkingMachine, name: string): Promise<string> {
   await call('cluster.setDraining', { id, draining: !draining });
-  return draining ? `"${name}" takes work again.` : `"${name}" gets no new work.`;
+  return draining ? `"${name}" takes work again.` : `"${name}" takes no new work.`;
 }
 
 export async function removeMachine(call: ProgramRpcCall, { id, name }: GroupMachine): Promise<string> {

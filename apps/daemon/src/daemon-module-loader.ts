@@ -1065,6 +1065,7 @@ export function populateOptInCatalog(deps: {
     onMailsChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
     },
+    onMailFilesReady: (openings) => { live.mailFiles = openings; },
     onCalendarChanged: () => {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'calendar.updated' }, { adminOnly: true });
     },

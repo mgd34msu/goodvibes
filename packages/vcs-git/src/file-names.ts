@@ -1,13 +1,10 @@
-import { copyFileSync, lstatSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { closeSync, constants, fstatSync, futimesSync, lstatSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
 import { copyFile, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
-import { removeTreeSync } from '@goodvibes/sandbox';
-import {
-  createTempCheckpointIndexDir,
-  execHardenedGit,
-  type GitExecOptions,
-  type VcsContainmentOptions,
-} from './index.ts';
+import { carryOver, makeWorkFolder, openFolder, openInPlace, removeTreeSync } from '@goodvibes/sandbox';
+import { execHardenedGit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
+import { fileStamp } from './index-file.ts';
 
 /** Git takes any bytes as a name. One that is not UTF-8 has lost some of them by the time it is a string. */
 export function isDamagedName(name: string): boolean {
@@ -21,6 +18,9 @@ export const nameText = (name: string): string => (IS_ASCII.test(name) ? name : 
 
 /** The other way round: a text with each of its bytes as one character. */
 export const textName = (text: string): string => (IS_ASCII.test(text) ? text : Buffer.from(text, 'utf8').toString('latin1'));
+
+/** Such a name for the system. */
+export const entryName = (name: string): string | Buffer => (IS_ASCII.test(name) ? name : Buffer.from(name, 'latin1'));
 
 /** Where a file with such a name is. */
 export const placeOf = (folder: string | Buffer, name: string): string | Buffer =>
@@ -170,7 +170,6 @@ const NAME_ARGUMENT_BYTES = 256 * 1024;
 
 /** Runs a Git command on files of these names, whatever they are. `where` belongs at the end of its arguments. */
 export async function onNames<T>(
-  cwd: string,
   names: readonly Buffer[],
   c: VcsContainmentOptions,
   run: (where: readonly string[], opts: GitExecOptions) => Promise<T>,
@@ -178,7 +177,7 @@ export async function onNames<T>(
   const texts = names.map((name) => name.toString('utf8'));
   const isShort = names.reduce((bytes, name) => bytes + name.length, 0) <= NAME_ARGUMENT_BYTES;
   if (isShort && texts.every((text, i) => Buffer.from(text, 'utf8').equals(names[i]!))) return run(['--', ...texts], c);
-  const dir = createTempCheckpointIndexDir(cwd);
+  const dir = makeWorkFolder();
   try {
     const list = join(dir, 'names');
     writeFileSync(list, joinNames(names));
@@ -198,21 +197,72 @@ export function joinNames(names: readonly Buffer[]): Buffer {
  * late as the index itself, and with a later time it would take a file changed right after `git add` for an unchanged one.
  */
 export async function copyIndex(from: string, to: string): Promise<void> {
-  const index = look(from);
-  if (!index) return;
-  await copyFile(from, to);
-  const time = Math.floor(index.mtimeMs / 1000);
-  await utimes(to, time, time);
+  await copyWithTime(from, to);
 }
 
-/** Moves a file or link, also to another disk. */
-export function moveFile(from: string | Buffer, to: string | Buffer): void {
+/** Which file it was, or undefined when there is none. A link there is an error: whatever it leads to is no index. */
+async function copyWithTime(from: string, to: string): Promise<BigIntStats | undefined> {
+  if (!look(from)) return undefined;
+  const fd = openInPlace(from);
   try {
-    renameSync(from, to);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
-    if (lstatSync(from).isSymbolicLink()) symlinkSync(readlinkSync(from, 'buffer'), to);
-    else copyFileSync(from, to);
-    rmSync(from);
+    const index = fstatSync(fd, { bigint: true });
+    if (!index.isFile()) throw new Error(`"${from}" is no file`);
+    // Under its number it is the file that was opened, whatever is at its path by now.
+    await copyFile(process.platform === 'linux' ? `/proc/self/fd/${fd}` : from, to, constants.COPYFILE_FICLONE);
+    const time = Math.floor(Number(index.mtimeMs) / 1000);
+    await utimes(to, time, time);
+    return index;
+  } finally {
+    closeSync(fd);
   }
+}
+
+/** A copy of the user's index for a Git run that can't write to the Git folder. */
+export interface TakenIndex {
+  readonly path: string;
+  /** Puts what Git has made of the copy in the place of the index, as Git does it itself, unless the index is another one by now. */
+  readonly putBack: () => Promise<void>;
+}
+
+/** Undefined when there is no index. `folder` is for this copy alone, and out of reach for commands. */
+export async function takeIndex(gitDir: string, folder: string): Promise<TakenIndex | undefined> {
+  const path = join(folder, 'index');
+  const taken = await copyWithTime(join(gitDir, 'index'), path);
+  const copy = look(path);
+  if (!taken || !copy) return undefined;
+  const putBack = async (): Promise<void> => {
+    const made = look(path);
+    const isStillThat = (): boolean => fileStamp(lstatSync(join(gitDir, 'index'), { bigint: true })) === fileStamp(taken);
+    if (!made || (made.ino === copy.ino && made.ctimeMs === copy.ctimeMs) || !isStillThat()) return;
+    const git = openFolder(gitDir);
+    // `clearLeftovers` knows it.
+    const name = `gv-index-${randomUUID()}`;
+    const lock = 'index.lock';
+    let left: string[] = [name];
+    try {
+      await git.copyIn(path, name);
+      const old = git.open('index', constants.O_RDONLY);
+      try {
+        const fd = git.open(name, constants.O_RDWR);
+        try {
+          carryOver(old, fd);
+          const time = Math.floor(made.mtimeMs) / 1000;
+          futimesSync(fd, time, time);
+        } finally {
+          closeSync(fd);
+        }
+      } finally {
+        closeSync(old);
+      }
+      // This is how Git locks it. When somebody else has the lock, the index is about to be another one.
+      closeSync(git.open(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL));
+      left = [lock, name];
+      if (isStillThat()) git.rename(name, 'index');
+    } finally {
+      for (const one of left) if (git.has(one)) git.remove(one);
+      git.close();
+    }
+  };
+  // It only saves Git some work the next time.
+  return { path, putBack: () => putBack().catch(() => {}) };
 }

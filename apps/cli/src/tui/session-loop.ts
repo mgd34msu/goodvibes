@@ -8,6 +8,7 @@ import {
   isUnknownMethod,
   loadConnections,
   loadDecisionModel,
+  whyNotDone,
   whyNotLoaded,
 } from '@goodvibes/client-runtime';
 import {
@@ -55,7 +56,9 @@ import {
 import {
   formatPluginPromptLines,
   formatQuestionLines,
+  isBesidePluginPrompt,
   parsePluginPromptAnswer,
+  pluginPromptAgain,
   takeQuestionLine,
 } from '../plugin-ui-events.ts';
 import {
@@ -80,7 +83,9 @@ import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
-import { foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft } from './composer.ts';
+import {
+  draftOfSent, foldDraft, openExternalEditor, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, type ComposerDraft,
+} from './composer.ts';
 import { buildTuiShortcutsHelpLines, type TerminalEvent } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { followHooks } from './hook-screen.ts';
@@ -160,6 +165,7 @@ import {
   keepSessionView,
   noteEntered,
   noteUnsent,
+  noteUnsentNow,
   restoreSessionView,
   setReplyDetails,
   showEndedCommand,
@@ -206,6 +212,7 @@ import { loadContextUse } from './context-use.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { openHomeScreen } from './home-screen.ts';
+import { openMachineScreen } from './machine-screen.ts';
 import { openMailScreen, refreshMails } from './mail-screen.ts';
 import { forgetAway, tellPages } from './pages.ts';
 import { loadWantedOutputs } from './tool-outputs.ts';
@@ -472,7 +479,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const changed = choice.modelId ? `"${choice.modelId}" answers from now on` : `${programTitle(program)} takes the model it chooses itself`;
       setTransientStatus(notice ? `${changed}. ${notice}` : changed);
     } catch (err) {
-      setTransientStatus(`The model stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(whyNotDone('The model stays as it was', err));
     }
   };
 
@@ -494,7 +501,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       await setSessionEffort(tui.client, session, picked.id);
       setTransientStatus(`Reasoning effort: ${picked.id}`);
     } catch (err) {
-      setTransientStatus(`The reasoning effort stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(whyNotDone('The reasoning effort stays as it was', err));
     }
   };
 
@@ -519,7 +526,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       await tui.client.call('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: picked.id });
       setTransientStatus(`Language you speak: ${picked.id ? speechLanguageName(picked.id) : AUTOMATIC_LANGUAGE}`);
     } catch (err) {
-      setTransientStatus(`The language stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(whyNotDone('The language stays as it was', err));
     }
   };
 
@@ -1056,7 +1063,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ) {
           return;
         }
-        wm.statusNotice = failedNotice(isUnknownMethod(err) ? OLDER_SERVICE : `The sign-in did not begin: ${err instanceof Error ? err.message : String(err)}`);
+        wm.statusNotice = isUnknownMethod(err) ? failedNotice(OLDER_SERVICE) : failure(err, 'The sign-in did not begin');
         renderNow();
       });
   };
@@ -1093,7 +1100,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const reader = () => {
     const notRead = new Map<string, string>();
     const ask = <T>(row: string, asked: Promise<T>): Promise<T | undefined> => asked.catch((err: unknown) => {
-      notRead.set(row, `This could not be loaded: ${whyNotLoaded(err).replace(/[.\s]+$/, '')}.`);
+      notRead.set(row, `${whyNotDone('This could not be loaded', whyNotLoaded(err)).replace(/[.\s]+$/, '')}.`);
       return undefined;
     });
     return {
@@ -1278,6 +1285,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'dates') { openDatesScreen(tui, actions); return; }
     if (kind === 'home') { openHomeScreen(tui, actions); return; }
     if (kind === 'ssh') { openSshScreen(tui, actions); return; }
+    if (kind === 'cluster') { openMachineScreen(tui, actions); return; }
     if (kind === 'purchases') { openPurchases(tui, actions); return; }
     if (kind === 'usage') { openUsageScreen(tui, actions, usagePeriodOf(opts?.initialQuery ?? '')); return; }
 
@@ -2424,6 +2432,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       out: (s) => write(s, false),
       errOut: (s) => write(s, true),
       messageHooks: { onFailed: (err) => messageHooksFor(line).onFailed(err) },
+      holdMessage: (message) => {
+        const draft = draftOfSent(message);
+        // What is entered behind this line goes out after the message.
+        const waiting = tui.entered.findIndex(({ isQueued }) => !isQueued);
+        followMessage(line, draft, waiting < 0 ? tui.entered.length : waiting);
+        return { hooks: messageHooksFor(line, draft), letGo: () => endLine(line) };
+      },
       commandView: commandViewFor(line, hasBegun),
       getSessionId: () => line.sessionId,
       setSessionId: (id) => {
@@ -2494,7 +2509,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       'settings', 'autonomy', 'model', 'models', 'providers', 'driver', 'drivers', 'mode', 'effort',
       'permissions', 'rules', 'exposure',
       'diff', 'changes', 'context', 'bookmarks', 'mcp', 'sessions', 'theme', 'themes',
-      'modules', 'setup', 'onboarding', 'usage', 'help', 'menu', 'palette',
+      'modules', 'setup', 'onboarding', 'usage', 'cluster', 'help', 'menu', 'palette',
     ]);
     const items: PickerItem[] = [
       { id: '__modal:settings', label: 'Settings (/settings)', category: 'Screen', detail: 'Autonomy, models, looks, memory, measurements and all the rest' },
@@ -2522,9 +2537,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:import', label: 'Import Conversations', category: 'Screen', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
       { id: '__modal:theme', label: 'Themes (/theme)', category: 'Screen', detail: 'The colors of this app, seen while you choose' },
       { id: '__modal:modules', label: 'Modules (/modules)', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
-      { id: '__modal:plugins', label: 'Plugins (/plugins)', category: 'Screen', detail: 'Add, trust, load again and remove plugins' },
+      { id: '__modal:plugins', label: 'Plugins (/plugins)', category: 'Screen', detail: 'See your plugins, stop and load them, and set their trust' },
       { id: '__modal:panels', label: 'Pages of Plugins (/panels)', category: 'Screen', detail: 'What your plugins show, with the actions they offer' },
       { id: '__modal:hosts', label: 'Hosts (/hosts)', category: 'Screen', detail: 'The computers GoodVibes runs on: go to another one, add or remove one' },
+      { id: '__modal:cluster', label: 'Your Machines (/cluster)', category: 'Screen', detail: 'A group of your machines that work together: let one in, connect it, take it out' },
       { id: '__modal:fleet', label: 'Fleet', category: 'Screen', detail: 'The agents at work, and what waits for you' },
       { id: '__modal:setup', label: 'Setup (/setup)', category: 'Screen', detail: 'Go through what matters at first: model, sign-in, channels, autonomy and more' },
       { id: '__modal:shortcuts', label: 'Keys (/help)', category: 'Help', detail: 'Every key and what it does' },
@@ -2555,6 +2571,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:plugins') { await openWorkspaceModal('plugins'); return; }
     if (picked.id === '__modal:panels') { await openWorkspaceModal('panels'); return; }
     if (picked.id === '__modal:hosts') { await openWorkspaceModal('hosts'); return; }
+    if (picked.id === '__modal:cluster') { await openWorkspaceModal('cluster'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
     if (picked.id === '__modal:calendar') { await openWorkspaceModal('calendar'); return; }
@@ -2636,7 +2653,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           setTransientStatus(`Permission mode: ${appliedMode}${clampedNote}`);
         } catch (err) {
           if (!tui.closed && tui.hostGen === hostGen && autonomyApplySeq === modeSeq) {
-            setTransientStatus(`The permission mode stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+            setTransientStatus(whyNotDone('The permission mode stays as it was', err));
           }
         }
       }
@@ -2765,7 +2782,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     return {
       onQueued: () => noteEntered(tui, line, { isQueued: true }),
       isTakenBack: () => takenBack.has(line),
-      onBegun: (unanswered) => noteEntered(tui, line, { unanswered }),
+      onBegun: (unanswered) => {
+        noteEntered(tui, line, { unanswered });
+        return tui.files.soFar();
+      },
       onSent: () => noteEntered(tui, line, undefined),
       onFiles: (files) => {
         tui.sentFiles = files && { sessionId: line.sessionId, files };
@@ -2798,8 +2818,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   /** Keeps a message from when it is entered until it is in its conversation. */
-  const followMessage = (line: EnteredLine, draft: ComposerDraft): void => {
-    tui.entered = [...tui.entered, { line, sessionId: line.sessionId, draft }];
+  const followMessage = (line: EnteredLine, draft: ComposerDraft, at = tui.entered.length): void => {
+    tui.entered = tui.entered.toSpliced(at, 0, { line, sessionId: line.sessionId, draft });
     noteUnsent(tui);
   };
   /** The line has ended, and what was no message after all is done with it. */
@@ -2834,7 +2854,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          setTransientStatus(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`);
+          setTransientStatus(stripAllAnsi(whyNotDone("Your answer didn't arrive", err)));
         })
         .finally(() => {
           if (tui.hostGen !== hostGen) return;
@@ -2847,11 +2867,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const submitPromptText = (rawText: string, images: readonly AttachmentRecord[] = [], draft?: ComposerDraft): void => {
-    const trimmed = rawText.trim();
-    if (tui.pendingPluginPrompts.length > 0) {
-      const activePrompt = tui.pendingPluginPrompts[0]!;
+    const activePrompt = tui.pendingPluginPrompts[0];
+    if (activePrompt && isBesidePluginPrompt(activePrompt, rawText)) {
+      submitToChat(rawText, images, draft);
+      if (tui.pendingPluginPrompts[0] !== activePrompt) return;
+      appendTextToTranscript(tui, pluginPromptAgain(activePrompt));
+      renderNow();
+      return;
+    }
+    if (activePrompt) {
       const parsedAnswer = parsePluginPromptAnswer(activePrompt, rawText);
       if (parsedAnswer.invalidReason) {
+        // The line stays where it was written, to be corrected.
+        tui.composer.setEarlier(rawText);
         setTransientStatus(parsedAnswer.invalidReason);
         renderNow();
         return;
@@ -2882,7 +2910,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
           showNote(
             tui,
-            `Your answer to the plugin ${activePrompt.pluginId} didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`,
+            stripAllAnsi(whyNotDone(`Your answer to the plugin ${activePrompt.pluginId} didn't arrive`, err)),
             true,
           );
           if (tui.pendingPluginPrompts.length > 0) {
@@ -2893,7 +2921,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
-    if (answerOpenQuestion(rawText)) return;
+    if (!answerOpenQuestion(rawText)) submitToChat(rawText, images, draft);
+  };
+
+  const submitToChat = (rawText: string, images: readonly AttachmentRecord[], draft: ComposerDraft | undefined): void => {
+    const trimmed = rawText.trim();
     if (!trimmed) {
       renderNow();
       return;
@@ -2906,8 +2938,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .add(line, () => deps.executeLine(targetLine, hooksFor(line)), () => (trimmed === ':wq' ? 'after-commands' : 'at-once'))
         .catch((err) => {
           if (trimmed === ':wq') {
-            const reason = `Not committed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`;
-            showNote(tui, reason, true, undefined, line.sessionId);
+            showNote(tui, stripAllAnsi(whyNotDone('Not committed', err)), true, undefined, line.sessionId);
             renderNow();
           } else {
             screenHooks.exitTui();
@@ -2947,7 +2978,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const expanded = tui.composer.getExpandedText();
     const images = tui.composer.getImages();
     if (images.length > 0 && (isAnswering(tui) || /^\s*[/!]/.test(expanded))) {
-      setTransientStatus('A picture goes with a message, not with a command or an answer. Remove it, or send it as a message');
+      setTransientStatus('Pictures and files go with a message, not with a command or an answer. Remove them, or send them as a message');
       renderNow();
       return;
     }
@@ -2975,7 +3006,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       copying = undefined;
       if (outcome) setTransientStatus(formatCopyReceipt(outcome, text.length));
       else if (saysSo) setTransientStatus('There is no text in what you selected');
-    })().catch((err: unknown) => setTransientStatus(`Could not copy: ${err instanceof Error ? err.message : String(err)}`));
+    })().catch((err: unknown) => setTransientStatus(whyNotDone('Could not copy', err)));
   };
 
   /** Said once the chat is there, also when it was asked for once more meanwhile. */
@@ -3260,8 +3291,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
   const onSigterm = (): void => { tui.finishLoop?.(); };
   const onSighup = (): void => { restoreTtySync(); tui.finishLoop?.(); };
+  const writeDownNow = (): void => {
+    noteUnsentNow(tui);
+    typedHistory.finish();
+  };
   const onSigtstp = (): void => {
     restoreTtySync();
+    // Stopped in the middle of its turn, it would hold up the other windows.
+    writeDownNow();
     try { process.kill(process.pid, 'SIGSTOP'); } catch { /* ignore */ }
   };
   const onSigcont = (): void => {
@@ -3275,8 +3312,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const onProcessExit = (): void => {
     restoreTtySync();
     try {
-      noteUnsent(tui);
-      tui.live.end();
+      writeDownNow();
     } catch { /* what was written down before is there */ }
   };
 
@@ -3464,7 +3500,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     process.off('exit', onProcessExit);
     tui.compositor.leave();
     const kept = keepAllUnsent(tui);
-    typedHistory.save();
+    typedHistory.finish();
     tui.lines.close();
     for (const { stop } of tui.typedCommands.values()) stop();
     await tui.lines.settled();

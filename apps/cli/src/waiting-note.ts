@@ -1,13 +1,11 @@
-import { StoppedCallError, waitingWork, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { StoppedCallError, waitingWork, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 
 type WaitingClient = Pick<GoodVibesClient, 'getState' | 'subscribeState' | 'stopCall'>;
 
 /** What is written when a command didn't get to its end. One that the person stopped has not failed. */
-export function failureText(err: unknown): string {
-  const text = stripAllAnsi(err instanceof Error ? err.message : String(err));
-  return err instanceof StoppedCallError ? text : `Error: ${text}`;
-}
+export const failureText = (err: unknown): string =>
+  stripAllAnsi(err instanceof StoppedCallError ? err.message : whyNotDone('Error', err));
 
 /** Ends all calls that take long. False when there is none. */
 export function stopWaiting(client: WaitingClient): boolean {

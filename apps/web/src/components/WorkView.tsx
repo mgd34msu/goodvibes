@@ -10,6 +10,7 @@ import { firstChars, type ApprovalAnswer, type ApprovalScope, type DriverId } fr
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
 import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
+import { useOtherMachines } from '../lib/machines.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -94,6 +95,9 @@ export function WorkView(props: {
   const selectChat = useCallback((id: string) => onSelect.current(id), []);
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [subTab, setSubTab] = useState<WorkSubTab>(() => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
+  const otherMachines = useOtherMachines(
+    client, state.connection === 'connected', state.listChanges?.machines, subTab === 'fleet' && state.fleet.some(({ hostNodeId }) => hostNodeId),
+  );
   const [contractsEnabled, setContractsEnabled] = useState(true);
   const [observeEnabled, setObserveEnabled] = useState(true);
   const [contracts, setContracts] = useState<readonly ContractRow[]>([]);
@@ -807,7 +811,7 @@ export function WorkView(props: {
               <div key={n.id} className="gv-row-between">
                 <span>
                   {n.label} ({AGENT_WORDS[n.kind]})
-                  {n.hostNodeId ? ` · on ${n.hostNodeId}` : ''}
+                  {n.hostNodeId ? ` · on ${otherMachines.nameOf(n.hostNodeId)}` : ''}
                 </span>
                 <span className="gv-pill">{stateWords(fleetNodeStatus(state, n))}</span>
               </div>

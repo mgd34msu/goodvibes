@@ -1,27 +1,22 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { closeSync, constants, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type CheckpointRecord, type GoodVibesModule, isBranchName, unrefTimer, type WorktreeLoss } from '@goodvibes/contracts';
+import { defineModule, type CheckpointRecord, type GoodVibesModule, isBranchName, type WorktreeLoss } from '@goodvibes/contracts';
 import {
   assertSafeWorkspaceDir,
-  buildSanitizedEnv,
   type CommitHookRun,
   folderOfGitFolder,
-  type GitFilterInput,
-  type GitFilterPlan,
-  hasOsContainmentBackend,
-  isV4GoodVibesWorktreePath,
+  isInWorkFolder,
+  makeWorkFolder,
+  openFolder,
+  openOrMakeFolder,
   Pace,
-  planGitFilters,
-  readStreamBounded,
   removeIfUnfinished,
+  removeInPlace,
   removeTreeSync,
-  runContained,
   runGitAlsoOutsideSparse,
-  spawnContainedProcess,
-  untilSandboxIsKnown,
+  writeAllSync,
 } from '@goodvibes/sandbox';
 import {
   buildHardenedGitArgs,
@@ -33,24 +28,29 @@ import {
   readHashSize,
 } from './hardening.ts';
 import { compareReadable, countLines, readDiffWithin, type LineCount } from './comparisons.ts';
-import { createHiddenCheckpoint } from './checkpoints.ts';
+import { foldersOf } from './checkpoint-notes.ts';
+import { createHiddenCheckpoint, isAtOrIn } from './checkpoints.ts';
+import { closedNamesIn, isGitContained, runGit, type GitExecResult } from './git-runs.ts';
 import {
-  copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look, moveFile,
-  nameText, onNames, readGit, textName,
+  copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look,
+  nameText, onNames, placeOf, readGit, textName,
 } from './file-names.ts';
 import { readProjectRemotes, type ForgeAddresses } from './forge-repositories.ts';
+import { HeldFiles } from './held-files.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
-import { removeEmptyFolders, restoreHiddenCheckpoint } from './restore.ts';
+import { restoreHiddenCheckpoint } from './restore.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
 import { addToIndex, keepLeftOutFiles } from './sparse-checkout.ts';
 import { findUnmoved, markSubmodules } from './submodule-commits.ts';
 import { describeSubmoduleWork, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
 import { whenAllEnded } from './when-all-ended.ts';
+import { readHead } from './without-git.ts';
 import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError, leavesSubmodules };
 export type { BuildHardenedGitArgsOptions } from './hardening.ts';
 export { listAllGit, listChangedFiles, nameText } from './file-names.ts';
+export { isGitContained } from './git-runs.ts';
 export { countCommitsOnlyHere, filesHiddenFromStatus, inspectSubmodules, listMarkedFiles, type SubmoduleWork } from './submodules.ts';
 export * from './checkpoints.ts';
 export * from './handoff-bundle.ts';
@@ -425,7 +425,17 @@ export function markProductWorktree(
   const markerPath = join(adminDir, PRODUCT_WORKTREE_MARKER_FILE);
   const payload = ownership === 'user' ? 'user\n' : `ephemeral:${ownership}\n`;
   try {
-    writeFileSync(markerPath, payload, { mode: 0o600, flag: 'wx' });
+    const folder = openFolder(adminDir);
+    try {
+      const fd = folder.open(PRODUCT_WORKTREE_MARKER_FILE, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+      try {
+        writeAllSync(fd, Buffer.from(payload));
+      } finally {
+        closeSync(fd);
+      }
+    } finally {
+      folder.close();
+    }
     return true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -474,18 +484,22 @@ export interface GitExecOptions extends VcsContainmentOptions {
   readonly onOutput?: ((piece: Uint8Array) => void) | undefined;
   /** What Git reads, for commands with `--stdin`. */
   readonly input?: Uint8Array | undefined;
+  /** Folders that Git writes to besides the project, such as one from `makeWorkFolder`. */
   readonly extraRwBinds?: readonly string[] | undefined;
+  /** What Git reads besides the project. */
   readonly extraRoBinds?: readonly string[] | undefined;
-  /** Optional sandbox working directory override (used when binding `~/.goodvibes/v4/worktrees/<id>` as primary `cwd` while targeting another repo with `git -C`). */
-  readonly sandboxCwd?: string | undefined;
   /** The worktree whose files Git reads or writes, when it is another one than the one Git is started in. */
   readonly filesWorktree?: string | undefined;
   /** Store and put back files as they are, without the repository's own filters. */
   readonly exactFiles?: boolean | undefined;
+  /** Also files that commands can't read. For what the user does with a file of that kind. */
+  readonly takesClosed?: boolean | undefined;
   /** The submodules that Git can go into, where that depends on more than its arguments. Without it, it's all where they allow any. */
   readonly submodules?: readonly string[] | undefined;
   /** Where other repositories store their commits and files, when Git is to find those as well. */
   readonly objects?: readonly string[] | undefined;
+  /** Git can reach other computers by HTTPS. Otherwise it can reach none. */
+  readonly allowHttps?: boolean | undefined;
   /** The hooks to run around a commit of the user. */
   readonly hookRun?: CommitHookRun | undefined;
   /** Told once Git runs. */
@@ -501,21 +515,6 @@ export function pickContainment(opts?: VcsContainmentOptions): VcsContainmentOpt
   };
 }
 
-function isContainmentRequired(opts?: VcsContainmentOptions): boolean {
-  return typeof opts?.requireOsContainment === 'function'
-    ? Boolean(opts.requireOsContainment())
-    : Boolean(opts?.requireOsContainment);
-}
-
-function isContainmentRequested(opts?: VcsContainmentOptions): boolean {
-  return isContainmentRequired(opts) || Boolean(opts?.useBubblewrap);
-}
-
-/** Whether Git as a whole runs in the sandbox. */
-export function isGitContained(opts?: VcsContainmentOptions): boolean {
-  return isContainmentRequired(opts) || (Boolean(opts?.useBubblewrap) && hasOsContainmentBackend());
-}
-
 function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
   const candNorm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
   const ancNorm = ancestor.length > 1 ? ancestor.replace(/\/+$/, '') : ancestor;
@@ -524,264 +523,20 @@ function isPathEqualOrInside(candidate: string, ancestor: string): boolean {
   return rel !== '' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
 }
 
-function pruneMinimalBinds(sandboxCwd: string, rawCandidates: readonly (string | undefined)[]): string[] {
-  let realSandboxCwd = resolve(sandboxCwd);
-  try { realSandboxCwd = realpathSync(realSandboxCwd); } catch { /* ignore */ }
-  const resolved = new Set<string>();
-  for (const candidate of rawCandidates) {
-    if (!candidate) continue;
-    try {
-      if (!existsSync(candidate)) continue;
-      const realCand = realpathSync(candidate);
-      if (isPathEqualOrInside(realCand, realSandboxCwd)) continue;
-      resolved.add(realCand);
-    } catch {
-      // Skip missing or unreadable candidate
-    }
-  }
-  const sorted = [...resolved].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
-  const kept: string[] = [];
-  for (const cand of sorted) {
-    if (kept.some((existing) => isPathEqualOrInside(cand, existing))) continue;
-    kept.push(cand);
-  }
-  return kept;
-}
-
-/** What one run of Git is started with: safe arguments, and the filters its files have to pass through. */
-export interface PreparedGit {
-  readonly hardenedArgs: readonly string[];
-  readonly hardenedEnv: Readonly<Record<string, string>>;
-  readonly filters: GitFilterPlan;
-}
-
-/** Prepares one run of Git and clears up after it, also when `run` never comes to start it. */
-export async function withPreparedGit<T>(
-  cwd: string,
-  args: readonly string[],
-  env: Readonly<Record<string, string>>,
-  { submodules, ...options }: {
-    readonly contained: boolean;
-    readonly worktree?: string | undefined;
-    readonly exactFiles?: boolean | undefined;
-    readonly submodules?: readonly string[] | undefined;
-  },
-  run: (prepared: PreparedGit) => Promise<T>,
-): Promise<T> {
-  let repository: Pick<GitFilterInput, 'layout' | 'repoFilters' | 'repoLfsPrograms'> = { layout: {}, repoFilters: [], repoLfsPrograms: false };
-  const safetyFlags = buildHardenedGitArgs(cwd, [], {
-    submodules: leavesSubmodules(args) ? [] : submodules,
-    onRepository: (found) => { repository = found; },
-  });
-  const filters = await planGitFilters({ cwd, safetyFlags, args, env, ...repository, ...options });
-  try {
-    return await run({ hardenedArgs: [...filters.flags, ...args], hardenedEnv: { ...env, ...filters.env }, filters });
-  } finally {
-    filters.finish();
-  }
-}
-
-interface GitExecResult {
-  readonly ok: boolean;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly exitCode: number;
-  readonly truncated: boolean;
-}
-
-/**
- * For an index of our own, whatever the user has set for theirs: a file is read again as soon as anything about it has
- * changed, and the index is one file with all entries and a hash. Git loses all that is in a split one when it was
- * written with `index.skipHash`. And line ends that can't be brought back by Git are no reason to refuse a file.
- */
-const OWN_INDEX_FLAGS: readonly string[] = [
-  '-c', 'core.ignoreStat=false', '-c', 'core.trustctime=true', '-c', 'core.checkStat=default', '-c', 'core.splitIndex=false',
-  '-c', 'index.skipHash=false', '-c', 'index.sparse=false', '-c', 'core.safecrlf=false',
-];
-
 export async function execHardenedGit(cwd: string, args: readonly string[], options?: GitExecOptions): Promise<GitExecResult> {
-  const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-  return runGitAlsoOutsideSparse(args, () => discoverRepoLayout(safeCwd).gitDir, (these) => execGitOnce(safeCwd, these, options));
-}
-
-async function execGitOnce(safeCwd: string, args: readonly string[], options: GitExecOptions | undefined): Promise<GitExecResult> {
-  const hookRun = options?.hookRun;
-  if (isContainmentRequested(options)) await untilSandboxIsKnown();
-  options?.signal?.throwIfAborted();
-  // Strip ambient GIT_INDEX_FILE from host process.env while allowing explicit per-call options.env overrides
-  // (used by isolated temporary-index checkpoints), and harden the full merged environment with replaceEnv: true
-  // so host GIT_DIR / GIT_CONFIG / GIT_SSH_COMMAND / SSH_ASKPASS can never leak back into the child.
-  const baseProcessEnv: Record<string, string | undefined> = { ...process.env };
-  delete baseProcessEnv['GIT_INDEX_FILE'];
-  const allowGitIndex = options?.env?.['GIT_INDEX_FILE'] !== undefined
-    ? (['GIT_INDEX_FILE'] as const)
-    : undefined;
-  const allowedGitEnvKeys: readonly string[] = [
-    'GIT_ASKPASS',
-    ...(allowGitIndex ?? []),
-    ...(options?.objects ? ['GIT_ALTERNATE_OBJECT_DIRECTORIES'] : []),
-  ];
-  const sanitizedEnv = buildSanitizedEnv(baseProcessEnv, options?.env, [], allowGitIndex);
-  const gitEnv = buildHardenedGitEnv(
-    sanitizedEnv,
-    allowGitIndex !== undefined ? { allowGitIndexFile: true } : undefined,
-  );
-  // `/etc/gitattributes` could change files as well, and nothing in the project would tell.
-  if (options?.exactFiles) gitEnv['GIT_ATTR_NOSYSTEM'] = '1';
-  if (options?.objects) gitEnv['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = options.objects.join(':');
-  const flags = hookRun?.flags ?? (options?.exactFiles ? OWN_INDEX_FLAGS : []);
-  return withPreparedGit(safeCwd, [...flags, ...args], gitEnv, {
-    contained: isGitContained(options),
-    worktree: options?.filesWorktree,
-    exactFiles: options?.exactFiles,
-    submodules: options?.submodules,
-  }, (prepared) => runPreparedGit(safeCwd, prepared, allowedGitEnvKeys, options));
-}
-
-async function runPreparedGit(
-  safeCwd: string,
-  { hardenedArgs, hardenedEnv, filters }: PreparedGit,
-  allowedGitEnvKeys: readonly string[],
-  options: GitExecOptions | undefined,
-): Promise<GitExecResult> {
-  const hookRun = options?.hookRun;
-  const requireContainment = isContainmentRequired(options);
-  const effectiveUseBubblewrap = isContainmentRequested(options);
-  const signal = options?.signal;
-  const maxBytes = options?.maxOutputBytes ?? 256 * 1024;
-
-  if (effectiveUseBubblewrap) {
-    const layout = discoverRepoLayout(safeCwd);
-    let effectiveSandboxCwd = options?.sandboxCwd
-      ? assertSafeWorkspaceDir(options.sandboxCwd, 'git sandbox working directory')
-      : safeCwd;
-    // When running inside a subdirectory of a `~/.goodvibes/v4/worktrees/<id>` managed worktree,
-    // bind the worktree root as the primary sandbox cwd (permitted by `isV4GoodVibesWorktreePath`)
-    // and execute `git -C safeCwd` so git can access `<worktreeRoot>/.git` and relative repo paths.
-    if (
-      !options?.sandboxCwd
-      && layout.worktreeRoot
-      && isV4GoodVibesWorktreePath(layout.worktreeRoot)
-      && !isPathEqualOrInside(layout.worktreeRoot, effectiveSandboxCwd)
-    ) {
-      effectiveSandboxCwd = assertSafeWorkspaceDir(layout.worktreeRoot, 'git worktree root');
-    }
-    const effectiveGitArgs = effectiveSandboxCwd !== safeCwd
-      ? ['-C', safeCwd, ...hardenedArgs]
-      : hardenedArgs;
-    const extraRwBinds = pruneMinimalBinds(effectiveSandboxCwd, [
-      safeCwd,
-      layout.worktreeRoot,
-      layout.commonDir,
-      layout.gitDir,
-      ...(options?.extraRwBinds ?? []),
-      ...(hookRun?.writable ?? []),
-    ]);
-    const extraRoBinds = pruneMinimalBinds(effectiveSandboxCwd, [...(options?.extraRoBinds ?? []), ...filters.programs, ...(hookRun?.readable ?? [])]);
-    const handle = spawnContainedProcess(['git', ...effectiveGitArgs], {
-      cwd: effectiveSandboxCwd,
-      env: hardenedEnv,
-      allowDangerousEnvKeys: allowedGitEnvKeys,
-      stdin: options?.input ? 'pipe' : 'ignore',
-      stdout: 'pipe',
-      stderr: 'pipe',
-      sandboxPolicy: 'contain',
-      boundary: requireContainment ? 'required' : 'host-allowed',
-      noOtherPrograms: !filters.active && !hookRun,
-      sessionFolder: hookRun?.sessionFolder ?? filters.sessionFolder,
-      ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
-      ...(extraRoBinds.length > 0 ? { extraRoBinds } : {}),
-      ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
-    });
-    options?.onStart?.(handle.pid);
-    hookRun?.begun(handle.pid);
-    filters.begun(handle.pid);
-
-    const readerKillController = new AbortController();
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const stop = (): void => {
-      handle.kill('SIGTERM');
-      killTimer = setTimeout(() => {
-        handle.kill('SIGKILL');
-        readerKillController.abort();
-      }, 1_500);
-      unrefTimer(killTimer);
-    };
-    try {
-      if (signal?.aborted) stop();
-      else signal?.addEventListener('abort', stop, { once: true });
-      if (options?.input) {
-        // When Git ends before it has read all, it says why itself.
-        for (const written of [handle.stdin?.write(options.input), handle.stdin?.end?.()]) void Promise.resolve(written).catch(() => {});
-      }
-      const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-        readStreamBounded(handle.stdout, maxBytes, readerKillController.signal, options?.onOutput),
-        readStreamBounded(handle.stderr, maxBytes, readerKillController.signal),
-        handle.exited,
-      ]);
-      return {
-        ok: exitCode === 0,
-        stdout: stdoutRes.text,
-        stderr: exitCode === 0 ? stderrRes.text : filters.explain(stderrRes.text),
-        exitCode,
-        truncated: stdoutRes.truncated || stderrRes.truncated,
-      };
-    } finally {
-      signal?.removeEventListener('abort', stop);
-      if (killTimer) clearTimeout(killTimer);
-    }
-  }
-
-  const res = await runContained(['git', ...hardenedArgs], {
-    cwd: safeCwd,
-    workspaceRoot: safeCwd,
-    signal,
-    env: hardenedEnv,
-    replaceEnv: true,
-    boundary: 'host-allowed',
-    useBubblewrap: false,
-    allowDangerousEnvKeys: allowedGitEnvKeys,
-    onStart: (pid) => {
-      options?.onStart?.(pid);
-      hookRun?.begun(pid);
-      filters.begun(pid);
-    },
-    ...(options?.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
-    onOutput: options?.onOutput,
-    input: options?.input,
-  });
-  return {
-    ok: res.exitCode === 0,
-    stdout: res.stdout,
-    stderr: res.exitCode === 0 ? res.stderr : filters.explain(res.stderr),
-    exitCode: res.exitCode,
-    truncated: res.truncated,
-  };
+  const safeCwd = isInWorkFolder(cwd) ? cwd : assertSafeWorkspaceDir(cwd, 'git working directory');
+  return runGitAlsoOutsideSparse(args, () => discoverRepoLayout(safeCwd).gitDir, (these) => runGit(safeCwd, these, options));
 }
 const git = execHardenedGit;
 
-export function createTempCheckpointIndexDir(safeCwd: string): string {
-  // Prefer placing the temporary index directory inside the repo's `.git` / worktree admin dir
-  // (which `git()` automatically binds RW under OS containment for normal repos, subdirectories,
-  // and linked worktrees), so `GIT_INDEX_FILE` stays inside a mounted gitdir instead of host `/tmp`.
-  const { gitDir } = discoverRepoLayout(safeCwd);
-  if (gitDir !== undefined) {
-    try {
-      const dir = mkdtempSync(join(realpathSync(gitDir), 'gv-git-idx-'));
-      chmodSync(dir, 0o700);
-      return dir;
-    } catch {
-      // Fall back to system tmpdir below (explicitly bound via `extraRwBinds` by callers).
-    }
-  }
-  const dir = mkdtempSync(join(tmpdir(), 'gv-git-idx-'));
-  chmodSync(dir, 0o700);
-  return dir;
-}
-
 /** Where `cwd` lies in its repository, the way Git writes it: "" at the top, otherwise "a/b/". */
 export async function folderInRepository(cwd: string, containment?: VcsContainmentOptions): Promise<string> {
-  const res = await git(cwd, ['rev-parse', '--show-prefix'], pickContainment(containment));
+  const { worktreeRoot } = discoverRepoLayout(cwd);
+  if (worktreeRoot !== undefined) {
+    const folder = relative(worktreeRoot, assertSafeWorkspaceDir(cwd, 'git working directory'));
+    return folder && `${folder}/`;
+  }
+  const res =await git(cwd, ['rev-parse', '--show-prefix'], pickContainment(containment));
   if (!res.ok || res.truncated) {
     throw new Error(`git could not find the repository of this folder: ${res.stderr.trim() || res.stdout.trim()}`);
   }
@@ -812,9 +567,9 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
       return { counts: new Map(), countError: err instanceof Error ? err.message : String(err) };
     }
   };
-  const [branch, headRes, listed, folderText, { counts, countError }] = await Promise.all([
+  const [branch, headSha, listed, folderText, { counts, countError }] = await Promise.all([
     readBranch(cwd, c),
-    git(cwd, ['rev-parse', 'HEAD'], c),
+    readHeadCommit(cwd, c),
     readStatus(),
     folderInRepository(cwd, c),
     countAll(),
@@ -846,8 +601,8 @@ export async function getGitStatus(cwd: string, containment?: VcsContainmentOpti
     files.push({ path: nameText(name), ...(oldPath ? { oldPath } : {}), indexStatus, worktreeStatus, additions, deletions });
   }
   return {
-    branch: branch ?? (headRes.ok ? 'HEAD' : 'detached'),
-    headSha: headRes.ok ? headRes.stdout.trim() : '',
+    branch: branch ?? (headSha !== undefined ? 'HEAD' : 'detached'),
+    headSha: headSha ?? '',
     dirty: files.length > 0,
     files,
     totalAdditions,
@@ -1137,8 +892,20 @@ function assertSafeGitRef(ref: string, label: string): string {
 
 /** The branch of the folder, if it is on one. Git's own short name for it begins with `heads/` when a tag is named the same. */
 async function readBranch(cwd: string, c: VcsContainmentOptions): Promise<string | undefined> {
-  const res = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD'], c);
-  return res.ok ? res.stdout.trim().replace(/^refs\/heads\//, '') || undefined : undefined;
+  const askGit = async (): Promise<string | undefined> => {
+    const res = await git(cwd, ['symbolic-ref', '--quiet', 'HEAD'], c);
+    return res.ok ? res.stdout.trim() : undefined;
+  };
+  const head = readHead(cwd);
+  return (head ? head.branch : await askGit())?.replace(/^refs\/heads\//, '') || undefined;
+}
+
+/** The commit that is checked out in the folder. Undefined before the first one. */
+export async function readHeadCommit(cwd: string, c: VcsContainmentOptions): Promise<string | undefined> {
+  const known = readHead(cwd)?.commit;
+  if (known !== undefined) return known;
+  const res = await git(cwd, ['rev-parse', 'HEAD'], c);
+  return res.ok ? res.stdout.trim() : undefined;
 }
 
 const DIFF_ARGS = [
@@ -1234,7 +1001,7 @@ export async function getGitChanges(
     else anyNew = true;
   });
   if (!anyNew) return readChanges(safeCwd, [...against, ...where], c);
-  const tmpDir = createTempCheckpointIndexDir(safeCwd);
+  const tmpDir = makeWorkFolder();
   try {
     const index = join(tmpDir, 'index');
     const { worktreeRoot, gitDir, commonDir } = discoverRepoLayout(safeCwd);
@@ -1383,27 +1150,24 @@ export async function createWorktree(input: {
     throw new Error('worktreePath cannot be the same directory as repoRoot');
   }
   if (target.startsWith('-')) throw new Error(`Invalid worktreePath: "${input.worktreePath}"`);
-  mkdirSync(dirname(target), { recursive: true });
   const args = ['worktree', 'add', '-b', branchName, '--', target];
   if (input.baseRef) args.push(assertSafeGitRef(input.baseRef, 'baseRef'));
   // The folder is there before Git runs, so that the sandbox (for Git as a whole, or for the filters of the
   // repository) can be opened for this folder alone and not for the one around it.
-  const createdEmptyTarget = !existsSync(target);
-  if (createdEmptyTarget) mkdirSync(target);
-  const addOpts: GitExecOptions = {
-    ...c,
-    filesWorktree: target,
-    ...(!isContainmentRequested(c) ? {} : isV4GoodVibesWorktreePath(target) ? { sandboxCwd: target } : { extraRwBinds: [target] }),
-  };
+  const around = openOrMakeFolder(dirname(target));
+  const createdEmptyTarget = !around.has(basename(target));
+  try {
+    if (createdEmptyTarget) around.folder(basename(target), 'make').close();
+  } finally {
+    around.close();
+  }
   const branchRef = `refs/heads/${branchName}`;
   const branchWasThere = (await git(safeRepoRoot, ['rev-parse', '--verify', '--quiet', branchRef], c)).ok;
   try {
-    const res = await git(safeRepoRoot, args, addOpts);
+    const res = await git(safeRepoRoot, args, { ...c, filesWorktree: target });
     if (!res.ok) throw new Error(`git worktree add failed: ${res.stderr || res.stdout}`);
   } catch (err) {
-    if (createdEmptyTarget) {
-      try { removeTreeSync(target); } catch { /* ignore */ }
-    }
+    if (createdEmptyTarget) await removeInPlace(target).catch(() => {});
     // Git makes the branch before the files, and it would be in the way of the next try.
     if (!branchWasThere) await git(safeRepoRoot, ['update-ref', '-d', branchRef], c);
     throw err;
@@ -1490,25 +1254,13 @@ export async function removeWorktree(
   if (found.worktree.locked && !options?.evenLocked) {
     throw new Error(`The worktree ${target} was not removed, because it is locked${found.worktree.lockReason ? `: ${found.worktree.lockReason}` : ''}`);
   }
-  // In the sandbox Git cannot delete the folder without write access to the one around it, so that happens here. It
-  // doesn't remove a worktree at all when something else is in its place by now.
-  if (isContainmentRequested(c) || found.folder !== 'own') {
-    const adminDir = worktreeAdminDirInCommonDir(target, resolveRepoCommonGitDir(safeRepoRoot));
-    if (adminDir === null) throw new Error(`The worktree ${target} was not removed, because what Git keeps about it was not found`);
-    if (found.folder === 'own') removeTreeSync(target);
-    // `git worktree prune` would also take every other worktree whose folder is away at the moment, on a disk that is not there.
-    removeTreeSync(adminDir);
-    return;
-  }
-  // Without `--force` Git keeps every worktree that has submodules, also when nothing is only in them. A second one is for a locked worktree.
-  const res = await git(
-    safeRepoRoot,
-    ['worktree', 'remove', '--force', ...(options?.evenLocked ? ['--force'] : []), '--', target],
-    { ...c, filesWorktree: target },
-  );
-  if (!res.ok) {
-    throw new Error(`git worktree remove failed: ${res.stderr || res.stdout}`);
-  }
+  // In the sandbox Git can't delete the folder without write access to the one around it, so that happens here. Nor does it
+  // remove a worktree when something else is in its place by now.
+  const adminDir = worktreeAdminDirInCommonDir(target, resolveRepoCommonGitDir(safeRepoRoot));
+  if (adminDir === null) throw new Error(`The worktree ${target} was not removed, because what Git keeps about it was not found`);
+  if (found.folder === 'own') await removeInPlace(target);
+  // `git worktree prune` would also take every other worktree whose folder is away at the moment, on a disk that is not there.
+  await removeInPlace(adminDir);
 }
 
 /**
@@ -1594,10 +1346,19 @@ async function collectUnmergedConflictFiles(cwd: string, c: VcsContainmentOption
   return [...new Set(names.map(nameText))];
 }
 
-async function removeSquashMsgIfPresent(cwd: string, containment?: VcsContainmentOptions): Promise<void> {
-  const squashMsgPathRes = await git(cwd, ['rev-parse', '--git-path', 'SQUASH_MSG'], pickContainment(containment));
-  if (squashMsgPathRes.ok && squashMsgPathRes.stdout.trim()) {
-    try { rmSync(resolve(cwd, squashMsgPathRes.stdout.trim()), { force: true }); } catch { /* ignore */ }
+/** Git leaves the text for a commit behind that will not be made. */
+function removeSquashMsgIfPresent(cwd: string): void {
+  try {
+    const { gitDir } = discoverRepoLayout(cwd);
+    if (gitDir === undefined) return;
+    const folder = openFolder(gitDir);
+    try {
+      folder.remove('SQUASH_MSG');
+    } finally {
+      folder.close();
+    }
+  } catch {
+    // There is none, or it stays. It is only a proposal.
   }
 }
 
@@ -1605,7 +1366,7 @@ async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasV
   const c = pickContainment(containment);
   // Where Git can't tell, there may be some
   const hasConflicts = (): Promise<boolean> => collectUnmergedConflictFiles(cwd, c).then((files) => files.length > 0, () => true);
-  await removeSquashMsgIfPresent(cwd, c);
+  removeSquashMsgIfPresent(cwd);
   const mergeHeadRes = await git(cwd, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], c);
   if (mergeHeadRes.ok) {
     const abortRes = await git(cwd, ['merge', '--abort'], c);
@@ -1637,7 +1398,7 @@ async function cleanupFailedMergeState(cwd: string, headBefore: string, repoWasV
   if (!resetMergeRes.ok || stillHasMergeHead || await hasConflicts()) {
     await git(cwd, ['reset', '--hard', headBefore], c);
   }
-  await removeSquashMsgIfPresent(cwd, c);
+  removeSquashMsgIfPresent(cwd);
 }
 
 /**
@@ -1790,7 +1551,7 @@ export async function mergeWorktreeBranch(
 
   const stagedQuiet = await git(safeRepoRoot, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--submodule=short', '--cached', '--quiet'], c);
   if (stagedQuiet.ok) {
-    await removeSquashMsgIfPresent(safeRepoRoot, c);
+    removeSquashMsgIfPresent(safeRepoRoot);
     return { ok: true, mergedCommit: headBefore };
   }
 
@@ -2060,17 +1821,57 @@ export async function stageFiles(cwd: string, paths: readonly string[], containm
   const safePaths = paths.map((p) => assertSafeGitPathspec(absRoot, p, 'git path', true));
   const c = pickContainment(containment);
   const names = await findNameBytes(safeCwd, safePaths, c);
-  const hasFolder = names.some((name) => look(Buffer.concat([Buffer.from(`${safeCwd}/`), name]))?.isDirectory());
-  // Git goes only into submodules that are among what it is given.
-  const { unmoved, others } = hasFolder ? await findUnmoved(safeCwd) : { unmoved: [], others: [] };
-  const res = unmoved.length === 0
-    ? await onNames(safeCwd, names, c, (where, opts) => git(safeCwd, ['--literal-pathspecs', 'add', ...where], { ...opts, submodules: others }))
-    : await git(safeCwd, ['add', '--pathspec-from-file=-', '--pathspec-file-nul'], {
-        ...c,
-        submodules: others,
-        input: joinNames([...names.map((name) => (name.toString() === '.' ? name : Buffer.concat([Buffer.from(':(literal)'), name]))), ...unmoved.map(withoutSubmodule)]),
-      });
-  if (!res.ok) throw new Error(`git add failed: ${res.stderr}`);
+  const { open, closed } = await findClosedFiles(safeCwd, names, c);
+  if (open.names.length > 0) {
+    const hasFolder = open.names.some((name) => look(Buffer.concat([Buffer.from(`${safeCwd}/`), name]))?.isDirectory());
+    // Git goes only into submodules that are among what it is given.
+    const { unmoved, others } = hasFolder ? await findUnmoved(safeCwd) : { unmoved: [], others: [] };
+    const leftOut = [...unmoved.map(withoutSubmodule), ...open.without.map(without)];
+    const res = leftOut.length === 0
+      ? await onNames(open.names, c, (where, opts) => git(safeCwd, ['--literal-pathspecs', 'add', ...where], { ...opts, submodules: others }))
+      : await git(safeCwd, ['add', '--pathspec-from-file=-', '--pathspec-file-nul'], {
+          ...c,
+          submodules: others,
+          input: joinNames([...open.names.map((name) => (name.toString() === '.' ? name : Buffer.concat([Buffer.from(':(literal)'), name]))), ...leftOut]),
+        });
+    if (!res.ok) throw new Error(`git add failed: ${res.stderr}`);
+  }
+  if (closed.length > 0) {
+    const input = joinNames(closed.map((name) => Buffer.from(`:(top,literal)${name}`, 'latin1')));
+    const res = await git(safeCwd, ['add', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...c, submodules: [], takesClosed: true, input });
+    if (!res.ok) throw new Error(`git add failed: ${res.stderr}`);
+  }
+}
+
+interface FilesToStage {
+  /** What Git adds as an agent's command would, and the places in there that it leaves out. */
+  readonly open: { readonly names: readonly Buffer[]; readonly without: readonly string[] };
+  /** Files that commands can't read, from the top of the repository. */
+  readonly closed: readonly string[];
+}
+
+/** Files that commands can't read are staged as well when the user says so. They are only looked for when there are any. */
+async function findClosedFiles(cwd: string, names: readonly Buffer[], c: VcsContainmentOptions): Promise<FilesToStage> {
+  const { worktreeRoot } = discoverRepoLayout(cwd);
+  const places = worktreeRoot === undefined ? [] : closedNamesIn(worktreeRoot);
+  if (worktreeRoot === undefined || places.length === 0) return { open: { names, without: [] }, closed: [] };
+  const below = textName(relative(worktreeRoot, cwd));
+  const asked = new Map(names.map((name) => [name.toString() === '.' ? below : join(below, name.toString('latin1')), name]));
+  const inClosed = [...asked.keys()].filter((name) => isAtOrIn(name, places));
+  const inAsked = places.filter((place) => asked.has('') || isAtOrIn(place, [...asked.keys()]));
+  const open = { names: [...asked].flatMap(([name, bytes]) => (inClosed.includes(name) ? [] : [bytes])), without: inAsked };
+  if (isGitContained(c)) {
+    if (open.names.length > 0) return { open, closed: [] };
+    throw new Error(`${inClosed.map((name) => `"${nameText(name)}"`).join(', ')} can't be staged: Git runs only in the sandbox here, and such files are closed in there.`);
+  }
+  const wanted = [...inClosed, ...inAsked];
+  const around = places.filter((place) => wanted.some((name) => isAtOrIn(name, [place])));
+  if (around.length === 0) return { open, closed: [] };
+  const args = ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--full-name', '--', ...around.map((place) => `:(top,literal)${nameText(place)}`)];
+  const found = (await listAllGit(cwd, args, c)).filter((name) => isAtOrIn(name, wanted));
+  // Git says itself what is wrong with the others, such as that they are ignored.
+  const others = inClosed.filter((name) => !found.some((one) => isAtOrIn(one, [name])));
+  return { open, closed: [...new Set([...found, ...others])] };
 }
 
 export async function unstageFiles(cwd: string, paths: readonly string[], containment?: VcsContainmentOptions): Promise<void> {
@@ -2083,7 +1884,7 @@ export async function unstageFiles(cwd: string, paths: readonly string[], contai
 }
 
 async function unstageNames(cwd: string, names: readonly Buffer[], c: VcsContainmentOptions): Promise<void> {
-  const res = await onNames(cwd, names, c, (where, opts) => git(cwd, ['--literal-pathspecs', 'reset', ...where], opts));
+  const res = await onNames(names, c, (where, opts) => git(cwd, ['--literal-pathspecs', 'reset', ...where], opts));
   if (!res.ok) throw new Error(`git reset failed: ${res.stderr}`);
 }
 
@@ -2140,7 +1941,7 @@ export async function commitStaged(
   const folder = await folderInRepository(cwd, c);
   let res: Awaited<ReturnType<typeof git>>;
   if (await isMoreStagedThanFolder(cwd, folder, c)) {
-    const tmpDir = createTempCheckpointIndexDir(cwd);
+    const tmpDir = hookRun?.indexFolder ?? makeWorkFolder();
     try {
       const indexEnv = { GIT_INDEX_FILE: join(tmpDir, 'index') };
       const indexOpts: GitExecOptions = { ...c, env: indexEnv, extraRwBinds: [tmpDir] };
@@ -2150,7 +1951,7 @@ export async function commitStaged(
       res = await git(cwd, args, { ...indexOpts, env: { ...indexEnv, ...dates }, submodules: [], hookRun, onStart: (pid) => onStart?.(pid, meant) });
       if (res.ok && meant) await unstageHookChanges(cwd, meant, 'HEAD', c);
     } finally {
-      removeTreeSync(tmpDir);
+      if (!hookRun) removeTreeSync(tmpDir);
     }
   } else {
     res = await git(cwd, args, { ...c, env: dates, submodules: [], hookRun, onStart: (pid) => onStart?.(pid, undefined) });
@@ -2200,14 +2001,13 @@ export async function revertFileChanges(
   const safePath = assertSafeGitPathspec(absRoot, filePath, 'filePath', false);
   const oldPath = options?.oldPath !== undefined ? assertSafeGitPathspec(absRoot, options.oldPath, 'oldPath', false) : safePath;
   const [name, oldName] = await findNameBytes(safeCwd, [safePath, oldPath], c) as [Buffer, Buffer];
-  const fileOf = (bytes: Buffer): Buffer => Buffer.concat([Buffer.from(`${absRoot}/`), bytes]);
   // Told to leave the submodules, Git doesn't go into one that is named here either.
-  const checkOut = (source: readonly string[], bytes: Buffer): ReturnType<typeof git> => onNames(safeCwd, [bytes], c, (where, opts) =>
+  const checkOut = (source: readonly string[], bytes: Buffer): ReturnType<typeof git> => onNames([bytes], c, (where, opts) =>
     git(safeCwd, ['--literal-pathspecs', 'checkout', ...source, ...where], { ...opts, submodules: [] }));
   const { gitDir } = discoverRepoLayout(safeCwd);
-  const kept = gitDir !== undefined ? join(gitDir, `gv-revert-${randomUUID()}`) : undefined;
+  if (gitDir === undefined) throw new Error(`Not a git repository: "${safeCwd}"`);
   if (oldPath !== safePath) {
-    await revertRename({ cwd: safeCwd, absRoot, path: safePath, oldPath, name, file: fileOf(name), oldFile: fileOf(oldName), kept, c, bringBack: async () => {
+    await revertRename({ cwd: safeCwd, absRoot, path: safePath, oldPath, name, oldName, gitDir, c, bringBack: async () => {
       const res = await checkOut(['HEAD'], oldName);
       // After two renames the name in between is only staged.
       return res.ok ? res : await checkOut([], oldName);
@@ -2215,36 +2015,38 @@ export async function revertFileChanges(
     return;
   }
   // Git clears a folder out of the way of a file it brings back, with any repository in it.
-  if (isRepositoryDir(fileOf(name)) || findRepositoriesBelow(absRoot, name.toString('latin1')).length > 0) {
+  const own = name.toString('latin1');
+  if (isRepositoryDir(placeOf(absRoot, own)) || findRepositoriesBelow(absRoot, own).length > 0) {
     const kind = await git(safeCwd, ['cat-file', '-t', `HEAD:./${safePath}`], c);
     if (kind.stdout.trim() !== 'tree') {
       throw new Error(`Revert failed: "${safePath}" is now a folder with a repository in it. Move that folder away first.`);
     }
   }
   // Git deletes the file before it writes the old one. When a filter then fails, the file would be gone for good.
-  const file = fileOf(name);
-  let isKept = false;
+  const kept = putAsideName();
+  const files = new HeldFiles(absRoot);
+  const aside = openFolder(gitDir);
   try {
-    if (kept !== undefined && lstatSync(file).isFile()) {
-      linkSync(file, kept);
-      isKept = true;
-    }
-  } catch {
-    // The file is not there, or the Git folder lies on another disk.
-  }
-  try {
-    const res = await checkOut(['HEAD'], name);
-    if (!res.ok) {
-      if (kept !== undefined && isKept && !isThere(file)) {
-        renameSync(kept, file);
-        isKept = false;
+    // It can't have a second name there when the Git folder lies on another disk.
+    const isKept = files.alsoAs(own, aside, kept);
+    files.close();
+    try {
+      const res = await checkOut(['HEAD'], name);
+      if (!res.ok) {
+        if (isKept && !isThere(placeOf(absRoot, own))) await files.moveIn(own, aside, kept);
+        throw new Error(describeRevertError(safePath, res.stderr));
       }
-      throw new Error(describeRevertError(safePath, res.stderr));
+    } finally {
+      if (aside.has(kept)) aside.remove(kept);
     }
   } finally {
-    if (kept !== undefined && isKept) rmSync(kept, { force: true });
+    files.close();
+    aside.close();
   }
 }
+
+/** `clearLeftovers` knows it. */
+const putAsideName = (): string => `gv-revert-${randomUUID()}`;
 
 function describeRevertError(path: string, stderr: string): string {
   if (/invalid reference: HEAD/.test(stderr)) return 'Revert failed: there is no commit yet to go back to.';
@@ -2259,42 +2061,49 @@ async function revertRename(input: {
   readonly path: string;
   readonly oldPath: string;
   readonly name: Buffer;
-  readonly file: Buffer;
-  readonly oldFile: Buffer;
-  readonly kept: string | undefined;
+  readonly oldName: Buffer;
+  readonly gitDir: string;
   readonly c: VcsContainmentOptions;
   readonly bringBack: () => ReturnType<typeof git>;
 }): Promise<void> {
-  const { cwd, absRoot, path, oldPath, name, file, oldFile, kept, c, bringBack } = input;
-  if (kept === undefined) throw new Error(`Not a git repository: "${cwd}"`);
-  const wasThere = isThere(file);
-  if (wasThere) {
-    const own = name.toString('latin1');
-    if (!createFolderLookup(absRoot)(folderOf(own))) throw new Error(`Invalid filePath: "${path}"`);
-    if (lstatSync(file).isDirectory()) throw new Error(`Revert failed: "${path}" is a folder now.`);
-    moveFile(file, kept);
-    // The old name can be that of the folder the file was moved into.
-    removeEmptyFolders(absRoot, own);
-  }
+  const { cwd, absRoot, path, oldPath, name, oldName, gitDir, c, bringBack } = input;
+  const [own, old] = [name.toString('latin1'), oldName.toString('latin1')];
+  const file = placeOf(absRoot, own);
+  const kept = putAsideName();
+  const files = new HeldFiles(absRoot);
+  const aside = openFolder(gitDir);
   try {
-    if (isThere(oldFile)) {
-      throw new Error(`Revert failed: there is something new at "${oldPath}". Move it away first, so that the file can go back there.`);
-    }
-    const res = await bringBack();
-    if (!res.ok) throw new Error(describeRevertError(oldPath, res.stderr));
-    await unstageNames(cwd, [name], c);
-  } catch (err) {
+    const wasThere = isThere(file);
     if (wasThere) {
-      try {
-        mkdirSync(file.subarray(0, file.lastIndexOf('/')), { recursive: true });
-        moveFile(kept, file);
-      } catch {
-        throw new Error(`${err instanceof Error ? err.message : String(err)}\n"${path}" is kept as ${kept}.`);
-      }
+      if (!createFolderLookup(absRoot)(folderOf(own))) throw new Error(`Invalid filePath: "${path}"`);
+      if (lstatSync(file).isDirectory()) throw new Error(`Revert failed: "${path}" is a folder now.`);
+      await files.moveOut(own, aside, kept);
+      // The old name can be that of the folder the file was moved into.
+      files.removeEmptyAround(own, new Set(foldersOf(old)));
+      files.close();
     }
-    throw err;
+    try {
+      if (isThere(placeOf(absRoot, old))) {
+        throw new Error(`Revert failed: there is something new at "${oldPath}". Move it away first, so that the file can go back there.`);
+      }
+      const res = await bringBack();
+      if (!res.ok) throw new Error(describeRevertError(oldPath, res.stderr));
+      await unstageNames(cwd, [name], c);
+    } catch (err) {
+      if (wasThere) {
+        try {
+          await files.moveIn(own, aside, kept);
+        } catch {
+          throw new Error(`${err instanceof Error ? err.message : String(err)}\n"${path}" is kept as ${join(gitDir, kept)}.`);
+        }
+      }
+      throw err;
+    }
+    if (wasThere) aside.remove(kept);
+  } finally {
+    files.close();
+    aside.close();
   }
-  rmSync(kept, { force: true });
 }
 
 function assertSafeRelativePatchPath({ path, exact }: PatchName): string {
@@ -2363,23 +2172,14 @@ async function applyValidatedSingleHunk(
   const canonicalOldLine = oldPath !== null ? `--- ${writePatchName('a/', name)}` : '--- /dev/null';
   const canonicalNewLine = newPath !== null ? `+++ ${writePatchName('b/', name)}` : '+++ /dev/null';
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
-  const gitDirRes = await git(safeCwd, ['rev-parse', '--git-dir'], c);
-  if (!gitDirRes.ok || gitDirRes.truncated) {
-    throw new Error(`Not a git repository: ${gitDirRes.stderr}`);
-  }
-  const rawGitDir = resolve(safeCwd, gitDirRes.stdout.trim());
-  const gitDir = realpathSync(rawGitDir);
-  const gitDirSt = lstatSync(gitDir);
-  if (gitDirSt.isSymbolicLink() || !gitDirSt.isDirectory()) {
-    throw new Error(`Invalid git directory: "${gitDir}"`);
-  }
+  if (!discoverRepoLayout(safeCwd).gitDir) throw new Error(`Not a git repository: "${safeCwd}"`);
   if (oldPath === null && !applyArgs.includes('--cached')
     && !(await listNameBytes(safeCwd, ['ls-files', '--cached', ...(isDamagedName(path) ? [] : ['--', path])], c)).some((known) => known.equals(name.bytes))) {
     throw new Error(`${actionLabel} failed: "${path}" is a new file that Git has no copy of. Delete it yourself if you do not want it.`);
   }
-  const patchPath = join(gitDir, `gv-hunk-${randomUUID()}.patch`);
+  const tmpDir = makeWorkFolder();
+  const patchPath = join(tmpDir, 'patch');
   let body: Buffer = Buffer.from(bodyLines.join('\n'), 'utf8');
-  writeFileSync(patchPath, '', { mode: 0o600, flag: 'wx' });
   try {
     if (bodyLines.some((line) => line.includes('\ufffd'))) {
       // Text in another encoding than UTF-8 comes back damaged, so the bytes are taken from Git once more.
@@ -2387,7 +2187,7 @@ async function applyValidatedSingleHunk(
       for (const mode of shownIn) {
         const paths = oldPath !== null && oldPath !== path ? [oldPath, path] : [path];
         const where = paths.some(isDamagedName) ? [] : ['--', ...paths];
-        const shown = await git(safeCwd, [...DIFF_ARGS, `--output=${patchPath}`, ...DIFF_MODE_ARGS[mode], ...where], { ...c, extraRwBinds: [gitDir] });
+        const shown = await git(safeCwd, [...DIFF_ARGS, `--output=${patchPath}`, ...DIFF_MODE_ARGS[mode], ...where], { ...c, extraRwBinds: [tmpDir] });
         found = shown.ok ? findHunkBytes(readFileSync(patchPath), place, bodyLines) : undefined;
         if (found) break;
       }
@@ -2397,10 +2197,10 @@ async function applyValidatedSingleHunk(
     writeFileSync(patchPath, Buffer.concat([
       Buffer.from(`${canonicalOldLine}\n${canonicalNewLine}\n${place}\n`, 'utf8'), body, Buffer.from('\n'),
     ]));
-    const res = await git(safeCwd, ['apply', ...applyArgs, '--whitespace=nowarn', '--', patchPath], { ...c, extraRwBinds: [gitDir] });
+    const res = await git(safeCwd, ['apply', ...applyArgs, '--whitespace=nowarn', '--', patchPath], { ...c, extraRoBinds: [tmpDir] });
     if (!res.ok) throw new Error(`${actionLabel} failed: ${res.stderr || res.stdout}`);
   } finally {
-    try { rmSync(patchPath, { force: true }); } catch { /* ignore */ }
+    removeTreeSync(tmpDir);
   }
 }
 

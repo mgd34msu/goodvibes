@@ -100,7 +100,7 @@ function mkMsg(overrides: Partial<MessageRecord> & Pick<MessageRecord, 'id' | 's
 }
 
 describe('#1: Full UI/state wipe on Sign Out & reconnect', () => {
-  test('performSignOutReset detaches client before logout, wipes UI state & gv_last_failure_by_session, and prevents disconnect re-hydration', async () => {
+  test('performSignOutReset detaches client before logout, wipes UI state & gv_last_failure_by_session, and prevents disconnect re-hydration', () => {
     const { sessionStorage } = installMockWindow();
     sessionStorage.setItem('gv_ws_token', 'local-session-placeholder');
     sessionStorage.setItem(FAILURES_STORAGE_KEY, JSON.stringify({ sess_private: '503 Upstream failed' }));
@@ -126,7 +126,7 @@ describe('#1: Full UI/state wipe on Sign Out & reconnect', () => {
       listeners.clear();
     };
     let activeClient: GoodVibesClient | null = {
-      async logout(): Promise<void> {
+      logout(): undefined {
         // Simulate GoodVibesClient.disconnect() emitting stale state with connection: 'disconnected'
         for (const fn of listeners) {
           fn({ ...uiState, sessions: [mkSession('sess_private', 'Leaked After Disconnect')], connection: 'disconnected' });
@@ -152,14 +152,10 @@ describe('#1: Full UI/state wipe on Sign Out & reconnect', () => {
         selectedProjectId = 'all';
         uiState = createInitialClientState();
       },
-      onLogoutDone: () => {
+      onSignedOut: () => {
         logoutNotified = true;
       },
     });
-
-    // Flush microtasks from prevClient.logout()
-    await Promise.resolve();
-    await Promise.resolve();
 
     expect(signedOut).toBe(true);
     expect(activeClient).toBeNull();

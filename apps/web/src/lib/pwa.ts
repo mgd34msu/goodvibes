@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { appOnDisk, restartDesktopApp, type AppOnDisk } from './desktop-app.ts';
 import { getAppBasePath, isTauriDesktop } from './desktop-bridge.ts';
 
 export type PwaSwState = 'idle' | 'registering' | 'active' | 'update-ready' | 'error' | 'unsupported';
@@ -29,7 +30,8 @@ export interface PwaController {
   readonly dispose: () => void;
   readonly promptInstall: () => Promise<PwaInstallOutcome>;
   readonly checkForUpdate: () => Promise<boolean>;
-  readonly applyUpdate: () => void;
+  /** Loads the page again, or starts the desktop app again. That fails while something would be lost by it. */
+  readonly applyUpdate: () => Promise<void>;
 }
 
 export interface PwaServiceWorkerRegistrationLike {
@@ -68,6 +70,7 @@ export interface PwaEnvironment {
   readonly loadStartPage?: (() => Promise<string>) | undefined;
   /** The head of the page that is open. */
   readonly getOpenPage?: (() => string) | undefined;
+  readonly getAppOnDisk?: (() => Promise<AppOnDisk | null>) | undefined;
 }
 
 /** The files a build of the app is made of, by their names in its page. They change with every build. */
@@ -298,6 +301,14 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
     registerServiceWorker();
   };
 
+  /** The desktop app brings its own copy of the page, so a new version comes with the next start of the app. */
+  const checkForApp = async (): Promise<boolean> => {
+    const app = await (env?.getAppOnDisk ?? appOnDisk)().catch(() => null);
+    setState({ updateAvailable: app?.isAnother === true });
+    return state.updateAvailable;
+  };
+  const onFocus: EventListener = () => { void checkForApp(); };
+
   return {
     getState: () => state,
     subscribe: (listener) => {
@@ -313,6 +324,7 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
       addWinListener('appinstalled', onAppInstalled);
       addWinListener('online', onOnline);
       addWinListener('offline', onOffline);
+      if (isDesktop()) addWinListener('focus', onFocus);
 
       const swc = getSwContainer();
       if (swc && computeSupported()) {
@@ -333,6 +345,7 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
       removeWinListener('online', onOnline);
       removeWinListener('offline', onOffline);
       removeWinListener('load', onLoad);
+      removeWinListener('focus', onFocus);
       getSwContainer()?.removeEventListener?.('controllerchange', onControllerChange);
       deferredPrompt = null;
       registration = null;
@@ -351,8 +364,7 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
       return 'dismissed';
     },
     checkForUpdate: async () => {
-      // The desktop app brings its own copy of the page.
-      if (isDesktop()) return false;
+      if (isDesktop()) return checkForApp();
       const [served] = await Promise.all([
         env?.loadStartPage ? env.loadStartPage() : loadStartPage(getBasePath()),
         // Without it the comparison below still holds.
@@ -365,7 +377,8 @@ export function createPwaController(env?: PwaEnvironment): PwaController {
       else if (files.some((file) => !open.has(file))) setState({ updateAvailable: true });
       return state.updateAvailable;
     },
-    applyUpdate: () => {
+    applyUpdate: async () => {
+      if (isDesktop()) return restartDesktopApp();
       if (registration?.waiting) {
         reloadOnControllerChange = true;
         registration.waiting.postMessage({ type: 'SKIP_WAITING' });
@@ -408,8 +421,8 @@ export function checkForPwaUpdate(): Promise<boolean> {
   return getDefaultPwaController().checkForUpdate();
 }
 
-export function applyPwaUpdate(): void {
-  getDefaultPwaController().applyUpdate();
+export function applyPwaUpdate(): Promise<void> {
+  return getDefaultPwaController().applyUpdate();
 }
 
 export function usePwaState(): PwaState {

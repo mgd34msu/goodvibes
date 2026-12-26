@@ -5,6 +5,7 @@ import {
 import { basename, join } from 'node:path';
 import { haveSameEntries } from './git-index.ts';
 import { readFileAt } from './git-settings.ts';
+import { openPlace } from './held-folder.ts';
 import { removeAllSync, removeIfPossible } from './rights.ts';
 
 /**
@@ -52,7 +53,8 @@ export class OpenedFolder {
   }
 
   static open(top: string, inside = '', isMade = false): OpenedFolder {
-    let folder = new OpenedFolder(openSync(top, PLACE));
+    // The command of another session can have put something else there.
+    let folder = new OpenedFolder(openPlace(top));
     for (const name of inside.split('/').filter(Boolean)) {
       const above = folder;
       try {

@@ -5,7 +5,7 @@ import { runBackendSyncProbe } from './backends.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { BUN_START, HELPER, PERL_ANSWERS, PERL_OPEN } from './mount-helper.ts';
-import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
+import { callsForLandlock, LANDLOCK_HAS_SOCKETS, PERL } from './mounts.ts';
 import { LEAVING_BUN_ARGS, SHELL_STARTS } from './own-bun.ts';
 import { PERL_TREES_WHEN_NEEDED } from './tree-answers.ts';
 
@@ -1437,7 +1437,6 @@ export function onlySearches(argv: readonly string[]): boolean {
   return !MAKES_SOMETHING.test(plain) && plain.split(/\|\|?|&&?|[;\n]/).every((part) => part.trim() === '' || SEARCHES.test(part));
 }
 
-const PERL = '/usr/bin/perl';
 /** Linux takes no single argument of 128 KiB or more. */
 const PART_BYTES = 100 * 1024;
 

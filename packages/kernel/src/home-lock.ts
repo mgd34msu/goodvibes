@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { dirname, join, posix, resolve } from 'node:path';
-import { asTyped, ensurePrivateDir, finishHomeReplacement, isDiskFull, lockHolder, stopCommand, verifyHomeCustody, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
+import { asTyped, ensurePrivateDir, finishHomeReplacement, isDiskFull, lockHolder, stopCommand, verifyHomeCustody, waitsForRoom, whyDiskFull, whyNoRoom, writeFileAtomic } from '@goodvibes/sandbox';
 
 // ---------------------------------------------------------------------------
 // OS Filesystem Detection (Pure-Node `/proc/self/mountinfo` Inspector)
@@ -243,9 +243,6 @@ export interface AcquireHomeLockOptions {
   readonly waitsFor?: string | undefined;
 }
 
-/** For a service that waits for room on the disk. `why` is what `whyNoRoom` says. */
-export const waitsForRoom = (why: string): string => `GoodVibes waits for room on the disk, as ${why}. As soon as there is room, it starts by itself.`;
-
 function isSqliteBusyError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const code = 'code' in err ? String((err as { code?: unknown }).code ?? '') : '';
@@ -256,6 +253,9 @@ function isSqliteBusyError(err: unknown): boolean {
     || /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(msg)
   );
 }
+
+/** What the last one that took a home folder has said of itself. Only `homeHolder` says whether it still has it. */
+export const claimIn = (dataDir: string): HomeOwnerClaim | null => readAdvisoryClaim(join(resolve(dataDir), 'owner.json'));
 
 /** Only a service that waits for room on the disk has the folder without being able to say so. */
 function unwrittenClaim(dataDir: string, lockPath: string): HomeOwnerClaim {
@@ -277,7 +277,7 @@ export function homeHolder(dataDir: string): HomeOwnerClaim | null {
     return null;
   } catch (err) {
     // For anything else, whoever claims it says what is wrong.
-    return isSqliteBusyError(err) ? readAdvisoryClaim(join(resolve(dataDir), 'owner.json')) ?? unwrittenClaim(resolve(dataDir), lockPath) : null;
+    return isSqliteBusyError(err) ? claimIn(dataDir) ?? unwrittenClaim(resolve(dataDir), lockPath) : null;
   } finally {
     db?.close();
   }

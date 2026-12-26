@@ -1,17 +1,16 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { detectBubblewrapPath } from './backends.ts';
-import { listStandInRoots } from './paths.ts';
+import { isPathStrictlyInside, isV4GoodVibesWorktreePath, listStandInRoots } from './paths.ts';
 import { isProcessRunning, processName } from './process-start.ts';
 import { removeSessionFolder, removeWithContents, sessionFolder } from './session-folder.ts';
 import { untilSandboxIsKnown } from './spawn.ts';
 
 /** What runs in a sandbox for one run of Git sees the same `/tmp`: what `sessionFolder` makes under the path of its private folder. */
 const temporaryPlace = (folder: string): [name: string, dataDir: string] => [join(basename(dirname(folder)), basename(folder)), dirname(dirname(folder))];
-/** In the private folder: which process Git is, and a folder in another place that goes with this one. */
+/** In the private folder: which process Git is. */
 const GIT_NOTE = 'git';
-const ELSEWHERE_NOTE = 'elsewhere';
 
 let ownName: string | undefined;
 const serviceName = (): string => (ownName ??= processName(process.pid) ?? `${process.pid}-0`);
@@ -20,12 +19,49 @@ const serviceName = (): string => (ownName ??= processName(process.pid) ?? `${pr
 const inUse = new Set<string>();
 const removals = new Map<string, Promise<void>>();
 
-/** A path in the folder where GoodVibes keeps its own data. */
-export function inDataFolder(name: string): string {
-  const place = listStandInRoots(process.env['HOME']?.trim() || homedir())[0];
+let found: { readonly said: string; readonly folder: string } | undefined;
+
+/** The real path of the folder where GoodVibes keeps its own data. One run of Git asks for it many times. */
+function dataFolder(): string {
+  const home = process.env['HOME']?.trim() || homedir();
+  const said = [home, process.env['GOODVIBES_HOME'], process.env['GOODVIBES_DAEMON_HOME']].join('\0');
+  if (found?.said === said) return found.folder;
+  const place = listStandInRoots(home)[0];
   if (!place) throw new Error('the folder of GoodVibes was not found');
-  return join(dirname(place), name);
+  const folder = dirname(place);
+  // Where it isn't yet, it can still become a link.
+  if (existsSync(folder)) found = { said, folder };
+  return folder;
 }
+
+/** A path in the folder where GoodVibes keeps its own data. */
+export const inDataFolder = (name: string): string => join(dataFolder(), name);
+
+const WORK = 'git-work';
+/** Where the folders that were left behind have been deleted already. */
+const clearedWork = new Set<string>();
+
+/**
+ * A folder for files that GoodVibes and Git need while they work on a repository, such as an index that is not the
+ * user's. Commands can write to nearly everything in the repository, its Git folder included, and put a link there under
+ * any name; here they can't. The caller deletes it.
+ */
+export function makeWorkFolder(): string {
+  const root = inDataFolder(WORK);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  if (!clearedWork.has(root)) {
+    clearedWork.add(root);
+    for (const entry of readdirSync(root)) if (!isProcessRunning(entry)) void removeWithContents(join(root, entry)).catch(() => {});
+  }
+  return mkdtempSync(join(root, `${serviceName()}-`));
+}
+
+/** Whether a real path lies in such a folder. */
+export const isInWorkFolder = (path: string): boolean => isPathStrictlyInside(path, inDataFolder(WORK));
+
+/** Whether a real path lies in the folder of GoodVibes, where no command has any rights. The worktrees in there are for the commands. */
+export const isOwnPlace = (path: string): boolean =>
+  isInWorkFolder(path) || (isPathStrictlyInside(path, dataFolder()) && !isV4GoodVibesWorktreePath(path));
 
 /** A folder for one run of Git. It is covered in every sandbox: what lies in it may run outside, so nothing in there may write to it. */
 export class PrivateFolder {
@@ -54,9 +90,9 @@ export class PrivateFolder {
     return folder;
   }
 
-  /** Makes a folder in another place that is deleted with this one. It is noted first, so that it doesn't stay when the service is killed. */
-  makeElsewhere(folder: string): string {
-    writeFileSync(join(this.path, ELSEWHERE_NOTE), folder, { flag: 'wx' });
+  /** A folder in it that Git may see or write to in its sandbox. What is beside it stays out of reach. */
+  makeShared(name: string): string {
+    const folder = join(this.path, name);
     mkdirSync(folder, { mode: 0o700 });
     return folder;
   }
@@ -94,8 +130,6 @@ function isAbandoned(root: string, entry: string): boolean {
 
 function remove(folder: string): void {
   const removeAll = async (): Promise<void> => {
-    const elsewhere = noteIn(folder, ELSEWHERE_NOTE);
-    if (elsewhere) await removeWithContents(elsewhere);
     // What the programs have in the real `/tmp` is only known from the list in there.
     await removeSessionFolder(...temporaryPlace(folder));
     await removeWithContents(folder);

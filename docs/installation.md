@@ -59,10 +59,10 @@ Ensure `~/.local/bin` is on your `PATH`.
 
 ## Updating
 
-Both kinds of installation are updated from GoodVibes itself:
+A release, a Git checkout and the desktop app are all updated from GoodVibes itself:
 
 - **Terminal app:** `/settings`, part **System**, shows the installed and the newest version. **Update to the Newest Version** installs it, and so does `/update`. `/update check` only looks.
-- **Web app:** **Settings → Diagnostics & Health → Daemon Ops & Power** shows the version. **Check Updates** looks for a new one, and **Update** installs it.
+- **Web app and desktop app:** **Settings → Diagnostics & Health → Daemon Ops & Power** shows the version. **Check Updates** looks for a new one, and **Update** installs it.
 
 The update waits until the running replies are finished. Then the service installs the new version and starts again, and each app says how far it is and how it ended. If the new version fails to start three times in a row, or can't start a module that ran before, the previous one comes back. A start has failed when GoodVibes ends with an error, crashes or hangs before it has run for 30 seconds, however long that takes and however far apart the starts are. One that you end yourself, a power cut, a full disk or a port that another program uses doesn't count, and neither does a module that only fails because of something outside GoodVibes, such as a missing network. A start hangs when it hasn't got on for 10 minutes; one that is busy with a large database may take any time. Everything you did since the update is still there then. What the previous version has no place for, such as a setting that only the new one has, stays in a file named `goodvibes.db.from-…` in the data folder. The next version that works takes it over and removes the file. Keys and stored values that only the previous version needs are deleted once the new one has run for 30 seconds.
 
@@ -74,6 +74,12 @@ An older version can't read data that a newer one has used. GoodVibes leaves the
 
 - **A release** is replaced by the newest release, after its checksum was verified and each of its programs was started once with `--version`. If one doesn't run on this computer or is another version, or there isn't enough space on the disk, the installed release stays. The reason stands beside the new version until it is installed, and **Try Again** tries it once more. This works while automatic updates are off, too. Versions 4.2.6 to 4.4.0 can't install a newer release themselves ("Archive decompressed size exceeded maximum limit"): bring them up to date once with the [command that installs a release](#option-1-install-from-a-release-recommended).
 - **A Git checkout** gets the newest commit of its branch, as with `git pull --ff-only`, with its packages, its commands and, when you have built it, its web app. If you changed files in the checkout or it has commits of its own, nothing there is touched, and GoodVibes tells you so. The service must have been started with the `goodvibes` command or as a [background service](#background-daemon-service-management).
+- **The desktop app** is updated together with the GoodVibes it brings along, and is checked in the same way as a release. Then it starts again with the same windows. After an update that wasn't begun in this app, **Update** at the top of the window does that.
+  - The **AppImage** is replaced where it lies, under the name you gave it.
+  - The **app on a Mac** is replaced where it lies. It must be in a folder such as Applications, and not run from the disk image.
+  - The **`.deb`** is installed by your system, which asks for your password.
+
+  Where that can't be done, for example because the folder belongs to the system or nothing can ask for the password, GoodVibes downloads and checks the new version and shows the command that installs it. When there is another installation beside the desktop app and that one runs, both stand there with their versions, and each is updated by itself. Up to version 4.4.0 the desktop app can't do this: [download the new one](web-desktop-and-remote.md#packaged-desktop-install-images) once.
 
 ---
 
@@ -204,4 +210,4 @@ To delete your data as well, export the sessions and backups you want to keep, a
 
 The uninstaller finds the folders that you chose when you installed GoodVibes by its commands and its background service. If it doesn't, name them with `--bin-dir <folder of the commands>` and `--install-dir <folder of the programs>`.
 
-The desktop app is removed the way it was installed: with your package manager, or by deleting its file. The GoodVibes it has started runs on after the app is closed. While it runs, the uninstaller names it and doesn't delete your data.
+The desktop app is removed the way it was installed: with your package manager, or by deleting it, together with the version before that an update keeps beside it under the same name with `.previous` at the end. The GoodVibes it has started runs on after the app is closed. While it runs, the uninstaller names it and doesn't delete your data.

@@ -32,12 +32,13 @@ function makeTempDir(prefix: string): string {
   return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 }
 
-async function waitForCondition(check: () => boolean, maxTicks = 400): Promise<boolean> {
-  for (let i = 0; i < maxTicks; i += 1) {
-    if (check()) return true;
-    await new Promise<void>((resolve) => queueMicrotask(resolve));
-  }
-  return check();
+async function waitForCondition(check: () => boolean): Promise<void> {
+  while (!check()) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+/** Lets what is under way go on, for something that must not happen. */
+async function letOthersWork(): Promise<void> {
+  for (let i = 0; i < 40; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wiring hardening', () => {
@@ -1056,7 +1057,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         title: 'Ollama Test',
         body: 'Test body',
       })).ok).toBe(true);
-      await waitForCondition(() => authHeaders1.length > 0, 500);
+      await waitForCondition(() => authHeaders1.length > 0);
       expect(authHeaders1.every((h) => h === null)).toBe(true);
 
       // 2. Local openai-compatible over plaintext HTTP WITHOUT explicit allowInsecureHttpApiKey -> key withheld
@@ -1070,7 +1071,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         title: 'No Opt-In',
         body: 'Test body 2',
       })).ok).toBe(true);
-      await waitForCondition(() => authHeaders1.length > 0, 500);
+      await waitForCondition(() => authHeaders1.length > 0);
       expect(authHeaders1[0]).toBeNull();
 
       // 3. Opt in locally for embServer1 -> key binds to embServer1 origin and IS sent
@@ -1082,7 +1083,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         title: 'Bound Origin 1',
         body: 'Test body 3',
       })).ok).toBe(true);
-      await waitForCondition(() => authHeaders1.length > 0, 500);
+      await waitForCondition(() => authHeaders1.length > 0);
       expect(authHeaders1[0]).toBe(`Bearer ${embKey}`);
       const binding = daemon.sink.getSetting<{ origin?: string; providerId?: string } | null>(LOCAL_EMBEDDINGS_KEY_BINDING_SETTING, null);
       expect(binding?.origin).toBe(`http://127.0.0.1:${embServer1.port}`);
@@ -1095,7 +1096,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         title: 'Redirected Origin 2',
         body: 'Test body 4',
       })).ok).toBe(true);
-      await waitForCondition(() => authHeaders2.length > 0, 500);
+      await waitForCondition(() => authHeaders2.length > 0);
       expect(authHeaders2[0]).toBeNull();
 
       // 5. Direct settings.set on daemon-managed local.embeddings.* keys is refused
@@ -1238,15 +1239,9 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
             content: 'STORM_BUS_MARKER triggered',
           },
         }]);
-        let stormFiringFound = false;
-        await waitForCondition(() => {
-          const rows = daemon.sink.db.query<{ status: string }, [string]>(
-            'SELECT status FROM mod_trigger_firings WHERE trigger_id = ?',
-          ).all(busTrig.result!.id);
-          stormFiringFound = rows.some((r) => r.status === 'storm_capped');
-          return stormFiringFound;
-        }, 500);
-        expect(stormFiringFound).toBe(true);
+        await waitForCondition(() => daemon.sink.db.query<{ status: string }, [string]>(
+          'SELECT status FROM mod_trigger_firings WHERE trigger_id = ?',
+        ).all(busTrig.result!.id).some((r) => r.status === 'storm_capped'));
       } finally {
         TriggerEngine.prototype.tryAcquireTriggerRunSlot = origTryAcquire;
       }
@@ -1310,9 +1305,8 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
           body: payload,
         });
         expect(whRes.status).toBe(200);
-        await waitForCondition(() => hookIntercepted, 500);
-        await waitForCondition(() => false, 40);
-        expect(hookIntercepted).toBe(true);
+        await waitForCondition(() => hookIntercepted);
+        await letOthersWork();
         expect(receivedPrompts.length).toBe(promptCountBefore);
       } finally {
         daemon.pluginHost.runHooks = origRunHooks;
@@ -1322,7 +1316,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       rmSync(dir, { recursive: true, force: true });
       if (savedDecisionUrl !== undefined) process.env['TYPESAFE_BASE_URL'] = savedDecisionUrl;
     }
-  }, 5000);
+  });
 
   test('F25: cluster-replicated module enable racing with daemon stop never leaves an orphaned module registered after stop()', async () => {
     const dir = makeTempDir('gv-c10-f25-');
@@ -1377,8 +1371,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         value: true,
       });
       expect(repRes.ok).toBe(true);
-      await waitForCondition(() => setupStarted, 400);
-      expect(setupStarted).toBe(true);
+      await waitForCondition(() => setupStarted);
 
       // Begin daemon shutdown while the replicated module setup is still awaiting, then unblock setup
       const stopPromise = daemon.stop();
@@ -1392,7 +1385,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
       resolveSlowSetup?.();
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 5000);
+  });
 
   test('D4 H-01/H-02: non-admin paired devices cannot observe or control host processes/services via fleet RPCs', async () => {
     const dir = makeTempDir('gv-c12-d4h01-');
@@ -1575,7 +1568,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         body: payload1,
       });
       expect(wh1.status).toBe(200);
-      await waitForCondition(() => receivedPrompts.length >= 1, 1000);
+      await waitForCondition(() => receivedPrompts.length >= 1);
       expect(receivedPrompts.length).toBe(1);
       expect(receivedPrompts[0]).toContain(`unit-tests-${vaultSentinel}`);
 
@@ -1631,7 +1624,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
         { replayClass: 'replay_safe' },
       );
       await daemon.engine.drainOutbox();
-      await waitForCondition(() => false, 40);
+      await letOthersWork();
 
       // Stale v1 failure MUST be rejected by `expectedPolicyRevision: 'v1'` !== `'v2'` and launch ZERO repair turns
       expect(receivedPrompts.length).toBe(promptsBeforeStale);

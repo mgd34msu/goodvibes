@@ -16,6 +16,7 @@ import { useAct } from '../lib/use-act.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useForgeList, type ForgeList } from '../lib/use-forge-list.ts';
 import { useProjectRemotes, useReturns } from '../lib/use-project-remotes.ts';
+import { ElsewhereLine } from './ElsewhereLine.tsx';
 import { AS_TYPED } from './FormField.tsx';
 import { ForgeListRows, forgeListCount } from './ForgeListRows.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
@@ -258,11 +259,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
             : `${cwd && cwd !== '.' ? `GoodVibes found no repository of this project on ${forge.name}. ` : ''}Type one as ${forge.example}, or enter the address of your own server under "Sign-in".`}
         </div>
       )}
-      {isElsewhere && (
-        <div role="status">
-          This repository is on {at?.server}, and GoodVibes isn't set up for that server. It uses one server for {forge.name} at a time, so this one replaces any other.
-        </div>
-      )}
+      {isElsewhere && at && <ElsewhereLine server={at.server} forge={forge.name} />}
       {troubles.map(({ reading, parts: wanted }) => (
         <ReadingLine
           key={wanted.map(({ label }) => label).join()}

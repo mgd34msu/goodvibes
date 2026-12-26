@@ -1,25 +1,57 @@
 import { createHash } from 'node:crypto';
-import { closeSync, copyFileSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, copyFileSync, existsSync, fstatSync, futimesSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync,
+  rmSync, writeFileSync,
+} from 'node:fs';
 import { uptime } from 'node:os';
 import { dirname, join } from 'node:path';
-import { Pace, writeAllSync } from '@goodvibes/sandbox';
+import { inDataFolder, Pace, removeTree, writeAllSync } from '@goodvibes/sandbox';
 import { z } from 'zod';
 import type { StoredNotes } from './checkpoint-notes.ts';
 import { OwnBytesSchema, type OwnBytes } from './exact-files.ts';
-import { discoverRepoLayout } from './hardening.ts';
+import { look } from './file-names.ts';
+import { discoverRepoLayout, readHashSize } from './hardening.ts';
 import { execHardenedGit, isGitContained, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
 import { indexEntries, MARK, markPlace, PIECE, SUBMODULE_MODE, type HashSize, type IndexEntry } from './index-file.ts';
 import { canBeSparse } from './sparse-checkout.ts';
 import { SUBMODULE, type Differences } from './tree-files.ts';
 
+/** Where an index of a checkpoint is kept, and of which Git folder it is. */
+interface Place {
+  readonly file: string;
+  readonly gitDir: string;
+}
+
 /**
- * The index of the last checkpoint stays in the Git folder of the worktree, so that the next one reads only the files
- * that have changed since. The user's own can't serve for that: files in there can be marked so that Git keeps quiet
- * about them, or have gone through a filter. With the sandbox and without, other filters apply.
+ * The index of the last checkpoint is kept, so that the next one reads only the files that have changed since. The user's
+ * own can't serve for that: files in there can be marked so that Git keeps quiet about them, or have gone through a filter.
+ * It is not in the Git folder, where a command could change it. With the sandbox and without, other filters apply.
  */
-function placeOfIndex(cwd: string, c: VcsContainmentOptions): string | undefined {
+function placeOfIndex(cwd: string, c: VcsContainmentOptions): Place | undefined {
   const { gitDir } = discoverRepoLayout(cwd);
-  return gitDir === undefined || canBeSparse(cwd) ? undefined : join(gitDir, isGitContained(c) ? 'gv-checkpoint-index' : 'gv-checkpoint-index-uncontained');
+  if (gitDir === undefined || canBeSparse(cwd)) return undefined;
+  const folder = join(inDataFolder('checkpoint-indexes'), createHash('sha256').update(gitDir).digest('hex').slice(0, 32));
+  return { file: join(folder, isGitContained(c) ? 'contained' : 'uncontained'), gitDir };
+}
+
+/** In the folder of an index: the path of the Git folder. */
+const GIT_FOLDER = 'git-folder';
+const cleared = new Set<string>();
+
+/** Makes the folder for an index. Those whose Git folder is gone go as well, once per start of GoodVibes. */
+function makePlace({ file, gitDir }: Place): void {
+  const folder = dirname(file);
+  if (!existsSync(join(folder, GIT_FOLDER))) {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    writeFileSync(join(folder, GIT_FOLDER), gitDir);
+  }
+  const all = dirname(folder);
+  if (cleared.has(all)) return;
+  cleared.add(all);
+  for (const name of readdirSync(all)) {
+    const note = look(join(all, name, GIT_FOLDER)) ? readFileSync(join(all, name, GIT_FOLDER), 'utf8') : '';
+    if (!existsSync(note)) void removeTree(join(all, name)).catch(() => {});
+  }
 }
 
 /** What is known about that index, in a file beside it. */
@@ -75,13 +107,14 @@ export interface LastCheckpoint {
   readonly differences: Differences | undefined;
 }
 
-const lastCheckpoints = new Map<string, { readonly index: string; readonly checkpoint: LastCheckpoint }>();
+const lastCheckpoints = new Map<string, { readonly gitDir: string; readonly index: string; readonly checkpoint: LastCheckpoint }>();
 
 export function rememberCheckpoint(cwd: string, c: VcsContainmentOptions, index: string, checkpoint: LastCheckpoint): void {
   const place = placeOfIndex(cwd, c);
   if (place === undefined) return;
-  if (!lastCheckpoints.has(place)) for (const other of lastCheckpoints.keys()) if (!existsSync(dirname(other))) lastCheckpoints.delete(other);
-  lastCheckpoints.set(place, { index, checkpoint });
+  const { file, gitDir } = place;
+  if (!lastCheckpoints.has(file)) for (const [other, known] of lastCheckpoints) if (!existsSync(known.gitDir)) lastCheckpoints.delete(other);
+  lastCheckpoints.set(file, { gitDir, index, checkpoint });
 }
 
 /** The index of the last checkpoint, and which of its files Git has stored in another form. */
@@ -105,10 +138,12 @@ export async function takeLastIndex(cwd: string, tmpDir: string, c: VcsContainme
   if (place === undefined) return undefined;
   const file = join(tmpDir, 'last-index');
   try {
-    const kept = KeptSchema.parse(JSON.parse(readFileSync(`${place}.json`, 'utf8')));
-    linkOrCopy(place, file);
+    const kept = KeptSchema.parse(JSON.parse(readFileSync(`${place.file}.json`, 'utf8')));
+    // The folder can hold a new repository with other hashes by now.
+    if (kept.index.length !== 2 * readHashSize(place.gitDir, discoverRepoLayout(cwd).commonDir)) return undefined;
+    linkOrCopy(place.file, file);
     if (!lstatSync(file).isFile() || readAtEnd(file, kept.index.length / 2) !== kept.index || clockWasSet(kept)) return undefined;
-    const known = lastCheckpoints.get(place);
+    const known = lastCheckpoints.get(place.file);
     const checkpoint = mayGoOn && known?.index === kept.index ? known.checkpoint : undefined;
     if (kept.own.raw && !checkpoint && !(await execHardenedGit(cwd, ['cat-file', '-e', kept.own.raw], c)).ok) return undefined;
     return { file, hash: kept.index, own: kept.own, repositories: new Map(kept.repositories), checkpoint };
@@ -242,9 +277,10 @@ export function keepIndex(
     const known = {
       index: readAtEnd(index, hashSize), own, repositories: [...repositories], keptAt: now, upSince: upSince(now),
     };
+    makePlace(place);
     writeFileSync(`${index}.json`, JSON.stringify(known));
-    renameSync(`${index}.json`, `${place}.json`);
-    renameSync(index, place);
+    renameSync(`${index}.json`, `${place.file}.json`);
+    renameSync(index, place.file);
     return known.index;
   } catch {
     // The next checkpoint reads all files again.

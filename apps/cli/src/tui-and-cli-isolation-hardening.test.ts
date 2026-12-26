@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { PassThrough } from 'node:stream';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, spyOn, test } from 'bun:test';
@@ -16,7 +16,7 @@ import { buildSlashCommandMap, createBuiltinSlashCommands, type SlashCommandCont
 import { NativeConversationIntakeJournal } from './intake-journal.ts';
 import { installSshToolOverrides, type SshToolShimClient } from './ssh-remote.ts';
 import { handleExtendedSubcommand, handleServiceSubcommand, readHiddenSecretFromTty } from './subcommands.ts';
-import { loadCliHistory, saveCliHistory } from './prompt-history.ts';
+import { loadCliHistory, TypedHistory } from './prompt-history.ts';
 import { appendZeroWidthCluster, MAX_TERMINAL_DIMENSION } from './tui/cell-grid.ts';
 import { ComposerBuffer } from './tui/composer.ts';
 import { TerminalInputDecoder, TuiCompositor } from './tui/compositor.ts';
@@ -981,26 +981,32 @@ describe('CLI & TUI surface hardening and isolation', () => {
     expect(rawModes).toEqual([true, false]);
   });
 
-  test('saveCliHistory, loadCliHistory, and NativeConversationIntakeJournal refuse symlinked parent dirs and target files', () => {
+  test('TypedHistory, loadCliHistory, and NativeConversationIntakeJournal refuse symlinked parent dirs and target files', () => {
     const base = makeTmp('gv-private-state-sym-');
     const slashMap = buildSlashCommandMap(createBuiltinSlashCommands());
+    const type = (dataDir: string, text: string): void => {
+      const typed = new TypedHistory([], dataDir, slashMap);
+      typed.add(text);
+      typed.finish();
+    };
 
-    // 1. saveCliHistory refuses symlinked parent dataDir without touching decoy target dir
+    // 1. TypedHistory refuses symlinked parent dataDir without touching decoy target dir
     const decoyHistDir = join(base, 'decoy-hist-dir');
     mkdirSync(decoyHistDir, { recursive: true });
     const linkedHistDir = join(base, 'linked-hist-dir');
     symlinkSync(decoyHistDir, linkedHistDir);
-    expect(() => saveCliHistory(linkedHistDir, ['hello world'], slashMap)).toThrow(/symlink/i);
-    expect(existsSync(join(decoyHistDir, 'cli-history.json'))).toBe(false);
+    type(linkedHistDir, 'hello world');
+    expect(readdirSync(decoyHistDir)).toEqual([]);
 
-    // 2. saveCliHistory refuses symlinked cli-history.json target & loadCliHistory ignores symlink
+    // 2. TypedHistory refuses symlinked cli-history.json target & loadCliHistory ignores symlink
     const realHistDir = join(base, 'real-hist-dir');
     mkdirSync(realHistDir, { recursive: true });
     const decoyHistFile = join(base, 'decoy-hist.json');
     writeFileSync(decoyHistFile, JSON.stringify(['decoy-sentinel']), 'utf8');
     symlinkSync(decoyHistFile, join(realHistDir, 'cli-history.json'));
     expect(loadCliHistory(realHistDir)).toEqual([]);
-    expect(() => saveCliHistory(realHistDir, ['new entry'], slashMap)).toThrow(/symlink/i);
+    type(realHistDir, 'new entry');
+    expect(lstatSync(join(realHistDir, 'cli-history.json')).isSymbolicLink()).toBe(true);
     expect(readFileSync(decoyHistFile, 'utf8')).toBe(JSON.stringify(['decoy-sentinel']));
 
     // 3. NativeConversationIntakeJournal refuses symlinked parent dir on save/persist

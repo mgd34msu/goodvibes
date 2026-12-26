@@ -1400,6 +1400,8 @@ export interface BrowserSessionEntry {
   readonly principalKey: string;
   readonly deviceId?: string | undefined;
   readonly expiresAt: number;
+  /** The cookie the browser had until it was given this one. It ends with this one when the browser signs out. */
+  readonly before?: string | undefined;
 }
 
 /** The sign-in a share link gives a browser. It stands beside the browser's own, which it leaves alone. */
@@ -1429,6 +1431,8 @@ export interface DaemonAuthDeps {
   readonly isDaemonStopped: () => boolean;
   readonly getRedactionContext?: (() => ExportRedactionContext) | undefined;
   readonly isShareLinkActive?: ((shareId: string) => boolean) | undefined;
+  /** Called when devices are signed out or removed. `isGone` says of a `passkeyHolder` whether it is one of them. */
+  readonly onSignedOut?: ((isGone: (holder: string) => boolean) => void) | undefined;
   /** The browsers that share links let in. They stay in when the service is started again. */
   readonly shareSignIns?: {
     readonly restore: (cookie: string) => BrowserSessionEntry | null;
@@ -1467,6 +1471,7 @@ export interface DaemonAuthManager {
   revokePrincipalSessions(principalKey: string): void;
   revokeCookieConnections(cookieId: string): void;
   endBrowserSession(cookieId: string): void;
+  replacedBrowserSession(req: Request): string | undefined;
   isCookieSessionAlive(cookieId: string | undefined): boolean;
   revokeBrowserSessions(deviceId?: string, authKind?: DeviceAuthKind): void;
   resolveTokenPrincipal(candidate: string | null): AuthPrincipal | null;
@@ -1634,9 +1639,17 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
 
   /** Signs the browser with this cookie out. */
   const endBrowserSession = (cookieId: string): void => {
+    const entry = browserSessions.get(cookieId);
     browserSessions.delete(cookieId);
     deps.shareSignIns?.forget(cookieId);
     revokeCookieConnections(cookieId);
+    if (entry) deps.onSignedOut?.((holder) => holder === (entry.deviceId ?? entry.principalKey));
+  };
+
+  /** For the cookie a browser is given now: the one it has. Other tabs may still be connected with that, so it isn't ended yet. */
+  const replacedBrowserSession = (req: Request): string | undefined => {
+    const cookieId = readCookieValue(req, 'gv_session');
+    return cookieId && browserSessions.has(cookieId) ? cookieId : undefined;
   };
 
   const isCookieSessionAlive = (cookieId: string | undefined): boolean => {
@@ -1666,6 +1679,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
 
   const revokePrincipalSessions = (principalKey: string): void => {
     invalidateAuthCache();
+    deps.onSignedOut?.((holder) => holder === principalKey || `device:${holder}` === principalKey);
     for (const [cookieId, entry] of [...browserSessions.entries()]) {
       if (entry.principalKey === principalKey) {
         browserSessions.delete(cookieId);
@@ -1695,6 +1709,8 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
 
   const revokeBrowserSessions = (deviceId?: string, authKind?: DeviceAuthKind): void => {
     invalidateAuthCache();
+    // Linked machines open no files
+    if (authKind !== 'peer') deps.onSignedOut?.((holder) => (deviceId === undefined ? holder !== 'owner' : holder === deviceId));
     for (const [cookieId, entry] of [...browserSessions.entries()]) {
       if (!entry.deviceId) continue;
       if (authKind !== undefined && authKindForStoredEntry(entry) !== authKind) continue;
@@ -2373,6 +2389,7 @@ export function createDaemonAuthManager(deps: DaemonAuthDeps): DaemonAuthManager
     revokePrincipalSessions,
     revokeCookieConnections,
     endBrowserSession,
+    replacedBrowserSession,
     isCookieSessionAlive,
     revokeBrowserSessions,
     resolveTokenPrincipal,

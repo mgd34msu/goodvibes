@@ -56,7 +56,7 @@ describe('R425 /delegate cluster placement & /trust /untrust slash commands', ()
 
   test('/delegate forwards --node, repeatable/comma --capability, and --no-fallback-local to delegate.spawn', async () => {
     const client = new MockCommandClient({
-      'delegate.spawn': () => ({ sessionId: 'sess_sub_1', hostNodeId: 'worker-gpu-1' }),
+      'delegate.spawn': () => ({ sessionId: 'sess_sub_1', hostNodeId: 'node_1', hostName: 'worker-gpu-1' }),
     });
     const { ctx, output } = makeCtx(client);
     const cmd = map.get('delegate')!;

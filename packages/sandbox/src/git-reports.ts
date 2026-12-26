@@ -4,7 +4,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { runBackendSyncProbe, startForAfterEnd } from './backends.ts';
 import { GIT_THAT_STAYS } from './git-files.ts';
-import { askGit, readFileAt, type GitSettingsCopy, type Settings } from './git-settings.ts';
+import { askGitIn, readFileAt, type GitSettingsCopy, type Settings } from './git-settings.ts';
 import { STEP_MS } from './pace.ts';
 import { isRefused, openForOwner, OWNER, removeIfPossible } from './rights.ts';
 
@@ -242,7 +242,7 @@ class Place {
   constructor(readonly repository: GitSettingsCopy, private readonly own: string) {}
 
   ask(...args: readonly string[]): string {
-    return askGit('--git-dir', this.own, '-c', 'core.hooksPath=/dev/null', ...args)?.trimEnd() ?? '';
+    return askGitIn(this.own, ...args)?.trimEnd() ?? '';
   }
 
   current(): string {
@@ -800,10 +800,13 @@ export class GitReports {
     if (branches.length > 0) place.repository.look();
     if (report.isRefused && branches.length > 0) this.notes.add(`Git could not save the settings of ${branches.join(', ')}. GoodVibes has saved them.`);
     const branch = wish.checkOut;
-    if (branch === undefined || place.current() === branch) return;
+    const before = place.current() || 'HEAD';
+    if (branch === undefined || before === branch) return;
     // Git stops there with the files of the new branch and the old one checked out.
-    place.ask('symbolic-ref', '-m', `checkout: moving from ${place.current() || 'HEAD'} to ${branch}`, 'HEAD', `refs/heads/${branch}`);
-    this.notes.add(`Git stopped halfway when it switched to ${branch}. GoodVibes has finished the switch.`);
+    place.ask('symbolic-ref', '-m', `checkout: moving from ${before} to ${branch}`, 'HEAD', `refs/heads/${branch}`);
+    this.notes.add(`Git stopped halfway when it switched to ${branch}. ${place.current() === branch
+      ? 'GoodVibes has finished the switch.'
+      : `The files are those of ${branch} already, but ${before} is still checked out.`}`);
   }
 
   private placeOf(worktree: string): Place | undefined {

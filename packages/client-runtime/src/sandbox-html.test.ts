@@ -340,6 +340,25 @@ describe('shared WHATWG HTML5 sandbox-html hardening', () => {
     );
   });
 
+  test('a style sheet comes before the styles of the page, cannot end its element and does not count towards the size', () => {
+    const font = 'QUJD'.repeat(MAX_SANDBOXED_HTML_BYTES / 4);
+    const styleSheet = `@font-face{font-family:x;src:url("data:font/woff2;base64,${font}")}.a::after{content:"</STYLE><base href='https://evil.example/'><script>1</script>"}`;
+    const page = '<!-- <head> --><html lang="<head>"><head><style>.a{color:red}</style></head><body><p class="a">Hello</p></body></html>';
+    const token = ['01234567', '89abcdef'].join('').repeat(4);
+    for (const [out, before] of [
+      [stripDangerousSandboxedHtml(page, { styleSheet }), 0],
+      [hardenSandboxedSrcDocHtml(page, { styleSheet }), 1],
+      [hardenSandboxedSrcDocHtml(page, { styleSheet, navigationRevokeToken: token }), 2],
+    ] as const) {
+      const html = parseHtml5(out).childNodes.find((node) => node.nodeName === 'html') as DefaultTreeAdapterTypes.Element;
+      const head = html.childNodes.find((node) => node.nodeName === 'head') as DefaultTreeAdapterTypes.Element;
+      expect(head.childNodes.map((node) => node.nodeName)).toEqual([...['meta', 'script'].slice(0, before), 'style', 'style']);
+      const [sheet] = (head.childNodes[before] as DefaultTreeAdapterTypes.Element).childNodes as DefaultTreeAdapterTypes.TextNode[];
+      expect(sheet?.value).toBe(styleSheet.replace('</STYLE>', '<\\/STYLE>'));
+      expect(inspectSandboxedHtmlDocument(out)).toMatchObject({ baseElementCount: 0, nonCspHttpEquivMetaCount: 0 });
+    }
+  });
+
   test('byte-0 bootstrap locks Document.prototype, HTMLDocument.prototype, document, and pre-binds c.port1.postMessage', async () => {
     const token = ['01234567', '89abcdef'].join('').repeat(4);
     const scriptTag = buildNavigationRevokeBeaconTag(token);

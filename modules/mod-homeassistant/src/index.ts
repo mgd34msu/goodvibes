@@ -38,6 +38,8 @@ export interface HomeAssistantTaintLedgerPort {
 export interface HomeAssistantSecretStorePort {
   get(key: string): string | undefined;
   getAsync?(key: string): Promise<string | undefined>;
+  /** Also of one whose value can't be read from where it is kept. */
+  has?(key: string): boolean;
   setAll(changes: SecretChanges): void;
 }
 
@@ -64,7 +66,10 @@ const NO_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address wi
 
 const NO_TOKEN_IN_IT = 'That is not a token of Home Assistant. Make one there in your profile, under Security.';
 
-const NOT_LOOKED_UP = 'The token for Home Assistant points to an entry in a password manager, and that entry could not be read.';
+const NOT_LOOKED_UP = {
+  token: 'The token for Home Assistant points to an entry in a password manager, and that entry could not be read.',
+  url: 'The address of Home Assistant points to an entry in a password manager, and that entry could not be read.',
+};
 
 /** Nobody entered where Home Assistant is, or the token for it. */
 class NotConfiguredError extends Error {
@@ -310,6 +315,11 @@ const RESERVED_HA_CORE_EVENTS = new Set([
 ]);
 
 function validateHaBaseUrl(raw: string, options?: { readonly rejectPublicHttpHostname?: boolean | undefined }): string {
+  const typed = URL.canParse(raw.trim()) ? new URL(raw.trim()) : undefined;
+  if (!typed || !/^https?:$/.test(typed.protocol) || typed.search || typed.hash) {
+    throw new Error('That is no address of Home Assistant. Write it like http://homeassistant.local:8123.');
+  }
+  if (typed.username || typed.password) throw new Error("The address of Home Assistant can't have a user name or password in it.");
   const safe = assertSafeServiceBaseUrl(raw, 'Home Assistant URL');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
@@ -336,7 +346,7 @@ function validateHaToken(raw: string): string {
 function validateResolvedHaToken(raw: string): string {
   const trimmed = validateHaToken(raw);
   if (UNRESOLVED_TOKEN_REF_RE.test(trimmed)) {
-    throw new Error(NOT_LOOKED_UP);
+    throw new Error(NOT_LOOKED_UP.token);
   }
   return trimmed;
 }
@@ -361,6 +371,17 @@ async function refusalOf(resp: Response): Promise<Error> {
   return new Error(resp.status === 401
     ? 'Home Assistant does not accept the access token. Enter a new one.'
     : `Home Assistant answered HTTP ${resp.status}${said ? `: ${said}` : ''}`);
+}
+
+/** Home Assistant has a page for every address below that of a dashboard, so it answers there with a web page instead of refusing. */
+async function assertIsNoPage(resp: Response, { origin, pathname }: URL): Promise<void> {
+  const isPage = resp.ok && /^text\/html\b/i.test(resp.headers.get('content-type') ?? '');
+  const isBelowPage = pathname !== '/' && (isPage || resp.status === 405);
+  if (!isPage && !isBelowPage) return;
+  await resp.body?.cancel().catch(() => {});
+  throw new Error(isBelowPage
+    ? `The address of Home Assistant leads to one of its pages. Enter ${origin} instead.`
+    : `A web page answered at ${origin}, not Home Assistant. Check the address.`);
 }
 
 /** What the rooms template gives: each room's name with the entity_ids in it. */
@@ -578,7 +599,7 @@ export class HomeAssistantClient {
     const trimmed = raw?.trim();
     if (!trimmed) return undefined;
     const unresolvedRe = kind === 'token' ? UNRESOLVED_TOKEN_REF_RE : UNRESOLVED_URL_REF_RE;
-    const errMsg = kind === 'token' ? NOT_LOOKED_UP : 'The address of Home Assistant points to an entry in a password manager, and that entry could not be read.';
+    const errMsg = NOT_LOOKED_UP[kind];
     // Never dereference internal vault URIs (secret://, goodvibes://) or env:/file: references.
     if (DISALLOWED_INTERNAL_HA_REF_RE.test(trimmed)) {
       throw new Error(errMsg);
@@ -609,6 +630,7 @@ export class HomeAssistantClient {
     }
     const rawSync = this.options?.secretStore?.get(key)?.trim();
     if (rawSync) return this.resolveExternalRefAsync(rawSync, kind);
+    if (this.options?.secretStore?.has?.(key)) throw new Error(NOT_LOOKED_UP[kind]);
     return undefined;
   }
 
@@ -774,6 +796,7 @@ export class HomeAssistantClient {
         const to = location ? URL.parse(location, targetUrl.href) : null;
         throw new Error(`The address of Home Assistant leads on to ${to ? firstChars(to.origin + to.pathname, MAX_ADDRESS_CHARS) : 'another one'} (HTTP ${resp.status}). It is not followed, for the access token would go there too. Enter the address it has now.`);
       }
+      await assertIsNoPage(resp, dest.url);
       return resp;
     }
     const resp = await send((within) => this.fetchImpl(targetUrl.toString(), {
@@ -784,6 +807,7 @@ export class HomeAssistantClient {
       ...(init.body !== undefined ? { body: init.body } : {}),
     }));
     this.assertRequestActive(signal, gen);
+    await assertIsNoPage(resp, dest.url);
     return resp;
   }
 

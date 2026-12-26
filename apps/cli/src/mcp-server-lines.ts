@@ -33,6 +33,18 @@ export function mcpServerListText(servers: readonly ListedMcpServer[]): string {
   return `MCP servers (${servers.length}):\n${lines.join('\n')}\n`;
 }
 
+/** What removing a server answers. */
+export interface McpRemoval {
+  readonly removed?: boolean | undefined;
+  readonly afterCalls?: boolean | undefined;
+}
+
+export function mcpRemovalText(id: string, { removed, afterCalls }: McpRemoval): string {
+  const name = `MCP server "${sanitizeDisplayText(id)}"`;
+  if (removed === false) return `There is no ${name}.\n`;
+  return afterCalls ? `${name}: ${mcpServerAfterCallsLine('remove')}\n` : `The ${name} is removed.\n`;
+}
+
 /** What loading the `.mcp.json` of a project answers. */
 export interface McpImport {
   readonly imported: readonly string[];

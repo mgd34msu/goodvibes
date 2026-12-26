@@ -17,6 +17,8 @@ use crate::discovery::{
 use crate::emit_webview_app_event;
 use crate::hosts::ensure_safe_state_dir;
 use crate::installed::{daemon_binary_candidates, newest_first};
+use crate::outside;
+use crate::update::{own_service, service_now};
 
 pub(crate) const DAEMON_BOOT_LOG_MAX_BYTES: u64 = 1024 * 1024;
 const DAEMON_BOOT_LOG_TAIL_LINES: usize = 40;
@@ -354,21 +356,30 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         .ok()
         .filter(|h| !h.trim().is_empty())
         .map(PathBuf::from);
-    let own_daemon = exe_dir.as_deref().map(|dir| dir.join("goodvibes-daemon"));
+    let own_daemon = own_service();
+    let (own_version, app_image) = service_now();
     let candidates = newest_first(
         daemon_binary_candidates(exe_dir.as_deref(), home_dir.as_deref()),
         own_daemon.as_deref(),
+        &own_version,
     );
 
     for (bin, needs_daemon_arg) in candidates {
-        let mut cmd = Command::new(&bin);
-        if needs_daemon_arg {
-            cmd.arg("daemon");
-        }
-        let label = if needs_daemon_arg {
-            format!("{} daemon", bin.display())
-        } else {
-            bin.display().to_string()
+        let is_own = own_daemon.as_ref() == Some(&bin);
+        let (mut cmd, label) = match app_image {
+            Some(app) if is_own => {
+                let mut cmd = outside::command(app);
+                cmd.arg("--service");
+                (cmd, format!("{} --service", app.display()))
+            }
+            // It is in the AppImage as this app is, so it gets the same environment, and sets it right itself.
+            _ if is_own => (Command::new(&bin), bin.display().to_string()),
+            _ if needs_daemon_arg => {
+                let mut cmd = outside::command(&bin);
+                cmd.arg("daemon");
+                (cmd, format!("{} daemon", bin.display()))
+            }
+            _ => (outside::command(&bin), bin.display().to_string()),
         };
         if let Ok(started) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
             return Ok(started);
@@ -387,7 +398,7 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, Stri
         }
         bun_bins.push(PathBuf::from("bun"));
         for bun in bun_bins {
-            let mut cmd = Command::new(&bun);
+            let mut cmd = outside::command(&bun);
             // `whole-checkout.ts` says what Bun would otherwise read in the folder it is started in.
             cmd.args(["--config=/dev/null", "--no-env-file", "--tsconfig-override=/dev"]);
             cmd.arg(&entry);

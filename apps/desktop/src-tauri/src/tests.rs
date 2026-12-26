@@ -462,7 +462,7 @@ fn starts_the_newest_of_the_installed_versions() {
 
     let found = [&hangs, &silent, &older, &own, &same, &not_released, &newer, &link];
     let candidates = found.iter().map(|path| (path.to_path_buf(), false)).collect();
-    let order: Vec<PathBuf> = newest_first(candidates, Some(&own))
+    let order: Vec<PathBuf> = newest_first(candidates, Some(&own), env!("CARGO_PKG_VERSION"))
         .into_iter()
         .map(|(path, _)| path)
         .collect();
@@ -1228,6 +1228,7 @@ fn persists_desktop_hosts_store_with_0600_permissions_and_validates_profiles() {
         label: prod.label.clone(),
         route_tier: prod.route_tier.clone(),
         is_connected: true,
+        shows: None,
     };
     assert_eq!(format_desktop_window_title(&shown), "GoodVibes — Prod GPU [tailscale]");
     shown.is_connected = false;

@@ -3,6 +3,7 @@ import {
   cantBe,
   cantBeRead,
   defineModule,
+  firstChars,
   type GoodVibesModule,
   hasLineBreak,
   type ListPage,
@@ -269,12 +270,28 @@ export class JiraTrackerService {
     };
   }
 
-  async transitionIssue(input: { readonly issueKey: string; readonly transitionId: string }): Promise<{ readonly transitioned: boolean; readonly issueKey: string }> {
+  /** The number of the step that is called like this or leads to a status called like this. */
+  private async transitionTo(path: string, asked: string): Promise<string> {
+    const answer = await this.request<unknown>(path);
+    const steps = (isRecord(answer) && Array.isArray(answer['transitions']) ? answer['transitions'].filter(isRecord) : []).map((step) => ({
+      id: String(step['id'] ?? ''),
+      names: [step['name'], isRecord(step['to']) ? step['to']['name'] : undefined].map((name) => String(name ?? '').trim()),
+    }));
+    const wanted = asked.trim().toLowerCase();
+    const step = steps.find(({ names }) => names.some((name) => name.toLowerCase() === wanted));
+    if (step) return step.id;
+    const there = [...new Set(steps.map(({ names: [name, status] }) => status || name))].join(', ');
+    throw new Error(`This issue can't go to "${firstChars(asked.trim(), 120)}" at Jira now. It can go to: ${there || 'nothing'}.`);
+  }
+
+  /** `transitionId` is the number of a step in the issue's workflow, and `to` the name of it or of the status it leads to. */
+  async transitionIssue(input: { readonly issueKey: string; readonly transitionId?: string | undefined; readonly to?: string | undefined }): Promise<{ readonly transitioned: boolean; readonly issueKey: string }> {
     const issueKey = input.issueKey.trim().toUpperCase();
     if (!ISSUE_KEY_RE.test(issueKey)) throw new Error(cantBe(input.issueKey, 'key of an issue', 'Jira'));
-    const transitionId = input.transitionId.trim();
-    if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(cantBe(input.transitionId, 'number of a step', 'Jira'));
-    await this.request(`/rest/api/${await this.isOwnServer() ? 2 : 3}/issue/${encodeURIComponent(issueKey)}/transitions`, {
+    const path = `/rest/api/${await this.isOwnServer() ? 2 : 3}/issue/${encodeURIComponent(issueKey)}/transitions`;
+    const transitionId = input.transitionId?.trim() ?? await this.transitionTo(path, input.to ?? '');
+    if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(cantBe(transitionId, 'number of a step', 'Jira'));
+    await this.request(path, {
       method: 'POST',
       body: { transition: { id: transitionId } },
     });
@@ -378,12 +395,13 @@ export function createJiraTrackerModule(
       ctx.registerRpc({
         method: 'jira.issues.transition',
         riskClass: 'network',
-        description: 'Transition a Jira issue to a new workflow state',
+        description: 'Transition a Jira issue to a new workflow state: transitionId, or the name of the step or the status as to',
         inputSchema: z.object({
           issueKey: z.string().trim().min(1).max(32),
-          transitionId: z.string().trim().min(1).max(10),
+          transitionId: z.string().trim().min(1).max(10).optional(),
+          to: z.string().trim().min(1).max(255).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
-        }),
+        }).refine(({ transitionId, to }) => (transitionId ?? to) !== undefined, 'Name the status the issue goes to.'),
         handler: async (p) => {
           assertOwnerSession('jira.issues.transition', p.sessionId);
           return service.transitionIssue(p);

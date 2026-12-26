@@ -1,4 +1,4 @@
-import { secretEndText, secretPromptIn } from '@goodvibes/client-runtime';
+import { secretEndText, secretPromptIn, whyNotDone } from '@goodvibes/client-runtime';
 import { pastedSecret, type OneUseSecretPromptRecord, type SessionEvent } from '@goodvibes/contracts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import type { SecretPromptRow, TerminalEvent } from './compositor.ts';
@@ -100,7 +100,7 @@ function answerSecretPrompt(
     actions.renderNow();
   }, (err: unknown) => {
     field.submitting = false;
-    const problem = `${notDone}: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}`;
+    const problem = sanitizeDisplayText(whyNotDone(notDone, err));
     if (secretFieldsOf(tui).entered === field) field.problem = problem;
     else actions.setTransientStatus(problem, 5_000);
     actions.renderNow();

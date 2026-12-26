@@ -145,7 +145,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     kind: 'tool-pack',
     description: 'Multi-account calendar (Google OAuth / Graph / CalDAV), DST-accurate TZID RRULE recurrences, attendee RSVP, ICS subscriptions, and read-time exposure tainting',
     capabilities: [
-      'calendar.upsert', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
+      'calendar.upsert', 'calendar.change', 'calendar.range', 'calendar.rsvp', 'calendar.importIcs', 'calendar.exportIcs',
       'calendar.syncCalDav', 'calendar.caldav.discover', 'calendar.syncGoogle', 'calendar.syncMicrosoftGraph',
       'calendar.accounts.register', 'calendar.accounts.list', 'calendar.accounts.remove',
       'calendar.subscriptions.add', 'calendar.subscriptions.list', 'calendar.subscriptions.sync',

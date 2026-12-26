@@ -71,6 +71,8 @@ What you write while GoodVibes is off is answered when it starts again, each mes
 - **Telegram**: Telegram keeps messages for 24 hours.
 - **ntfy**: As long as the ntfy server still has it (12 hours on ntfy.sh).
 
+After you restore a backup, the same goes for what was written since the backup was made. But if GoodVibes went on after the backup and wrote in a Slack, Discord, or ntfy channel, your messages from before that are left out, because they may have been carried out already. The session of the channel says how many there were and from when to when. While the channel has no session yet, the channel says it in **Places** → **Channels**.
+
 A Slack, Discord, or Telegram channel listens as soon as it is on and its tokens are saved, in whichever order you do that. While a token is missing, the channel says which one. When you replace a token, the channel goes on with the new one, and when you delete it, the channel stops listening. An ntfy channel listens once you press **Start**. A channel you stopped stays stopped until you start it again.
 
 A channel works in the project you choose for it, and with **Auto** in the one you used last. You can change it any time. When there is no project for a message, GoodVibes says so in the chat, and what to do.

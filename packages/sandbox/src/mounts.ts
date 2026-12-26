@@ -47,6 +47,8 @@ export interface WatchedFolder {
   readonly target: string;
   /** Where a folder of the command's own stands in for the real one: its path, and when the real one last changed. */
   readonly standIn?: { readonly path: string; readonly changed: string } | undefined;
+  /** It stands in for a folder of the project: what the command makes there is made in the real one right away. */
+  readonly isInProject?: boolean | undefined;
   /** Names that stay as they are, whether there is something or not. */
   readonly never: readonly string[];
   /** For a Git folder with a `worktrees` in it: the name of the one the command works in, or nothing. */
@@ -237,13 +239,14 @@ const firstMounts = (): readonly string[] =>
 /** What stays the same for every command: the arguments before `list`, and the ones after `cwd` for each filter. */
 interface Fixed {
   readonly before: readonly string[];
-  readonly after: { readonly making: readonly string[]; readonly moving: readonly string[] };
+  readonly after: Readonly<Record<'linking' | 'making' | 'moving', readonly string[]>>;
 }
 
 function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
   const rights = ['CAP_SYS_ADMIN', 'CAP_SETPCAP', 'CAP_SYS_CHROOT', 'CAP_SYS_PTRACE'].flatMap((right) => ['--cap-add', right]);
   const numbers = numbersOf(calls);
   const program = language === 'perl' ? PERL_WATCHER : BUN_HELPER;
+  const making = [...LEAVE_OR_MOVE, ...MAKE, ...CHANGE_MODE];
   return {
     before: [
       ...firstMounts(),
@@ -258,7 +261,8 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
       ...(language === 'perl' ? [PERL, '-e', PERL_HELPER, '--'] : [BUN_AT, '-e', BUN_START, '--']),
     ],
     after: {
-      making: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...MAKE, ...CHANGE_MODE], constants.O_CREAT), program],
+      linking: [numbers, filterFor(calls, [...making, 'link', 'linkat'], constants.O_CREAT), program],
+      making: [numbers, filterFor(calls, making, constants.O_CREAT), program],
       moving: [numbers, filterFor(calls, LEAVE_OR_MOVE, 0), program],
     },
   };
@@ -321,8 +325,9 @@ export function helperList(
       aboveOthers.add(above);
     }
   }
-  const watching = watched.flatMap(({ seenAt, target, standIn, never, ownWorktree }) => [
+  const watching = watched.flatMap(({ seenAt, target, standIn, isInProject, never, ownWorktree }) => [
     ...(standIn ? ['own', real(standIn.path), seenAt, 'of', real(target), standIn.changed] : ['git', real(target), seenAt]),
+    ...(isInProject ? ['project', '', ''] : []),
     ...never.flatMap((name) => ['never', name, '']),
     ...(ownWorktree === undefined ? [] : ['trees', ownWorktree, '']),
   ]);
@@ -351,6 +356,6 @@ export const helperArgs = (
 ): string[] => [
   ...args.before,
   `${HOST_FOLDER}/real${file}`, String(list.watching), HOST_FOLDER, cwd,
-  ...(watched.some(({ standIn }) => !standIn) ? args.after.making : args.after.moving),
+  ...(watched.some(({ isInProject }) => isInProject) ? args.after.linking : watched.some(({ standIn }) => !standIn) ? args.after.making : args.after.moving),
   ...argv,
 ];

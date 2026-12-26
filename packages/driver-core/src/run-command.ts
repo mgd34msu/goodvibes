@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { lastChars, unrefTimer } from '@goodvibes/contracts';
-import { bytesMoved, Progress, spawnContainedProcess, stopChildGracefully } from '@goodvibes/sandbox';
+import { bytesMoved, Progress, spawnContainedProcess, stopChildGracefully, waitsForDisk } from '@goodvibes/sandbox';
 import { resolveSafeProbeCwd } from './env.ts';
 import { processorTime } from './processes.ts';
 
@@ -39,7 +39,7 @@ function watchWork(pid: number, stuckAfterMs: number, onStuck: () => void): () =
   const progress = new Progress(stuckAfterMs);
   const timer = setInterval(() => {
     void processorTime(pid).catch(() => undefined).then((used = 0) => {
-      if (progress.isStuck(used, bytesMoved(pid))) onStuck();
+      if (progress.isStuck(used, bytesMoved(pid), () => waitsForDisk(pid))) onStuck();
     });
   }, progress.lookEveryMs);
   unrefTimer(timer);

@@ -61,7 +61,7 @@ async function tryBeside(argv: readonly string[]): Promise<Tried> {
   let look: ReturnType<typeof setInterval> | undefined;
   const hung = new Promise<undefined>((resolve) => {
     look = setInterval(() => {
-      if (progress.isStuck(0, undefined)) resolve(undefined);
+      if (progress.isStuck(0, undefined, () => false)) resolve(undefined);
     }, progress.lookEveryMs);
     unrefTimer(look);
   });

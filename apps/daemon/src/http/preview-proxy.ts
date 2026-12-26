@@ -1,12 +1,8 @@
-import {
-  PLUGIN_PANEL_HTML_SANDBOX_CSP,
-  SandboxedHtmlHardeningError,
-  SandboxedHtmlTooLargeError,
-  stripDangerousSandboxedHtml,
-} from '@goodvibes/client-runtime/sandbox-html';
+import { PLUGIN_PANEL_HTML_SANDBOX_CSP, SandboxedHtmlTooLargeError } from '@goodvibes/client-runtime/sandbox-html';
+import { pageMadeSafe } from '@goodvibes/documents/safe-pages';
 import { RELAY_CODE_HEADER, STEP_UP_ASSERTION_HEADER } from '../opt-in-ports.ts';
-import { redactExportText } from '@goodvibes/redaction';
-import { requestHeld } from '@goodvibes/sandbox';
+import { redactExportInSteps } from '@goodvibes/redaction';
+import { doInSteps, requestHeld } from '@goodvibes/sandbox';
 import {
   buildDefaultExportRedactionContext,
   getPrincipalRedactionContext,
@@ -457,10 +453,10 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
       );
     }
 
-    const textFor = (text: string): string => isRestrictedDevicePrincipal(principal)
-      ? redactExportText(text, getPrincipalRedactionContext(principal, buildDefaultExportRedactionContext({
+    const textFor = async (text: string): Promise<string> => isRestrictedDevicePrincipal(principal)
+      ? doInSteps(redactExportInSteps(text, getPrincipalRedactionContext(principal, buildDefaultExportRedactionContext({
           profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
-        })))
+        }))), req.signal)
       : text;
 
     const part = url.searchParams.get('part');
@@ -487,7 +483,7 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
     } catch (err) {
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'PANEL_RENDER_ERROR', message: textFor(err instanceof Error ? err.message : String(err)) },
+          { ok: false, code: 'PANEL_RENDER_ERROR', message: await textFor(err instanceof Error ? err.message : String(err)) },
           { status: 500 },
         ),
       );
@@ -505,27 +501,17 @@ export function createPreviewRouteHandlers(daemon: DaemonContext, state: HttpRou
 
     let hardenedHtml: string;
     try {
-      hardenedHtml = stripDangerousSandboxedHtml(textFor(page.html), part === 'page' ? {} : { styleSheet: page.styleSheet });
+      const html = await textFor(page.html);
+      hardenedHtml = await pageMadeSafe({ from: 'plugin', html, styleSheet: part === 'page' ? undefined : page.styleSheet }, req.signal);
     } catch (err) {
-      if (err instanceof SandboxedHtmlTooLargeError) {
-        return withPanelHtmlSandbox(
-          Response.json(
-            {
-              ok: false,
-              code: 'PAYLOAD_TOO_LARGE',
-              message: `${err.message} The plugin's style sheet does not count towards that.`,
-            },
-            { status: 413 },
-          ),
-        );
-      }
-      const message = err instanceof SandboxedHtmlHardeningError
-        ? 'Plugin panel HTML could not be safely sanitized.'
-        : 'Failed to harden plugin panel HTML.';
+      const message = err instanceof Error ? err.message : String(err);
+      const isTooLarge = err instanceof SandboxedHtmlTooLargeError;
       return withPanelHtmlSandbox(
         Response.json(
-          { ok: false, code: 'HTML_HARDENING_FAILED', message },
-          { status: 422 },
+          isTooLarge
+            ? { ok: false, code: 'PAYLOAD_TOO_LARGE', message: `${message} The plugin's style sheet does not count towards that.` }
+            : { ok: false, code: 'HTML_HARDENING_FAILED', message },
+          { status: isTooLarge ? 413 : 422 },
         ),
       );
     }

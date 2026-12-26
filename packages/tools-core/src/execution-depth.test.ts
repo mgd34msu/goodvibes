@@ -677,7 +677,7 @@ describe('MCP Apps _meta.ui.resourceUri capture & readResource', () => {
       expect(res.contents[0]!.text).toContain(secretVal);
 
       // Size cap enforced fail-closed
-      await expect(client.readResource('ui://charts/huge', { maxBytes: 2_048 })).rejects.toThrow(/exceeded maximum/i);
+      await expect(client.readResource('ui://charts/huge', { maxBytes: 2_048 })).rejects.toThrow(/too large/);
 
       // Disallowed / dangerous URI schemes & traversal rejected BEFORE network call
       await expect(client.readResource('file:///etc/passwd')).rejects.toThrow(/forbidden/i);

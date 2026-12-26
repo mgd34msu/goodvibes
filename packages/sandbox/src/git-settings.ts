@@ -30,9 +30,9 @@ const FILE_NAME = 'config';
 const MAX_BYTES = 4 * 1024 * 1024;
 
 /** The values of each setting. Null is a setting without a value. */
-type Settings = Map<string, readonly (string | null)[]>;
+export type Settings = Map<string, readonly (string | null)[]>;
 
-function askGit(...args: readonly string[]): string | null {
+export function askGit(...args: readonly string[]): string | null {
   const res = runBackendSyncProbe(
     ['env', '-i', `PATH=${process.env['PATH'] ?? '/usr/bin:/bin'}`, 'HOME=/', 'git', '-C', '/', ...args],
     { stdout: 'pipe', stderr: 'ignore' },
@@ -120,7 +120,7 @@ const stampOf = (path: string): string | null => {
 };
 
 /** The command decides what stands at the place of its copy, so nothing but a file is opened there. */
-function readFileAt(path: string): FileNow {
+export function readFileAt(path: string): FileNow {
   const stamp = stampOf(path);
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -190,23 +190,28 @@ export class GitSettingsCopy {
     this.copy = join(this.folder, FILE_NAME);
   }
 
-  /** Saves what commands of a GoodVibes that is no longer running have set. */
-  static finishAbandoned(dir: string): readonly string[] {
-    const notes: string[] = [];
-    for (const name of readdirSync(dir)) {
+  /** The copies that a GoodVibes that is no longer running has left behind. */
+  static leftIn(dir: string): readonly GitSettingsCopy[] {
+    return readdirSync(dir).flatMap((name) => {
       const [, index] = /^git-(\d+)$/.exec(name) ?? [];
-      if (!index) continue;
       try {
-        const left = new GitSettingsCopy(dir, Number(index), readFileSync(join(dir, `${name}.of`), 'utf8'));
-        left.isShown = true;
-        notes.push(...left.finish());
-        left.remove();
+        return index ? [new GitSettingsCopy(dir, Number(index), readFileSync(join(dir, `${name}.of`), 'utf8'))] : [];
       } catch {
         // The command never started.
         rmSync(join(dir, name), { recursive: true, force: true });
+        return [];
       }
-    }
-    return notes;
+    });
+  }
+
+  /** Saves what the commands of that GoodVibes have set. */
+  static finishAbandoned(dir: string): readonly string[] {
+    return GitSettingsCopy.leftIn(dir).flatMap((left) => {
+      left.isShown = true;
+      const notes = left.finish();
+      left.remove();
+      return notes;
+    });
   }
 
   /** Makes the copy for the next command, or leaves the one of the last command if it is still right. */
@@ -290,24 +295,8 @@ export class GitSettingsCopy {
     const known = (this.known ??= settingsIn(`${this.folder}.before`));
     const { saved, refused } = sortChanges(known, settingsIn(next), (branch) => this.hasBranch(branch));
     if (saved.size > 0) {
-      whileLocked(this.file, () => {
-        const real = readFileAt(this.file);
-        writeFileSync(next, real.text);
-        for (const [name, values] of saved) {
-          const key = name.replace(/pushremote$/, 'pushRemote');
-          const [first, ...others] = values;
-          if (first === undefined || first === null) {
-            askGit('config', '--file', next, '--unset-all', key);
-            continue;
-          }
-          const isDone = askGit('config', '--file', next, '--replace-all', key, first) !== null
-            && others.every((value) => askGit('config', '--file', next, '--add', key, value ?? '') !== null);
-          if (!isDone) throw new Error(`Git can not write ${key}`);
-        }
-        writeOver(this.file, readFileSync(next), real.text);
-        if (real.stamp === this.realStamp) this.realStamp = stampOf(this.file);
-        return undefined;
-      });
+      const before = this.store(saved);
+      if (before === this.realStamp) this.realStamp = stampOf(this.file);
       for (const [key, values] of saved) {
         if (values.length > 0) known.set(key, values);
         else known.delete(key);
@@ -317,6 +306,44 @@ export class GitSettingsCopy {
     }
     this.refused = refused;
     this.copyStamp = now.stamp;
+  }
+
+  /**
+   * Changes the real file for a Git that could not: only what is saved for a command at all. The copy follows. Returns the
+   * branches it was about.
+   */
+  change(edit: (settings: Settings) => void): readonly string[] {
+    const before = settingsIn(this.file);
+    const now = new Map(before);
+    edit(now);
+    const { saved } = sortChanges(before, now, (branch) => this.hasBranch(branch));
+    if (saved.size > 0) this.store(saved);
+    return [...new Set([...saved.keys()].map((key) => ofBranch(key)?.[0] ?? ''))];
+  }
+
+  /** Puts these values into the real file. Returns the stamp it had before. */
+  private store(saved: Settings): string {
+    const next = `${this.folder}.next`;
+    let before = '';
+    whileLocked(this.file, () => {
+      const real = readFileAt(this.file);
+      before = real.stamp;
+      writeFileSync(next, real.text, { mode: 0o600 });
+      for (const [name, values] of saved) {
+        const key = name.replace(/pushremote$/, 'pushRemote');
+        const [first, ...others] = values;
+        if (first === undefined || first === null) {
+          askGit('config', '--file', next, '--unset-all', key);
+          continue;
+        }
+        const isDone = askGit('config', '--file', next, '--replace-all', key, first) !== null
+          && others.every((value) => askGit('config', '--file', next, '--add', key, value ?? '') !== null);
+        if (!isDone) throw new Error(`Git can not write ${key}`);
+      }
+      writeOver(this.file, readFileSync(next), real.text);
+      return undefined;
+    });
+    return before;
   }
 
   private refresh(): void {

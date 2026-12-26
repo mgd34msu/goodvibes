@@ -8,6 +8,7 @@ import {
   detectLandlockBackend,
   detectSeatbeltPath,
   type SandboxBackend,
+  setAfterEndStarter,
   setBackendSyncProbeRunner,
 } from './backends.ts';
 import {
@@ -32,6 +33,15 @@ setBackendSyncProbeRunner((cmd, options) => {
     exitCode: res.exitCode,
     stdout: res.stdout instanceof Uint8Array ? res.stdout : new Uint8Array(),
   };
+});
+
+/** Kept, because their input ends when they are forgotten. */
+const forAfterEnd: Bun.Subprocess[] = [];
+setAfterEndStarter((cmd) => {
+  // In a session of its own, so that a Ctrl+C in the terminal doesn't end it first.
+  const proc = Bun.spawn([...cmd], { cwd: '/', env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin' }, stdin: 'pipe', stdout: 'ignore', stderr: 'ignore', detached: true });
+  proc.unref();
+  forAfterEnd.push(proc);
 });
 
 /**

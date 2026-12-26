@@ -9,6 +9,7 @@ import {
   momentIn,
   momentOfText,
   projectAskedOrFrom,
+  scheduleRunText,
   SCHEDULES_AND_WATCHERS,
   StartedFromSchema,
   unrefTimer,
@@ -688,7 +689,11 @@ function lastSlotKeyOf(s: ScheduleRecord, timeZone: string | undefined): string 
   return lastUtcMs === undefined ? undefined : computeCronSlotKey(new Date(lastUtcMs), timeZone);
 }
 
+/** Of each schedule. */
 const MAX_RETAINED_SCHEDULE_RUNS = 2_000;
+const MAX_SCHEDULE_RUNS_PER_CALL = 1_000;
+/** Runs the agent gets at a time. */
+const AGENT_RUNS = 20;
 
 export class ScheduleStore {
   private readonly manuallyDisabledIds = new Set<string>();
@@ -1084,10 +1089,11 @@ export class ScheduleStore {
     const runId = `srun_${randomUUID().slice(0, 10)}`;
     this.db.query('INSERT INTO mod_schedule_runs (id, schedule_id, ran_at, status, note) VALUES (?, ?, ?, ?, ?)')
       .run(runId, scheduleId, ranAt, status, note ?? null);
+    // Counted for each schedule, so that one that runs every minute does not push out the runs of the others
     this.db.query(`
       DELETE FROM mod_schedule_runs
-      WHERE id NOT IN (SELECT id FROM mod_schedule_runs ORDER BY ran_at DESC, rowid DESC LIMIT ?)
-    `).run(MAX_RETAINED_SCHEDULE_RUNS);
+      WHERE id IN (SELECT id FROM mod_schedule_runs WHERE schedule_id = ? ORDER BY ran_at DESC, rowid DESC LIMIT -1 OFFSET ?)
+    `).run(scheduleId, MAX_RETAINED_SCHEDULE_RUNS);
     return runId;
   }
 
@@ -1214,15 +1220,22 @@ export class ScheduleStore {
     return tx.immediate();
   }
 
-  listRuns(scheduleId?: string, limit = 50): ScheduleRunRecord[] {
-    const clamped = Math.max(1, Math.min(200, limit));
+  countRuns(scheduleId?: string): number {
+    const row = scheduleId
+      ? this.db.query<{ count: number }, [string]>('SELECT COUNT(*) AS count FROM mod_schedule_runs WHERE schedule_id = ?').get(scheduleId)
+      : this.db.query<{ count: number }, []>('SELECT COUNT(*) AS count FROM mod_schedule_runs').get();
+    return row?.count ?? 0;
+  }
+
+  listRuns(scheduleId?: string, limit = 50, offset = 0): ScheduleRunRecord[] {
+    const clamped = Math.max(1, Math.min(MAX_SCHEDULE_RUNS_PER_CALL, limit));
     const rows = scheduleId
-      ? this.db.query<{ id: string; schedule_id: string; ran_at: number; status: string; note: string | null }, [string, number]>(
-          'SELECT * FROM mod_schedule_runs WHERE schedule_id = ? ORDER BY ran_at DESC, rowid DESC LIMIT ?',
-        ).all(scheduleId, clamped)
-      : this.db.query<{ id: string; schedule_id: string; ran_at: number; status: string; note: string | null }, [number]>(
-          'SELECT * FROM mod_schedule_runs ORDER BY ran_at DESC, rowid DESC LIMIT ?',
-        ).all(clamped);
+      ? this.db.query<{ id: string; schedule_id: string; ran_at: number; status: string; note: string | null }, [string, number, number]>(
+          'SELECT * FROM mod_schedule_runs WHERE schedule_id = ? ORDER BY ran_at DESC, rowid DESC LIMIT ? OFFSET ?',
+        ).all(scheduleId, clamped, offset)
+      : this.db.query<{ id: string; schedule_id: string; ran_at: number; status: string; note: string | null }, [number, number]>(
+          'SELECT * FROM mod_schedule_runs ORDER BY ran_at DESC, rowid DESC LIMIT ? OFFSET ?',
+        ).all(clamped, offset);
     return rows.map((r) => ({
       id: r.id,
       scheduleId: r.schedule_id,
@@ -1308,6 +1321,10 @@ export class ScheduleTicker {
       1,
       Math.min(this.maxConcurrentRuns, Math.floor(Number.isFinite(rawPerSchedule) ? rawPerSchedule : DEFAULT_MAX_CONCURRENT_PER_SCHEDULE)),
     );
+  }
+
+  private get tooManyRunsText(): string {
+    return `${this.maxConcurrentRuns} runs of schedules were still going, which is as many as can run at once`;
   }
 
   private currentNow(): Date {
@@ -1424,7 +1441,7 @@ export class ScheduleTicker {
           sched.id,
           atMs,
           'skipped_overlap',
-          'Skipped overlapping firing while previous run is still active',
+          'The run before it was still going',
           tz,
           overrideSlotKey,
         );
@@ -1437,7 +1454,7 @@ export class ScheduleTicker {
             sched.id,
             atMs,
             'skipped_overlap',
-            'Skipped additional overlapping firing while a queued run is already pending',
+            'Another run was already waiting for the one before it to end',
             tz,
             overrideSlotKey,
           );
@@ -1460,7 +1477,7 @@ export class ScheduleTicker {
           sched.id,
           atMs,
           initialStatus,
-          note ?? 'Queued behind active run',
+          note ?? 'Waits for the run before it to end',
           tz,
           overrideSlotKey,
         );
@@ -1483,7 +1500,7 @@ export class ScheduleTicker {
           sched.id,
           atMs,
           'skipped_overlap',
-          `Skipped overlapping firing: per-schedule concurrent run limit (${this.maxConcurrentPerSchedule}) reached`,
+          `${this.maxConcurrentPerSchedule} runs of this schedule were still going, which is as many as can run at once`,
           tz,
           overrideSlotKey,
         );
@@ -1496,7 +1513,7 @@ export class ScheduleTicker {
         sched.id,
         atMs,
         'skipped_overlap',
-        `Skipped firing: global concurrent schedule run limit (${this.maxConcurrentRuns}) reached`,
+        this.tooManyRunsText,
         tz,
         overrideSlotKey,
       );
@@ -1519,9 +1536,8 @@ export class ScheduleTicker {
       })
       .catch((err: unknown) => {
         if (!this.started || gen !== this.generation) return;
-        const msg = err instanceof Error ? err.message : String(err);
         try {
-          this.store.updateRunStatus(runId, 'error', msg.slice(0, 300));
+          this.store.updateRunStatus(runId, 'error', err instanceof Error ? err.message : String(err));
         } catch {
           // Ignore if DB closed during shutdown
         }
@@ -1550,7 +1566,7 @@ export class ScheduleTicker {
               this.store.updateRunStatus(
                 queued.runId,
                 'skipped_overlap',
-                'Schedule disabled before queued overlap run started',
+                'The schedule was turned off before its turn came',
               );
             } catch {
               // Ignore if DB closed during shutdown
@@ -1570,7 +1586,7 @@ export class ScheduleTicker {
               this.store.updateRunStatus(
                 queued.runId,
                 'skipped_overlap',
-                `Skipped queued overlap run: global concurrent schedule run limit (${this.maxConcurrentRuns}) reached`,
+                this.tooManyRunsText,
               );
             } catch {
               // Ignore if DB closed during shutdown
@@ -1581,7 +1597,7 @@ export class ScheduleTicker {
             this.store.updateRunStatus(
               queued.runId,
               queued.status,
-              queued.note ?? 'Dispatched queued overlap run',
+              queued.note ?? 'Waited for the run before it to end',
             );
           } catch {
             // Ignore if DB closed during shutdown
@@ -1594,7 +1610,7 @@ export class ScheduleTicker {
   private runSkippedByZoneChange(now: Date, timeZone: string | undefined): void {
     if (!timeZone) return;
     for (const { schedule, missedSlotKey } of this.store.followTimeZone(timeZone, now)) {
-      this.dispatchScheduled(schedule, now.getTime(), 'missed_catchup', 'Ran late: the time zone it goes by changed', missedSlotKey);
+      this.dispatchScheduled(schedule, now.getTime(), 'missed_catchup', 'The time zone it goes by changed', missedSlotKey);
     }
   }
 
@@ -1619,7 +1635,7 @@ export class ScheduleTicker {
           sched,
           nowMs,
           isLate ? 'missed_catchup' : 'dispatched',
-          isLate ? 'Ran late: the computer was asleep at its time' : undefined,
+          isLate ? 'The computer was asleep at its time' : undefined,
           missedSlots.get(sched.id),
         );
       } catch (err) {
@@ -1653,7 +1669,7 @@ export class ScheduleTicker {
                 missed.schedule,
                 startupNow.getTime(),
                 'missed_catchup',
-                'Caught up after daemon restart',
+                'GoodVibes was not running at its time',
                 missed.missedSlotKey,
               );
             } catch (err) {
@@ -1707,7 +1723,7 @@ export class ScheduleTicker {
         this.store.updateRunStatus(
           queued.runId,
           'skipped_overlap',
-          'Ticker stopped before queued overlap run started',
+          'GoodVibes ended before its turn came',
         );
         this.store.rollbackQueuedFiringMarkers(scheduleId, queued.latestMarkerMs, queued.previousMarkers);
       } catch {
@@ -1752,12 +1768,12 @@ const createScheduleInputSchema = z.object({
         path: ['cron'],
         message: 'cron expression is required when kind is "cron"',
       });
-    } else if (!isValidCron(val.cron)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['cron'],
-        message: `Invalid 5-field cron expression: "${val.cron}"`,
-      });
+    } else {
+      try {
+        parseCron(val.cron);
+      } catch (err) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cron'], message: err instanceof Error ? err.message : `"${val.cron}" is not a cron line` });
+      }
     }
   } else if (kind === 'at') {
     if (val.runAt === undefined) {
@@ -1950,11 +1966,11 @@ export function createSchedulesModule(
       });
       ctx.registerTool?.({
         name: 'schedules_list',
-        description: 'List cron, one-shot (at), and interval (every) automation schedules.',
+        description: 'List cron, one-shot (at), and interval (every) automation schedules. With runsOf (the name or id of one), its past runs instead, and why one failed.',
         riskClass: 'read',
-        inputSchema: z.object({}),
-        activityLabel: () => 'Listing schedules',
-        execute: async (_input, toolCtx) => {
+        inputSchema: z.object({ runsOf: z.string().optional(), offset: z.number().int().min(0).optional() }),
+        activityLabel: (i) => ((i as { runsOf?: string }).runsOf ? 'Reading the runs of a schedule' : 'Listing schedules'),
+        execute: async (i, toolCtx) => {
           const s = assertActive();
           if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
             return {
@@ -1964,6 +1980,22 @@ export function createSchedulesModule(
           }
           const list = s.list();
           const zone = userZone();
+          const { runsOf, offset = 0 } = i as { runsOf?: string; offset?: number };
+          if (runsOf?.trim()) {
+            const wanted = runsOf.trim();
+            const found = list.find(({ id }) => id === wanted) ?? list.find(({ name }) => name.toLowerCase() === wanted.toLowerCase());
+            if (!found) return { output: `There is no schedule "${wanted}".`, isError: true };
+            const total = s.countRuns(found.id);
+            const runs = s.listRuns(found.id, AGENT_RUNS, offset);
+            const last = offset + runs.length;
+            const head = runs.length === 0
+              ? `"${found.name}" has ${total === 0 ? 'not run yet' : `only ${total === 1 ? '1 run' : `${total} runs`}`}.`
+              : `Runs ${offset + 1}-${last} of ${total} of "${found.name}", newest first.${last < total ? ` The next ones: offset ${last}.` : ''} Times are in ${zone}.`;
+            return {
+              output: [head, ...runs.map((run) => `- ${clockText(run.ranAt, zone)} ${scheduleRunText(run.status)}${run.note ? `: ${run.note}` : ''}`)].join('\n'),
+              detail: `${total} runs`,
+            };
+          }
           const nowMs = currentNow().getTime();
           const nextText = (item: ScheduleRecord): string => {
             const next = isOn() && item.enabled && item.kind === 'every' && (item.intervalMs ?? 0) > 0 ? computeNextScheduleRun(item, nowMs) : undefined;
@@ -2022,9 +2054,16 @@ export function createSchedulesModule(
       ctx.registerRpc({
         method: 'schedules.runs',
         riskClass: 'read',
-        description: 'List persisted execution history for scheduled jobs',
-        inputSchema: z.object({ scheduleId: z.string().optional(), limit: z.number().int().min(1).max(200).optional() }).optional(),
-        handler: async (p) => ({ runs: assertActive().listRuns(p?.scheduleId, p?.limit ?? 50) }),
+        description: 'List the runs of a schedule, or of all of them, newest first, and how many there are',
+        inputSchema: z.object({
+          scheduleId: z.string().optional(),
+          limit: z.number().int().min(1).max(MAX_SCHEDULE_RUNS_PER_CALL).optional(),
+          offset: z.number().int().min(0).optional(),
+        }).optional(),
+        handler: async (p) => {
+          const s = assertActive();
+          return { runs: s.listRuns(p?.scheduleId, p?.limit, p?.offset), total: s.countRuns(p?.scheduleId) };
+        },
       });
       ctx.registerRpc({
         method: 'schedules.markRun',

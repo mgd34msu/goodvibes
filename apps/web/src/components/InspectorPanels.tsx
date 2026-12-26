@@ -969,17 +969,17 @@ export function InspectorPanels(props: {
             )}
 
             <div className="gv-card">
-              <strong>Spawn Parallel Subagent</strong>
+              <strong>New Agent Beside This Chat</strong>
               <input
                 className="gv-input"
-                placeholder="Subagent task title..."
+                placeholder="Title of its task"
                 value={delegateTitle}
                 onChange={(e) => setDelegateTitle(e.target.value)}
               />
               <textarea
                 className="gv-input"
                 rows={3}
-                placeholder="Prompt for child subagent..."
+                placeholder="What it is to do"
                 value={delegatePrompt}
                 onChange={(e) => setDelegatePrompt(e.target.value)}
               />
@@ -1011,10 +1011,11 @@ export function InspectorPanels(props: {
               <div className="gv-row-between">
                 <select
                   className="gv-select"
+                  aria-label="Program of the new agent"
                   value={delegateDriver}
                   onChange={(e) => setDelegateDriver(e.target.value as DriverId)}
                 >
-                  {DRIVER_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
+                  {DRIVER_IDS.map((id) => <option key={id} value={id}>{nameOfProgram(id)}</option>)}
                 </select>
                 <button
                   type="button"
@@ -1053,7 +1054,7 @@ export function InspectorPanels(props: {
                       setDelegateTargetNodeId(emptied(delegateTargetNodeId));
                       setDelegateRequiredCaps(emptied(delegateRequiredCaps));
                       setDelegateFallbackLocal((now) => now || now === delegateFallbackLocal);
-                      onNotify(whyHere ?? 'Subagent spawned in Fleet', 'success');
+                      onNotify(whyHere ?? 'The new agent has started', 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(err instanceof Error ? err.message : String(err), 'error');
@@ -1065,7 +1066,7 @@ export function InspectorPanels(props: {
                     }
                   }}
                 >
-                  {spawningDelegate ? 'Spawning…' : 'Spawn Subagent'}
+                  {spawningDelegate ? 'Starting…' : 'Start Agent'}
                 </button>
               </div>
             </div>
@@ -1283,9 +1284,9 @@ export function InspectorPanels(props: {
                 <strong>Checkpoints of This Chat ({checkpoints.length})</strong>
                 {checkpoints.map((cp) => (
                   <div key={cp.id} className="gv-row-between" style={{ fontSize: 12, gap: 6 }}>
-                    <span className="gv-row-wrap" style={{ gap: 4 }}>
-                      <span>{cp.label} · <code>{cp.commitSha.slice(0, 8)}</code></span>
-                      {cp.repoPath && <span className="gv-pill gv-mono">{cp.repoPath}</span>}
+                    <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                      {cp.label} · <code>{cp.commitSha.slice(0, 8)}</code>
+                      {cp.repoPath && <div className="gv-muted gv-mono">{cp.repoPath}</div>}
                     </span>
                     <button
                       type="button"

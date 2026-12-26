@@ -37,7 +37,7 @@ export const STATIC_MANIFESTS: Readonly<Record<string, ModuleManifest>> = {
     name: 'Schedules',
     version: '4.4.0',
     kind: 'tool-pack',
-    description: 'Work that starts by itself: once at a time, every so often, or by a cron line',
+    description: 'Work that starts by itself: once at a time, on days of the week, every so often, or by a cron line',
     capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.due', 'schedules.runs', 'schedules.markRun'],
   },
   'mod-watchers': {

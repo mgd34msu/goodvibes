@@ -720,7 +720,7 @@ describe('H2 & L11: Plugin providers without displayName & ModelPicker search fi
       expect(text).toContain('bare-plugin');
 
       // L11: searching by provider name "groq" shows Groq's models, NOT previously selected Anthropic's models
-      const searchInput = findInputByPlaceholder(doc.body, 'Search 50+ providers');
+      const searchInput = findInputByPlaceholder(doc.body, 'Search providers and models');
       await act(async () => {
         fireInputChange(searchInput, 'groq');
         await flushMicrotasks();
@@ -1368,10 +1368,16 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
       await act(async () => {
         fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Ship release notes');
       });
-      await act(async () => {
-        findButton(doc.body, 'Create Issue').click();
-        await flushMicrotasks();
-      });
+      const create = async (service: string): Promise<void> => {
+        const forms = doc.body.querySelectorAll('form').filter((one) => one.textContent.includes(`New Issue on ${service}`));
+        const submit = getReactProps(forms[0]!)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
+        await act(async () => {
+          submit({ preventDefault: noop });
+          await flushMicrotasks();
+        });
+        await act(async () => { await flushMicrotasks(); });
+      };
+      await create('Linear');
       expect(doc.body.textContent).toContain('ENG-101');
       expect(doc.body.textContent).toContain('Ship release notes');
 
@@ -1384,13 +1390,7 @@ describe('L13: Mutation list/panel refreshes across AutomationView, InfraView, a
         fireInputChange(findInputByPlaceholder(doc.body, 'Project, as ENG'), 'ENG');
         fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Audit mobile layout');
       });
-      const forms = doc.body.querySelectorAll('form').filter((one) => one.textContent.includes('New Issue on Jira'));
-      const submit = getReactProps(forms[0]!)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
-      await act(async () => {
-        submit({ preventDefault: noop });
-        await flushMicrotasks();
-      });
-      await act(async () => { await flushMicrotasks(); });
+      await create('Jira');
       expect(doc.body.textContent).toContain('ENG-202');
       expect(doc.body.textContent).toContain('Audit mobile layout');
     } finally {
@@ -1578,7 +1578,7 @@ describe('L14: Accessible aria-label coverage on icon-only buttons and toggle ch
         root.render(<PlacesView client={client} state={EMPTY_STATE} initialTab="schedules" onNotify={noop} />);
         await flushMicrotasks();
       });
-      expect(doc.body.querySelector('input[aria-label="Toggle schedule Daily Standup"]')).not.toBeNull();
+      expect(doc.body.querySelector('input[aria-label="Daily Standup is on"]')).not.toBeNull();
 
       // LibraryView skill preview close button aria-label
       await act(async () => {
@@ -1728,7 +1728,7 @@ describe('H5 standalone PhoneNodeView 403 fallback', () => {
       expect(doc.body.textContent).toContain('Approved');
       expect(doc.body.textContent).toContain('Draft');
       expect(doc.body.textContent).toContain('Disabled');
-      expect(doc.body.textContent).toContain('workspace');
+      expect(doc.body.textContent).toContain('Kept in GoodVibes');
 
       // Preview passes allowUnapproved: true
       const previewBtns = doc.body.querySelectorAll('button').filter((b) => b.textContent.includes('Preview'));

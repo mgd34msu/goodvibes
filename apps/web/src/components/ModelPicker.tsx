@@ -429,7 +429,7 @@ export function ModelPicker(props: {
         <div className="gv-row-between" style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
           <div className="gv-row">
             <Cpu size={16} />
-            <strong>Model Picker ({providers.length} Providers)</strong>
+            <strong>Choose a Model</strong>
           </div>
           <button type="button" className="gv-icon-btn" aria-label="Close model picker" onClick={onClose}><X size={16} /></button>
         </div>
@@ -439,7 +439,7 @@ export function ModelPicker(props: {
           <input
             autoFocus={shouldAutoFocusModelSearch()}
             className="gv-palette-input"
-            placeholder="Search 50+ providers or models (e.g. openai, claude, gemini, deepseek, ollama)..."
+            placeholder="Search providers and models"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             onKeyDown={(e) => {

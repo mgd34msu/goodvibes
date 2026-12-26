@@ -4,8 +4,9 @@
  */
 import { useCallback, useSyncExternalStore } from 'react';
 import { FORMS } from './kept-names.ts';
+import { fieldsOf, hearWindows, keepFields, keptText, tellWindows } from './own-copies.ts';
 import { errMsg } from './rpc-helpers.ts';
-import { alsoForgotten, safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
+import { alsoForgotten } from './safe-browser.ts';
 import { isStepUpCancelledError } from './step-up-rpc.ts';
 import { emptiedSince } from './typed-text.ts';
 import type { Notify } from './use-client-calls.ts';
@@ -20,30 +21,26 @@ export type ChangeForm = (now: KeptForm) => KeptForm;
 const forms = new Map<string, KeptForm>();
 /** The names of those that are on their way. */
 const sent = new Set<string>();
+/** What the change that is just being worked out takes out because it was sent. */
+let arrived: KeptForm | undefined;
 const listeners = new Set<() => void>();
 
 const tellAll = (): void => { for (const listener of listeners) listener(); };
 
-function parse(stored: string | null): KeptForm {
-  try {
-    const typed = JSON.parse(stored ?? '{}') as unknown;
-    if (typed === null || typeof typed !== 'object') return {};
-    return Object.fromEntries(Object.entries(typed).filter(([, text]) => typeof text === 'string' && text !== ''));
-  } catch {
-    return {};
-  }
-}
+const parse = (stored: string | null): KeptForm =>
+  Object.fromEntries(Object.entries(fieldsOf(stored)).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && entry[1] !== ''));
 
 function read(key: string): KeptForm {
-  const typed = forms.get(key) ?? parse(safeGetLocalStorage(key));
+  const typed = forms.get(key) ?? parse(keptText(key));
   forms.set(key, typed);
   return typed;
 }
 
-function write(key: string, typed: KeptForm): void {
+function write(key: string, change: KeptForm): void {
+  const before = read(key);
+  const typed = { ...before, ...change };
   forms.set(key, typed);
-  if (Object.values(typed).some(Boolean)) safeSetLocalStorage(key, JSON.stringify(typed));
-  else safeRemoveLocalStorage(key);
+  keepFields(key, typed, before);
   tellAll();
 }
 
@@ -58,18 +55,31 @@ export function useKeptForm(hostId: string, name: string): readonly [KeptForm, (
   const typed = useSyncExternalStore(subscribe, now, now);
   const type = useCallback((change: ChangeForm): void => {
     const before = read(key);
-    write(key, { ...before, ...change(before) });
+    arrived = undefined;
+    const next = change(before);
+    write(key, next);
+    if (arrived) tellWindows(key, arrived);
   }, [key]);
   return [typed, type];
 }
 
+// What was sent in another window is not sent here once more.
+hearWindows(FORMS, (key, fields) => {
+  const mine = read(key);
+  const gone = Object.entries(fields as KeptForm).filter(([field, text]) => text && mine[field] === text);
+  if (gone.length > 0) write(key, Object.fromEntries(gone.map(([field]) => [field, undefined])));
+});
+
 /** To be called when these fields are sent. The change that comes of it takes them out, but not what was typed since. */
 export function takenOut(fields: KeptForm): ChangeForm {
   const emptied = emptiedSince();
-  return (now) => Object.fromEntries(Object.keys(fields).map((field) => {
-    const [typed, was] = [now[field], fields[field]];
-    return [field, typed === undefined || was === undefined ? typed : emptied(was)(typed) || undefined];
-  }));
+  return (now) => {
+    arrived = fields;
+    return Object.fromEntries(Object.keys(fields).map((field) => {
+      const [typed, was] = [now[field], fields[field]];
+      return [field, typed === undefined || was === undefined ? typed : emptied(was)(typed) || undefined];
+    }));
+  };
 }
 
 /**

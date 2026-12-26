@@ -93,7 +93,7 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
-import { findFilesHere, withMentionedFiles, type FilePage } from '../mentioned-files.ts';
+import { findFilesHere, withMentionedFiles, writeFilesOf, type FilePage } from '../mentioned-files.ts';
 import { sendMessage, stopSending, unansweredMessage, type MessageHooks } from '../send-message.ts';
 import { placeOfSession, type StartedIn } from '../session-folder.ts';
 import { StreamingDeltaDeduplicator } from '../stream-dedup.ts';
@@ -642,8 +642,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
   if (parsed.prompt?.trim()) {
     const sessionId = state.activeSessionId;
     const folder = parsed.sshTarget ? undefined : folderHereOf(sessionId);
-    const message = await withMentionedFiles(activeClient, sessionId, parsed.prompt.trim(), folder, (note) => writeInlineErr(`${note}\n`), false);
-    await sendMessage(activeClient, 'turn.send', { sessionId, ...message }, messageHooksFor(parsed.prompt));
+    const message = await withMentionedFiles(activeClient, sessionId, parsed.prompt.trim(), folder, (note) => writeInlineErr(`${note}\n`));
+    await sendMessage(activeClient, 'turn.send', { sessionId, ...message }, {
+      ...messageHooksFor(parsed.prompt),
+      onSent: (messageId) => writeFilesOf(activeClient, sessionId, messageId, writeInline, Boolean(parsed.quiet)),
+    });
   }
 
   await new Promise<void>((resolveLoop) => {

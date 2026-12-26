@@ -134,6 +134,7 @@ export {
   type PlacesNow,
   type ProjectPlaces,
 } from './project-places.ts';
+export { START_FILES, START_FOLDERS } from './run-later.ts';
 export {
   buildSanitizedEnv,
   DANGEROUS_INJECTION_ENV_KEYS,

@@ -228,6 +228,20 @@ export function remembered<T>(ask: (path: string) => T): (path: string) => T {
   };
 }
 
+/**
+ * `resolveRealOrParent` for the many paths that are asked for while one command is prepared. Not for macOS: of an entry that is no
+ * link, only the folder it lies in can have another real path, but there also its case.
+ */
+export function rememberedRealPaths(lstat = remembered(pathEntryLstat)): (path: string) => string {
+  const realOf = remembered((path): string => {
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    if (!isAbsolute(path) || name === '' || name === '.' || name === '..') return resolveRealOrParent(path);
+    const folder = dirname(path);
+    return lstat(path)?.isSymbolicLink() ? resolveRealOrParent(path) : join(folder === '/' ? folder : realOf(folder), name);
+  });
+  return realOf;
+}
+
 /** Folders to compare many paths with. Only for real paths on Linux, where capital letters matter. */
 export class FolderSet {
   private readonly folders: ReadonlySet<string>;
@@ -1038,7 +1052,8 @@ export function ensurePrivateSafeTmpCwd(prefix: string): string {
   return verifiedFallback;
 }
 
-const CLOSED_HOME_SUBPATHS: readonly string[] = [
+/** Without the folders of browsers, see `closedInHome`. */
+export const CLOSED_HOME_SUBPATHS: readonly string[] = [
   '.ssh',
   '.aws',
   '.gnupg',
@@ -1139,32 +1154,6 @@ export const SEATBELT_ALLOWED_HOME_TOOLCHAINS: readonly string[] = [
   '.pyenv',
   '.rbenv',
 ];
-
-/**
- * Home subpaths that toolchains legitimately need read/exec access to (e.g. Cargo config,
- * `$HOME` toolchain & `$PATH` bin directories) but MUST be write-denied across Seatbelt,
- * bwrap, and Landlock so a command running with `cwd = $HOME` cannot plant persistent
- * host code-execution hooks (`rustc-wrapper`, `target.*.runner`, `~/.bun/bin/*`, `~/bin/*`, etc.).
- */
-export const SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES: ReadonlyArray<{ readonly sub: string; readonly kind: 'file' | 'dir' }> = [
-  { sub: '.cargo/config.toml', kind: 'file' },
-  { sub: '.cargo/config', kind: 'file' },
-  { sub: '.bun', kind: 'dir' },
-  { sub: '.cargo/bin', kind: 'dir' },
-  { sub: '.rustup', kind: 'dir' },
-  { sub: '.nvm', kind: 'dir' },
-  { sub: '.fnm', kind: 'dir' },
-  { sub: '.volta', kind: 'dir' },
-  { sub: '.asdf', kind: 'dir' },
-  { sub: '.local/share/mise', kind: 'dir' },
-  { sub: '.local/bin', kind: 'dir' },
-  { sub: '.pyenv', kind: 'dir' },
-  { sub: '.rbenv', kind: 'dir' },
-  { sub: 'bin', kind: 'dir' },
-];
-
-export const SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS: readonly string[] =
-  SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES.map((e) => e.sub);
 
 const PROTECTED_COVER_ROOTS: ReadonlySet<string> = new Set([
   '/',

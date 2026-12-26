@@ -364,6 +364,7 @@ const CHANGES = {
   devices: ({ listChanges }: ClientRuntimeState) => listChanges?.['devices'],
   board: ({ boardChanges }: ClientRuntimeState) => boardChanges,
   proposals: ({ skillProposalChanges }: ClientRuntimeState) => skillProposalChanges,
+  agents: ({ fleet }: ClientRuntimeState) => fleet,
 };
 export type ChangeKind = keyof typeof CHANGES;
 const CHANGE_KINDS = Object.keys(CHANGES) as ChangeKind[];

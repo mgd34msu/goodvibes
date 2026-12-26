@@ -5,7 +5,6 @@ import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   firstChars,
   permissionModeToAutonomyLevel,
-  sentParts,
   type ApprovalScope,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -39,7 +38,7 @@ import {
 import type { OpenHost } from '../host-connection.ts';
 import { sendMessage, type FileToSend, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-outputs.ts';
-import { withMentionedFiles } from '../mentioned-files.ts';
+import { withMentionedFiles, writeFilesOf } from '../mentioned-files.ts';
 import { historyProblem, loadCliHistory } from '../prompt-history.ts';
 import {
   installSshToolOverrides,
@@ -64,7 +63,6 @@ import { HOST_OVER_SSH } from '../tui/setting-switches.ts';
 import { getAllTuiThemes, resolveTuiTheme } from '../tui/themes.ts';
 import type { OpenedWindow } from '../tui/tui-state.ts';
 import type { TypedAhead } from '../tui/typed-ahead.ts';
-import { filesNotice } from '../tui-helpers.ts';
 import { runTypedCommand, type CommandStarter, type CommandView } from '../typed-command.ts';
 import { TerminalUsageMachines } from '../usage-machines.ts';
 import { answerSoon, contextWindowOf, failureText } from '../waiting-note.ts';
@@ -523,13 +521,14 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
 
     if (trimmed.startsWith('/')) {
       const [cmdName, ...rest] = trimmed.slice(1).split(/\s+/);
+      const typed = trimmed.slice(1 + (cmdName?.length ?? 0)).trim();
       const cmd = cmdName ? slashMap.get(cmdName.toLowerCase()) : undefined;
       if (!cmd) {
         const handledByPlugin = cmdName && !parsed.sshTarget
           ? await tryInvokePluginSlashCommand({
               client: activeClient,
               cmdName,
-              args: rest.join(' '),
+              args: typed,
               sessionId: curSid,
               cwd: folderOf(curSid),
               out: hooks.out,
@@ -546,7 +545,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           return;
         }
       } else {
-        await cmd.run(rest, { ...hooks.buildContext(), commandView: hooks.commandView });
+        await cmd.run(rest, { ...hooks.buildContext(), typed, commandView: hooks.commandView });
         return;
       }
     }
@@ -556,15 +555,11 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     let contentToSend = trimmed;
     let attachments: readonly FileToSend[] = hooks.attachments ?? [];
     if (!isProgramCommand) {
-      // With `onSend`, the message shown says which files it came with.
-      const isShown = hooks.onSend !== undefined;
       const named = await withMentionedFiles(
-        activeClient, curSid, trimmed, parsed.sshTarget ? undefined : folderHereOf(curSid), (note) => hooks.errOut(`${note}\n`), isShown,
+        activeClient, curSid, trimmed, parsed.sshTarget ? undefined : folderHereOf(curSid), (note) => hooks.errOut(`${note}\n`),
       );
       contentToSend = named.content;
       attachments = [...attachments, ...named.attachments];
-      const along = isShown || parsed.quiet ? [] : sentParts(contentToSend).files.filter(({ missing }) => missing === undefined);
-      if (along.length > 0) hooks.out(`${filesNotice(along)}\n`);
     }
     const canRead = canReadHere();
     const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, canRead, () =>
@@ -579,7 +574,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       ...hooks.messageHooks,
       onSent: (messageId) => {
         hooks.messageHooks.onSent?.(messageId);
-        hooks.onSend?.(content, messageId);
+        // With `onSend`, the message shown says which files it came with.
+        if (hooks.onSend) hooks.onSend(content, messageId);
+        else writeFilesOf(activeClient, curSid, messageId, hooks.out, Boolean(parsed.quiet));
       },
       onFailed: (err) => {
         // They go with the message when that is sent again.

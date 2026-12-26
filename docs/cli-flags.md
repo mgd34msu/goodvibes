@@ -103,7 +103,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `--ssh <destination>` | Attach interactive TUI session tools to a remote SSH host (`native` driver only; remote-only isolation enforced) |
 | `--theme <id>` | Terminal ANSI theme (14 bundled themes, `auto`, or `system`) |
 | `--no-color` | Disable ANSI colors |
-| `--hostname`, `--host <host>` | Bind host for `goodvibes daemon`, `goodvibes web`, or `goodvibes relay serve` |
+| `--hostname`, `--host <host>` | Bind host for `goodvibes daemon`, `goodvibes web`, or `goodvibes relay serve`. With an address in your network, the service listens at `127.0.0.1` as well, for the apps on this computer |
 | `--port <0..65535>` | Bind port for `goodvibes daemon`, `goodvibes web`, or `goodvibes relay serve` |
 | `--open` | Automatically open the browser URL (e.g. `goodvibes web --open`) |
 | `--watch` | Enable continuous watch mode where supported |

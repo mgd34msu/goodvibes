@@ -75,7 +75,7 @@ export interface GitFilterPlan {
 
 const READING = new Set(['status', 'diff', 'diff-files', 'diff-index']);
 const WRITING = new Set([
-  'add', 'apply', 'checkout', 'checkout-index', 'cherry-pick', 'commit', 'hash-object', 'merge', 'read-tree', 'rebase',
+  'add', 'apply', 'checkout', 'checkout-index', 'cherry-pick', 'commit', 'hash-object', 'merge', 'merge-recursive', 'merge-tree', 'read-tree', 'rebase',
   'reset', 'restore', 'revert', 'rm', 'stash', 'switch', 'update-index',
 ]);
 
@@ -112,6 +112,7 @@ const UNKNOWN_OPTION = 129;
 function filterUse(args: readonly string[]): 'reads' | 'writes' | undefined {
   const i = commandAt(args);
   const command = args[i] ?? '';
+  if (command === 'cat-file') return args[i + 1] === '--filters' ? 'writes' : undefined;
   if (command === 'worktree') return args[i + 1] === 'add' ? 'writes' : args[i + 1] === 'remove' ? 'reads' : undefined;
   return READING.has(command) ? 'reads' : WRITING.has(command) ? 'writes' : undefined;
 }

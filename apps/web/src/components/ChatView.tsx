@@ -1285,7 +1285,7 @@ export function ChatView(props: {
         putBack(targetBranch.id, { content, attachments }, sentAt, err);
       }
       isInBranch = true;
-      if (change) endEdited(editedId);
+      if (change) endEdited(editedId, change.text);
       if (!isSent || unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       onNotify('Sent in a branch of its own. The chat before it is kept.', 'success');
     } catch (err) {

@@ -93,6 +93,7 @@ import {
   isLoopbackHostName,
   isPrincipalAllowedProject,
   isValidWildcardOriginPattern,
+  needsLocalAddress,
   ownBrowserOrigins,
   requestPrincipalStorage,
   toPrincipalKey,
@@ -347,7 +348,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     powerManager: null,
     activeBrowserHandle: null,
     activePaymentsHandle: null,
-    recordings: null,
+    voice: null,
     mailFiles: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
@@ -830,7 +831,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       dataDir,
     );
     const nextMessages = new NextMessages(sink);
-    const provenance = createSessionProvenanceTracker({ sink, live, isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId) });
+    const provenance = createSessionProvenanceTracker({
+      sink,
+      live,
+      isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId),
+      hasOtherParty: (sessionId) => engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other',
+    });
     const codeIndexStores = new Map<string, CodeIndexStore>();
     cleanupRefs.codeIndexStores = codeIndexStores;
     const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
@@ -842,7 +848,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const mcpPinStore = new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json'));
 
     let daemonCtxRef: DaemonContext | undefined;
-    const getBoundPort = (): number => cleanupRefs.server?.port ?? requestedPort;
+    const getBoundPort = (): number => cleanupRefs.servers[0]?.port ?? requestedPort;
     const auth = createDaemonAuthManager({
       host,
       requestedPort,
@@ -1566,6 +1572,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     let clearCoreToolSessionRef: (sessionId: string) => void = () => {};
 
     const channelBridge = createDaemonChannelBridge({
+      dataDir,
       sink,
       engine,
       channelReplies,
@@ -1736,6 +1743,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isSurfaceLeader,
       markTriggerOrigin: provenance.markTriggerOrigin,
       isTriggerOrigin: provenance.isTriggerOrigin,
+      worksByItself: provenance.worksByItself,
       markDelegatedChild: provenance.markDelegatedChild,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
@@ -1855,7 +1863,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activeClusterPowerIds,
       activeSchedulePowerIds,
       getBoundPort,
-      isServerBound: () => Boolean(cleanupRefs.server),
+      isServerBound: () => cleanupRefs.servers.length > 0,
       isDaemonIdle,
       secretValuesProvider,
       resolvePrimaryWorkspaceRoot,
@@ -1947,10 +1955,21 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     bootTimer.startPhase('listenMs');
     await cleanupRefs.startNotice?.stop();
-    const server = httpRouter.createBunServer();
+    const server = httpRouter.createBunServer(host, requestedPort);
+    cleanupRefs.servers.push(server);
+    const actualPort = server.port ?? requestedPort;
+    let hasLocalAddress = false;
+    if (needsLocalAddress(host)) {
+      try {
+        // At the same port, which previews and their tunnels leave alone.
+        cleanupRefs.servers.push(httpRouter.createBunServer('127.0.0.1', actualPort));
+        hasLocalAddress = true;
+      } catch (err) {
+        logProblem(`GoodVibes is reached at ${host} only, as port ${actualPort} of 127.0.0.1 is taken`, err, dataDir);
+      }
+    }
     bootTimer.endPhase('listenMs');
-    cleanupRefs.server = server;
-    preview.setDaemonServedPort(server.port ?? requestedPort);
+    preview.setDaemonServedPort(actualPort);
     if (!options.checkStartOnly) getReadyForPages(daemonCtx);
 
     if (
@@ -2014,7 +2033,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
     }
 
-    const actualPort = server.port ?? requestedPort;
     const connectableHost = host === '0.0.0.0'
       ? '127.0.0.1'
       : host === '::' || host === '[::]'
@@ -2023,11 +2041,22 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           ? `[${host}]`
           : host;
     const httpUrl = `http://${connectableHost}:${actualPort}`;
-    const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
+    const localHost = hasLocalAddress ? '127.0.0.1' : connectableHost;
+    const localUrl = `http://${localHost}:${actualPort}`;
+    const wsUrl = `ws://${localHost}:${actualPort}/ws`;
     if (options.writeDiscoveryFile !== false && !options.checkStartOnly) {
       writeFileAtomic(
         discoveryPath,
-        JSON.stringify({ pid: process.pid, host, port: actualPort, url: httpUrl, wsUrl, token, startedAt: Date.now() }, null, 2),
+        JSON.stringify({
+          pid: process.pid,
+          host: hasLocalAddress ? localHost : host,
+          port: actualPort,
+          url: localUrl,
+          wsUrl,
+          token,
+          startedAt: Date.now(),
+          ...(hasLocalAddress ? { listensAt: host } : {}),
+        }, null, 2),
         { mode: 0o600, ensurePrivateParent: true },
       );
     }
@@ -2100,7 +2129,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       autoUpdater,
       unsubRuntimeEvents,
       activePreviewTunnels,
-      server,
       hub,
       deviceRequests,
       pluginHost,
@@ -2143,6 +2171,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       port: actualPort,
       host,
       url: httpUrl,
+      localUrl,
       wsUrl,
       token,
       dataDir,
@@ -2209,8 +2238,10 @@ export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './bo
 export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export { setUpAsInTerminal } from './daemon-cli.ts';
+export { withMentionedFiles } from './mentioned-files.ts';
 export { ProjectFiles, type FoundFiles } from './project-files.ts';
 export { startWhenThereIsRoom } from './room-to-start.ts';
+export { roomForTexts } from './texts-in-window.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isStartCheck,

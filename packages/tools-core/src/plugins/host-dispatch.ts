@@ -20,18 +20,17 @@ import {
 import {
   sanitizeHookUpdatedInput,
 } from './confinement.ts';
+import { runForPlugin } from './host-calls.ts';
 import { pluginFolders } from './plugin-folders.ts';
 import {
   isPluginEventEmissionAllowed,
   isPluginEventSubscriptionAllowed,
+  LIMITED_PLUGIN_MEMORY_BYTES,
   normalizePluginCommandName,
   type PluginPanelRenderedOutput,
 } from './sandbox-worker.ts';
 import {
   MAX_PLUGIN_EVENT_DEPTH,
-  MAX_PLUGIN_EVENT_PENDING,
-  MAX_PLUGIN_EVENTS_PER_WINDOW,
-  PLUGIN_EVENT_WINDOW_MS,
   type ActivePluginRecord,
   type PluginCommandInvokeContext,
   type PluginCommandInvokeResult,
@@ -62,8 +61,8 @@ import {
 type HookOwner = `${'plugin' | 'hook-pack'}:${string}`;
 
 /** A plugin or a hook pack goes, and what its hooks run with it. */
-export function endHookCommands({ hookCommands }: Pick<PluginHostDispatchContext, 'hookCommands'>, owner: HookOwner): void {
-  for (const [command, its] of hookCommands) if (its === owner) command.abort(new Error('It was turned off or loaded again'));
+export function endHooks({ hookRuns }: Pick<PluginHostDispatchContext, 'hookRuns'>, owner: HookOwner): void {
+  for (const [run, its] of hookRuns) if (its === owner) run.abort(new Error('It was turned off or loaded again'));
 }
 
 export interface PluginHostDispatchContext {
@@ -73,18 +72,14 @@ export interface PluginHostDispatchContext {
   readonly bundleLoader: BundleActivationLoader;
   readonly callbacks: PluginRuntimeHostCallbacks;
   readonly hostEventListeners: Map<string, Set<PluginHostEventListener>>;
-  readonly pluginEventWindows: Map<string, { count: number; windowStartMs: number }>;
-  readonly activeEventReservationsByPlugin: Map<string, Set<() => void>>;
-  /** The commands of hooks that run, each with the plugin or the hook pack it belongs to. */
-  readonly hookCommands: Map<AbortController, HookOwner>;
+  /** The hooks that run, each with the plugin or the hook pack it belongs to. */
+  readonly hookRuns: Map<AbortController, HookOwner>;
   readonly eventDepthStore: AsyncLocalStorage<number>;
   readonly workspaceRoot?: string | undefined;
   readonly getWorkspaceRootFn?: (() => string) | undefined;
   readonly resolveSessionWorkspaceRootFn?: ((sessionId: string) => string | undefined) | undefined;
   readonly timeoutMs?: number | undefined;
   readonly isDisposed: () => boolean;
-  readonly getPendingEventCount: () => number;
-  readonly setPendingEventCount: (next: number) => void;
   readonly isOsContainmentRequired: () => boolean;
   readonly getEffectiveWorkspaceRoot: () => string;
 }
@@ -385,6 +380,21 @@ export async function runPluginHooks(
     };
   };
 
+  /** What a hook runs ends with its `signal`: when the user stops it, when the reply is stopped, or when the plugin goes. */
+  const startHook = (source: 'plugin' | 'hook-pack', name: string): { readonly signal: AbortSignal; readonly end: () => void } => {
+    const stopped = new AbortController();
+    const ending = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
+    ctx.hookRuns.set(stopped, `${source}:${name}`);
+    const ended = ctx.callbacks.onHookRun?.({ name, stage, target, sessionId, stop: () => stopped.abort(new HookStoppedError()) });
+    return {
+      signal: ending,
+      end: () => {
+        ctx.hookRuns.delete(stopped);
+        ended?.(ending.aborted);
+      },
+    };
+  };
+
   const executePromptRule = (params: {
     readonly sourceId: string;
     readonly hookId: string;
@@ -505,16 +515,7 @@ export async function runPluginHooks(
         return undefined;
       }
     }
-    const stopped = new AbortController();
-    const ending = signal ? AbortSignal.any([signal, stopped.signal]) : stopped.signal;
-    ctx.hookCommands.set(stopped, `${params.source}:${params.sourceId}`);
-    const ended = ctx.callbacks.onHookRun?.({
-      name: params.sourceId,
-      stage,
-      target,
-      sessionId,
-      stop: () => stopped.abort(new HookStoppedError()),
-    });
+    const run = startHook(params.source, params.sourceId);
     try {
       const requireContainment = ctx.isOsContainmentRequired();
       const input = new TextEncoder().encode(JSON.stringify(params.currentPayload));
@@ -527,7 +528,7 @@ export async function runPluginHooks(
             cwd,
             payload: params.currentPayload,
             timeoutMs: params.timeoutMs,
-            signal: ending,
+            signal: run.signal,
             ...(requireContainment ? { requireOsContainment: true } : {}),
             ...(params.readOnlyCwd ? { readOnlyCwd: true } : {}),
           })
@@ -536,7 +537,7 @@ export async function runPluginHooks(
             workspaceRoot: hookWorkspaceRoot,
             input,
             timeoutMs: params.timeoutMs,
-            signal: ending,
+            signal: run.signal,
             maxOutputBytes: MAX_HOOK_ANSWER_BYTES,
             useBubblewrap: true,
             boundary: requireContainment ? 'required' : 'host-allowed',
@@ -552,7 +553,7 @@ export async function runPluginHooks(
               ...(input.length <= MAX_HOOK_VARIABLE_BYTES ? { GOODVIBES_HOOK_PAYLOAD: new TextDecoder().decode(input) } : {}),
             },
           });
-      if (cmdRes.aborted) throw ending.reason;
+      if (cmdRes.aborted) throw run.signal.reason;
       if (cmdRes.truncated && isPreStage) {
         const reason = `${params.source} "${params.sourceId}" command rule "${params.hookId}": ${HOOK_ANSWER_TOO_LONG}`;
         results.push({ pluginId: params.sourceId, pattern: params.pattern, source: params.source, error: reason });
@@ -634,8 +635,7 @@ export async function runPluginHooks(
         };
       }
     } finally {
-      ctx.hookCommands.delete(stopped);
-      ended?.(ending.aborted);
+      run.end();
     }
     return undefined;
   };
@@ -707,13 +707,14 @@ export async function runPluginHooks(
         continue;
       }
 
+      const run = startHook('plugin', active.id);
       try {
-        const res = await hook.invoke({
+        const res = await runForPlugin(run.signal, () => hook.invoke({
           ...currentPayload,
           stage,
           ...(target ? { target } : {}),
           ...(trustedToolName !== undefined ? { toolName: trustedToolName } : {}),
-        });
+        }));
         results.push({
           pluginId: active.id,
           pattern: hook.pattern,
@@ -765,6 +766,9 @@ export async function runPluginHooks(
           source: 'plugin',
           error: msg,
         });
+        if (isPreStage && err instanceof HookStoppedError) return { stage, allowed: false, reason: msg, invoked, results, ...buildExtras() };
+      } finally {
+        run.end();
       }
     }
   }
@@ -868,7 +872,7 @@ export function reservePluginEventEmit(
   sourcePluginId: string,
   eventName: string,
   trustTier?: PluginTrustTier,
-): { readonly inheritedDepth: number; readonly release: () => void } {
+): { readonly inheritedDepth: number } {
   if (ctx.isDisposed()) {
     throw new Error('PluginRuntimeHost has been disposed.');
   }
@@ -892,56 +896,7 @@ export function reservePluginEventEmit(
     ctx.callbacks.log?.(sourcePluginId, 'warn', reason);
     throw new Error(reason);
   }
-  if (ctx.getPendingEventCount() >= MAX_PLUGIN_EVENT_PENDING) {
-    const reason = `Plugin event bus pending limit (${MAX_PLUGIN_EVENT_PENDING}) exceeded for "${trimmed}".`;
-    ctx.callbacks.log?.(sourcePluginId, 'warn', reason);
-    throw new Error(reason);
-  }
-  const now = Date.now();
-  let win = ctx.pluginEventWindows.get(sourcePluginId);
-  if (!win || now - win.windowStartMs >= PLUGIN_EVENT_WINDOW_MS) {
-    win = { count: 0, windowStartMs: now };
-    ctx.pluginEventWindows.set(sourcePluginId, win);
-  }
-  if (win.count >= MAX_PLUGIN_EVENTS_PER_WINDOW) {
-    const reason = `Plugin "${sourcePluginId}" exceeded event emission rate limit (${MAX_PLUGIN_EVENTS_PER_WINDOW} events per ${PLUGIN_EVENT_WINDOW_MS}ms).`;
-    ctx.callbacks.log?.(sourcePluginId, 'warn', reason);
-    throw new Error(reason);
-  }
-  win.count += 1;
-  ctx.setPendingEventCount(ctx.getPendingEventCount() + 1);
-  let released = false;
-  const release = (): void => {
-    if (released) return;
-    released = true;
-    ctx.setPendingEventCount(Math.max(0, ctx.getPendingEventCount() - 1));
-    const bucket = ctx.activeEventReservationsByPlugin.get(sourcePluginId);
-    if (bucket) {
-      bucket.delete(release);
-      if (bucket.size === 0) {
-        ctx.activeEventReservationsByPlugin.delete(sourcePluginId);
-      }
-    }
-  };
-  let bucket = ctx.activeEventReservationsByPlugin.get(sourcePluginId);
-  if (!bucket) {
-    bucket = new Set();
-    ctx.activeEventReservationsByPlugin.set(sourcePluginId, bucket);
-  }
-  bucket.add(release);
-  return {
-    inheritedDepth: nextDepth,
-    release,
-  };
-}
-
-export function releasePluginEventReservations(ctx: PluginHostDispatchContext, pluginId: string): void {
-  const bucket = ctx.activeEventReservationsByPlugin.get(pluginId);
-  if (!bucket) return;
-  for (const release of [...bucket]) {
-    release();
-  }
-  ctx.activeEventReservationsByPlugin.delete(pluginId);
+  return { inheritedDepth: nextDepth };
 }
 
 export async function emitPluginEvent(
@@ -951,7 +906,6 @@ export async function emitPluginEvent(
   sourcePluginId = 'host',
   internalOpts?: {
     readonly inheritedDepth?: number | undefined;
-    readonly preReservedPending?: boolean | undefined;
     readonly sourceTrustTier?: PluginTrustTier | undefined;
     readonly isSystemSource?: boolean | undefined;
   },
@@ -992,15 +946,6 @@ export async function emitPluginEvent(
     const reason = `Plugin event dispatch depth limit (${MAX_PLUGIN_EVENT_DEPTH}) exceeded for "${trimmed}".`;
     ctx.callbacks.log?.(sourcePluginId, 'warn', reason);
     return { eventName: trimmed, sourcePluginId, delivered: 0, dropped: true, reason, errors: [reason] };
-  }
-  if (!internalOpts?.preReservedPending && ctx.getPendingEventCount() >= MAX_PLUGIN_EVENT_PENDING) {
-    const reason = `Plugin event bus pending limit (${MAX_PLUGIN_EVENT_PENDING}) exceeded for "${trimmed}".`;
-    ctx.callbacks.log?.(sourcePluginId, 'warn', reason);
-    return { eventName: trimmed, sourcePluginId, delivered: 0, dropped: true, reason, errors: [reason] };
-  }
-
-  if (!internalOpts?.preReservedPending) {
-    ctx.setPendingEventCount(ctx.getPendingEventCount() + 1);
   }
   let delivered = 0;
   const errors: string[] = [];
@@ -1047,9 +992,29 @@ export async function emitPluginEvent(
   };
   const scopedEventWorkspaceRoot = resolveSystemEventWorkspaceRoot();
 
-  try {
-    await runWithPluginWorkspaceRoot(scopedEventWorkspaceRoot, () =>
-      ctx.eventDepthStore.run(effectiveDepth, async () => {
+  /** Gives it to a plugin that listens. Tells why the plugin couldn't take it. */
+  const giveTo = async ({ id, instance, events, unloadState }: ActivePluginRecord): Promise<string | undefined> => {
+    const problem = (level: string, reason: string): string => {
+      ctx.callbacks.log?.(id, level, reason);
+      return reason;
+    };
+    try {
+      const outcome = await events.give(effectiveDepth, payload, async () => {
+        if (unloadState.unloaded) return;
+        await instance.emitEvent(trimmed, payload);
+      });
+      if (outcome === 'given') return undefined;
+      const room = LIMITED_PLUGIN_MEMORY_BYTES / 1024 / 1024;
+      return problem('warn', `Plugin "${id}" is ${room} MB behind with its events, so it doesn't hear of "${trimmed}".`);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      problem('error', `Event "${trimmed}" listener error: ${reason}`);
+      return reason;
+    }
+  };
+
+  await runWithPluginWorkspaceRoot(scopedEventWorkspaceRoot, () =>
+    ctx.eventDepthStore.run(effectiveDepth, async () => {
       if (ctx.callbacks.emitEvent) {
         try {
           await ctx.callbacks.emitEvent(trimmed, payload, sourcePluginId);
@@ -1075,35 +1040,21 @@ export async function emitPluginEvent(
         }
       }
 
-      const orderedPlugins = [...ctx.activePlugins.values()].sort((a, b) => a.id.localeCompare(b.id));
-      for (const active of orderedPlugins) {
-        if (active.unloadState.unloaded || active.instance.disposed) continue;
+      const listening = [...ctx.activePlugins.values()].sort((a, b) => a.id.localeCompare(b.id)).filter((active) => {
+        if (active.unloadState.unloaded || active.instance.disposed) return false;
         // Never re-deliver a plugin's own emitted event back into the emitting plugin
-        if (!isSystemSource && active.id === sourcePluginId) continue;
+        if (!isSystemSource && active.id === sourcePluginId) return false;
         const grantedSet = new Set<string>(active.instance.grantedCapabilities);
-        if (!isPluginEventSubscriptionAllowed(trimmed, active.trustTier, grantedSet).allowed) {
-          continue;
-        }
-        const subscribed = active.eventSubscriptions.some(
-          (s) => s.eventName === trimmed || s.eventName === '*',
-        );
-        if (!subscribed) continue;
-        try {
-          await active.instance.emitEvent(trimmed, payload);
-          delivered += 1;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          ctx.callbacks.log?.(active.id, 'error', `Event "${trimmed}" listener error: ${msg}`);
-          errors.push(msg);
-        }
+        return isPluginEventSubscriptionAllowed(trimmed, active.trustTier, grantedSet).allowed
+          && active.eventSubscriptions.some((s) => s.eventName === trimmed || s.eventName === '*');
+      });
+      // All at the same time: what one of them does with it can take as long as it likes
+      for (const problem of await Promise.all(listening.map(giveTo))) {
+        if (problem === undefined) delivered += 1;
+        else errors.push(problem);
       }
-      }),
-    );
-  } finally {
-    if (!internalOpts?.preReservedPending) {
-      ctx.setPendingEventCount(Math.max(0, ctx.getPendingEventCount() - 1));
-    }
-  }
+    }),
+  );
 
   return {
     eventName: trimmed,

@@ -39,12 +39,14 @@ import { readProjectRemotes, type ForgeAddresses } from './forge-repositories.ts
 import { HeldFiles } from './held-files.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
+import { failedCommit, failedGit } from './not-committed.ts';
 import { restoreHiddenCheckpoint } from './restore.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
 import { addToIndex, keepLeftOutFiles } from './sparse-checkout.ts';
 import { findUnmoved, markSubmodules } from './submodule-commits.ts';
 import { describeSubmoduleWork, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
 import { whenAllEnded } from './when-all-ended.ts';
+import { describePassedOver, describeWithoutCommit, findPassedOver, findWithoutCommit, namesFrom } from './without-commit.ts';
 import { readHead } from './without-git.ts';
 import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
 export { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, GitHardeningError, leavesSubmodules };
@@ -1815,7 +1817,8 @@ export async function listUntrackedRepositories(cwd: string, c: VcsContainmentOp
   return found;
 }
 
-export async function stageFiles(cwd: string, paths: readonly string[], containment?: VcsContainmentOptions): Promise<void> {
+/** Says what Git could not take in of what was asked for, if there is any. It is an error when that is all of it. */
+export async function stageFiles(cwd: string, paths: readonly string[], containment?: VcsContainmentOptions): Promise<string | undefined> {
   if (paths.length === 0) throw new Error('stageFiles requires at least one path');
   const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
   const absRoot = resolve(safeCwd);
@@ -1823,25 +1826,46 @@ export async function stageFiles(cwd: string, paths: readonly string[], containm
   const c = pickContainment(containment);
   const names = await findNameBytes(safeCwd, safePaths, c);
   const { open, closed } = await findClosedFiles(safeCwd, names, c);
+  const notes: string[] = [];
   if (open.names.length > 0) {
     const hasFolder = open.names.some((name) => look(Buffer.concat([Buffer.from(`${safeCwd}/`), name]))?.isDirectory());
     // Git goes only into submodules that are among what it is given.
     const { unmoved, others } = hasFolder ? await findUnmoved(safeCwd) : { unmoved: [], others: [] };
     const leftOut = [...unmoved.map(withoutSubmodule), ...open.without.map(without)];
-    const res = leftOut.length === 0
-      ? await onNames(open.names, c, (where, opts) => git(safeCwd, ['--literal-pathspecs', 'add', ...where], { ...opts, submodules: others }))
-      : await git(safeCwd, ['add', '--pathspec-from-file=-', '--pathspec-file-nul'], {
+    const add = (some: readonly Buffer[], excluded: readonly Buffer[]): Promise<GitExecResult> => (excluded.length === 0
+      ? onNames(some, c, (where, opts) => git(safeCwd, ['--literal-pathspecs', 'add', ...where], { ...opts, submodules: others }))
+      : git(safeCwd, ['add', '--pathspec-from-file=-', '--pathspec-file-nul'], {
           ...c,
           submodules: others,
-          input: joinNames([...open.names.map((name) => (name.toString() === '.' ? name : Buffer.concat([Buffer.from(':(literal)'), name]))), ...leftOut]),
-        });
-    if (!res.ok) throw new Error(`git add failed: ${res.stderr}`);
+          input: joinNames([...some.map((name) => (name.toString() === '.' ? name : Buffer.concat([Buffer.from(':(literal)'), name]))), ...excluded]),
+        }));
+    let res: GitExecResult | undefined = await add(open.names, leftOut);
+    const top = discoverRepoLayout(safeCwd).worktreeRoot ?? absRoot;
+    const asked = namesFromTop(top, safeCwd, open.names);
+    const unborn = res.exitCode !== 128 ? [] : (await findWithoutCommit(safeCwd, c))
+      .filter((name) => asked.has('') || [...asked.keys()].some((one) => isAtOrIn(name, [one]) || isAtOrIn(one, [name])));
+    if (unborn.length > 0) {
+      notes.push(describeWithoutCommit(namesFrom(safeCwd, unborn)));
+      const rest = [...asked].flatMap(([name, bytes]) => (isAtOrIn(name, unborn) ? [] : [bytes]));
+      res = rest.length === 0 ? undefined : await add(rest, [...leftOut, ...unborn.map(without)]);
+    }
+    if (res?.ok === false) throw failedGit(safeCwd, 'git add', res);
+    const passedOver = await findPassedOver(top, [...asked.keys()].filter((name) => !isAtOrIn(name, unborn)), c);
+    if (passedOver.length > 0) notes.push(describePassedOver(namesFrom(safeCwd, passedOver)));
+    if (closed.length === 0 && [...asked.keys()].every((name) => isAtOrIn(name, [...unborn, ...passedOver]))) throw new Error(notes.join(' '));
   }
   if (closed.length > 0) {
     const input = joinNames(closed.map((name) => Buffer.from(`:(top,literal)${name}`, 'latin1')));
     const res = await git(safeCwd, ['add', '--pathspec-from-file=-', '--pathspec-file-nul'], { ...c, submodules: [], takesClosed: true, input });
-    if (!res.ok) throw new Error(`git add failed: ${res.stderr}`);
+    if (!res.ok) throw failedGit(safeCwd, 'git add', res);
   }
+  return notes.length > 0 ? notes.join(' ') : undefined;
+}
+
+/** Names in `cwd` with those they have from the top of the repository, as `listGit` gives them. */
+function namesFromTop(top: string, cwd: string, names: readonly Buffer[]): ReadonlyMap<string, Buffer> {
+  const below = textName(relative(top, cwd));
+  return new Map(names.map((name) => [name.toString() === '.' ? below : join(below, name.toString('latin1')), name]));
 }
 
 interface FilesToStage {
@@ -1856,8 +1880,7 @@ async function findClosedFiles(cwd: string, names: readonly Buffer[], c: VcsCont
   const { worktreeRoot } = discoverRepoLayout(cwd);
   const places = worktreeRoot === undefined ? [] : closedNamesIn(worktreeRoot);
   if (worktreeRoot === undefined || places.length === 0) return { open: { names, without: [] }, closed: [] };
-  const below = textName(relative(worktreeRoot, cwd));
-  const asked = new Map(names.map((name) => [name.toString() === '.' ? below : join(below, name.toString('latin1')), name]));
+  const asked = namesFromTop(worktreeRoot, cwd, names);
   const inClosed = [...asked.keys()].filter((name) => isAtOrIn(name, places));
   const inAsked = places.filter((place) => asked.has('') || isAtOrIn(place, [...asked.keys()]));
   const open = { names: [...asked].flatMap(([name, bytes]) => (inClosed.includes(name) ? [] : [bytes])), without: inAsked };
@@ -1886,7 +1909,7 @@ export async function unstageFiles(cwd: string, paths: readonly string[], contai
 
 async function unstageNames(cwd: string, names: readonly Buffer[], c: VcsContainmentOptions): Promise<void> {
   const res = await onNames(names, c, (where, opts) => git(cwd, ['--literal-pathspecs', 'reset', ...where], opts));
-  if (!res.ok) throw new Error(`git reset failed: ${res.stderr}`);
+  if (!res.ok) throw failedGit(cwd, 'git reset', res);
 }
 
 /**
@@ -1907,7 +1930,7 @@ async function isMoreStagedThanFolder(cwd: string, folder: string, c: VcsContain
 async function readStagedFolder(cwd: string, folder: string, c: VcsContainmentOptions, indexOpts: GitExecOptions): Promise<void> {
   const must = async (args: readonly string[], opts: GitExecOptions): Promise<string> => {
     const res = await git(cwd, args, opts);
-    if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
+    if (!res.ok) throw await failedCommit(cwd, res, c);
     return res.stdout.trim();
   };
   if ((await git(cwd, ['rev-parse', '--verify', '--quiet', 'HEAD'], c)).ok) {
@@ -1957,7 +1980,7 @@ export async function commitStaged(
   } else {
     res = await git(cwd, args, { ...c, env: dates, submodules: [], hookRun, onStart: (pid) => onStart?.(pid, undefined) });
   }
-  if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
+  if (!res.ok) throw await failedCommit(cwd, res, c);
   const head = await git(cwd, ['rev-parse', 'HEAD'], c);
   if (!head.ok) throw new Error(`git rev-parse HEAD failed: ${head.stderr || head.stdout}`);
   return { sha: head.stdout.trim(), summary: res.stdout.trim().split('\n')[0] ?? 'Committed' };
@@ -2035,7 +2058,7 @@ export async function revertFileChanges(
       const res = await checkOut(['HEAD'], name);
       if (!res.ok) {
         if (isKept && !isThere(placeOf(absRoot, own))) await files.moveIn(own, aside, kept);
-        throw new Error(describeRevertError(safePath, res.stderr));
+        throw failedRevert(safeCwd, safePath, res);
       }
     } finally {
       if (aside.has(kept)) aside.remove(kept);
@@ -2049,10 +2072,10 @@ export async function revertFileChanges(
 /** `clearLeftovers` knows it. */
 const putAsideName = (): string => `gv-revert-${randomUUID()}`;
 
-function describeRevertError(path: string, stderr: string): string {
-  if (/invalid reference: HEAD/.test(stderr)) return 'Revert failed: there is no commit yet to go back to.';
-  if (/did not match any file/.test(stderr)) return `"${path}" is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`;
-  return `Revert failed: ${stderr}`;
+function failedRevert(cwd: string, path: string, res: GitExecResult): Error {
+  if (/invalid reference: HEAD/.test(res.stderr)) return new Error('Revert failed: there is no commit yet to go back to.');
+  if (/did not match any file/.test(res.stderr)) return new Error(`"${path}" is new, so Git has no copy to go back to. Delete the file yourself if you don't want it.`);
+  return failedGit(cwd, 'Revert', res);
 }
 
 /** Puts a renamed file back under its old name. The new file is kept aside until that is done. */
@@ -2088,7 +2111,7 @@ async function revertRename(input: {
         throw new Error(`Revert failed: there is something new at "${oldPath}". Move it away first, so that the file can go back there.`);
       }
       const res = await bringBack();
-      if (!res.ok) throw new Error(describeRevertError(oldPath, res.stderr));
+      if (!res.ok) throw failedRevert(cwd, oldPath, res);
       await unstageNames(cwd, [name], c);
     } catch (err) {
       if (wasThere) {
@@ -2199,7 +2222,7 @@ async function applyValidatedSingleHunk(
       Buffer.from(`${canonicalOldLine}\n${canonicalNewLine}\n${place}\n`, 'utf8'), body, Buffer.from('\n'),
     ]));
     const res = await git(safeCwd, ['apply', ...applyArgs, '--whitespace=nowarn', '--', patchPath], { ...c, extraRoBinds: [tmpDir] });
-    if (!res.ok) throw new Error(`${actionLabel} failed: ${res.stderr || res.stdout}`);
+    if (!res.ok) throw failedGit(safeCwd, actionLabel, res);
   } finally {
     removeTreeSync(tmpDir);
   }
@@ -2416,7 +2439,10 @@ export function createVcsGitModule(options?: {
         riskClass: 'write',
         description: 'Stage workspace files for commit',
         inputSchema: z.object({ cwd: z.string().min(1), paths: z.array(z.string().min(1)).min(1) }),
-        handler: async (input) => { await stageFiles(input.cwd, input.paths, containment); return { ok: true }; },
+        handler: async (input) => {
+          const leftOut = await stageFiles(input.cwd, input.paths, containment);
+          return { ok: true, ...(leftOut !== undefined ? { leftOut } : {}) };
+        },
       });
       ctx.registerRpc({
         method: 'git.unstage',

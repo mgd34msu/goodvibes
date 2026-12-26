@@ -158,9 +158,13 @@ export class ModelChoices {
 
   /** How much of the conversation goes along as text when a program did not hold it. */
   historyTokens(session: SessionRecord): number {
+    return historyBudget(this.sink.getSetting<unknown>(HISTORY_AS_TEXT.key, null), this.contextWindowOf(session));
+  }
+
+  /** How many tokens the model of an outside program takes, when its list says so. */
+  contextWindowOf(session: SessionRecord): number | undefined {
     const program = this.programOf(session);
-    const model = program.driverId === 'native' ? undefined : findProgramModel(this.listOf(program).models, session.model);
-    return historyBudget(this.sink.getSetting<unknown>(HISTORY_AS_TEXT.key, null), model?.contextWindow);
+    return program.driverId === 'native' ? undefined : findProgramModel(this.listOf(program).models, session.model)?.contextWindow;
   }
 
   programOf(session: SessionRecord): ProgramRef {

@@ -22,8 +22,8 @@ import type {
   DaemonLiveServices,
   DaemonOptions,
   McpClientEntry,
-  PendingPhoneCommandRecord,
 } from './daemon-context.ts';
+import type { DeviceRequests } from './device-requests.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
@@ -37,6 +37,8 @@ import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 const MODULES_END_WITHIN_MS = 60_000;
 /** Whoever waits for less than this needs no explanation. */
 const SAY_AFTER_MS = 1_000;
+
+const CLOSE_EVERY_MS = 100;
 
 /** Before GoodVibes ends, another machine takes over its chats. */
 export interface ChatsHandover {
@@ -73,7 +75,7 @@ export interface DaemonCleanupRefs {
   auth: DaemonAuthManager | null;
   activeDriverSessions: Map<string, ActiveDriverSessionEntry> | null;
   activePreviewTunnels: Set<PreviewTunnelSession> | null;
-  pendingPhoneCommands: Map<string, PendingPhoneCommandRecord> | null;
+  deviceRequests: DeviceRequests | null;
   codeIndexSchedulers: Map<string, CodeIndexReindexScheduler> | null;
   codeIndexStores: Map<string, CodeIndexStore> | null;
   nativeDriver: NativeAgentDriver | undefined;
@@ -109,7 +111,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     auth: null,
     activeDriverSessions: null,
     activePreviewTunnels: null,
-    pendingPhoneCommands: null,
+    deviceRequests: null,
     codeIndexSchedulers: null,
     codeIndexStores: null,
     nativeDriver: undefined,
@@ -119,10 +121,25 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
   };
 }
 
+/**
+ * Takes no new connections any more, and closes each open one as soon as nothing is answered on it. Once Bun has stopped
+ * listening, its own `stop(true)` leaves them open. This process can stay for a while after its service has ended, until the
+ * next version runs, and whoever asked again on such a connection would get this service instead of that one.
+ */
+function endServer(server: ReturnType<typeof Bun.serve<WsData>>): void {
+  const close = (): void => { server.closeIdleConnections(); };
+  const again = setInterval(close, CLOSE_EVERY_MS);
+  again.unref();
+  void server.stop(false).then(() => {
+    clearInterval(again);
+    close();
+  });
+  close();
+}
+
 export function createDaemonStopper(deps: {
   readonly options: DaemonOptions;
   readonly discoveryPath: string;
-  readonly clockNow: () => number;
   readonly live: DaemonLiveServices;
   readonly daemonShutdownAbort: AbortController;
   readonly cleanupRefs: DaemonCleanupRefs;
@@ -136,7 +153,7 @@ export function createDaemonStopper(deps: {
   readonly activePreviewTunnels: Set<PreviewTunnelSession>;
   readonly server: ReturnType<typeof Bun.serve<WsData>>;
   readonly hub: KernelWsHub;
-  readonly pendingPhoneCommands: Map<string, PendingPhoneCommandRecord>;
+  readonly deviceRequests: DeviceRequests;
   readonly pluginHost: DaemonPluginHost;
   readonly engine: SessionEngine;
   readonly activeDriverSessions: Map<string, ActiveDriverSessionEntry>;
@@ -161,7 +178,6 @@ export function createDaemonStopper(deps: {
   const {
     options,
     discoveryPath,
-    clockNow,
     live,
     daemonShutdownAbort,
     cleanupRefs,
@@ -175,7 +191,7 @@ export function createDaemonStopper(deps: {
     activePreviewTunnels,
     server,
     hub,
-    pendingPhoneCommands,
+    deviceRequests,
     pluginHost,
     engine,
     activeDriverSessions,
@@ -271,23 +287,9 @@ export function createDaemonStopper(deps: {
       }
       activePreviewTunnels.clear();
       // Stop listening for new HTTP/WS connections and detach live WS hub clients immediately before async teardown
-      try { server.stop(false); } catch { /* ignore */ }
+      try { endServer(server); } catch { /* ignore */ }
       try { hub.dispose(); } catch { /* ignore */ }
-      const shutdownAt = clockNow();
-      for (const pending of [...pendingPhoneCommands.values()]) {
-        clearTimeout(pending.timer);
-        try {
-          pending.resolve({
-            commandId: pending.commandId,
-            deviceId: pending.deviceId,
-            command: pending.command,
-            ok: false,
-            error: 'GoodVibes was closed before an answer came from the phone.',
-            completedAt: shutdownAt,
-          });
-        } catch { /* ignore */ }
-      }
-      pendingPhoneCommands.clear();
+      deviceRequests.stop();
       try { pluginHost.dispose(); } catch { /* ignore */ }
       try { sink.markTurnsStopped(); } catch { /* ignore */ }
       try { engine.dispose(); } catch { /* ignore */ }
@@ -407,9 +409,8 @@ export async function cleanupFailedStartup(deps: {
   readonly daemonShutdownAbort: AbortController;
   readonly cleanupRefs: DaemonCleanupRefs;
   readonly subscriptionFlows: SubscriptionFlowTracker;
-  readonly clockNow: () => number;
 }): Promise<void> {
-  const { live, daemonShutdownAbort, cleanupRefs, subscriptionFlows, clockNow } = deps;
+  const { live, daemonShutdownAbort, cleanupRefs, subscriptionFlows } = deps;
   live.daemonStopped = true;
   await cleanupRefs.startNotice?.stop();
   try { cleanupRefs.server?.stop(true); cleanupRefs.server = null; } catch { /* ignore */ }
@@ -459,23 +460,7 @@ export async function cleanupFailedStartup(deps: {
     }
     cleanupRefs.activePreviewTunnels.clear();
   }
-  if (cleanupRefs.pendingPhoneCommands) {
-    const abortAt = clockNow();
-    for (const pending of [...cleanupRefs.pendingPhoneCommands.values()]) {
-      clearTimeout(pending.timer);
-      try {
-        pending.resolve({
-          commandId: pending.commandId,
-          deviceId: pending.deviceId,
-          command: pending.command,
-          ok: false,
-          error: 'GoodVibes was closed before an answer came from the phone.',
-          completedAt: abortAt,
-        });
-      } catch { /* ignore */ }
-    }
-    cleanupRefs.pendingPhoneCommands.clear();
-  }
+  cleanupRefs.deviceRequests?.stop();
   try { cleanupRefs.pluginHost?.dispose(); } catch { /* ignore */ }
   try { cleanupRefs.engine?.dispose(); } catch { /* ignore */ }
   if (cleanupRefs.activeDriverSessions) {

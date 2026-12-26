@@ -28,7 +28,6 @@ import {
   installVerifiedBundle,
   jsonSchemaToGeminiSchema,
   loadLimitedPluginInSandbox,
-  MAX_PLUGIN_HOST_FETCH_BYTES,
   McpHttpClient,
   McpHttpSseClient,
   McpToolPinStore,
@@ -741,11 +740,10 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
         expect(validManifest.manifest.entry).toBe('index.js');
       }
 
-      // L-2: api.fetch enforces post-dump UTF-8 byte cap for multibyte strings
+      // api.fetch sends a long text whole
       const fetchDir = join(dir, 'fetch-utf8');
       mkdirSync(fetchDir, { recursive: true });
-      // Each 3-byte UTF-8 char (e.g. '€'): length 400_000 <= 1_048_576 UTF-16 code units, but 1_200_000 > 1_048_576 UTF-8 bytes!
-      const multiByteLen = Math.floor(MAX_PLUGIN_HOST_FETCH_BYTES / 2);
+      const multiByteLen = 3_000_000;
       writeFileSync(
         join(fetchDir, 'index.js'),
         `
@@ -757,7 +755,7 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
         };
         `,
       );
-      let fetchInvoked = false;
+      let sent: string | undefined;
       const fetchInst = await loadLimitedPluginInSandbox({
         pluginId: 'fetch-utf8',
         pluginDir: fetchDir,
@@ -765,22 +763,15 @@ describe('PluginRuntimeHost system event delivery & QuickJS sandbox hardening', 
         trustTier: 'trusted',
         declaredCapabilities: ['register.tool', 'network.outbound'],
         host: {
-          hostFetch: async () => {
-            fetchInvoked = true;
-            return { status: 200, ok: true, headers: {}, text: 'ok', truncated: false };
+          hostFetch: async (_pluginId, _url, init) => {
+            sent = init?.body;
+            return { status: 200, ok: true, headers: {}, text: 'ok' };
           },
         },
       });
       try {
-        let fetchErr: unknown;
-        try {
-          await fetchInst.tools[0]!.execute({});
-        } catch (err) {
-          fetchErr = err;
-        }
-        expect(fetchErr).toBeInstanceOf(Error);
-        expect(String((fetchErr as Error).message)).toContain('exceeds');
-        expect(fetchInvoked).toBe(false);
+        await fetchInst.tools[0]!.execute({});
+        expect(sent === '\u20ac'.repeat(multiByteLen)).toBe(true);
       } finally {
         fetchInst.dispose();
       }

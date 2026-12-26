@@ -9,7 +9,11 @@
   gap: 20px;
 }
 
-.gv-dest-root > * {
+/* What stands on a tab is laid out as if it stood on the page itself */
+.gv-tab-content { display: contents; }
+
+.gv-dest-root > *,
+.gv-dest-root > .gv-tab-content > * {
   width: 100%;
   max-width: 1080px;
   margin-left: auto;
@@ -66,7 +70,7 @@
 }
 .gv-list-part { display: flex; flex-direction: column; gap: inherit; }
 .gv-list-part > * { flex: none; }
-:is(.gv-long-list, .gv-list-part) > .gv-nav-item { white-space: normal; }
+:is(.gv-long-list, .gv-list-part) > .gv-nav-item { padding-block: 5px; line-height: 1.35; white-space: normal; }
 :is(.gv-long-list, .gv-list-part) > .gv-nav-item > .gv-pill { flex: none; }
 
 .gv-kpi {
@@ -153,7 +157,7 @@
 /* Best-of-N Attempt Comparison */
 .gv-attempt-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
   gap: 12px;
 }
 
@@ -166,6 +170,10 @@
   flex-direction: column;
   gap: 8px;
 }
+
+/* What has no room beside its heading goes below it. */
+.gv-attempts .gv-row-between:has(.gv-btn, .gv-row-wrap) { flex-wrap: wrap; }
+.gv-attempts .gv-select { max-width: 100%; }
 
 .gv-attempt-card.selected {
   border-color: var(--accent);

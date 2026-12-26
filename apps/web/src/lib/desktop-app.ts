@@ -13,6 +13,7 @@ export interface AppOnDisk {
 }
 
 const STILL_KEEPING = 'Files you have attached are still being stored. The app starts again when that is done. To start it at once, press "Update" at the top. The files may be missing then.';
+const NO_ANSWER = 'Another window of GoodVibes does not answer. The app starts again as soon as it does. To start it at once, press "Update" at the top. What is typed in that window may be missing then.';
 
 export const appOnDisk = (): Promise<AppOnDisk | null> => invokeTauri<AppOnDisk>('get_app_on_disk');
 
@@ -22,7 +23,8 @@ let isWaiting = false;
 
 /**
  * Ends the app and starts the version that is in its place now, with the same windows and all that is written in them. It
- * waits until the attached files are kept, but no longer when it is asked again meanwhile.
+ * waits until the attached files are kept and each window has kept what is typed there, but no longer when it is asked
+ * again meanwhile.
  * @param say hears why it takes long
  */
 export async function restartDesktopApp(say?: (why: string) => void): Promise<void> {
@@ -33,7 +35,12 @@ export async function restartDesktopApp(say?: (why: string) => void): Promise<vo
     clearTimeout(timer);
     isWaiting = false;
   }
-  await invokeTauri('restart_desktop_app');
+  const timer = setTimeout(() => say?.(NO_ANSWER), SAY_AFTER_MS);
+  try {
+    await invokeTauri('restart_desktop_app');
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const LOOK_AGAIN_AFTER_MS = 60 * 60_000;

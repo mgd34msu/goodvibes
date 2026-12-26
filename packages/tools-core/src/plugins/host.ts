@@ -11,10 +11,9 @@ import {
 } from './bundle-activation.ts';
 import {
   emitPluginEvent,
-  endHookCommands,
+  endHooks,
   invokePluginCommand,
   invokePluginPanelAction,
-  releasePluginEventReservations,
   renderPluginPanel,
   runPluginHooks,
   sendPluginChannelMessage,
@@ -100,11 +99,8 @@ export class PluginRuntimeHost {
   private readonly beingLoaded = new Map<string, AbortController>();
   private readonly fallbackPluginKv = new Map<string, Map<string, { readonly json: string; readonly bytes: number }>>();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
-  private readonly pluginEventWindows = new Map<string, { count: number; windowStartMs: number }>();
-  private readonly activeEventReservationsByPlugin = new Map<string, Set<() => void>>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
   private hotReloadWatcher: DevPluginHotReloadWatcher | null = null;
-  private pendingEventCount = 0;
   private disposed = false;
   private pendingOp: Promise<void> = Promise.resolve();
 
@@ -138,7 +134,7 @@ export class PluginRuntimeHost {
       callbacks: {
         ...options.callbacks,
         onDeactivateHookPackBundle: (id) => {
-          endHookCommands(this.internalCtx, `hook-pack:${id}`);
+          endHooks(this.internalCtx, `hook-pack:${id}`);
           return options.callbacks.onDeactivateHookPackBundle?.(id);
         },
       },
@@ -168,15 +164,9 @@ export class PluginRuntimeHost {
       unwanted: this.unwanted,
       beingLoaded: this.beingLoaded,
       hostEventListeners: this.hostEventListeners,
-      pluginEventWindows: this.pluginEventWindows,
-      activeEventReservationsByPlugin: this.activeEventReservationsByPlugin,
-      hookCommands: new Map(),
+      hookRuns: new Map(),
       eventDepthStore: this.eventDepthStore,
       isDisposed: () => this.disposed,
-      getPendingEventCount: () => this.pendingEventCount,
-      setPendingEventCount: (next) => {
-        this.pendingEventCount = next;
-      },
       isOsContainmentRequired: () => this.isOsContainmentRequired(),
       resolveRawWorkspaceRoot: () => this.resolveRawWorkspaceRoot(),
       getEffectiveWorkspaceRoot: () => this.getEffectiveWorkspaceRoot(),
@@ -629,7 +619,7 @@ export class PluginRuntimeHost {
 
   /**
    * Emit an event across the bounded plugin event bus (host callback, host listeners,
-   * and all subscribed active QuickJS plugins) with recursion depth & pending-count bounds.
+   * and all subscribed active QuickJS plugins at the same time) with a bound on the recursion depth.
    */
   async emitEvent(
     eventName: string,
@@ -637,7 +627,6 @@ export class PluginRuntimeHost {
     sourcePluginId = 'host',
     internalOpts?: {
       readonly inheritedDepth?: number | undefined;
-      readonly preReservedPending?: boolean | undefined;
       readonly sourceTrustTier?: PluginTrustTier | undefined;
       readonly isSystemSource?: boolean | undefined;
     },
@@ -665,12 +654,8 @@ export class PluginRuntimeHost {
       }
       this.activePlugins.delete(pluginId);
     }
-    for (const pluginId of [...this.activeEventReservationsByPlugin.keys()]) {
-      releasePluginEventReservations(this.internalCtx, pluginId);
-    }
     this.statuses.clear();
     this.hostEventListeners.clear();
-    this.pluginEventWindows.clear();
     this.bundleLoader.dispose();
   }
 }

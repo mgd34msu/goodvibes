@@ -31,6 +31,7 @@ import { AutomationView } from './AutomationView.tsx';
 import { ContractChange } from './ContractChange.tsx';
 import { ListParts } from './ListParts.tsx';
 import { OutboxList } from './OutboxList.tsx';
+import { Tab } from './Tab.tsx';
 
 const EcosystemOpsPanel = lazy(() =>
   import('./EcosystemOpsPanel.tsx').then((m) => ({ default: m.EcosystemOpsPanel })),
@@ -409,7 +410,7 @@ export function WorkView(props: {
         </div>
       </div>
 
-      {subTab === 'contracts' && (
+      <Tab id="contracts" shown={subTab}>{subTab === 'contracts' && (
         <div className="gv-dest-stack">
         <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
           <EcosystemOpsPanel client={client} state={state} activeProjectId={projectId} isBoardOff={!contractsEnabled} onNotify={onNotify} />
@@ -474,20 +475,22 @@ export function WorkView(props: {
               </button>
 
               <div className="gv-section-label">Contracts ({contracts.length}{hasAllContracts ? '' : '+'})</div>
-              {contracts.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  className={`gv-nav-item ${selectedContractId === c.id ? 'active' : ''}`}
-                  onClick={() => setSelectedContractId(c.id)}
-                >
-                  <span>{c.title}</span>
-                  <span className="gv-pill">{c.status}</span>
-                </button>
-              ))}
+              <div className="gv-list-part">
+                {contracts.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className={`gv-nav-item ${selectedContractId === c.id ? 'active' : ''}`}
+                    onClick={() => setSelectedContractId(c.id)}
+                  >
+                    <span style={{ overflowWrap: 'anywhere' }}>{c.title}</span>
+                    <span className="gv-pill">{c.status}</span>
+                  </button>
+                ))}
+              </div>
             </div>
 
-            <div className="gv-card">
+            <div className="gv-card gv-attempts">
               <div className="gv-row-between">
                 <strong>Tasks and Attempts</strong>
                 {selectedContractId && (
@@ -694,6 +697,7 @@ export function WorkView(props: {
                     key={selectedContractId}
                     client={client}
                     contractId={selectedContractId}
+                    status={selectedContract?.status}
                     attempts={attempts}
                     onWinnerPicked={async () => {
                       await loadContractDetail(selectedContractId);
@@ -709,13 +713,13 @@ export function WorkView(props: {
           </div>
         )}
         </div>
-      )}
+      )}</Tab>
 
-      {subTab === 'automation' && (
+      <Tab id="automation" shown={subTab}>
         <AutomationView client={client} hostId={hostId} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} onNotify={onNotify} />
-      )}
+      </Tab>
 
-      {subTab === 'approvals' && (
+      <Tab id="approvals" shown={subTab}>{subTab === 'approvals' && (
         <div className="gv-dest-stack">
           {state.approvals.length === 0 ? (
             <div className="gv-card gv-muted"><ShieldAlert size={15} /> Nothing waits for your answer.</div>
@@ -800,7 +804,7 @@ export function WorkView(props: {
             onNotify={onNotify}
           />
         </div>
-      )}
+      )}</Tab>
 
       {subTab === 'fleet' && (
         <div className="gv-dest-grid">
@@ -823,7 +827,7 @@ export function WorkView(props: {
         </div>
       )}
 
-      {subTab === 'usage' && (
+      <Tab id="usage" shown={subTab}>{subTab === 'usage' && (
         <>
           <Suspense fallback={<div className="gv-card gv-muted">Loading the usage history…</div>}>
             <UsagePage machines={usageMachines} onOpenConversation={onOpenConversation} onNotify={onNotify} />
@@ -865,7 +869,7 @@ export function WorkView(props: {
             </div>
           )}
         </>
-      )}
+      )}</Tab>
       <StepUpVerificationModal
         open={pendingPrompt !== null}
         prompt={pendingPrompt}

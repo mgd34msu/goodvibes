@@ -1,5 +1,5 @@
 /** The skills that were written down from conversations, for the user to take or turn down. */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { CheckCircle2, XCircle } from 'lucide-react';
 import {
   loadSkillProposals, rejectSkillProposal, takeSkillProposal,
@@ -9,6 +9,7 @@ import { proposalSourceLine, type SkillProposal } from '@goodvibes/contracts/boa
 import { usePlaceState } from '../lib/page-place.ts';
 import { isRead, useListReading } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { useOnChange } from '../lib/use-on-change.ts';
 import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
@@ -35,11 +36,11 @@ export function SkillProposals({ client, call, state, onNotify, onError }: {
   const total = list.total - (list.items.length - proposals.length);
 
   // Another computer has other proposals.
-  useEffect(() => () => {
+  useOnChange([client], () => {
     setOpenId(undefined);
     setReason('');
     setSettled(new Set());
-  }, [client]);
+  });
 
   const settle = async (proposal: SkillProposal, run: () => Promise<void>, said: string): Promise<void> => {
     setBusyId(proposal.id);

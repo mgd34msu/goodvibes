@@ -2,7 +2,7 @@
  * Which program answers a turn. The turn itself, the managed-policy check before a message is accepted
  * and the OpenAI-style address all ask here, so they cannot disagree.
  */
-import { PROGRAM_NAMES, type DriverId, type MessageRecord } from '@goodvibes/contracts';
+import { PROGRAM_NAMES, shownMessage, type DriverId, type MessageRecord } from '@goodvibes/contracts';
 import { isListedModel, type AgentDriver } from '@goodvibes/driver-core';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { UNNAMED_SESSION } from '@goodvibes/kernel';
@@ -61,7 +61,8 @@ const MAX_TITLE_LENGTH = 50;
 /** What a program calls the conversation: the session's name, or how it begins while it has none. */
 export function conversationTitle(title: string, transcript: readonly MessageRecord[]): string | undefined {
   if (title !== UNNAMED_SESSION) return title;
-  const first = transcript.find((message) => message.role === 'user')?.content.replace(/\s+/g, ' ').trim();
+  const asked = transcript.find((message) => message.role === 'user');
+  const first = asked && shownMessage(asked).replace(/\s+/g, ' ').trim();
   if (!first) return undefined;
   const characters = [...first];
   return characters.length > MAX_TITLE_LENGTH ? `${characters.slice(0, MAX_TITLE_LENGTH).join('').trimEnd()}...` : first;
@@ -76,6 +77,7 @@ export async function resolveTurnDriver(
     readonly sessionId: string;
     readonly cwd: string;
   },
+  signal?: AbortSignal,
 ): Promise<TurnDriverChoice> {
   const providerDrivers = deps.sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
   const defaultDriver = deps.sink.getSetting<DriverId>('drivers.default', 'native');
@@ -88,7 +90,7 @@ export async function resolveTurnDriver(
       sessionId: turn.sessionId,
       prompt: turn.prompt,
       cwd: turn.cwd,
-    });
+    }, signal);
     if (routed) model = routed.targetModel;
   }
   const driver = deps.drivers.resolveForTurn({

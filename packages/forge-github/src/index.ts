@@ -759,15 +759,15 @@ export class GitHubForgeService {
   }
 
   /** Commit the folder `cwd`: all of its changes, or only those that are staged. What is staged elsewhere stays staged. */
-  async commit(cwd: string, message: string, stageAll = true): Promise<{ sha: string }> {
+  async commit(cwd: string, message: string, stageAll = true): Promise<{ sha: string; leftOut?: string }> {
     const safeCwd = assertSafeWorkspaceDir(cwd, 'git working directory');
     if (!message.trim()) {
       throw new Error('Commit message cannot be empty');
     }
     try {
-      if (stageAll) await stageFiles(safeCwd, ['.'], this.containment);
+      const leftOut = stageAll ? await stageFiles(safeCwd, ['.'], this.containment) : undefined;
       const { sha } = await commitStaged(safeCwd, message, this.containment);
-      return { sha };
+      return { sha, ...(leftOut !== undefined ? { leftOut } : {}) };
     } catch (err) {
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), this.secretValues()));
     }

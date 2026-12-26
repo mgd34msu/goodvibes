@@ -109,7 +109,10 @@ function CommitReport({ outcome, wasFollowed, onDismiss }: {
   const isRefused = 'error' in outcome;
   const { head, output } = isRefused
     ? splitCommitError(outcome.error)
-    : { head: wasFollowed ? commitDoneLine(outcome.result) : outcome.result.afterwards ?? '', output: outcome.result.hookOutput ?? '' };
+    : {
+        head: wasFollowed ? commitDoneLine(outcome.result) : [outcome.result.leftOut, outcome.result.afterwards].filter(Boolean).join(' '),
+        output: outcome.result.hookOutput ?? '',
+      };
   if (!head && !output) return null;
   const isBad = isRefused || outcome.result.afterwards !== undefined;
   return (

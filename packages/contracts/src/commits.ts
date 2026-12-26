@@ -9,6 +9,15 @@ export interface CommitResult {
   readonly afterwards?: string | undefined;
   /** These hooks did not run, because the user has not said that they trust the folder. */
   readonly hooksLeftOut?: readonly string[] | undefined;
+  /** All changes were to be in it. This says what could not be, as `git.stage` has said before. */
+  readonly leftOut?: string | undefined;
+}
+
+/** What `git.stage` answers. */
+export interface StageResult {
+  readonly ok: true;
+  /** Says what could not be staged of what was asked for, and why. */
+  readonly leftOut?: string | undefined;
 }
 
 /** A commit that is being made. */

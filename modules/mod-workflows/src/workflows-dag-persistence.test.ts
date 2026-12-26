@@ -181,7 +181,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
     expect(finished.status).toBe('cancelled');
 
     // Non-regular regexes & giant NFA expansions are rejected at define() time; hostile backtracking patterns execute in O(N) linear time
-    for (const badPattern of ['(a)\\1', '(?=foo)bar', '(?i:foo)', 'a{0,50}'.repeat(15) + '!']) {
+    for (const badPattern of ['(a)\\1', '(?=foo)bar', '(?i:foo)', '(?:a{0,500}){500}!']) {
       expect(() => engine2.define({
         id: 'wf_redos',
         name: 'Unsafe regex workflow',

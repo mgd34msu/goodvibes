@@ -1343,9 +1343,11 @@ describe('L13: Mutation list/panel refreshes across AutomationView and PersonalV
       await act(async () => {
         fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Ship release notes');
       });
+      // The tab that was open before stays on the page, out of sight
+      const formOf = (service: string): MiniElement =>
+        doc.body.querySelectorAll('form').filter((one) => one.textContent.includes(`New Issue on ${service}`))[0]!;
       const create = async (service: string): Promise<void> => {
-        const forms = doc.body.querySelectorAll('form').filter((one) => one.textContent.includes(`New Issue on ${service}`));
-        const submit = getReactProps(forms[0]!)['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
+        const submit = getReactProps(formOf(service))['onSubmit'] as (event: { readonly preventDefault: () => void }) => void;
         await act(async () => {
           submit({ preventDefault: noop });
           await flushMicrotasks();
@@ -1362,8 +1364,8 @@ describe('L13: Mutation list/panel refreshes across AutomationView and PersonalV
         await flushMicrotasks();
       });
       await act(async () => {
-        fireInputChange(findInputByPlaceholder(doc.body, 'Project, as ENG'), 'ENG');
-        fireInputChange(findInputByPlaceholder(doc.body, 'Title of the new issue'), 'Audit mobile layout');
+        fireInputChange(findInputByPlaceholder(formOf('Jira'), 'Project, as ENG'), 'ENG');
+        fireInputChange(findInputByPlaceholder(formOf('Jira'), 'Title of the new issue'), 'Audit mobile layout');
       });
       await create('Jira');
       expect(doc.body.textContent).toContain('ENG-202');

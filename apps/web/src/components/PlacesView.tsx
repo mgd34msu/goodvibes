@@ -17,6 +17,7 @@ import { RemoteAccess } from './RemoteAccess.tsx';
 import { SavedKeys } from './SavedKeys.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
+import { Tab } from './Tab.tsx';
 
 const PowerControls = lazy(() => import('./PowerControls.tsx').then((m) => ({ default: m.PowerControls })));
 
@@ -71,37 +72,39 @@ export function PlacesView({ client, state, activeProjectId, activeCwd, initialT
           ))}
         </div>
       </div>
-      {tab === 'mcp' && <McpServers {...part} projects={projects} activeCwd={activeCwd} />}
-      {tab === 'secrets' && <SavedKeys {...part} />}
-      {tab === 'schedules' && (areSchedulesOff ? (
-        <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-schedules" onOn={() => setSchedulesOff(false)} onError={tellError}>Schedules are switched off.</SwitchedOff>
-      ) : (
-        <SchedulesPanel
-          client={client}
-          isConnected={part.isConnected}
-          projects={projects}
-          activeProjectId={activeProjectId}
-          fleet={state.fleet}
-          onNotify={onNotify}
-          onModuleOff={() => setSchedulesOff(true)}
-        />
-      ))}
-      {tab === 'channels' && <Channels {...part} changes={state.channelChanges} projects={projects} />}
-      {tab === 'remote' && <RemoteAccess {...part} changes={state.listChanges?.devices} onError={tellError} />}
-      {tab === 'phone' && (
+      <Tab id="mcp" shown={tab}><McpServers {...part} projects={projects} activeCwd={activeCwd} /></Tab>
+      <Tab id="secrets" shown={tab}><SavedKeys {...part} /></Tab>
+      <Tab id="schedules" shown={tab}>
+        {areSchedulesOff ? (
+          <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-schedules" onOn={() => setSchedulesOff(false)} onError={tellError}>Schedules are switched off.</SwitchedOff>
+        ) : (
+          <SchedulesPanel
+            client={client}
+            isConnected={part.isConnected}
+            projects={projects}
+            activeProjectId={activeProjectId}
+            fleet={state.fleet}
+            onNotify={onNotify}
+            onModuleOff={() => setSchedulesOff(true)}
+          />
+        )}
+      </Tab>
+      <Tab id="channels" shown={tab}><Channels {...part} changes={state.channelChanges} projects={projects} /></Tab>
+      <Tab id="remote" shown={tab}><RemoteAccess {...part} changes={state.listChanges?.devices} onError={tellError} /></Tab>
+      <Tab id="phone" shown={tab}>
         <PhoneNodeView
           {...part}
           changes={state.listChanges?.devices}
           executor={phoneExecutor}
           isPrimaryHost={connections.activeEnvironmentId === undefined || connections.activeEnvironmentId === 'default'}
         />
-      )}
-      {tab === 'power' && (
+      </Tab>
+      <Tab id="power" shown={tab}>
         <Suspense fallback={<div className="gv-lazy-fallback">Loading…</div>}>
           <PowerControls {...part} />
         </Suspense>
-      )}
-      {tab === 'infra' && <InfraView {...part} state={state} connections={connections} />}
+      </Tab>
+      <Tab id="infra" shown={tab}><InfraView {...part} state={state} connections={connections} /></Tab>
       <StepUpVerificationModal open={pendingPrompt !== null} prompt={pendingPrompt} client={client} onCancel={handleCancel} onVerified={handleVerified} />
     </div>
   );

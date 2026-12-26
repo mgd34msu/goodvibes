@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { ReasoningEffort } from '@goodvibes/contracts';
-import { parseJsonExactly, redactKnownValues } from '@goodvibes/redaction';
+import { parseJsonExactly } from '@goodvibes/redaction';
 import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
+import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
   asRecord,
@@ -215,7 +216,7 @@ export async function callOpenAiCompatible(
             targetUrl,
             buildSignedInit(JSON.stringify(bodyObj)),
             {
-              label: `Provider ${endpoint.kind}`,
+              label: providerName(endpoint),
               secretValues: allSecrets,
               ...(endpoint.resolvedAddresses ? { resolvedAddresses: endpoint.resolvedAddresses } : {}),
             },
@@ -235,10 +236,8 @@ export async function callOpenAiCompatible(
 
       const classified = await classifyResponseStream(resp);
       if (classified.kind !== 'sse' || !classified.stream) {
-        const rawJson = await readWireJsonResponse(classified.jsonResponse, `Provider ${endpoint.kind}`);
-        if (!asRecord(rawJson)) {
-          throw new ProviderHttpError(`Provider ${endpoint.kind} returned a non-object JSON response`, { statusCode: 502 });
-        }
+        const rawJson = await readWireJsonResponse(classified.jsonResponse, endpoint);
+        if (!asRecord(rawJson)) throw unreadableAnswer(providerName(endpoint), 'there is no reply in it');
         const json = rawJson as {
           error?: { message?: string; code?: string | number; status?: number };
           choices?: Array<{
@@ -255,19 +254,11 @@ export async function callOpenAiCompatible(
         if (json.error) {
           const errRec = asRecord(json.error);
           const code = nonEmptyString(errRec?.['code']) ?? nonEmptyString(errRec?.['type']);
-          const status = classifyOpenAiErrorStatus(errRec ?? undefined);
-          const safeBody = redactKnownValues(JSON.stringify(json.error) ?? 'error', allSecrets);
-          const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(json.error);
-          const safeMsg = rawMsg !== undefined ? redactKnownValues(rawMsg, allSecrets) : safeBody;
-          throw new ProviderHttpError(`Provider ${endpoint.kind} error: ${safeMsg}`, {
-            statusCode: status,
-            errorCode: code,
-            body: safeBody,
-          });
+          throw saidError(endpoint, json.error, { statusCode: classifyOpenAiErrorStatus(errRec ?? undefined), errorCode: code, secrets: allSecrets });
         }
         if (!Array.isArray(json.choices)) {
-          const said = errorInAnswer(asRecord(rawJson) ?? {}, allSecrets);
-          throw new ProviderHttpError(said ? `Provider ${endpoint.kind} error: ${said}` : `Provider ${endpoint.kind} returned missing or malformed choices`, { statusCode: 502 });
+          const said = errorInAnswer(rawJson);
+          throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(providerName(endpoint), 'there is no reply in it');
         }
         const firstChoice = Array.isArray(json.choices) ? asRecord(json.choices[0]) : null;
         const msgRec = asRecord(firstChoice?.['message']);
@@ -280,7 +271,7 @@ export async function callOpenAiCompatible(
         if (text) emitDelta(text);
         const rawToolCalls = msgRec?.['tool_calls'];
         if (rawToolCalls !== undefined && rawToolCalls !== null && !Array.isArray(rawToolCalls)) {
-          throw new ProviderHttpError(`Provider ${endpoint.kind} returned malformed tool_calls`, { statusCode: 502 });
+          throw unreadableAnswer(providerName(endpoint), 'its tool calls are not a list');
         }
         const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown>; malformedArgs?: boolean | undefined }> = [];
         for (const rawTc of Array.isArray(rawToolCalls) ? rawToolCalls : []) {
@@ -370,18 +361,10 @@ export async function callOpenAiCompatible(
           const errRec = asRecord(chunk.error);
           const errType = nonEmptyString(errRec?.['type']);
           const errCode = nonEmptyString(errRec?.['code']) ?? errType;
-          const status = classifyOpenAiErrorStatus(errRec ?? undefined);
-          const safeBody = redactKnownValues(JSON.stringify(chunk.error) ?? 'error', allSecrets);
-          const rawMsg = nonEmptyString(errRec?.['message']) ?? nonEmptyString(chunk.error);
-          const safeMsg = rawMsg !== undefined ? redactKnownValues(rawMsg, allSecrets) : safeBody;
-          throw new ProviderHttpError(`Provider ${endpoint.kind} stream error: ${safeMsg}`, {
-            statusCode: status,
-            errorCode: errCode,
-            body: safeBody,
-          });
+          throw saidError(endpoint, chunk.error, { statusCode: classifyOpenAiErrorStatus(errRec ?? undefined), errorCode: errCode, secrets: allSecrets });
         }
-        const said = chunk.choices === undefined && chunk.usage === undefined ? errorInAnswer(asRecord(rawChunk) ?? {}, allSecrets) : undefined;
-        if (said) throw new ProviderHttpError(`Provider ${endpoint.kind} stream error: ${said}`, { statusCode: 502 });
+        const said = chunk.choices === undefined && chunk.usage === undefined ? errorInAnswer(rawChunk) : undefined;
+        if (said) throw saidError(endpoint, said, { statusCode: 502, secrets: allSecrets });
         const chunkUsageRec = asRecord(chunk.usage);
         if (chunkUsageRec) {
           const promptTokens = nonNegativeFiniteNumber(chunkUsageRec['prompt_tokens']);
@@ -463,7 +446,7 @@ export async function callOpenAiCompatible(
       }, { isWhole: () => finishReason !== undefined && pendingTools.size === 0 });
       const hasAnswer = text !== '' || pendingTools.size > 0;
       if (!sawDone && finishReason === undefined && !(hasAnswer && mayLackFinalEvent(endpoint))) {
-        throw new ProviderHttpError(`Provider ${endpoint.kind} stream ended prematurely before completion`, { statusCode: 502 });
+        throw brokenOffAnswer(endpoint);
       }
 
       const toolCalls = [...pendingTools.entries()]

@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { Package, Send } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { useIsThere, useOnChange } from '../lib/use-on-change.ts';
 import { LongText } from './LongText.tsx';
 
 interface KnowledgePacketItem {
@@ -41,24 +42,16 @@ export function KnowledgePacketPanel(props: {
     readonly budgetUsed: number;
   } | null>(null);
   const [loading, setLoading] = useState(false);
-  const mountedRef = useRef(true);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
   const reqGenRef = useRef(0);
+  const mountedRef = useIsThere(() => { reqGenRef.current += 1; });
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      reqGenRef.current += 1;
-    };
-  }, []);
-
-  useEffect(() => {
+  useOnChange([client], () => {
     reqGenRef.current += 1;
     setBuiltPacket(null);
     setLoading(false);
-  }, [client]);
+  });
 
   const buildPacket = async (): Promise<void> => {
     const reqClient = client;

@@ -36,9 +36,6 @@ export {
 export {
   jsonSchemaToZod,
   MAX_PLUGIN_EVENT_DEPTH,
-  MAX_PLUGIN_EVENT_PENDING,
-  MAX_PLUGIN_EVENTS_PER_WINDOW,
-  PLUGIN_EVENT_WINDOW_MS,
   type PluginCommandInvokeContext,
   type PluginCommandInvokeResult,
   type PluginEventEmitResult,
@@ -70,6 +67,7 @@ export {
 
 export { PluginRuntimeHost } from './host.ts';
 export { panelNamed } from './host-dispatch.ts';
+export { runForPlugin } from './host-calls.ts';
 export {
   getActivePluginWorkspaceRoot,
   normalizePluginWorkspaceRoot,

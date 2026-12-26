@@ -41,7 +41,7 @@ import {
   type CapturedPluginDirectorySnapshot,
   type PluginTrustTier,
 } from './trust.ts';
-import { hookTimeout } from './validators.ts';
+import { timeLimit } from './validators.ts';
 
 export { PLUGIN_HOOK_STAGES, type PluginHookStage };
 
@@ -1077,7 +1077,7 @@ export function parseHookPackBundleFromDir(
       ...(prompt !== undefined ? { prompt } : {}),
       ...(match !== undefined ? { match } : {}),
       ...(command !== undefined ? { command } : {}),
-      ...hookTimeout(rec['timeoutMs']),
+      ...timeLimit(rec['timeoutMs']),
       raw: rec,
     });
   }

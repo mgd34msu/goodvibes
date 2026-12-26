@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitBranch, RefreshCw, X } from 'lucide-react';
-import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { computeLineDiff, whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { shownMessage } from '@goodvibes/contracts/own-turn';
 import { collectBranchLineage } from '../lib/branch-lineage.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges } from '../lib/changed-files.ts';
-import { computeLineDiff } from '../lib/line-diff.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -265,7 +265,7 @@ export function BranchCompareDrawer(props: {
       return { rows: [], additions: 0, deletions: 0, truncated: false };
     }
     const format = (msgs: readonly MessageRecord[]): string =>
-      msgs.map((m) => `${SPEAKERS[m.role]}: ${m.content}`).join('\n\n');
+      msgs.map((m) => `${SPEAKERS[m.role]}: ${shownMessage(m)}`).join('\n\n');
     return computeLineDiff(format(activeMessages), format(targetMessages));
   }, [activeMessages, targetMessages, loadingChat, chatError, otherSiblings.length, targetSessionId]);
 

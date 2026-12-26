@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   MAX_SANDBOXED_HTML_BYTES,
@@ -23,7 +23,6 @@ export interface PluginPanelDescriptor {
   readonly pageSlot?: PluginPanelSlot | undefined;
   readonly description?: string | undefined;
   readonly hasActions?: boolean | undefined;
-  readonly hasUiHtml?: boolean | undefined;
 }
 
 export interface PluginPanelSection {
@@ -388,8 +387,11 @@ export interface PluginPanelRendererProps {
   readonly panel: RenderedPluginPanel;
   readonly client?: GoodVibesClient | null | undefined;
   readonly httpBaseUrl?: string | undefined;
+  /** Another number: the user asked for the panel to be made again, so its own page starts anew too. */
+  readonly remade?: number | undefined;
   readonly invokingActionId?: string | null | undefined;
-  readonly onInvokeAction?: ((panelId: string, actionId: string, payload?: unknown) => void | Promise<void>) | undefined;
+  /** Whether it was done, when that is known. */
+  readonly onInvokeAction?: ((panelId: string, actionId: string, payload?: unknown) => Promise<boolean>) | undefined;
   readonly onRequestDangerAction?: ((req: PluginPanelDangerRequest) => void) | undefined;
 }
 
@@ -398,6 +400,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     panel,
     client = null,
     httpBaseUrl,
+    remade = 0,
     invokingActionId = null,
     onInvokeAction,
     onRequestDangerAction,
@@ -410,17 +413,19 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
 
   const formKey = useMemo(() => {
     if (!structured?.form) return '';
-    return `${qualifiedPanelId}:${structured.form.actionId}:${structured.form.fields.map((f) => `${f.name}=${String(f.defaultValue ?? '')}`).join('|')}`;
+    return `${qualifiedPanelId}:${structured.form.actionId}:${structured.form.fields.map((f) => `${f.name}=${f.kind}`).join('|')}`;
   }, [qualifiedPanelId, structured?.form]);
 
-  const [formValues, setFormValues] = useState<Record<string, string | boolean>>(() =>
-    structured?.form ? extractInitialFormValues(structured.form) : {},
-  );
+  /** Only what the user changed. The other fields say what the plugin gives them now. */
+  const [typedValues, setTypedValues] = useState<Record<string, string | boolean>>({});
+  const formValues = { ...(structured?.form ? extractInitialFormValues(structured.form) : {}), ...typedValues };
   const [optimisticTabId, setOptimisticTabId] = useState<string | null>(null);
   const [localConfirmAction, setLocalConfirmAction] = useState<PluginPanelDangerRequest | null>(null);
   const [authHtmlDoc, setAuthHtmlDoc] = useState<string | null>(null);
   const [authHtmlLoading, setAuthHtmlLoading] = useState(false);
   const [authHtmlError, setAuthHtmlError] = useState<string | null>(null);
+  /** The page in the frame as the plugin gave it. The same one again leaves the frame alone, with what is typed there. */
+  const shownHtml = useRef<{ readonly raw: string; readonly remade: number } | null>(null);
 
   const isRelayTransport = Boolean(
     client && (
@@ -432,13 +437,26 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
   const hasUiHtml = Boolean(structured?.hasUiHtml);
 
   const hostGuard = useHostEpoch(client, qualifiedPanelId, () => {
+    shownHtml.current = null;
     setAuthHtmlDoc(null);
     setAuthHtmlLoading(false);
     setAuthHtmlError(null);
   });
 
+  const showHtml = (raw: string): void => {
+    if (shownHtml.current?.raw === raw && shownHtml.current.remade === remade) return;
+    const doc = hardenSandboxedSrcDocHtml(raw, {
+      allowForms: false,
+      allowInlineScripts: true,
+      navigationRevokeToken: createNavigationRevokeToken(),
+    });
+    shownHtml.current = { raw, remade };
+    setAuthHtmlDoc(doc);
+  };
+
   useEffect(() => {
     if (!hasUiHtml || !client) {
+      shownHtml.current = null;
       setAuthHtmlDoc(null);
       setAuthHtmlLoading(false);
       setAuthHtmlError(null);
@@ -469,12 +487,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
           if (resp.body.byteLength > MAX_SANDBOXED_HTML_BYTES) {
             throw new SandboxedHtmlTooLargeError(resp.body.byteLength, MAX_SANDBOXED_HTML_BYTES);
           }
-          const rawHtml = new TextDecoder('utf-8', { fatal: false }).decode(resp.body);
-          setAuthHtmlDoc(hardenSandboxedSrcDocHtml(rawHtml, {
-            allowForms: false,
-            allowInlineScripts: true,
-            navigationRevokeToken: createNavigationRevokeToken(),
-          }));
+          showHtml(new TextDecoder('utf-8', { fatal: false }).decode(resp.body));
           return;
         }
         const targetUrl = buildPluginPanelHtmlUrl(httpBaseUrl, panel.pluginId, panel.id);
@@ -495,18 +508,13 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
           }
         }
         const rawHtml = await resp.text();
-        if (!hostGuard.isCurrent(req)) return;
-        setAuthHtmlDoc(hardenSandboxedSrcDocHtml(rawHtml, {
-          allowForms: false,
-          allowInlineScripts: true,
-          navigationRevokeToken: createNavigationRevokeToken(),
-        }));
+        if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
+        showHtml(rawHtml);
       } catch (err) {
         if (!hostGuard.isCurrent(req) || abort?.signal.aborted) return;
-        setAuthHtmlDoc(null);
         setAuthHtmlError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (hostGuard.isCurrent(req)) setAuthHtmlLoading(false);
+        if (hostGuard.isCurrent(req) && !abort?.signal.aborted) setAuthHtmlLoading(false);
       }
     };
 
@@ -514,20 +522,19 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
     return () => {
       abort?.abort();
     };
-  }, [activeBearerToken, client, hasUiHtml, hostGuard, httpBaseUrl, isRelayTransport, panel.id, panel.pluginId]);
+  }, [activeBearerToken, client, hasUiHtml, hostGuard, httpBaseUrl, isRelayTransport, panel, remade]);
+
+  // The same form again keeps what was typed into it.
+  useEffect(() => setTypedValues({}), [formKey]);
 
   useEffect(() => {
-    if (structured?.form) {
-      setFormValues(extractInitialFormValues(structured.form));
-    } else {
-      setFormValues({});
-    }
-  }, [formKey, structured?.form]);
+    // Which tab is open is up to the plugin when it says so, else to the user.
+    if (structured?.tabs.some((tab) => tab.active)) setOptimisticTabId(null);
+  }, [structured]);
 
   useEffect(() => {
-    setOptimisticTabId(null);
     setLocalConfirmAction(null);
-  }, [qualifiedPanelId, panel]);
+  }, [qualifiedPanelId]);
 
   const activeTabId = useMemo(() => {
     if (!structured || structured.tabs.length === 0) return null;
@@ -754,7 +761,11 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                 onSubmit={(e) => {
                   e.preventDefault();
                   if (!structured.form || invokingActionId !== null) return;
-                  void onInvokeAction?.(qualifiedPanelId, structured.form.actionId, { ...formValues });
+                  const sent = typedValues;
+                  void onInvokeAction?.(qualifiedPanelId, structured.form.actionId, formValues).then((isDone) => {
+                    // What was typed since then stays.
+                    if (isDone) setTypedValues((now) => Object.fromEntries(Object.entries(now).filter(([name, value]) => sent[name] !== value)));
+                  });
                 }}
               >
                 {structured.form.fields.map((field) => {
@@ -777,7 +788,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                           checked={checked}
                           disabled={invokingActionId !== null}
                           onChange={(e) =>
-                            setFormValues((prev) => ({ ...prev, [field.name]: e.target.checked }))
+                            setTypedValues((prev) => ({ ...prev, [field.name]: e.target.checked }))
                           }
                         />
                       </label>
@@ -795,7 +806,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                           value={val}
                           disabled={invokingActionId !== null}
                           onChange={(e) =>
-                            setFormValues((prev) => ({ ...prev, [field.name]: e.target.value }))
+                            setTypedValues((prev) => ({ ...prev, [field.name]: e.target.value }))
                           }
                         >
                           {(field.options ?? []).map((opt) => (
@@ -818,7 +829,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                         value={val}
                         disabled={invokingActionId !== null}
                         onChange={(e) =>
-                          setFormValues((prev) => ({ ...prev, [field.name]: e.target.value }))
+                          setTypedValues((prev) => ({ ...prev, [field.name]: e.target.value }))
                         }
                       />
                     </label>
@@ -838,14 +849,15 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
               </form>
             )}
 
+            {structured.hasUiHtml && authHtmlError && (
+              <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
+                {authHtmlError}
+              </div>
+            )}
             {structured.hasUiHtml && (
-              authHtmlLoading ? (
+              authHtmlLoading && authHtmlDoc === null ? (
                 <div className="gv-card gv-muted" style={{ fontSize: 12 }}>
                   Loading the panel…
-                </div>
-              ) : authHtmlError ? (
-                <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-                  {authHtmlError}
                 </div>
               ) : authHtmlDoc !== null ? (
                 <PageFrame
@@ -853,6 +865,7 @@ export function PluginPanelRenderer(props: PluginPanelRendererProps) {
                   panelId={qualifiedPanelId}
                   html={authHtmlDoc}
                   onLeft={() => {
+                    shownHtml.current = null;
                     setAuthHtmlDoc(null);
                     setAuthHtmlError('Blocked unexpected plugin view iframe navigation.');
                   }}

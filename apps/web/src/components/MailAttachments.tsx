@@ -7,12 +7,14 @@ import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { detectDocumentKind } from '../lib/document-parsers.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { isRead, READ, readingAfter, type Reading } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
 import { pdfOfMail } from '../lib/shown-pdf.ts';
-import { isPasskeyMissing, isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
-import { PictureFromService, readPage, type ServicePicture } from './AttachedPicture.tsx';
+import { askingInTurn, isStepUpCancelledError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
+import { PictureFromService, readPage, useIsConnected, type ServicePicture } from './AttachedPicture.tsx';
 import { isSafeAttachmentImageMime } from './MarkdownMessage.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 const DocumentArtifactViewer = lazy(() =>
   import('./DocumentArtifactViewer.tsx').then((m) => ({ default: m.DocumentArtifactViewer })),
@@ -164,46 +166,99 @@ function OpenedFile({ client, file, isDownloading, onDownload, onClose }: {
 /** The pictures of an open mail come one after the other: each is a connection to the mail server of its own. */
 let picturesOnTheWay: Promise<unknown> = Promise.resolve();
 
-/**
- * A picture in a mail, fetched once it is scrolled to, if that takes no passkey. Where it doesn't come, its name and
- * its buttons are still there.
- */
-function PictureInMail({ client, file }: { readonly client: GoodVibesClient; readonly file: MailAttachment }) {
-  const [bytes, setBytes] = useState<FileBytes>();
-  const [isThere, setIsThere] = useState(false);
-  // The list of mails comes anew now and then, with the same files.
-  const [picture] = useState(() => fromService(file));
-  const staysThere = isForService(file);
-  const placeRef = useRef<HTMLDivElement | null>(null);
+interface PictureOfMail {
+  /** Missing while it is on its way. */
+  readonly reading?: Reading | undefined;
+  /** The list of mails comes anew now and then, with the same files. What was read of this one is kept with it. */
+  readonly file: MailAttachment;
+  /** Missing for one that stays with the service. */
+  readonly bytes?: FileBytes | undefined;
+}
+
+interface PicturesOfMail {
+  readonly byId: Readonly<Record<string, PictureOfMail | undefined>>;
+  readonly load: (files: readonly MailAttachment[], isByPerson: boolean) => void;
+}
+
+function usePicturesOfMail(client: GoodVibesClient | null): PicturesOfMail {
+  const [byId, setById] = useState<PicturesOfMail['byId']>({});
+  const isOpen = useRef(false);
   useEffect(() => {
-    let closed = false;
-    const quiet = unwrapStepUpRawClient(client);
-    const fetchIt = async (): Promise<void> => {
-      if (closed) return;
-      if (staysThere) {
-        // One that fails says why where it would stand.
-        const isShown = await readPage(quiet, picture, 1).then(() => true, (err: unknown) => !isPasskeyMissing(err));
-        if (!closed) setIsThere(isShown);
-      } else {
-        const read = await readMailFile(quiet, file.id);
-        if (!closed) setBytes(read);
+    isOpen.current = true;
+    return () => { isOpen.current = false; };
+  }, []);
+  const load: PicturesOfMail['load'] = (files, isByPerson) => {
+    if (!client) return;
+    const from = isByPerson ? askingInTurn(client) : unwrapStepUpRawClient(client);
+    const take = (picture: PictureOfMail): void => setById((all) => ({ ...all, [picture.file.id]: picture }));
+    const fetchIt = async (file: MailAttachment): Promise<void> => {
+      if (!isOpen.current) return;
+      try {
+        if (isForService(file)) await readPage(from, fromService(file), 1);
+        const bytes = isForService(file) ? undefined : await readMailFile(from, file.id);
+        take({ file, bytes, reading: READ });
+      } catch (err) {
+        take({ file, reading: readingAfter(undefined, err, false) });
       }
     };
+    for (const file of files) {
+      take({ file });
+      picturesOnTheWay = picturesOnTheWay.then(() => fetchIt(file));
+    }
+  };
+  return { byId, load };
+}
+
+/** Says once why pictures of the mail are missing, with the button that helps. */
+function MissingPictures({ files, pictures: { byId, load } }: {
+  readonly files: readonly MailAttachment[];
+  readonly pictures: PicturesOfMail;
+}) {
+  const missing = new Map<string, { readonly reading: Reading; readonly files: MailAttachment[] }>();
+  for (const file of files) {
+    const reading = byId[file.id]?.reading;
+    if (!reading || isRead(reading)) continue;
+    const why = `${reading.waits}:${reading.problem}`;
+    const same = missing.get(why) ?? { reading, files: [] };
+    same.files.push(file);
+    missing.set(why, same);
+  }
+  return [...missing].map(([why, { reading, files: same }]) => (
+    <ReadingLine
+      key={why}
+      reading={reading}
+      what={same.length === 1 && reading.problem !== undefined ? `“${same[0]!.filename}”` : 'Pictures'}
+      onLoad={() => load(same, true)}
+    />
+  ));
+}
+
+/** A picture in a mail, fetched once it is scrolled to, and once more when the service is back. */
+function PictureInMail({ client, file, pictures: { byId, load } }: {
+  readonly client: GoodVibesClient;
+  readonly file: MailAttachment;
+  readonly pictures: PicturesOfMail;
+}) {
+  const picture = byId[file.id];
+  const isThere = isRead(picture?.reading);
+  const isConnected = useIsConnected();
+  const placeRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (isThere || !isConnected) return undefined;
     const seen = new IntersectionObserver((entries) => {
       if (!entries.some((entry) => entry.isIntersecting)) return;
       seen.disconnect();
-      picturesOnTheWay = picturesOnTheWay.then(fetchIt).catch(() => {});
+      load([file], false);
     });
     if (placeRef.current) seen.observe(placeRef.current);
-    return () => {
-      closed = true;
-      seen.disconnect();
-    };
-  }, [client, file.id, staysThere, picture]);
+    return () => seen.disconnect();
+  }, [client, file.id, isThere, isConnected]);
   return (
     <div ref={placeRef}>
-      {isThere && <PictureFromService client={client} picture={picture} maxHeight="60vh" />}
-      {bytes && pictureTypeOf(bytes) && <Picture client={client} file={file} bytes={bytes} />}
+      {picture && !picture.reading && <div className="gv-muted">Loading…</div>}
+      {picture && isThere && (picture.bytes === undefined
+        ? <PictureFromService client={client} picture={fromService(picture.file)} maxHeight="60vh" />
+        : pictureTypeOf(picture.bytes) && <Picture client={client} file={picture.file} bytes={picture.bytes} />)}
     </div>
   );
 }
@@ -230,10 +285,11 @@ function LinkToFile({ file, link }: { readonly file: MailAttachment; readonly li
 }
 
 /** The files of a mail. They come from the mail account when they are opened or downloaded, and pictures in an open mail with it. */
-export function MailAttachments({ client, attachments, showPictures = false, onNotify }: {
+export function MailAttachments({ client, attachments, pictures, onNotify }: {
   readonly client: GoodVibesClient | null;
   readonly attachments?: readonly MailAttachment[] | undefined;
-  readonly showPictures?: boolean;
+  /** In an open mail, which shows them. */
+  readonly pictures?: PicturesOfMail;
   readonly onNotify: Notify;
 }) {
   const [opened, setOpened] = useState<MailAttachment>();
@@ -257,7 +313,7 @@ export function MailAttachments({ client, attachments, showPictures = false, onN
       <ul aria-label="Attachments" style={{ listStyle: 'none', margin: 0, padding: 0, fontSize: 12, display: 'grid', gap: 4 }}>
         {attachments.map((a) => (
           <li key={a.id}>
-            {showPictures && isPicture(a) && <PictureInMail client={client} file={a} />}
+            {pictures && isPicture(a) && <PictureInMail client={client} file={a} pictures={pictures} />}
             <div className="gv-row-between">
               <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
                 <Paperclip size={12} aria-hidden /> {a.filename} <span className="gv-muted">({a.link ? 'kept online' : fileSizeText(a.sizeBytes)})</span>
@@ -305,11 +361,13 @@ export function MailContent({ client, body, attachments = [], onNotify }: {
 }) {
   const pieces = mailPieces(body, attachments);
   const last = pieces.length - 1;
+  const pictures = usePicturesOfMail(client);
   const show = (files: readonly MailAttachment[]): ReactNode => (
-    <MailAttachments client={client} attachments={files} showPictures onNotify={onNotify} />
+    <MailAttachments client={client} attachments={files} pictures={pictures} onNotify={onNotify} />
   );
   return (
     <>
+      <MissingPictures files={attachments} pictures={pictures} />
       {body.trim() ? (
         <div className="gv-code" style={{ maxHeight: '60vh', overflowY: 'auto', display: 'grid', gap: 8 }}>
           {pieces.map(({ text, files }, i) => (

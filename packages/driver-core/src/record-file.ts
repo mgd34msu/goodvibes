@@ -34,12 +34,17 @@ export async function hasNewTurn(
 export const writtenAt = (path: string | undefined): Promise<number | undefined> =>
   path === undefined ? Promise.resolve(undefined) : stat(path).then(({ mtimeMs }) => mtimeMs, () => undefined);
 
-/** What `pick` finds in the last entry that has it, read from the end of the record. `mark` stands in the lines worth reading. */
-export async function newestIn(path: string, mark: string, pick: (entry: unknown) => string | undefined): Promise<string | undefined> {
+/** What `pick` finds in the last entry that has it, read from the end of the record. One of `marks` stands in the lines worth reading. */
+export async function newestIn(
+  path: string,
+  marks: string | readonly string[],
+  pick: (entry: unknown) => string | undefined,
+): Promise<string | undefined> {
   if (!path.endsWith('.jsonl')) return undefined;
+  const wanted = typeof marks === 'string' ? [marks] : marks;
   const pickIn = (parts: readonly Buffer[]): string | undefined => {
     const line = parts.length === 1 ? parts[0]! : Buffer.concat(parts);
-    if (!line.includes(mark)) return undefined;
+    if (!wanted.some((mark) => line.includes(mark))) return undefined;
     try {
       return pick(JSON.parse(line.toString('utf8')));
     } catch {

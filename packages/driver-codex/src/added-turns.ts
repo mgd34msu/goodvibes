@@ -1,6 +1,6 @@
 /**
  * The turns the user has added to a thread in Codex itself. While a program of GoodVibes has the thread open, Codex lets no
- * other write in it: it is asked once each time it is opened, or a Codex that only reads.
+ * other write in it: it is asked when it is opened and while it has let go of the thread, or a Codex that only reads.
  */
 import { hasNewTurn, StoredMessages, type AddedMessages, type KnownPosition } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';

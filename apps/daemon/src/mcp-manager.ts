@@ -653,14 +653,14 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
   };
 
   const disposeMcpReconnectTimers = async (): Promise<void> => {
-    for (const client of stopsAfterRequests) void client.stop().catch(() => {});
+    const stops = [...stopsAfterRequests].map((client) => client.stop());
     stopsAfterRequests.clear();
     for (const [id, timer] of [...reconnectTimers.entries()]) {
       clearTimeout(timer);
       reconnectTimers.delete(id);
       reconnectGeneration.set(id, (reconnectGeneration.get(id) ?? 0) + 1);
     }
-    await Promise.allSettled(mcpServerLocks.values());
+    await Promise.allSettled([...stops, ...mcpServerLocks.values()]);
   };
 
   const loadSavedMcpServerRow = (id: string): SavedMcpServerRow | null => {

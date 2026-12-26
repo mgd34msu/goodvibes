@@ -8,6 +8,7 @@
   "references": [
     { "path": "../contracts" },
     { "path": "../documents" },
+    { "path": "../driver-core" },
     { "path": "../judgment" },
     { "path": "../policy" },
     { "path": "../redaction" },

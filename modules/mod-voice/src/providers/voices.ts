@@ -1,23 +1,54 @@
 import { speechLanguage } from '@goodvibes/contracts';
-import { isLatinLanguage, textLanguage } from '../text-language.ts';
+import { languageName, voiceForLanguage } from '@goodvibes/contracts/text-language';
 
 /**
- * The voice a speech service uses when none is chosen: one for the language of the text. When the text doesn't tell its
- * language ("OK"), it is one for the language of the person.
+ * What a speech service is asked for when no voice is chosen: a voice for the language of the text. When the text doesn't
+ * tell its language ("OK"), it is one for the language of the person.
  */
 
-/** The languages Google Cloud has voices for (cloud.google.com/text-to-speech/docs/list-voices-and-types). It picks the voice itself. */
-const GOOGLE_VOICE_LANGUAGES: readonly string[] = (
+export type SpeechService = 'elevenlabs' | 'google' | 'azure' | 'openai';
+
+export interface ServiceVoice {
+  /** Without a name the service picks one, or speaks every language with the same one. */
+  readonly name?: string | undefined;
+  readonly languageCode?: string | undefined;
+  readonly model?: string | undefined;
+}
+
+/** Nothing that may read a text has a voice for its language: `service`, or else none of those that are set up. */
+export class NoVoiceError extends Error {
+  /** By its name: "Persian". */
+  readonly language: string;
+
+  constructor(tag: string, service?: string) {
+    const language = languageName(tag);
+    super(service ? `${service} has no voice for ${language}` : `No speech service that is set up has a voice for ${language}`);
+    this.language = language;
+    this.name = 'NoVoiceError';
+  }
+}
+
+type Tagged = readonly (readonly [string, string])[];
+const tagged = (entries: string, tagOf: (entry: string) => string): Tagged => entries.split(' ').map((entry) => [entry, tagOf(entry)] as const);
+const find = (entries: Tagged, tag: string): string | undefined => voiceForLanguage(entries, ([, of]) => of, tag)?.[0];
+
+/** The languages Google Cloud has voices for (docs.cloud.google.com/text-to-speech/docs/list-voices-and-types). It picks the voice itself. */
+const GOOGLE_LANGUAGES = tagged(
   'af-ZA ar-XA bg-BG bn-IN ca-ES cmn-CN cmn-TW cs-CZ da-DK de-DE el-GR en-US en-AU en-GB en-IN es-ES es-US et-EE eu-ES fi-FI fil-PH fr-FR '
   + 'fr-CA gl-ES gu-IN he-IL hi-IN hr-HR hu-HU id-ID is-IS it-IT ja-JP kn-IN ko-KR lt-LT lv-LV ml-IN mr-IN ms-MY nb-NO nl-NL nl-BE pa-IN '
-  + 'pl-PL pt-BR pt-PT ro-RO ru-RU sk-SK sl-SI sr-RS sv-SE ta-IN te-IN th-TH tr-TR uk-UA ur-IN vi-VN yue-HK'
-).split(' ');
+  + 'pl-PL pt-BR pt-PT ro-RO ru-RU sk-SK sl-SI sr-RS sv-SE sw-KE ta-IN te-IN th-TH tr-TR uk-UA ur-IN vi-VN yue-HK',
+  (code) => speechLanguage(code) ?? code,
+);
 
-/** Languages under another name there, and Bosnian, which a Croatian voice reads. */
-const GOOGLE_NAMES: Readonly<Record<string, string>> = { 'zh-CN': 'cmn-CN', 'zh-TW': 'cmn-TW', 'zh-HK': 'yue-HK', 'bs-BA': 'hr-HR' };
+/** These have only the newest kind of voice there, which wants to be named. */
+const GOOGLE_NAMED = new Set(['hr-HR', 'sl-SI', 'sw-KE']);
+
+/** The voices of Gemini read these as well (aistudio.google.com/docs/speech-generation), and Google Cloud doesn't. */
+const GEMINI_LANGUAGES = tagged('am hy az my ka kk km lo mk mn ne fa si sq uz', (code) => code);
+export const GEMINI_SPEECH_MODEL = 'gemini-3.8-flash-tts';
 
 /** A voice of Azure for each language it has (learn.microsoft.com/azure/ai-services/speech-service/language-support). */
-const AZURE_VOICES: readonly string[] = (
+const AZURE_VOICES = tagged(
   'af-ZA-AdriNeural am-ET-MekdesNeural ar-EG-SalmaNeural ar-AE-FatimaNeural ar-BH-LailaNeural ar-DZ-AminaNeural ar-IQ-RanaNeural ar-JO-SanaNeural '
   + 'ar-KW-NouraNeural ar-LB-LaylaNeural ar-MA-MounaNeural ar-OM-AyshaNeural ar-QA-AmalNeural ar-SA-ZariyahNeural ar-TN-ReemNeural ar-YE-MaryamNeural '
   + 'az-AZ-BanuNeural bg-BG-KalinaNeural bn-IN-TanishaaNeural bs-BA-VesnaNeural ca-ES-JoanaNeural cs-CZ-VlastaNeural da-DK-ChristelNeural '
@@ -35,42 +66,40 @@ const AZURE_VOICES: readonly string[] = (
   + 'ru-RU-SvetlanaNeural si-LK-ThiliniNeural sk-SK-ViktoriaNeural sl-SI-PetraNeural sq-AL-AnilaNeural sr-RS-SophieNeural su-ID-TutiNeural '
   + 'sv-SE-SofieNeural sw-TZ-RehemaNeural sw-KE-ZuriNeural ta-IN-PallaviNeural te-IN-ShrutiNeural th-TH-PremwadeeNeural tr-TR-EmelNeural '
   + 'uk-UA-PolinaNeural ur-IN-GulNeural uz-UZ-MadinaNeural vi-VN-HoaiMyNeural zh-CN-XiaoxiaoNeural zh-HK-HiuMaanNeural zh-TW-HsiaoChenNeural '
-  + 'zu-ZA-ThandoNeural'
-).split(' ');
+  + 'zu-ZA-ThandoNeural',
+  (voice) => voice.split('-', 2).join('-'),
+);
 
-function languageOf(tag: string): string {
-  return tag.split('-', 1)[0]!;
-}
+/** Models of ElevenLabs with the languages they read (elevenlabs.io/docs/overview/models), the quickest first. */
+const ELEVENLABS_MODELS: readonly (readonly [string, Tagged])[] = [
+  ['eleven_flash_v2_5', tagged('ar bg cs da de el en es fi fil fr hi hr hu id it ja ko ms nb nl pl pt ro ru sk sv ta tr uk vi zh', (code) => code)],
+  ['eleven_v4', tagged('af am az bn bs ca et eu fa gl gu he hy is jv ka kk km kn lo lt lv mk ml mn mr my ne pa si sl sr su sw te th ur uz zu', (code) => code)],
+];
 
-/** The entry for a language: that of its country, else the first one of the language. */
-function forLanguage(entries: readonly string[], tag: string): string | undefined {
-  return entries.find((entry) => entry === tag || entry.startsWith(`${tag}-`)) ?? entries.find((entry) => entry.startsWith(`${languageOf(tag)}-`));
-}
+/** What the voices of OpenAI read (developers.openai.com/api/docs/guides/text-to-speech). */
+const OPENAI_LANGUAGES = tagged(
+  'af ar az bg bs ca cs da de el en es et fa fi fil fr gl he hi hr hu hy id is it ja kk kn ko lt lv mk mr ms nb ne nl pl pt ro ru sk sl sr sv sw '
+  + 'ta th tr uk ur vi zh',
+  (code) => code,
+);
 
-/** So long a sentence tells its language by itself, whatever stands around it. */
-const TELLING_CHARS = 60;
-
-/**
- * The language to speak a piece of a message in, with a country ("de-AT"). `message` is what is spoken up to the end of
- * the piece, so that the voice doesn't change with every short sentence. `ofPerson` are the languages the person uses,
- * first the chosen one: they give the country, and the language when the text doesn't tell.
- */
-export function spokenLanguage(text: string, message: string, ofPerson: readonly string[]): string {
-  const used = ofPerson.map(languageOf);
-  // What `spokenText` puts in place of code says nothing about the message
-  const read = (part: string, known: readonly string[]): string | undefined => textLanguage(part.replace(/\((?:code|key) omitted\)/g, ' '), known);
-  const ofMessage = read(message, used);
-  const ofText = message === text ? ofMessage : read(text, ofMessage ? [ofMessage, ...used] : used);
-  const isTelling = ofText !== undefined && (text.length >= TELLING_CHARS || !isLatinLanguage(ofText));
-  const language = isTelling ? ofText : ofMessage ?? ofText;
-  if (!language) return ofPerson[0] ?? 'en-US';
-  return ofPerson.find((tag) => languageOf(tag) === language) ?? speechLanguage(language) ?? 'en-US';
-}
-
-export function googleVoiceLanguage(tag: string): string {
-  return GOOGLE_NAMES[tag] ?? forLanguage(GOOGLE_VOICE_LANGUAGES, tag) ?? 'en-US';
-}
-
-export function azureVoice(tag: string): string {
-  return forLanguage(AZURE_VOICES, tag) ?? 'en-US-JennyNeural';
+/** What to ask a service for so that it reads a language, or nothing when it has no voice for it. */
+export function serviceVoice(service: SpeechService, language: string): ServiceVoice | undefined {
+  switch (service) {
+    case 'google': {
+      const languageCode = find(GOOGLE_LANGUAGES, language);
+      if (languageCode) return GOOGLE_NAMED.has(languageCode) ? { languageCode, name: `${languageCode}-Chirp3-HD-Kore` } : { languageCode };
+      return find(GEMINI_LANGUAGES, language) ? { model: GEMINI_SPEECH_MODEL } : undefined;
+    }
+    case 'azure': {
+      const name = find(AZURE_VOICES, language);
+      return name ? { name } : undefined;
+    }
+    case 'elevenlabs': {
+      const model = ELEVENLABS_MODELS.find(([, languages]) => find(languages, language))?.[0];
+      return model ? { model } : undefined;
+    }
+    case 'openai':
+      return find(OPENAI_LANGUAGES, language) ? {} : undefined;
+  }
 }

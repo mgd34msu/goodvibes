@@ -19,6 +19,7 @@ import { AccountCodeUsedError, AccountNotAddedError, accountCodeIn, accountId, i
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker } from './sharing.ts';
 import { TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
+import { movedText, refusalOf, refusalSaid, serviceName, unreachableText } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, WHATSAPP_WEBHOOK_MAX_AGE_MS, WHATSAPP_WEBHOOK_MAX_FUTURE_SKEW_MS } from './whatsapp-ntfy.ts';
@@ -123,6 +124,9 @@ const LISTENS_WITH: Readonly<Record<string, ChannelKind>> = {
 const OTHER_CHANNEL_SECRETS = new Set(['SLACK_BOT_TOKEN', 'SLACK_SIGNING_SECRET', 'slack.signingSecret']);
 const SLACK_ALLOWED_EVENT_TYPES = new Set(['message', 'app_mention']);
 const SLACK_ALLOWED_SUBTYPES = new Set(['file_share', 'thread_broadcast']);
+
+/** The token is a part of the address there. */
+const TELEGRAM_STATUSES = { 404: 'token' } as const;
 
 class TelegramPollHttpError extends Error {
   readonly status: number;
@@ -783,6 +787,10 @@ export class ChannelManager implements MessageTaker {
     }
   }
 
+  private named(id: string): { readonly id: string; readonly label: string } {
+    return { id, label: this.readProfileRow(id)?.label ?? id };
+  }
+
   private getRawProfile(id: string): ChannelProfile | undefined {
     const r = this.readProfileRow(id);
     if (!r) return undefined;
@@ -1164,7 +1172,7 @@ export class ChannelManager implements MessageTaker {
   }): ChannelInboundMessage {
     const profile = this.getRawProfile(input.channelId);
     if (!profile) throw new Error(`Unknown channel profile: ${input.channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${input.channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
 
     const checksAccount = needsKnownAccount(profile.kind, profile.target);
     const code = checksAccount && profile.accountCode && accountCodeIn(input.content) === profile.accountCode
@@ -1246,7 +1254,7 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return [];
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'telegram') throw new Error(`Unknown telegram channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     const gen = this.telegramPollGen.get(channelId) ?? 0;
     const isCurrent = (): boolean => !this.disposed && (this.telegramPollGen.get(channelId) ?? 0) === gen;
     const rawToken = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
@@ -1339,41 +1347,22 @@ export class ChannelManager implements MessageTaker {
         resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', signal });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
-          throw new Error(`Telegram getUpdates redirect rejected (HTTP ${resp.status})`);
+          throw new Error(movedText('Telegram', resp.status));
         }
       } else {
         resp = await fetchImpl(url, { redirect: 'error', signal });
       }
     } catch (err) {
       if (stopped.aborted || !isCurrent()) return undefined;
-      throw new Error(`Telegram getUpdates failed: ${maskChannelTarget(err instanceof Error ? err.message : String(err), pollErrorSecrets)}`);
+      throw new Error(maskChannelTarget(unreachableText('Telegram', err, false), pollErrorSecrets));
     }
     if (!isCurrent()) {
       await resp.body?.cancel().catch(() => {});
       return undefined;
     }
     if (!resp.ok) {
-      let retryAfterMs: number | undefined;
-      const retryHeader = resp.headers?.get?.('retry-after')?.trim();
-      if (retryHeader && /^\d+$/.test(retryHeader)) {
-        retryAfterMs = Number.parseInt(retryHeader, 10) * 1000;
-      }
-      if (resp.status === 429 && retryAfterMs === undefined) {
-        try {
-          const errBody = await readBoundedJsonStrict(resp, 16 * 1024, 'Telegram error') as {
-            parameters?: { retry_after?: unknown } | null;
-          };
-          const sec = errBody?.parameters?.retry_after;
-          if (typeof sec === 'number' && Number.isFinite(sec) && sec > 0) {
-            retryAfterMs = Math.round(sec * 1000);
-          }
-        } catch {
-          await resp.body?.cancel().catch(() => {});
-        }
-      } else {
-        await resp.body?.cancel().catch(() => {});
-      }
-      throw new TelegramPollHttpError(resp.status, `Telegram getUpdates failed: HTTP ${resp.status}`, retryAfterMs);
+      const { text, waitMs } = await refusalOf('Telegram', resp, TELEGRAM_STATUSES);
+      throw new TelegramPollHttpError(resp.status, maskChannelTarget(text, pollErrorSecrets), waitMs);
     }
     let rawBody: unknown;
     try {
@@ -1568,7 +1557,7 @@ export class ChannelManager implements MessageTaker {
       }
       const profile = this.getRawProfile(pending.channelId);
       if (!profile) throw new Error(`Unknown channel profile: ${pending.channelId}`);
-      if (!profile.enabled) throw new Error(`Channel "${pending.channelId}" is disabled`);
+      if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     }
     const review = this.delegatedReviews.resolve(id, decision);
     if (decision === 'approved') {
@@ -1598,7 +1587,7 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'telegram') throw new Error(`Unknown telegram channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     this.stopTelegramPolling(channelId, { persistStopped: false });
     this.persistListenerSettings(channelId, {
       allowedSenderIds: opts?.allowedSenderIds,
@@ -1630,7 +1619,7 @@ export class ChannelManager implements MessageTaker {
           () => {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
             if (consecutiveFailures > 0) {
-              const alert = this.health.recordSuccess(channelId, this.healthyPeerChannelIds(channelId));
+              const alert = this.health.recordSuccess(this.named(channelId), this.healthyPeerChannelIds(channelId));
               if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             }
             consecutiveFailures = 0;
@@ -1640,7 +1629,7 @@ export class ChannelManager implements MessageTaker {
             if (this.disposed || (this.telegramPollGen.get(channelId) ?? 0) !== gen) return;
             consecutiveFailures += 1;
             const safeMsg = maskChannelTarget(err instanceof Error ? err.message : String(err));
-            const alert = this.health.recordFailure(channelId, safeMsg, this.healthyPeerChannelIds(channelId));
+            const alert = this.health.recordFailure(this.named(channelId), safeMsg, this.healthyPeerChannelIds(channelId));
             if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
             if (err instanceof TelegramPollHttpError && (err.status === 401 || err.status === 403)) {
               // Telegram refuses the token: no more polls until another one is saved.
@@ -1755,7 +1744,7 @@ export class ChannelManager implements MessageTaker {
   ): ChannelInboundMessage[] {
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'whatsapp') throw new Error(`Unknown whatsapp channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     const appSecret =
       options?.resolvedAppSecret?.trim()
       || this.lookupSecret('WHATSAPP_APP_SECRET')
@@ -1788,7 +1777,7 @@ export class ChannelManager implements MessageTaker {
   ): Promise<ChannelInboundMessage[]> {
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'whatsapp') throw new Error(`Unknown whatsapp channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     let appSecret = options?.resolvedAppSecret?.trim();
     if (appSecret) {
       if (isUnresolvedSecretRef(appSecret)) {
@@ -1852,7 +1841,7 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'slack') throw new Error(`Unknown slack channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     if (/^https?:\/\//i.test(profile.target)) {
       throw new Error(`Slack channel "${channelId}" target must be a Slack channel ID (not a webhook URL) for Socket Mode`);
     }
@@ -1954,7 +1943,7 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'discord') throw new Error(`Unknown discord channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     if (/^https?:\/\//i.test(profile.target) || !/^\d{1,32}$/.test(profile.target.trim())) {
       throw new Error(`Discord channel "${channelId}" target must be a numeric Discord channel ID (not a webhook URL) for Gateway mode`);
     }
@@ -2140,7 +2129,7 @@ export class ChannelManager implements MessageTaker {
     if (this.disposed) return;
     const profile = this.getRawProfile(channelId);
     if (!profile || profile.kind !== 'ntfy') throw new Error(`Unknown ntfy channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     this.stopNtfySubscriber(channelId, { persistStopped: false });
     const gen = this.bumpStartGen(this.ntfyStartGen, channelId);
     const accessToken = (this.options?.vaultSecretResolverAsync || this.options?.secretResolverAsync)
@@ -2225,7 +2214,7 @@ export class ChannelManager implements MessageTaker {
   /** A token goes out over https only. */
   private readonly callService: ServiceCall = (method, url, init = {}) => this.requestPublic(method, url, init, init.headers?.['authorization'] !== undefined);
 
-  private async requestPublic(method: string, rawUrl: string, { headers = {}, body }: NonNullable<Parameters<ServiceCall>[2]>, requireHttps: boolean): Promise<Response> {
+  private async requestPublic(method: string, rawUrl: string, { headers = {}, body }: NonNullable<Parameters<ServiceCall>[2]>, requireHttps: boolean, service = 'The service'): Promise<Response> {
     const fetchImpl = this.options?.fetchImpl ?? fetch;
     const parsedUrl = requireHttps ? assertSafePublicHttpsUrl(rawUrl) : assertSafePublicHttpUrl(rawUrl);
     const dest = fetchImpl === fetch || this.options?.dnsLookupFn
@@ -2236,7 +2225,7 @@ export class ChannelManager implements MessageTaker {
     const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, init);
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`Channel redirect rejected (HTTP ${resp.status})`);
+      throw new Error(movedText(service, resp.status));
     }
     return resp;
   }
@@ -2254,7 +2243,7 @@ export class ChannelManager implements MessageTaker {
     }
     const profile = this.getRawProfile(channelId);
     if (!profile) throw new Error(`Unknown channel profile: ${channelId}`);
-    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    if (!profile.enabled) throw new Error(`Channel "${profile.label}" is disabled`);
     const errorSecrets = extractTargetSecrets(profile.target);
     const addErrorSecret = (secret: string | undefined): void => {
       const trimmed = secret?.trim();
@@ -2265,7 +2254,7 @@ export class ChannelManager implements MessageTaker {
       if (delivered) {
         if (!this.disposed) {
           const peers = this.healthyPeerChannelIds(profile.id);
-          const alert = this.health.recordSuccess(profile.id, peers);
+          const alert = this.health.recordSuccess(profile, peers);
           if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
         }
         return { delivered: true };
@@ -2284,7 +2273,7 @@ export class ChannelManager implements MessageTaker {
           errorReason: reason,
         });
       }
-      const alert = this.health.recordFailure(profile.id, reason, peers);
+      const alert = this.health.recordFailure(profile, reason, peers);
       if (alert) this.invokeCallbackSafely(this.options?.onHealthAlert, alert);
       return { delivered: false, error: reason };
     };
@@ -2313,16 +2302,23 @@ export class ChannelManager implements MessageTaker {
 
     const fetchImpl = this.options?.fetchImpl ?? fetch;
     const isUrl = /^https?:\/\//i.test(profile.target);
+    const service = serviceName(profile.kind);
 
     const postPinnedPublic = (rawUrl: string, headers: Record<string, string>, body: string, requireHttps = false): Promise<Response> =>
-      this.requestPublic('POST', rawUrl, { headers, body }, requireHttps);
+      this.requestPublic('POST', rawUrl, { headers, body }, requireHttps, service);
+
+    const record = async (resp: Response, meaning?: Parameters<typeof refusalOf>[2]): Promise<ReturnType<typeof recordOk>> => {
+      if (!resp.ok) return recordOk(false, (await refusalOf(service, resp, meaning)).text);
+      await resp.body?.cancel().catch(() => {});
+      return recordOk(true);
+    };
 
     let deliveryResult: { readonly delivered: boolean; readonly error?: string | undefined };
     try {
       if (profile.kind === 'telegram' && !isUrl) {
         const rawToken = await this.lookupSecretAsync('TELEGRAM_BOT_TOKEN');
         addErrorSecret(rawToken);
-        if (!rawToken) throw new Error('TELEGRAM_BOT_TOKEN is not configured');
+        if (!rawToken) throw new Error('TELEGRAM_BOT_TOKEN is missing');
         const token = assertValidTelegramToken(rawToken);
         addErrorSecret(token);
         const telegramChatId = parseTelegramTarget(profile.target).chatId;
@@ -2332,12 +2328,11 @@ export class ChannelManager implements MessageTaker {
           JSON.stringify({ chat_id: telegramChatId, text }),
           true,
         );
-        await resp.body?.cancel().catch(() => {});
-        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+        deliveryResult = await record(resp, TELEGRAM_STATUSES);
       } else if (profile.kind === 'slack' && !isUrl) {
         const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');
         addErrorSecret(token);
-        if (!token) throw new Error('SLACK_BOT_TOKEN is not configured');
+        if (!token) throw new Error('SLACK_BOT_TOKEN is missing');
         const resp = await postPinnedPublic(
           'https://slack.com/api/chat.postMessage',
           { 'content-type': 'application/json', authorization: `Bearer ${token}` },
@@ -2345,22 +2340,18 @@ export class ChannelManager implements MessageTaker {
           true,
         );
         if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
-          deliveryResult = recordOk(false, `HTTP ${resp.status}`);
+          deliveryResult = await record(resp);
         } else {
           const rawData = await readBoundedJsonStrict(resp, 64 * 1024, 'Slack API');
           const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
             ? (rawData as { ok?: unknown; error?: unknown })
             : {};
-          const slackErr = typeof data.error === 'string' && data.error.trim()
-            ? data.error.trim()
-            : (data.ok === true ? undefined : `Slack API error (HTTP ${resp.status})`);
-          deliveryResult = recordOk(data.ok === true, slackErr);
+          deliveryResult = recordOk(data.ok === true, refusalSaid(service, typeof data.error === 'string' ? data.error : undefined));
         }
       } else if (profile.kind === 'discord' && !isUrl) {
         const token = await this.lookupSecretAsync('DISCORD_BOT_TOKEN');
         addErrorSecret(token);
-        if (!token) throw new Error('DISCORD_BOT_TOKEN is not configured');
+        if (!token) throw new Error('DISCORD_BOT_TOKEN is missing');
         const safeChan = profile.target.trim();
         if (!/^\d{1,32}$/.test(safeChan)) {
           throw new Error('Invalid Discord channel ID: expected a 1-32 digit numeric snowflake');
@@ -2371,12 +2362,11 @@ export class ChannelManager implements MessageTaker {
           JSON.stringify({ content: text }),
           true,
         );
-        await resp.body?.cancel().catch(() => {});
-        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+        deliveryResult = await record(resp);
       } else if (profile.kind === 'whatsapp') {
         const accessToken = await this.lookupSecretAsync('WHATSAPP_ACCESS_TOKEN');
         addErrorSecret(accessToken);
-        if (!accessToken) throw new Error('WHATSAPP_ACCESS_TOKEN is not configured');
+        if (!accessToken) throw new Error('WHATSAPP_ACCESS_TOKEN is missing');
         // Target format: `<phoneNumberId>:<recipientPhone>` (wildcard '*' is strictly inbound-only)
         const [phoneNumberId, rawTo] = profile.target.split(':');
         const to = rawTo?.trim();
@@ -2391,7 +2381,7 @@ export class ChannelManager implements MessageTaker {
           fetchImpl,
           dnsLookupFn: this.options?.dnsLookupFn,
         });
-        deliveryResult = recordOk(res.delivered, res.delivered ? undefined : 'WhatsApp API error');
+        deliveryResult = recordOk(res.delivered, res.error);
       } else if (profile.kind === 'ntfy') {
         const accessToken = await this.resolvePinnedNtfyAccessTokenAsync(profile.target);
         addErrorSecret(accessToken);
@@ -2402,7 +2392,7 @@ export class ChannelManager implements MessageTaker {
           fetchImpl,
           dnsLookupFn: this.options?.dnsLookupFn,
         });
-        deliveryResult = recordOk(res.delivered, res.delivered ? undefined : 'ntfy publish error');
+        deliveryResult = recordOk(res.delivered, res.error);
       } else if (profile.kind === 'homeassistant') {
         const persistedHaUrl = this.options?.resolveHomeAssistantBaseUrl?.()?.trim() || undefined;
         const haUrlKeys = ['HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL'] as const;
@@ -2520,7 +2510,7 @@ export class ChannelManager implements MessageTaker {
           });
           if (resp.status >= 300 && resp.status < 400) {
             await resp.body?.cancel().catch(() => {});
-            throw new Error(`Home Assistant redirect rejected (HTTP ${resp.status})`);
+            throw new Error(movedText(service, resp.status));
           }
         } else {
           resp = await fetchImpl(endpoint, {
@@ -2531,8 +2521,7 @@ export class ChannelManager implements MessageTaker {
             body,
           });
         }
-        await resp.body?.cancel().catch(() => {});
-        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+        deliveryResult = await record(resp);
       } else if (isExtendedChannelKind(profile.kind)) {
         const hasVault = Boolean(this.options?.vaultSecretResolverAsync || this.options?.secretResolver || this.options?.secretStore);
         const lookupLegacySecretAsync = !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync
@@ -2558,12 +2547,10 @@ export class ChannelManager implements MessageTaker {
           JSON.stringify(payload),
           requireHttps,
         );
-        await resp.body?.cancel().catch(() => {});
-        deliveryResult = recordOk(resp.ok, resp.ok ? undefined : `HTTP ${resp.status}`);
+        deliveryResult = await record(resp);
       }
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const res = recordOk(false, rawMsg);
+      const res = recordOk(false, unreachableText(service, err));
       throw new Error(`Channel delivery failed: ${res.error ?? 'Channel endpoint rejected delivery'}`);
     }
     return finalize(deliveryResult);
@@ -2573,7 +2560,7 @@ export class ChannelManager implements MessageTaker {
    * Replay a dead-lettered message. Enforces destination-changed guard: if the channel's target
    * changed since the original failure, requires explicit `toCurrent: true`.
    */
-  async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined }): Promise<{ readonly delivered: boolean }> {
+  async replayDeadLetter(dlqId: string, options?: { readonly toCurrent?: boolean | undefined }): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
     if (this.disposed) {
       throw new Error('ChannelManager has been disposed');
     }
@@ -2596,7 +2583,7 @@ export class ChannelManager implements MessageTaker {
       const res = await this.send(item.channelId, item.text, { skipDlq: true });
       if (this.disposed) return res;
       if (res.delivered) this.dlq.markReplayed(dlqId);
-      else this.dlq.recordReplayFailure(dlqId, 'Replay rejected by destination');
+      else this.dlq.recordReplayFailure(dlqId, res.error ?? 'The channel did not take the message.');
       return res;
     } catch (err) {
       if (!this.disposed) {

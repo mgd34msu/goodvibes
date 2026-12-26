@@ -1109,12 +1109,8 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
   });
 
   test('Domain 5 H9, H10 & L30: CI continuation revocation stops turn, watcher paths are sanitized+tainted, and bus storm-cap marks firing storm_capped', async () => {
-    const isolatedEnvKeys = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
-    const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
-    for (const k of isolatedEnvKeys) {
-      savedEnv[k] = process.env[k];
-      delete process.env[k];
-    }
+    const savedDecisionUrl = process.env['TYPESAFE_BASE_URL'];
+    delete process.env['TYPESAFE_BASE_URL'];
     const dir = makeTempDir('gv-c10-d5-');
     const ws = join(dir, 'ws');
     mkdirSync(ws, { recursive: true });
@@ -1324,10 +1320,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
-      for (const k of isolatedEnvKeys) {
-        if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
-        else delete process.env[k];
-      }
+      if (savedDecisionUrl !== undefined) process.env['TYPESAFE_BASE_URL'] = savedDecisionUrl;
     }
   }, 5000);
 
@@ -1506,12 +1499,8 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
   });
 
   test('D5 H-4 & M-15: handleCiFailure enforces expectedPolicyRevision on policy change and hands check summaries to the agent as they are', async () => {
-    const isolatedEnvKeys = ['TYPESAFE_API_KEY', 'GOODVIBES_DECISION_API_KEY', 'TYPESAFE_BASE_URL'] as const;
-    const savedEnv: Partial<Record<(typeof isolatedEnvKeys)[number], string | undefined>> = {};
-    for (const k of isolatedEnvKeys) {
-      savedEnv[k] = process.env[k];
-      delete process.env[k];
-    }
+    const savedDecisionUrl = process.env['TYPESAFE_BASE_URL'];
+    delete process.env['TYPESAFE_BASE_URL'];
     const dir = makeTempDir('gv-c12-d5h4-');
     const ws = join(dir, 'ws');
     mkdirSync(ws, { recursive: true });
@@ -1657,10 +1646,7 @@ describe('Daemon turn pipeline, fleet isolation, ceiling clamping, and module wi
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });
-      for (const k of isolatedEnvKeys) {
-        if (savedEnv[k] !== undefined) process.env[k] = savedEnv[k];
-        else delete process.env[k];
-      }
+      if (savedDecisionUrl !== undefined) process.env['TYPESAFE_BASE_URL'] = savedDecisionUrl;
     }
   });
 });

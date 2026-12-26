@@ -1,7 +1,7 @@
 /** Antigravity's `agy acp`, in a profile of its own. */
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DriverStatusRecord, SignInAnswer, SignInMethod } from '@goodvibes/contracts';
@@ -32,6 +32,7 @@ import {
   type ProgramInstaller,
   type ProgramRecordFolders,
 } from '@goodvibes/driver-core';
+import { removeTree } from '@goodvibes/sandbox';
 import {
   ANTIGRAVITY_SIGN_IN_FIRST,
   ANTIGRAVITY_SIGN_IN_METHODS,
@@ -440,7 +441,7 @@ export class AntigravityAgentDriver implements AgentDriver {
       return { models, ...(defaultModel ? { defaultModel } : {}) };
     } finally {
       removeAntigravitySession(paths, conversation, cwd);
-      await rm(cwd, { recursive: true, force: true });
+      await removeTree(cwd);
     }
   }
 

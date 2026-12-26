@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -10,6 +10,7 @@ import {
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
   pinnedHttpRequestAnyAddress,
+  removeTreeSync,
   resolveSafeServiceDestination,
   signalCommand,
   wasConnectionLost,
@@ -998,7 +999,7 @@ export class McpStdioPluginClient extends McpClientBase {
         if (postKillTimer) clearTimeout(postKillTimer);
       }
       if (tmpDirToClean) {
-        try { rmSync(tmpDirToClean, { recursive: true, force: true }); } catch { /* ignore */ }
+        try { removeTreeSync(tmpDirToClean); } catch { /* ignore */ }
       }
     })();
     this.teardownPromise = run;
@@ -1035,7 +1036,7 @@ export class McpStdioPluginClient extends McpClientBase {
     let mcpTmpDir = sessionFolder ? undefined : makeTmpDir();
     const removeTmpDir = (): void => {
       if (!mcpTmpDir) return;
-      try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { removeTreeSync(mcpTmpDir); } catch { /* ignore */ }
       mcpTmpDir = undefined;
     };
     let release: (() => readonly string[]) | undefined;
@@ -1272,10 +1273,10 @@ export class McpStdioPluginClient extends McpClientBase {
     } else if (this.teardownPromise) {
       await this.teardownPromise;
       if (tmpDirToClean) {
-        try { rmSync(tmpDirToClean, { recursive: true, force: true }); } catch { /* ignore */ }
+        try { removeTreeSync(tmpDirToClean); } catch { /* ignore */ }
       }
     } else if (tmpDirToClean) {
-      try { rmSync(tmpDirToClean, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { removeTreeSync(tmpDirToClean); } catch { /* ignore */ }
     }
   }
 }

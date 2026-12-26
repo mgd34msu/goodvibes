@@ -15,6 +15,7 @@ import { removeUnfinished, writeWhole } from '@goodvibes/documents/whole-files';
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
+import { removeTree } from '@goodvibes/sandbox';
 import type { ToolFile } from '@goodvibes/tools-core';
 
 /** Up to this size an outside program gets a text in the message too, and need not open the file. */
@@ -113,7 +114,7 @@ export async function fromMailFile<T>(dataDir: string, id: string, fetchFile: ()
 /** Removes the kept files of mails, and the pictures made of them: these, or all. */
 export async function removeMailFiles(dataDir: string, ids?: readonly string[]): Promise<void> {
   const dir = mailFilesDir(dataDir);
-  if (!ids) return rm(dir, { recursive: true, force: true });
+  if (!ids) return removeTree(dir);
   const names = new Set(ids.map(fileSafe));
   await Promise.all(ids.map((id) => Promise.allSettled(mailFilesInUse.get(mailFileKey(dataDir, id)) ?? [])));
   for (const id of ids) shownFiles.delete(mailFileKey(dataDir, id));
@@ -288,5 +289,5 @@ export async function earlierMessages(
 }
 
 export async function removeAttachmentFiles(dataDir: string, sessionId: string): Promise<void> {
-  await rm(join(dataDir, 'attachments', `s-${fileSafe(sessionId)}`), { recursive: true, force: true });
+  await removeTree(join(dataDir, 'attachments', `s-${fileSafe(sessionId)}`));
 }

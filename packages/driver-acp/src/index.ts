@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
@@ -47,7 +47,7 @@ import {
   type DriverUsageWindow,
   type StoredConversations,
 } from '@goodvibes/driver-core';
-import { stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
+import { removeTree, stopChildGracefully, type spawnContainedProcess } from '@goodvibes/sandbox';
 import type { AcpAgentTraits } from './agent-traits.ts';
 import { readClientFile } from './client-files.ts';
 import { acpChildEnvironment, acpConnectionParty } from './connection-party.ts';
@@ -568,7 +568,7 @@ export class AcpAgentDriver implements AgentDriver {
       }
       throw err;
     } finally {
-      await rm(cwd, { recursive: true, force: true });
+      await removeTree(cwd);
     }
   }
 

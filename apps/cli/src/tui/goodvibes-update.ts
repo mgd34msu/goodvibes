@@ -86,7 +86,7 @@ class Visit {
   async look(isFresh: boolean): Promise<void> {
     let now: UpdateOverview | undefined;
     try {
-      now = await readUpdate(this.call);
+      now = await readUpdate(this.call, true);
       this.show(isFresh ? { ...now, newest: undefined } : now);
       if (now.job?.status === 'running') await this.follow(now);
       else this.show(await lookForUpdate(this.call, isFresh));
@@ -122,9 +122,16 @@ export function chooseVersionEntry(tui: TuiSessionState, actions: Pick<TuiSessio
   void (id === UPDATE_ID ? visit.update() : visit.look(true)).finally(tui.onePress.spend());
 }
 
+/** Writes how the last update ended, unless it was shown already. */
+export async function writeUntoldEnd(call: ProgramRpcCall, writeLine: (text: string) => void): Promise<UpdateOverview> {
+  const overview = await readUpdate(call, true);
+  if (overview.job?.isUntold) writeLine(overview.job.message);
+  return overview;
+}
+
 /** `/update`: writes each new state of the update until it has ended. */
 export async function writeUpdate(call: ProgramRpcCall, writeLine: (text: string) => void): Promise<void> {
-  const before = await readUpdate(call);
+  const before = await writeUntoldEnd(call, writeLine);
   const { job } = await beginUpdate(call);
   let last: string | undefined;
   const ended = await followUpdate(call, { ...before, job }, (overview) => {

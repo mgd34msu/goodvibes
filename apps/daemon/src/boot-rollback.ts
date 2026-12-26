@@ -96,6 +96,14 @@ export interface BootReceipt {
   readonly kind: 'rollback' | 'update' | 'update-error' | 'update-recovered';
   readonly message: string;
   readonly failed?: FailedVersion | undefined;
+  /** Whether it is still to be shown to the user. Those of 4.4.0 and earlier say nothing about it. */
+  readonly isUntold?: boolean | undefined;
+}
+
+const MAX_KEPT_RECEIPTS = 20;
+
+function withReceipt(receipts: readonly BootReceipt[], receipt: BootReceipt): readonly BootReceipt[] {
+  return [...receipts.slice(1 - MAX_KEPT_RECEIPTS), { ...receipt, isUntold: true }];
 }
 
 /** A version that was not to be installed or did not run. */
@@ -785,7 +793,7 @@ export class BootRollbackCoordinator {
       ...(rejectedVersion !== undefined ? { rejectedVersion } : {}),
       ...(prev.ranModules !== undefined ? { ranModules: prev.ranModules } : {}),
       undoNext,
-      receipts: [...prev.receipts.slice(-19), receipt],
+      receipts: withReceipt(prev.receipts, receipt),
     });
     return undoNext;
   }
@@ -855,7 +863,7 @@ export class BootRollbackCoordinator {
             ...(autoRollbackAt !== undefined ? { autoRollbackAt } : {}),
             ...(prev.rejectedVersion !== undefined ? { rejectedVersion: prev.rejectedVersion } : {}),
             // Without the one that says that it is done.
-            receipts: [...prev.receipts.filter(({ at }) => at !== cutOff?.begun.receipt.at).slice(-19), receipt],
+            receipts: withReceipt(prev.receipts.filter(({ at }) => at !== cutOff?.begun.receipt.at), receipt),
           });
         } catch {
           // Best-effort marker update; still allow boot to proceed cleanly
@@ -1038,10 +1046,15 @@ export class BootRollbackCoordinator {
 
   appendReceipt(receipt: BootReceipt): void {
     const prev = this.readMarker();
-    this.writeMarker({
-      ...prev,
-      receipts: [...prev.receipts.slice(-19), receipt],
-    });
+    this.writeMarker({ ...prev, receipts: withReceipt(prev.receipts, receipt) });
+  }
+
+  /** Writes down whether the newest receipt is still to be shown. With it, those before it are done, too. */
+  noteNewestReceipt(isUntold: boolean): void {
+    const { receipts, ...marker } = this.readMarker();
+    const newest = receipts.at(-1);
+    if (!newest || newest.isUntold === isUntold) return;
+    this.writeMarker({ ...marker, receipts: [...receipts.slice(0, -1), { ...newest, isUntold }] });
   }
 
   getRejectedVersion(): string | null {

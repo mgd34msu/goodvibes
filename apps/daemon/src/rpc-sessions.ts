@@ -878,6 +878,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   });
 
   ctx.registerRpc({
+    method: 'session.gone',
+    riskClass: 'read',
+    description: 'Say which of these sessions were deleted here',
+    inputSchema: z.object({ sessionIds: z.array(z.string().min(1)).max(500) }),
+    handler: async ({ sessionIds }) => ({ deleted: sink.deletedSessions(sessionIds) }),
+  });
+
+  ctx.registerRpc({
     method: 'session.file',
     riskClass: 'read',
     description: 'Fetch the contents of a file in a message that came without them',

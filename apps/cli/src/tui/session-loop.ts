@@ -141,6 +141,7 @@ import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
   appendTextToTranscript,
+  forgetDeletedSessions,
   isTreeRunning,
   keepAllUnsent,
   keepDraft,
@@ -3071,6 +3072,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.pendingApprovalScopeConfirm = null;
       hydrateSessionTranscript(tui);
       resyncActiveSession();
+      void forgetDeletedSessions(tui);
     }
     dropArrivedDrafts(tui);
     if (st.approvals !== prevState.approvals) noteAsked(tui);
@@ -3312,6 +3314,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
     if (deps.startNote) appendTextToTranscript(tui, deps.startNote);
     renderNow();
+    void forgetDeletedSessions(tui);
 
     deps.onReadyController?.({
       getLastFrame: () => tui.compositor.getLastFrame(),

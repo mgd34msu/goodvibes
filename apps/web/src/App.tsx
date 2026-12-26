@@ -1758,6 +1758,7 @@ export function App() {
                   <WorkView
                     key={hostMountKey}
                     client={clientRef.current}
+                    hostId={activeEnvId}
                     state={state}
                     activeProjectId={activeProject?.id}
                     activeCwd={activeCwd}
@@ -1858,6 +1859,7 @@ export function App() {
                 <InspectorPanels
                   key={hostMountKey}
                   client={clientRef.current!}
+                  hostId={activeEnvId}
                   state={state}
                   activeTab={inspectorTab}
                   onSelectTab={setInspectorTab}

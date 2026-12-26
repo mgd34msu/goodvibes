@@ -34,6 +34,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
+  serviceRefusal,
   type DnsLookupFn,
   type FailedJobMeans,
   type ResolvedDestination,
@@ -231,10 +232,7 @@ export class ForgejoService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Forgejo', resp.status));
       }
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new ServiceRefusedError('Forgejo', resp.status);
-      }
+      if (!resp.ok) throw await serviceRefusal('Forgejo', resp, (said) => redactKnownValues(said, [token]));
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {

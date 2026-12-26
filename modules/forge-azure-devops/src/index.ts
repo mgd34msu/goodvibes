@@ -18,7 +18,6 @@ import {
   sayMorePages,
   type SecretChanges,
   serviceMoved,
-  ServiceRefusedError,
   SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -31,6 +30,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
+  serviceRefusal,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -299,10 +299,7 @@ export class AzureDevOpsForgeService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Azure DevOps', resp.status));
       }
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new ServiceRefusedError('Azure DevOps', resp.status);
-      }
+      if (!resp.ok) throw await serviceRefusal('Azure DevOps', resp, (said) => redactKnownValues(said, [pat, basicAuth]));
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
       return readPage ? readPage(json, baseUrl) : json as T;
     } catch (err) {

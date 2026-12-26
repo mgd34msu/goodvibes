@@ -1,5 +1,5 @@
 /** The services that hold repositories, as the apps show and use them. */
-import type { ForgeId, ForgeRepository } from '@goodvibes/contracts';
+import type { ForgeId, ForgeRepository, RemoteRepository } from '@goodvibes/contracts';
 import type { ListPage } from '@goodvibes/contracts/paged-list';
 import type { ProgramRpcCall } from './program-models.ts';
 import { filledIn, type AccessField } from './sign-in-fields.ts';
@@ -38,6 +38,11 @@ export interface NewPullRequest {
 
 export type Verdict = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
 
+/** With their names, the harmless one first. */
+export const FORGE_VERDICTS: ReadonlyArray<readonly [Verdict, string]> = [
+  ['COMMENT', 'Comment'], ['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Ask for Changes'],
+];
+
 export interface Review {
   readonly number: number;
   readonly verdict: Verdict;
@@ -63,7 +68,7 @@ export interface Forge {
   readonly sendReview?: ((call: ProgramRpcCall, repository: string, review: Review) => Promise<void>) | undefined;
   readonly signIn: readonly AccessField[];
   /** The field of the sign-in for the address of a server of one's own, as it stands in the browser. */
-  readonly serverField?: string | undefined;
+  readonly serverField: string;
   readonly saveSignIn: (call: ProgramRpcCall, typed: Readonly<Record<string, string>>) => Promise<void>;
 }
 
@@ -95,6 +100,16 @@ interface Described extends Pick<Forge, 'id' | 'name' | 'moduleId' | 'example' |
   };
   readonly review?: { readonly method: string; readonly ask: (review: Review) => Readonly<Record<string, unknown>> } | undefined;
   readonly configure?: string | undefined;
+}
+
+/**
+ * Where the changes of a new pull request to `at` come from, as that repository names it. The branch of the project is
+ * at `first`, the remote that it follows. Empty when it is the main branch, or can't be named there.
+ */
+export function branchFor(at: RemoteRepository | undefined, first: RemoteRepository | undefined, branch: string | undefined): string {
+  if (!at || !first || branch === undefined || branch === (at.mainBranch ?? 'main')) return '';
+  if (at === first) return branch;
+  return 'owner' in first ? `${first.owner}:${branch}` : '';
 }
 
 function readParts(parts: readonly string[], typed: string): Record<string, string> | undefined {
@@ -259,9 +274,13 @@ export const FORGES: readonly Forge[] = [
     },
     newPullRequest: { method: 'github.pr.create', ask: headAndBase, item: numbered },
     review: { method: 'github.pr.review', ask: ({ number, verdict: event, text: body }) => ({ number, event, body }) },
-    signIn: [{
-      key: 'GITHUB_TOKEN', label: 'Access token', isSecret: true, help: 'For private repositories, and to send reviews and new pull requests. What is public shows without it.',
-    }],
+    signIn: [
+      {
+        key: 'GITHUB_TOKEN', label: 'Access token', isSecret: true, help: 'For private repositories, and to send reviews and new pull requests. What is public shows without it.',
+      },
+      { key: 'GITHUB_API_BASE', label: 'Address of your own server', help: 'Only for a GitHub of your own, as https://github.example.com.' },
+    ],
+    serverField: 'GITHUB_API_BASE',
   }),
   forge({
     id: 'gitlab',
@@ -329,6 +348,15 @@ export const FORGES: readonly Forge[] = [
       { label: 'Pull requests', method: 'bitbucket.prs.list', rows: 'pullRequests', item: atBitbucket },
       { label: 'Issues', method: 'bitbucket.issues.list', rows: 'issues', item: atBitbucket },
     ],
+    checks: {
+      method: 'bitbucket.checks.get',
+      rows: 'checks',
+      ask: (branch) => (branch ? { ref: branch } : {}),
+      check: (row) => {
+        const { name, state, url } = row as { readonly name: string; readonly state: string; readonly url?: string };
+        return checked(name, state, url);
+      },
+    },
     newPullRequest: { method: 'bitbucket.prs.create', ask: sourceAndTarget, item: atBitbucket },
     signIn: [
       { key: 'token', label: 'Access token', isSecret: true },

@@ -13,7 +13,6 @@ import {
   RefusedError,
   sayMorePages,
   serviceMoved,
-  ServiceRefusedError,
   SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -25,6 +24,7 @@ import {
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafeServiceDestination,
+  serviceRefusal,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -34,6 +34,8 @@ export interface JiraIssueRecord {
   readonly key: string;
   readonly summary: string;
   readonly status: string;
+  /** Its page in a browser. */
+  readonly url?: string | undefined;
 }
 
 export type JiraFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -59,6 +61,14 @@ function assertResolvedCredential(raw: string | undefined, envKey: string): stri
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+/** Jira names each issue by the address for programs, which begins as the one of its page in a browser. */
+function pageOf({ self, key }: Record<string, unknown>): Pick<JiraIssueRecord, 'url'> {
+  const site = typeof self === 'string' ? /^(https?:\/\/[^?#\s]+)\/rest\/api\//.exec(self)?.[1] : undefined;
+  // Tokens for a part of Jira go through an address for all sites, where no page is.
+  if (site === undefined || site.startsWith('https://api.atlassian.com/') || !ISSUE_KEY_RE.test(String(key))) return {};
+  return { url: `${site}/browse/${String(key)}` };
 }
 
 function validateJiraBaseUrl(raw: string): string {
@@ -87,6 +97,9 @@ export interface JiraTrackerServiceOptions {
 }
 
 export class JiraTrackerService {
+  /** By the address that was entered. */
+  private readonly ownServers = new Map<string, Promise<boolean>>();
+
   constructor(
     private readonly fetchImpl: JiraFetchLike = fetch,
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
@@ -103,7 +116,8 @@ export class JiraTrackerService {
     return { url: new URL(safeBase), addresses: [] };
   }
 
-  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+  /** Where Jira is, and what lets GoodVibes in there. */
+  private access(): { readonly rawBase: string; readonly authHeader: string; readonly secrets: readonly string[] } {
     const vaultHasBase = Boolean(this.options?.hasVaultKey?.('JIRA_BASE_URL'));
     const vaultHasToken = Boolean(this.options?.hasVaultKey?.('JIRA_API_TOKEN'));
     const rawBaseVault = this.options?.vaultSecretResolver?.('JIRA_BASE_URL');
@@ -155,8 +169,25 @@ export class JiraTrackerService {
     }
     const basicEncoded = email ? Buffer.from(`${email}:${token}`).toString('base64') : undefined;
     const authHeader = basicEncoded ? `Basic ${basicEncoded}` : `Bearer ${token}`;
-    const secrets = basicEncoded ? [token, basicEncoded] : [token];
+    return { rawBase, authHeader, secrets: basicEncoded ? [token, basicEncoded] : [token] };
+  }
 
+  /** A Jira on a server of one's own takes other calls than the one at Atlassian, which may have an address of its own too. */
+  private async isOwnServer(): Promise<boolean> {
+    const { rawBase } = this.access();
+    const { hostname } = new URL(validateJiraBaseUrl(rawBase));
+    if (hostname.endsWith('.atlassian.net') || hostname === 'api.atlassian.com') return false;
+    const known = this.ownServers.get(rawBase) ?? this.request<unknown>('/rest/api/2/serverInfo')
+      .then((info) => !isRecord(info) || info['deploymentType'] !== 'Cloud');
+    this.ownServers.set(rawBase, known);
+    return known.catch((err: unknown) => {
+      this.ownServers.delete(rawBase);
+      throw err;
+    });
+  }
+
+  private async request<T>(path: string, init?: { readonly method?: string; readonly body?: unknown }): Promise<T> {
+    const { rawBase, authHeader, secrets } = this.access();
     try {
       const dest = await this.resolveDestination(rawBase);
       if (dest.url.protocol === 'http:') {
@@ -194,10 +225,7 @@ export class JiraTrackerService {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Jira', resp.status));
       }
-      if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        throw new ServiceRefusedError('Jira', resp.status);
-      }
+      if (!resp.ok) throw await serviceRefusal('Jira', resp, (said) => redactKnownValues(said, secrets));
       if (resp.status === 204) {
         await resp.body?.cancel().catch(() => {});
         return {} as T;
@@ -220,13 +248,19 @@ export class JiraTrackerService {
     readonly cursor?: string | undefined;
   }): Promise<ListPage<JiraIssueRecord>> {
     const maxResults = Math.max(1, Math.min(100, Math.floor(Number.isFinite(input.maxResults) ? input.maxResults! : 100)));
+    const isOwnServer = await this.isOwnServer();
     return readListPage(input.cursor ?? (input.maxResults === undefined ? undefined : ''), async (cursor) => {
-      const data = await this.request<unknown>('/rest/api/3/search/jql', {
+      if (isOwnServer && !/^\d{0,9}$/.test(cursor)) throw new Error('Invalid cursor for the issues of Jira');
+      const startAt = Number(cursor);
+      const data = await this.request<unknown>(isOwnServer ? '/rest/api/2/search' : '/rest/api/3/search/jql', {
         method: 'POST',
-        body: { jql: input.jql.trim(), maxResults, fields: ['summary', 'status'], ...(cursor ? { nextPageToken: cursor } : {}) },
+        body: {
+          jql: input.jql.trim(), maxResults, fields: ['summary', 'status'], ...(isOwnServer ? { startAt } : cursor ? { nextPageToken: cursor } : {}),
+        },
       });
       const answer = isRecord(data) ? data : {};
       const issues = Array.isArray(answer['issues']) ? answer['issues'].filter(isRecord) : [];
+      const next = startAt + issues.length;
       return {
         items: issues.map((issue) => {
           const fields = isRecord(issue['fields']) ? issue['fields'] : {};
@@ -236,9 +270,12 @@ export class JiraTrackerService {
             key: String(issue['key'] ?? ''),
             summary: String(fields['summary'] ?? ''),
             status: String(status['name'] ?? ''),
+            ...pageOf(issue),
           };
         }),
-        nextCursor: answer['isLast'] !== true && typeof answer['nextPageToken'] === 'string' ? answer['nextPageToken'] : undefined,
+        nextCursor: isOwnServer
+          ? (issues.length > 0 && next < Number(answer['total']) ? String(next) : undefined)
+          : answer['isLast'] !== true && typeof answer['nextPageToken'] === 'string' ? answer['nextPageToken'] : undefined,
       };
     }, (issue) => issue.id);
   }
@@ -258,14 +295,15 @@ export class JiraTrackerService {
       summary,
       issuetype: { name: input.issueType?.trim() || 'Task' },
     };
+    const isOwnServer = await this.isOwnServer();
     if (input.description !== undefined) {
-      fields['description'] = {
+      fields['description'] = isOwnServer ? input.description : {
         type: 'doc',
         version: 1,
         content: [{ type: 'paragraph', content: [{ type: 'text', text: input.description }] }],
       };
     }
-    const rawCreated = await this.request<unknown>('/rest/api/3/issue', {
+    const rawCreated = await this.request<unknown>(`/rest/api/${isOwnServer ? 2 : 3}/issue`, {
       method: 'POST',
       body: { fields },
     });
@@ -275,6 +313,7 @@ export class JiraTrackerService {
       key: String(created['key'] ?? ''),
       summary,
       status: 'Open',
+      ...pageOf(created),
     };
   }
 
@@ -283,7 +322,7 @@ export class JiraTrackerService {
     if (!ISSUE_KEY_RE.test(issueKey)) throw new Error(cantBe(input.issueKey, 'key of an issue', 'Jira'));
     const transitionId = input.transitionId.trim();
     if (!TRANSITION_ID_RE.test(transitionId)) throw new Error(cantBe(input.transitionId, 'number of a step', 'Jira'));
-    await this.request(`/rest/api/3/issue/${encodeURIComponent(issueKey)}/transitions`, {
+    await this.request(`/rest/api/${await this.isOwnServer() ? 2 : 3}/issue/${encodeURIComponent(issueKey)}/transitions`, {
       method: 'POST',
       body: { transition: { id: transitionId } },
     });

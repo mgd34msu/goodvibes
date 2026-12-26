@@ -76,6 +76,7 @@ export {
   isUnknownMethod,
   newIdempotencyKey,
   parseStructuredRpcError,
+  refusalOf,
   type GoodVibesRpcCallOptions,
   type GoodVibesRpcErrorFields,
 } from './rpc-error.ts';

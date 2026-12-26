@@ -6,7 +6,6 @@ import { z } from 'zod';
 import {
   BranchNotThereError,
   defineModule,
-  firstChars,
   type GoodVibesModule,
   isBranchName,
   type ListPage,
@@ -38,6 +37,7 @@ import {
   planGitFilters,
   readBoundedJsonStrict,
   readStreamBounded,
+  reasonGiven,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   runContained,
@@ -52,8 +52,6 @@ import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, ForgeGit
 export { ForgeGitHardeningError };
 
 const MAX_GITHUB_RESPONSE_BYTES = 2 * 1024 * 1024;
-const MAX_REFUSAL_BYTES = 64 * 1024;
-const MAX_REFUSAL_CHARS = 300;
 const MAX_FORGE_REMOTE_URL_LENGTH = 2048;
 const MAX_FORGE_PUSH_URLS = 16;
 const MAX_REMOTE_URL_LIST_BYTES = 64 * 1024;
@@ -467,24 +465,17 @@ function overLimitError(resp: Response, hasToken: boolean): RefusedError {
     : new SignInNeededError(`GitHub was asked too often: without a token it answers only 60 times an hour. ${again}`);
 }
 
-/** Where the number alone doesn't say it: what the token lacks, an empty repository, or a branch that has no new commits. */
-const SAYS_WHY: ReadonlySet<number> = new Set([403, 409, 422]);
-
-/** Why GitHub can't do what is asked, in its own words. */
-async function saidBy(resp: Response): Promise<string | undefined> {
-  const said = await readBoundedJsonStrict(resp, MAX_REFUSAL_BYTES, 'GitHub refusal').catch(() => undefined) as
-    { readonly message?: unknown; readonly errors?: unknown } | null | undefined;
-  const reasons = (Array.isArray(said?.errors) ? said.errors as readonly ({ readonly message?: unknown } | null)[] : []).map((error) => error?.message);
-  const text = [...reasons, said?.message].find((reason) => typeof reason === 'string' && reason.trim() !== '');
-  return typeof text === 'string' ? firstChars(text.trim(), MAX_REFUSAL_CHARS) : undefined;
-}
+/** Where the number alone doesn't say it: what the token lacks, an empty repository, issues that are switched off, or a branch without new commits. */
+const SAYS_WHY: ReadonlySet<number> = new Set([403, 409, 410, 422]);
 
 async function refusalOf(resp: Response, token: string | undefined): Promise<RefusedError> {
   const { status } = resp;
   const hasToken = token !== undefined;
-  const said = SAYS_WHY.has(status) ? await saidBy(resp) : undefined;
-  if (said === undefined) await resp.body?.cancel().catch(() => {});
-  const refused = new ServiceRefusedError('GitHub', status, said && redactKnownValues(said, hasToken ? [token] : []));
+  const said = SAYS_WHY.has(status) ? await reasonGiven('GitHub', resp, (text) => redactKnownValues(text, [token])) : undefined;
+  if (!resp.bodyUsed) await resp.body?.cancel().catch(() => {});
+  const refused = new ServiceRefusedError('GitHub', status, said);
+  // A repository can do without issues, and a comment or an issue can be deleted.
+  if (status === 410) return new RefusedError('NOT_ON_THIS_SERVER', refused.message);
   if (status === 429 || (status === 403 && isOverLimit(resp, said))) return overLimitError(resp, hasToken);
   const waitMs = status >= 500 ? retryAfterMs(resp) : undefined;
   if (waitMs !== undefined) return new RefusedError(refused.code, `${refused.message} It expects to answer again in ${inMinutes(waitMs)}.`);

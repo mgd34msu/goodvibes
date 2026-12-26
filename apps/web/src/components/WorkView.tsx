@@ -56,6 +56,7 @@ type AttemptRow = ContractAttemptView;
 /** The states of a chat that aren't a plain word by themselves. */
 export function WorkView(props: {
   readonly client: GoodVibesClient | null;
+  readonly hostId?: string | undefined;
   readonly state: ClientRuntimeState;
   readonly activeProjectId?: string | undefined;
   readonly activeCwd?: string | undefined;
@@ -68,7 +69,7 @@ export function WorkView(props: {
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
   const {
-    client, state, activeProjectId, activeCwd, initialTab, focusApprovalId, onSelectSession, usageMachines, onOpenConversation, onNotify,
+    client, hostId, state, activeProjectId, activeCwd, initialTab, focusApprovalId, onSelectSession, usageMachines, onOpenConversation, onNotify,
   } = props;
   const { tab: requestedTab, seq: requestedSeq } = resolveTabDeepLink(initialTab);
   const [subTab, setSubTab] = useState<WorkSubTab>(() => requestedTab ?? (focusApprovalId ? 'approvals' : 'contracts'));
@@ -684,7 +685,7 @@ export function WorkView(props: {
       )}
 
       {subTab === 'automation' && (
-        <AutomationView client={client} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} onNotify={onNotify} />
+        <AutomationView client={client} hostId={hostId} state={state} activeProjectId={activeProjectId} activeCwd={activeCwd ?? '.'} onNotify={onNotify} />
       )}
 
       {subTab === 'approvals' && (

@@ -241,6 +241,7 @@ describe('forge-bitbucket', () => {
 
   test('a Data Center is asked by its own paths for every page, and only with the token that was entered for it', async () => {
     const vault = new Map<string, string>();
+    let isFor = 'https://bitbucket.org';
     const asked: string[] = [];
     const svc = new BitbucketForgeService(async (input, init) => {
       const url = new URL(String(input));
@@ -249,13 +250,15 @@ describe('forge-bitbucket', () => {
       if (url.pathname.endsWith('/commits')) return Response.json({ values: [{ id: 'c'.repeat(40) }], isLastPage: false, nextPageStart: 1 });
       if (url.pathname.includes('/build-status/')) return Response.json({ values: [{ key: 'one', state: 'SUCCESSFUL' }, { key: 'two', state: 'CANCELLED' }], isLastPage: true });
       return Response.json({ values: [{ id: 2 - start, title: 'One', state: 'OPEN' }], isLastPage: start > 0, nextPageStart: start > 0 ? null : 1 });
-    }, {}, { secretStore: storeOf(vault) });
+    }, {}, { secretStore: storeOf(vault), savedFor: () => isFor });
 
     svc.configure({ token: 'for-bitbucket-org' });
-    expect(() => svc.configure({ apiBase: 'https://bb.example.test' })).toThrow('was saved before the address');
-    expect(vault.has('BITBUCKET_API_BASE')).toBe(false);
+    svc.configure({ apiBase: 'https://bb.example.test' });
+    await expect(svc.listPullRequests('~me', 'app')).rejects.toThrow('was saved for https://bitbucket.org and is not sent to https://bb.example.test');
+    expect(asked).toEqual([]);
 
     svc.configure({ token: 'for-mine', apiBase: 'https://bb.example.test/tools/' });
+    isFor = 'https://bb.example.test';
     expect((await svc.listPullRequests('~me', 'app')).map(({ id }) => id)).toEqual([2, 1]);
     expect(await svc.getChecks('KEY', 'app')).toEqual([{ name: 'one', state: 'success' }, { name: 'two', state: 'cancelled' }]);
     const before = asked.length;

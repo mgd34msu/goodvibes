@@ -11,7 +11,6 @@ import {
   type AutonomyLevel,
   type CheckpointRecord,
   type DriverId,
-  type EventEnvelope,
   type FleetNodeRecord,
   type PermissionMode,
   type ProjectRecord,
@@ -36,17 +35,13 @@ import {
 } from './session-tree-and-durable.ts';
 import { withTranscript } from './transcript.ts';
 import { tornTexts } from './torn-texts.ts';
-import { storedEvent } from './stored-events.ts';
-import {
-  readArchivedThroughSeqFromDb,
-  readCurrentSeqFromDb,
-} from './event-retention.ts';
+import { readCurrentSeqFromDb } from './event-retention.ts';
+import { readEventsSince } from './events-since.ts';
 import {
   buildFts5MatchQuery,
   sessionsWithTitle,
   isFts5StructuralCorruptionError,
   quickCheck,
-  type ReadEventsSinceResult,
   type ReadWorkerRequest,
   type ReadWorkerResponse,
   type SearchSessionsAndMessagesResult,
@@ -248,62 +243,6 @@ function executeSearch(
     }));
 
     return { result: { sessions, messages }, ftsCorrupt };
-  });
-}
-
-function executeReadEventsSince(
-  db: Database,
-  sinceSeq: number,
-  sessionId: string | undefined,
-): ReadEventsSinceResult {
-  return withReadSnapshot(db, () => {
-    const current = readCurrentSeqFromDb(db);
-    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0 || sinceSeq > current) {
-      return { gap: true, events: [] };
-    }
-    const archivedThrough = readArchivedThroughSeqFromDb(db);
-    if (archivedThrough > 0 && sinceSeq < archivedThrough) {
-      return { gap: true, events: [] };
-    }
-    const oldest = queryGetFinalize<{ seq: number | null }>(db, 'SELECT MIN(seq) AS seq FROM events')?.seq ?? 0;
-    if (oldest > 1 && sinceSeq < oldest - 1) {
-      return { gap: true, events: [] };
-    }
-    if (oldest === 0 && current > 0 && sinceSeq < current) {
-      return { gap: true, events: [] };
-    }
-
-    type RawEventRow = {
-      seq: number;
-      event_id: string;
-      ts: number;
-      session_id: string | null;
-      payload_json: string;
-    };
-    const rows = sessionId
-      ? queryAllFinalize<RawEventRow>(
-          db,
-          'SELECT seq, event_id, ts, session_id, payload_json FROM events WHERE seq > ? AND (session_id IS NULL OR session_id = ?) ORDER BY seq ASC LIMIT 1001',
-          [sinceSeq, sessionId],
-        )
-      : queryAllFinalize<RawEventRow>(
-          db,
-          'SELECT seq, event_id, ts, session_id, payload_json FROM events WHERE seq > ? ORDER BY seq ASC LIMIT 1001',
-          [sinceSeq],
-        );
-
-    if (rows.length > 1000) {
-      return { gap: true, events: [] };
-    }
-
-    const events: EventEnvelope[] = rows.map((r) => ({
-      seq: r.seq,
-      eventId: r.event_id,
-      ts: r.ts,
-      ...(r.session_id ? { sessionId: r.session_id } : {}),
-      event: storedEvent(db, r.payload_json),
-    }));
-    return { gap: false, events };
   });
 }
 
@@ -598,7 +537,7 @@ if (isWorkerRuntime) {
           break;
         }
         case 'readEventsSince': {
-          const result = executeReadEventsSince(db, req.sinceSeq, req.sessionId);
+          const result = withReadSnapshot(db, () => readEventsSince(db, req.sinceSeq, req.sessionId, req.mostMissed));
           workerPostMessage({
             kind: 'readEventsSince',
             id: req.id,

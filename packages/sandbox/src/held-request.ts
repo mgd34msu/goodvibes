@@ -2,6 +2,7 @@ import { createConnection, type Socket } from 'node:net';
 import { pipeline, Readable, type Transform } from 'node:stream';
 import { connect as connectTls, TLSSocket } from 'node:tls';
 import { createBrotliDecompress, createGunzip, createInflate, createZstdDecompress } from 'node:zlib';
+import { makePausable } from './connection-checks.ts';
 import { NoAnswerError } from './ssrf.ts';
 
 export interface HeldRequestInit {
@@ -252,6 +253,9 @@ export async function requestHeld(url: URL, init: HeldRequestInit): Promise<Resp
     socket.setKeepAlive(true, LOOK_FOR_CONNECTION_MS);
     const arriving = new Arriving(socket, url);
     await arriving.untilOpen();
+    const { localAddress, remoteAddress, remotePort } = socket;
+    // Over a network nothing arrives that fast, and with so little on the way it would be slower.
+    if (remoteAddress && remotePort && remoteAddress === localAddress) makePausable(remoteAddress, remotePort);
     const headers: Record<string, string> = {
       host: url.host,
       'user-agent': 'GoodVibes',

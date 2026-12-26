@@ -1,24 +1,26 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
-  addressNotSaved,
   cantBe,
   cantBeRead,
   defineModule,
+  type EnteredKeys,
   type GoodVibesModule,
   hasLineBreak,
   KEEPS_NO_KEYS,
   type ListPage,
   nameRepository,
   notEncrypted,
-  notEntered,
+  readEntered,
   readListPage,
   RefusedError,
   type RepositoryFinder,
   sayMorePages,
   type SecretChanges,
   serviceMoved,
+  signInFor,
   SignInNeededError,
+  usableKey,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -27,10 +29,11 @@ import {
   isRestrictedHost,
   MAX_LIST_CURSOR_CHARS,
   MAX_LIST_PAGE_BYTES,
-  pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
+  requestFromService,
   resolveSafeServiceDestination,
   serviceRefusal,
+  whyServiceFailed,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
@@ -69,7 +72,6 @@ const MAX_AZDO_RESPONSE_BYTES = 2 * 1024 * 1024;
 const AZDO_PRS_PER_PAGE = 100;
 /** So many work items are listed by their latest change, the others by their number. */
 const AZDO_LATEST_CHANGES = 1_000;
-const UNRESOLVED_TOKEN_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -90,18 +92,6 @@ function normalizeGitRef(branch: string): string {
     throw new Error(cantBe(branch, 'branch', 'Azure DevOps'));
   }
   return clean.startsWith('refs/') ? clean : `refs/heads/${clean}`;
-}
-
-function assertResolvedToken(raw: string | undefined, envKey: string): string {
-  if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new SignInNeededError(hasLineBreak(envKey));
-  }
-  const token = raw?.trim();
-  if (!token) throw new SignInNeededError(notEntered(envKey));
-  if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new SignInNeededError(cantBeRead(envKey));
-  }
-  return token;
 }
 
 function validateAzureDevOpsBaseUrl(raw: string): string {
@@ -165,21 +155,21 @@ export interface AzureDevOpsForgeServiceOptions {
   readonly dnsLookupFn?: DnsLookupFn | undefined;
   readonly vaultSecretResolver?: ((key: string) => string | undefined) | undefined;
   readonly hasVaultKey?: ((key: string) => boolean) | undefined;
+  readonly savedFor?: ((key: string) => string | undefined) | undefined;
   readonly secretStore?: AzureDevOpsSecretStorePort | undefined;
-  readonly apiBase?: string | undefined;
+  readonly stop?: AbortSignal | undefined;
 }
 
 export class AzureDevOpsForgeService {
-  private configuredApiBase?: string | undefined;
-
   constructor(
     private readonly fetchImpl: AzureDevOpsFetchLike = fetch,
     private readonly env: Readonly<Record<string, string | undefined>> = process.env,
     private readonly options?: AzureDevOpsForgeServiceOptions,
-  ) {
-    if (options?.apiBase) {
-      this.configuredApiBase = validateAzureDevOpsBaseUrl(options.apiBase);
-    }
+  ) {}
+
+  /** The same service for one call, whose requests end with `stop`. */
+  until(stop: AbortSignal | undefined): AzureDevOpsForgeService {
+    return stop ? new AzureDevOpsForgeService(this.fetchImpl, this.env, { ...this.options, stop }) : this;
   }
 
   configure(input: {
@@ -189,37 +179,20 @@ export class AzureDevOpsForgeService {
   }): { readonly configuredPat: boolean; readonly configuredWebhookSecret: boolean; readonly apiBase?: string | undefined } {
     const secrets = this.options?.secretStore;
     if (!secrets) throw new Error(KEEPS_NO_KEYS);
-    const pat = input.pat === undefined ? undefined : assertResolvedToken(input.pat, 'AZURE_DEVOPS_PAT');
-    const webhookSecret = input.webhookSecret === undefined ? undefined : assertResolvedToken(input.webhookSecret, 'AZURE_DEVOPS_WEBHOOK_SECRET');
+    const pat = input.pat === undefined ? undefined : usableKey(input.pat, 'AZURE_DEVOPS_PAT');
+    const webhookSecret = input.webhookSecret === undefined ? undefined : usableKey(input.webhookSecret, 'AZURE_DEVOPS_WEBHOOK_SECRET');
     const apiBase = input.apiBase === undefined ? undefined : validateAzureDevOpsBaseUrl(input.apiBase);
     secrets.setAll({ AZURE_DEVOPS_PAT: pat, AZURE_DEVOPS_WEBHOOK_SECRET: webhookSecret, AZURE_DEVOPS_API_BASE: apiBase });
-    this.configuredApiBase = apiBase ?? this.configuredApiBase;
     return {
       configuredPat: pat !== undefined,
       configuredWebhookSecret: webhookSecret !== undefined,
-      ...(this.configuredApiBase ? { apiBase: this.configuredApiBase } : {}),
+      ...(apiBase !== undefined ? { apiBase } : {}),
     };
   }
 
-  private resolveSecret(key: 'AZURE_DEVOPS_PAT' | 'AZURE_DEVOPS_WEBHOOK_SECRET'): {
-    readonly value: string;
-    readonly fromVault: boolean;
-  } {
-    const vaultHas = Boolean(this.options?.hasVaultKey?.(key));
-    const rawVault = this.options?.vaultSecretResolver
-      ? this.options.vaultSecretResolver(key)
-      : this.options?.secretStore?.get?.(key);
-    const rawEnv = this.env[key];
-    if (rawVault !== undefined && /[\r\n\0]/.test(rawVault)) {
-      throw new SignInNeededError(hasLineBreak(key));
-    }
-    const vaultVal = rawVault?.trim();
-    if (vaultHas && !vaultVal) {
-      throw new SignInNeededError(cantBeRead(key));
-    }
-    const fromVault = Boolean(vaultVal);
-    const value = assertResolvedToken(fromVault ? rawVault : rawEnv, key);
-    return { value, fromVault };
+  private get entered(): EnteredKeys {
+    const { vaultSecretResolver, hasVaultKey, savedFor, secretStore } = this.options ?? {};
+    return { env: this.env, saved: vaultSecretResolver ?? ((key) => secretStore?.get?.(key)), isSaved: hasVaultKey, savedFor };
   }
 
   private async resolveDestination(rawBase: string): Promise<ResolvedDestination> {
@@ -235,35 +208,13 @@ export class AzureDevOpsForgeService {
   /** `readPage` picks what is needed out of a page of a list, or out of an answer that is shown with a link to `webBase`. */
   private async request<T>(
     path: string,
-    init?: { readonly method?: string; readonly body?: unknown },
+    init?: { readonly method?: string; readonly body?: unknown; readonly onlyReads?: boolean },
     readPage?: (json: unknown, webBase: string) => T,
   ): Promise<T> {
-    const { value: pat, fromVault: patFromVault } = this.resolveSecret('AZURE_DEVOPS_PAT');
-    const vaultHasBase = Boolean(this.options?.hasVaultKey?.('AZURE_DEVOPS_API_BASE'));
-    const rawVaultBase = this.options?.vaultSecretResolver
-      ? this.options.vaultSecretResolver('AZURE_DEVOPS_API_BASE')
-      : this.options?.secretStore?.get?.('AZURE_DEVOPS_API_BASE');
-    if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new SignInNeededError(hasLineBreak('AZURE_DEVOPS_API_BASE'));
-    }
-    const vaultBase = rawVaultBase?.trim();
-    if (vaultHasBase && !vaultBase) {
-      throw new SignInNeededError(cantBeRead('AZURE_DEVOPS_API_BASE'));
-    }
-    const rawEnvBase = this.env['AZURE_DEVOPS_API_BASE'];
-    const envBase = rawEnvBase?.trim();
-    const effectiveConfiguredBase = this.configuredApiBase ?? (vaultBase ? rawVaultBase : undefined);
-    if (patFromVault && !effectiveConfiguredBase && envBase) {
-      throw new SignInNeededError(addressNotSaved('AZURE_DEVOPS_PAT', 'AZURE_DEVOPS_API_BASE'));
-    }
-    if (!patFromVault && !effectiveConfiguredBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new SignInNeededError(hasLineBreak('AZURE_DEVOPS_API_BASE'));
-    }
-    const selectedRawBase = effectiveConfiguredBase ?? (patFromVault ? undefined : rawEnvBase);
-    const rawBase = selectedRawBase?.trim() ? selectedRawBase : 'https://dev.azure.com';
+    const { token: pat, address } = signInFor('AZURE_DEVOPS_PAT', this.entered);
     const basicAuth = Buffer.from(`:${pat}`, 'utf8').toString('base64');
     try {
-      const dest = await this.resolveDestination(rawBase);
+      const dest = await this.resolveDestination(address);
       if (dest.url.protocol === 'http:') {
         const isPrivateTarget = dest.addresses.length > 0
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
@@ -279,22 +230,14 @@ export class AzureDevOpsForgeService {
         'content-type': 'application/json',
         accept: 'application/json',
       };
-      const bodyStr = init?.body !== undefined ? JSON.stringify(init.body) : undefined;
-      const signal = AbortSignal.timeout(15_000);
-      const resp = this.fetchImpl === fetch && dest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(targetUrl, dest.addresses, {
-            method: init?.method ?? 'GET',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          })
-        : await this.fetchImpl(targetUrl.toString(), {
-            method: init?.method ?? 'GET',
-            redirect: 'error',
-            headers,
-            signal,
-            ...(bodyStr !== undefined ? { body: bodyStr } : {}),
-          });
+      const resp = await requestFromService('Azure DevOps', targetUrl, {
+        method: init?.method ?? 'GET',
+        headers,
+        body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+        addresses: dest.addresses,
+        fetchImpl: this.fetchImpl,
+        stop: this.options?.stop,
+      });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
         throw new Error(serviceMoved('Azure DevOps', resp.status));
@@ -304,7 +247,7 @@ export class AzureDevOpsForgeService {
       return readPage ? readPage(json, baseUrl) : json as T;
     } catch (err) {
       if (err instanceof RefusedError) throw err;
-      throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [pat, basicAuth]));
+      throw new Error(redactKnownValues(whyServiceFailed(err, init?.method === 'POST' && !init.onlyReads), [pat, basicAuth]));
     }
   }
 
@@ -313,8 +256,8 @@ export class AzureDevOpsForgeService {
     readonly signatureHeader?: string | undefined;
     readonly sharedSecretHeader?: string | undefined;
   }): boolean {
-    const { value: secret } = this.resolveSecret('AZURE_DEVOPS_WEBHOOK_SECRET');
-    return verifyAzureDevOpsWebhook({ ...input, secret });
+    const { value } = readEntered('AZURE_DEVOPS_WEBHOOK_SECRET', this.entered);
+    return verifyAzureDevOpsWebhook({ ...input, secret: usableKey(value, 'AZURE_DEVOPS_WEBHOOK_SECRET') });
   }
 
   async listPullRequests(
@@ -431,7 +374,7 @@ export class AzureDevOpsForgeService {
       if (at === undefined || (byChange && start >= AZDO_LATEST_CHANGES)) throw new Error('Invalid cursor for the work items of Azure DevOps');
       const queryRes = await this.request<unknown>(
         `/${org}/${proj}/_apis/wit/wiql?$top=${byChange ? start + top : top}&api-version=7.1`,
-        { method: 'POST', body: { query: byChange ? `${from} ORDER BY [System.ChangedDate] DESC` : `${from} AND [System.Id] < ${start} ORDER BY [System.Id] DESC` } },
+        { method: 'POST', onlyReads: true, body: { query: byChange ? `${from} ORDER BY [System.ChangedDate] DESC` : `${from} AND [System.Id] < ${start} ORDER BY [System.Id] DESC` } },
       );
       const ids = (isRecord(queryRes) && Array.isArray(queryRes['workItems']) ? queryRes['workItems'].filter(isRecord) : [])
         .map((r) => Number(r['id'] ?? 0))
@@ -541,9 +484,9 @@ export function createAzureDevOpsForgeModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('azdo.prs.list', p.sessionId);
-          const { items: pullRequests, nextCursor } = await service.pageOfPullRequests(p.organization, p.project, p.repository, p.status ?? 'active', p.cursor);
+          const { items: pullRequests, nextCursor } = await service.until(call?.signal).pageOfPullRequests(p.organization, p.project, p.repository, p.status ?? 'active', p.cursor);
           if (pullRequests.length > 0) {
             const summary = pullRequests
               .map((pr) => `#${pr.pullRequestId} [${pr.status}] ${pr.title} (${pr.sourceRefName}->${pr.targetRefName})`)
@@ -586,9 +529,9 @@ export function createAzureDevOpsForgeModule(
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
-        handler: async (p) => {
+        handler: async (p, call) => {
           const sid = assertOwnerSession('azdo.workItems.list', p.sessionId);
-          const { items: workItems, nextCursor } = await service.pageOfWorkItems(p.organization, p.project, p);
+          const { items: workItems, nextCursor } = await service.until(call?.signal).pageOfWorkItems(p.organization, p.project, p);
           if (workItems.length > 0) {
             const summary = workItems
               .map((w) => `#${w.id} [${w.workItemType}/${w.state}] ${w.title}`)
@@ -666,7 +609,7 @@ export function createAzureDevOpsForgeModule(
           }
           const p = i as { organization?: string; project?: string; repository?: string; status?: AzureDevOpsPullRequestStatus; cursor?: string };
           const { organization, project, repository } = await nameRepository('azure-devops', p, ['organization', 'project', 'repository'], toolCtx.cwd, options?.findRepository);
-          const page = await service.pageOfPullRequests(organization, project, repository, p.status ?? 'active', p.cursor ?? '');
+          const page = await service.until(toolCtx.signal).pageOfPullRequests(organization, project, repository, p.status ?? 'active', p.cursor ?? '');
           const prs = page.items;
           const output = (prs.map((x) => `- #${x.pullRequestId} [${x.status}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
           if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:${organization.trim()}/${project.trim()}/${repository.trim()}`, output);
@@ -710,7 +653,7 @@ export function createAzureDevOpsForgeModule(
           }
           const p = i as { organization?: string; project?: string; top?: number; state?: string; cursor?: string };
           const { organization, project } = await nameRepository('azure-devops', p, ['organization', 'project'], toolCtx.cwd, options?.findRepository);
-          const page = await service.pageOfWorkItems(organization, project, { ...p, top: p.top ?? 50 });
+          const page = await service.until(toolCtx.signal).pageOfWorkItems(organization, project, { ...p, top: p.top ?? 50 });
           const items = page.items;
           const output = (items.map((w) => `- #${w.id} [${w.workItemType}/${w.state}] ${w.title}`).join('\n') || '(no work items)') + sayMorePages(page);
           if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:wit:${organization.trim()}/${project.trim()}`, output);

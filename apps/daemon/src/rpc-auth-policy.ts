@@ -586,6 +586,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'plugins.list': ADMIN_FORBIDDEN,
   'plugins.listPanels': SCOPED_READ_FORBIDDEN,
   'plugins.logs': ADMIN_FORBIDDEN,
+  'plugins.panelRows': SCOPED_READ_FORBIDDEN,
   'plugins.reload': ADMIN_FORBIDDEN,
   'plugins.renderPanel': SCOPED_READ_FORBIDDEN,
   'plugins.respondPrompt': ADMIN_FORBIDDEN,

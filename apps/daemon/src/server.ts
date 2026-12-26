@@ -8,6 +8,7 @@ import {
   firstChars,
   isSwitchOn,
   LOOK_FOR_UPDATES,
+  placesOfOlderKeys,
   PLUGIN_LOGGED,
   unrefTimer,
   type DriverId,
@@ -61,6 +62,7 @@ import {
   StandInFolders,
   untilSandboxIsKnown,
   verifyHomeCustody,
+  whyNoRoom,
   writeFileAtomic,
 } from '@goodvibes/sandbox';
 import { clearBackupLeftovers, EncryptedSecretsStore, KeyOutOfReachError, type KeychainWait } from '@goodvibes/secrets';
@@ -149,6 +151,7 @@ import {
 import { NoRoomForCopyError } from './database-backup.ts';
 import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
+import { serverOfToken } from './forge-addresses.ts';
 import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
@@ -178,6 +181,7 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
+import { noteWhatKeysAreFor } from './save-with-keys.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
@@ -332,8 +336,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   let bootRollbackRef: BootRollbackCoordinator | undefined;
   /** A trial start and one that keeps nothing never bring the version before back. */
   const isCounted = dbPath !== ':memory:' && !options.checkStartOnly;
+  /** Whether an error already tells a person all there is to know. */
+  const saysItself = (err: unknown): boolean =>
+    err instanceof BootRollbackTriggeredError || err instanceof NewerDataError || err instanceof NoRoomForCopyError || err instanceof KeyOutOfReachError;
   const isNonRollbackStartupError = (err: unknown): boolean => {
-    if (err instanceof BootRollbackTriggeredError || err instanceof NewerDataError || err instanceof NoRoomForCopyError || err instanceof KeyOutOfReachError || isDiskFull(err)) return true;
+    if (saysItself(err) || isDiskFull(err)) return true;
     if (!err || typeof err !== 'object') return false;
     const rec = err as { code?: unknown; name?: unknown; message?: unknown };
     const code = typeof rec.code === 'string' ? rec.code : '';
@@ -1407,9 +1414,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       return { ptyId, exited: ended, printed, write, close };
     };
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
+    if (!options.checkStartOnly) {
+      noteWhatKeysAreFor(secrets, placesOfOlderKeys((name) => secrets.get(name), (name) => process.env[name]));
+    }
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
-      savedKeys: { get: (k) => secrets.resolveRef(k, {}), savedAt: (k) => secrets.savedAt(k) },
+      savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), savedFor: (k) => serverOfToken(secrets, k) },
       requireOsContainment: () => policy.requiresOsContainment(),
     });
 
@@ -1438,6 +1448,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       sink,
       live,
       bootRollback,
+      dataDir,
       runningModules,
       isDaemonIdle,
       getStopDaemon: () => stopDaemonRef,
@@ -2078,23 +2089,26 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         await updates.whenWhole();
       },
     };
-  } catch (startupErr) {
+  } catch (err) {
+    // On a disk that takes no more, SQLite may only say that it can't open a file. This version has no part in that.
+    const noRoom = !saysItself(err) && (isDiskFull(err) || !isNonRollbackStartupError(err)) ? whyNoRoom(dataDir) : undefined;
+    const startupErr = noRoom === undefined ? err : new Error(`GoodVibes can't start, as ${noRoom}.`, { cause: err });
     // While the data folder is still taken.
     const goesBack = mayGoBack && (startupErr instanceof ModuleStartError || startupErr instanceof NoRoomForCopyError)
-      ? await noteGoingBack?.(startupErr).catch((err) => {
-          console.warn(`[goodvibes-daemon] The update cannot be undone: ${err instanceof Error ? err.message : String(err)}`);
+      ? await noteGoingBack?.(startupErr).catch((undoErr) => {
+          console.warn(`[goodvibes-daemon] The update cannot be undone: ${undoErr instanceof Error ? undoErr.message : String(undoErr)}`);
           return undefined;
         })
       : undefined;
     // Without a way back it starts once more without the module, which is still the same start.
     if (isCounted && bootRollbackRef && (goesBack !== undefined || !(startupErr instanceof ModuleStartError))) {
-      const hasFailed = goesBack === undefined && !isNonRollbackStartupError(startupErr);
+      const hasFailed = goesBack === undefined && noRoom === undefined && !isNonRollbackStartupError(startupErr);
       try {
         if (hasFailed && !isNoted) bootRollbackRef.recordBootAttempt();
         if (hasFailed) bootRollbackRef.noteStartFailed();
         else if (isNoted) bootRollbackRef.dropStart();
-      } catch (err) {
-        console.warn(`[goodvibes-daemon] How this start ended could not be noted: ${err instanceof Error ? err.message : String(err)}`);
+      } catch (noteErr) {
+        console.warn(`[goodvibes-daemon] How this start ended could not be noted: ${noteErr instanceof Error ? noteErr.message : String(noteErr)}`);
       }
     }
     await cleanupFailedStartup({
@@ -2114,6 +2128,7 @@ export { BootRollbackCoordinator, CRASH_LOOP_FAILED_START_THRESHOLD } from './bo
 export { NewerDataError, untilDataMayBeReadable } from './newer-data.ts';
 export { KEEPS_COPY } from './start-notice.ts';
 export { completeSearchPath } from './daemon-cli.ts';
+export { startWhenThereIsRoom } from './room-to-start.ts';
 export {
   INHERITED_SUPERVISOR_ENV_KEYS,
   isStartCheck,

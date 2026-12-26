@@ -134,6 +134,7 @@ interface CiTargetView {
   readonly failingChecks?: readonly string[];
   readonly retiredAt?: number;
   readonly updatedAt?: number;
+  readonly lastError?: string;
 }
 
 interface CiCheckView {
@@ -1118,6 +1119,7 @@ export function AutomationView(props: {
                       <div className="gv-muted" style={{ fontSize: 11 }}>
                         {t.retiredAt ? `Everything passed, watch ended ${new Date(t.retiredAt).toLocaleString()}` : t.updatedAt ? `As of ${new Date(t.updatedAt).toLocaleString()}` : ''}
                       </div>
+                      {t.lastError && <div style={{ fontSize: 12 }}>The last look failed: {t.lastError}</div>}
                       {ciChecks[t.id] ? (
                         <div className="gv-long-list" style={{ fontSize: 12, gap: 2 }}>
                           {ciChecks[t.id]!.map((check, i) => (

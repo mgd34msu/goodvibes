@@ -10,10 +10,10 @@ import { parseIpv6ToBytes } from './loopback-peer.ts';
 /** After so much silence it asks for the first time. How often, and when it gives up, is up to the system. */
 const ASK_AFTER_SECONDS = 60;
 
-/** SOL_SOCKET, SO_KEEPALIVE, the option of TCP that holds the time, and SO_NWRITE, which only macOS has. */
+/** SOL_SOCKET, SO_KEEPALIVE, SO_RCVBUF, the option of TCP that holds the time, and SO_NWRITE, which only macOS has. */
 const OPTIONS = process.platform === 'darwin'
-  ? { socket: 0xffff, keepAlive: 0x0008, idle: 0x10, unsent: 0x1024 }
-  : { socket: 1, keepAlive: 9, idle: 4, unsent: undefined };
+  ? { socket: 0xffff, keepAlive: 0x0008, arrived: 0x1002, idle: 0x10, unsent: 0x1024 }
+  : { socket: 1, keepAlive: 9, arrived: 8, idle: 4, unsent: undefined };
 /** What Linux asks with `ioctl` instead. */
 const SIOCOUTQ = 0x5411;
 const IPPROTO_TCP = 6;
@@ -110,6 +110,23 @@ export function unsentTo(address: string, port: number): () => number | undefine
       : native.getsockopt(fd, OPTIONS.socket, OPTIONS.unsent, bytes, new Uint32Array([4]));
     return said === 0 ? bytes[0] : undefined;
   };
+}
+
+/**
+ * What the system keeps at most for a connection until this program takes it. Bun takes 512 KB at a time, and a pause holds
+ * only once it got less than that. From a program on the same computer that can take forever.
+ */
+const ARRIVED_BYTES = 256 * 1024;
+
+/** The connections of this program to `address` and `port` can be paused from now on, also when the other side is on this computer. */
+export function makePausable(address: string, port: number): void {
+  const native = socketCalls();
+  if (!native) return;
+  const wanted = asPeer(address, port);
+  for (const fd of openFiles()) {
+    const peer = peerOf(fd, native);
+    if (peer?.port === wanted.port && peer.address === wanted.address) setNumber(native, fd, OPTIONS.socket, OPTIONS.arrived, ARRIVED_BYTES);
+  }
 }
 
 /**

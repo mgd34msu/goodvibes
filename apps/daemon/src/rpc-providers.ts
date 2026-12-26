@@ -8,12 +8,14 @@ import {
   effortSettingKey,
   isSignInOver,
   joinCommandLine,
+  MAX_PANEL_ROWS_PER_CALL,
   mcpServerSignInLine,
   type DriverId,
   type McpServerKey,
   type McpServerVariable,
   type ModuleContext,
   type PageOfServer,
+  type PanelRowsAnswer,
   type ProgramModels,
   type ProgramSignIn,
   unrefTimer,
@@ -1196,7 +1198,23 @@ export function registerProviderRpcs(
     inputSchema: z.object({ panelId: z.string().trim().min(1), width: z.number().int().min(10).max(400).optional(), height: z.number().int().min(4).max(200).optional() }),
     handler: async (p) => {
       const caller = assertPluginSurfaceCaller('render plugin panels');
-      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24)), caller);
+      const rendered = await pluginHost.renderPanel(p.panelId, p.width ?? 80, p.height ?? 24);
+      return cleanRpcOutputForPrincipal(sanitizeRenderedPanelForRpc(rendered, pluginHost.panelTables), caller);
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'plugins.panelRows',
+    riskClass: 'read',
+    description: 'Read more rows of a long table in a plugin panel',
+    inputSchema: z.object({
+      tableId: z.string().min(1).max(64),
+      offset: z.number().int().min(0),
+      limit: z.number().int().min(1).max(MAX_PANEL_ROWS_PER_CALL),
+    }),
+    handler: async ({ tableId, offset, limit }): Promise<PanelRowsAnswer> => {
+      const caller = assertPluginSurfaceCaller('render plugin panels');
+      return cleanRpcOutputForPrincipal({ rows: pluginHost.panelTables.rowsOf(tableId, offset, limit) }, caller);
     },
   });
 

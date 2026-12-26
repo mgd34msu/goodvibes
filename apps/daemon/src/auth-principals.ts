@@ -460,6 +460,7 @@ export interface WsData {
   refreshAuthCache?: ((principal: AuthPrincipal) => void) | undefined;
   handlers?: {
     readonly onMessage: (raw: string) => Promise<void>;
+    readonly onRoom: () => void;
     readonly onClose: () => void;
   } | undefined;
 }

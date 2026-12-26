@@ -27,6 +27,8 @@ export const bringsVeryLongText = (event: SessionEvent): boolean => (event.type 
   ? (event.offset ?? 0) + event.delta.length > VERY_LONG_CHARS
   : hasText(event) && textOf(event).length > VERY_LONG_CHARS);
 
+export const textLengthOf = (event: SessionEvent): number => (hasText(event) ? textOf(event).length : 0);
+
 /** The event for the list of events. */
 export function eventToStore(event: SessionEvent): string {
   if (!hasText(event) || textOf(event).length <= VERY_LONG_CHARS) return JSON.stringify(event);

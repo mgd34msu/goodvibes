@@ -21,7 +21,7 @@ import {
 } from './index.ts';
 
 describe('forge-github', () => {
-  test('creates/lists PRs, reviews, issues, comments, marker checks, and checks with redirect:error and timeout signals', async () => {
+  test('creates/lists PRs, reviews, issues, comments, marker checks, and checks with redirect:error and a signal that ends them', async () => {
     const seenInits: Array<RequestInit | undefined> = [];
     const seenAuths: Array<string | undefined> = [];
     const fakeFetch: GitHubFetchLike = async (input, init) => {
@@ -94,7 +94,7 @@ describe('forge-github', () => {
     expect(await svc.hasReplyWithMarker({ owner: 'org', repo: 'repo', number: 42, kind: 'issue-comment', marker: '<!-- goodvibes:op=op-1 -->', sinceMs: 1700000000000 })).toBe(true);
     expect(await svc.hasReplyWithMarker({ owner: 'org', repo: 'repo', number: 42, kind: 'pr-review', marker: '<!-- goodvibes:op=missing -->' })).toBe(false);
 
-    // Every single call enforces redirect:'error', AbortSignal timeout, and secretResolver token
+    // Every single call refuses redirects, can be ended, and has the token of the secretResolver
     expect(seenInits.length).toBe(11);
     for (const init of seenInits) {
       expect(init?.redirect).toBe('error');
@@ -681,11 +681,11 @@ describe('forge-github', () => {
   });
 
   test('a saved token goes only to the server it was saved for, which is asked for every page', async () => {
-    const saved = new Map<string, { readonly value?: string; readonly at: number }>();
+    const saved = new Map<string, { readonly value?: string; readonly isFor?: string }>();
     const asked: string[] = [];
     const svc = new GitHubForgeService({
       secretResolver: (key) => saved.get(key)?.value,
-      savedKeys: { get: (key) => saved.get(key)?.value, savedAt: (key) => saved.get(key)?.at },
+      savedKeys: { get: (key) => saved.get(key)?.value, isSaved: (key) => saved.has(key), savedFor: (key) => saved.get(key)?.isFor },
       fetchImpl: async (input, init) => {
         const url = String(input);
         asked.push(`${url} ${new Headers(init?.headers).get('authorization')}`);
@@ -703,23 +703,28 @@ describe('forge-github', () => {
       return [...new Set(asked.map((line) => line.replace(/\/repos\/org\/repo\/commits\/main\/\S*/, '')))];
     };
 
-    saved.set('GITHUB_TOKEN', { value: 'for-github-com', at: 1 });
+    saved.set('GITHUB_TOKEN', { value: 'for-github-com', isFor: 'https://github.com' });
     expect(await askedNow()).toEqual(['https://api.github.com Bearer for-github-com']);
 
-    for (const [entered, askedThere] of [
-      ['https://ghe.example.test', 'https://ghe.example.test/api/v3'],
-      ['https://ghe.example.test:8443/api/v3/', 'https://ghe.example.test:8443/api/v3'],
-      ['https://octo.ghe.com', 'https://api.octo.ghe.com'],
+    for (const [entered, askedThere, isFor] of [
+      ['https://ghe.example.test:8443/api/v3/', 'https://ghe.example.test:8443/api/v3', 'https://ghe.example.test:8443'],
+      ['https://octo.ghe.com', 'https://api.octo.ghe.com', 'https://octo.ghe.com'],
+      ['https://ghe.example.test', 'https://ghe.example.test/api/v3', 'https://ghe.example.test'],
     ] as const) {
-      saved.set('GITHUB_TOKEN', { value: 'for-mine', at: 2 });
-      saved.set('GITHUB_API_BASE', { value: entered, at: 2 });
+      saved.set('GITHUB_TOKEN', { value: 'for-mine', isFor });
+      saved.set('GITHUB_API_BASE', { value: entered });
       expect(await askedNow()).toEqual([`${askedThere} Bearer for-mine`]);
     }
 
     asked.length = 0;
-    saved.set('GITHUB_API_BASE', { value: 'https://another.example.test', at: 3 });
-    await expect(svc.getChecks('org', 'repo', 'main')).rejects.toThrow('was saved before the address');
-    saved.set('GITHUB_API_BASE', { at: 3 });
+    const isNotSentTo = async (server: string) => {
+      await expect(svc.getChecks('org', 'repo', 'main')).rejects.toThrow(`was saved for https://ghe.example.test and is not sent to ${server}`);
+    };
+    saved.set('GITHUB_API_BASE', { value: 'https://another.example.test' });
+    await isNotSentTo('https://another.example.test');
+    saved.delete('GITHUB_API_BASE');
+    await isNotSentTo('https://github.com');
+    saved.set('GITHUB_API_BASE', {});
     await expect(svc.getChecks('org', 'repo', 'main')).rejects.toThrow("can't be read from where it is kept (GITHUB_API_BASE)");
     expect(asked).toEqual([]);
   });

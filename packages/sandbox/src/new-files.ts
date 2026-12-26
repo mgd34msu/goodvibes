@@ -383,18 +383,19 @@ export class StandInFolders {
   /**
    * The same where nothing can be mounted and nobody helps: a `git` for the command that uses these copies. For each
    * repository, its Git folder, the names in there that a command must not change, and a folder with files of its own.
-   * `gitSettings` are the settings of the person for the command. `isAlone`: it can make no file in a folder with something
-   * closed in it, such as a Git folder.
+   * `gitSettings` are the settings of the person for the command, and `openSettings` the person's own files that it can read.
+   * `isAlone`: it can make no file in a folder with something closed in it, such as a Git folder.
    */
   makeGitCommand(
     repositories: readonly { readonly real: string; readonly never: readonly string[]; readonly top: string }[],
     gitSettings: string,
+    openSettings: ReadonlySet<string>,
     isAlone: boolean,
   ): GitCommand | null {
     this.gitFolders = repositories.flatMap(({ real, never, top }, i) => {
-      const copy = new GitFolderCopy(new GitSettingsCopy(this.dir, i, join(real, 'config')), real, never);
+      const copy = new GitFolderCopy(new GitSettingsCopy(this.dir, i, join(real, 'config')), real, never, top);
       try {
-        return copy.begin(top, isAlone) ? [copy] : [];
+        return copy.begin(isAlone) ? [copy] : [];
       } catch {
         copy.settings.remove();
         return [];
@@ -404,7 +405,7 @@ export class StandInFolders {
     if (this.gitFolders.length === 0) return null;
     const steps = isAlone ? new GitSteps(this.dir, repositories) : null;
     const reports = new GitReports(this.dir, this.gitSettings, steps ? watchGits(this.gitFolders, steps) : undefined);
-    const command = writeGitCommand(this.dir, this.gitFolders, reports, gitSettings, steps);
+    const command = writeGitCommand(this.dir, this.gitFolders, reports, gitSettings, openSettings, steps);
     if (command) {
       this.gitReports = reports;
       this.gitSteps = steps ?? undefined;

@@ -206,7 +206,7 @@ function ConnectionForm(props: {
               change({ format, isFormatChosen: format !== '' });
             }}
           >
-            <option value="">Recognise it</option>
+            <option value="">Find it out</option>
             {CONNECTION_FORMATS.map((format) => <option key={format} value={format}>{CONNECTION_FORMAT_NAMES[format]}</option>)}
           </select>
         </Field>

@@ -502,6 +502,8 @@ export const ApprovalRecordSchema = z.object({
   networkIsolated: z.boolean().optional(),
   networkIsolationUnavailable: z.boolean().optional(),
   detectedDestinations: z.array(z.string()).optional(),
+  /** Every path it deletes, when they are too many for the summary. */
+  deletes: z.array(z.string()).optional(),
   /** What an answer for the session, the workspace or always covers, in a few words. */
   covers: z.string().optional(),
   /** The program that asks, and its subagent if known. */

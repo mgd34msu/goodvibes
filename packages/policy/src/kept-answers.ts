@@ -68,8 +68,8 @@ function matchKeyOf(kind: string, value: unknown): string {
   return `same_${createHash('sha256').update(JSON.stringify([kind, value])).digest('hex').slice(0, 40)}`;
 }
 
-function shorten(words: string): string {
-  return shortTitle(words.replace(/\s+/g, ' ').trim(), MAX_COVERS_CHARS);
+function shorten(words: string, maxChars = MAX_COVERS_CHARS): string {
+  return shortTitle(words.replace(/\s+/g, ' ').trim(), maxChars);
 }
 
 export function commandsOf(req: PolicyRequest): readonly string[] {
@@ -174,7 +174,10 @@ export function sameThing(req: PolicyRequest, deletes: readonly string[]): KeptA
   const site = files.full.length === 0 ? siteOf(req, target) : undefined;
   if (site) return { matchKey: matchKeyOf('site', site), covers: site };
   const matchKey = matchKeyOf('target', [files.full.map((path) => [path, followLinks(path)]), target ?? null, deletes]);
-  if (deletes.length > 0) return { matchKey, covers: shorten(`deleting ${deletes.join(', ')}`) };
+  if (deletes.length > 0) {
+    const more = deletes.length > 3 ? ` and ${deletes.length - 3} more` : '';
+    return { matchKey, covers: `${shorten(`deleting ${deletes.slice(0, 3).join(', ')}`, MAX_COVERS_CHARS - more.length)}${more}` };
+  }
   const parts = [
     ...(files.full.length > 0 ? [fileWords(req, files.full)] : []),
     ...(isRecord(target)

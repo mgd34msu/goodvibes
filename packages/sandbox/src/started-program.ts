@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { unrefTimer } from '@goodvibes/contracts';
 import { canGiveNumbers, numberOf, startWithNumber } from './lock-limit.ts';
+import { noteFamily } from './mac-families.ts';
 import { forgetOpenFile, openFileOf, startWithOpenFile } from './open-file.ts';
 import {
   argumentsOf, canReadProcesses, hasVariable, helpsInBun, lookAt, numbersBelow, readWithHolders, saysItHelps, withChildren, type SeenProcess,
@@ -22,18 +23,22 @@ export const hasEnded = ({ exitCode, signalCode }: Pick<OwnGroupProcess, 'exitCo
 export type ProgramMark = Readonly<Record<string, string>>;
 
 /** For a command. In a sandbox of bubblewrap it needs none: what is in there ends with it by itself. */
-export const markForCommand = ({ sandboxedWithBwrap }: { readonly sandboxedWithBwrap: boolean }): ProgramMark =>
-  (sandboxedWithBwrap || !canReadProcesses ? {} : { GOODVIBES_COMMAND_ID: randomUUID() });
+export const markForCommand = ({ sandboxedWithBwrap, id }: { readonly sandboxedWithBwrap: boolean; readonly id?: string | undefined }): ProgramMark =>
+  (sandboxedWithBwrap || !canReadProcesses ? {} : { GOODVIBES_COMMAND_ID: id ?? randomUUID() });
+
+const idIn = (mark: ProgramMark): string | undefined => Object.values(mark)[0];
 
 /**
  * Starts a command with its mark, at once; `start` gets the descriptors that go to it beside the others. A program can lose
  * its variables, and on macOS the system hides those of its own programs. So it carries something else too: a number, or
  * where that can't be, an open file.
  */
-export function startMarked<T>(mark: ProgramMark, start: (descriptors: readonly number[]) => T): T {
-  const id = Object.values(mark)[0];
+export function startMarked<T extends { readonly pid: number }>(mark: ProgramMark, start: (descriptors: readonly number[]) => T): T {
+  const id = idIn(mark);
   if (id === undefined) return start([]);
-  return canGiveNumbers() ? startWithNumber(id, () => start([])) : startWithOpenFile(id, start);
+  const started = canGiveNumbers() ? startWithNumber(id, () => start([])) : startWithOpenFile(id, start);
+  noteFamily(id, [started.pid]);
+  return started;
 }
 
 /** What a program with this id carries, for a shell that looks for it: its number, or the path of its open file. */
@@ -183,18 +188,30 @@ async function tellInSandbox(program: InSandbox, signal: number | NodeJS.Signals
   }
 }
 
+/** On macOS, before some of them end: until then it is known what each has started. */
+function noteAllOf({ proc, mark }: Pick<StartedProgram, 'proc' | 'mark'>): void {
+  const id = idIn(mark);
+  if (id === undefined || process.platform !== 'darwin') return;
+  try {
+    noteFamily(id, [proc.pid, ...numbersBelow(proc.pid)]);
+  } catch {
+    // The system doesn't tell.
+  }
+}
+
 /**
  * Sends a signal to a command and to everything in its process group, or to what is left of the group when the command
  * itself has ended. In a sandbox of bubblewrap, a signal to end goes to everything in there. Only `SIGKILL` ends for sure
  * what doesn't heed that.
  */
-export function signalCommand(program: InSandbox & Pick<StartedProgram, 'sandboxedWithBwrap'>, signal: number | NodeJS.Signals): void {
+export function signalCommand(program: InSandbox & Pick<StartedProgram, 'sandboxedWithBwrap' | 'mark'>, signal: number | NodeJS.Signals): void {
   const { proc, sandboxedWithBwrap } = program;
   if (hasEnded(proc)) {
     // While something is left in the group, no other process gets the number of the one that has ended.
     if (!isProcess(proc.pid)) signalGroup(proc.pid, signal);
     return;
   }
+  noteAllOf(program);
   if (sandboxedWithBwrap && ENDING_SIGNALS.has(signal)) {
     void tellInSandbox(program, signal).catch(() => { if (!hasEnded(proc)) signalGroup(proc.pid, 'SIGKILL'); });
     return;

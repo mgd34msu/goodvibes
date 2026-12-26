@@ -891,6 +891,12 @@ const CORE_V17_AGENT_SESSIONS_SQL = `
   CREATE INDEX IF NOT EXISTS idx_sessions_agents ON sessions(parent_session_id) WHERE is_agent = 1;
 `;
 
+/** The sessions that were deleted, for apps that keep something of one and were closed then. The events only say so for a while. */
+const CORE_V21_DELETED_SESSIONS_SQL = `
+  CREATE TABLE IF NOT EXISTS deleted_sessions (id TEXT PRIMARY KEY);
+  INSERT OR IGNORE INTO deleted_sessions SELECT session_id FROM events WHERE type = 'session.deleted' AND session_id IS NOT NULL;
+`;
+
 /** What the model of GoodVibes' own agent was given (zstd-compressed JSON), and the messages left out of it. */
 const CORE_V13_MODEL_CONVERSATION_DDL = `
   CREATE TABLE IF NOT EXISTS conversation_parts (
@@ -1078,6 +1084,12 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_kept_real_paths',
     checksumSource: '-- data:permission_rules(path_prefix)',
     up: keepRealPaths,
+  },
+  {
+    version: 21,
+    name: 'core_v4_deleted_sessions',
+    checksumSource: CORE_V21_DELETED_SESSIONS_SQL,
+    up: (db) => runStatements(db, CORE_V21_DELETED_SESSIONS_SQL),
   },
 ];
 

@@ -172,6 +172,7 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
 import { completeServiceEntry, leaveServiceEntryToVersionBefore } from './service-entry.ts';
+import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
@@ -263,6 +264,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
+  let serviceId: string | undefined;
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
     if (!options.checkStartOnly) {
@@ -271,6 +273,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       removeUnfinishedFiles(dataDir);
       rmSync(discoveryPath, { force: true });
       cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
+      serviceId = readServiceId(dataDir);
     }
   }
   bootTimer.endPhase('lockMs');
@@ -428,11 +431,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
-    const sink = new EventSink(dbPath, { dataDir });
+    const sink = new EventSink(dbPath, { dataDir, serviceId });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
     sink.subscribe(({ event }) => {
-      if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId);
+      if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId, serviceId);
     });
     runDaemonMigrations(sink);
     keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());

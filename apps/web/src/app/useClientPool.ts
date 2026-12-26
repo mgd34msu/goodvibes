@@ -40,7 +40,7 @@ import {
   type ResolvedDaemonConnection,
 } from '../lib/desktop-bridge.ts';
 import { aboutToChange } from '../lib/click-place.ts';
-import { forgetDraft } from '../lib/drafts.ts';
+import { forgetDeletedDraft, forgetDeletedDrafts } from '../lib/drafts.ts';
 import { loadPart, noteServiceAway } from '../lib/lazy-part.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import {
@@ -636,24 +636,27 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const activeClient = activeClientState ?? clientRef.current;
     if (connection !== 'connected' || signedOut || !activeClient) return undefined;
     let cancelled = false;
-    const refreshClusterMembership = (): void => {
-      void import('../lib/cluster-routes.ts')
+    /** Known once the service has told its cluster. */
+    let isAlone = false;
+    const knowsOtherServices = (): boolean => !isAlone || (poolRef.current?.listEnvironments().length ?? 0) > 1;
+    const refreshClusterMembership = (): Promise<void> =>
+      loadPart(() => import('../lib/cluster-routes.ts'))
         .then(({ fetchClusterNodeRoutes }) => fetchClusterNodeRoutes(unwrapStepUpRawClient(activeClient)))
         .then((res) => {
+          isAlone = new Set(res.routes.map(({ nodeId }) => nodeId)).size <= 1;
           if (!cancelled && res.available && res.routes.length > 0) {
             syncClusterRoutesToPool(res.routes);
           }
         })
         .catch(() => {});
-    };
-    refreshClusterMembership();
+    void refreshClusterMembership().then(() => (cancelled ? undefined : forgetDeletedDrafts(activeClient, knowsOtherServices())));
     const unsubEvents = activeClient.subscribeEvents((env) => {
       const rawEv = (env as { event?: Record<string, unknown> })?.event;
       const evType = typeof rawEv?.['type'] === 'string' ? rawEv['type'] : '';
       if (evType.startsWith('cluster.')) {
-        refreshClusterMembership();
+        void refreshClusterMembership();
       } else if (evType === 'session.deleted' && typeof rawEv?.['sessionId'] === 'string') {
-        forgetDraft(rawEv['sessionId']);
+        forgetDeletedDraft(activeClient, rawEv['sessionId'], knowsOtherServices());
       } else if (evType === 'plugin.notify' && rawEv) {
         const parsed = parsePluginNotifyEvent(rawEv);
         if (parsed?.kind === 'status') {

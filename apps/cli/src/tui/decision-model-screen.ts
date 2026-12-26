@@ -11,6 +11,7 @@ import {
   NEW_FALLBACK,
   saveDecisionModel,
   testDecisionModel,
+  whyNotLoaded,
   type DecisionChange,
   type TypedDecisionModel,
 } from '@goodvibes/client-runtime';
@@ -111,7 +112,7 @@ class DecisionModelScreen extends PagesScreen<DecisionPage> {
       this.problem = undefined;
     } catch (err) {
       if (at !== this.lastRead) return;
-      this.problem = `Its settings could not be loaded: ${err instanceof Error ? err.message : String(err)}`;
+      this.problem = `Its settings could not be loaded: ${whyNotLoaded(err)}`;
     }
     if (!this.isOver()) this.renderNow();
   }

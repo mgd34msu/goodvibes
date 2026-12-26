@@ -1,9 +1,12 @@
-import { RPC_RESEND_WITHIN_MS, type CallFate, type RpcOutcome } from '@goodvibes/contracts/rpc-parts';
+import { RPC_RESEND_WITHIN_MS, STOPPED_CODE, type CallFate, type RpcOutcome } from '@goodvibes/contracts/rpc-parts';
+import { LostAnswerError } from './not-reached.ts';
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 import { begunCallId, canGoOn, sendingTimeMs } from './rpc-post.ts';
 
 /** How long an answer may take before the service is asked whether it is still at it, which is then asked again and again. */
 const LOOK_AFTER_MS = 10_000;
+/** The first time, when somebody waits to know that it has begun. */
+const LOOK_SOON_MS = 1_000;
 /** How long the service waits for the end of a call before it says that it is still under way. */
 const FOLLOW_MS = 20_000;
 /** How long a connection over which nothing comes or leaves may take to answer. */
@@ -55,18 +58,10 @@ export interface CallLine {
   readonly onEnded: (callId: string) => void;
 }
 
-/** The connection broke, and nobody can tell any more what became of the call. */
-export class LostAnswerError extends Error {
-  constructor(cause: unknown) {
-    super('The connection to GoodVibes broke before the answer came. It is not known whether this was done.', { cause });
-    this.name = 'LostAnswerError';
-  }
-}
-
 /** The person ended it with the control beside what takes long. */
 export class StoppedCallError extends Error {
-  constructor() {
-    super('Stopped');
+  constructor(message = 'Stopped') {
+    super(message);
     this.name = 'StoppedCallError';
   }
 }
@@ -135,12 +130,27 @@ export async function callUntilAnswered(
     // The service would go on with it
     if (wasSent) void callUntilAnswered(line, 'calls.stop', { callId }, {}, true).catch(() => {});
   };
+  /** The person stopped the call, and the service was told. How the call ends then is still waited for. */
+  let isStopping = false;
+  const askToStop = async (): Promise<void> => {
+    isStopping = true;
+    showWaiting(false);
+    const answer = await callUntilAnswered(line, 'calls.stop', { callId }, { signal, isShown: true }, true).catch(() => undefined) as { readonly stopped?: unknown } | undefined;
+    // It came too late: what was asked for is being done, and the answer says so.
+    if (answer?.stopped === false) isStopping = false;
+  };
   const showWaiting = (canStop: boolean): void => {
-    if (!options.isShown) line.onWaiting({ callId, method, since, canStop }, () => stop(new StoppedCallError()));
+    if (options.isShown) return;
+    const shown = canStop && !isStopping;
+    line.onWaiting({ callId, method, since, canStop: shown }, () => {
+      if (shown) void askToStop();
+      else stop(new StoppedCallError());
+    });
   };
   const onRunning = (canStop: boolean): void => {
     onMoved();
     unseenMs = stopwatch();
+    options.onRunning?.();
     showWaiting(canStop);
   };
 
@@ -207,9 +217,11 @@ export async function callUntilAnswered(
       },
     }).then((result) => ({ result }));
     answer.catch(() => {});
+    let lookAfterMs = options.onRunning ? LOOK_SOON_MS : LOOK_AFTER_MS;
     for (let canTell = true; ;) {
-      const first = await within(answer, LOOK_AFTER_MS);
+      const first = await within(answer, lookAfterMs);
       if (first !== LATER) return first.result;
+      lookAfterMs = LOOK_AFTER_MS;
       if (!canTell) continue;
       let fate: CallFate | null | undefined;
       try {
@@ -294,6 +306,9 @@ export async function callUntilAnswered(
         if (settled) return settled.result;
       }
     }
+  } catch (err) {
+    if (!isStopping || isNoAnswer(err)) throw err;
+    throw new StoppedCallError(err instanceof GoodVibesRpcError && err.code === STOPPED_CODE ? err.message : undefined);
   } finally {
     clearTimeout(bound);
     options.signal?.removeEventListener('abort', onCallerStop);

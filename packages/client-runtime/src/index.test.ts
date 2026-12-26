@@ -1289,9 +1289,9 @@ describe('client-runtime state reducer', () => {
     const autoP = autoClient.connect();
     // Simulate WS failing/closing before open -> triggers auto SSE fallback -> SSE returns 503
     autoSockets[0]!.emit('close', {});
-    await expect(autoP).rejects.toThrow(/SSE connection failed \(503\)/);
+    await expect(autoP).rejects.toThrow('GoodVibes can\'t be reached at the moment');
     expect(autoClient.getState().connection).toBe('disconnected');
-    expect(autoClient.getState().lastError).toBe('SSE connection failed (503)');
+    expect(autoClient.getState().lastError).toBe('GoodVibes can\'t be reached at the moment');
 
     // 3. Stale WS 'error' listener is ignored after socket replacement or disconnect
     const staleSockets: FakeWs[] = [];

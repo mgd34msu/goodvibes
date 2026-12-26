@@ -9,6 +9,7 @@ export {
   isCloudMetadataHost,
   isRestrictedHost,
   NoAnswerError,
+  ONLY_TO_SAVE,
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
   pinnedHttpsFetch,
@@ -77,6 +78,7 @@ export {
 
 export {
   assertNotGoodVibesProductHome,
+  assertSafeNewWorkspaceDir,
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
@@ -93,7 +95,9 @@ export {
   listV4GoodVibesWorktreeRoots,
   matchesForbiddenSystemPath,
   resolvePathThroughSymlinks,
+  startIn,
 } from './paths.ts';
+export { assertLeadsWhereAdded, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
 export {
   buildSanitizedEnv,
   DANGEROUS_INJECTION_ENV_KEYS,
@@ -130,7 +134,7 @@ export {
   type LinuxCgroupWrapResult,
   type WrapWithLinuxCgroupOptions,
 } from './linux-cgroup.ts';
-export { discardFolder, madeSessionFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder, temporaryFolderOf, temporaryPath } from './session-folder.ts';
+export { discardFolder, removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder, temporaryFolderOf, temporaryPath } from './session-folder.ts';
 export {
   resolveShellCommandArgv,
   type ResolveShellCommandOptions,
@@ -178,7 +182,7 @@ export {
   type RoomFor,
   type TooLargeMessage,
 } from './messages.ts';
-export { JoinedOutput, LongOutput, newLinesIn, wholeCharacters, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export {
   endCommand,
   launchDetachedCommand,

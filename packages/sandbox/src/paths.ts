@@ -1,7 +1,8 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { removeTreeSync } from './fs-safety.ts';
+import { assertLeadsWhereAdded } from './project-places.ts';
 import { parseIpv4AnyForm, parseIpv6Hextets } from './ssrf.ts';
 
 function joinRawPath(base: string, tail: string): string {
@@ -711,12 +712,53 @@ export function assertNotForbiddenSystemCwd(
   return realNorm;
 }
 
+/** For a path that was a real one when it was checked. */
+export const leadsElsewhere = (path: string): Error =>
+  Object.assign(new Error(`"${path}" leads somewhere else by now: there is a link in its way that was not there before`), { code: 'ELOOP' });
+
+/** When the folder to start a program in is missing, the system only says that something is, and names the program. */
+export function assertIsFolder(path: string): void {
+  let st: Stats | undefined;
+  try {
+    st = statSync(path);
+  } catch (err) {
+    const code = err instanceof Error && 'code' in err ? err.code : '';
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') return;
+  }
+  if (st?.isDirectory()) return;
+  throw new Error(st ? `"${path}" isn't a folder, so nothing can be started in it.` : `The folder "${path}" isn't there, so nothing can be started in it.`);
+}
+
+/** Starts a program in a folder that may have been deleted since it was looked at. */
+export function startIn<T>(folder: string, start: () => T): T {
+  try {
+    return start();
+  } catch (err) {
+    assertIsFolder(folder);
+    throw err;
+  }
+}
+
 /**
  * Resolve `rawPath` through symlinks and reject system root directories, system subtrees,
  * or GoodVibes's own product homes (`~/.goodvibes`, `~/.goodvibes/v4`).
  * Single canonical home used by daemon, PTY, and policy layers.
  */
 export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'): string {
+  let real: string;
+  try {
+    real = assertSafeNewWorkspaceDir(rawPath, label);
+  } catch (err) {
+    // A link that wasn't there before leads to the refused place: that is what the user has to know.
+    assertLeadsWhereAdded(rawPath, resolveRealOrParent(rawPath));
+    throw err;
+  }
+  assertLeadsWhereAdded(rawPath, real);
+  return real;
+}
+
+/** For a folder that the user is adding, wherever it leads: that is where it leads from now on. */
+export function assertSafeNewWorkspaceDir(rawPath: string, label = 'workspace path'): string {
   const abs = resolve(rawPath);
   const absNorm = stripTrailingSeparators(abs);
   const realNorm = assertNotForbiddenSystemCwd(rawPath, label);
@@ -730,6 +772,7 @@ export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'
 export function assertWithinWorkspace(workspaceRoot: string, targetPath: string): string {
   const lexicalRoot = resolve(workspaceRoot);
   const root = resolveRealOrParent(workspaceRoot);
+  assertLeadsWhereAdded(lexicalRoot, root);
   const lexicalFull = isAbsolute(targetPath) ? resolve(targetPath) : resolve(root, targetPath);
   const lexEscapesReal = !isPathAtOrInside(lexicalFull, root);
   const lexEscapesLex = !isPathAtOrInside(lexicalFull, lexicalRoot);
@@ -797,6 +840,7 @@ export function assertWithinAnyWorkspace(
         // Try next root
       }
     }
+    assertLeadsWhereAdded(targetPath, resolveRealOrParent(targetPath));
     throw new Error(`Path "${targetPath}" escapes all allowed workspace roots`);
   }
 

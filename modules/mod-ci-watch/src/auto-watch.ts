@@ -1,4 +1,5 @@
 import { isAbsolute, join, resolve } from 'node:path';
+import { isBranchName } from '@goodvibes/contracts';
 import { assertSafeWorkspaceDir, runContained } from '@goodvibes/sandbox';
 
 export interface DetectedCiPush {
@@ -37,14 +38,14 @@ const GIT_GLOBAL_ELSEWHERE = /^--(?:git-dir|work-tree)(?:=|$)/;
 const SAFE_REMOTE_NAME = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
 const GITHUB_SLUG_SEGMENT = /^[A-Za-z0-9_.-]+$/;
 const MAX_CI_WATCH_SLUG_LEN = 256;
+const isWatchedRef = (ref: string): boolean => ref.length <= MAX_CI_WATCH_SLUG_LEN && isBranchName(ref);
 
 function isSafeRemoteName(value: string): boolean {
   return value !== '.' && value !== '..' && SAFE_REMOTE_NAME.test(value);
 }
 
 function literalDirectory(word: string | undefined): string | null {
-  if (!word) return null;
-  return !word.startsWith('-') && /^[A-Za-z0-9._/+@:,=-]+$/.test(word) ? word : null;
+  return word && !word.startsWith('-') && !word.includes(FILLED_IN) ? word : null;
 }
 
 function enterDirectory(dir: string | undefined, next: string): string {
@@ -129,10 +130,7 @@ function normalizeBranchRef(refspec: string): string | null {
   const dest = ((parts.length > 1 ? parts[parts.length - 1] : parts[0]) ?? '').trim();
   if (dest.startsWith('refs/') && !dest.startsWith('refs/heads/')) return null;
   const stripped = dest.replace(/^refs\/heads\//, '').trim();
-  if (!stripped || stripped.length > MAX_CI_WATCH_SLUG_LEN || stripped === 'HEAD') return null;
-  if (stripped.startsWith('-') || stripped.includes('..')) return null;
-  if (!/^[A-Za-z0-9._/@+-]+$/.test(stripped)) return null;
-  return stripped;
+  return isWatchedRef(stripped) ? stripped : null;
 }
 
 function splitShellSegments(command: string): string[] {
@@ -147,19 +145,15 @@ function splitShellSegments(command: string): string[] {
       current += ch;
       continue;
     }
-    if (quote === '"') {
-      if (ch === '\\' && i + 1 < command.length) {
-        current += ch + command[i + 1]!;
-        i += 1;
-        continue;
-      }
-      if (ch === '"') quote = null;
-      current += ch;
+    if (ch === '\\' && i + 1 < command.length) {
+      // At the end of a line it only says that the command goes on in the next one.
+      if (command[i + 1] !== '\n') current += ch + command[i + 1]!;
+      i += 1;
       continue;
     }
-    if (ch === '\\' && i + 1 < command.length) {
-      current += ch + command[i + 1]!;
-      i += 1;
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      current += ch;
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -167,13 +161,12 @@ function splitShellSegments(command: string): string[] {
       current += ch;
       continue;
     }
-    if ((ch === '&' && command[i + 1] === '&') || (ch === '|' && command[i + 1] === '|')) {
-      segments.push(current);
-      current = '';
-      i += 1;
+    if (ch === '#' && /^[\s;&|]?$/.test(command[i - 1] ?? '')) {
+      // A comment, up to the end of the line
+      while (i + 1 < command.length && command[i + 1] !== '\n') i += 1;
       continue;
     }
-    if (ch === ';' || ch === '|' || ch === '\n') {
+    if (ch === ';' || ch === '|' || ch === '\n' || (ch === '&' && command[i + 1] !== '>' && !/[<>]$/.test(current))) {
       segments.push(current);
       current = '';
       continue;
@@ -184,11 +177,23 @@ function splitShellSegments(command: string): string[] {
   return segments;
 }
 
+/** Stands for what the shell puts in while the command runs, such as a variable. It can't be in any name. */
+const FILLED_IN = '\0';
+
+/** The words that a program gets, without where its output goes. */
 export function tokenizeShellSegment(segment: string): string[] {
   const tokens: string[] = [];
   let current = '';
   let hasToken = false;
   let quote: "'" | '"' | null = null;
+  /** The next word is the file that `>` or `<` names. */
+  let isFile = false;
+  const endWord = (): void => {
+    if (hasToken && !isFile) tokens.push(current);
+    if (hasToken) isFile = false;
+    current = '';
+    hasToken = false;
+  };
 
   for (let i = 0; i < segment.length; i += 1) {
     const ch = segment[i]!;
@@ -212,7 +217,7 @@ export function tokenizeShellSegment(segment: string): string[] {
       if (ch === '"') {
         quote = null;
       } else {
-        current += ch;
+        current += /[$`]/.test(ch) ? FILLED_IN : ch;
       }
       continue;
     }
@@ -228,20 +233,22 @@ export function tokenizeShellSegment(segment: string): string[] {
       continue;
     }
     if (/\s/.test(ch)) {
-      if (hasToken) {
-        tokens.push(current);
-        current = '';
-        hasToken = false;
-      }
+      endWord();
       continue;
     }
-    current += ch;
+    if (/[<>]/.test(ch)) {
+      // A number right before it is no word either, as in `2>&1`.
+      if (/^(?:\d+|&)$/.test(current)) hasToken = false;
+      endWord();
+      while (/[<>&]/.test(segment[i + 1] ?? '')) i += 1;
+      isFile = true;
+      continue;
+    }
+    current += /[$`*?[{)]/.test(ch) || (ch === '~' && !hasToken) ? FILLED_IN : ch;
     hasToken = true;
   }
   if (quote !== null) return [];
-  if (hasToken) {
-    tokens.push(current);
-  }
+  endWord();
   return tokens;
 }
 
@@ -579,19 +586,12 @@ export async function resolveGitPushTarget(
   if (!slug) return null;
 
   let ref = detected.branch;
-  if (ref !== undefined) {
-    if (!ref || ref.length > MAX_CI_WATCH_SLUG_LEN || ref === 'HEAD' || ref.startsWith('-') || ref.includes('..') || !/^[A-Za-z0-9._/@+-]+$/.test(ref)) {
-      return null;
-    }
-  } else {
-    const branchRes = await runContained(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], gitRunOpts);
+  if (ref === undefined) {
+    const branchRes = await runContained(['git', 'symbolic-ref', '--quiet', 'HEAD'], gitRunOpts);
     if (branchRes.exitCode !== 0 || branchRes.truncated) return null;
-    const resolvedBranch = branchRes.stdout.trim();
-    if (!resolvedBranch || resolvedBranch.length > MAX_CI_WATCH_SLUG_LEN || resolvedBranch === 'HEAD' || resolvedBranch.startsWith('-') || resolvedBranch.includes('..') || !/^[A-Za-z0-9._/@+-]+$/.test(resolvedBranch)) {
-      return null;
-    }
-    ref = resolvedBranch;
+    ref = branchRes.stdout.trim().replace(/^refs\/heads\//, '');
   }
+  if (!isWatchedRef(ref)) return null;
 
   return {
     owner: slug.owner,

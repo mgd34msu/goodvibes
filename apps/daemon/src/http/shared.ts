@@ -1,7 +1,6 @@
 import type { RiskClass } from '@goodvibes/contracts';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import {
-  callNeedsStepUp,
   describeStepUpRefusal,
   isMutatingMethod,
   RELAY_CODE_HEADER,
@@ -15,12 +14,12 @@ import {
   parseHostHeaderHostname,
   relayStepUpVerifiedStorage,
   requestRelayedStorage,
-  toPrincipalKey,
   type AuthPrincipal,
   type RequestTransportKind,
   type SessionScopeLookup,
 } from '../auth-principals.ts';
 import type { DaemonContext } from '../daemon-context.ts';
+import { needsPasskey, passkeyHolder } from '../passkey-gate.ts';
 import { readAllowedRemoteOrigins } from '../remote-origins.ts';
 import type { HttpRequestContext } from './loopback-uid.ts';
 
@@ -428,12 +427,7 @@ export function createHttpRequestHelpers(
       };
     }
     const { expectedOrigins, expectedRpId } = auth.resolveStepUpWebAuthnExpectations(input.boundPort, input.validatedOrigin);
-    const principalId =
-      input.principal.kind === 'owner'
-        ? 'owner'
-        : input.principal.kind === 'device'
-          ? input.principal.deviceId
-          : toPrincipalKey(input.principal);
+    const principalId = passkeyHolder(input.principal);
     const activeRid = effectiveIsRelayed ? (live.relayReachabilityController?.rendezvousId ?? undefined) : undefined;
     let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
     try {
@@ -543,7 +537,8 @@ export function createHttpRequestHelpers(
     const meta = registry.listMethods().find((m) => m.method === input.methodName);
     if (!meta) return null; // Let registry.invoke return 404 METHOD_NOT_FOUND
     const riskClass = meta.riskClass as RiskClass;
-    if (!callNeedsStepUp({ riskClass }, input.bindingMethod)) {
+    const principalId = passkeyHolder(input.principal);
+    if (!needsPasskey({ method: input.methodName, riskClass, params: input.params, holder: principalId }, live)) {
       return null;
     }
     // Preserve 403 FORBIDDEN precedence when the principal lacks authorization for this RPC
@@ -571,12 +566,6 @@ export function createHttpRequestHelpers(
     const paramSessionId = typeof paramsObj?.['sessionId'] === 'string' && paramsObj['sessionId'].trim()
       ? paramsObj['sessionId'].trim()
       : undefined;
-    const principalId =
-      input.principal.kind === 'owner'
-        ? 'owner'
-        : input.principal.kind === 'device'
-          ? input.principal.deviceId
-          : toPrincipalKey(input.principal);
     const activeRid = effectiveIsRelayed ? (live.relayReachabilityController?.rendezvousId ?? undefined) : undefined;
     let decision: Awaited<ReturnType<RemoteAccessService['stepUp']['evaluateStepUp']>>;
     try {

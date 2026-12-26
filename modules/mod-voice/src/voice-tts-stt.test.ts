@@ -13,11 +13,9 @@ import {
   TtsTextChunker,
   VoiceService,
   buildRecorderCommand,
-  computePcmRms,
   createSpeexNoiseSuppression,
   createVoiceModule,
   diagnoseRecorderFailure,
-  encodePcm16ToWav,
   noiseSuppressionSupport,
   stripMarkdownForSpeech,
   type VoiceFetchLike,
@@ -50,7 +48,7 @@ function openAiStandIn(seen: (url: string, auth: string, request: string) => voi
 }
 
 describe('mod-voice', () => {
-  test('embedded SpeexDSP 1.2.1 WASM noise suppressor compiles, filters real 16kHz frames, and encodes RIFF WAV', async () => {
+  test('embedded SpeexDSP 1.2.1 WASM noise suppressor compiles and filters real 16kHz frames', async () => {
     expect(noiseSuppressionSupport().supported).toBe(true);
     const stage = await createSpeexNoiseSuppression({ frameSamples: SPEEX_BLOCK_SAMPLES, sampleRate: 16_000 });
     expect(stage.label).toContain('speexdsp 1.2.1');
@@ -63,12 +61,7 @@ describe('mod-voice', () => {
     }
     const filtered = stage.process(frame);
     expect(filtered.length).toBe(frame.length);
-    expect(computePcmRms(filtered)).toBeGreaterThan(0);
-
-    const wav = encodePcm16ToWav(filtered, 16_000);
-    expect(wav.subarray(0, 4).toString('ascii')).toBe('RIFF');
-    expect(wav.subarray(8, 12).toString('ascii')).toBe('WAVE');
-    expect(wav.byteLength).toBe(44 + filtered.length * 2);
+    expect(filtered.some((sample) => sample !== 0)).toBe(true);
 
     stage.close();
     expect(() => stage.process(frame)).toThrow(/closed/i);
@@ -82,6 +75,7 @@ describe('mod-voice', () => {
     expect(buildRecorderCommand('sox').command[0]).toBe('sox');
     expect(diagnoseRecorderFailure('EACCES: microphone permission denied').cause).toBe('permission_denied');
     expect(diagnoseRecorderFailure('Device or resource busy').cause).toBe('device_busy');
+    expect(diagnoseRecorderFailure('arecord: main:850: audio open error: No such file or directory').cause).toBe('device_missing');
 
     // Feed silent PCM -> isSilent: true
     const silentSession = new PushToTalkSession({ enableNoiseSuppression: false, silenceRmsFloor: 150 });
@@ -432,7 +426,7 @@ describe('mod-voice', () => {
     try {
       // Failed start MUST NOT leak a capture slot
       failNextStart = true;
-      await expect(voiceSvc.startCapture()).rejects.toThrow(/No local microphone capture backend/i);
+      await expect(voiceSvc.startCapture()).rejects.toThrow('No program that can record was found');
       failNextStart = false;
 
       const ids: string[] = [];
@@ -543,7 +537,6 @@ describe('mod-voice', () => {
           rms: 0,
           isSilent: true,
           noiseSuppressed: false,
-          wavBase64: '',
         };
       },
     } as unknown as PushToTalkSession));
@@ -559,7 +552,7 @@ describe('mod-voice', () => {
     await expect(svc.startCapture({ backend: 'arecord' })).rejects.toThrow(/Capture cancelled/i);
   });
 
-  test('(Finding 6): VoiceService.cancelCapture/dispose call ptt.cancel() instead of finish() & PushToTalkSession.cancel() clears buffered PCM chunks', async () => {
+  test('(Finding 6): VoiceService.cancelCapture/dispose call ptt.cancel() instead of finish() & a cancelled PushToTalkSession takes no more sound', async () => {
     let cancelCalls = 0;
     let finishCalls = 0;
     const svc = new VoiceService(undefined, {}, undefined, () => ({
@@ -574,7 +567,6 @@ describe('mod-voice', () => {
           rms: 0,
           isSilent: true,
           noiseSuppressed: false,
-          wavBase64: '',
         };
       },
     } as unknown as PushToTalkSession));
@@ -590,13 +582,12 @@ describe('mod-voice', () => {
     expect(finishCalls).toBe(0);
     expect(c2.captureId).toBeTruthy();
 
-    // PushToTalkSession.cancel() clears buffered PCM chunks immediately
-    const ptt = new PushToTalkSession({ enableNoiseSuppression: false });
+    let samples = 0;
+    const ptt = new PushToTalkSession({ enableNoiseSuppression: false, onSound: (sound) => { samples += sound.length; } });
     ptt.pushRawPcm16Bytes(Buffer.alloc(3200, 0x10));
     await ptt.cancel();
-    const afterCancel = await ptt.finish();
-    expect(afterCancel.sampleCount).toBe(0);
-    expect(afterCancel.durationMs).toBe(0);
+    ptt.pushRawPcm16Bytes(Buffer.alloc(3200, 0x10));
+    expect(samples).toBe(1_600);
   });
 
   test('VoiceService pins resolved IP on local Piper/Whisper and blocks metadata/private DNS rebinding on cloud providers', async () => {
@@ -852,7 +843,16 @@ process.stdout.write(Buffer.alloc(640));
 
   test('voice.* RPCs enforce split read/write/admin RBAC risk classes and dispose() awaits async capture cancellation', async () => {
     const risks = new Map<string, string>();
-    const svc = new VoiceService(async () => new Response('', { status: 200 }), {});
+    let cancelSettled = false;
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((r) => { releaseCancel = r; });
+    const svc = new VoiceService(async () => new Response('', { status: 200 }), {}, undefined, () => ({
+      start: async () => ({ backend: 'arecord' as const, command: ['arecord'], sampleRate: 16_000 }),
+      cancel: async () => {
+        await cancelGate;
+        cancelSettled = true;
+      },
+    } as unknown as PushToTalkSession));
     const mod = createVoiceModule(svc);
     await mod.setup({
       registerRpc: (spec) => { risks.set(spec.method, spec.riskClass); },
@@ -869,6 +869,10 @@ process.stdout.write(Buffer.alloc(640));
       'voice.spoken.stripMarkdown': 'read',
       'voice.synthesize': 'write',
       'voice.transcribe': 'write',
+      'voice.recordings.list': 'read',
+      'voice.recordings.add': 'write',
+      'voice.recordings.stop': 'write',
+      'voice.recordings.discard': 'write',
       'voice.spoken.start': 'write',
       'voice.spoken.push': 'write',
       'voice.spoken.interrupt': 'write',
@@ -883,16 +887,7 @@ process.stdout.write(Buffer.alloc(640));
     }
 
     // 2. P2-2: dispose() awaits in-flight capture cancellation before resolving
-    let cancelSettled = false;
-    let releaseCancel!: () => void;
-    const cancelGate = new Promise<void>((r) => { releaseCancel = r; });
-    const fakeCapture = {
-      cancel: async () => {
-        await cancelGate;
-        cancelSettled = true;
-      },
-    };
-    (svc as unknown as { captureSessions: Map<string, unknown> }).captureSessions.set('cap_r27', fakeCapture);
+    await svc.startCapture();
 
     let disposeResolved = false;
     const disposePromise = Promise.resolve(mod.dispose?.()).then(() => {

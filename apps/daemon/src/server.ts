@@ -165,6 +165,7 @@ import { PageContexts } from './mcp-pages.ts';
 import { PhoneCommandStore } from './phone-command-store.ts';
 import { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import { ProjectPlaces } from './project-places.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
@@ -295,6 +296,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     powerManager: null,
     activeBrowserHandle: null,
     activePaymentsHandle: null,
+    recordings: null,
     optInRuntimes: createEmptyOptInRuntimes(),
     secretListeners: new Set(),
     currentJudgmentPort: undefined,
@@ -541,6 +543,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       }
     }
     policyRef = policy;
+    const isSandboxOff = (): boolean => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment();
+    const projectPlaces = new ProjectPlaces(sink, dataDir, () => !sink.isClosed() && hasOsContainment() && !isSandboxOff());
+    cleanupRefs.projectPlaces = projectPlaces;
     let judgmentRefreshChain: Promise<void> = Promise.resolve();
     const refreshJudgmentAndCalibration = (): Promise<void> => {
       const run = judgmentRefreshChain.then(async () => {
@@ -754,6 +759,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       getBoundPort,
       isDaemonStopped: () => live.daemonStopped,
       isShareLinkActive: (id) => daemonCtxRef?.shareAndRooms?.isShareLinkActive(id) ?? false,
+      shareSignIns: {
+        restore: (cookie) => daemonCtxRef?.shareAndRooms?.restoreShareSignIn(cookie) ?? null,
+        forget: (cookie) => daemonCtxRef?.shareAndRooms?.forgetShareSignIn(cookie),
+      },
       isUserPrincipalActive: (uid, ep, opts) => daemonCtxRef?.oidcAuth?.isUserPrincipalActive(uid, ep, opts) ?? true,
       getRedactionContext: () =>
         buildDefaultExportRedactionContext({
@@ -1574,7 +1583,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       getBootTiming: bootTimer.snapshot,
       rpcBudgetMonitor: createDaemonRpcBudgetMonitor({ clockNow }),
       hasOsContainment,
-      isSandboxOff: () => sink.getSetting<unknown>('safety.sandbox', true) === false && !policy.requiresOsContainment(),
+      isSandboxOff,
+      projectPlaces,
       secretValuesProvider,
       assertDriverAllowedByManagedPolicy,
       assertModuleAllowedByManagedPolicy,
@@ -1776,7 +1786,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // other programs, so the service comes up without them; whoever needs one of them waits for it.
       await pluginHost.loadPacks();
       void pluginHost.loadAll();
-      mcpManager.restoreSavedMcpServers();
+      mcpManager.restoreSavedMcpServers(started.promise);
     }
     bootTimer.endPhase('modulesMs');
 

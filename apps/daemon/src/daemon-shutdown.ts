@@ -29,6 +29,7 @@ import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import type { ProjectPlaces } from './project-places.ts';
 import type { StartNotice } from './start-notice.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 
@@ -39,6 +40,7 @@ export interface DaemonCleanupRefs {
   homeLock: HeldHomeLock | null;
   writtenFolders: WrittenFolders | null;
   sink: EventSink | null;
+  projectPlaces: ProjectPlaces | null;
   secrets: EncryptedSecretsStore | null;
   decisionLog: SqliteDecisionLog | null;
   engine: SessionEngine | null;
@@ -75,6 +77,7 @@ export function createEmptyCleanupRefs(): DaemonCleanupRefs {
     homeLock: null,
     writtenFolders: null,
     sink: null,
+    projectPlaces: null,
     secrets: null,
     decisionLog: null,
     engine: null,
@@ -332,6 +335,7 @@ export function createDaemonStopper(deps: {
       try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
       cleanupRefs.decisionLog = null;
       try { await sink.closeAsync(); } catch { /* ignore */ }
+      cleanupRefs.projectPlaces?.stop();
       try { secrets.dispose(); } catch { /* ignore */ }
       cleanupRefs.secrets = null;
       // Unlink discovery file BEFORE releasing `homeLock` so a replacement daemon cannot race and lose its new `daemon.json`
@@ -477,6 +481,7 @@ export async function cleanupFailedStartup(deps: {
   try { cleanupRefs.server?.stop(true); } catch { /* ignore */ }
   try { cleanupRefs.decisionLog?.[Symbol.dispose](); } catch { /* ignore */ }
   try { cleanupRefs.sink?.close(); } catch { /* ignore */ }
+  cleanupRefs.projectPlaces?.stop();
   try { cleanupRefs.secrets?.dispose(); } catch { /* ignore */ }
   cleanupRefs.secrets = null;
   try { cleanupRefs.writtenFolders?.close(); } catch { /* ignore */ }

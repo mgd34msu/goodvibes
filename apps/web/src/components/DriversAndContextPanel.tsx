@@ -1,6 +1,7 @@
-import { Suspense, lazy, useState } from 'react';
+import { Suspense, useState } from 'react';
 import { Sliders } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { lazy } from '../lib/lazy-part.ts';
 import { errMsg, previewJson } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useHostEpoch } from '../lib/use-host-epoch.ts';

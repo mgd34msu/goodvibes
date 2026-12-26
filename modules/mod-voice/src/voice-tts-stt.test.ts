@@ -76,6 +76,13 @@ describe('mod-voice', () => {
     expect(diagnoseRecorderFailure('EACCES: microphone permission denied').cause).toBe('permission_denied');
     expect(diagnoseRecorderFailure('Device or resource busy').cause).toBe('device_busy');
     expect(diagnoseRecorderFailure('arecord: main:850: audio open error: No such file or directory').cause).toBe('device_missing');
+    const removed = new PushToTalkSession({
+      enableNoiseSuppression: false,
+      discoverBackends: () => [{ backend: 'arecord', path: '/usr/bin/arecord' }],
+      spawnProcess: (_cmd, opts) => spawnContainedProcess(['a-recorder-that-is-not-installed'], opts),
+    });
+    // The system calls the missing program a missing file, as arecord does with a missing microphone
+    await expect(removed.start({ backend: 'sox' })).rejects.toThrow('sox could not be started, because it is not on this computer. These are: arecord.');
 
     // Feed silent PCM -> isSilent: true
     const silentSession = new PushToTalkSession({ enableNoiseSuppression: false, silenceRmsFloor: 150 });

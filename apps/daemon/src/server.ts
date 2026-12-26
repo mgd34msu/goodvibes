@@ -51,6 +51,7 @@ import {
   hasOsContainmentBackend,
   markWhatIsStarted,
   removeUnfinishedFiles,
+  sessionFolder,
   setTrustedFolderCheck,
   shortenCrashFile,
   StandInFolders,
@@ -618,7 +619,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       });
     });
 
-    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId));
+    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId), (sessionId) => sessionFolder(sessionId, dataDir));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
     const registry = new ModuleRegistry(sink, {

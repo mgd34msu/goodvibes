@@ -1578,8 +1578,8 @@ export function installSshToolOverrides(
   const readThere = createRemoteReader((params, signal) => sshClient.invokeTool('read', params, signal), sshClient.target.destination);
   wrapFileTool('read', async (input, judged, ctx) => {
     const path = pathOf(input);
-    // What is attached to the conversation is on this computer.
-    if (readHere && path.startsWith(ATTACHMENT_PATH)) return readHere.execute(input, ctx);
+    // What is attached to the conversation is on this computer, and so are the long answers that GoodVibes has kept.
+    if (readHere && (path.startsWith(ATTACHMENT_PATH) || path.startsWith('$TMPDIR/'))) return readHere.execute(input, ctx);
     const numberIn = (...names: readonly string[]): number | undefined => {
       const value = names.map((name) => input[name]).find((one): one is number => typeof one === 'number' && one >= 1);
       return value === undefined ? undefined : Math.floor(value);

@@ -1,0 +1,127 @@
+/** A command, a request or a question of a hook, for as long as it takes. */
+export interface HookRun {
+  readonly name: string;
+  readonly stage: string;
+  /** The tool, or what else the hook was called for. */
+  readonly target: string;
+  readonly sessionId?: string | undefined;
+  /** Nothing waits for its end. */
+  readonly isBackground?: boolean | undefined;
+  /** Ends it. What waits for its answer gets the one of a hook that failed. */
+  readonly stop: () => void;
+}
+
+/** Told when a hook begins. What it gives back is called when the hook has ended, by itself or because it was stopped. */
+export type HookRunWatcher = (run: HookRun) => (wasStopped?: boolean) => void;
+
+/** A hook that runs right now, as the screens show it. */
+export interface RunningHook extends Omit<HookRun, 'stop'> {
+  readonly id: string;
+  readonly startedAt: number;
+}
+
+/** The event that brings the hooks that run when they have changed. */
+export const HOOKS_RUNNING = 'hooks.running';
+
+/** A longer input is not in a variable, which the system would refuse with some more. It is always whole on stdin. */
+export const MAX_HOOK_VARIABLE_BYTES = 32 * 1024;
+/** What a hook may answer. One without an end is not kept in memory. */
+export const MAX_HOOK_ANSWER_BYTES = 16 * 1024 * 1024;
+export const HOOK_ANSWER_TOO_LONG = `The hook wrote more than ${MAX_HOOK_ANSWER_BYTES / 1024 / 1024} MB`;
+const MAX_HOOK_CONTEXT_CHARS = 64 * 1024;
+
+/** What a hook tells the model, or its beginning with how much more there was. */
+export function hookContext(text: string): string {
+  const left = text.length - MAX_HOOK_CONTEXT_CHARS;
+  return left > 0 ? `${text.slice(0, MAX_HOOK_CONTEXT_CHARS)}\n[The hook wrote ${left} characters more. They are left out here.]` : text;
+}
+
+/** An error of a hook that was stopped by hand. */
+export class HookStoppedError extends Error {
+  constructor() {
+    super('The hook was stopped');
+  }
+}
+
+/** When a hook that runs too long is ended, as a person reads it. */
+export function hookEndText(timeout: number | undefined): string {
+  return timeout === undefined ? 'runs to its end' : `is ended after ${timeout} s`;
+}
+
+/** A hook as `hooks.list` gives it. */
+export interface ListedHook {
+  readonly id: string;
+  readonly name: string;
+  readonly stage: string;
+  readonly toolPattern: string;
+  readonly action: string;
+  readonly message: string;
+  readonly runner?: string | undefined;
+  readonly command?: string | undefined;
+  /** Without the parts that may be secret. */
+  readonly url?: string | undefined;
+  readonly timeout?: number | undefined;
+}
+
+/** False for one that only compares names, which ends at once. */
+export function takesTime({ runner = 'pattern' }: Pick<ListedHook, 'runner'>): boolean {
+  return runner !== 'pattern';
+}
+
+export const HOOK_TIMEOUT_HELP = 'Seconds after which it is ended, such as 30. Empty: it runs to its end.';
+
+/** The seconds a person has typed for the end of a hook; `null` when it is to run to its end, `undefined` when it is no such number. */
+export function hookTimeoutOf(typed: string): number | null | undefined {
+  const text = typed.trim();
+  if (text === '') return null;
+  const seconds = Number(text.replace(',', '.'));
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+}
+
+/** A new hook as it is filled in, in both apps. */
+export interface HookDraft {
+  readonly name: string;
+  readonly stage: string;
+  readonly toolPattern: string;
+  readonly action: string;
+  readonly runner: keyof typeof HOOK_RUNNERS;
+  readonly command: string;
+  readonly url: string;
+  readonly message: string;
+  readonly timeout: string;
+}
+
+export const HOOK_STAGES = ['pre-tool', 'post-tool', 'pre-turn', 'post-turn'] as const;
+export const HOOK_ACTIONS = ['warn', 'deny', 'allow', 'ask'] as const;
+export const HOOK_RUNNERS = { pattern: 'Rule (pattern)', command: 'Command', http: 'HTTP' } as const;
+
+export const EMPTY_HOOK: HookDraft = {
+  name: '', stage: 'pre-tool', toolPattern: '*', action: 'warn', runner: 'pattern', command: '', url: '', message: '', timeout: '',
+};
+
+/** What `hooks.register` is called with, or what is still missing or wrong. */
+export function newHookOf(draft: HookDraft): { readonly problem: string; readonly input?: undefined } | { readonly input: Record<string, unknown>; readonly problem?: undefined } {
+  const { runner, stage, action } = draft;
+  const [name, toolPattern, message, command, url] = [draft.name, draft.toolPattern, draft.message, draft.command, draft.url].map((text) => text.trim());
+  const timeout = takesTime(draft) ? hookTimeoutOf(draft.timeout) : null;
+  if (!name) return { problem: 'It needs a name.' };
+  if (!toolPattern) return { problem: 'Write for which tools it is, such as * or exec.' };
+  if (runner === 'command' && !command) return { problem: 'Write the command it runs.' };
+  if (runner === 'http' && !url) return { problem: 'Write the address it calls.' };
+  if (!message) return { problem: 'It needs a message.' };
+  if (timeout === undefined) return { problem: HOOK_TIMEOUT_HELP };
+  return {
+    input: {
+      name, stage, toolPattern, action, message, runner,
+      ...(runner === 'command' ? { command } : {}),
+      ...(runner === 'http' ? { url } : {}),
+      ...(timeout === null ? {} : { timeout }),
+    },
+  };
+}
+
+/** A hook that runs and for how long already, as a person reads it. */
+export function runningHookText({ stage, target, isBackground, startedAt }: RunningHook, now: number): string {
+  const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+  return `${stage} · ${target} · for ${seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min`}${isBackground ? ' · in the background' : ''}`;
+}

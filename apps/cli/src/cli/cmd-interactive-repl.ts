@@ -16,7 +16,6 @@ import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
   DRIVER_IDS,
-  mcpServerNeedLabel,
   MISSING_OWN_TURN_NOTE,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
@@ -25,7 +24,6 @@ import {
   type AutonomyLevel,
   type DriverId,
   type FleetNodeRecord,
-  type McpServerSignIn,
   type OneUseSecretPromptRecord,
   type PermissionMode,
   type ProgramModels,
@@ -47,6 +45,7 @@ import {
   type WorkspaceModalKind,
   type WorkspaceModalOptions,
 } from '../commands.ts';
+import { mcpServerListText, type ListedMcpServer } from '../mcp-server-lines.ts';
 import {
   formatPluginNotifyLine,
   formatPluginPromptLines,
@@ -105,6 +104,7 @@ import {
   type TuiThemePalette,
 } from '../tui/themes.ts';
 import { expandAtFileMentions, saveCliHistory } from '../tui-helpers.ts';
+import { failureText, noteWaiting, stopWaiting } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 import { isLineEditor, LinesTogether, PastesInLine } from './pasted-lines.ts';
 
@@ -391,6 +391,10 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       },
     };
   };
+  const stopNotingWaiting = noteWaiting(activeClient, (text) => {
+    writeInlineErr(`\n${text}`);
+    repaintPromptFn?.();
+  });
   const unsubInlineEvents = activeClient.subscribeEvents((rawEnv) => {
     const env = inlineDeltaDedup.process(rawEnv);
     if (!env) return;
@@ -447,6 +451,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const { userMessageId } = env.event;
       const asked = activeClient.getState().messagesBySession[state.activeSessionId]?.findLast((m) => m.id === userMessageId);
       if (asked?.ownTurn) writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(shownMessage(asked)))}\n`);
+    } else if (env.event.type === 'session.updated' && env.event.branchSwitched) {
+      writeInline(`\n${ansiWrap(theme.muted, 'Switched to another branch of this session.')}\n`);
+      repaintPromptFn?.();
     } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
       writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);
     } else if (env.event.type === 'turn.thinking_delta') {
@@ -923,17 +930,12 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline('Local MCP servers are disabled while --ssh remote-only isolation is active.\n');
           return;
         }
-        const mcpRes = await activeClient.call<{
-          servers?: Array<McpServerSignIn & { id: string; transport?: string; status?: string; lastError?: string; toolCount?: number }>;
-        }>('mcp.servers.list', {}).catch(() => ({ servers: [] }));
-        const list = mcpRes.servers ?? [];
-        writeInline(list.length === 0
-          ? 'MCP Workspace: no servers configured.\n'
-          : `MCP Workspace (${list.length}):\n${list.map((s) => {
-              const status = mcpServerNeedLabel(s) ?? s.status ?? 'connected';
-              const errSuffix = status !== 'connected' && s.lastError ? ` — ${sanitizeDisplayText(s.lastError)}` : '';
-              return `  - ${sanitizeDisplayText(s.id)} (${sanitizeDisplayText(s.transport ?? 'stdio')}) [${sanitizeDisplayText(status)}] · ${s.toolCount ?? 0} tools${errSuffix}`;
-            }).join('\n')}\n`);
+        try {
+          const { servers } = await activeClient.call<{ servers: readonly ListedMcpServer[] }>('mcp.servers.list', {});
+          writeInline(mcpServerListText(servers));
+        } catch (err) {
+          writeInline(`The MCP servers could not be read: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`);
+        }
       } else if (kind === 'model') {
         await runWithModalPaused(async () => {
           const program = programOf(activeSession());
@@ -986,7 +988,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       } else if (kind === 'theme') {
         const lines = getAllTuiThemes(dataDir).map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
-      } else if (kind === 'sessions') {
+      } else if (kind === 'sessions' && !opts?.initialQuery) {
         const { sessions, pendingSecretPrompts } = activeClient.getState();
         writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
       } else if (kind === 'modules') {
@@ -1005,9 +1007,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         const cmdName =
           kind === 'checkpoints'
             ? 'checkpoint'
-            : kind === 'permissions' && opts?.initialTab === 'exposure'
-              ? 'exposure'
-              : kind;
+            : kind === 'sessions'
+              ? 'search'
+              : kind === 'permissions' && opts?.initialTab === 'exposure'
+                ? 'exposure'
+                : kind;
         const cmd = slashMap.get(cmdName);
         if (cmd) {
           const fallbackArgs =
@@ -1743,7 +1747,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           ? '\n[Interrupted active turn]\n'
           : '\n[Stopping. Press Ctrl+C again to end the program at once.]\n');
         safePrompt();
-      } else {
+      } else if (!stopWaiting(activeClient)) {
         rl.close();
       }
     };
@@ -1818,7 +1822,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       try {
         await runLine(line);
       } catch (err) {
-        writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+        writeInlineErr(`${failureText(err)}\n`);
       }
       safePrompt();
     };
@@ -1828,6 +1832,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if (loopResolved) return;
       loopResolved = true;
       unsubInlineEvents();
+      stopNotingWaiting();
       while (pendingPluginPrompts.length > 0) {
         const unanswered = pendingPluginPrompts.shift()!;
         void activeClient.call('plugins.respondPrompt', { promptId: unanswered.promptId, cancelled: true }).catch(() => {});

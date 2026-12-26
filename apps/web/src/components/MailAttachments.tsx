@@ -63,11 +63,10 @@ const isPicture = (file: MailAttachment): boolean =>
 const isForService = (file: MailAttachment): boolean =>
   /^image\/(?:hei[cf]|(?:x-)?tiff?)\b/i.test(file.contentType) || (isWithoutKind(file) && /\.(?:hei[cf]|tiff?)$/i.test(file.filename));
 
-/** A large file from a slow mail account takes as long as it takes. */
 const fromService = (file: MailAttachment): ServicePicture => ({
   name: file.filename,
   file,
-  read: (client, page) => client.call('email.attachments.picture', { attachmentId: file.id, page }, { timeoutMs: 0 }),
+  read: (client, page) => client.call('email.attachments.picture', { attachmentId: file.id, page }),
 });
 
 function Picture({ client, file, bytes }: { readonly client: GoodVibesClient; readonly file: MailAttachment; readonly bytes: FileBytes }) {

@@ -4,14 +4,16 @@
 const PAGE_ROWS = 100;
 const MAX_ROWS_PER_CALL = 1_000;
 /** So many rows below the selected one are read ahead. */
-const READ_AHEAD = 30;
+export const READ_AHEAD = 30;
 
 /** What a screen draws of the list. */
-export interface RowsView<T> {
+export interface RowsView<T, A = undefined> {
   /** Missing until they are read. */
   readonly rows: readonly T[] | undefined;
   /** How many there are in all, of which `rows` may be only the first. */
   readonly total: number;
+  /** What else the service says about the list. */
+  readonly about?: A | undefined;
   /** The search that `rows` and `total` belong to. */
   readonly shownQuery: string;
   /** Why the list could not be read. */
@@ -20,14 +22,24 @@ export interface RowsView<T> {
 }
 
 /** The rows there is room for, with the selected one in the middle of them where that is possible. */
-export function rowsInView<T>({ rows = [], selectedIndex }: RowsView<T>, room: number): { readonly from: number; readonly rows: readonly T[] } {
+export function rowsInView<T>(
+  { rows = [], selectedIndex }: Pick<RowsView<T>, 'rows' | 'selectedIndex'>, room: number,
+): { readonly from: number; readonly rows: readonly T[] } {
   const from = Math.max(0, Math.min(rows.length - room, selectedIndex - Math.floor(room / 2)));
   return { from, rows: rows.slice(from, from + room) };
 }
 
-export class PagedRows<T extends { readonly id: string }> implements RowsView<T> {
+/** Some of the rows of a list, and how many there are in all. */
+interface ReadRows<T, A> {
+  readonly items: readonly T[];
+  readonly total: number;
+  readonly about?: A | undefined;
+}
+
+export class PagedRows<T extends { readonly id: string }, A = undefined> implements RowsView<T, A> {
   rows: readonly T[] | undefined;
   total = 0;
+  about: A | undefined;
   shownQuery = '';
   problem: string | undefined;
   selectedIndex = 0;
@@ -37,10 +49,11 @@ export class PagedRows<T extends { readonly id: string }> implements RowsView<T>
   /** Something was asked for that the call on its way does not bring. */
   private isAskedAgain = false;
   private isReadingMore = false;
+  /** The rows from here on are to be read again. */
+  private staleFrom: number | undefined;
 
   constructor(
-    private readonly readPage: (page: { readonly query: string; readonly limit: number; readonly offset: number }) =>
-      Promise<{ readonly items: readonly T[]; readonly total: number }>,
+    private readonly readPage: (page: { readonly query: string; readonly limit: number; readonly offset: number }) => Promise<ReadRows<T, A>>,
     /** Draws the list again. False when nobody looks at it any more. */
     private readonly onChange: () => boolean,
     private query = '',
@@ -60,6 +73,13 @@ export class PagedRows<T extends { readonly id: string }> implements RowsView<T>
     return this.reading;
   }
 
+  /** Reads the list again from this row on, and some rows more, after something came in there. */
+  reloadFrom(row: number): Promise<void> {
+    if (this.reading) return this.reload();
+    this.staleFrom = Math.min(row, this.staleFrom ?? row);
+    return this.readMore();
+  }
+
   search(query: string): void {
     this.query = query.trim();
     void this.reload();
@@ -71,37 +91,44 @@ export class PagedRows<T extends { readonly id: string }> implements RowsView<T>
     void this.readMore();
   }
 
-  /** The first rows of the list, in as many calls as that takes. */
-  private async readRows(query: string, count: number): Promise<{ readonly items: readonly T[]; readonly total: number }> {
-    let read = 0;
+  /** So many rows of the list from `offset` on, in as many calls as that takes. */
+  private async readRows(query: string, count: number, offset = 0): Promise<ReadRows<T, A>> {
+    let read = offset;
     let total = 0;
+    let about: A | undefined;
     const rows = new Map<string, T>();
     do {
-      const page = await this.readPage({ query, limit: Math.min(MAX_ROWS_PER_CALL, count - read), offset: read });
+      const page = await this.readPage({ query, limit: Math.min(MAX_ROWS_PER_CALL, offset + count - read), offset: read });
       for (const row of page.items) rows.set(row.id, row);
       read += page.items.length;
       total = page.items.length > 0 ? page.total : read;
-    } while (read < Math.min(count, total));
-    return { items: [...rows.values()], total };
+      about = page.about;
+    } while (read < Math.min(offset + count, total));
+    return { items: [...rows.values()], total, about };
+  }
+
+  private show(rows: readonly T[], total: number, about: A | undefined, selectedIndex: number, goal: number): void {
+    this.rows = rows;
+    this.total = total;
+    this.about = about;
+    this.goal = Math.max(0, Math.min(total - 1, goal));
+    this.selectedIndex = Math.max(0, Math.min(rows.length - 1, selectedIndex));
+    this.problem = undefined;
   }
 
   private async readFromStart(): Promise<void> {
     do {
       this.isAskedAgain = false;
+      this.staleFrom = undefined;
       const { query } = this;
       const isSameSearch = query === this.shownQuery;
       try {
-        const { items, total } = await this.readRows(query, Math.max(PAGE_ROWS, isSameSearch ? this.rows?.length ?? 0 : 0));
-        const { selected } = this;
-        const at = isSameSearch && selected ? items.findIndex(({ id }) => id === selected.id) : 0;
+        const { items, total, about } = await this.readRows(query, Math.max(PAGE_ROWS, isSameSearch ? this.rows?.length ?? 0 : 0));
+        const at = isSameSearch ? this.placeOfSelected(items) : 0;
         // The way to a row that is not read yet goes on
         const ahead = isSameSearch ? this.goal - this.selectedIndex : 0;
-        this.selectedIndex = at >= 0 ? at : Math.max(0, Math.min(items.length - 1, this.selectedIndex));
-        this.goal = Math.max(0, Math.min(total - 1, this.selectedIndex + ahead));
-        this.rows = items;
-        this.total = total;
+        this.show(items, total, about, at, at + ahead);
         this.shownQuery = query;
-        this.problem = undefined;
       } catch (err) {
         this.problem = err instanceof Error ? err.message : String(err);
       }
@@ -109,26 +136,33 @@ export class PagedRows<T extends { readonly id: string }> implements RowsView<T>
     } while (this.isAskedAgain);
   }
 
+  /** Where the selected row stands among these rows, or its old place when it is gone. */
+  private placeOfSelected(rows: readonly T[]): number {
+    const { selected } = this;
+    const at = selected ? rows.findIndex(({ id }) => id === selected.id) : 0;
+    return at >= 0 ? at : Math.min(rows.length - 1, this.selectedIndex);
+  }
+
   private async readMore(): Promise<void> {
-    const { rows, shownQuery } = this;
-    const missing = this.goal + 1 + READ_AHEAD - (rows?.length ?? 0);
-    if (!rows || missing <= 0 || rows.length >= this.total || this.reading || this.isReadingMore) return;
+    const { rows, shownQuery, staleFrom } = this;
+    if (!rows || this.reading || this.isReadingMore) return;
+    const wanted = this.goal + 1 + READ_AHEAD;
+    if (staleFrom === undefined && (rows.length >= Math.min(wanted, this.total))) return;
+    const before = rows.slice(0, staleFrom);
+    this.staleFrom = undefined;
     this.isReadingMore = true;
     let isWatched = false;
     try {
-      const { items, total } = await this.readPage({
-        query: shownQuery,
-        limit: Math.max(PAGE_ROWS, Math.min(MAX_ROWS_PER_CALL, missing)),
-        offset: rows.length,
-      });
+      const count = Math.max(PAGE_ROWS, wanted - before.length, rows.length - before.length);
+      const { items, total, about } = await this.readRows(shownQuery, count, before.length);
       // The list may have been read again meanwhile
       if (this.rows === rows) {
-        const known = new Set(rows.map(({ id }) => id));
-        const more = items.filter(({ id }) => !known.has(id));
-        this.rows = [...rows, ...more];
-        this.total = more.length > 0 ? total : this.rows.length;
-        this.selectedIndex = Math.min(this.goal, this.rows.length - 1);
-        this.problem = undefined;
+        const known = new Set(before.map(({ id }) => id));
+        const now = [...before, ...items.filter(({ id }) => !known.has(id))];
+        const isLonger = now.length > before.length;
+        const ahead = this.goal - this.selectedIndex;
+        const at = this.placeOfSelected(now);
+        this.show(now, isLonger ? total : now.length, about, at + ahead, at + ahead);
       }
       isWatched = this.onChange();
     } catch (err) {

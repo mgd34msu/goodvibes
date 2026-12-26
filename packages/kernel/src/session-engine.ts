@@ -53,6 +53,7 @@ import {
   type TurnInputParty,
 } from '@goodvibes/policy';
 import { readTurnContinuation, type EventSink, type OutboxReplayClass, type OutboxRow, type TurnContinuation } from './event-sink.ts';
+import { branchLeftOf } from './lost-parents.ts';
 import { copyModelConversation } from './model-conversation.ts';
 import { readOwnTurn, storedOwnTurn, type OwnTurnOwner, type OwnTurnRequest } from './own-turns.ts';
 import { GO_ON_AFTER_PAUSE, PausedTurns } from './paused-turns.ts';
@@ -166,6 +167,8 @@ export interface SessionLifecycleHooks {
     readonly callDetail?: string;
     readonly rawCommand?: string;
     readonly toolCwd?: string;
+    /** What the tool was called with, as far as it is known. */
+    readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
     readonly startedAt?: number;
   }) => Promise<PostHookOutcome | void> | PostHookOutcome | void) | undefined;
 }
@@ -297,6 +300,7 @@ export class SessionEngine {
       readonly callDetail?: string | undefined;
       readonly rawCommand?: string | undefined;
       readonly toolCwd?: string | undefined;
+      readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
       readonly startedAt: number;
       /** The call as last shown, and the full paths it deletes. */
       readonly shown?: ToolActivitySummary | undefined;
@@ -748,11 +752,15 @@ export class SessionEngine {
     const acpAgentId = input.acpAgentId ?? (driverId === 'acp' ? acpSelection(input.model).acpAgentId : undefined);
     const resolvedModel = input.model?.trim() || this.rememberedModel(driverId, acpAgentId);
     const options = input.options ?? this.newSessionOptions?.({ driverId, model: resolvedModel, acpAgentId }) ?? [];
+    const title = input.title?.trim() || UNNAMED_SESSION;
+    // An app that has been open for long may name a conversation that was deleted.
+    const parentSessionId = !input.parentSessionId || this.sink.getSession(input.parentSessionId) ? input.parentSessionId
+      : input.agent ? undefined : branchLeftOf(this.sink.db, input.parentSessionId, input.projectId, title);
     const session: SessionRecord = {
       id: randomUUID(),
       projectId: input.projectId,
-      ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
-      title: input.title?.trim() || UNNAMED_SESSION,
+      ...(parentSessionId ? { parentSessionId } : {}),
+      title,
       driverId,
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(options.length > 0 ? { options: [...options] } : {}),
@@ -1254,6 +1262,7 @@ export class SessionEngine {
       callDetail: tool.detail ?? prev?.callDetail,
       ...(prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
       ...(prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
+      rawInput: prev?.rawInput,
       startedAt: tool.startedAt ?? prev?.startedAt ?? Date.now(),
       shown: tool,
       ...(prev?.deletes !== undefined ? { deletes: prev.deletes } : {}),
@@ -1337,6 +1346,7 @@ export class SessionEngine {
         ...(meta?.callDetail !== undefined ? { callDetail: meta.callDetail } : {}),
         ...(meta?.rawCommand !== undefined ? { rawCommand: meta.rawCommand } : {}),
         ...(meta?.toolCwd !== undefined ? { toolCwd: meta.toolCwd } : {}),
+        rawInput: meta.rawInput,
         ...(meta?.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
       });
       return outcome && typeof outcome === 'object' && typeof outcome.additionalContext === 'string' && outcome.additionalContext.trim()
@@ -1716,6 +1726,7 @@ export class SessionEngine {
         ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
         ...(rawCmd !== undefined ? { rawCommand: rawCmd } : prev?.rawCommand !== undefined ? { rawCommand: prev.rawCommand } : {}),
         ...(rawCwd !== undefined ? { toolCwd: rawCwd } : prev?.toolCwd !== undefined ? { toolCwd: prev.toolCwd } : {}),
+        rawInput: effectiveRawInput ?? prev?.rawInput,
         startedAt: prev?.startedAt ?? Date.now(),
         ...(prev?.shown !== undefined ? { shown: prev.shown } : {}),
       });
@@ -2018,6 +2029,7 @@ export class SessionEngine {
       ...(prev?.callDetail !== undefined ? { callDetail: prev.callDetail } : {}),
       ...(rawCommand !== undefined ? { rawCommand } : {}),
       ...(toolCwd !== undefined ? { toolCwd } : {}),
+      rawInput: prev?.rawInput,
       startedAt: prev?.startedAt ?? Date.now(),
     });
     if (this.activeToolMeta.size > 1_000) {
@@ -2282,20 +2294,22 @@ export class SessionEngine {
         deliveryState: m.deliveryState === 'streaming' ? 'cancelled' : m.deliveryState,
       });
     }
-    const forkedResult: SessionRecord = src.activeLeafId && copied.length > 0
-      ? { ...forked, activeLeafId: copied[copied.length - 1]!.id }
-      : forked;
+    const attached = this.sink.listSessionWorkspaces(sourceSessionId).filter((root) => root.role === 'attached');
+    for (const root of attached) this.sink.attachSessionWorkspace(forked.id, root);
+    const activeLeafId = src.activeLeafId && copied.at(-1)?.id;
+    const forkedResult: SessionRecord = {
+      ...forked,
+      ...(attached.length > 0 ? { workspaceRoots: this.sink.listSessionWorkspaces(forked.id) } : {}),
+      ...(activeLeafId ? { activeLeafId } : {}),
+    };
+    const forkEvents: Array<Parameters<EventSink['commit']>[0][number]> =
+      copied.map((message) => ({ event: { type: 'message.upserted', message }, sessionId: forked.id }));
+    if (activeLeafId || attached.length > 0) forkEvents.push({ event: { type: 'session.updated', session: forkedResult }, sessionId: forked.id });
+    if (forkEvents.length > 0) this.sink.commit(forkEvents);
     if (copied.length > 0) {
-      const forkEvents: Array<{ readonly event: Parameters<EventSink['commit']>[0][number]['event']; readonly sessionId: string }> =
-        copied.map((message) => ({ event: { type: 'message.upserted' as const, message }, sessionId: forked.id }));
-      if (forkedResult.activeLeafId) forkEvents.push({ event: { type: 'session.updated', session: forkedResult }, sessionId: forked.id });
-      this.sink.commit(forkEvents);
       this.sink.copyToolOutputs(sourceSessionId, forked.id);
       copyModelConversation(this.sink.db, sourceSessionId, forked.id, idMap);
       this.sink.copyNotes(sourceSessionId, forked.id, idMap);
-    }
-    for (const root of this.sink.listSessionWorkspaces(sourceSessionId)) {
-      if (root.role === 'attached') this.sink.attachSessionWorkspace(forked.id, root);
     }
     // Propagate untrusted-content exposure, retained taint ledger, AND security sessionOverrides (including monotonic turnInputParty pin & permissionMode)
     const srcOverrides = this.getSessionOverrides(sourceSessionId);

@@ -17,7 +17,7 @@ type Client = GoodVibesClient | null | undefined;
 
 /** A large file from a slow mail account, or with many pages on a slow computer, takes as long as it takes. */
 const askAbout = (client: Client, method: string, which: Readonly<Record<string, string>>): AskAboutPdf | undefined =>
-  client ? (question) => client.call(method, { ...which, ...question }, { timeoutMs: 0 }) : undefined;
+  client ? (question) => client.call(method, { ...which, ...question }) : undefined;
 
 export const pdfOfMessage = (client: Client, sessionId: string, messageId: string, file: AttachmentRecord): ShownPdf => ({
   id: `${messageId} ${file.id}`,

@@ -17,6 +17,7 @@ import {
 } from '../cli-daemon-bootstrap.ts';
 import { createSwitchableGoodVibesClient } from '../cli-hosts.ts';
 import { stripAllAnsi } from '../tui/ansi-sanitize.ts';
+import { noteWaitingCommand } from '../waiting-note.ts';
 import type { CliRunOptions } from './cmd-mcp.ts';
 
 export interface TransientSessionOverridesRestore {
@@ -169,6 +170,7 @@ export async function connectCliDaemonSession(input: {
   readonly options: CliRunOptions;
   readonly dataDir: string;
   readonly lifecycle: DaemonSessionLifecycleState;
+  readonly errOut: (text: string) => void;
 }): Promise<{
   readonly wsUrl: string;
   readonly token: string | undefined;
@@ -226,6 +228,7 @@ export async function connectCliDaemonSession(input: {
   const switchableClient = createSwitchableGoodVibesClient(rawClient);
   const activeClient = switchableClient.client;
   lifecycle.client = activeClient;
+  if (!isLongLivedClient) noteWaitingCommand(activeClient, input.errOut);
   await activeClient.connect();
   const snapshot = await activeClient.call<ShellSnapshot>('shell.snapshot', {});
 

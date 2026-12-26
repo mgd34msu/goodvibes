@@ -133,7 +133,7 @@ describe('Client-runtime session tree, durable turns, and secret prompt state re
     };
     state = applyEnvelope(state, resumedEnv);
     expect(state.cursor).toBe(4);
-    expect(state.sessions[0]?.status).toBe('running');
+    expect(state.sessions[0]?.status).toBe('idle');
     expect(state.suspendedBySession).toBeUndefined();
   });
 

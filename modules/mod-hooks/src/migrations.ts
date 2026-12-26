@@ -45,4 +45,13 @@ export const MOD_HOOKS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       if (!cols.has('allow_internal')) db.exec('ALTER TABLE mod_hooks ADD COLUMN allow_internal INTEGER NOT NULL DEFAULT 0');
     },
   },
+  {
+    version: 2,
+    name: 'mod_hooks_v2_timeout',
+    checksumSource: '-- additive-v2:timeout_seconds',
+    up(db: Database): void {
+      const cols = new Set(db.query<{ name: string }, []>('PRAGMA table_info(mod_hooks)').all().map((c) => c.name));
+      if (!cols.has('timeout_seconds')) db.exec('ALTER TABLE mod_hooks ADD COLUMN timeout_seconds REAL');
+    },
+  },
 ];

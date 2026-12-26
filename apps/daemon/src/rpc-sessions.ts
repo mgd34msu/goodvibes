@@ -74,6 +74,7 @@ import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
   deleteSessionCeiling,
+  getPrincipalAllowedSessionIds,
   isAdminPrincipal,
   isPeerPrincipal,
   isPrincipalAllowedProject,
@@ -97,6 +98,7 @@ import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.
 import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
+import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
 import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
@@ -265,18 +267,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.branchName !== undefined ? { branchName: p.branchName } : {}),
         ...(p.acpAgentId !== undefined ? { acpAgentId: p.acpAgentId } : {}),
       });
-      if (p.parentSessionId !== undefined) {
-        exposure.inherit(p.parentSessionId, created.id);
-        policy.taintLedger.inherit(p.parentSessionId, created.id);
-        if (isTriggerOrigin(p.parentSessionId)) {
-          markTriggerOrigin(created.id, p.parentSessionId);
+      // Another branch stands in for a parent that was deleted.
+      const parentSessionId = created.parentSessionId ?? p.parentSessionId;
+      if (parentSessionId !== undefined) {
+        exposure.inherit(parentSessionId, created.id);
+        policy.taintLedger.inherit(parentSessionId, created.id);
+        if (isTriggerOrigin(parentSessionId)) {
+          markTriggerOrigin(created.id, parentSessionId);
         }
       }
       const isOutside = created.driverId !== 'native';
       if (isOutside && p.reasoningEffort !== undefined) {
         engine.updateSession(created.id, { options: withValue(created.options, THINKING_OPTION, p.reasoningEffort) });
       }
-      daemon.narrowSessionCeiling(created.id, p.parentSessionId, {
+      daemon.narrowSessionCeiling(created.id, parentSessionId, {
         ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
         ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
         ...(p.reasoningEffort !== undefined && !isOutside ? { reasoningEffort: p.reasoningEffort } : {}),
@@ -557,9 +561,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     method: 'session.search',
     riskClass: 'read',
     description: 'Search sessions and message transcripts across the workspace',
-    inputSchema: z.object({ query: z.string(), limit: z.number().int().min(1).max(200).optional() }),
-    handler: async (p) => {
+    inputSchema: z.object({
+      query: z.string(),
+      limit: z.number().int().min(1).max(200).optional(),
+      offset: z.number().int().min(0).optional(),
+      /** One entry for each chat with the number of its messages that match. Apps up to 4.4.0 ask for messages. */
+      byChat: z.literal(true).optional(),
+    }),
+    handler: async (p, call) => {
       const caller = requestPrincipalStorage.getStore();
+      if (p.byChat) {
+        const search = { query: p.query, limit: p.limit ?? 50, offset: p.offset ?? 0, sessionIds: getPrincipalAllowedSessionIds(caller, sink) };
+        if (!isRestrictedDevicePrincipal(caller)) return sink.searchChats(search, call?.signal);
+        const exportCtx = buildExportRedactionContext();
+        return findCleanedChats(sink, search, (text) => cleanRpcOutputForPrincipal(text, caller, exportCtx), call?.signal);
+      }
       const rawResults = await sink.searchSessionsAndMessagesAsync(p.query, p.limit ?? 50);
       const exportCtx = buildExportRedactionContext();
       const filteredSessions = rawResults.sessions
@@ -1196,6 +1212,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           cwd: resolveSessionCwd(p.sessionId),
           prompt: p.content,
         });
+        assertNotStopped();
         if (!preSteerHook.allowed) {
           throw new Error(preSteerHook.reason ?? 'Steer blocked by pre-turn hook');
         }
@@ -1602,7 +1619,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       maxChars: z.number().int().min(200).max(500_000).optional(),
       focus: z.string().max(4000).optional(),
     }),
-    handler: async (p) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
+    handler: async (p, call) => withKeyedLock(sessionMutationLocks, p.sessionId, async () => {
       assertSessionScope(p.sessionId);
       const sess = sink.getSession(p.sessionId);
       if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
@@ -1647,7 +1664,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         strategy: 'manual',
         trigger: 'manual',
         messageCount: stored.length,
-      });
+      }, daemon.daemonShutdownAbort.signal);
       if (!pluginPreCompact.allowed) {
         throw new Error(
           `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
@@ -1697,6 +1714,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             strategy: 'autocompact',
             preferDistiller: true,
             judgmentPort: live.currentJudgmentPort,
+            ...(call ? { signal: call.signal } : {}),
             ...(focusNote ? { reinjectedInstructions: focusNote } : {}),
             ...(canRunLiveDistiller && effectiveModel
               ? {
@@ -1787,6 +1805,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         if (live.daemonStopped || sink.isClosed()) {
           throw new Error('Daemon is shutting down');
         }
+        call?.signal.throwIfAborted();
         // Re-check session existence, idle state, and transcript version before committing to SQLite
         // so async compaction never resurrects deleted sessions or wipes concurrent active turns.
         const liveSess = sink.getSession(p.sessionId);
@@ -1831,7 +1850,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           messagesBefore: sourceMsgs.length,
           messagesAfter: compacted.length,
           ...(snapshotId ? { snapshotId } : {}),
-        }).catch(() => {});
+        }, daemon.daemonShutdownAbort.signal).catch(() => {});
       }
       return {
         ok: true,

@@ -679,6 +679,9 @@ const SESSION_SCOPED_FILTERED_READ_METHODS = new Set<string>([
   'models.catalog',
   'daemon.health',
   'stepup.challenge.mint',
+  // Everyone asks only after calls of their own
+  'calls.follow',
+  'calls.stop',
 ]);
 
 const SESSION_SCOPED_FLEET_CONTROL_METHODS = new Set<string>([

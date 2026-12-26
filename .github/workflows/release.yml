@@ -373,8 +373,9 @@ jobs:
           mkdir -p dist-desktop
           APPIMAGE_SRC="$(find apps/desktop/src-tauri/target/release/bundle/appimage -maxdepth 1 -type f -name 'GoodVibes_*.AppImage' | head -n 1)"
           DEB_SRC="$(find apps/desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name 'GoodVibes_*.deb' | head -n 1)"
-          test -n "${APPIMAGE_SRC}" && test -s "${APPIMAGE_SRC}"
-          test -n "${DEB_SRC}" && test -s "${DEB_SRC}"
+          # One check on each line: `set -e` passes over all but the last of several joined by `&&`.
+          test -s "${APPIMAGE_SRC}"
+          test -s "${DEB_SRC}"
           # Verify both goodvibes-desktop and goodvibes-daemon sidecar are bundled inside .deb and .AppImage
           dpkg-deb -c "${DEB_SRC}" | grep -E '/goodvibes-desktop$'
           dpkg-deb -c "${DEB_SRC}" | grep -E '/goodvibes-daemon$'
@@ -404,14 +405,20 @@ jobs:
           set -euo pipefail
           mkdir -p dist-desktop
           DMG_SRC="$(find apps/desktop/src-tauri/target/release/bundle/dmg -maxdepth 1 -type f -name 'GoodVibes_*.dmg' | head -n 1)"
-          test -n "${DMG_SRC}" && test -s "${DMG_SRC}"
+          # One check on each line: `set -e` passes over all but the last of several joined by `&&`.
+          test -s "${DMG_SRC}"
           # Verify both goodvibes-desktop and goodvibes-daemon sidecar are bundled inside the macOS .app inside the .dmg
           MOUNT_DIR="$(mktemp -d)"
           trap 'hdiutil detach "${MOUNT_DIR}" -force >/dev/null 2>&1 || true; rm -rf "${MOUNT_DIR}"' EXIT
           hdiutil attach "${DMG_SRC}" -nobrowse -readonly -mountpoint "${MOUNT_DIR}" >/dev/null
           APP_BUNDLE="$(find "${MOUNT_DIR}" -maxdepth 2 -type d -name 'GoodVibes*.app' | head -n 1)"
-          test -n "${APP_BUNDLE}" && test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-desktop" && test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-daemon"
-          test -s "${APP_BUNDLE}/Contents/Resources/licenses/LIST.txt" && test -s "${APP_BUNDLE}/Contents/Resources/licenses/desktop-crates.txt"
+          test -d "${APP_BUNDLE}"
+          test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-desktop"
+          test -x "${APP_BUNDLE}/Contents/MacOS/goodvibes-daemon"
+          ls -l "${APP_BUNDLE}/Contents/Resources/licenses/"
+          test -s "${APP_BUNDLE}/Contents/Resources/licenses/LIST.txt"
+          test -s "${APP_BUNDLE}/Contents/Resources/licenses/npm-packages.txt"
+          test -s "${APP_BUNDLE}/Contents/Resources/licenses/desktop-crates.txt"
           hdiutil detach "${MOUNT_DIR}" -force >/dev/null
           cp "${DMG_SRC}" "dist-desktop/goodvibes-desktop-v4-${{ matrix.os }}-${{ matrix.arch }}.dmg"
           ls -lh dist-desktop/

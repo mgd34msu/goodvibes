@@ -739,6 +739,7 @@ export function populateOptInCatalog(deps: {
     onHookWarning: (sessionId, warning) => {
       if (!live.daemonStopped && !sink.isClosed() && sink.getSession(sessionId)) engine.addRuleNote(sessionId, warning);
     },
+    onHookRun: daemonCtx.runningHooks.watch,
     onMemoryReady: (h) => {
       live.memoryHandle = h;
       daemonCtx.clusterBridges?.onMemoryReady(h);

@@ -41,7 +41,8 @@ export interface TextPiece {
 }
 
 export async function* textPieces(fd: number): AsyncGenerator<TextPiece> {
-  let [line, before, rest] = [1, 0, Buffer.alloc(0)];
+  let [line, before] = [1, 0];
+  let rest: Buffer = Buffer.alloc(0);
   const take = (bytes: Buffer): TextPiece => {
     const piece = { bytes, line, newLines: newLinesIn(bytes), before };
     before = piece.newLines > 0 ? bytes.length - bytes.lastIndexOf(NEW_LINE) - 1 : before + bytes.length;

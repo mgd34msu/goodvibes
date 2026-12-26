@@ -14,6 +14,7 @@ import {
   type EventEnvelope,
   type OptionValue,
   type PermissionMode,
+  type RiskClass,
   type ToolActivitySummary,
   nameProgramWork,
   sameValues,
@@ -503,13 +504,11 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
   const resolveHookSignal = (turnId?: string, explicitSignal?: AbortSignal, sessionId?: string): AbortSignal => {
     const signals: AbortSignal[] = [daemonShutdownAbort.signal];
-    const turnSig = turnId ? activeTurnSignalsByTurnId.get(turnId) : undefined;
-    if (turnSig) {
-      signals.push(turnSig);
-    } else if (sessionId) {
-      const sessSig = activeTurnSignalsBySessionId.get(sessionId)?.signal;
-      if (sessSig) signals.push(sessSig);
-    }
+    // The signal of the session can be that of the turn before, which was stopped for this one.
+    const turnSig = turnId
+      ? activeTurnSignalsByTurnId.get(turnId)
+      : sessionId ? activeTurnSignalsBySessionId.get(sessionId)?.signal : undefined;
+    if (turnSig) signals.push(turnSig);
     if (explicitSignal) signals.push(explicitSignal);
     const unique = [...new Set(signals)];
     return unique.length === 1 ? unique[0]! : AbortSignal.any(unique);
@@ -638,7 +637,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         markDelegatedChild(child.id, parentDepth + 1);
         fleet.upsertNode({
           id: `sub_${child.id}`,
-          ...(req.parentSessionId ? { parentId: `session:${req.parentSessionId}` } : {}),
+          ...(child.parentSessionId ? { parentId: `session:${child.parentSessionId}` } : {}),
           sessionId: child.id,
           kind: 'subagent',
           driverId: child.driverId,
@@ -722,12 +721,40 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     });
   };
 
+  /** Runs the hooks after a tool, and after an error the ones for errors. Gives what they tell the model. */
+  const runHooksAfterTool = async ({ toolName, cwd, sessionId, status, summary, error, input, effectClass, signal }: {
+    readonly toolName: string;
+    readonly cwd: string | undefined;
+    readonly sessionId: string;
+    readonly status: 'done' | 'error' | 'cancelled';
+    readonly summary?: string | undefined;
+    readonly error?: string | undefined;
+    readonly input?: Readonly<Record<string, unknown>> | undefined;
+    readonly effectClass?: RiskClass | undefined;
+    readonly signal: AbortSignal;
+  }): Promise<string | undefined> => {
+    const run = async (stage: 'post-tool' | 'on-error', said: string | undefined): Promise<string> => {
+      const about = { cwd, sessionId, summary: said, input, error };
+      const own = await live.hooksEngine?.dispatchAsync(stage, toolName, {
+        ...about,
+        effectClass,
+        eventPath: `${stage === 'post-tool' ? 'post' : 'error'}:tool:${toolName}`,
+        signal,
+      }).catch(() => undefined);
+      const ofPlugins = await pluginHost.runHooks(stage, { ...about, target: toolName, toolName, status }, signal).catch(() => undefined);
+      return [...own?.additionalContext ?? [], ofPlugins?.additionalContext].filter(Boolean).join('\n');
+    };
+    const told = await run('post-tool', summary);
+    if (status === 'error') await run('on-error', (error ?? summary ?? 'Tool execution error').slice(0, 300));
+    return told || undefined;
+  };
+
   /** By session: the servers it has already gone on without, because they had not answered yet since the start. */
   const goneOnWithout = new Map<string, ReadonlySet<string>>();
 
   /**
-   * Right after the start the servers of a project may still be being connected. A message of the user waits for them
-   * as a call to a restarting server does; work that goes on by itself waits until each has come up or failed.
+   * Right after the start the servers of a project may still be being connected. A message of the user waits a little
+   * for them; work that goes on by itself waits until each has come up or failed, unless one hangs.
    */
   const waitForServersAfterStart = async (ctx: TurnExecutionContext): Promise<void> => {
     const { id: sessionId, parentSessionId } = ctx.session;
@@ -740,14 +767,13 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     const awaited = connecting.filter((id) => !doneWithout.has(id));
     if (awaited.length > 0) {
       const isAskedByUser = ctx.explicitOwnerTurn && !ctx.continuation;
-      const limit = isAskedByUser ? AbortSignal.any([ctx.signal, AbortSignal.timeout(MCP_RESTART_WAIT_MS)]) : ctx.signal;
       const named = (ids: readonly string[]): string => `the MCP server${ids.length === 1 ? '' : 's'} ${ids.join(', ')}`;
       const left = (): string[] => daemon.mcpServersInFirstTry({ sessionId }).filter((id) => awaited.includes(id));
       await showWait(
         { sessionId, turnId: ctx.turnId, signal: ctx.signal },
         'mcp-servers',
         `Waits for ${named(awaited)}`,
-        daemon.whenFirstTriesAreOver(awaited, limit),
+        daemon.whenFirstTriesAreOver(awaited, ctx.signal, isAskedByUser ? MCP_RESTART_WAIT_MS : undefined),
         () => (left().length > 0 ? `Goes on without ${named(left())}: no answer yet` : `Waited for ${named(awaited)}`),
       );
       for (const id of left()) doneWithout.add(id);
@@ -764,6 +790,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           await showWait(hctx, 'plugins', 'Waits until the plugins are loaded', pluginHost.whenLoaded(ofTurns));
           if (hctx.signal.aborted) return { allow: true };
         }
+        const signal = resolveHookSignal(hctx.turnId, hctx.signal, hctx.sessionId);
         const res = live.hooksEngine
           ? await live.hooksEngine.dispatchAsync('pre-turn', 'turn', {
               cwd: hctx.cwd,
@@ -771,7 +798,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               summary: hctx.prompt.slice(0, 200),
               input: { prompt: hctx.prompt },
               eventPath: 'pre:turn:start',
-              signal: resolveHookSignal(hctx.turnId, undefined, hctx.sessionId),
+              signal,
             })
           : undefined;
         if (res && !res.allowed) {
@@ -787,8 +814,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           target: 'turn',
           cwd: hctx.cwd,
           sessionId: hctx.sessionId,
-          prompt: hctx.prompt.slice(0, 500),
-        });
+          prompt: hctx.prompt,
+        }, signal);
         const preTurnContextParts: string[] = [];
         // The agent of a contract's attempt reads in its own chat why its last result was refused.
         const refused = live.contractsEngine?.refusedResultOf(hctx.sessionId);
@@ -822,12 +849,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       },
       onPostTurn: async (hctx) => {
         const postCwd = resolveSessionCwd(hctx.sessionId);
+        const { signal } = daemonShutdownAbort;
         await live.hooksEngine?.dispatchAsync('post-turn', hctx.status, {
           cwd: postCwd,
           sessionId: hctx.sessionId,
           summary: hctx.content.slice(0, 200),
+          input: { content: hctx.content },
           eventPath: `post:turn:${hctx.status}`,
-          signal: daemonShutdownAbort.signal,
+          signal,
         }).catch(() => {});
         await pluginHost.runHooks('post-turn', {
           target: hctx.status,
@@ -835,21 +864,24 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           sessionId: hctx.sessionId,
           status: hctx.status,
           summary: hctx.content.slice(0, 200),
-        }).catch(() => {});
+          content: hctx.content,
+        }, signal).catch(() => {});
         if (hctx.status === 'failed') {
           await live.hooksEngine?.dispatchAsync('on-error', 'turn', {
             cwd: postCwd,
             sessionId: hctx.sessionId,
             summary: hctx.content.slice(0, 300),
+            error: hctx.content,
             eventPath: 'error:turn:failed',
-            signal: daemonShutdownAbort.signal,
+            signal,
           }).catch(() => {});
           await pluginHost.runHooks('on-error', {
             target: 'turn',
             cwd: postCwd,
             sessionId: hctx.sessionId,
             summary: hctx.content.slice(0, 300),
-          }).catch(() => {});
+            error: hctx.content,
+          }, signal).catch(() => {});
         }
         if (live.memoryHandle) {
           if (hctx.status === 'completed') {
@@ -879,6 +911,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         const withheld = toolDef?.whyWithheld?.(hctx.sessionId, hctx.rawInput);
         if (withheld !== undefined) return { allow: false, decision: 'deny', reason: withheld };
         const effectiveRiskClass = hctx.riskClass ?? toolDef?.riskClass;
+        const signal = resolveHookSignal(hctx.turnId, undefined, hctx.sessionId);
         const res = live.hooksEngine
           ? await live.hooksEngine.dispatchAsync('pre-tool', hctx.toolName, {
               cwd: hctx.workspaceRoot,
@@ -887,7 +920,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(effectiveRiskClass ? { effectClass: effectiveRiskClass } : {}),
               ...(hctx.rawInput ? { input: hctx.rawInput } : {}),
               eventPath: `pre:tool:${hctx.toolName}`,
-              signal: resolveHookSignal(hctx.turnId, undefined, hctx.sessionId),
+              signal,
             })
           : undefined;
         // Only short-circuit early on hard deny; when `decision === 'ask'`, still run plugin
@@ -912,7 +945,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           toolName: hctx.toolName,
           summary: hctx.summary,
           ...(effectiveHookInput ? { input: effectiveHookInput } : {}),
-        });
+        }, signal);
         const preToolContextParts: string[] = [];
         if (res?.additionalContext && res.additionalContext.length > 0) {
           preToolContextParts.push(res.additionalContext.join('\n'));
@@ -970,42 +1003,17 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: writePath });
           live.watchersRegistry?.noteOwnWrite(resolve(cwd, writePath));
         }
-        const postToolSignal = resolveHookSignal(hctx.turnId, undefined, hctx.sessionId);
-        const postHookRes = await live.hooksEngine?.dispatchAsync('post-tool', hctx.toolName, {
-          cwd,
-          sessionId: hctx.sessionId,
-          ...(effectiveDetail !== undefined ? { summary: effectiveDetail } : {}),
-          ...(effectiveRiskClass ? { effectClass: effectiveRiskClass } : {}),
-          eventPath: `post:tool:${hctx.toolName}`,
-          signal: postToolSignal,
-        }).catch(() => undefined);
-        const pluginPostRes = await pluginHost.runHooks('post-tool', {
-          target: hctx.toolName,
-          cwd,
-          sessionId: hctx.sessionId,
+        const additionalContext = await runHooksAfterTool({
           toolName: hctx.toolName,
+          cwd,
+          sessionId: hctx.sessionId,
           status: hctx.status,
-          ...(effectiveDetail !== undefined ? { summary: effectiveDetail } : {}),
-        }).catch(() => undefined);
-        if (hctx.status === 'error') {
-          const errSummary = (hctx.error ?? effectiveDetail ?? 'Tool execution error').slice(0, 300);
-          await live.hooksEngine?.dispatchAsync('on-error', hctx.toolName, {
-            cwd,
-            sessionId: hctx.sessionId,
-            summary: errSummary,
-            ...(effectiveRiskClass ? { effectClass: effectiveRiskClass } : {}),
-            eventPath: `error:tool:${hctx.toolName}`,
-            signal: postToolSignal,
-          }).catch(() => {});
-          await pluginHost.runHooks('on-error', {
-            target: hctx.toolName,
-            cwd,
-            sessionId: hctx.sessionId,
-            toolName: hctx.toolName,
-            summary: errSummary,
-            ...(hctx.error !== undefined ? { error: hctx.error } : {}),
-          }).catch(() => {});
-        }
+          summary: effectiveDetail,
+          error: hctx.error,
+          input: hctx.rawInput,
+          effectClass: effectiveRiskClass,
+          signal: resolveHookSignal(hctx.turnId, undefined, hctx.sessionId),
+        });
         const ciCmd = hctx.rawCommand ?? hctx.callDetail;
         if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && ciCmd && live.ciWatchService) {
           const ciCwd = hctx.toolCwd ? resolve(cwd, hctx.toolCwd) : cwd;
@@ -1025,17 +1033,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             },
           });
         }
-        const postContextParts: string[] = [];
-        if (postHookRes?.additionalContext && postHookRes.additionalContext.length > 0) {
-          postContextParts.push(postHookRes.additionalContext.join('\n'));
-        }
-        if (pluginPostRes?.additionalContext) {
-          postContextParts.push(pluginPostRes.additionalContext);
-        }
-        if (postContextParts.length > 0) {
-          return { additionalContext: postContextParts.join('\n') };
-        }
-        return undefined;
+        return { additionalContext };
       },
     });
   };
@@ -1302,7 +1300,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           const mustIsolateNetwork = !allowSubToolNetworkOnce && (ctx.isolateNetwork === true || gate.isolateNetwork === true);
           const { isolateNetwork: _ignoredIsolateNetwork, ...baseCtx } = ctx;
           const subToolStartedAt = Date.now();
-          const codemodeHookSignal = resolveHookSignal(sess?.activeTurnId ?? undefined, ctx.signal, ctx.sessionId);
+          const called = {
+            toolName: tool.name,
+            cwd: ctx.workspaceRoot,
+            sessionId: ctx.sessionId,
+            input: gate.updatedInput ?? rawInputObj,
+            effectClass: tool.riskClass,
+            signal: resolveHookSignal(sess?.activeTurnId ?? undefined, ctx.signal, ctx.sessionId),
+          };
           let out: Awaited<ReturnType<typeof tool.execute>>;
           try {
             out = await tool.execute(effectiveArgs, {
@@ -1313,23 +1318,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           } catch (execErr) {
             const toolEndMs = Date.now();
             const thrownMsg = execErr instanceof Error ? execErr.message : String(execErr);
-            await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {
-              cwd: ctx.workspaceRoot,
-              sessionId: ctx.sessionId,
-              summary: thrownMsg.slice(0, 300),
-              effectClass: tool.riskClass,
-              eventPath: `post:tool:${tool.name}`,
-              signal: codemodeHookSignal,
-            }).catch(() => undefined);
-            await pluginHost.runHooks('post-tool', {
-              target: tool.name,
-              cwd: ctx.workspaceRoot,
-              sessionId: ctx.sessionId,
-              toolName: tool.name,
-              status: 'error',
-              summary: thrownMsg.slice(0, 300),
-              error: thrownMsg,
-            }).catch(() => undefined);
+            await runHooksAfterTool({ ...called, status: 'error', summary: thrownMsg.slice(0, 300), error: thrownMsg });
             if (live.observeService) {
               live.observeService.recordSpan({
                 name: `tool.${tool.name}`,
@@ -1344,22 +1333,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                 },
               });
             }
-            await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
-              cwd: ctx.workspaceRoot,
-              sessionId: ctx.sessionId,
-              summary: thrownMsg.slice(0, 300),
-              effectClass: tool.riskClass,
-              eventPath: `error:tool:${tool.name}`,
-              signal: codemodeHookSignal,
-            }).catch(() => {});
-            await pluginHost.runHooks('on-error', {
-              target: tool.name,
-              cwd: ctx.workspaceRoot,
-              sessionId: ctx.sessionId,
-              toolName: tool.name,
-              summary: thrownMsg.slice(0, 300),
-              error: thrownMsg,
-            }).catch(() => {});
             throw new Error(thrownMsg);
           }
           const toolEndMs = Date.now();
@@ -1373,23 +1346,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             const writtenRel = tool.name === 'undo_edit' ? (out.summary ?? argPath) : (argPath ?? out.summary);
             if (writtenRel) live.watchersRegistry?.noteOwnWrite(resolve(ctx.workspaceRoot, writtenRel));
           }
-          const postSummary = out.summary ?? desc.detail ?? desc.label;
-          const postRes = await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {
-            cwd: ctx.workspaceRoot,
-            sessionId: ctx.sessionId,
-            summary: postSummary,
-            effectClass: tool.riskClass,
-            eventPath: `post:tool:${tool.name}`,
-            signal: codemodeHookSignal,
-          }).catch(() => undefined);
-          const pluginPostRes = await pluginHost.runHooks('post-tool', {
-            target: tool.name,
-            cwd: ctx.workspaceRoot,
-            sessionId: ctx.sessionId,
-            toolName: tool.name,
+          const told = await runHooksAfterTool({
+            ...called,
             status: out.ok ? 'done' : 'error',
-            summary: postSummary,
-          }).catch(() => undefined);
+            summary: out.summary ?? desc.detail ?? desc.label,
+            error: out.ok ? undefined : out.error || out.output || `Tool "${tool.name}" failed`,
+          });
           if (live.observeService) {
             live.observeService.recordSpan({
               name: `tool.${tool.name}`,
@@ -1404,25 +1366,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               },
             });
           }
-          if (!out.ok) {
-            const errSummary = (out.error || out.output || `Tool "${tool.name}" failed`).slice(0, 300);
-            await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
-              cwd: ctx.workspaceRoot,
-              sessionId: ctx.sessionId,
-              summary: errSummary,
-              effectClass: tool.riskClass,
-              eventPath: `error:tool:${tool.name}`,
-              signal: codemodeHookSignal,
-            }).catch(() => {});
-            await pluginHost.runHooks('on-error', {
-              target: tool.name,
-              cwd: ctx.workspaceRoot,
-              sessionId: ctx.sessionId,
-              toolName: tool.name,
-              summary: errSummary,
-            }).catch(() => {});
-            throw new Error(toolFailureText(tool.name, out));
-          }
+          if (!out.ok) throw new Error(toolFailureText(tool.name, out));
           if (tool.name === 'exec' && live.ciWatchService) {
             const effObj = effectiveArgs && typeof effectiveArgs === 'object' && !Array.isArray(effectiveArgs)
               ? (effectiveArgs as Record<string, unknown>)
@@ -1437,11 +1381,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ).catch(() => {});
             }
           }
-          const contextParts = [
-            gate.additionalContext,
-            postRes?.additionalContext?.join('\n'),
-            pluginPostRes?.additionalContext,
-          ].filter(Boolean);
+          const contextParts = [gate.additionalContext, told].filter(Boolean);
           return contextParts.length > 0
             ? `${out.output}\n\n[Hook context]\n${contextParts.join('\n')}`
             : out.output;
@@ -3113,6 +3053,14 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       throw new Error(`Workflow tool "${tool.name}" blocked by policy: ${gate.reason ?? 'denied'}`);
     }
     const wfToolStartedAt = Date.now();
+    const called = {
+      toolName: tool.name,
+      cwd: project.path,
+      sessionId: sess.id,
+      input: gate.updatedInput ?? parsedInputObj,
+      effectClass: wfRiskClass,
+      signal: combinedSignal,
+    };
     let result: Awaited<ReturnType<typeof tool.execute>>;
     const wfWsCtx = daemon.execution?.getSessionWorkspaceContext(sess.id);
     try {
@@ -3136,39 +3084,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       const wfToolEndMs = Date.now();
       const errMsg = execErr instanceof Error ? execErr.message : String(execErr);
       settleCall(combinedSignal.aborted ? 'cancelled' : 'error', { error: errMsg });
-      await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {
-        cwd: project.path,
-        sessionId: sess.id,
-        summary: errMsg.slice(0, 300),
-        effectClass: wfRiskClass,
-        eventPath: `post:tool:${tool.name}`,
-        signal: combinedSignal,
-      }).catch(() => undefined);
-      await pluginHost.runHooks('post-tool', {
-        target: tool.name,
-        cwd: project.path,
-        sessionId: sess.id,
-        toolName: tool.name,
-        status: 'error',
-        summary: errMsg.slice(0, 300),
-        error: errMsg,
-      }).catch(() => undefined);
-      await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
-        cwd: project.path,
-        sessionId: sess.id,
-        summary: errMsg.slice(0, 300),
-        effectClass: wfRiskClass,
-        eventPath: `error:tool:${tool.name}`,
-        signal: combinedSignal,
-      }).catch(() => {});
-      await pluginHost.runHooks('on-error', {
-        target: tool.name,
-        cwd: project.path,
-        sessionId: sess.id,
-        toolName: tool.name,
-        summary: errMsg.slice(0, 300),
-        error: errMsg,
-      }).catch(() => {});
+      await runHooksAfterTool({ ...called, status: 'error', summary: errMsg.slice(0, 300), error: errMsg });
       if (live.observeService) {
         live.observeService.recordSpan({
           name: `tool.${tool.name}`,
@@ -3192,24 +3108,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       output: { ...(result.shown ?? { kind: 'text', text: result.output }), files: toolAttachments(callId, result.files) },
     });
     snapshotWorkflowRunExposure(context, sess.id);
-    const postSummary = result.summary ?? desc.detail ?? desc.label;
-    await live.hooksEngine?.dispatchAsync('post-tool', tool.name, {
-      cwd: project.path,
-      sessionId: sess.id,
-      summary: postSummary,
-      effectClass: wfRiskClass,
-      eventPath: `post:tool:${tool.name}`,
-      signal: combinedSignal,
-    }).catch(() => undefined);
-    await pluginHost.runHooks('post-tool', {
-      target: tool.name,
-      cwd: project.path,
-      sessionId: sess.id,
-      toolName: tool.name,
-      status: result.ok ? 'done' : 'error',
-      summary: postSummary,
-      ...(!result.ok && result.error ? { error: result.error } : {}),
-    }).catch(() => undefined);
+    const failure = result.ok ? undefined : toolFailureText(tool.name, result);
+    await runHooksAfterTool({ ...called, status: result.ok ? 'done' : 'error', summary: result.summary ?? desc.detail ?? desc.label, error: failure });
     if (live.observeService) {
       live.observeService.recordSpan({
         name: `tool.${tool.name}`,
@@ -3224,26 +3124,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         },
       });
     }
-    if (!result.ok) {
-      const errMsg = toolFailureText(tool.name, result);
-      await live.hooksEngine?.dispatchAsync('on-error', tool.name, {
-        cwd: project.path,
-        sessionId: sess.id,
-        summary: errMsg.slice(0, 300),
-        effectClass: wfRiskClass,
-        eventPath: `error:tool:${tool.name}`,
-        signal: combinedSignal,
-      }).catch(() => {});
-      await pluginHost.runHooks('on-error', {
-        target: tool.name,
-        cwd: project.path,
-        sessionId: sess.id,
-        toolName: tool.name,
-        summary: errMsg.slice(0, 300),
-        error: errMsg,
-      }).catch(() => {});
-      throw new Error(errMsg);
-    }
+    if (failure !== undefined) throw new Error(failure);
     return result.output;
   };
 

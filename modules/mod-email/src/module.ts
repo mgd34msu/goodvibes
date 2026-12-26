@@ -46,7 +46,7 @@ export function createEmailModule(
       kind: 'channel',
       description: 'Read, sync (IMAP/Gmail), and send (SMTP TLS/STARTTLS/Gmail) email with inbound exposure tainting',
       capabilities: [
-        'email.ingest', 'email.sync', 'email.list', 'email.read', 'email.send',
+        'email.ingest', 'email.sync', 'email.list', 'email.older', 'email.read', 'email.send',
         'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete',
         'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf', 'email.attachments.picture',
         'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
@@ -137,7 +137,7 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.list',
         riskClass: 'admin',
-        description: 'List one page of the emails of a folder, the newest first, and how many there are in all (taints session on exposure to received mail). query: only those that hold every word of it in the sender, recipient, subject, file names or text; previewChars gives only the start of each text',
+        description: 'List one page of the emails of a folder, the newest first, and how many there are in all (taints session on exposure to received mail). query: only those that hold every word of it in the sender, recipient, subject, file names or text; previewChars gives only the start of each text. missing tells which older ones are still only on the mail server; email.older fetches them',
         inputSchema: z.object({
           folder: z.enum(EMAIL_FOLDERS).optional(),
           query: z.string().max(2_000).optional(),
@@ -148,7 +148,21 @@ export function createEmailModule(
         }).optional(),
         handler: async (p) => {
           const sessionId = assertOwnerSession('email.list', p?.sessionId);
-          return getService().page({ ...p, limit: p?.limit ?? 50, sessionId });
+          return { ...getService().page({ ...p, limit: p?.limit ?? 50, sessionId }), missing: getService().older.missingIn({ ...p }) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.older',
+        riskClass: 'admin',
+        description: 'Fetch the next older emails of a folder, or with query those that hold its words, from their mail server, up to 25 of a mailbox. Read email.list again afterwards. retry also asks the mailboxes that did not answer before',
+        inputSchema: z.object({
+          folder: z.enum(EMAIL_FOLDERS).optional(),
+          query: z.string().max(2_000).optional(),
+          retry: z.boolean().optional(),
+        }).optional(),
+        handler: async (p) => {
+          assertOwnerSession('email.older');
+          return { fetched: await getService().older.fetchNext({ ...p }, { retry: p?.retry }) };
         },
       });
       ctx.registerRpc({
@@ -188,7 +202,7 @@ export function createEmailModule(
       });
       ctx.registerTool?.({
         name: 'email_list',
-        description: 'List emails in inbox, sent, drafts, or archive (received Gmail mail that is not in its inbox), or with query those that hold all its words, newest first; offset goes on after those already seen. Reading received mail marks session externally exposed.',
+        description: 'List emails in inbox, sent, drafts, or archive (received Gmail mail that is not in its inbox), or with query those that hold all its words, newest first; offset goes on after those already seen, and older ones come from the mail server. Reading received mail marks session externally exposed.',
         riskClass: 'read',
         inputSchema: z.object({
           folder: z.enum(EMAIL_FOLDERS).optional(),
@@ -204,22 +218,29 @@ export function createEmailModule(
           const { sessionId, refused } = toolSession('email_list', toolCtx);
           if (refused) return refused;
           const { offset = 0, limit = 20, ...wanted } = input as { folder?: EmailFolder; query?: string; limit?: number; offset?: number };
-          const { messages, total } = getService().page({ ...wanted, offset, limit, previewChars: 0, sessionId });
+          const { messages, total, hasOlder, problems } = await getService().wholePage({ ...wanted, offset, limit, previewChars: 0, sessionId }, toolCtx?.signal);
+          const notAsked = problems.map(({ mailbox, error }) => (
+            `${wanted.query?.trim() ? `${mailbox} could not be searched on its mail server` : `Older emails of ${mailbox} could not be fetched`}: ${error}.`
+          ));
           if (messages.length === 0) {
-            return { output: total > 0 ? `No more emails, there are ${total}.` : wanted.query?.trim() ? 'No email holds all these words.' : '(no messages)', detail: '0 emails' };
+            return {
+              output: [total > 0 ? `No more emails, there are ${total}.` : wanted.query?.trim() ? 'No email holds all these words.' : '(no messages)', ...notAsked].join('\n'),
+              detail: '0 emails',
+            };
           }
           const next = offset + messages.length;
-          const goOn = next < total ? ` The next ones: offset ${next}.` : '';
+          const goOn = next < total || hasOlder ? ` The next ones: offset ${next}.` : '';
           return {
             output: [
-              `Emails ${offset + 1}-${next} of ${total}, newest first.${goOn} Times are in ${Intl.DateTimeFormat().resolvedOptions().timeZone}.`,
+              `Emails ${offset + 1}-${next} of ${hasOlder ? `${total} fetched so far, older ones are on the mail server` : total}, newest first.${goOn} Times are in ${Intl.DateTimeFormat().resolvedOptions().timeZone}.`,
+              ...notAsked,
               ...messages.map((m) => {
                 const names = m.attachments?.map((a) => a.filename).join(', ');
                 const isOwn = m.folder === 'sent' || m.folder === 'drafts';
                 return `[${m.id}] (${m.folder}) ${mailDate(m.receivedAt)} | From: ${m.fromAddr}${isOwn ? ` | To: ${m.toAddr}` : ''}${m.replyTo ? ` | Reply to: ${m.replyTo}` : ''} | Subject: ${m.subject}${names ? ` | Attachments: ${names}` : ''}`;
               }),
             ].join('\n'),
-            detail: messages.length === total ? `${total} emails` : `${offset + 1}-${next} of ${total} emails`,
+            detail: hasOlder ? `${offset + 1}-${next} of ${total}+ emails` : messages.length === total ? `${total} emails` : `${offset + 1}-${next} of ${total} emails`,
           };
         },
       });

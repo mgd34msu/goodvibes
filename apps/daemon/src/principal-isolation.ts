@@ -88,6 +88,8 @@ export const GUEST_VIEW_RPC_METHODS = new Set<string>([
   'rooms.get',
   'rooms.list',
   'daemon.health',
+  'calls.follow',
+  'calls.stop',
 ]);
 
 export const GUEST_COMMENT_RPC_METHODS = new Set<string>([

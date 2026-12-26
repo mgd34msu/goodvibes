@@ -4,24 +4,26 @@ import {
   ACCOUNT_STATE_LABELS,
   CONNECTION_FORMAT_NAMES,
   connectionKeyLine,
+  isMcpServerConnected,
   isSigningIn,
   isSignInOver,
   KEEPS_CONVERSATIONS,
   keyHoldLine,
-  mcpServerAfterCallsLine,
   mcpServerNeedLabel,
+  mcpServerNextLine,
   mcpServerSignInLine,
+  mcpServerStateLabel,
   offersSignIn,
   PROGRAM_NAMES,
   programAccountLine,
   programServerNote,
   programSetupAction,
   programVersionLine,
+  toolCountText,
   updateForTerminal,
   type Connection,
   type KeyHold,
-  type McpServerAfterCalls,
-  type McpServerSignIn,
+  type McpServerStanding,
   type McpServerVariable,
   type ProgramAccountStatus,
   type ProgramRef,
@@ -64,20 +66,16 @@ import { noticeLine } from './notice.ts';
 // 5. Two-Column MCP Workspace Modal
 // ---------------------------------------------------------------------------
 
-export interface McpWorkspaceServerEntry extends McpServerSignIn {
+export interface McpWorkspaceServerEntry extends McpServerStanding {
   readonly id: string;
   readonly transport: 'stdio' | 'http' | 'sse';
   readonly scope: 'project' | 'global';
   /** Folder of the project it is for, when that is not the project of the open session. */
   readonly otherProject?: string | undefined;
-  readonly status: 'connected' | 'reconnecting' | 'offline' | 'disconnected' | 'error';
+  readonly status: 'connected' | 'reconnecting' | 'offline';
   readonly toolCount: number;
   readonly target: string;
   readonly lastError?: string | undefined;
-  readonly lastAttemptAt?: number | undefined;
-  readonly nextRetryAt?: number | undefined;
-  readonly attemptCount?: number | undefined;
-  readonly afterCalls?: McpServerAfterCalls | undefined;
   /** New and changed tools, not used before the user says so. */
   readonly changedTools?: readonly string[] | undefined;
   readonly variables?: readonly McpServerVariable[] | undefined;
@@ -217,15 +215,21 @@ export function buildMcpWorkspaceModal(input: {
   const isForSignIn = focused !== undefined && offersSignIn(focused);
   const isForKey = focused?.needsKey !== undefined;
   const isElsewhere = focused !== undefined && isSigningIn(focused) && focused.signIn?.isElsewhere === true;
-  const isNeedy = (s: McpWorkspaceServerEntry): boolean => mcpServerNeedLabel(s) !== undefined;
+  const isFocusedConnected = focused !== undefined && isMcpServerConnected(focused);
+  const isFocusedStarting = focused?.isStarting === true && !isFocusedConnected;
+  /** Its last start failed, and nothing is wanted of the user. */
+  const isDown = focused !== undefined && !isFocusedConnected && !isFocusedStarting && !isForSignIn && !isForKey;
   const whatToPress = isForSignIn
     ? `Press Enter to sign in${isForKey ? ', or Ctrl+E to give it a key' : ''}.`
     : isForKey ? `Press Enter to give it ${focused?.needsKey === 'refused' ? 'another' : 'a'} key.` : 'Press Ctrl+X to sign out.';
-  const afterCallsLine = mcpServerAfterCallsLine(focused?.afterCalls);
+  const nextLine = focused && mcpServerNextLine(focused);
+  const lastError = isFocusedStarting ? undefined : focused?.lastError;
   const frame = beginModal(input.cols, input.rows, {
     title: 'MCP Workspace',
     hints: [
-      ...(isElsewhere ? [] : [['⏎', isForSignIn ? 'sign in' : isForKey ? 'key' : 'reconnect']] satisfies KitHint[]),
+      ...(isElsewhere || isFocusedStarting
+        ? []
+        : [['⏎', isForSignIn ? 'sign in' : isForKey ? 'key' : isDown ? 'try again' : 'reconnect']] satisfies KitHint[]),
       ...(signInLine && !isForSignIn && !isForKey ? [['ctrl+x', 'sign out']] satisfies KitHint[] : []),
       ...(input.servers.some((s) => s.changedTools) ? [['ctrl+t', 'use changed tools']] satisfies KitHint[] : []),
       ['ctrl+n', 'add'], ['ctrl+e', isForSignIn && isForKey ? 'key' : 'edit'], ['ctrl+d', 'del'], ['ctrl+o', 'import'], ['ctrl+r', 'reload'], ['esc', 'close'],
@@ -235,35 +239,25 @@ export function buildMcpWorkspaceModal(input: {
     tokens,
     isLight: input.isLight,
   });
-  searchRow(frame, frame.top, input.query, 'Filter MCP servers by id or target', `${filtered.length} servers`);
+  searchRow(frame, frame.top, input.query, 'Filter MCP servers by id or target', `${filtered.length} server${filtered.length === 1 ? '' : 's'}`);
 
   const bodyTop = frame.top + 2;
-  /** What keeps a server from being used, as one word or two. */
-  const obstacleOf = (s: McpWorkspaceServerEntry): string | undefined =>
-    mcpServerNeedLabel(s) ?? (s.status === 'connected' ? undefined : s.status);
+  const markOf = (s: McpWorkspaceServerEntry): { readonly mark: string; readonly markFg: TuiThemeTokens['text'] } => {
+    if (mcpServerNeedLabel(s) !== undefined) return { mark: '◐', markFg: tokens.warning };
+    if (isMcpServerConnected(s)) return { mark: '●', markFg: tokens.success };
+    return s.isStarting || s.nextRetryAt !== undefined ? { mark: '◐', markFg: tokens.warning } : { mark: '✕', markFg: tokens.error };
+  };
   const rows: KitRow[] = filtered.length === 0
     ? [{ label: 'No MCP servers configured. Press Ctrl+N to add or Ctrl+O to import .mcp.json.', muted: true }]
     : filtered.map((s, idx) => {
-        const obstacle = obstacleOf(s);
+        const isUsable = isMcpServerConnected(s) && mcpServerNeedLabel(s) === undefined;
         return {
-          mark: !obstacle
-            ? '●'
-            : isNeedy(s) || s.status === 'reconnecting'
-              ? '◐'
-              : s.status === 'offline' || s.status === 'error'
-                ? '✕'
-                : '○',
-          markFg: !obstacle
-            ? tokens.success
-            : isNeedy(s) || s.status === 'reconnecting'
-              ? tokens.warning
-              : s.status === 'offline' || s.status === 'error'
-                ? tokens.error
-                : tokens.textFaint,
+          ...markOf(s),
           label: s.id,
           desc: `${s.transport} · ${mcpProjectText(s)}`,
-          right: obstacle
-            ?? (s.changedTools?.length ? `${s.toolCount} tools, ${s.changedTools.length} new` : `${s.toolCount} tools`),
+          right: !isUsable
+            ? mcpServerStateLabel(s)
+            : `${toolCountText(s.toolCount)}${s.changedTools?.length ? `, ${s.changedTools.length} new` : ''}`,
           selected: idx === clamped,
           danger: input.confirmRemoveId === s.id,
           hitId: `mcp:${idx}`,
@@ -281,22 +275,13 @@ export function buildMcpWorkspaceModal(input: {
     const confirmLines: InsetLine[] = focused && input.confirmRemoveId === focused.id
       ? [{ text: `⚠ Remove "${focused.id}"? Press y or Enter to confirm, or n / Esc to cancel.`, style: { fg: tokens.error, bold: true } }, { text: '' }]
       : [];
-    const focusedStatusFg = focused
-      ? !obstacleOf(focused)
-        ? tokens.success
-        : isNeedy(focused) || focused.status === 'reconnecting'
-          ? tokens.warning
-          : focused.status === 'offline' || focused.status === 'error'
-            ? tokens.error
-            : tokens.brand
-      : tokens.brand;
     const lines: InsetLine[] = [
       ...confirmLines,
       ...noticeLines,
       ...(focused
         ? [
             { text: focused.id, style: { fg: tokens.text, bold: true } },
-            { text: `${focused.transport} · ${obstacleOf(focused) ?? focused.status}`, style: { fg: focusedStatusFg } },
+            { text: `${focused.transport} · ${mcpServerStateLabel(focused)}`, style: { fg: markOf(focused).markFg } },
             ...(signInLine
               ? [
                   { text: '' },
@@ -304,32 +289,22 @@ export function buildMcpWorkspaceModal(input: {
                   ...(isElsewhere ? [] : [{ text: whatToPress, style: { fg: tokens.textFaint } }]),
                 ]
               : []),
-            ...(afterCallsLine ? [{ text: '' }, { text: afterCallsLine, style: { fg: tokens.brand } }] : []),
+            ...(nextLine && !isDown ? [{ text: '' }, { text: nextLine, style: { fg: tokens.brand } }] : []),
+            ...(lastError
+              ? [
+                  { text: '' },
+                  { text: `Error: ${redactLocalText(lastError)}`, style: { fg: tokens.error } },
+                ]
+              : []),
+            ...(isDown
+              ? [{ text: `${nextLine ? `${nextLine} ` : ''}Press Enter to try again now, or Ctrl+D to remove it.`, style: { fg: tokens.textFaint } }]
+              : []),
             { text: '' },
             { text: `Used in: ${focused.otherProject ? sanitizeModalInput(focused.otherProject) : mcpProjectText(focused)}`, style: { fg: tokens.textMuted } },
             { text: `Target: ${redactLocalText(focused.target)}`, style: { fg: tokens.textMuted } },
             { text: `Tools discovered: ${focused.toolCount}`, style: { fg: tokens.textMuted } },
             ...(focused.key && !isForKey ? [{ text: `Key: saved, sent in ${sanitizeModalInput(focused.key.header ?? 'Authorization')}`, style: { fg: tokens.textMuted } }] : []),
             ...(focused.variables ? [{ text: `Variables: ${focused.variables.map(({ name }) => sanitizeModalInput(name)).join(', ')}`, style: { fg: tokens.textMuted } }] : []),
-            ...(focused.lastError
-              ? [
-                  { text: '' },
-                  { text: `Error: ${redactLocalText(focused.lastError)}`, style: { fg: tokens.error } },
-                ]
-              : []),
-            ...(focused.status !== 'connected' && !isNeedy(focused) && focused.attemptCount !== undefined && focused.attemptCount > 0
-              ? [
-                  {
-                    text: focused.nextRetryAt
-                      ? `Retry attempt #${focused.attemptCount} · next ${safeIsoTime(focused.nextRetryAt)}`
-                      : `Retry attempts: ${focused.attemptCount}`,
-                    style: { fg: tokens.textMuted },
-                  },
-                ]
-              : []),
-            ...(focused.status !== 'connected' && !isForSignIn && !isForKey
-              ? [{ text: 'Press Enter to reconnect now.', style: { fg: tokens.textFaint } }]
-              : []),
             ...(focused.changedTools
               ? [
                   { text: '' },
@@ -343,7 +318,7 @@ export function buildMcpWorkspaceModal(input: {
                 ]
               : []),
           ]
-        : [{ text: 'MCP servers run out-of-process and expose tools gated by PolicyGate.', style: { fg: tokens.textFaint } }]),
+        : [{ text: 'An MCP server gives the agent more tools.', style: { fg: tokens.textFaint } }]),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
@@ -369,10 +344,8 @@ export function buildMcpWorkspaceModal(input: {
       }
     };
     if (focused && signInLine) say(`${focused.id}: ${signInLine}`, signInFg);
-    if (focused && afterCallsLine) say(`${focused.id}: ${afterCallsLine}`, tokens.brand);
-    if (focused?.lastError) {
-      say(`✕ ${focused.id} (${focused.status}): ${redactLocalText(focused.lastError)}`, tokens.error);
-    }
+    if (focused && nextLine) say(`${focused.id}: ${nextLine}`, tokens.brand);
+    if (focused && lastError) say(`✕ ${focused.id}: ${redactLocalText(lastError)}`, tokens.error);
     const res = drawList(frame.canvas, { rows, top: curTop, bottom: frame.bottom, x0: frame.l, x1: frame.r });
     frame.hintRight = scrollCountText(res.above, res.below);
   }

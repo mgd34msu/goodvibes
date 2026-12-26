@@ -6,7 +6,9 @@
  */
 import { homedir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
+import { otherBrowserFolders } from './browser-profiles.ts';
 import {
+  browsersToCome,
   closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
@@ -14,6 +16,7 @@ import {
   isPathEqual,
   isPathStrictlyInside,
   listGoodVibesProductHomes,
+  realPathsOf,
   resolveRealOrParent,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
@@ -36,19 +39,36 @@ export function useProjectPlaces(places: ProjectPlaces): () => void {
   return () => { known.delete(places); };
 }
 
+function realHomeFolder(): string {
+  const home = process.env['HOME']?.trim() || homedir();
+  return home ? resolveRealOrParent(home) : '';
+}
+
+const alsoReal = (paths: readonly string[]): readonly string[] => [...new Set([...paths, ...realPathsOf(paths)])];
+
+/** What no command can read, by the paths these places are known by and by their real ones. */
+export function placesClosedToCommands(realHome = realHomeFolder()): readonly string[] {
+  return alsoReal([
+    ...(realHome ? closedInHome(realHome).map((sub) => join(realHome, sub)) : []),
+    ...listGoodVibesProductHomes(realHome),
+    ...[...collectRelocatedSensitiveEnvPaths(realHome), ...otherBrowserFolders(realHome, [])].map(({ path }) => path),
+  ]);
+}
+
 /** Whether commands may write to everything in this folder. It is given by its real path. */
 function isOpenToCommands(folder: string): boolean {
-  const home = process.env['HOME']?.trim() || homedir();
-  const realHome = home ? resolveRealOrParent(home) : '';
+  const realHome = realHomeFolder();
   if (!foldersOfPerson(realHome).some((open) => isPathAtOrInside(folder, open))) return false;
   if (folder.split('/').includes('.git')) return false;
   const closed = [
-    ...(realHome ? [...closedInHome(realHome), ...SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS].map((sub) => join(realHome, sub)) : []),
-    ...listGoodVibesProductHomes(realHome),
-    ...collectRelocatedSensitiveEnvPaths(realHome).map(({ path }) => path),
-    ...collectRelocatedWriteDeniedEnvPaths(realHome).map(({ path }) => path),
+    ...placesClosedToCommands(realHome),
+    ...browsersToCome(realHome, process.platform === 'darwin' ? 'macos' : 'linux'),
+    ...alsoReal([
+      ...(realHome ? SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS.map((sub) => join(realHome, sub)) : []),
+      ...collectRelocatedWriteDeniedEnvPaths(realHome).map(({ path }) => path),
+    ]),
   ];
-  return !closed.some((path) => [path, resolveRealOrParent(path)].some((place) => isPathAtOrInside(folder, place) || isPathAtOrInside(place, folder)));
+  return !closed.some((place) => isPathAtOrInside(folder, place) || isPathAtOrInside(place, folder));
 }
 
 /** The folder of the user's that this one is or lies in, and where it led when it was added. Without `added`: a worktree. */

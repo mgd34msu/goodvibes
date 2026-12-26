@@ -88,7 +88,7 @@ export async function handleOfflineImportAndDoctorCommands(input: {
       homeLock = acquireHomeSingleWriterLock(dataDir);
     } catch (err) {
       const msg = err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError
-        ? `Cannot run import-v3 while GoodVibes daemon owns "${dataDir}": ${err.message}`
+        ? `Nothing was imported. ${err.message}`
         : (err instanceof Error ? err.message : String(err));
       if (parsed.output === 'json' || parsed.output === 'stream-json') {
         out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: redactLocalText(msg) })}\n`);

@@ -34,6 +34,7 @@ import {
   PYTHON_SSH_PTY_KEEPER_DISPATCH,
   PYTHON_SSH_PTY_KEEPER_HELPERS,
 } from './ssh-pty-keeper.ts';
+import { createRemoteSearch, PYTHON_SSH_SEARCH, readySearch } from './ssh-search.ts';
 import {
   parseSshTarget,
   SAFE_SSH_HOST_RE,
@@ -140,7 +141,7 @@ export function validatePtyOpenOptions(opts: RemotePtyOpenOptions): void {
  * `mcp_spawn`/`mcp_send`/`mcp_close`, and process-group cancellation via `os.killpg`.
  */
 export const PYTHON_SSH_TOOL_SHIM = `
-import base64, codecs, errno, fcntl, fnmatch, json, math, os, pty, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile, termios, threading, time
+import base64, codecs, contextlib, errno, fcntl, json, math, os, pty, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile, termios, threading, time, unicodedata
 
 SEND_LOCK = threading.Lock()
 STATE_LOCK = threading.RLock()
@@ -250,6 +251,10 @@ def scrub_env(extra):
   return env
 
 ${PYTHON_SSH_FILES}
+
+${PYTHON_SSH_SEARCH}
+
+READERS = {"read": lambda params: read_path(kept_output(params["path"]) or place_of(params), params), "find": find_files, "grep": find_text}
 
 def kill_proc_group(proc, wait_s=1.0):
   try:
@@ -385,11 +390,10 @@ def handle(req):
       return
     if method == "place":
       raise Behind(look_behind(params["path"]))
-    if method == "read":
+    if method in READERS:
       THIS_READ.rid = rid
       try:
-        full = kept_output(params["path"]) or place_of(params)
-        result = read_path(full, params)
+        result = READERS[method](params)
       except OSError as err:
         raise NotRead(why_not_read(params, err))
       finally:
@@ -495,112 +499,6 @@ def handle(req):
         total_replacements += count if replace_all else 1
       write_regular_file(full, working, create=False)
       send({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "replacements": total_replacements}})
-      return
-    if method == "find":
-      base = check_gv_path(params.get("path", "."))
-      if os.path.islink(base):
-        raise PermissionError("Refused symlink find")
-      pattern = params.get("pattern", "*")
-      limit = max(1, min(500, int(params.get("limit", 100))))
-      matches = []
-      for root_dir, dirs, files in os.walk(base, followlinks=False):
-        if not is_within_root(os.path.realpath(root_dir)):
-          dirs[:] = []
-          continue
-        dirs[:] = [d for d in dirs if not is_prot_gv(os.path.join(root_dir, d)) and not os.path.islink(os.path.join(root_dir, d))]
-        for name in files:
-          full_item = os.path.join(root_dir, name)
-          if is_prot_gv(full_item) or os.path.islink(full_item) or not is_within_root(os.path.realpath(full_item)):
-            continue
-          rel_item = os.path.relpath(full_item, ROOT)
-          rel_base = os.path.relpath(full_item, base)
-          if (
-            fnmatch.fnmatch(name, pattern)
-            or fnmatch.fnmatch(rel_item, pattern)
-            or fnmatch.fnmatch(rel_base, pattern)
-            or (pattern.startswith("**/") and fnmatch.fnmatch(rel_base, pattern[3:]))
-          ):
-            matches.append(rel_item)
-            if len(matches) >= limit:
-              break
-        if len(matches) >= limit:
-          break
-      send({"jsonrpc": "2.0", "id": rid, "result": {"files": matches}})
-      return
-    if method == "grep":
-      base = check_gv_path(params.get("path", "."))
-      if os.path.islink(base):
-        raise PermissionError("Refused symlink grep")
-      pattern = params.get("pattern", "")
-      if not isinstance(pattern, str) or not pattern:
-        raise ValueError("grep requires non-empty pattern")
-      use_regex = bool(params.get("regex", False))
-      glob_filter = params.get("glob")
-      if glob_filter is not None and not isinstance(glob_filter, str):
-        glob_filter = None
-      limit = max(1, min(500, int(params.get("limit", 200))))
-      max_file_bytes = 512 * 1024
-      try:
-        rx = re.compile(pattern if use_regex else re.escape(pattern))
-      except re.error as re_err:
-        raise ValueError(f"Invalid grep pattern: {re_err}")
-      matches = []
-      def matches_glob(full_item):
-        if not glob_filter:
-          return True
-        name = os.path.basename(full_item)
-        rel_root = os.path.relpath(full_item, ROOT)
-        rel_base = os.path.relpath(full_item, base) if os.path.isdir(base) else name
-        if (
-          fnmatch.fnmatch(name, glob_filter)
-          or fnmatch.fnmatch(rel_root, glob_filter)
-          or fnmatch.fnmatch(rel_base, glob_filter)
-          or (glob_filter.startswith("**/") and fnmatch.fnmatch(rel_base, glob_filter[3:]))
-        ):
-          return True
-        return False
-      def scan_file(full_item):
-        if is_prot_gv(full_item) or os.path.islink(full_item) or not is_within_root(os.path.realpath(full_item)):
-          return
-        if not matches_glob(full_item):
-          return
-        try:
-          fd = os.open(full_item, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-        except OSError:
-          return
-        try:
-          st = os.fstat(fd)
-          if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
-            return
-          with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
-            fd = -1
-            content = f.read(max_file_bytes)
-        except Exception:
-          return
-        finally:
-          if fd >= 0:
-            try:
-              os.close(fd)
-            except Exception:
-              pass
-        rel_item = os.path.relpath(full_item, ROOT)
-        for lineno, line in enumerate(content.splitlines(), 1):
-          if rx.search(line):
-            matches.append(f"{rel_item}:{lineno}:{line[:400]}")
-            if len(matches) >= limit:
-              return
-      if os.path.isfile(base):
-        scan_file(base)
-      else:
-        for root_dir, dirs, files in os.walk(base, followlinks=False):
-          dirs[:] = [d for d in dirs if not is_prot_gv(os.path.join(root_dir, d)) and not os.path.islink(os.path.join(root_dir, d))]
-          for name in files:
-            scan_file(os.path.join(root_dir, name))
-            if len(matches) >= limit:
-              break
-          if len(matches) >= limit:
-            break
-      send({"jsonrpc": "2.0", "id": rid, "result": {"matches": matches}})
       return
 ${PYTHON_SSH_PTY_KEEPER_DISPATCH}
     if method == "pty_open":
@@ -947,7 +845,7 @@ try:
       continue
     if req.get("method") == "exec":
       COMMANDS[req.get("id")] = new_command()
-    if req.get("method") == "read":
+    if req.get("method") in READERS:
       READS[req.get("id")] = False
     threading.Thread(target=handle, args=(req,), daemon=True).start()
 finally:
@@ -956,10 +854,13 @@ finally:
   os._exit(0)
 `.trim();
 
+/** The same for `python3 -c`: one argument can have 128 KB, and it doesn't fit into that as it is. */
+export function sshToolProgram(): string {
+  return `import base64, zlib; exec(zlib.decompress(base64.b64decode('${deflateSync(PYTHON_SSH_TOOL_SHIM).toString('base64')}')))`;
+}
+
 export function buildSshToolShimRemoteCommand(remoteCwd?: string): string {
-  // One argument can have 128 KB, which the program would soon not fit into as it is.
-  const packed = deflateSync(PYTHON_SSH_TOOL_SHIM).toString('base64');
-  const pyCmd = `python3 -u -c "import base64, zlib; exec(zlib.decompress(base64.b64decode('${packed}')))"`;
+  const pyCmd = `python3 -u -c "${sshToolProgram()}"`;
   if (remoteCwd) {
     return `cd -- ${posixSingleQuote(remoteCwd)} && ${pyCmd}`;
   }
@@ -1328,8 +1229,8 @@ export class SshToolShimClient {
     };
     const onAbort = (): void => {
       giveUp('aborted');
-      if (method !== 'read') return;
-      // A large file is read there for a while.
+      if (!['read', 'find', 'grep'].includes(method)) return;
+      // It goes on there for a while with large files, or many of them.
       try {
         this.send('cancel', { requestId: id }).answer.catch(() => {});
       } catch { /* the connection is gone, and with it the reading */ }
@@ -1421,7 +1322,7 @@ export class SshToolShimClient {
     const safeParams =
       (tool === 'exec' || tool === 'pty_open' || tool === 'mcp_spawn') && params['env'] && typeof params['env'] === 'object'
         ? { ...params, env: sanitizeRemoteEnv(params['env'] as Record<string, string | undefined>) }
-        : params;
+        : tool === 'find' || tool === 'grep' ? readySearch(tool, params) : params;
     await this.connect();
     if (signal?.aborted) {
       throw new Error(`Remote SSH tool "${tool}" aborted`);
@@ -1534,11 +1435,12 @@ export function installSshToolOverrides(
 
   /** Where paths led on the other computer the last time; `undefined` for one without a link. Only that computer can say it. */
   const places = new Map<string, PlaceThere | undefined>();
-  const pathOf = (input: unknown): string => String((input as { readonly path?: unknown } | null)?.path ?? '');
-  /** A tool for a file. The user is asked about the file that is really read or changed, as on this computer. */
+  const namedPath = (input: unknown): string => String((input as { readonly path?: unknown } | null)?.path ?? '');
+  /** A tool for a file or a folder. The user is asked about the one that is really read or changed, as on this computer. */
   const wrapFileTool = (
     name: string,
     handler: (input: Record<string, unknown>, judged: JudgedCall, ctx: ToolExecutionContext) => Promise<ToolRunOutput>,
+    pathOf = namedPath,
   ): void => {
     const existing = registry.get(name);
     if (!existing) return;
@@ -1574,37 +1476,58 @@ export function installSshToolOverrides(
     });
   };
 
+  const numberIn = (input: Record<string, unknown>, ...names: readonly string[]): number | undefined => {
+    const value = names.map((name) => input[name]).find((one): one is number => typeof one === 'number' && one >= 1);
+    return value === undefined ? undefined : Math.floor(value);
+  };
+  const overSsh = (shown: ToolRunOutput, name = ''): ToolRunOutput => (shown.ok ? { ...shown, summary: `${shown.summary ?? name} over SSH` } : shown);
+
   const readHere = registry.get('read');
   const readThere = createRemoteReader((params, signal) => sshClient.invokeTool('read', params, signal), sshClient.target.destination);
   wrapFileTool('read', async (input, judged, ctx) => {
-    const path = pathOf(input);
+    const path = namedPath(input);
     // What is attached to the conversation is on this computer, and so are the long answers that GoodVibes has kept.
     if (readHere && (path.startsWith(ATTACHMENT_PATH) || path.startsWith('$TMPDIR/'))) return readHere.execute(input, ctx);
-    const numberIn = (...names: readonly string[]): number | undefined => {
-      const value = names.map((name) => input[name]).find((one): one is number => typeof one === 'number' && one >= 1);
-      return value === undefined ? undefined : Math.floor(value);
-    };
-    const startLine = numberIn('startLine', 'offset') ?? 1;
-    const limit = numberIn('limit');
-    const shown = await readThere({
+    const startLine = numberIn(input, 'startLine', 'offset') ?? 1;
+    const limit = numberIn(input, 'limit');
+    return overSsh(await readThere({
       path,
       startLine,
-      startColumn: numberIn('startColumn'),
-      endLine: numberIn('endLine') ?? (limit === undefined ? undefined : startLine + limit - 1),
+      startColumn: numberIn(input, 'startColumn'),
+      endLine: numberIn(input, 'endLine') ?? (limit === undefined ? undefined : startLine + limit - 1),
       pages: typeof input['pages'] === 'string' ? input['pages'] : undefined,
-    }, ctx, judged);
-    return shown.ok ? { ...shown, summary: `${shown.summary ?? path} over SSH` } : shown;
+    }, ctx, judged), path);
   });
 
+  const searchThere = createRemoteSearch((tool, params, signal) => sshClient.invokeTool(tool, params, signal), (listener) => sshClient.onNotification(listener));
+  const folderOf = (input: unknown): string => {
+    const { dir, path } = input as { readonly dir?: unknown; readonly path?: unknown };
+    return [dir, path].find((one): one is string => typeof one === 'string' && one.trim() !== '') ?? '';
+  };
+  wrapFileTool('glob', async (input, judged, ctx) => overSsh(await searchThere.glob({
+    pattern: String(input['pattern'] ?? '*'),
+    dir: folderOf(input) || undefined,
+    maxResults: numberIn(input, 'maxResults', 'limit'),
+    offset: numberIn(input, 'offset'),
+  }, ctx, judged)), folderOf);
+  wrapFileTool('grep', async (input, judged, ctx) => overSsh(await searchThere.grep({
+    query: String(input['query'] ?? input['pattern'] ?? ''),
+    dir: folderOf(input) || undefined,
+    regex: input['regex'] === true,
+    glob: typeof input['glob'] === 'string' ? input['glob'] : undefined,
+    maxMatches: numberIn(input, 'maxMatches', 'limit'),
+    offset: numberIn(input, 'offset'),
+  }, ctx, judged)), folderOf);
+
   wrapFileTool('write', async (input, judged, { signal }) => {
-    const path = pathOf(input);
+    const path = namedPath(input);
     const content = String(input['content'] ?? '');
     await throughLinks((params) => sshClient.invokeTool('write', params, signal), { path, content }, judged);
     return { ok: true, output: `Wrote ${content.length} bytes to ${path} on ${sshClient.target.destination}`, summary: `Wrote ${path} over SSH` };
   });
 
   wrapFileTool('edit', async (input, judged, { signal }) => {
-    const path = pathOf(input);
+    const path = namedPath(input);
     const rawTarget = typeof input['target'] === 'string'
       ? input['target']
       : typeof input['oldString'] === 'string'
@@ -1641,7 +1564,7 @@ export function installSshToolOverrides(
   });
 
   wrapFileTool('multi_edit', async (input, judged, { signal }) => {
-    const path = pathOf(input);
+    const path = namedPath(input);
     const rawEdits = Array.isArray(input['edits']) ? input['edits'] : [];
     const edits = rawEdits.map((rawEdit) => {
       const e = (rawEdit && typeof rawEdit === 'object' ? rawEdit : {}) as Record<string, unknown>;
@@ -1695,48 +1618,6 @@ export function installSshToolOverrides(
   }, {
     inputSchema: remoteExecInput,
     description: 'Execute a shell command in the workspace. It runs until it is done, however long that takes, unless it is stopped.',
-  });
-
-  wrapTool('glob', async (input, signal) => {
-    const pattern = String(input['pattern'] ?? '*');
-    const rawDir = typeof input['dir'] === 'string' && input['dir'].trim()
-      ? input['dir']
-      : typeof input['path'] === 'string' && input['path'].trim()
-        ? input['path']
-        : '.';
-    const rawLimit = typeof input['maxResults'] === 'number' && input['maxResults'] > 0
-      ? Math.floor(input['maxResults'])
-      : typeof input['limit'] === 'number' && input['limit'] > 0
-        ? Math.floor(input['limit'])
-        : 200;
-    const res = await sshClient.invokeTool('find', { path: rawDir, pattern, limit: rawLimit }, signal) as { files?: string[] };
-    const files = Array.isArray(res?.files) ? res.files : [];
-    return { ok: true, output: files.join('\n') || '(no matches)', summary: `${files.length} files over SSH` };
-  });
-
-  wrapTool('grep', async (input, signal) => {
-    const pattern = String(input['query'] ?? input['pattern'] ?? '');
-    const rawDir = typeof input['dir'] === 'string' && input['dir'].trim()
-      ? input['dir']
-      : typeof input['path'] === 'string' && input['path'].trim()
-        ? input['path']
-        : '.';
-    const regex = Boolean(input['regex'] ?? false);
-    const glob = typeof input['glob'] === 'string' && input['glob'].trim() ? input['glob'] : undefined;
-    const rawLimit = typeof input['maxMatches'] === 'number' && input['maxMatches'] > 0
-      ? Math.floor(input['maxMatches'])
-      : typeof input['limit'] === 'number' && input['limit'] > 0
-        ? Math.floor(input['limit'])
-        : 200;
-    const res = await sshClient.invokeTool('grep', {
-      path: rawDir,
-      pattern,
-      regex,
-      ...(glob ? { glob } : {}),
-      limit: rawLimit,
-    }, signal) as { matches?: string[] };
-    const matches = Array.isArray(res?.matches) ? res.matches : [];
-    return { ok: true, output: matches.join('\n') || '(no matches)', summary: `${matches.length} matches over SSH` };
   });
 
   for (const tool of registry.list()) {

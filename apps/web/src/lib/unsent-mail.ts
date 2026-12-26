@@ -12,9 +12,13 @@ const storageKey = (hostId: string, id: string): string => `${PREFIX}${hostId}:$
 function parse(stored: string | null): UnsentMail | undefined {
   if (!stored) return undefined;
   try {
-    const { to, subject, body, from, answers, draftId } = JSON.parse(stored) as Partial<UnsentMail>;
+    const { to, subject, body, from, answers, draftId, files, takenOff } = JSON.parse(stored) as Partial<UnsentMail>;
     if (typeof to !== 'string' || typeof subject !== 'string' || typeof body !== 'string') return undefined;
-    return { to, subject, body, ...(from === undefined ? {} : { from }), ...(answers ? { answers } : {}), ...(draftId ? { draftId } : {}) };
+    return {
+      to, subject, body,
+      ...(from === undefined ? {} : { from }), ...(answers ? { answers } : {}), ...(draftId ? { draftId } : {}),
+      ...(files ? { files } : {}), ...(takenOff ? { takenOff } : {}),
+    };
   } catch {
     return undefined;
   }

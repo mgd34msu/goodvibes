@@ -26,6 +26,8 @@ import {
   GoodVibesRpcError,
   isStopping,
   newIdempotencyKey,
+  nameOfProgram,
+  programState,
   secretPromptIn,
   suggestedNextMessage,
   type ClientRuntimeState,
@@ -40,7 +42,6 @@ import {
   type ApprovalAnswer,
   type ApprovalScope,
   type DriverId,
-  type DriverStatusRecord,
   type MessageRecord,
   type ProgramCommands,
   type ProgramRef,
@@ -90,6 +91,7 @@ import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, keyOfSending, useDraft, type DraftFile } from '../lib/drafts.ts';
+import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
@@ -213,12 +215,6 @@ export async function retryFailedTurn(params: {
       : {}),
   }, { idempotencyKey: newIdempotencyKey() });
   return true;
-}
-
-function driverBadge({ installed, authenticated, signInUnknown }: DriverStatusRecord): string {
-  if (!installed) return 'missing';
-  if (authenticated) return 'ready';
-  return signInUnknown ? 'installed' : 'unauth';
 }
 
 function StopButton({ isStopping: isBeingStopped, title, onStop }: {
@@ -989,7 +985,7 @@ export function ChatView(props: {
     setMentionFiles([]);
   };
 
-  const ingestFiles = async (fileList: FileList | File[]): Promise<void> => {
+  const ingestFiles = async (fileList: FileList | readonly File[]): Promise<void> => {
     const next: DraftFile[] = [];
     const unread: string[] = [];
     for (const file of Array.from(fileList)) {
@@ -1061,7 +1057,7 @@ export function ChatView(props: {
           : undefined;
         if (!isCurrent() || activeSessionIdRef.current !== activeSessionId) return;
         if (!own?.program) {
-          onNotify(`Unknown command "${raw.split(/\s+/)[0]}". Press Ctrl+K for the Command Palette.`, 'info');
+          onNotify(`There is no command "${raw.split(/\s+/)[0]}". Ctrl+K finds every action.`, 'info');
           return;
         }
       }
@@ -1099,12 +1095,14 @@ export function ChatView(props: {
   const handleDrop = (e: DragEvent<HTMLDivElement>): void => {
     e.preventDefault();
     setDragging(false);
-    if (e.dataTransfer.files?.length) void ingestFiles(e.dataTransfer.files);
+    const { files, problems } = droppedFiles(e.dataTransfer);
+    if (files.length > 0) void ingestFiles(files);
+    if (problems.length > 0) onNotify(problems.join(' '), 'error');
   };
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>): void => {
-    const files = e.clipboardData?.files;
-    if (files && files.length > 0) {
+    const files = pastedFiles(e.clipboardData);
+    if (files.length > 0) {
       e.preventDefault();
       void ingestFiles(files);
     }
@@ -1138,7 +1136,7 @@ export function ChatView(props: {
         return;
       }
       onSelectSession(forked.id, { freshlyCreated: true });
-      onNotify('Forked session from selected message', 'success');
+      onNotify('This is a new chat with the messages up to there.', 'success');
     } catch (err) {
       if (
         !unmountedRef.current
@@ -1178,7 +1176,7 @@ export function ChatView(props: {
         savePersistedTurnFailures(next);
         return next;
       });
-      onNotify(`Rewound conversation (${res.removedMessages} newer messages removed)`, 'info');
+      onNotify(`The chat goes on from there. ${res.removedMessages === 1 ? '1 newer message is' : `${res.removedMessages} newer messages are`} gone.`, 'info');
     } catch (err) {
       if (!unmountedRef.current && activeClientRef.current === reqClient && hostGenRef.current === reqHostGen) notifyRpcErr(err);
     }
@@ -1602,7 +1600,7 @@ export function ChatView(props: {
                 liveFailure,
               })
             : undefined;
-          const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'Turn failed' : undefined);
+          const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'No reason was given.' : undefined);
           const hasFailureRow = Boolean(!isTurnActive && failureText);
 
           const { start, end } = scroll.drawn;
@@ -1754,7 +1752,7 @@ export function ChatView(props: {
                 liveFailure,
               })
             : undefined;
-          const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'Turn failed' : undefined);
+          const failureText = liveFailure ?? failedTrailingDisplay?.extractedError ?? (failedTrailing ? failedTrailing.content || 'No reason was given.' : undefined);
           if (!failureText || isTurnActive || isLoading) return null;
           return (
             <TurnFailureRow
@@ -2320,7 +2318,7 @@ export function ChatView(props: {
 
             <div className="gv-composer-choices">
               <select
-                aria-label="Session harness"
+                aria-label="Program for this chat"
                 className="gv-composer-harness-select"
                 value={activeDriverId}
                 onFocus={() => { void client?.openDrivers().catch(() => {}); }}
@@ -2341,7 +2339,7 @@ export function ChatView(props: {
                 {DRIVER_IDS.map((id) => {
                   const st = drivers.find((d) => d.id === id);
                   return (
-                    <option key={id} value={id}>{id}{st ? ` (${driverBadge(st)})` : ''}</option>
+                    <option key={id} value={id}>{nameOfProgram(id)}{st ? ` (${programState(st)})` : ''}</option>
                   );
                 })}
               </select>
@@ -2450,28 +2448,28 @@ export function ChatView(props: {
               className="gv-suggestion-chip"
               onClick={() => setComposer('Inspect the working tree and summarize recent changes.')}
             >
-              Inspect working tree
+              Sum up what changed
             </button>
             <button
               type="button"
               className="gv-suggestion-chip"
               onClick={() => onOpenInspectorTab('git')}
             >
-              Review Diff &amp; Worktrees
+              Look at the changes
             </button>
             <button
               type="button"
               className="gv-suggestion-chip"
               onClick={() => onOpenInspectorTab('fleet')}
             >
-              Check Agent Fleet
+              See the agents
             </button>
             <button
               type="button"
               className="gv-suggestion-chip"
               onClick={() => onOpenSettings('harnesses')}
             >
-              Models &amp; Harnesses
+              Set up programs and models
             </button>
             <ImportButton className="gv-suggestion-chip" />
           </div>
@@ -2587,9 +2585,9 @@ export function ChatView(props: {
 
       <ConfirmDialog
         open={confirmRewind !== null}
-        title="Rewind Conversation?"
-        message="Remove all messages after the selected point in this conversation? This cannot be undone."
-        confirmLabel="Rewind"
+        title="Go Back to This Message?"
+        message="Everything after it is deleted from this chat. This can't be undone."
+        confirmLabel="Go Back"
         danger
         onCancel={() => setConfirmRewind(null)}
         onConfirm={() => {

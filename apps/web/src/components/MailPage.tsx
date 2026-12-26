@@ -1,8 +1,9 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, PenLine, Reply, Trash2 } from 'lucide-react';
 import {
   deleteDraft,
   draftToWrite,
+  filesOfMail,
   loadAwaitedMails,
   loadMailAccounts,
   MAIL_SEARCH_PAUSE_MS,
@@ -18,18 +19,21 @@ import {
   type GoodVibesClient,
   type MailAccounts,
   type MailOnServer,
+  type MailSender,
   type UnsentMail,
 } from '@goodvibes/client-runtime';
 import { MAIL_IS_INCOMPLETE } from '@goodvibes/contracts';
+import { fileAtHand, filesOfMails, mailInWork, useMailFiles } from '../lib/mail-files.ts';
 import { isRead as isKnown, useListReading, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpRequiredError, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
-import { forgetUnsentMail, keepUnsentMail, unsentMail } from '../lib/unsent-mail.ts';
+import { forgetUnsentMail, unsentMail } from '../lib/unsent-mail.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-list.ts';
 import { useListPlace } from '../lib/use-list-place.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
+import { ListParts } from './ListParts.tsx';
 import { MailAttachments, MailContent, type MailAttachment } from './MailAttachments.tsx';
 import { MailForm, type MailBusy } from './MailForm.tsx';
 import { MailSetup } from './MailSetup.tsx';
@@ -76,31 +80,35 @@ const NEW_MAIL = 'new';
 
 const keptAs = (opened: Opened): string => (opened.kind === 'mail' ? opened.mail.id : NEW_MAIL);
 
-const mailTime = (at: number): string => new Date(at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+/** Made once, because that takes longer than drawing a row. */
+const MAIL_TIME = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
 
-/** Drawn again only when the mails change, not at every key pressed in a field beside them. */
-const MailRows = memo(function MailRows({ mails, client, onOpen, onNotify }: {
-  readonly mails: readonly Mail[];
+interface MailRowActions {
   readonly client: GoodVibesClient | null;
   readonly onOpen: (mail: Mail) => void;
   readonly onNotify: Notify;
-}) {
-  return mails.map((mail) => {
-    const isOwn = mail.folder === 'sent' || mail.folder === 'drafts';
-    return (
-      <div key={mail.id} className="gv-card" data-row={mail.id}>
-        <div className="gv-row-between">
-          <strong style={{ minWidth: 0 }}>{mail.subject || '(no subject)'}</strong>
-          <button type="button" className="gv-btn" aria-label={`Read ${mail.subject || 'mail without a subject'}`} onClick={() => onOpen(mail)}>Read</button>
-        </div>
-        <div className="gv-muted" style={{ fontSize: 12 }}>
-          {isOwn ? `To: ${mail.toAddr}` : `From: ${mail.fromAddr}`} · {mailTime(mail.receivedAt)}
-        </div>
-        <div>{mail.body}</div>
-        <MailAttachments client={client} attachments={mail.attachments} onNotify={onNotify} />
+}
+
+const MailRow = memo(function MailRow({ mail, client, onOpen, onNotify }: MailRowActions & { readonly mail: Mail }) {
+  const isOwn = mail.folder === 'sent' || mail.folder === 'drafts';
+  return (
+    <div className="gv-card" data-row={mail.id}>
+      <div className="gv-row-between">
+        <strong style={{ minWidth: 0 }}>{mail.subject || '(no subject)'}</strong>
+        <button type="button" className="gv-btn" aria-label={`Read ${mail.subject || 'mail without a subject'}`} onClick={() => onOpen(mail)}>Read</button>
       </div>
-    );
-  });
+      <div className="gv-muted" style={{ fontSize: 12 }}>
+        {isOwn ? `To: ${mail.toAddr}` : `From: ${mail.fromAddr}`} · {MAIL_TIME.format(mail.receivedAt)}
+      </div>
+      <div>{mail.body}</div>
+      <MailAttachments client={client} attachments={mail.attachments} onNotify={onNotify} />
+    </div>
+  );
+});
+
+/** Gone through only when a mail changes, not at every key pressed in a field beside them, and then only that mail is drawn again. */
+const MailRows = memo(function MailRows({ mails, ...actions }: MailRowActions & { readonly mails: readonly Mail[] }) {
+  return <ListParts rows={mails}>{(mail) => <MailRow mail={mail} {...actions} />}</ListParts>;
 });
 
 function OpenedMail({ mail, isLoading, client, onNotify }: {
@@ -114,7 +122,7 @@ function OpenedMail({ mail, isLoading, client, onNotify }: {
       <strong style={{ overflowWrap: 'anywhere' }}>{mail.subject || '(no subject)'}</strong>
       <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
         From: {mail.fromAddr}{mail.toAddr ? ` · To: ${mail.toAddr}` : ''}
-        {mail.replyTo ? ` · Reply to: ${mail.replyTo}` : ''} · {mailTime(mail.receivedAt)}
+        {mail.replyTo ? ` · Reply to: ${mail.replyTo}` : ''} · {MAIL_TIME.format(mail.receivedAt)}
       </div>
       {mail.isIncomplete && <div className="gv-muted">{MAIL_IS_INCOMPLETE}</div>}
       {isLoading
@@ -231,10 +239,19 @@ export function MailPage(props: {
   const answering = opened?.kind === 'mail' && opened.mail.folder !== 'drafts' ? opened.mail : undefined;
   const draft = opened?.kind === 'mail' && opened.mail.folder === 'drafts' && !opened.isLoading ? opened.mail : undefined;
   const usualSender = (answering && senderOfAccount(senders, answering.accountId)) ?? senders[0];
+  const senderOf = (mail: UnsentMail): MailSender | undefined => senders.find(({ id }) => id === mail.from) ?? usualSender;
+  const inWork = mailInWork(hostId, opened ? keptAs(opened) : '');
+  const filesNow = useMailFiles(inWork);
+  // A file that has arrived is in the mail as it is kept.
+  useLayoutEffect(() => setWritten((now) => now && (inWork.read() ?? now)), [filesNow]);
 
   const write = (mail: UnsentMail): void => {
     setWritten(mail);
     setAsked((n) => n + 1);
+  };
+  const change = (mail: UnsentMail): void => {
+    setWritten(mail);
+    inWork.keep(mail);
   };
   const showMail = async (mail: Mail): Promise<void> => {
     open({ kind: 'mail', mail, isLoading: true });
@@ -257,6 +274,7 @@ export function MailPage(props: {
    * the drafts any more, or has another text now, is closed with it.
    */
   const drop = useStableCallback((id: string, isDraftOver = false): void => {
+    filesOfMails.forget(mailInWork(hostId, id));
     forgetUnsentMail(hostId, id);
     if (!opened || keptAs(opened) !== id) return;
     if (opened.kind === 'new' || (isDraftOver && opened.mail.folder === 'drafts')) back();
@@ -264,7 +282,7 @@ export function MailPage(props: {
   });
   const hand = async (id: string, mail: UnsentMail, how: MailBusy): Promise<void> => {
     if (busy) return;
-    const from = senders.find((one) => one.id === mail.from) ?? usualSender;
+    const from = senderOf(mail);
     setBusy({ id, with: how });
     await run((c) => (how === 'send' ? sendMail(c, mail, from) : saveDraft(c, mail, from)), async ({ remark }) => {
       drop(id, true);
@@ -278,7 +296,11 @@ export function MailPage(props: {
   };
   const remove = async ({ id }: Mail): Promise<void> => {
     setToDelete(undefined);
-    await run((c) => deleteDraft(c, id), async (remark) => {
+    await run(async (c) => {
+      const remark = await deleteDraft(c, id);
+      filesOfMails.discard(c, mailInWork(hostId, id));
+      return remark;
+    }, async (remark) => {
       drop(id, true);
       if (remark) onNotify(remark, 'info');
       await loadMails();
@@ -352,7 +374,8 @@ export function MailPage(props: {
               )}
             </div>
             {opened.kind === 'mail' && <OpenedMail {...opened} key={opened.mail.id} client={client} onNotify={onNotify} />}
-            {written && (
+            {/* What a draft has attached comes with the whole of it. */}
+            {written && (draft || opened.kind === 'new' || answering) && (
               <MailForm
                 key={keptAs(opened)}
                 mail={written}
@@ -360,16 +383,28 @@ export function MailPage(props: {
                 senders={senders}
                 usualSender={usualSender}
                 notice={answering && written.from === undefined ? otherSenderNotice(senders, answering) : undefined}
-                files={draft?.attachments?.map(({ filename }) => filename)}
+                files={filesOfMail(written, draft)}
+                filesNow={filesNow}
                 busy={busy?.id === keptAs(opened) ? busy.with : undefined}
                 canSend={busy === undefined}
-                onChange={(mail) => {
-                  setWritten(mail);
-                  keepUnsentMail(hostId, keptAs(opened), mail);
+                onChange={change}
+                onAddFiles={(files, problems = []) => {
+                  if (!client) return;
+                  change(written);
+                  void filesOfMails.add(client, inWork, senderOf(written)?.id || undefined, files.map(fileAtHand));
+                  if (problems.length > 0) filesOfMails.tell(inWork, problems);
+                }}
+                onRemoveFile={(file) => {
+                  if (!client) return;
+                  change(written);
+                  void filesOfMails.remove(client, inWork, file);
                 }}
                 onSend={() => void hand(keptAs(opened), written, 'send')}
                 onSaveDraft={() => void hand(keptAs(opened), written, 'draft')}
-                onDiscard={() => drop(keptAs(opened))}
+                onDiscard={() => {
+                  if (client) filesOfMails.discard(client, inWork);
+                  drop(keptAs(opened));
+                }}
               />
             )}
           </>

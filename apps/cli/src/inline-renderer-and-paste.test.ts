@@ -12,7 +12,7 @@ import { startDaemon } from '@goodvibes/daemon';
 import { runContained, spawnContainedProcess } from '@goodvibes/sandbox';
 import { runCli } from './cli.ts';
 import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts';
-import { PYTHON_SSH_TOOL_SHIM, SshToolShimClient, parseSshTarget } from './ssh-remote.ts';
+import { sshToolProgram, SshToolShimClient, parseSshTarget } from './ssh-remote.ts';
 import { CURSOR_MARKER, InlineViewportRenderer } from './tui/accessible.ts';
 import { safeTerminalLink as sanitizeSafeTerminalLink } from './tui/ansi-sanitize.ts';
 import {
@@ -39,6 +39,7 @@ import {
   wrapAnsiLineDetailed,
 } from './tui/width.ts';
 import { paintWorkTree } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -660,7 +661,7 @@ describe('inline renderer and paste', () => {
     expect(sgrLine[1]?.underline).toBe(false);
   });
 
-  test('PYTHON_SSH_TOOL_SHIM write refuses FIFOs (O_NONBLOCK+S_ISREG) and symlinks without hanging', async () => {
+  test('write over SSH refuses FIFOs (O_NONBLOCK+S_ISREG) and symlinks without hanging', async () => {
     const remoteDir = makeTmp('gv-r4-12-ssh-');
     const fifoPath = join(remoteDir, 'hang.fifo');
     const mkfifoRes = await runContained(['mkfifo', fifoPath], {
@@ -681,7 +682,7 @@ describe('inline renderer and paste', () => {
       {
         cwd: remoteDir,
         spawnImpl: () =>
-          spawnContainedProcess(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+          spawnContainedProcess(['python3', '-u', '-c', sshToolProgram()], {
             cwd: remoteDir,
             sandboxPolicy: 'host',
             stdin: 'pipe',
@@ -732,7 +733,7 @@ describe('inline renderer and paste', () => {
       expandedIds: new Set(),
       foldedIds: new Set(),
     });
-    for (const row of wideTree.lines) {
+    for (const row of wideTree.lines.filter(isLine)) {
       expect(row.length).toBe(33);
       const last = row[32]!;
       if (last.char !== '') {

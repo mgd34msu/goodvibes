@@ -1,4 +1,4 @@
-import { BUN_ANSWERS, BUN_CALLS } from './mount-helper.ts';
+import { BUN_ANSWERS, BUN_CALLS, HELPER } from './mount-helper.ts';
 import { LANDLOCK_HAS_SOCKETS } from './mounts.ts';
 import { KEEP_FOLDER } from './own-bun.ts';
 import { BUN_TREES } from './tree-answers.ts';
@@ -11,7 +11,8 @@ import { BUN_TREES } from './tree-answers.ts';
  * Whoever ends the command sends the signal to its whole group or to this process, so it is passed on. INT and QUIT come
  * from a terminal, which sends them to the command too.
  */
-export const SHELL_WAITS = `p=
+export const SHELL_WAITS = `# ${HELPER}
+p=
 early=
 pass() {
   if [ -z "$p" ]; then
@@ -31,10 +32,11 @@ trap 'pass TERM' TERM
 trap 'pass USR1' USR1
 trap 'pass USR2' USR2
 ${KEEP_FOLDER}
-exec 3<&0
-BUN_BE_BUN=1 "$@" <&3 3<&- &
+# Not as 3, which the command may have open.
+exec 8<&0
+BUN_BE_BUN=1 "$@" <&8 8<&- &
 p=$!
-exec 3<&- 9<&-
+exec 8<&- 9<&-
 [ -z "$early" ] || pass "$early"
 while :; do
   wait "$p"
@@ -224,6 +226,8 @@ const command = startOther(all.with(START + 1, numbers + ",say=" + pair[1] + ",a
 const said = pair[0];
 call("close", pair[1]);
 call("close", 9);
+// What everything that belongs to the command is told isn't meant for this process: HUP, INT, QUIT, USR1, USR2, TERM.
+for (const signal of [1, 2, 3, 10, 12, 15]) call("rt_sigaction", signal, new BigUint64Array([1n, 0n, 0n, 0n]), 0, 8);
 call("prctl", 15, "to " + command, 0, 0, 0);
 
 // Makes what is missing in a store. Each thing in it has a name that is never used again.

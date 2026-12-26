@@ -229,7 +229,7 @@ export class ShareLinkStore {
     let expiresAt: number;
     if (input.expiresAt !== undefined) {
       if (!Number.isFinite(input.expiresAt) || input.expiresAt <= now) {
-        throw new Error('Share link expiresAt must be in the future');
+        throw new Error('The link would have ended already. Choose a later time.');
       }
       expiresAt = Math.min(Math.floor(input.expiresAt), now + MAX_SHARE_LINK_TTL_MS);
     } else {
@@ -242,14 +242,14 @@ export class ShareLinkStore {
     }
     const rawMaxUses = input.maxUses ?? 1;
     if (!Number.isInteger(rawMaxUses) || rawMaxUses < 1 || rawMaxUses > MAX_SHARE_LINK_USES) {
-      throw new Error(`Share link maxUses must be an integer between 1 and ${MAX_SHARE_LINK_USES}`);
+      throw new Error(`A link can be opened between 1 and ${MAX_SHARE_LINK_USES.toLocaleString('en-US')} times.`);
     }
     let passcodeHash: string | null = null;
     if (input.passcode !== undefined) {
       const trimmedPasscode = input.passcode.trim();
       if (trimmedPasscode.length > 0) {
         if (trimmedPasscode.length > 128) {
-          throw new Error('Share link passcode must be at most 128 characters');
+          throw new Error('The passcode of a link has at most 128 characters.');
         }
         passcodeHash = hashPasscodeScrypt(trimmedPasscode);
       }
@@ -259,7 +259,7 @@ export class ShareLinkStore {
       'SELECT COUNT(*) AS count FROM mod_share_links WHERE revoked_at IS NULL AND expires_at > ?',
     ).get(now)?.count ?? 0;
     if (activeCount >= MAX_ACTIVE_SHARE_LINKS) {
-      throw new Error(`Maximum active share links (${MAX_ACTIVE_SHARE_LINKS}) reached; revoke unused links first.`);
+      throw new Error(`There are ${MAX_ACTIVE_SHARE_LINKS.toLocaleString('en-US')} links already. End some you no longer need first.`);
     }
 
     const id = `share_${randomUUID().slice(0, 12)}`;

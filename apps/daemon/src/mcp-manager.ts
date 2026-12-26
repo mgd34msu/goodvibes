@@ -380,7 +380,7 @@ export interface DaemonMcpManager {
   readonly reconnectMcpServer: DaemonContext['reconnectMcpServer'];
   /** Deletes the sign-in of a server and connects it again without one. */
   readonly signOutOfMcpServer: (id: string) => Promise<{ readonly afterCalls?: true | undefined }>;
-  /** A request that a call makes: a change of the server waits for it, and unless it `waits: false` it waits for a change that is to come. */
+  /** A request that a call makes: a change of the server waits for it, and it waits for a change that is to come. */
   readonly useMcpServer: DaemonContext['useMcpServer'];
   /** Stops a connection that is not used any more, once its calls have ended. */
   readonly stopMcpClient: (client: McpClient) => Promise<void>;
@@ -656,8 +656,8 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     }
   };
 
-  const useMcpServer: DaemonContext['useMcpServer'] = async (id, work, { signal, waits } = {}) => {
-    if (waits !== false) await whenConnectedAnew(id, signal);
+  const useMcpServer: DaemonContext['useMcpServer'] = async (id, work, { signal } = {}) => {
+    await whenConnectedAnew(id, signal);
     if (!isRunning(id)) await whenMcpServerRunsAgain(id, signal);
     signal?.throwIfAborted();
     const entry = mcpClients.get(id);

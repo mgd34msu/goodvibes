@@ -2,14 +2,21 @@
  * Writing a mail in the terminal: a new one, an answer, or a draft that is gone on with. What is filled in is kept
  * until the mail is sent, saved as a draft or discarded, so that Esc leads back to the mails without losing it.
  */
+import { join } from 'node:path';
 import {
-  deleteDraft, mailSenders, saveDraft, senderOfAccount, sendMail, type GoodVibesClient, type MailAccounts, type MailHandedIn, type MailSender, type UnsentMail,
+  deleteDraft, filesOfMail, mailSenders, saveDraft, senderOfAccount, sendMail,
+  type GoodVibesClient, type MailAccounts, type MailDraft, type MailFile, type MailHandedIn, type MailSender, type UnsentMail,
 } from '@goodvibes/client-runtime';
+import { FilesOfMails, type MailInWork } from '@goodvibes/client-runtime/mail-files';
+import { fileSizeText } from '@goodvibes/contracts';
+import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
 import { failedNotice, failure } from './modals/notice.ts';
 import { PagesScreen, type Row as PagesRow, type View as PagesView } from './pages.ts';
-import type { TuiSessionState } from './tui-state.ts';
+import { collapseHome } from './splash.ts';
+import { sessionFolderHere, type TuiSessionState } from './tui-state.ts';
+import { asTyped, closeFiles, droppedFiles, entriesLike, entriesOf, openFiles, typedPlace, type FolderEntry } from './typed-file.ts';
 
-type Page = { readonly at: 'mail' | 'from' };
+type Page = { readonly at: 'mail' | 'from' | 'add-file' };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
 
@@ -18,17 +25,35 @@ interface Unsent {
   readonly mails: Map<string, UnsentMail>;
   /** Those that are just being sent or saved. */
   readonly onTheWay: Set<string>;
+  readonly files: FilesOfMails;
+  /** The form that was opened last. It shows how the files change. */
+  form?: MailFormScreen | undefined;
 }
 
 const unsentMails = new WeakMap<TuiSessionState, Unsent>();
 
 function unsentOf(tui: TuiSessionState): Unsent {
-  const unsent = unsentMails.get(tui) ?? { mails: new Map(), onTheWay: new Set() };
+  const known = unsentMails.get(tui);
+  if (known) return known;
+  const unsent: Unsent = {
+    mails: new Map(),
+    onTheWay: new Set(),
+    files: new FilesOfMails((change) => {
+      if (unsent.form) unsent.form.during(change);
+      else change();
+    }),
+  };
   unsentMails.set(tui, unsent);
   return unsent;
 }
 
 const keptAs = (tui: TuiSessionState, id: string): string => `${tui.deps.getActiveHostSummary?.()?.id ?? ''} ${id}`;
+
+function inWorkOf(tui: TuiSessionState, id: string): MailInWork {
+  const key = keptAs(tui, id);
+  const { mails } = unsentOf(tui);
+  return { key, read: () => mails.get(key), keep: (mail) => mails.set(key, mail) };
+}
 
 /** A new mail is kept under this name, others under the id of the mail or draft. */
 export const NEW_MAIL = 'new';
@@ -44,8 +69,8 @@ export interface MailFormStart {
   readonly accountId?: string | undefined;
   /** What to know about the sender before sending an answer. */
   readonly noticeFor?: ((senders: readonly MailSender[]) => string | undefined) | undefined;
-  /** The names of the files that go along. */
-  readonly files?: readonly string[] | undefined;
+  /** The stored draft that is gone on with, with the files it has. */
+  readonly draft?: Pick<MailDraft, 'attachments'> | undefined;
   /** Back to the mails. `isDone` when nothing is left to be written. */
   readonly leave: (isDone: boolean) => void;
   /** Says something where the mails are, or below the conversation when they are closed. */
@@ -54,21 +79,36 @@ export interface MailFormStart {
 
 class MailFormScreen extends PagesScreen<Page> {
   readonly name = 'Mail';
-  private mail: UnsentMail;
-  private written: { readonly text: string } | undefined;
+  private shownText: { readonly text: string } | undefined;
   private senders: readonly MailSender[] | undefined;
-  private readonly key: string;
+  /** The folder a file is chosen in. Its entries come a moment later. */
+  private listed: { readonly folder: string; readonly entries?: readonly FolderEntry[]; readonly problem?: string } | undefined;
+  private readonly inWork: MailInWork;
   private readonly unsent: Unsent;
 
   constructor(tui: TuiSessionState, renderNow: () => void, private readonly start: MailFormStart) {
     super(tui, renderNow, { at: 'mail' });
-    this.key = keptAs(tui, start.id);
+    this.inWork = inWorkOf(tui, start.id);
     this.unsent = unsentOf(tui);
-    this.mail = this.unsent.mails.get(this.key) ?? start.mail;
-    this.written = writtenIn(this.mail);
+  }
+
+  private get key(): string {
+    return this.inWork.key;
+  }
+
+  private get mail(): UnsentMail {
+    return this.inWork.read() ?? this.start.mail;
+  }
+
+  /** The same object as long as the text is the same. */
+  private get written(): { readonly text: string } | undefined {
+    const { body } = this.mail;
+    if (this.shownText?.text !== body) this.shownText = { text: body };
+    return body.trim() ? this.shownText : undefined;
   }
 
   begin(): void {
+    this.unsent.form = this;
     this.show();
     // An answer has its address and subject already, so writing begins with the text
     if (this.start.mail.answers?.id && this.mail.answers) {
@@ -93,11 +133,15 @@ class MailFormScreen extends PagesScreen<Page> {
   }
 
   private change(part: Partial<UnsentMail>): void {
-    this.mail = { ...this.mail, ...part };
-    this.written = writtenIn(this.mail);
-    this.unsent.mails.set(this.key, this.mail);
+    this.inWork.keep({ ...this.mail, ...part });
     this.screen.editor = undefined;
     this.renderNow();
+  }
+
+  /** The files of a mail change by themselves while they are on their way. */
+  during(change: () => void): void {
+    if (this.isOver()) change();
+    else this.keepingRows(change);
   }
 
   private get sender(): MailSender | undefined {
@@ -107,12 +151,13 @@ class MailFormScreen extends PagesScreen<Page> {
 
   /** Hands the mail to the service. What is written stays when that fails. */
   private hand(done: string, call: (client: GoodVibesClient, mail: UnsentMail, from: MailSender | undefined) => Promise<MailHandedIn>): void {
-    const { mails, onTheWay } = this.unsent;
+    const { mails, onTheWay, files } = this.unsent;
     onTheWay.add(this.key);
     this.renderNow();
     const spendAgain = this.tui.onePress.spend();
     void call(this.client, this.mail, this.sender).finally(spendAgain).then(({ remark }) => {
       onTheWay.delete(this.key);
+      files.forget(this.inWork);
       mails.delete(this.key);
       this.leave(true);
       this.start.tell(done);
@@ -130,18 +175,90 @@ class MailFormScreen extends PagesScreen<Page> {
     const { to, subject } = this.mail;
     if (!to.trim()) this.say(failedNotice('Fill in who it goes to'));
     else if (!subject.trim()) this.say(failedNotice('Fill in a subject'));
-    else this.hand(`Sent to ${to.trim()}`, sendMail);
+    else if (!this.saysAdding()) this.hand(`Sent to ${to.trim()}`, sendMail);
   }
 
   private keepAsDraft(): void {
     const { to, subject, body } = this.mail;
-    if (`${to}${subject}${body}`.trim()) this.hand('Saved in Drafts', saveDraft);
-    else this.say(failedNotice('Nothing is written yet'));
+    if (!`${to}${subject}${body}`.trim() && this.files.length === 0) this.say(failedNotice('Nothing is written yet'));
+    else if (!this.saysAdding()) this.hand('Saved in Drafts', saveDraft);
   }
 
   private discard(): void {
-    this.unsent.mails.delete(this.key);
+    const { files, mails } = this.unsent;
+    files.discard(this.client, this.inWork);
+    mails.delete(this.key);
     this.leave(true);
+  }
+
+  private get files(): readonly MailFile[] {
+    return filesOfMail(this.mail, this.start.draft);
+  }
+
+  private saysAdding(): boolean {
+    const [adding] = this.unsent.files.of(this.key).onTheWay;
+    if (adding) this.say(failedNotice(`${adding.name} is still being added`));
+    return adding !== undefined;
+  }
+
+  private chooseFile(): void {
+    this.listed = undefined;
+    this.open({ at: 'add-file' });
+    this.look();
+  }
+
+  /** Lists the folder that the typed path leads into. */
+  private look(): void {
+    if (this.page.at !== 'add-file') return;
+    const { folder } = typedPlace(this.screen.search, sessionFolderHere(this.tui));
+    if (folder === this.listed?.folder) return;
+    const asked = { folder };
+    this.listed = asked;
+    const show = (found: { readonly entries: readonly FolderEntry[] } | { readonly problem: string }): void => {
+      if (this.listed !== asked) return;
+      this.listed = { ...asked, ...found };
+      if (!this.isOver()) this.renderNow();
+    };
+    void entriesOf(folder).then((entries) => show({ entries }), (err: unknown) => show({ problem: err instanceof Error ? err.message : String(err) }));
+  }
+
+  override press(ev: ModalKeyEvent, nav: ModalNav): void {
+    super.press(ev, nav);
+    this.look();
+  }
+
+  override type(text: string): void {
+    const dropped = this.page.at === 'add-file' ? droppedFiles(text) : [];
+    if (dropped.length > 1) return this.addFiles(dropped);
+    // A whole path does not go on with the one that is typed already
+    if (dropped.length === 1) this.screen.search = '';
+    super.type(text);
+    this.look();
+  }
+
+  override escape(): void {
+    super.escape();
+    this.look();
+  }
+
+  private goInto(folder: string): void {
+    this.screen.search = asTyped(folder);
+    this.screen.selectedIndex = 0;
+    this.renderNow();
+  }
+
+  private addFiles(paths: readonly string[]): void {
+    this.attempt(async () => {
+      const files = await openFiles(paths);
+      this.inWork.keep(this.mail);
+      void this.unsent.files.add(this.client, this.inWork, this.sender?.id || undefined, files).finally(() => closeFiles(files)).catch(() => {});
+      if (!this.isOver() && this.page.at === 'add-file') this.back();
+    });
+  }
+
+  private takeOff(file: MailFile): void {
+    this.inWork.keep(this.mail);
+    void this.unsent.files.remove(this.client, this.inWork, file);
   }
 
   private writeMessage(): void {
@@ -151,6 +268,7 @@ class MailFormScreen extends PagesScreen<Page> {
   protected view(page: Page): View {
     if (page.at === 'from') return this.fromView();
     if (this.unsent.onTheWay.has(this.key)) return { title: this.title, lines: [{ text: 'On its way…' }], rows: [] };
+    if (page.at === 'add-file') return this.addFileView();
     return this.mailView();
   }
 
@@ -159,9 +277,9 @@ class MailFormScreen extends PagesScreen<Page> {
   }
 
   private mailView(): View {
-    const { mail, senders, sender, written } = this;
-    const { files = [], noticeFor } = this.start;
-    const notice = mail.answers && mail.from === undefined && senders ? noticeFor?.(senders) : undefined;
+    const { mail, senders, sender, written, files } = this;
+    const { onTheWay, problems } = this.unsent.files.of(this.key);
+    const notice = mail.answers && mail.from === undefined && senders ? this.start.noticeFor?.(senders) : undefined;
     const line = (part: 'to' | 'subject', label: string, help?: string): Row => ({
       id: part,
       label,
@@ -172,7 +290,7 @@ class MailFormScreen extends PagesScreen<Page> {
       title: this.title,
       lines: [
         ...(mail.answers ? [{ text: `In reply to: ${mail.answers.subject}` }] : []),
-        ...(files.length > 0 ? [{ text: `Goes along: ${files.join(', ')}` }] : []),
+        ...problems.map((text) => ({ text, isWarning: true })),
         ...(notice ? [{ text: notice, isWarning: true }] : []),
         ...(senders?.length === 0 ? [{ text: 'No email account that can send is connected. Connect one under Mailboxes, above the mails.', isWarning: true }] : []),
       ],
@@ -188,12 +306,47 @@ class MailFormScreen extends PagesScreen<Page> {
         line('to', 'To', 'Commas go between several addresses.'),
         line('subject', 'Subject'),
         { id: 'message', label: 'Message', detail: written ? 'below' : 'nothing written yet', run: () => this.writeMessage() },
+        ...files.map((file): Row => ({
+          id: `file ${file.id}`,
+          label: file.name,
+          detail: `${fileSizeText(file.sizeBytes)}, Enter takes it off`,
+          decides: true,
+          run: () => this.takeOff(file),
+        })),
+        ...onTheWay.map(({ id, name, sizeBytes, sentBytes, stop }): Row => ({
+          id: `file ${id}`,
+          label: name,
+          detail: `${Math.floor((sentBytes / Math.max(1, sizeBytes)) * 100)}% of ${fileSizeText(sizeBytes)} added, Enter stops it`,
+          run: stop,
+        })),
+        { id: 'add-file', label: 'Add a file…', run: () => this.chooseFile() },
         ...(mail.answers ? [{ id: 'no-reply', label: 'Make it a new mail instead of a reply', run: () => this.change({ answers: undefined }) }] : []),
         { id: 'send', label: 'Send', decides: true, run: () => this.send() },
         { id: 'draft', label: 'Save as a draft', decides: true, run: () => this.keepAsDraft() },
         { id: 'discard', label: mail.draftId ? 'Discard the changes' : 'Discard', isDanger: true, decides: true, run: () => this.discard() },
       ],
       written,
+    };
+  }
+
+  private addFileView(): View {
+    const { search } = this.screen;
+    const { folder, start } = typedPlace(search, sessionFolderHere(this.tui));
+    const { entries, problem } = this.listed ?? {};
+    const found = entriesLike(entries ?? [], start);
+    return {
+      title: 'Add a file',
+      lines: [
+        { text: `From ${collapseHome(folder)}. Type the path of another file or folder, such as ~/Downloads/, or drop files here.` },
+        ...(problem ? [{ text: problem, isWarning: true }] : []),
+        ...(entries && found.length === 0 ? [{ text: start ? `Nothing there begins with "${start}".` : 'There is nothing in this folder.' }] : []),
+      ],
+      search,
+      rows: found.map(({ name, isFolder }) => ({
+        id: name,
+        label: isFolder ? `${name}/` : name,
+        run: () => (isFolder ? this.goInto(join(folder, name)) : this.addFiles([join(folder, name)])),
+      })),
     };
   }
 
@@ -215,8 +368,6 @@ class MailFormScreen extends PagesScreen<Page> {
   }
 }
 
-const writtenIn = ({ body }: UnsentMail): { readonly text: string } | undefined => (body.trim() ? { text: body } : undefined);
-
 export function openMailForm(tui: TuiSessionState, renderNow: () => void, start: MailFormStart): void {
   if (unsentOf(tui).onTheWay.has(keptAs(tui, start.id))) start.tell('This mail is still on its way');
   else new MailFormScreen(tui, renderNow, start).begin();
@@ -236,8 +387,11 @@ class DraftDeletion extends PagesScreen<'delete'> {
 
   private remove(): void {
     this.attempt(async () => {
+      const inWork = inWorkOf(this.tui, this.draft.id);
       const remark = await deleteDraft(this.client, this.draft.id);
-      unsentOf(this.tui).mails.delete(keptAs(this.tui, this.draft.id));
+      const { files, mails } = unsentOf(this.tui);
+      files.discard(this.client, inWork);
+      mails.delete(inWork.key);
       this.leave(true);
       this.start.tell(remark ?? 'Deleted the draft');
     });

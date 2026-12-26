@@ -49,10 +49,12 @@ import { connectionOnScreen } from './connections.ts';
 import { programAccountsOnScreen } from './program-accounts.ts';
 import { programServerOnScreen } from './program-sign-in.ts';
 import { purchasesOnScreen } from './purchase-screen.ts';
+import { countLinkChanges } from './row-group.ts';
 import { getSecretPromptRow } from './secret-prompt-handler.ts';
 import { getThemeTokens, isLightTuiTheme } from './themes.ts';
 import { markdownToTranscriptRow, type TranscriptRow } from './wrap-cache.ts';
 import {
+  blockStarts,
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
@@ -60,6 +62,7 @@ import {
   isTurnRunning,
   describeRunning,
   layoutTranscript,
+  moveSelectedRows,
   noteAsked,
   noteWindow,
   offeredNextMessage,
@@ -70,6 +73,7 @@ import {
   shownFilesOnTheWay,
   shownWaiting,
   stopKey,
+  themeKeyOf,
   type ActiveWorkspaceModal,
   type TuiSessionState,
 } from './tui-state.ts';
@@ -305,7 +309,7 @@ function formatActiveHostChrome(s: TuiSessionState): string {
   }
   const route = s.client.getActiveRoute?.();
   return formatHostChromeBadge({
-    label: route?.label || route?.id || 'Local Daemon',
+    label: route?.label || route?.id || 'This computer',
     routeTier: route?.kind ?? (route?.url ? inferRouteKindFromUrl(route.url) : 'loopback'),
     powerState: st.connection === 'connected' ? 'online' : 'offline',
     connection: st.connection,
@@ -734,6 +738,13 @@ function buildWorkspaceModalLayerUncached(
 }
 
 export function renderTuiFrame(s: TuiSessionState): void {
+  const links = countLinkChanges();
+  drawFrame(s);
+  // Drawing a part of a long text can show rows to select in it. With a second look the keys and clicks know them.
+  if (countLinkChanges() !== links) drawFrame(s);
+}
+
+function drawFrame(s: TuiSessionState): void {
   if (s.closed || !s.compositor.isActive()) return;
   const st = s.client.getState();
   const cur = getActiveSession(s);
@@ -761,7 +772,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
 
   const transcriptRows = layoutTranscript(s, {
     theme,
-    themeKey: [...Object.values(theme), s.probedPalette?.background].join(' '),
+    themeKey: themeKeyOf(s, theme),
     terminalBg: s.probedPalette?.background,
     cols,
     focus: s.workTreeFocus,
@@ -859,6 +870,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       noColor: s.deps.noColor,
     },
     transcriptLines: displayLines,
+    transcriptBlocks: () => blockStarts(s),
     composer: s.composer,
     ...(nextMessage && !pendingApproval ? { nextMessage: sanitizeDisplayText(nextMessage.text) } : {}),
     pendingApproval,
@@ -882,6 +894,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
     isLightTheme: isLight,
     terminalBg: s.probedPalette?.background,
     terminalFg: s.probedPalette?.foreground,
+    onRowsMoved: (from, by) => moveSelectedRows(s, from, by),
     preModalTransformGrid: s.selection.hasSelection()
       ? (grid, meta) => {
           s.selection.applyHighlight(

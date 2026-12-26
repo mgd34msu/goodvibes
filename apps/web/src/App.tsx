@@ -18,11 +18,10 @@ import {
   consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, sendDesktopNotification, subscribeDesktopMenuEvents,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
-import { useBegunCommits } from './lib/folder-commits.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
-import { lazy, loadPart } from './lib/lazy-part.ts';
+import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
-import { dispatchPermissionModeChange } from './lib/permission-mode-guard.ts';
+import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
@@ -30,7 +29,6 @@ import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './li
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
-import { useBegunUpdate } from './lib/update-watch.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
 import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
@@ -151,7 +149,7 @@ export async function redeemShareToken(
   } catch (err) {
     return {
       ok: false,
-      message: `Unable to redeem share link: ${err instanceof Error ? err.message : String(err)}`,
+      message: `The link could not be opened: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
   let body: Record<string, unknown> = {};
@@ -183,19 +181,21 @@ export async function redeemShareToken(
       ok: false,
       needsPasscode: true,
       message: code === 'SHARE_INVALID_PASSCODE' || reason === 'invalid_passcode'
-        ? 'Incorrect passcode for this shared session. Please try again.'
-        : 'This shared session requires a passcode.',
+        ? 'That passcode is wrong. Try again.'
+        : 'This chat was shared with a passcode.',
     };
   }
   const serverMessage = typeof body['message'] === 'string' && body['message'].trim()
     ? body['message'].trim()
-    : `Share link could not be redeemed (HTTP ${resp.status}).`;
+    : `The link could not be opened (HTTP ${resp.status}).`;
   return {
     ok: false,
     message: serverMessage,
     ...(code ? { code } : {}),
   };
 }
+
+const CHAT_DELETED = 'The chat was deleted.';
 
 /**
  * Format user-facing status for `session.delete`, surfacing any preserved managed worktree warning.
@@ -223,7 +223,7 @@ export function formatSessionDeleteOutcome(
         : {}),
     };
   }
-  return { preserved: false, message: 'Deleted chat session' };
+  return { preserved: false, message: CHAT_DELETED };
 }
 
 export {
@@ -232,6 +232,7 @@ export {
   type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks, type WebAuthnStepUpRequest,
 };
 
+const AfterStart = lazy(() => import('./components/AfterStart.tsx').then((m) => ({ default: m.AfterStart })));
 const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ default: m.AppSidebar })));
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
@@ -466,6 +467,7 @@ export function App() {
   }, [resetPluginUiState]);
 
   const onSwitchEnvironmentResetUi = useCallback((): void => {
+    setSettingsOpen(false);
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
@@ -553,8 +555,6 @@ export function App() {
     onSignOutResetUi,
   });
 
-  useBegunUpdate(activeClientState, notify);
-  useBegunCommits(activeClientState, activeEnvId, notify);
   usePersistPluginUiState(activeEnvId, signedOut, {
     inspectorTab,
     selectedPluginPanelKey,
@@ -759,6 +759,14 @@ export function App() {
     if (panelKey) setActivePluginPageKey(panelKey);
   }, []);
 
+  /** What a link leads to is not to come up behind the settings or the search. */
+  const showLinked = useCallback((next: Destination): void => {
+    setDestination(next);
+    setSettingsOpen(false);
+    setPaletteOpen(false);
+    setShortcutsOpen(false);
+  }, []);
+
   useDeepLinks({
     rawClientRef,
     clientRef,
@@ -770,7 +778,7 @@ export function App() {
     pendingApprovalAction,
     setPendingApprovalAction,
     setConfirmDenyApproval,
-    setDestination,
+    setDestination: showLinked,
     setActiveSessionId,
     setSidebarOpen,
     setPlacesInitialTab,
@@ -806,7 +814,6 @@ export function App() {
         handleReconnect(defaultSameOriginWsUrl(), '', true);
         setActiveSessionId(outcome.sessionId);
         setDestination('chat');
-        notify(`Joined shared session (${outcome.role})`, 'success');
       } else if (outcome.needsPasscode) {
         setSharePasscodePrompt({ token, message: outcome.message });
       } else {
@@ -905,6 +912,8 @@ export function App() {
   useEffect(() => {
     if (connection === 'connected') void checkForPwaUpdate().catch(() => undefined);
   }, [connection]);
+  const [isAfterStart, setIsAfterStart] = useState(false);
+  useEffect(() => whenIdle(() => setIsAfterStart(true)), []);
 
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
@@ -1116,7 +1125,7 @@ export function App() {
     try {
       await callWithStepUp('autonomy.set', { level });
       if (hostEpochRef.current === reqEpoch && clientRef.current === client) {
-        notify(`Autonomy level set to ${level === 'yolo' ? 'YOLO!' : level}`, 'success');
+        notify(`Autonomy: ${level === 'yolo' ? 'YOLO!' : level}`, 'success');
       }
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
@@ -1138,7 +1147,7 @@ export function App() {
     try {
       await callWithStepUp('permissions.setMode', { mode });
       if (hostEpochRef.current === reqEpoch && clientRef.current === client) {
-        notify(`Permission mode set to ${mode}`, 'success');
+        notify(`Permission mode: ${mode}`, 'success');
       }
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
@@ -1281,7 +1290,7 @@ export function App() {
           if (hostEpochRef.current !== reqEpoch) return;
           recentlyCreatedSessionRef.current = { id: f.id, hostEpoch: reqEpoch };
           setActiveSessionId(f.id);
-          notify('Forked active session', 'success');
+          notify('Forked. You are in the new chat.', 'success');
         })
         .catch((err) => {
           if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
@@ -1312,7 +1321,7 @@ export function App() {
       });
       if (hostEpochRef.current !== reqEpoch) return;
       setNewProjectPath('');
-      notify('Added workspace project', 'success');
+      notify('The project was added.', 'success');
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
         notify(err instanceof Error ? err.message : String(err), 'error');
@@ -1345,7 +1354,7 @@ export function App() {
         setActiveSessionId(forked.id);
         navigate('chat');
       }
-      notify('Forked chat', 'success');
+      notify('Forked. You are in the new chat.', 'success');
     } catch (err) {
       if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) {
         notify(errMsg(err), 'error');
@@ -1402,8 +1411,8 @@ export function App() {
       {guestShareBanner && (
         <div className="gv-banner" role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '6px 12px', fontSize: 12 }}>
           <span>
-            Guest share session ({guestShareBanner.role})
-            {guestShareBanner.expiresAt ? ` · expires ${new Date(guestShareBanner.expiresAt).toLocaleString()}` : ''}
+            {`You opened this chat with a link, and can ${guestShareBanner.role === 'participate' ? 'read and write' : 'only read'} in it`}
+            {guestShareBanner.expiresAt ? ` until ${new Date(guestShareBanner.expiresAt).toLocaleString()}.` : '.'}
           </span>
           <button type="button" className="gv-btn" onClick={() => setGuestShareBanner(null)}>Dismiss</button>
         </div>
@@ -1417,7 +1426,7 @@ export function App() {
       )}
 
       {sharePasscodePrompt && (
-        <div className="gv-banner" role="dialog" aria-label="Shared session passcode" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', flexWrap: 'wrap' }}>
+        <div className="gv-banner" role="dialog" aria-label="Passcode of the shared chat" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', flexWrap: 'wrap' }}>
           <span style={{ fontSize: 12 }}>{sharePasscodePrompt.message}</span>
           <input
             type="password"
@@ -1439,7 +1448,7 @@ export function App() {
             disabled={shareRedeemBusy || !sharePasscodeInput.trim()}
             onClick={() => void submitShareRedeem(sharePasscodePrompt.token, sharePasscodeInput)}
           >
-            {shareRedeemBusy ? 'Joining…' : 'Join Session'}
+            {shareRedeemBusy ? 'Opening…' : 'Open Chat'}
           </button>
           <button
             type="button"
@@ -1660,7 +1669,7 @@ export function App() {
                   }
                   const targetClient = rawClientRef.current ?? clientRef.current;
                   if (!targetClient || !prompt) {
-                    throw new Error('Cannot verify passkey step-up without an active daemon target and challenge binding.');
+                    throw new Error('The connection is gone. Connect again, then use the passkey.');
                   }
                   const reqEpoch = hostEpochRef.current;
                   await submitConnectionStepUpAssertion(targetClient, prompt, assertion);
@@ -1668,7 +1677,7 @@ export function App() {
                     return;
                   }
                   await targetClient.resume();
-                  notify('Passkey step-up verified — connection resumed', 'success');
+                  notify('Your passkey was right. You are connected again.', 'success');
                 }}
                 onDismissStepUp={
                   connection !== 'connected' && activeStepUpPrompt
@@ -1939,8 +1948,8 @@ export function App() {
         <Suspense fallback={null}>
           <ConfirmDialog
             open
-            title="Delete Chat Session"
-            message="This permanently removes the conversation transcript and checkpoints from local SQLite storage. Any managed git worktree with uncommitted changes or unmerged commits will be preserved safely on disk unless you explicitly discard it."
+            title="Delete This Chat?"
+            message="The chat and its checkpoints are deleted for good. Its worktree stays when it has uncommitted files or commits that aren't merged."
             confirmLabel="Delete"
             danger
             onCancel={() => setConfirmDeleteId(null)}
@@ -1954,7 +1963,7 @@ export function App() {
                 if (hostEpochRef.current !== reqEpoch) return;
                 if (activeSessionId === targetId) setActiveSessionId(undefined);
                 const outcome = formatSessionDeleteOutcome(res);
-                notify(outcome.preserved ? 'Deleted chat session' : outcome.message, 'info');
+                notify(CHAT_DELETED, 'info');
                 if (outcome.preserved) {
                   setPreservedWorktreeConfirm({
                     sessionId: targetId,
@@ -2045,14 +2054,14 @@ export function App() {
         <Suspense fallback={null}>
           <ConfirmDialog
             open
-            title="Deny Pending Approval?"
+            title="Deny This?"
             message={(() => {
               const matched = approvals.find((a) => a.id === confirmDenyApproval.approvalId);
               return matched
-                ? `Deny approval "${matched.summary}" (${confirmDenyApproval.approvalId}) requested via deep link?`
-                : `Deny approval "${confirmDenyApproval.approvalId}" requested via deep link?`;
+                ? `The link you opened denies what the agent is asking you: "${matched.summary}".`
+                : 'The link you opened denies something the agent is asking you.';
             })()}
-            confirmLabel={connection === 'connected' ? 'Deny Approval' : 'Connecting…'}
+            confirmLabel={connection === 'connected' ? 'Deny' : 'Connecting…'}
             confirmDisabled={connection !== 'connected' || !clientRef.current}
             danger
             onCancel={() => setConfirmDenyApproval(null)}
@@ -2068,14 +2077,14 @@ export function App() {
                 || (pending.targetHostScope && !activeScope),
               );
               if (isHostMismatch) {
-                notify('Ignored approval deny action for a different host — switch back to the originating daemon first.', 'info');
+                notify('Nothing was denied, as this was asked on another computer. Switch to it first.', 'info');
                 return;
               }
               const reqEpoch = hostEpochRef.current;
               try {
                 await callWithStepUp('approval.resolve', { approvalId: pending.approvalId, approved: false });
                 if (hostEpochRef.current === reqEpoch) {
-                  notify('Denied approval', 'info');
+                  notify('Denied.', 'info');
                 }
               } catch (err) {
                 if (hostEpochRef.current === reqEpoch && !isStepUpCancelledError(err)) notify(errMsg(err), 'error');
@@ -2090,7 +2099,7 @@ export function App() {
           <ConfirmDialog
             open
             title={confirmYoloPending === 'permission-mode' ? 'Enable YOLO! Permission Mode?' : 'Enable YOLO! Autonomy Mode?'}
-            message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. You're asked about purchases, and without an answer in time the agent buys within your limits. Continue?"
+            message={YOLO_MESSAGE}
             confirmLabel="Enable YOLO!"
             danger
             onCancel={() => setConfirmYoloPending(null)}
@@ -2151,6 +2160,11 @@ export function App() {
         {activePhoneExecutor && clientRef.current && (
           <Suspense fallback={null}>
             <PhoneAnswers client={clientRef.current} executor={activePhoneExecutor} onNotify={notify} />
+          </Suspense>
+        )}
+        {isAfterStart && (
+          <Suspense fallback={null}>
+            <AfterStart client={activeClientState} computer={activeEnvId} store={clientStore} onNotify={notify} />
           </Suspense>
         )}
       </ToastStack>

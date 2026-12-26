@@ -19,7 +19,7 @@ import { buildSlashCommandMap, createBuiltinSlashCommands } from './commands.ts'
 import {
   installSshToolOverrides,
   parseSshTarget,
-  PYTHON_SSH_TOOL_SHIM,
+  sshToolProgram,
   SshToolShimClient,
 } from './ssh-remote.ts';
 import { followEvent } from './test-live-state.ts';
@@ -50,6 +50,7 @@ import { runFullScreenTuiSession, type FullScreenTuiController } from './tui/ses
 import { resolveTuiTheme } from './tui/themes.ts';
 import { stripAnsi } from './tui/width.ts';
 import { paintWorkTree } from './tui/work-tree.ts';
+import { isLine } from './tui/wrap-cache.ts';
 
 const tmpDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -141,6 +142,8 @@ describe('ssh overrides and acp', () => {
     writeFileSync(join(remoteDir, 'target.ts'), 'const alpha = 1;\nconst beta = 2;\nconst alphaAgain = alpha;\n', 'utf8');
     writeFileSync(join(remoteDir, 'sub', 'match.ts'), 'const expr = "foo(bar)+baz";\nconst rx = "item-123";\n', 'utf8');
     writeFileSync(join(remoteDir, 'sub', 'other.md'), 'foo(bar)+baz in markdown\n', 'utf8');
+    writeFileSync(join(remoteDir, 'sub', '.env'), 'KEY=item-456\n', 'utf8');
+    writeFileSync(join(remoteDir, 'sub', 'server.pem'), 'item-789\n', 'utf8');
 
     // Create a named FIFO pipe inside remoteDir to verify O_NONBLOCK + S_ISREG prevents hangs
     const fifoPath = join(remoteDir, 'hang.fifo');
@@ -158,7 +161,7 @@ describe('ssh overrides and acp', () => {
       {
         cwd: remoteDir,
         spawnImpl: () =>
-          spawnContainedProcess(['python3', '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+          spawnContainedProcess(['python3', '-u', '-c', sshToolProgram()], {
             cwd: remoteDir,
             sandboxPolicy: 'host',
             stdin: 'pipe',
@@ -297,6 +300,8 @@ describe('ssh overrides and acp', () => {
       const grepRegexRes = await grepTool.execute(grepRegexParsed, ctx);
       expect(grepRegexRes.ok).toBe(true);
       expect(grepRegexRes.output).toContain('sub/match.ts:2:');
+      // As on this computer, files with passwords and keys are not searched.
+      expect(grepRegexRes.output).not.toMatch(/item-(?:456|789)/);
 
       // 6. FIFO refusal without hanging for read, edit, and grep
       const fifoReadRes = await readTool.execute(readTool.inputSchema.parse({ path: 'hang.fifo' }), ctx);
@@ -574,7 +579,7 @@ describe('ssh overrides and acp', () => {
       width: 100,
       expandedIds: new Set(['b1']),
     });
-    for (const row of wt.lines) {
+    for (const row of wt.lines.filter(isLine)) {
       for (const cell of row) {
         expect(cell.link).toBeUndefined();
         expect(cell.char).not.toContain('\x1b');
@@ -1107,7 +1112,7 @@ describe('ssh overrides and acp', () => {
     expect(passthroughChunks.join('')).toBe('hello\x1b');
   });
 
-  test('SelectionManager.getSelectedText includes leading wide glyph when selection starts on its continuation cell', () => {
+  test('SelectionManager.getSelectedText includes leading wide glyph when selection starts on its continuation cell', async () => {
     const sel = new SelectionManager();
     // Row has leading chrome gutter (2 cols) + "漢a" -> cols 0,1 chrome, col 2='漢', col 3='' (continuation), col 4='a'
     const row = stringToLine('  漢a', { width: 10 });
@@ -1117,7 +1122,7 @@ describe('ssh overrides and acp', () => {
     // Start drag directly on the continuation cell (col 3) through col 5 -> must pull in '漢' at col 2!
     sel.startDrag(3, 0);
     sel.endDrag(5, 0);
-    expect(sel.getSelectedText([row])).toBe('漢a');
+    expect(await sel.getSelectedText([row])).toBe('漢a');
 
     // Chrome wide glyph before colStart must NOT be pulled in
     const chromeWide = stringToLine('漢ok', { width: 10 });
@@ -1125,7 +1130,7 @@ describe('ssh overrides and acp', () => {
     chromeWide[1]!.chrome = true;
     sel.startDrag(1, 0);
     sel.endDrag(4, 0);
-    expect(sel.getSelectedText([chromeWide])).toBe('ok');
+    expect(await sel.getSelectedText([chromeWide])).toBe('ok');
   });
 
   test('all 4 edge-case fixes (InlineViewportRenderer empty clear, Ctrl+C leader cancel, tight terminal composer preservation, Changes hunk revert no-escalation)', async () => {

@@ -9,6 +9,7 @@ import {
   isSignInLink,
   isSwitchOn,
   parseAutonomyLevel,
+  PERMISSION_MODE_MEANINGS,
   PERMISSION_MODES,
   permissionModeToAutonomyLevel,
   PROGRAM_SWITCHES,
@@ -136,7 +137,7 @@ import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts'
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
 import { copyToClipboard } from './selection-clipboard.ts';
-import { isModuleSwitchOn, MODE_MEANINGS, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
+import { FILES_OVER_SSH, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
 import {
@@ -159,6 +160,7 @@ import {
   type SentPrompt,
   updateSentPrompt,
   createInitialTuiState,
+  drawsAtOnce,
   extractTranscriptActionBlocks,
   formatCopyReceipt,
   getActiveSession,
@@ -207,13 +209,17 @@ const AUTOMATIC_LANGUAGE = 'Automatic';
 /** The service of a host that doesn't know a call this app makes. */
 const OLDER_SERVICE = 'An older GoodVibes runs on this host. Update it to have this.';
 
+/** Copying more rows than this takes a moment, and says so. */
+const LONG_COPY_ROWS = 2_000;
+
 /** How often what a running command writes is drawn at most. */
 const COMMAND_REFRESH_MS = 100;
 
 /** Run the full-screen double-buffered 2D Cell-grid TUI compositor on an interactive TTY. */
 export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<void> {
   const tui = createInitialTuiState(deps);
-  const syncRender = deps.syncRender ?? Boolean(deps.onReadyController || deps.subscribeStdin || deps.writeStdout);
+  const syncRender = drawsAtOnce(deps);
+  let againTimer: ReturnType<typeof setTimeout> | undefined;
   const frameScheduler = createFrameScheduler(() => {
     renderTuiFrame(tui);
     loadWantedOutputs(tui, renderNow);
@@ -223,6 +229,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     endLeftSearch(tui);
     syncSpinner();
     noteUnsent(tui);
+    // Keys that were pressed meanwhile come first.
+    clearTimeout(againTimer);
+    if (tui.drawsAgainIn !== undefined) againTimer = setTimeout(renderNow, Math.ceil(tui.drawsAgainIn));
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
   // What the user does is drawn at once. What the service sends often comes many at a time, and only the last of the
@@ -2580,7 +2589,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           id: m,
           label: m,
           category: 'Mode',
-          detail: MODE_MEANINGS[m],
+          detail: PERMISSION_MODE_MEANINGS[m],
         })),
       });
       if (tui.closed || tui.hostGen !== hostGen) return;
@@ -2940,19 +2949,26 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     submitPromptText(expanded, images, draft);
   };
 
-  const copyActiveSelection = (): boolean => {
+  /** What is being copied. The next copy takes its place. */
+  let copying: AbortController | undefined;
+  const copyActiveSelection = (): void => {
     const frame = tui.compositor.getLastFrame();
-    if (!frame || !tui.selection.hasSelection()) return false;
-    const text = tui.selection.getSelectedText(frame.historyLines);
-    if (!text) return false;
-    void copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd })
-      .then((outcome) => {
-        setTransientStatus(formatCopyReceipt(outcome, text.length));
-      })
-      .catch(() => {
-        setTransientStatus(formatCopyReceipt('failed', text.length));
-      });
-    return true;
+    const selected = tui.selection.hasSelection() ? tui.selection.getNormalized() : null;
+    if (!frame || !selected) return;
+    const isLong = selected.end.row - selected.start.row > LONG_COPY_ROWS;
+    if (isLong) setTransientStatus('Copying…', 60 * 60_000);
+    const saysSo = isLong || copying !== undefined;
+    copying?.abort();
+    const own = new AbortController();
+    copying = own;
+    void (async () => {
+      const text = await tui.selection.getSelectedText(frame.historyLines, own.signal);
+      const outcome = text ? await copyToClipboard(text, { writeTerminal: tui.writeStdout, cwd: tui.cwd }) : undefined;
+      if (own.signal.aborted) return;
+      copying = undefined;
+      if (outcome) setTransientStatus(formatCopyReceipt(outcome, text.length));
+      else if (saysSo) setTransientStatus('There is no text in what you selected');
+    })().catch((err: unknown) => setTransientStatus(`Could not copy: ${err instanceof Error ? err.message : String(err)}`));
   };
 
   /** Said once the chat is there, also when it was asked for once more meanwhile. */
@@ -3212,6 +3228,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const onResize = (): void => {
     borrower?.onResize();
+    // The rows have other numbers on a window of another width, so other text would be marked.
+    tui.selection.clear();
+    tui.kbSelCursor = null;
     redrawStreamedReply(tui);
     rebuildTranscriptLines(tui);
     tui.compositor.invalidate();
@@ -3348,7 +3367,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           let contentToSend = promptText;
           if (tui.deps.sshActive) {
             if (/(?:^|\s)@[A-Za-z0-9._/-]+/.test(promptText)) {
-              errOut('Local @file expansion is disabled while --ssh is active; ask the model to read remote files instead.\n');
+              errOut(`${FILES_OVER_SSH}\n`);
             }
           } else {
             const expanded = expandAtFileMentions(promptText, sessionFolderHere(tui));
@@ -3406,6 +3425,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     tui.closed = true;
     tui.onePress.stopWaiting();
     frameScheduler.dispose();
+    clearTimeout(againTimer);
+    copying?.abort();
     cancelActiveOAuthIfAny();
     tui.paletteProbeListener = null;
     if (tui.escapeFlushTimer) { clearTimeout(tui.escapeFlushTimer); tui.escapeFlushTimer = null; }

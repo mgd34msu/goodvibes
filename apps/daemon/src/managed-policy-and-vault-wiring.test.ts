@@ -259,7 +259,7 @@ describe('ManagedPolicy fail-closed wiring, containment propagation, and 1Passwo
         sandboxed: false,
       });
       expect(unsandboxedGate.allowed).toBe(false);
-      expect(unsandboxedGate.reason).toMatch(/OS sandbox containment/i);
+      expect(unsandboxedGate.reason).toContain('only in the sandbox');
 
       // With sandboxed: true, PolicyGate still enforces maxPermissionMode: 'ask' (NOT yolo auto-allow)
       let approvalRequested = false;

@@ -21,6 +21,7 @@ import {
   stripDynamicLinkerEnv,
 } from './env.ts';
 import { removeTreeSync } from './fs-safety.ts';
+import { endCommand, endLeftGroup } from './ending-commands.ts';
 import { quote } from './git-filters.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { listenForPushes } from './git-pushes.ts';
@@ -31,7 +32,7 @@ import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
-import { endToldPrograms, processesOfGroups, type SayWaiting } from './told-to-end.ts';
+import { hasFinished, markForCommand, signalCommand, startMarked } from './started-program.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
 // Register the sole Bun.spawnSync probe runner used by backend detection (`backends.ts`)
@@ -97,6 +98,10 @@ export interface ContainedRunOptions {
   readonly sessionFolder?: string | undefined;
   /** For programs of others: a folder to use as their home folder, see `wrapContainedCommand`. */
   readonly homeFolder?: string | undefined;
+  /** For a command that starts no other program by its name. */
+  readonly noOtherPrograms?: boolean | undefined;
+  /** A folder of GoodVibes' own in place of the home folder and `XDG_CONFIG_HOME`: a program finds its settings there. */
+  readonly settingsFolder?: string | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
   /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
   readonly replaceEnv?: boolean | undefined;
@@ -227,132 +232,6 @@ export async function readStreamBounded(
   return { text: new TextDecoder().decode(combined), truncated };
 }
 
-/** A process that was started with `detached: true`, so that it leads a process group of its own from the start. */
-interface OwnGroupProcess {
-  readonly pid: number;
-  readonly exitCode: number | null;
-  readonly signalCode: number | NodeJS.Signals | null;
-  kill(signal?: number | NodeJS.Signals): void;
-}
-
-const ENDING_SIGNALS: ReadonlySet<number | NodeJS.Signals> = new Set(['SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGTERM'] as const);
-
-function signalGroup(pid: number, signal: number | NodeJS.Signals): boolean {
-  if (process.platform === 'win32' || pid <= 0) return false;
-  try {
-    return process.kill(-pid, signal);
-  } catch {
-    return false;
-  }
-}
-
-function isProcess(pid: number): boolean {
-  try {
-    return process.kill(pid, 0);
-  } catch (err) {
-    return !(err instanceof Error && 'code' in err && err.code === 'ESRCH');
-  }
-}
-
-/**
- * Sends a signal to a command and to everything in its process group, or to what is left of the group when the command
- * itself has ended. A sandbox of bubblewrap has always ended at once with bubblewrap itself. While it is still being set
- * up it can't do that yet and ignores every signal but SIGKILL, so it gets that one too.
- */
-export function signalCommand(proc: OwnGroupProcess, signal: number | NodeJS.Signals, sandboxedWithBwrap: boolean): void {
-  if (proc.exitCode !== null || proc.signalCode !== null) {
-    // While something is left in the group, no other process gets the number of the one that has ended.
-    if (!isProcess(proc.pid)) signalGroup(proc.pid, signal);
-    return;
-  }
-  signalGroup(proc.pid, signal);
-  if (sandboxedWithBwrap && ENDING_SIGNALS.has(signal)) signalGroup(proc.pid, 'SIGKILL');
-  try {
-    proc.kill(signal);
-  } catch {
-    // It has ended.
-  }
-}
-
-/** How long a command has to end by itself. */
-const COMMAND_GRACE_MS = 1_500;
-/** How long the system may take to clear away a command that was killed. */
-const KILLED_MS = 1_000;
-const LOOK_AGAIN_MS = 10;
-
-interface EndOptions {
-  readonly sandboxedWithBwrap: boolean;
-  readonly onForced?: (() => void) | undefined;
-}
-
-/** Those that were told to end and were not ended by force yet. */
-const endingCommands = new Map<OwnGroupProcess, EndOptions>();
-/** How many times GoodVibes ends in this process: then a command has as long as it works. */
-let ends = 0;
-
-/**
- * Ends a command with everything in its process group: gently first, and after 1.5 s by force. Then `onForced` is called,
- * since something that has left the group may still hold its output open.
- */
-export function endCommand(proc: OwnGroupProcess, options: EndOptions): void {
-  signalCommand(proc, 'SIGTERM', options.sandboxedWithBwrap);
-  endingCommands.set(proc, options);
-  unrefTimer(setTimeout(() => {
-    if (ends === 0 || !isThere(proc)) endByForce(proc);
-  }, COMMAND_GRACE_MS));
-}
-
-function endByForce(proc: OwnGroupProcess): void {
-  const options = endingCommands.get(proc);
-  if (!options) return;
-  endingCommands.delete(proc);
-  signalCommand(proc, 'SIGKILL', options.sandboxedWithBwrap);
-  options.onForced?.();
-}
-
-const isThere = (proc: OwnGroupProcess): boolean => (process.platform === 'win32' ? proc.exitCode === null : signalGroup(proc.pid, 0));
-
-/** Commands that were told to end, and have their process group for themselves, are not told again. */
-export function endingGroups(): ReadonlySet<number> {
-  return new Set([...endingCommands.keys()].map(({ pid }) => pid));
-}
-
-/**
- * For when GoodVibes itself ends: from now on a command that is told to end has as long as it goes on working, and one
- * that does nothing is ended by force. The function it returns is called once nothing more is told to end, and settles
- * when all have ended. One that hangs in the system is not waited for.
- */
-export function letCommandsFinish(say: SayWaiting): () => Promise<void> {
-  ends += 1;
-  const allTold = new AbortController();
-  const forced: OwnGroupProcess[] = [];
-  const ended = endToldPrograms({
-    left: async () => {
-      const there = [...endingCommands.keys()].filter(isThere);
-      return there.length > 0 ? processesOfGroups(there.map(({ pid }) => pid)) : new Map();
-    },
-    kill: (programs) => {
-      for (const proc of [...endingCommands.keys()].filter(({ pid }) => programs.has(pid))) {
-        forced.push(proc);
-        endByForce(proc);
-      }
-    },
-    say,
-    allTold: allTold.signal,
-  });
-  // Awaited only at the end. Until then, a failure must not end GoodVibes while that still stores what it has.
-  ended.catch(() => {});
-  return async () => {
-    allTold.abort();
-    await ended;
-    ends -= 1;
-    for (const proc of [...endingCommands.keys()].filter((one) => !isThere(one))) endingCommands.delete(proc);
-    for (const giveUpAt = Date.now() + KILLED_MS; Date.now() < giveUpAt && forced.some(isThere);) {
-      await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
-    }
-  };
-}
-
 /**
  * Run a subprocess through GoodVibes's contained execution layer:
  * - enforces workspace root containment when provided
@@ -398,6 +277,7 @@ export async function runContained(
       ...(options.homeFolder
         ? { HOME: options.homeFolder, XDG_CONFIG_HOME: undefined, XDG_DATA_HOME: undefined, XDG_CACHE_HOME: undefined, XDG_STATE_HOME: undefined }
         : {}),
+      ...(options.settingsFolder ? { HOME: options.settingsFolder, XDG_CONFIG_HOME: options.settingsFolder } : {}),
     };
     const env = options.exactEnv
       ? definedEnv(given)
@@ -420,10 +300,12 @@ export async function runContained(
       isOwnBun: options.isOwnBun,
       sessionFolder: options.sessionFolder,
       homeFolder: options.homeFolder,
+      settingsFolder: options.settingsFolder,
+      noOtherPrograms: options.noOtherPrograms,
       isDetached: true,
       resourceLimits: options.resourceLimits,
     });
-    const { cmd, sandboxedWithBwrap, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
+    const { cmd, sandboxedWithBwrap, processesAbove, sandboxBackend, containmentStatus, containmentWarning } = wrapped;
     release = wrapped.release;
     hearPushes = listenForPushes(wrapped, options.pushesOf, env);
 
@@ -431,22 +313,22 @@ export async function runContained(
     let aborted = false;
 
     const hasRunOut = watchMemory();
-    const start = () => Bun.spawn(cmd, {
+    const mark = options.exactEnv ? {} : markForCommand(wrapped);
+    const start = () => startMarked(mark, (descriptors) => Bun.spawn(cmd, {
       cwd,
-      env,
-      stdin: options.input ?? 'ignore',
-      stdout: 'pipe',
-      stderr: 'pipe',
+      env: { ...env, ...mark },
+      stdio: [options.input ?? 'ignore', 'pipe', 'pipe', ...descriptors],
       detached: true,
-    });
+    }));
     const proc = startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
+    void proc.exited.finally(() => hasFinished(mark));
 
     const readerKillController = new AbortController();
     let isEnding = false;
     const terminateProcess = (): void => {
       if (isEnding) return;
       isEnding = true;
-      endCommand(proc, { sandboxedWithBwrap, onForced: () => readerKillController.abort() });
+      endCommand({ proc, sandboxedWithBwrap, processesAbove, mark }, () => readerKillController.abort());
     };
 
     onAbort = (): void => {
@@ -742,6 +624,8 @@ export function spawnContainedProcess(
     }
 
     const launcher = useSandbox ? undefined : options.launcher;
+    // Whoever starts something on the host has its own way to end what that has started.
+    const mark = useSandbox && !options.exactEnv ? markForCommand(wrapped) : {};
     const proc = startIn(safeCwd, () => startExpendable(() => (launcher
       ? Bun.spawn([...launcher, ...wrapped.cmd], {
           cwd: safeCwd,
@@ -749,14 +633,12 @@ export function spawnContainedProcess(
           stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', 'pipe'],
           detached: true,
         })
-      : Bun.spawn(wrapped.cmd, {
+      : startMarked(mark, (descriptors) => Bun.spawn(wrapped.cmd, {
           cwd: safeCwd,
-          env: cleanEnv,
-          stdin: options.stdin ?? 'pipe',
-          stdout: options.stdout ?? 'pipe',
-          stderr: options.stderr ?? 'pipe',
+          env: { ...cleanEnv, ...mark },
+          stdio: [options.stdin ?? 'pipe', options.stdout ?? 'pipe', options.stderr ?? 'pipe', ...descriptors],
           detached: true,
-        }))));
+        })))));
 
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;
@@ -764,6 +646,7 @@ export function spawnContainedProcess(
     const exited = proc.exited.finally(() => {
       procExited = true;
       exitedContainedProcesses.add(handle);
+      hasFinished(mark);
       for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
       if (madeTmpDir) {
         try { removeTreeSync(madeTmpDir); } catch { /* ignore */ }
@@ -801,6 +684,8 @@ export function spawnContainedProcess(
       },
     };
     liveContainedProcessCheck.set(handle, isProcExited);
+    const { sandboxedWithBwrap, processesAbove } = wrapped;
+    endersOfLeftGroups.set(handle, (graceIsOver) => endLeftGroup({ proc, sandboxedWithBwrap, processesAbove, mark }, graceIsOver));
     return handle;
   } catch (err) {
     release?.();
@@ -813,6 +698,7 @@ export function spawnContainedProcess(
 
 const exitedContainedProcesses = new WeakSet<object>();
 const liveContainedProcessCheck = new WeakMap<object, () => boolean>();
+const endersOfLeftGroups = new WeakMap<object, (graceIsOver: Promise<unknown>) => Promise<void>>();
 
 function hasSyncChildExitStatus(child: object): boolean {
   const rec = child as { readonly exitCode?: unknown; readonly signalCode?: unknown };
@@ -835,6 +721,8 @@ export interface StopChildOptions {
  * 2. Optional protocol cancel (bounded by `graceMs`)
  * 3. Close stdin + send `SIGTERM` + wait up to `graceMs` (default 250ms)
  * 4. Escalate to `SIGKILL` + wait up to `forcedExitMs` (default 5000ms)
+ *
+ * What a sandboxed child has started outside its process group ends in the same two steps, without being waited for.
  */
 export async function stopChildGracefully(
   child: Pick<ContainedProcessHandle, 'kill'> & {
@@ -914,12 +802,15 @@ export async function stopChildGracefully(
 
   const signalChild = (sig: NodeJS.Signals): void => {
     if (isExited()) return;
-    if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+    // What was started here signals its group itself. Being told twice, many programs drop everything.
+    if (checkSyncExited === undefined && process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
       try { process.kill(-child.pid, sig); } catch { /* ignore if not pgid leader */ }
     }
     try { child.kill(sig); } catch { /* ignore */ }
   };
 
+  const graceIsOver = new Promise<void>((resolve) => { unrefTimer(setTimeout(resolve, graceMs)); });
+  void endersOfLeftGroups.get(child)?.(graceIsOver).catch(() => {});
   signalChild('SIGTERM');
   if (await waitWithTimer(graceMs)) return;
 

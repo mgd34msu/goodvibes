@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Award, FileDiff, FileText, Scale } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { nameOfProgram, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { computeLineDiff } from '../lib/line-diff.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
@@ -168,8 +168,8 @@ export function AttemptComparison(props: {
       setVerdicts((prev) => ({ ...prev, [att.id]: res }));
       onNotify(
         res.evaluatedBy === 'system-one'
-          ? `Judge verdict for ${att.label}: ${res.satisfied ? 'Accepted' : 'Needs review'}${res.leftOut === undefined ? '' : `. The answer is too long for the decision model: it read the beginning and the end, without ${res.leftOut.toLocaleString()} characters between them.`}`
-          : (res.reason ?? 'Owner review required (no System One judge configured)'),
+          ? `${att.label} ${res.satisfied ? 'does what the contract asks' : 'needs a look from you'}.${res.leftOut === undefined ? '' : ` The answer is too long for the decision model: it read the beginning and the end, without ${res.leftOut.toLocaleString()} characters between them.`}`
+          : (res.reason ?? 'No decision model is set up, so look at this one yourself.'),
         res.satisfied ? 'success' : 'info',
       );
     } catch (err) {
@@ -189,7 +189,7 @@ export function AttemptComparison(props: {
   };
 
   if (attempts.length === 0) {
-    return <div className="gv-muted" style={{ fontSize: 12 }}>No candidate attempts recorded yet.</div>;
+    return <div className="gv-muted" style={{ fontSize: 12 }}>No attempts yet.</div>;
   }
 
   const chosenId = resolveInitialWinnerId(attempts, clickedId);
@@ -197,7 +197,7 @@ export function AttemptComparison(props: {
 
   return (
     <div className="gv-dest-stack">
-      <div className="gv-attempt-grid" role="radiogroup" aria-label="Best-of-N candidate attempts">
+      <div className="gv-attempt-grid" role="radiogroup" aria-label="Attempts to choose from">
         {attempts.map((att) => {
           const isSelected = att.id === chosenAttempt.id;
           const verdict = verdicts[att.id];
@@ -218,7 +218,7 @@ export function AttemptComparison(props: {
                   <strong>{att.label}</strong>
                 </label>
                 <div className="gv-row-wrap">
-                  <span className="gv-pill">{att.driverId}</span>
+                  <span className="gv-pill">{nameOfProgram(att.driverId)}</span>
                   {effectiveStatus && (
                     <span className={`gv-pill ${isFailed ? 'gv-pill-danger' : isPassed ? 'gv-pill-ok' : ''}`}>
                       {isFailed && <AlertTriangle size={10} />} {att.isPaused ? 'paused' : effectiveStatus}
@@ -230,7 +230,7 @@ export function AttemptComparison(props: {
               </div>
               <div className="gv-row-wrap gv-muted" style={{ fontSize: 11 }}>
                 {att.model && <span>{att.model}</span>}
-                {att.tokensUsed !== undefined && <span>{att.tokensUsed.toLocaleString()} tok</span>}
+                {att.tokensUsed !== undefined && <span>{att.tokensUsed.toLocaleString()} tokens</span>}
                 {att.costUsd !== undefined && <span>${att.costUsd.toFixed(4)}</span>}
                 {att.toolCalls !== undefined && <span>{att.toolCalls} tool call{att.toolCalls === 1 ? '' : 's'}</span>}
               </div>
@@ -239,7 +239,7 @@ export function AttemptComparison(props: {
                   className="gv-text-danger"
                   style={{ fontSize: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: 160, overflowY: 'auto' }}
                 >
-                  Failure reason: {att.failureReason}
+                  Why it failed: {att.failureReason}
                 </div>
               )}
               <pre className="gv-code" style={wholeId === att.id ? undefined : { maxHeight: 160, overflowY: 'auto' }}>
@@ -262,7 +262,7 @@ export function AttemptComparison(props: {
                     className="gv-btn"
                     onClick={() => setExpandedDiffId((prev) => (prev === att.id ? null : att.id))}
                   >
-                    <FileDiff size={12} /> {expandedDiffId === att.id ? 'Hide' : 'Show'} Worktree Diff ({parsedWorktreeDiff.length} file{parsedWorktreeDiff.length === 1 ? '' : 's'})
+                    <FileDiff size={12} /> {expandedDiffId === att.id ? 'Hide' : 'Show'} Changes ({parsedWorktreeDiff.length} file{parsedWorktreeDiff.length === 1 ? '' : 's'})
                   </button>
                   {expandedDiffId === att.id && (
                     <div className="gv-dest-stack">
@@ -298,8 +298,8 @@ export function AttemptComparison(props: {
                 {verdict && (
                   <span className={`gv-pill ${verdict.satisfied ? 'gv-pill-ok' : 'gv-pill-warn'}`}>
                     {verdict.evaluatedBy === 'system-one'
-                      ? (verdict.satisfied ? 'Judge: pass' : 'Judge: review')
-                      : 'Judge: manual'}
+                      ? (verdict.satisfied ? 'Judge: does what is asked' : 'Judge: look at it yourself')
+                      : 'Not judged'}
                   </span>
                 )}
               </div>
@@ -310,7 +310,7 @@ export function AttemptComparison(props: {
 
       <div className="gv-row-between">
         <span className="gv-muted" style={{ fontSize: 12 }}>
-          Selected candidate: <strong>{chosenAttempt.label}</strong>
+          Selected: <strong>{chosenAttempt.label}</strong>
         </span>
         <button
           type="button"
@@ -322,21 +322,21 @@ export function AttemptComparison(props: {
             }
           }}
         >
-          <Award size={13} /> {promoting ? 'Promoting…' : chosenAttempt.winner ? 'Current Winner' : `Promote ${chosenAttempt.label} as Winner`}
+          <Award size={13} /> {promoting ? 'Taking it…' : chosenAttempt.winner ? 'Taken' : `Take ${chosenAttempt.label}…`}
         </button>
       </div>
 
       {attempts.length >= 2 && effectiveLeft && effectiveRight && (
         <div className="gv-card" style={{ background: 'var(--bg-canvas)' }}>
           <div className="gv-row-between">
-            <strong>Unified Attempt Diff</strong>
+            <strong>Compare Two Attempts</strong>
             <div className="gv-row">
               <select className="gv-select" aria-label="Left attempt" value={effectiveLeft.id} onChange={(e) => setLeftId(e.target.value)}>
-                {attempts.map((a) => <option key={a.id} value={a.id}>{a.label} ({a.driverId})</option>)}
+                {attempts.map((a) => <option key={a.id} value={a.id}>{a.label} ({nameOfProgram(a.driverId)})</option>)}
               </select>
               <span className="gv-muted">vs</span>
               <select className="gv-select" aria-label="Right attempt" value={effectiveRight.id} onChange={(e) => setRightId(e.target.value)}>
-                {attempts.map((a) => <option key={a.id} value={a.id}>{a.label} ({a.driverId})</option>)}
+                {attempts.map((a) => <option key={a.id} value={a.id}>{a.label} ({nameOfProgram(a.driverId)})</option>)}
               </select>
             </div>
           </div>
@@ -350,16 +350,16 @@ export function AttemptComparison(props: {
               ))}
             </div>
           ) : (
-            <div className="gv-muted" style={{ fontSize: 12 }}>Select two distinct attempts to diff.</div>
+            <div className="gv-muted" style={{ fontSize: 12 }}>Choose two different attempts.</div>
           )}
         </div>
       )}
 
       <ConfirmDialog
         open={confirmPick !== null}
-        title="Promote Winning Attempt?"
-        message={`Mark "${confirmPick?.label ?? ''}" (${confirmPick?.driverId ?? ''}) as the winning deliverable and complete this contract?`}
-        confirmLabel="Promote Winner"
+        title="Take This Attempt?"
+        message={`The changes of "${confirmPick?.label ?? ''}" (${nameOfProgram(confirmPick?.driverId ?? '')}) go into your project, and the contract is finished.`}
+        confirmLabel="Take It"
         onCancel={() => setConfirmPick(null)}
         onConfirm={async () => {
           const reqClient = client;
@@ -368,7 +368,7 @@ export function AttemptComparison(props: {
           const latestTarget = attempts.find((a) => a.id === confirmPick.id);
           if (!latestTarget || latestTarget.winner || isAttemptFailed(latestTarget)) {
             setConfirmPick(null);
-            onNotify('Selected attempt is no longer eligible to be promoted as winner', 'info');
+            onNotify('This attempt has changed since and can no longer be taken.', 'info');
             return;
           }
           const target = latestTarget;
@@ -395,14 +395,14 @@ export function AttemptComparison(props: {
               const failureText = (typeof res?.error === 'string' && res.error.trim())
                 ? `${res.error.trim()}${conflictDetail}`
                 : (res?.conflicted
-                  ? `Worktree merge failed due to conflicts${conflictDetail}`
-                  : `Failed to promote ${target.label} as contract winner`);
+                  ? `Its changes conflict with files that changed since${conflictDetail}`
+                  : `${target.label} could not be taken.`);
               onNotify(failureText, 'error');
               return;
             }
             await onWinnerPicked();
             if (isCurrentContext(reqClient, reqContractId)) {
-              onNotify(`Promoted ${target.label} as contract winner`, 'success');
+              onNotify(`${target.label} is taken, and the contract is finished.`, 'success');
             }
           } catch (err) {
             if (isCurrentContext(reqClient, reqContractId) && !isStepUpCancelledError(err)) {

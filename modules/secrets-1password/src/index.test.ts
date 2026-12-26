@@ -124,7 +124,7 @@ describe('secrets-1password', () => {
     expect(runnerCalls[0]).toEqual(['read', '--no-newline', '--', 'op://Ops/Prod DB/password']);
 
     // Malformed / traversal op:// refs are rejected cleanly
-    await expect(secretsStore.resolveRefAsync('op://Ops/../password')).rejects.toThrow('Invalid segment');
+    await expect(secretsStore.resolveRefAsync('op://Ops/../password')).rejects.toThrow('can\'t be part of a 1Password reference');
 
     // dispose() cleanly unregisters the 'op' resolver
     await mod.dispose?.();
@@ -242,6 +242,6 @@ describe('secrets-1password', () => {
         listVaultKeys: () => ['OP_CONNECT_TOKEN'],
       },
     );
-    await expect(svcBlocked.readSecret('op://Ops/App/field')).rejects.toThrow(/ambient process\.env OP_CONNECT_HOST/i);
+    await expect(svcBlocked.readSecret('op://Ops/App/field')).rejects.toThrow(/\(OP_CONNECT_HOST\) is only set in the environment/);
   });
 });

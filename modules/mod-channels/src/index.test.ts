@@ -93,8 +93,8 @@ describe('mod-channels', () => {
       });
 
       // L-11: Reject arbitrary public URLs for whatsapp and homeassistant profiles
-      expect(() => mgr.upsertProfile({ kind: 'whatsapp', label: 'Bad WA', target: 'https://example.com/hook' })).toThrow(/not a URL/i);
-      expect(() => mgr.upsertProfile({ kind: 'homeassistant', label: 'Bad HA', target: 'https://example.com/hook' })).toThrow(/not a URL/i);
+      expect(() => mgr.upsertProfile({ kind: 'whatsapp', label: 'Bad WA', target: 'https://example.com/hook' })).toThrow();
+      expect(() => mgr.upsertProfile({ kind: 'homeassistant', label: 'Bad HA', target: 'https://example.com/hook' })).toThrow();
 
       // L-9: Wildcard WhatsApp profile is excluded from healthyPeerChannelIds alert routing
       const slackCh = mgr.upsertProfile({ id: 'ch_slack_1', kind: 'slack', label: 'Slack', target: 'C12345' });

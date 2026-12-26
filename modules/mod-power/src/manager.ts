@@ -867,7 +867,7 @@ export class PowerManager {
           ...keepAwakeView,
           paused: this.blockedByBattery,
         }),
-        note: noteParts.length > 0 ? noteParts.join('; ') : null,
+        note: noteParts.length > 0 ? noteParts.join(' ') : null,
       },
       sleepEdge: sleepEdgeStatus,
     };

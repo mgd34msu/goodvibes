@@ -82,13 +82,16 @@ function nextOldMails(db: Database, accountId: string, { isImap, atOnce }: OldMa
   return rows.filter((row) => (row.refusals === 0) === (rows[0]!.refusals === 0)).map(oldMail);
 }
 
-/** A stored mail that is known to miss something. */
-export function incompleteMail(db: Database, id: string): { readonly mail: OldMail; readonly accountId: string } | undefined {
+/** A stored mail that is still to be asked for. `isKnown` when it is known to miss something, and not only not looked at yet. */
+export function waitingMail(db: Database, id: string): { readonly mail: OldMail; readonly accountId: string; readonly isKnown: boolean } | undefined {
   const row = db.query<OldMailRow & { readonly accountId: string }, [string]>(
     `SELECT COALESCE(account_id, 'default') AS accountId, ${OLD_MAIL} FROM mod_emails WHERE id = ? AND refusals IS NOT NULL`,
   ).get(id);
-  return row && (row.refusals > 0 || row.isTextBroken === 1) ? { mail: oldMail(row), accountId: row.accountId } : undefined;
+  return row ? { mail: oldMail(row), accountId: row.accountId, isKnown: row.refusals > 0 || row.isTextBroken === 1 } : undefined;
 }
+
+/** Whether a stored mail is known to miss something. */
+export const isIncompleteMail = (db: Database, id: string): boolean => waitingMail(db, id)?.isKnown === true;
 
 /** What was answered from here stands in the conversation of the mail it answers, and goes with it when that gets another. */
 function moveAnswers(

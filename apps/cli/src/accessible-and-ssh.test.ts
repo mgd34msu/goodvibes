@@ -13,10 +13,10 @@ import {
   NativeIntakeJournalError,
   parseCliArgs,
   parseSshTarget,
-  PYTHON_SSH_TOOL_SHIM,
   runCli,
   sanitizeRemoteEnv,
   sanitizeTerminalPlainText,
+  sshToolProgram,
   SshToolShimClient,
   validateIntakeBinding,
   validatePtyOpenOptions,
@@ -412,7 +412,7 @@ describe('ssh Remote Tool Execution, Option-Injection Defense & Local Policy Gat
         {
           cwd: dir,
           spawnImpl: () =>
-            spawnContainedProcess([pythonBin!, '-u', '-c', PYTHON_SSH_TOOL_SHIM], {
+            spawnContainedProcess([pythonBin!, '-u', '-c', sshToolProgram()], {
               cwd: dir,
               sandboxPolicy: 'host',
               stdin: 'pipe',

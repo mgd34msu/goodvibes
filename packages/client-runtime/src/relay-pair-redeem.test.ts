@@ -289,7 +289,7 @@ describe('redeemPairingCodeOverRelay', () => {
         socketFactory: peer401.socketFactory,
         keepTunnelOpen: true,
       }),
-    ).rejects.toThrow(/HTTP 401.*expired/i);
+    ).rejects.toThrow('Pairing code is invalid, expired, or already used');
     expect(peer401.allSocketsClosed()).toBe(true);
 
     // 2. 200 OK missing bearer token / deviceId / scopes
@@ -304,7 +304,7 @@ describe('redeemPairingCodeOverRelay', () => {
         deviceName: 'Phone',
         socketFactory: peerMissingToken.socketFactory,
       }),
-    ).rejects.toThrow(/missing minted bearer token/i);
+    ).rejects.toThrow(/doesn't understand/);
     expect(peerMissingToken.allSocketsClosed()).toBe(true);
 
     const peerMissingScopes = await createE2eeRelayPairingPeer(async () => ({
@@ -318,7 +318,7 @@ describe('redeemPairingCodeOverRelay', () => {
         deviceName: 'Phone',
         socketFactory: peerMissingScopes.socketFactory,
       }),
-    ).rejects.toThrow(/missing valid scopes/i);
+    ).rejects.toThrow(/doesn't understand/);
     expect(peerMissingScopes.allSocketsClosed()).toBe(true);
 
     // 3. Empty pair code / invalid relay string / pre-aborted signal

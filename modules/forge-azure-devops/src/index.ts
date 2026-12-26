@@ -1,6 +1,20 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, type ListPage, readListPage, sayMorePages } from '@goodvibes/contracts';
+import {
+  addressNotSaved,
+  cantBe,
+  cantBeRead,
+  defineModule,
+  type GoodVibesModule,
+  hasLineBreak,
+  type ListPage,
+  notEncrypted,
+  notEntered,
+  readListPage,
+  sayMorePages,
+  serviceMoved,
+  ServiceRefusedError,
+} from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -59,7 +73,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function assertSegment(raw: string, label: string): string {
   const s = raw.trim();
   if (!AZDO_SEGMENT_RE.test(s) || s === '.' || s === '..' || s.includes('..')) {
-    throw new Error(`Invalid Azure DevOps ${label}: "${raw.slice(0, 120)}"`);
+    throw new Error(cantBe(raw, label, 'Azure DevOps'));
   }
   return encodeURIComponent(s);
 }
@@ -67,29 +81,29 @@ function assertSegment(raw: string, label: string): string {
 function normalizeGitRef(branch: string): string {
   const clean = branch.trim();
   if (!clean || /[\r\n\0]/.test(clean) || clean.includes('..')) {
-    throw new Error(`Invalid Azure DevOps git ref: "${branch.slice(0, 120)}"`);
+    throw new Error(cantBe(branch, 'branch', 'Azure DevOps'));
   }
   return clean.startsWith('refs/') ? clean : `refs/heads/${clean}`;
 }
 
 function assertResolvedToken(raw: string | undefined, envKey: string): string {
   if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(`${envKey} contains invalid control characters`);
+    throw new Error(hasLineBreak(envKey));
   }
   const token = raw?.trim();
-  if (!token) throw new Error(`${envKey} is not configured`);
+  if (!token) throw new Error(notEntered(envKey));
   if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(`${envKey} contains an unresolved secret reference`);
+    throw new Error(cantBeRead(envKey));
   }
   return token;
 }
 
 function validateAzureDevOpsBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error('AZURE_DEVOPS_API_BASE contains invalid control characters');
+    throw new Error(hasLineBreak('AZURE_DEVOPS_API_BASE'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error('AZURE_DEVOPS_API_BASE contains an unresolved secret reference');
+    throw new Error(cantBeRead('AZURE_DEVOPS_API_BASE'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'Azure DevOps API base');
   const parsed = new URL(safe);
@@ -97,7 +111,7 @@ function validateAzureDevOpsBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(`Refusing to send Azure DevOps PAT over cleartext http:// to public host "${host}"; use https://`);
+      throw new Error(notEncrypted('AZURE_DEVOPS_PAT', host));
     }
   }
   return safe;
@@ -205,11 +219,11 @@ export class AzureDevOpsForgeService {
       : this.options?.secretStore?.get?.(key);
     const rawEnv = this.env[key];
     if (rawVault !== undefined && /[\r\n\0]/.test(rawVault)) {
-      throw new Error(`${key} contains invalid control characters`);
+      throw new Error(hasLineBreak(key));
     }
     const vaultVal = rawVault?.trim();
     if (vaultHas && !vaultVal) {
-      throw new Error(`${key} is configured in the vault but could not be resolved (check external secret provider)`);
+      throw new Error(cantBeRead(key));
     }
     const fromVault = Boolean(vaultVal);
     const value = assertResolvedToken(fromVault ? rawVault : rawEnv, key);
@@ -238,24 +252,20 @@ export class AzureDevOpsForgeService {
       ? this.options.vaultSecretResolver('AZURE_DEVOPS_API_BASE')
       : this.options?.secretStore?.get?.('AZURE_DEVOPS_API_BASE');
     if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new Error('AZURE_DEVOPS_API_BASE contains invalid control characters');
+      throw new Error(hasLineBreak('AZURE_DEVOPS_API_BASE'));
     }
     const vaultBase = rawVaultBase?.trim();
     if (vaultHasBase && !vaultBase) {
-      throw new Error(
-        'AZURE_DEVOPS_API_BASE is configured in the vault but could not be resolved (check external secret provider); refusing to fall back to https://dev.azure.com',
-      );
+      throw new Error(cantBeRead('AZURE_DEVOPS_API_BASE'));
     }
     const rawEnvBase = this.env['AZURE_DEVOPS_API_BASE'];
     const envBase = rawEnvBase?.trim();
     const effectiveConfiguredBase = this.configuredApiBase ?? (vaultBase ? rawVaultBase : undefined);
     if (patFromVault && !effectiveConfiguredBase && envBase) {
-      throw new Error(
-        'Refusing to send vault-stored AZURE_DEVOPS_PAT to ambient process.env AZURE_DEVOPS_API_BASE; store AZURE_DEVOPS_API_BASE in the encrypted vault or unset ambient AZURE_DEVOPS_API_BASE.',
-      );
+      throw new Error(addressNotSaved('AZURE_DEVOPS_PAT', 'AZURE_DEVOPS_API_BASE'));
     }
     if (!patFromVault && !effectiveConfiguredBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new Error('AZURE_DEVOPS_API_BASE contains invalid control characters');
+      throw new Error(hasLineBreak('AZURE_DEVOPS_API_BASE'));
     }
     const selectedRawBase = effectiveConfiguredBase ?? (patFromVault ? undefined : rawEnvBase);
     const rawBase = selectedRawBase?.trim() ? selectedRawBase : 'https://dev.azure.com';
@@ -267,9 +277,7 @@ export class AzureDevOpsForgeService {
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(
-            `Refusing to send Azure DevOps PAT over cleartext http:// to public host "${dest.url.hostname}"; use https://`,
-          );
+          throw new Error(notEncrypted('AZURE_DEVOPS_PAT', dest.url.hostname));
         }
       }
       const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
@@ -297,11 +305,11 @@ export class AzureDevOpsForgeService {
           });
       if (resp.status >= 300 && resp.status < 400) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Azure DevOps API redirect rejected: HTTP ${resp.status}`);
+        throw new Error(serviceMoved('Azure DevOps', resp.status));
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Azure DevOps API failed: HTTP ${resp.status}`);
+        throw new ServiceRefusedError('Azure DevOps', resp.status);
       }
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_AZDO_RESPONSE_BYTES, 'Azure DevOps response');
       return readPage ? readPage(json, baseUrl) : json as T;

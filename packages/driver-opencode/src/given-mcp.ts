@@ -191,8 +191,10 @@ export interface GivenServerConversation {
   readonly v2Rules: () => readonly OpenCodeV2Rule[];
   /** The session is there: OpenCode gets the servers. Gives the names of those it took. */
   readonly open: (sessionId: () => string, signal?: AbortSignal) => Promise<readonly string[]>;
-  /** Before each message: OpenCode has forgotten the servers if the user has started it again. */
+  /** Before each message: gives those OpenCode did not get to work, or has forgotten because the user has started it again. */
   readonly ensure: () => Promise<void>;
+  /** The user has stopped the reply: calls that OpenCode does not wait for at the moment end as well. */
+  readonly stopCalls: () => void;
   /** Why it has none of the servers, when they could not be brought to where OpenCode runs. */
   readonly problem: string | undefined;
   /** Takes the servers away. */
@@ -236,7 +238,6 @@ class NearConversation implements GivenServerConversation {
   private readonly told = new Set<number>();
   private sessionId: (() => string) | undefined;
   private adding: Promise<unknown> = Promise.resolve();
-  private taken: readonly string[] = [];
   /** For an OpenCode that answers here and yet does not reach this computer, such as one in a container. */
   private readonly brought: BroughtServers;
   private leaving: Promise<void> | undefined;
@@ -304,27 +305,32 @@ class NearConversation implements GivenServerConversation {
     if (place === undefined) return [];
     await Promise.all([...(conversations.get(folderKey(list)) ?? [])].map((other) => (other === this ? undefined : other.keepOut(place))));
     this.record.add(this.servers.map(({ id: name }) => ({ base: list.server.baseClean, directory: list.directory, name })));
-    this.adding = this.give(this.servers).then((names) => { this.taken = names; });
+    const adding = this.give(this.servers);
     // Given up here, OpenCode would go on connecting to one that is taken away already.
-    await (signal ? doneOrAborted(this.adding, signal) : this.adding);
+    this.adding = adding;
+    await (signal ? doneOrAborted(adding, signal) : adding);
     signal?.throwIfAborted();
-    return this.taken;
+    return adding;
   }
 
   async ensure(): Promise<void> {
     if (this.leaving) return;
     try {
       await this.brought.ensure();
-      const listed = this.servers.filter(({ id }) => this.taken.includes(id) && !this.brought.has(id));
-      if (listed.length === 0) return;
+      const reached = this.servers.filter(({ id }) => !this.brought.has(id));
+      if (reached.length === 0) return;
       const states = await listServers(this.list);
-      const gone = listed.filter(({ id }) => (states.get(id) ?? 'failed') === 'failed');
-      if (gone.length === 0 || this.leaving) return;
-      this.adding = this.give(gone);
+      const missing = reached.filter(({ id }) => (states.get(id) ?? 'failed') === 'failed');
+      if (missing.length === 0 || this.leaving) return;
+      this.adding = this.give(missing, reached.some(({ id }) => states.get(id) === 'connected'));
       await this.adding;
     } catch (err) {
       if (!this.leaving) console.warn(`[goodvibes] ${err instanceof Error ? err.message : String(err)}`);
     }
+  }
+
+  stopCalls(): void {
+    this.brought.stopCalls();
   }
 
   leave(): Promise<void> {
@@ -344,10 +350,10 @@ class NearConversation implements GivenServerConversation {
     return this.leaving;
   }
 
-  private async give(servers: readonly DriverMcpServerSpec[]): Promise<readonly string[]> {
+  private async give(servers: readonly DriverMcpServerSpec[], hasReachedOne = false): Promise<readonly string[]> {
     const { taken, unreached } = await giveServers(this.list, servers);
-    // Where it reached one, another has a fault of its own.
-    return taken.length > 0 || unreached.length === 0 ? taken : this.brought.open(unreached);
+    // Where it reached one, it can reach this computer.
+    return hasReachedOne || taken.length > 0 || unreached.length === 0 ? taken : this.brought.open(unreached);
   }
 
   private async keepOut(place: number): Promise<void> {
@@ -427,6 +433,10 @@ class FarConversation implements GivenServerConversation {
     await this.brought.ensure().catch((err: unknown) => {
       if (!this.leaving) console.warn(`[goodvibes] ${err instanceof Error ? err.message : String(err)}`);
     });
+  }
+
+  stopCalls(): void {
+    this.brought.stopCalls();
   }
 
   leave(): Promise<void> {

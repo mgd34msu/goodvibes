@@ -35,7 +35,7 @@ describe('pairing QR payload parsing & memory provenance extraction', () => {
     if (!detailedPlain.ok) {
       expect(detailedPlain.reason).toBe('rejected-daemon-url');
       expect(detailedPlain.rejectedDaemonUrl).toBe('http://192.168.1.50:4878');
-      expect(detailedPlain.error).toContain('Refusing plaintext remote daemon URL');
+      expect(detailedPlain.error).toContain('is not encrypted');
     }
 
     const detailedJs = parsePairingPayloadDetailed('#pair=SAFE123456&daemon=javascript:alert(1)');

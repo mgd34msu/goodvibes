@@ -9,6 +9,18 @@ let movedAt = -Infinity;
 let pressedIn: EventTarget | null = null;
 let isTaken = false;
 let lastKey = '';
+let presses = 0;
+let isDoubled = false;
+
+/** Counts the presses. A double click is one. */
+export const pressNumber = (): number => presses;
+/** Whether the last press was the second half of a double click. */
+export const isSecondClick = (): boolean => isDoubled;
+
+function countPress(isSecondHalf: boolean): void {
+  isDoubled = isSecondHalf;
+  if (!isSecondHalf) presses += 1;
+}
 
 /** Whether the last key was one that ends what is typed into a field. */
 export const hasEndedTyping = (): boolean => lastKey === 'Enter' || lastKey === 'Escape';
@@ -27,6 +39,7 @@ const isWriting = (target: EventTarget | null, key: string): boolean =>
 function onKeyDown(event: KeyboardEvent): void {
   const { key, repeat, target } = event;
   lastKey = key;
+  if (!repeat) countPress(false);
   if (key !== 'Enter' && key !== ' ' && key !== 'Escape') return;
   const isNew = performance.now() - movedAt < APPROVAL_HOTKEY_GRACE_MS;
   isTaken = repeat
@@ -40,12 +53,13 @@ function onKeyDown(event: KeyboardEvent): void {
 
 let clicked: Element | null = null;
 
-/** The second half of a double click belongs to what was clicked first, not to what has slid under the pointer since. */
+/** The second half of a double click belongs to what was clicked first, not to what has come under the pointer since: another button, or a question that a click beside it would close. */
 function onClick(event: MouseEvent): void {
+  countPress(event.detail > 1);
   // A key on a button, or a label for its checkbox, makes a click as well: those have no number.
   if (event.detail === 0) return;
   const control = controlOf(event.target);
-  if (control && (isForAnother(event) || (event.detail > 1 && control !== clicked))) {
+  if ((control && isForAnother(event)) || (event.detail > 1 && control !== clicked)) {
     event.preventDefault();
     event.stopImmediatePropagation();
   } else if (event.detail === 1) {

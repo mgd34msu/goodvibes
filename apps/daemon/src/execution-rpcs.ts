@@ -565,7 +565,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
       }
 
       if (!p.id || !p.command) {
-        throw new Error('acp.agents.install requires either registryUrl or both id and command');
+        throw new Error('An agent takes a short name and a command, or the address of a list.');
       }
       const descriptor = execution.acpRegistry.registerAgent({
         id: p.id,
@@ -679,12 +679,12 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           signal,
         });
         if (!gate.allowed) {
-          throw new Error(`Policy denied mcp.apps.readResource: ${gate.reason}`);
+          throw new Error(`This page may not load that: ${gate.reason}`);
         }
         if (gate.updatedInput && Object.prototype.hasOwnProperty.call(gate.updatedInput, 'uri')) {
           const rewrittenUri = gate.updatedInput['uri'];
           if (typeof rewrittenUri !== 'string' || schemeOf(rewrittenUri.trim()) !== scheme) {
-            throw new Error('Invalid updatedInput uri for mcp.apps.readResource');
+            throw new Error('A hook gave this page an address it can\'t load.');
           }
           effectiveUri = rewrittenUri.trim();
         }
@@ -704,7 +704,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           sandboxed: daemon.hasOsContainment(),
         });
         if (decision.action !== 'allow') {
-          throw new Error(`Policy denied mcp.apps.readResource: ${decision.reason}`);
+          throw new Error(`This page may not load that: ${decision.reason}`);
         }
       }
       assertNoUnconsumedSecretRefs({ uri: effectiveUri }, `MCP App readResource "${p.serverName}"`);
@@ -846,7 +846,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
         }
         if (gate.needsApproval) throw new Error(approvalNeeded);
         if (!gate.allowed) {
-          throw new Error(`Policy blocked MCP App tool "${p.toolName}": ${gate.reason}`);
+          throw new Error(`"${p.toolName}" may not run: ${gate.reason}`);
         }
         effectiveArgs = gate.updatedInput ? { ...gate.updatedInput } : argsObj;
         isolateNetwork = gate.isolateNetwork === true;
@@ -874,7 +874,7 @@ export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext)
           sandboxed: daemon.hasOsContainment(),
         });
         if (decision.action === 'deny') {
-          throw new Error(`Policy denied MCP App tool "${p.toolName}": ${decision.reason}`);
+          throw new Error(`"${p.toolName}" may not run: ${decision.reason}`);
         }
         if (decision.action === 'ask' && p.approved !== true) throw new Error(approvalNeeded);
         isolateNetwork = decision.isolateNetwork === true;

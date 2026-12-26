@@ -114,6 +114,20 @@ const WANTED_FROM_PHONE: Readonly<Record<DeviceCapabilityId, string>> = {
   notify: 'to show a notification',
 };
 
+const NOT_POSSIBLE: Readonly<Record<DeviceCapabilityId, string>> = {
+  camera: "This browser doesn't let GoodVibes use the camera.",
+  screen: "This browser can't show GoodVibes the screen.",
+  location: "This browser doesn't tell GoodVibes where the device is.",
+  clipboard: "This browser doesn't let GoodVibes read what was copied.",
+  notify: "This browser can't show notifications.",
+};
+const NO_PICTURE = "This browser can't make a picture of what the camera or the screen shows.";
+const LEFT = 'The device was no longer connected before this could be done.';
+const DONE_BEFORE = 'This was done already before the page was loaded again, and not a second time.';
+export const TOO_LATE = 'This came too late and was not done.';
+export const NOT_ALLOWED = 'This is not allowed on this device.';
+const NOT_CONFIRMED = 'This was not allowed on the device when it asked.';
+
 export const askedOfPhone = (capability: DeviceCapabilityId): string => `The agent asked this phone ${WANTED_FROM_PHONE[capability]}.`;
 
 export interface PhoneNodeDispatchCommand {
@@ -209,7 +223,7 @@ function parseIdentityJson(raw: string | null, expectedScope: string | null): Ph
     }
     return {
       nodeId: parsed.nodeId.trim(),
-      label: typeof parsed.label === 'string' && parsed.label.trim() ? parsed.label.trim() : 'Phone Node',
+      label: typeof parsed.label === 'string' && parsed.label.trim() ? parsed.label.trim() : 'Phone',
       ...(storedScope ? { hostScope: storedScope } : expectedScope ? { hostScope: expectedScope } : {}),
     };
   } catch {
@@ -676,7 +690,7 @@ async function captureFrameFromStream(
               width: fallbackWidth,
               height: fallbackHeight,
               mimeType: preferredMime,
-              captureUnavailableReason: 'Video stream produced zero-dimension frame.',
+              captureUnavailableReason: 'The camera or the screen gave an empty picture.',
             };
           }
           return await renderBoundedFrame(video, srcW, srcH, preferredMime, options);
@@ -692,7 +706,7 @@ async function captureFrameFromStream(
       width: fallbackWidth,
       height: fallbackHeight,
       mimeType: preferredMime,
-      captureUnavailableReason: 'Frame capture requires ImageCapture or DOM video/canvas APIs (unavailable in this headless environment).',
+      captureUnavailableReason: NO_PICTURE,
     };
   } finally {
     for (const t of stream.getTracks()) {
@@ -705,13 +719,13 @@ export function createBrowserCapabilityBindings(): PhoneNodeCapabilityBindings {
   return {
     async readClipboard(): Promise<string> {
       if (typeof navigator === 'undefined' || !navigator.clipboard?.readText) {
-        throw new Error('Clipboard read API is unavailable in this browser context.');
+        throw new Error(NOT_POSSIBLE.clipboard);
       }
       return navigator.clipboard.readText();
     },
     async getLocation(): Promise<{ readonly latitude: number; readonly longitude: number; readonly accuracy?: number }> {
       if (typeof navigator === 'undefined' || !navigator.geolocation) {
-        throw new Error('Geolocation API is unavailable in this browser.');
+        throw new Error(NOT_POSSIBLE.location);
       }
       return new Promise((resolve, reject) => {
         navigator.geolocation.getCurrentPosition(
@@ -720,35 +734,35 @@ export function createBrowserCapabilityBindings(): PhoneNodeCapabilityBindings {
             longitude: pos.coords.longitude,
             accuracy: pos.coords.accuracy,
           }),
-          (err) => reject(new Error(err.message || 'Geolocation permission denied.')),
+          (err) => reject(new Error(err.message || NOT_POSSIBLE.location)),
           { timeout: 10_000, maximumAge: 30_000 },
         );
       });
     },
     async captureCamera(options?: MediaCaptureOptions): Promise<MediaCaptureResult> {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        throw new Error('Camera capture API is unavailable in this browser context.');
+        throw new Error(NOT_POSSIBLE.camera);
       }
       const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
       return captureFrameFromStream(stream, 'image/jpeg', options);
     },
     async captureScreen(options?: MediaCaptureOptions): Promise<MediaCaptureResult> {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
-        throw new Error('Screen capture API is unavailable in this browser context.');
+        throw new Error(NOT_POSSIBLE.screen);
       }
       const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
       return captureFrameFromStream(stream, 'image/png', options);
     },
     async sendNotification(params?: PhoneNodeNotifyParams): Promise<PhoneNodeNotifyResult> {
       if (typeof Notification === 'undefined') {
-        throw new Error('Notification API is unavailable in this browser context.');
+        throw new Error(NOT_POSSIBLE.notify);
       }
       let permission: NotificationPermission = Notification.permission;
       if (permission === 'default' && typeof Notification.requestPermission === 'function') {
         permission = await Notification.requestPermission();
       }
       if (permission !== 'granted') {
-        throw new Error(`Notification permission is "${permission}".`);
+        throw new Error("This browser doesn't let GoodVibes show notifications. They can be allowed in its settings for this page.");
       }
       const title = typeof params?.title === 'string' && params.title.trim()
         ? params.title.trim()
@@ -1063,7 +1077,7 @@ export class PhoneNodeExecutor {
         workId: item.workId,
         status: 'failed',
         deduplicated: false,
-        error: 'Device executor detached before execution.',
+        error: LEFT,
       };
     }
 
@@ -1081,13 +1095,13 @@ export class PhoneNodeExecutor {
         ...(existing.error
           ? { error: existing.error }
           : existing.status === 'completed' && existing.result === undefined
-            ? { error: 'Already executed on this device before reload; not re-executed.' }
+            ? { error: DONE_BEFORE }
             : {}),
       };
     }
 
     if (item.expiresAtMs !== undefined && this.nowFn() >= item.expiresAtMs) {
-      const error = `Phone command "${item.workId}" expired before execution.`;
+      const error = TOO_LATE;
       this.recordExecuted(item.workId, { status: 'failed', error });
       this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
       return { workId: item.workId, status: 'failed', deduplicated: false, error };
@@ -1095,7 +1109,7 @@ export class PhoneNodeExecutor {
 
     const grant = this.grants[item.capability];
     if (grant === 'deny') {
-      const error = `Capability "${item.capability}" is denied by local device grants.`;
+      const error = NOT_ALLOWED;
       this.recordExecuted(item.workId, { status: 'failed', error });
       this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
       return { workId: item.workId, status: 'failed', deduplicated: false, error };
@@ -1108,23 +1122,23 @@ export class PhoneNodeExecutor {
           workId: item.workId,
           status: 'failed',
           deduplicated: false,
-          error: 'Device executor detached before execution.',
+          error: LEFT,
         };
       }
       if (!approved) {
-        const error = `Capability "${item.capability}" requires operator confirmation on this device.`;
+        const error = NOT_CONFIRMED;
         this.recordExecuted(item.workId, { status: 'failed', error });
         this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
         return { workId: item.workId, status: 'failed', deduplicated: false, error };
       }
       if (item.expiresAtMs !== undefined && this.nowFn() >= item.expiresAtMs) {
-        const error = `Phone command "${item.workId}" expired before execution.`;
+        const error = TOO_LATE;
         this.recordExecuted(item.workId, { status: 'failed', error });
         this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
         return { workId: item.workId, status: 'failed', deduplicated: false, error };
       }
       if (this.grants[item.capability] === 'deny') {
-        const error = `Capability "${item.capability}" is denied by local device grants.`;
+        const error = NOT_ALLOWED;
         this.recordExecuted(item.workId, { status: 'failed', error });
         this.recordActivity({ at: this.nowFn(), workId: item.workId, capability: item.capability, ok: false, detail: error });
         return { workId: item.workId, status: 'failed', deduplicated: false, error };
@@ -1136,29 +1150,29 @@ export class PhoneNodeExecutor {
         workId: item.workId,
         status: 'failed',
         deduplicated: false,
-        error: 'Device executor detached before execution.',
+        error: LEFT,
       };
     }
 
     try {
       let result: unknown;
       if (item.capability === 'clipboard') {
-        if (!this.bindings.readClipboard) throw new Error('Clipboard binding unavailable');
+        if (!this.bindings.readClipboard) throw new Error(NOT_POSSIBLE.clipboard);
         result = await this.bindings.readClipboard();
       } else if (item.capability === 'location') {
-        if (!this.bindings.getLocation) throw new Error('Location binding unavailable');
+        if (!this.bindings.getLocation) throw new Error(NOT_POSSIBLE.location);
         result = await this.bindings.getLocation();
       } else if (item.capability === 'camera') {
-        if (!this.bindings.captureCamera) throw new Error('Camera binding unavailable');
+        if (!this.bindings.captureCamera) throw new Error(NOT_POSSIBLE.camera);
         result = await this.bindings.captureCamera(extractMediaCaptureOptions(item.params));
       } else if (item.capability === 'screen') {
-        if (!this.bindings.captureScreen) throw new Error('Screen binding unavailable');
+        if (!this.bindings.captureScreen) throw new Error(NOT_POSSIBLE.screen);
         result = await this.bindings.captureScreen(extractMediaCaptureOptions(item.params));
       } else if (item.capability === 'notify') {
-        if (!this.bindings.sendNotification) throw new Error('Notification binding unavailable');
+        if (!this.bindings.sendNotification) throw new Error(NOT_POSSIBLE.notify);
         result = await this.bindings.sendNotification(extractNotifyParams(item.params));
       } else {
-        throw new Error(`Unsupported device capability "${String(item.capability)}"`);
+        throw new Error(`This device doesn't know what "${String(item.capability)}" is.`);
       }
       this.recordExecuted(item.workId, { status: 'completed', result, wasTried: true });
       this.recordActivity({
@@ -1166,7 +1180,7 @@ export class PhoneNodeExecutor {
         workId: item.workId,
         capability: item.capability,
         ok: true,
-        detail: `${item.capability} capability executed`,
+        detail: 'Done.',
       });
       return { workId: item.workId, status: 'completed', deduplicated: false, result, wasTried: true };
     } catch (err) {
@@ -1224,7 +1238,7 @@ export class PhoneNodeExecutor {
       ?? (parsed.eventType === 'node.dispatch' ? 'device.commandResult' : 'phone.commandResult');
 
     if (!isDeviceCapabilityId(parsed.rawCapability)) {
-      const error = `Unsupported phone-node capability "${String(parsed.rawCapability)}"`;
+      const error = `This device doesn't know what "${String(parsed.rawCapability)}" is.`;
       inFlight.add(parsed.workId);
       return quiet.call(
         rpcMethod,

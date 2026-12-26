@@ -32,7 +32,6 @@ import {
 import { MemoryProvenanceChip, resolveProvenanceMemoryIds } from './MemoryProvenanceChip.tsx';
 import { ConnectionGate } from './Overlays.tsx';
 import { PairingQrScanner, startPairingQrSession } from './PairingQrScanner.tsx';
-import { PhoneNodeView } from './PhoneNodeView.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
 import { WorkView, parseContractCriteria, parseWorkApprovalParams } from './WorkView.tsx';
 
@@ -249,17 +248,17 @@ describe('component parity & defect regression proofs', () => {
       />,
     );
     expect(html).toContain('TypeScript exit code 2');
-    expect(html).toContain('14,200 tok');
+    expect(html).toContain('14,200 tokens');
     expect(html).toContain('$0.0421');
     expect(html).toContain('6 tool calls');
     expect(html).toContain('gv-pill-danger');
     expect(html).toContain('failed');
     expect(html).toContain('gv-pill-ok');
     expect(html).toContain('passed');
-    expect(html).toContain('Show Worktree Diff (1 file)');
-    expect(html).toContain('Current Winner');
+    expect(html).toContain('Show Changes (1 file)');
+    expect(html).toContain('Taken');
 
-    // When the only/selected candidate has verificationStatus === 'failed', Promote button must be disabled
+    // An attempt that failed can't be taken
     const failedOnlyHtml = renderToStaticMarkup(
       <AttemptComparison
         client={null}
@@ -269,7 +268,7 @@ describe('component parity & defect regression proofs', () => {
         onNotify={noop}
       />,
     );
-    expect(failedOnlyHtml).toContain('Promote Attempt 1 as Winner');
+    expect(failedOnlyHtml).toContain('Take Attempt 1…');
     expect(failedOnlyHtml).toContain('disabled=""');
   });
 
@@ -339,7 +338,7 @@ describe('component parity & defect regression proofs', () => {
       onDetected: noop,
     });
     await activeSession.done;
-    expect(activeErrors).toEqual([null, 'NotAllowedError: Camera permission denied']);
+    expect(activeErrors).toEqual([null, 'The camera could not be used: NotAllowedError: Camera permission denied']);
 
     // If unmounted (cleanup called) before getUserMedia rejects, stale error must NOT be set
     let rejectMedia: ((err: Error) => void) | null = null;
@@ -461,9 +460,9 @@ describe('component parity & defect regression proofs', () => {
         onNotify={noop}
       />,
     );
-    expect(html).toContain('~7,500 tok saved (75%)');
-    expect(html).toContain('Restore Pre-Compaction');
-    expect(html).toContain('Wait for the active turn to finish before restoring context');
+    expect(html).toContain('about 7,500 tokens less (75%)');
+    expect(html).toContain('Undo the shortening…');
+    expect(html).toContain('This can be undone once the reply has ended.');
     expect(html).toContain('disabled=""');
   });
 
@@ -519,15 +518,10 @@ describe('component parity & defect regression proofs', () => {
         onSignIn={noop}
       />,
     );
-    expect(failureHtml).toContain('Sign In / Credentials');
+    expect(failureHtml).toContain('Sign In or Enter a Key');
 
     expect(renderToStaticMarkup(<PairingQrScanner open={false} onDetected={noop} onClose={noop} />)).toBe('');
-    expect(renderToStaticMarkup(<PairingQrScanner open={true} onDetected={noop} onClose={noop} />)).toContain('Scan Pairing QR Code');
-
-    const phoneHtml = renderToStaticMarkup(<PhoneNodeView client={null} onNotify={noop} />);
-    expect(phoneHtml).toContain('Local Phone-as-Node Runtime');
-    expect(phoneHtml).toContain('loopback');
-    expect(phoneHtml).toContain('Capability Activity Log');
+    expect(renderToStaticMarkup(<PairingQrScanner open={true} onDetected={noop} onClose={noop} />)).toContain('Scan the Pairing Code');
 
     const authGateHtml = renderToStaticMarkup(
       <ConnectionGate

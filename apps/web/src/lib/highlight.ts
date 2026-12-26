@@ -1,4 +1,5 @@
 import type { HLJSApi, LanguageFn } from 'highlight.js';
+import { loadPart } from './lazy-part.ts';
 
 const LANGUAGE_LOADERS: Readonly<Record<string, () => Promise<{ readonly default: LanguageFn }>>> = {
   typescript: () => import('highlight.js/lib/languages/typescript'),
@@ -95,7 +96,7 @@ const inflightLanguages = new Map<string, Promise<boolean>>();
 async function loadHljsCore(): Promise<HLJSApi> {
   if (hljsCoreInstance) return hljsCoreInstance;
   if (!hljsCorePromise) {
-    hljsCorePromise = import('highlight.js/lib/core').then((mod) => {
+    hljsCorePromise = loadPart(() => import('highlight.js/lib/core')).then((mod) => {
       hljsCoreInstance = mod.default;
       return mod.default;
     });
@@ -140,7 +141,7 @@ export async function loadHighlightLanguage(rawLanguage?: string | undefined): P
   const inflight = inflightLanguages.get(normalized);
   if (inflight) return inflight;
 
-  const task = Promise.all([loadHljsCore(), loader()])
+  const task = Promise.all([loadHljsCore(), loadPart(loader)])
     .then(([hljs, langMod]) => {
       if (!hljs.getLanguage(normalized)) {
         hljs.registerLanguage(normalized, langMod.default);

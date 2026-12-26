@@ -13,6 +13,7 @@ import {
   freeSpaceIn,
   prepareHomeReplacement,
   startThread,
+  stopCommand,
 } from '@goodvibes/sandbox';
 import {
   assertNotSymlinkIfExists,
@@ -207,9 +208,9 @@ function acquireOfflineWriterGuard(dataDir: string): () => void {
   } catch (err) {
     try { db.close(); } catch { /* ignore */ }
     const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `"${dataDir}" is locked by an active writer: GoodVibes is running there (${msg}). Stop it first, or take the backup from it with \`goodvibes backup transfer <its address> --out <file.gvbackup>\`.`,
-    );
+    throw new Error(/locked|busy/i.test(msg)
+      ? `GoodVibes runs with the data in ${dataDir}. End it first with ${stopCommand(dataDir)}, or take the backup from it while it runs: goodvibes backup transfer <its address> --out <file.gvbackup>`
+      : `The data in ${dataDir} can't be read: ${msg}`);
   }
   return () => {
     try { db.exec('ROLLBACK;'); } catch { /* ignore */ }

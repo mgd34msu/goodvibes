@@ -2,9 +2,11 @@ import type { MessageRecord, ToolOutput } from '@goodvibes/contracts';
 import { stripDangerousAnsi } from './ansi-sanitize.ts';
 import type { Line } from './cell-grid.ts';
 import { toolBodyText, type ToolBody } from './code-rows.ts';
+import { LongMarkdown } from './long-markdown.ts';
 import { renderMarkdownRows } from './renderer.ts';
 import { EventCache, replyEvents, toolBody, type AgentWork, type Bead, type ReplyLook } from './reply-events.ts';
 import type { SyntaxHighlighter } from './syntax-highlighter.ts';
+import { isLongText } from './text-pieces.ts';
 import { getThemeTokens, isLightTuiTheme, type TuiThemePalette } from './themes.ts';
 import {
   paintWorkTree,
@@ -12,6 +14,7 @@ import {
   type PaintedWorkTree,
   type PaintedWorkTreeBlock,
   type ProseEvent,
+  type TreeRow,
   type WorkTreeFocusController,
 } from './work-tree.ts';
 import { computeWrappedTranscriptRows, markdownToTranscriptRow } from './wrap-cache.ts';
@@ -40,6 +43,10 @@ export interface TurnTree {
   /** When the rows that change by themselves were last drawn. */
   liveStep: number;
   readonly cache: EventCache;
+  /** Its long texts, by event. */
+  readonly longTexts: Map<string, LongMarkdown>;
+  /** When more of the reply is read, once that takes long. */
+  readsAgainAt?: number | undefined;
   /** What the events were made from. */
   source: {
     readonly message: MessageRecord;
@@ -62,6 +69,7 @@ export function createTurnTree(id: string): TurnTree {
     wantedAgents: [],
     liveStep: 0,
     cache: new EventCache(),
+    longTexts: new Map(),
     source: undefined,
   };
 }
@@ -158,22 +166,26 @@ export function invalidateTreeProse(trees: Iterable<TurnTree>): void {
   for (const tree of trees) tree.version += 1;
 }
 
-function renderProse(ev: ProseEvent, width: number, ctx: TurnTreePaintContext): readonly Line[] {
+function renderProse(ev: ProseEvent, width: number, ctx: TurnTreePaintContext, longTexts: Map<string, LongMarkdown>): readonly TreeRow[] {
   const cached = proseRows.get(ev);
   const expanded = ctx.focus.getExpandedIds();
   if (cached && cached.width === width && cached.themeKey === ctx.themeKey
     && [...cached.folds].every(([id, open]) => expanded.has(id) === open)) return cached.rows;
+  const { theme, themeKey } = ctx;
+  const columns = Math.max(20, width - 4);
+  const options = { syntaxHighlighter: ctx.syntaxHighlighter, inlineImages: false, terminalBg: () => ctx.terminalBg };
+  const markdown = ev.markdown ?? '';
+  if (isLongText(markdown)) {
+    const long = longTexts.get(ev.id) ?? new LongMarkdown(ev.id);
+    longTexts.set(ev.id, long);
+    return long.rows(markdown, { cols: width, columns, theme, themeKey, options: { ...options, isCodeOpen: (id) => expanded.has(id) } });
+  }
   const folds = new Map<string, boolean>();
   const isCodeOpen = (id: string): boolean => {
     folds.set(id, expanded.has(id));
     return expanded.has(id);
   };
-  const text = renderMarkdownRows((ev.markdown ?? '').replace(/\r\n?/g, '\n').trim(), ctx.theme, Math.max(20, width - 4), {
-    syntaxHighlighter: ctx.syntaxHighlighter,
-    inlineImages: false,
-    isCodeOpen,
-    terminalBg: () => ctx.terminalBg,
-  });
+  const text = renderMarkdownRows(markdown.replace(/\r\n?/g, '\n').trim(), theme, columns, { ...options, isCodeOpen });
   while (text.length > 1 && !stripDangerousAnsi(text.at(-1)!.text).trim()) text.pop();
   const rows = text.flatMap((line) => computeWrappedTranscriptRows(markdownToTranscriptRow(line, width), width).map((row) => row.line));
   proseRows.set(ev, { width, themeKey: ctx.themeKey, rows, folds });
@@ -222,7 +234,7 @@ export function paintTurnTree(tree: TurnTree, ctx: TurnTreePaintContext): Painte
     uncappedIds: ctx.focus.getUncappedIds(),
     focusedId: ctx.focus.getFocusedId(),
     isLight: isLightTuiTheme(ctx.theme),
-    renderProse: (ev, width) => renderProse(ev, width, ctx),
+    renderProse: (ev, width) => renderProse(ev, width, ctx, tree.longTexts),
   });
   for (const [id, wasOpen] of tree.failed) if (wasOpen && !open.has(id)) tree.failed.set(id, false);
   tree.wantedAgents = tree.painted.blocks.flatMap((b) => {

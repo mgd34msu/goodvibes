@@ -7,13 +7,11 @@
  * daemon holds: the pipe closes when the daemon dies, however it dies, and the shell ends what is left.
  */
 import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { PROGRAM_NAMES, unrefTimer, type DriverId } from '@goodvibes/contracts';
-import { detectLinuxCgroupAvailability } from '@goodvibes/sandbox';
-import { hasVariable, holdersOf, isInUnit, readProcesses, readUntold, signalProcesses, stillRunning, type SeenProcess } from './processes.ts';
+import {
+  detectLinuxCgroupAvailability, forgetOpenFile, hasVariable, isInUnit, makeOpenFile, mayEnd, readUntold, readWithHolders, signalProcesses,
+  stillRunning, withChildren, type ProgramMark, type SeenProcess,
+} from '@goodvibes/sandbox';
 import { runCommand } from './run-command.ts';
 
 /**
@@ -71,7 +69,7 @@ IFS= read -r said && exit 0
 [ -n "$2" ] && systemctl --user --no-block stop "$2" && exit 0
 started() {
   if [ -r /proc/self/environ ]; then
-    grep -lszxF "${ID}=$1" /proc/[0-9]*/environ | cut -d/ -f3
+    { grep -lszxF "${ID}=$1" /proc/[0-9]*/environ; [ -n "$2" ] && ls -l /proc/[0-9]*/fd/3 | grep -F "/\${2##*/}"; } | cut -d/ -f3 | sort -u
   else
     [ -f "$2" ] && [ -O "$2" ] && [ ! -L "$2" ] && [ ! -s "$2" ] && /usr/sbin/lsof -nPw -t -- "$2"
     ps -xwwE -o pid=,command= | while read -r pid rest; do
@@ -87,29 +85,6 @@ for signal in TERM KILL; do
   sleep ${GRACE_SECONDS}
 done`;
 
-/**
- * On macOS, an empty file which a program and all it starts keep open. The system hides the variables of its own
- * programs there, such as `sh` and `sleep`, but not this. Some programs close it for what they start.
- */
-const openFileOf = (id: string): string | undefined =>
-  (process.platform === 'darwin' ? join(tmpdir(), `goodvibes-program-${id}`) : undefined);
-
-function makeOpenFile(id: string): string | undefined {
-  const path = openFileOf(id);
-  if (!path) return undefined;
-  try {
-    writeFileSync(path, '', { mode: 0o600, flag: 'wx' });
-    return path;
-  } catch {
-    return undefined;
-  }
-}
-
-async function forgetOpenFile({ id }: ProgramIdentity): Promise<void> {
-  const path = openFileOf(id);
-  if (path) await rm(path, { force: true }).catch(() => {});
-}
-
 /** `systemd-run`, when this user has a systemd of their own that starts scopes. Tried once. */
 function scopeStarter(env: Readonly<Record<string, string>>): string | undefined {
   // It gets the program's environment; `systemctl` gets the daemon's later.
@@ -119,11 +94,10 @@ function scopeStarter(env: Readonly<Record<string, string>>): string | undefined
   return available ? systemdRunPath ?? undefined : undefined;
 }
 
-/** The id for a start, and the environment that carries it. */
-export function markedLaunch(env: Readonly<Record<string, string>>): ProgramLaunch {
+/** The id for a program that is started with `startMarked`, and the mark that carries it. */
+export function markForProgram(): { readonly id: string; readonly mark: ProgramMark } {
   const id = randomUUID();
-  const file = makeOpenFile(id);
-  return { id, env: { ...env, [ID]: id }, ...(file ? { launcher: ['/bin/sh', '-c', 'exec "$@" 3<"$0"', file] } : {}) };
+  return { id, mark: { [ID]: id } };
 }
 
 /** How to start a program. A sandbox ends what is in it by itself. */
@@ -145,20 +119,14 @@ export function programLaunch(driverId: DriverId, env: Readonly<Record<string, s
     id,
     unit,
     env: { ...env, [ID]: id },
-    launcher: [...scope, '/bin/sh', '-c', launch, 'goodvibes', WATCH, id, unit ?? '', makeOpenFile(id) ?? ''],
+    // Nothing leaves a scope.
+    launcher: [...scope, '/bin/sh', '-c', launch, 'goodvibes', WATCH, id, unit ?? '', (unit ? undefined : makeOpenFile(id)) ?? ''],
   };
 }
 
 /** Whether the program, or something it started, started this process. True for the program itself. */
 export function belongsTo(seen: SeenProcess, program: ProgramIdentity): boolean {
   return hasVariable(seen, ID, program.id);
-}
-
-/** Every process of this user, and which of them have the program's file open. */
-async function look({ id }: ProgramIdentity): Promise<{ readonly seen: readonly SeenProcess[]; readonly holders: ReadonlySet<number> }> {
-  const file = openFileOf(id);
-  const [seen, holders] = await Promise.all([readProcesses(), file ? holdersOf(file).catch(() => new Set<number>()) : new Set<number>()]);
-  return { seen, holders };
 }
 
 /** Ends a scope with everything in it, but never the one this process is in itself. */
@@ -187,13 +155,13 @@ export async function endRemains(
   const isWatcher = (one: SeenProcess): boolean =>
     hasVariable(one, WATCHES, program.id) || one.variables.includes(`${WATCHER_NAME} ${program.id}`);
   const find = async (): Promise<SeenProcess[]> => {
-    const { seen, holders } = await look(program);
+    const { seen, holders } = await readWithHolders([program.id]);
     const watcher = seen.find(isWatcher);
     const itself = leftover && seen.find(({ pid, startTime }) => pid === leftover.pid && startTime === leftover.startTime);
     // A group keeps its number as long as one of these is in it. After that it may be a stranger's.
     const group = watcher?.groupId ?? (itself?.groupId === itself?.pid ? itself?.groupId : undefined);
     return seen.filter((one) =>
-      !isWatcher(one) && (belongsTo(one, program) || holders.has(one.pid) || one === itself || one.groupId === group));
+      !isWatcher(one) && (belongsTo(one, program) || holders.get(program.id)?.has(one.pid) || one === itself || one.groupId === group));
   };
   const found = await find();
   if (found.length > 0) {
@@ -204,12 +172,14 @@ export async function endRemains(
     await signalProcesses(last, 'SIGKILL');
     await stillThereAfter(last, KILLED_MS);
   }
-  await forgetOpenFile(program);
+  await forgetOpenFile(program.id);
 }
 
-/** A program that was started with `markedLaunch` and leads a process group of its own. */
+/** A program that was started with the mark of `markForProgram` and leads a process group of its own. */
 export interface RunningProgram extends ProgramIdentity {
   readonly pid: number;
+  /** As in `WrappedCommand`. */
+  readonly processesAbove: number;
   readonly startedAt: number;
   readonly exited: Promise<unknown>;
   /** Signals it with everything in its group. */
@@ -221,15 +191,6 @@ export interface NotEnded {
   /** That as a sentence. */
   readonly text: string;
   readonly whenGone: Promise<void>;
-}
-
-/** Not so for one that runs as another user, as with `sudo`: it ends when its input does, or not at all. */
-export function mayEnd(pid: number): boolean {
-  try {
-    return process.kill(pid, 0);
-  } catch (err) {
-    return !(err instanceof Error && 'code' in err && err.code === 'EPERM');
-  }
 }
 
 async function whenGone(processes: readonly SeenProcess[], lookAgainMs = KILLED_MS): Promise<void> {
@@ -255,7 +216,7 @@ async function untoldOf(program: RunningProgram): Promise<NotEnded | undefined> 
  */
 export async function endWholeProgram(program: RunningProgram, graceMs: number): Promise<NotEnded | undefined> {
   const left = await endAllOf(program, graceMs);
-  await forgetOpenFile(program);
+  await forgetOpenFile(program.id);
   return left;
 }
 
@@ -263,23 +224,21 @@ async function endAllOf(program: RunningProgram, graceMs: number): Promise<NotEn
   let hasExited = false;
   void program.exited.then(() => { hasExited = true; });
   const find = async (): Promise<SeenProcess[]> => {
-    const { seen, holders } = await look(program).catch(() => ({ seen: [], holders: new Set<number>() }));
+    const { seen, holders } = await readWithHolders([program.id]).catch(() => ({ seen: [], holders: new Map<string, ReadonlySet<number>>() }));
     // No other process gets the number of one that has ended while something is left in its group.
     const group = !hasExited || !seen.some(({ pid }) => pid === program.pid) ? program.pid : undefined;
-    const own = new Set(seen
-      .filter((one) => belongsTo(one, program) || holders.has(one.pid) || one.pid === group || one.groupId === group)
-      .map(({ pid }) => pid));
     // One that gives itself another name can write over its variables. Its parent is still known.
-    for (let known = 0; known !== own.size;) {
-      known = own.size;
-      for (const { pid, parentPid } of seen) if (own.has(parentPid)) own.add(pid);
-    }
-    return seen.filter(({ pid }) => own.has(pid));
+    return withChildren(seen, (one) =>
+      belongsTo(one, program) || holders.get(program.id)?.has(one.pid) || one.pid === group || one.groupId === group);
   };
   const nameOf = ({ pid, startTime }: SeenProcess): string => `${pid} ${startTime}`;
   let left = await find();
+  // A helper stands directly below the first process. It ends by itself after the others, and puts things in order then.
+  const helper = program.processesAbove > 1 ? left.find(({ parentPid }) => parentPid === program.pid) : undefined;
+  const withoutHelper = (): SeenProcess[] => left.filter((one) => !helper || nameOf(one) !== nameOf(helper));
+  // Many programs take being told twice as an order to drop everything.
   program.signal('SIGTERM');
-  await signalProcesses(left, 'SIGTERM');
+  await signalProcesses(withoutHelper().filter(({ groupId }) => groupId !== program.pid), 'SIGTERM');
   let killed: ReadonlySet<string> | undefined;
   for (let giveUpAt = Date.now() + graceMs; ; giveUpAt = Date.now() + KILLED_MS) {
     while ((left.length > 0 || !hasExited) && Date.now() < giveUpAt) {
@@ -299,7 +258,7 @@ async function endAllOf(program: RunningProgram, graceMs: number): Promise<NotEn
       return { text: 'A program of it was killed, but the system has not cleared it away yet.', whenGone: whenGone(left) };
     }
     program.signal('SIGKILL');
-    await signalProcesses(left, 'SIGKILL');
+    await signalProcesses(withoutHelper(), 'SIGKILL');
     killed = new Set([...killed ?? [], ...left.map(nameOf)]);
   }
 }

@@ -1,7 +1,7 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { HostCall, HostNotPairedError, sameEndpointUrl } from '@goodvibes/client-runtime/hosts';
 import type { SessionRecord, ShellSnapshot } from '@goodvibes/contracts';
-import type { ParsedCliArgs } from '../cli-args.ts';
+import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
 import { loadSavedHostProfiles, type SavedHostProfile } from '../cli-hosts.ts';
 import { createHostClient, openHost, type OpenHost } from '../host-connection.ts';
 import { placeOnHost } from '../session-folder.ts';
@@ -114,13 +114,21 @@ export async function leaveHost({ lifecycle, client, session, isNewChat }: {
 const findDefaultHost = (dataDir: string): SavedHostProfile | undefined =>
   loadSavedHostProfiles(dataDir).find(({ id, isDefault }) => isDefault === true && id !== 'local');
 
+const nameOf = ({ label }: SavedHostProfile): string => `“${sanitizeDisplayText(label)}”`;
+
+/** What to add when a command that doesn't go to the default host, such as `goodvibes run`, doesn't find a chat: it may be there. */
+export function onlyLookedHere(dataDir: string, wsUrl: string): string {
+  const host = findDefaultHost(dataDir);
+  return host && !sameEndpointUrl(host.url, wsUrl) ? `. This command looks only on this computer, not on ${nameOf(host)}.` : '';
+}
+
 /** Calls the default host from the start on, and brings the window there. */
 export class DefaultHostCall {
   private readonly call: HostCall<OpenHost>;
   private moving: { readonly client: GoodVibesClient; readonly isOver: Promise<void> } | undefined;
 
   constructor(private readonly host: SavedHostProfile, private readonly dataDir: string) {
-    this.call = new HostCall(`“${sanitizeDisplayText(host.label)}”`, () => this.openAsLongAsDefault(), ({ client }) => client.dispose());
+    this.call = new HostCall(nameOf(host), () => this.openAsLongAsDefault(), ({ client }) => client.dispose());
   }
 
   /** Another window may remove the host meanwhile, choose another default or change the address. */
@@ -169,8 +177,9 @@ export class DefaultHostCall {
         call.problem = asError(err);
       }
     }
-    if (isOnlyThere) start.errOut(`${call.whyNotThere()}\n`);
-    return undefined;
+    if (!isOnlyThere || call.isStopped) return undefined;
+    const isNotHere = parsed.resumeSessionId ? `The chat ${parsed.resumeSessionId} isn't on this computer.` : 'There is no chat on this computer to --continue.';
+    return { kind: 'exit', exitCode: emitUsageError(`${isNotHere} ${call.whyNotThere()}`, parsed.output, start.out, start.errOut) };
   }
 
   /** Says why the window isn't on the default host, and moves it there as soon as that can be reached, unless it is in use by then. */

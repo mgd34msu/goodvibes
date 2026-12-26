@@ -181,8 +181,16 @@ function pad(text: string, width: number, align: Alignment): string {
   return `${text}${' '.repeat(gap)}`;
 }
 
+/** A table that is drawn in parts, each with the header above it. */
+export interface TablePart {
+  /** The header was there before, so it doesn't copy again. */
+  readonly repeatsHeader: boolean;
+  /** All of the table, once it is there. */
+  readonly whole: FullTable | undefined;
+}
+
 /** Draw the lines of a Markdown table, `width` columns at most. */
-export function renderMarkdownTable(source: readonly string[], theme: TuiThemePalette, width: number): MarkdownRow[] {
+export function renderMarkdownTable(source: readonly string[], theme: TuiThemePalette, width: number, part?: TablePart): MarkdownRow[] {
   const separator = source.findIndex(isTableSeparator);
   const aligns = separator >= 0 ? splitCells(source[separator]!).map(parseAlignment) : [];
   const headerRows = Math.max(0, separator);
@@ -229,23 +237,21 @@ export function renderMarkdownTable(source: readonly string[], theme: TuiThemePa
         const label = `+${hidden}`;
         parts.push(isHeader && line === 0 ? ansiWrap(theme.muted, label) : ' '.repeat(label.length));
       }
-      out.push({ text: `${bar} ${parts.join(` ${bar} `)} ${bar}`, table: { copyAs, bars } });
+      out.push({ text: `${bar} ${parts.join(` ${bar} `)} ${bar}`, table: isHeader && part?.repeatsHeader ? { bars } : { copyAs, bars } });
     }
     const last = ri === wrappedRows.length - 1;
     if (!last && (ri === headerRows - 1 || (ruled && !isHeader))) out.push(rule('├', '┼', '┤'));
   });
   out.push(rule('╰', '┴', '╯'));
-  if (hidden > 0) {
-    const markdown = source.map(sanitizeDisplayText).join('\n');
-    const id = createHash('sha256').update(markdown).digest('hex').slice(0, 12);
+  const opens = part ? part.whole : hidden > 0 ? fullTable(source.map(sanitizeDisplayText).join('\n')) : undefined;
+  if (hidden > 0 && opens) {
     const link = `${linkSgr(theme)}Open full table\x1b[0m`;
-    out.push({
-      text: `${ansiWrap(theme.muted, `${hidden} more column${hidden === 1 ? '' : 's'} · `)}${link}`,
-      opens: { id, markdown },
-    });
+    out.push({ text: `${ansiWrap(theme.muted, `${hidden} more column${hidden === 1 ? '' : 's'} · `)}${link}`, opens });
   }
   return out;
 }
+
+const fullTable = (markdown: string): FullTable => ({ id: createHash('sha256').update(markdown).digest('hex').slice(0, 12), markdown });
 
 /** A whole table as lines of any width: each row's first cell, and under it every other column by name. */
 export function tableAsRecords(markdown: string, theme: TuiThemePalette): string[] {

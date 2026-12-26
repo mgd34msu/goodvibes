@@ -1,0 +1,67 @@
+import { firstChars } from './text-piece.ts';
+
+/**
+ * What is said when GitLab, Jira and the like can't be asked: the token or the address is missing or can't be used, or
+ * the service refused. The apps show it where the list would stand, and an agent gets it as the answer of its tool.
+ */
+const SERVICES: readonly (readonly [string, string])[] = [
+  ['GITLAB_', 'GitLab'],
+  ['BITBUCKET_', 'Bitbucket'],
+  ['AZURE_DEVOPS_', 'Azure DevOps'],
+  ['FORGEJO_', 'Forgejo'],
+  ['LINEAR_', 'Linear'],
+  ['JIRA_', 'Jira'],
+];
+
+const KINDS: Readonly<Record<string, string>> = {
+  TOKEN: 'token',
+  PAT: 'token',
+  API_TOKEN: 'token',
+  API_KEY: 'key',
+  EMAIL: 'email address',
+  WEBHOOK_SECRET: 'webhook secret',
+  API_BASE: 'address',
+  BASE_URL: 'address',
+  API_URL: 'address',
+};
+
+function nameOf(key: string): string {
+  const [prefix, service] = SERVICES.find(([start]) => key.startsWith(start)) ?? [];
+  const kind = prefix === undefined ? undefined : KINDS[key.slice(prefix.length)];
+  return kind === undefined ? key : `${kind} for ${service}`;
+}
+
+export const notEntered = (key: string): string => `The ${nameOf(key)} is not entered yet (${key}).`;
+export const hasLineBreak = (key: string): string => `The ${nameOf(key)} has a line break in it. Enter it again.`;
+export const cantBeRead = (key: string): string => `The ${nameOf(key)} can't be read from where it is kept (${key}).`;
+
+/** A saved token goes only to a saved address: whatever else runs on the computer could set the other one. */
+export const addressNotSaved = (tokenKey: string, addressKey: string): string =>
+  `The ${nameOf(tokenKey)} is saved in GoodVibes, but the address is only set where GoodVibes was started (${addressKey}). Save it in GoodVibes too.`;
+
+export const notEncrypted = (tokenKey: string, host: string): string =>
+  `The ${nameOf(tokenKey)} is not sent to ${host} without encryption. Use an address with https://.`;
+
+/** `what` is the part of the address that was typed: the workspace, the repository and so on. */
+export const cantBe = (typed: string, what: string, service: string): string =>
+  `"${firstChars(typed, 120)}" can't be the ${what} at ${service}.`;
+
+const REFUSALS: Readonly<Record<number, string>> = {
+  401: 'does not accept the token',
+  403: 'does not let this token do that',
+  404: 'finds nothing there, or the token may not see it',
+  429: 'got too many requests, so try again later',
+};
+
+export class ServiceRefusedError extends Error {
+  constructor(service: string, readonly status: number) {
+    super(`${service} ${REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')} (HTTP ${status}).`);
+  }
+}
+
+/** It is not there, or the token may not read it. */
+export const isNotReadable = (err: unknown): boolean =>
+  err instanceof ServiceRefusedError && (err.status === 403 || err.status === 404);
+
+export const serviceMoved = (service: string, status: number): string =>
+  `${service} leads on to another address (HTTP ${status}). Enter the one it really has.`;

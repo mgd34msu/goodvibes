@@ -174,16 +174,16 @@ describe('forge-bitbucket', () => {
       async () => new Response('{}', { status: 200 }),
       { BITBUCKET_TOKEN: 'bb-synthetic-token-002', BITBUCKET_API_BASE: 'http://93.184.216.34/2.0' },
     );
-    await expect(publicHttpSvc.listPullRequests('acme', 'app')).rejects.toThrow(/cleartext http/i);
+    await expect(publicHttpSvc.listPullRequests('acme', 'app')).rejects.toThrow('is not sent to 93.184.216.34 without encryption');
 
     const redirectSvc = new BitbucketForgeService(
       async () => new Response(null, { status: 302, headers: { location: 'https://evil.example' } }),
       { BITBUCKET_TOKEN: 'bb-synthetic-token-002' },
     );
-    await expect(redirectSvc.listPullRequests('acme', 'app')).rejects.toThrow(/redirect rejected/i);
+    await expect(redirectSvc.listPullRequests('acme', 'app')).rejects.toThrow('leads on to another address (HTTP 302)');
 
     // Path traversal in workspace/repoSlug rejected
-    await expect(redirectSvc.listPullRequests('..', 'app')).rejects.toThrow(/Invalid Bitbucket workspace/i);
+    await expect(redirectSvc.listPullRequests('..', 'app')).rejects.toThrow("can't be the workspace at Bitbucket");
 
     // Direct helper signature edge cases
     expect(verifyBitbucketWebhookSignature('secret', 'body', 'sha1=abc')).toBe(false);
@@ -231,7 +231,7 @@ describe('forge-bitbucket', () => {
       hasVaultKey: (k) => vault.has(k),
       vaultSecretResolver: (k) => (k === 'BITBUCKET_API_BASE' ? undefined : vault.get(k)?.value),
     });
-    await expect(svcBrokenBase.listPullRequests('acme', 'app')).rejects.toThrow(/BITBUCKET_API_BASE.*could not be resolved/i);
+    await expect(svcBrokenBase.listPullRequests('acme', 'app')).rejects.toThrow("can't be read from where it is kept (BITBUCKET_API_BASE)");
     expect(hitUrls).toHaveLength(1);
 
     // When vaultSecretResolver is provided and returns undefined for token, MUST NOT fall back to raw secretStore.get()
@@ -240,7 +240,7 @@ describe('forge-bitbucket', () => {
       hasVaultKey: () => false,
       vaultSecretResolver: () => undefined,
     });
-    await expect(svcBlockedToken.listPullRequests('acme', 'app')).rejects.toThrow(/BITBUCKET_TOKEN is not configured/i);
+    await expect(svcBlockedToken.listPullRequests('acme', 'app')).rejects.toThrow('is not entered yet (BITBUCKET_TOKEN)');
   });
 
   test('bitbucket.configure works with and without a session, and tools enforce caller session binding and isKnownSession', async () => {

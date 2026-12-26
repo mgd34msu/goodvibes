@@ -70,7 +70,8 @@ import { readKnowledge } from './knowledge-entries.ts';
 import { mcpImportText, mcpServerListText, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import {
-runPluginsSlashCommand,
+  reloadedPluginsLine,
+  runPluginsSlashCommand,
   summarizePluginsReloadResponse,
 } from './plugin-command.ts';
 import { runPanelsSlashCommand } from './plugin-ui-events.ts';
@@ -91,7 +92,19 @@ import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
 import { writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
-import { readSignInProvider } from './tui/setting-switches.ts';
+import {
+  CHANGES_OVER_SSH,
+  CHAT_OVER_SSH,
+  CHECKPOINTS_OVER_SSH,
+  DELEGATE_OVER_SSH,
+  HOST_OVER_SSH,
+  MCP_OVER_SSH,
+  MODULE_SWITCH_OVER_SSH,
+  PLUGINS_OVER_SSH,
+  PROGRAM_OVER_SSH,
+  readSignInProvider,
+  WORKTREES_OVER_SSH,
+} from './tui/setting-switches.ts';
 import { getAllTuiThemes, TUI_THEME_IDS, type TuiThemePalette } from './tui/themes.ts';
 import { copyToClipboard } from './tui-helpers.ts';
 import {
@@ -99,6 +112,7 @@ import {
   formatLeftAlone,
   formatMultiRepoCheckpointList,
   formatUndoSummary,
+  messageCount,
   runTreeSlashCommand,
 } from './tree-and-checkpoints.ts';
 import type { CommandView } from './typed-command.ts';
@@ -491,8 +505,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const detail = await ctx.client.loadSessionDetail(id);
         const targetSess = detail?.session ?? ctx.client.getState().sessions.find((s) => s.id === id);
         if (ctx.sshActive && (!targetSess || targetSess.driverId !== 'native')) {
-          const driverLabel = targetSess ? `"${sanitizeDisplayText(targetSess.driverId)}"` : 'unknown';
-          ctx.write(`Refused switching to session ${sanitizeDisplayText(id)} (driver ${driverLabel}) while --ssh is active: only "native" driver sessions can run tools over SSH.\n`);
+          ctx.write(`${CHAT_OVER_SSH}\n`);
           return;
         }
         ctx.setSessionId(id);
@@ -573,7 +586,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         });
         ctx.setSessionId(forked.id);
         ctx.refreshStatus?.();
-        ctx.write(`Forked into session ${sanitizeDisplayText(forked.id)} ("${sanitizeDisplayText(forked.title)}").\n`);
+        ctx.write(`You are in the new chat "${sanitizeDisplayText(forked.title)}" (${sanitizeDisplayText(forked.id)}).\n`);
       },
     }),
     defineCommand({
@@ -619,7 +632,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           upToMessageId: msgId,
         }, { idempotencyKey: newIdempotencyKey() });
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        ctx.write(`Rewound session (${res.removedMessages} messages removed).\n`);
+        ctx.write(`The chat is back at that message. Taken back: ${messageCount(res.removedMessages)}.\n`);
       },
     }),
     defineCommand({
@@ -649,9 +662,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         // Nobody typed what a program went on with by itself, so there is nothing to send again.
         if (undonePrompt) ctx.pushUndoPrompt?.(undonePrompt);
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        const redoHint = undonePrompt ? ' Use /redo to resend.' : '';
+        const redoHint = undonePrompt ? ' /redo sends it again.' : '';
         if (!ctx.sshActive && !res.workspaceRestored) {
-          ctx.write(`Undid last turn (${res.removedMessages} messages removed; files were not restored because no git checkpoint exists for that turn).${redoHint}\n`);
+          ctx.write(`Your last message was taken back (${messageCount(res.removedMessages)} in all). The files stayed as they are: there is no checkpoint from before it.${redoHint}\n`);
         } else {
           ctx.write(`${formatUndoSummary(res, Boolean(ctx.sshActive))}${redoHint}\n${formatLeftAlone(res)}`);
         }
@@ -665,7 +678,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(_args, ctx) {
         const prompt = ctx.popUndoPrompt?.();
         if (!prompt) { ctx.write('Nothing to redo.\n'); return; }
-        if (await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt))) ctx.write(`Re-sent undone prompt.\n`);
+        if (await sendFrom(ctx, 'turn.send', prompt, () => ctx.pushUndoPrompt?.(prompt))) ctx.write('Sent again.\n');
       },
     }),
     defineCommand({
@@ -677,7 +690,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
         const turn = lastTurn(msgs, { withSteered: false, isTyped: true });
-        if (!turn) { ctx.write('No prior user prompt to retry.\n'); return; }
+        if (!turn) { ctx.write('There is no message of yours to answer again.\n'); return; }
         const replacement = args.join(' ').trim();
         const prompt = replacement || turn.prompt;
         const rewound = await ctx.client.call<RestoreAnswer>('session.rewind', {
@@ -866,7 +879,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/delegate [--node <nodeId>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>',
       async run(args, ctx) {
         if (ctx.sshActive) {
-          ctx.write('Refused /delegate while --ssh is active: local subagent delegation and worktrees are disabled to preserve SSH remote-only execution isolation.\n');
+          ctx.write(`${DELEGATE_OVER_SSH}\n`);
           return;
         }
         let targetNodeId: string | undefined;
@@ -1020,7 +1033,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (ctx.sshActive && next !== 'native') {
-          ctx.write(`Refused switching to driver "${next}" while --ssh is active: only the "native" driver supports remote SSH tool execution.\n`);
+          ctx.write(`${PROGRAM_OVER_SSH}\n`);
           return;
         }
         await ctx.client.call('session.update', { sessionId: ctx.sessionId, driverId: next });
@@ -1362,7 +1375,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/diff',
       async run(_args, ctx) {
         if (ctx.sshActive) {
-          ctx.write('Refused /diff while --ssh is active: Git status/diff commands inspect the local repository, not the remote SSH workspace (run `!git status` or `!git diff` instead).\n');
+          ctx.write(`${CHANGES_OVER_SSH}\n`);
           return;
         }
         if (ctx.openWorkspaceModal) {
@@ -1379,7 +1392,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/changes',
       async run(_args, ctx) {
         if (ctx.sshActive) {
-          ctx.write('Refused /changes while --ssh is active: Git diff commands inspect the local repository, not the remote SSH workspace (run `!git diff` instead).\n');
+          ctx.write(`${CHANGES_OVER_SSH}\n`);
           return;
         }
         if (ctx.openWorkspaceModal) {
@@ -1397,7 +1410,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['create', 'list', 'restore'] : []),
       async run(args, ctx) {
         if (ctx.sshActive) {
-          ctx.write('Refused /checkpoint while --ssh is active: Git checkpoint commands operate on the local repository, not the remote SSH workspace.\n');
+          ctx.write(`${CHECKPOINTS_OVER_SSH}\n`);
           return;
         }
         if (args[0] === 'list') {
@@ -1414,7 +1427,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
           if (!target) { ctx.write(`Checkpoint not found: ${sanitizeDisplayText(args[1])}\n`); return; }
           const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
-          ctx.write(`Restored checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
+          ctx.write(`The files are back as they were at:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
           return;
         }
         const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
@@ -1432,7 +1445,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       usage: '/rollback <checkpointId>',
       async run(args, ctx) {
         if (ctx.sshActive) {
-          ctx.write('Refused /rollback while --ssh is active: Git checkpoint rollback operates on the local repository, not the remote SSH workspace.\n');
+          ctx.write(`${CHECKPOINTS_OVER_SSH}\n`);
           return;
         }
         const id = args[0]?.trim();
@@ -1444,7 +1457,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const target = cps.find((c) => c.id === id || c.commitSha.startsWith(id));
         if (!target) { ctx.write(`No matching checkpoint to roll back to: ${sanitizeDisplayText(id)}\n`); return; }
         const res = await ctx.client.call<RestoreAnswer>('git.checkpoint.restore', { cwd: target.repoPath ?? ctx.cwd, checkpoint: target });
-        ctx.write(`Restored workspace to checkpoint:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
+        ctx.write(`The files are back as they were at:${formatCheckpointLine(target)}\n${formatLeftAlone(res)}`);
       },
     }),
     defineCommand({
@@ -1455,7 +1468,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'create', 'remove'] : []),
       async run(args, ctx) {
         if (ctx.sshActive) {
-          ctx.write('Refused /worktrees while --ssh is active: Git worktree commands operate on the local repository, not the remote SSH workspace.\n');
+          ctx.write(`${WORKTREES_OVER_SSH}\n`);
           return;
         }
         if (args[0] === 'create' && args[1]) {
@@ -1496,7 +1509,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if ((args[0] === 'enable' || args[0] === 'disable') && args[1]) {
           if (ctx.sshActive) {
-            ctx.write(`Refused /modules ${args[0]} while --ssh is active: opt-in modules run locally and cannot be enabled or modified under remote-only SSH isolation.\n`);
+            ctx.write(`${MODULE_SWITCH_OVER_SSH}\n`);
             return;
           }
           await ctx.client.call('modules.setEnabled', { moduleId: args[1], enabled: args[0] === 'enable' });
@@ -1505,7 +1518,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (!args[0] && ctx.openWorkspaceModal) {
           if (ctx.sshActive) {
-            ctx.write('Opt-in modules modal is disabled while --ssh remote-only isolation is active.\n');
+            ctx.write(`${MODULE_SWITCH_OVER_SSH}\n`);
             return;
           }
           await ctx.openWorkspaceModal('modules');
@@ -1525,7 +1538,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         if (args[0] === 'import') {
           if (ctx.sshActive) {
-            ctx.write('Refused /mcp import while --ssh is active: local MCP server import would spawn local processes outside the remote SSH workspace.\n');
+            ctx.write(`${MCP_OVER_SSH}\n`);
             return;
           }
           const res = await ctx.client.call<McpImport>('mcp.servers.importProjectConfig', { workspaceRoot: ctx.cwd, waitForStart: false });
@@ -1534,7 +1547,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'reconnect' && args[1]) {
           if (ctx.sshActive) {
-            ctx.write('Refused /mcp reconnect while --ssh is active: local MCP server management is disabled under remote-only SSH isolation.\n');
+            ctx.write(`${MCP_OVER_SSH}\n`);
             return;
           }
           const res = await ctx.client.call<{ id: string; toolNames: string[]; afterCalls?: boolean; isStarting?: boolean }>('mcp.servers.reconnect', {
@@ -1551,7 +1564,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'remove' && args[1]) {
           if (ctx.sshActive) {
-            ctx.write('Refused /mcp remove while --ssh is active: local MCP server management is disabled under remote-only SSH isolation.\n');
+            ctx.write(`${MCP_OVER_SSH}\n`);
             return;
           }
           await ctx.client.call('mcp.servers.remove', { id: args[1] });
@@ -1560,7 +1573,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (args[0] === 'add' && args[1] && args[2]) {
           if (ctx.sshActive) {
-            ctx.write('Refused /mcp add while --ssh is active: local MCP servers would run on the local machine instead of the remote SSH workspace.\n');
+            ctx.write(`${MCP_OVER_SSH}\n`);
             return;
           }
           const isHttp = /^https?:\/\//i.test(args[2]);
@@ -1576,7 +1589,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         if (!args[0] && ctx.openWorkspaceModal) {
           if (ctx.sshActive) {
-            ctx.write('Refused opening MCP workspace modal while --ssh is active: local MCP servers are disabled under remote-only SSH isolation.\n');
+            ctx.write(`${MCP_OVER_SSH}\n`);
             return;
           }
           await ctx.openWorkspaceModal('mcp');
@@ -1627,11 +1640,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           let val: unknown = args.slice(2).join(' ');
           try { val = JSON.parse(String(val)); } catch { /* string */ }
           if (ctx.sshActive && isDisallowedSshDriverSetting(args[1], val)) {
-            ctx.write(`Refused setting "${sanitizeDisplayText(args[1])}" while --ssh is active: only the "native" driver can execute tools over SSH.\n`);
+            ctx.write(`${PROGRAM_OVER_SSH}\n`);
             return;
           }
           if (ctx.sshActive && (args[1].toLowerCase() === 'modules.enabled' || args[1].toLowerCase().startsWith('modules.'))) {
-            ctx.write(`Refused setting "${sanitizeDisplayText(args[1])}" while --ssh is active: opt-in modules cannot be modified under remote-only SSH isolation.\n`);
+            ctx.write(`${MODULE_SWITCH_OVER_SSH}\n`);
             return;
           }
           await ctx.client.call('settings.set', { key: args[1], value: val });
@@ -2118,7 +2131,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const res = await callWithAutoEnable<{ node: { id: string; label: string; endpoint: string } | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
             requiredCapabilities: args.slice(1),
           });
-          ctx.write(res.node ? `Routed to ${sanitizeDisplayText(res.node.label)} (${sanitizeDisplayText(res.node.endpoint)})\n` : 'No matching healthy cluster node available.\n');
+          ctx.write(res.node ? `The task would go to ${sanitizeDisplayText(res.node.label)}.\n` : 'No machine can take such a task now.\n');
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -2126,8 +2139,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{ nodes: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(ctx, 'mod-cluster', 'cluster.listNodes', {});
-        if (res.nodes.length === 0) { ctx.write('No cluster nodes registered.\n'); return; }
-        for (const n of res.nodes) ctx.write(`  ${sanitizeDisplayText(n.id)}  ${sanitizeDisplayText(n.label)} [${n.online ? 'online' : 'stale'}${n.draining ? '/draining' : ''}] load=${n.loadScore}\n`);
+        if (res.nodes.length === 0) { ctx.write('No machine shares the work yet.\n'); return; }
+        for (const n of res.nodes) ctx.write(`  ${sanitizeDisplayText(n.id)}  ${sanitizeDisplayText(n.label)}: ${n.online ? 'can be reached' : "can't be reached"}${n.draining ? ', takes no work from the others' : ''}\n`);
       },
     }),
     defineCommand({
@@ -2183,21 +2196,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Load the plugins, the tools and this chat again',
       usage: '/reload',
       async run(_args, ctx) {
-        let pluginSummary = '';
+        let plugins = '';
         if (ctx.sshActive) {
-          pluginSummary = 'plugins reload refused while --ssh is active; ';
+          plugins = ` ${PLUGINS_OVER_SSH}`;
         } else {
           try {
             const res = await ctx.client.call<Record<string, unknown>>('plugins.reload', {});
-            const parsed = summarizePluginsReloadResponse(res);
-            const detailParts: string[] = [];
-            if (parsed.failedCount > 0) detailParts.push(`${parsed.failedCount} failed`);
-            if (parsed.quarantinedCount > 0) detailParts.push(`${parsed.quarantinedCount} quarantined`);
-            const statusExtras = detailParts.length > 0 ? `, ${detailParts.join(', ')}` : '';
-            const detail = parsed.detail ? ` (${parsed.detail})` : '';
-            pluginSummary = parsed.count !== undefined
-              ? `plugins: ${parsed.count} reloaded${statusExtras}${detail}; `
-              : `plugins reloaded${detail}; `;
+            plugins = ` ${reloadedPluginsLine(summarizePluginsReloadResponse(res))}`;
           } catch (err) {
             const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
             if (!msg.includes('unknown rpc') && !msg.includes('unknown method') && !msg.includes('method not found')) {
@@ -2205,11 +2210,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             }
           }
         }
-        const snap = await ctx.client.call<{ cursor?: number; sessions?: unknown[]; permissionMode?: string }>('shell.snapshot', {});
-        await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
         await ctx.onPluginsReloaded?.();
+        await ctx.client.loadSessionDetail(ctx.sessionId);
         ctx.refreshStatus?.();
-        ctx.write(`Reloaded live daemon state (${pluginSummary}cursor ${snap.cursor ?? 0}, ${snap.sessions?.length ?? 0} sessions, mode ${snap.permissionMode ?? ctx.client.getState().permissionMode}).\n`);
+        ctx.write(`This chat was loaded again.${plugins}\n`);
       },
     }),
     defineCommand({
@@ -2354,24 +2358,19 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
 
         if (ctx.sshActive) {
-          ctx.write('Refused switching hosts via /hosts while --ssh is active: remote-only SSH tool overrides are bound to the local isolated daemon.\n');
+          ctx.write(`${HOST_OVER_SSH}\n`);
           return;
         }
 
         if (ctx.switchHost) {
           const switched = await switchOrPair(ctx, ctx.switchHost, target);
           if (!switched) return;
-          const sessionSuffix = switched.switchedSessionId
-            ? ` · session=${sanitizeDisplayText(switched.switchedSessionId)}`
-            : '';
-          ctx.write(
-            `Switched active host from "${sanitizeDisplayText(switched.previousHostId)}" to "${sanitizeDisplayText(switched.host.id)}" (${sanitizeDisplayText(switched.host.url)}, tier=${switched.host.routeTier}, conn=${sanitizeDisplayText(switched.host.connection)}${sessionSuffix}).\n`,
-          );
+          ctx.write(`You are on ${sanitizeDisplayText(switched.host.label)} (${sanitizeDisplayText(switched.host.url)}) now.\n`);
           ctx.refreshStatus?.();
           return;
         }
 
-        ctx.write('Host switching via /hosts <target> requires an interactive CLI/TUI multi-host controller.\n');
+        ctx.write('To go to another host, start GoodVibes with "goodvibes" and use /hosts there.\n');
       },
     }),
     defineCommand({
@@ -2553,7 +2552,7 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
  */
 export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
   if (ctx.sshActive) {
-    ctx.write('[wq] Refused :wq while --ssh is active: local Git commit would target the local directory instead of the remote SSH workspace. Use /quit to exit.\n');
+    ctx.write('You started with --ssh, and :wq commits only on this computer. Leave with /quit.\n');
     return;
   }
   if (isOnThisComputer(ctx.client) && !isInsideGitRepo(ctx.cwd)) {

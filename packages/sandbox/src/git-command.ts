@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { BY_NAME, REPORTS, type GitPush, type GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
 import { moveEntry } from './move-entry.ts';
+import { isPathEqual } from './paths.ts';
 import { openForOwner, OWNER } from './rights.ts';
 import { coreSetting } from './worktree-git.ts';
 
@@ -146,7 +147,7 @@ export class GitFolderCopy {
       const st = lstatOrNull(path);
       if (name === 'config' || name.endsWith('.lock') || !(st?.isFile() || st?.isDirectory())) continue;
       const place = join(this.real, name);
-      if (this.never.includes(name)) {
+      if (this.never.some((one) => isPathEqual(one, name))) {
         notes.push(`${place} is protected and was not saved.`);
         continue;
       }

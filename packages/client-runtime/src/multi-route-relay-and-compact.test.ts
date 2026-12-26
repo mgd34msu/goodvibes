@@ -14,17 +14,13 @@ import {
   CLIENT_RELAY_PAIRING_PREFIX,
   DEFAULT_DEAD_BACKOFF_MS,
   DEFAULT_FLAKY_COOLDOWN_MS,
-  DEFAULT_STREAM_BUDGET_MAX_BYTES,
-  DEFAULT_STREAM_BUDGET_MAX_ITEMS,
   GoodVibesClient,
   MultiEnvironmentConnectionPool,
   MultiRouteSelector,
   ROUTE_KIND_RANK,
-  StreamBudgetTracker,
   compactWireIds,
   expandWireIds,
   getRouteKey,
-  measureUtf8Bytes,
   parseRelayPairingPayload,
   raceResumeConnection,
   relayBase64UrlDecode,
@@ -33,7 +29,6 @@ import {
   type ClientRoute,
   type RelayTunnelConnection,
   type ResumeRaceTimer,
-  type StreamBudgetSnapshot,
 } from './index.ts';
 
 interface Deferred<T> {
@@ -711,8 +706,8 @@ describe('ClientRelayTunnel E2EE Noise-NK handshake, pairing codec, and GoodVibe
 
     // Tampered rid fails verification
     const tampered = `${CLIENT_RELAY_PAIRING_PREFIX}${relayBase64UrlEncode(enc.encode(JSON.stringify({ ...payload, r: 'rid_wrong' })))}`;
-    await expect(parseRelayPairingPayload(tampered)).rejects.toThrow(/does not match rendezvousId/);
-    await expect(parseRelayPairingPayload('invalid.abc')).rejects.toThrow(/Invalid relay pairing prefix/);
+    await expect(parseRelayPairingPayload(tampered)).rejects.toThrow(/was changed/);
+    await expect(parseRelayPairingPayload('invalid.abc')).rejects.toThrow(/begins with gvrelay1/);
   });
 
   test('completes E2EE Noise-NK handshake, supports fragmented payloads, and fails over GoodVibesClient from dead loopback to relay', async () => {
@@ -869,54 +864,7 @@ describe('ClientRelayTunnel E2EE Noise-NK handshake, pairing codec, and GoodVibe
   });
 });
 
-describe('StreamBudgetTracker, lossless wire ID compaction, and GoodVibesClient burst overflow resync', () => {
-  test('StreamBudgetTracker enforces default 1,000 item count and 8 MiB UTF-8 byte limits cleanly', () => {
-    const defaults = new StreamBudgetTracker().snapshot();
-    expect(defaults.maxItems).toBe(DEFAULT_STREAM_BUDGET_MAX_ITEMS);
-    expect(defaults.maxBytes).toBe(DEFAULT_STREAM_BUDGET_MAX_BYTES);
-
-    // Item-count cap
-    const countTracker = new StreamBudgetTracker({ maxItems: 3, maxBytes: 1_000_000 });
-    expect(countTracker.push({ a: 1 }).accepted).toBe(true);
-    expect(countTracker.push({ a: 2 }).accepted).toBe(true);
-    expect(countTracker.push({ a: 3 }).accepted).toBe(true);
-    const tripped = countTracker.push({ a: 4 });
-    expect(tripped.accepted).toBe(false);
-    expect(tripped.overflowed).toBe(true);
-    expect(tripped.trippedNow).toBe(true);
-    expect(tripped.reason).toBe('max-items');
-
-    // Subsequent pushes stay dropped without re-tripping
-    const after = countTracker.push({ a: 5 });
-    expect(after.accepted).toBe(false);
-    expect(after.trippedNow).toBe(false);
-    expect(countTracker.snapshot().droppedItems).toBe(2);
-
-    countTracker.reset();
-    expect(countTracker.isOverflowed()).toBe(false);
-    expect(countTracker.itemCount).toBe(0);
-
-    // UTF-8 byte cap (multi-byte emoji is 4 UTF-8 bytes each, NOT 2 JS UTF-16 code units!)
-    const emojiStr = '🚀'.repeat(10); // 40 UTF-8 bytes
-    expect(measureUtf8Bytes(emojiStr)).toBe(40);
-    const byteTracker = new StreamBudgetTracker({ maxItems: 100, maxBytes: 70 });
-    expect(byteTracker.push(emojiStr).accepted).toBe(true);
-    expect(byteTracker.byteCount).toBe(40);
-    const byteTrip = byteTracker.push(emojiStr);
-    expect(byteTrip.accepted).toBe(false);
-    expect(byteTrip.trippedNow).toBe(true);
-    expect(byteTrip.reason).toBe('max-bytes');
-
-    // Consume & drain reclaim exact tracked bytes
-    byteTracker.reset();
-    byteTracker.push('12345'); // 5 bytes
-    byteTracker.push('1234567890'); // 10 bytes
-    expect(byteTracker.consume(1)).toEqual({ items: 1, bytes: 5 });
-    expect(byteTracker.byteCount).toBe(10);
-    expect(byteTracker.drain()).toEqual({ items: 1, bytes: 10 });
-    expect(byteTracker.byteCount).toBe(0);
-  });
-
+describe('Lossless wire ID compaction and what GoodVibesClient takes in', () => {
   test('compactWireIds / expandWireIds interns repeated id/*Id/*Ids losslessly including edge-case values', () => {
     const original = {
       kind: 'batch',
@@ -960,17 +908,14 @@ describe('StreamBudgetTracker, lossless wire ID compaction, and GoodVibesClient 
     expect('$ids' in expanded).toBe(false);
   });
 
-  test('GoodVibesClient expands incoming $ids frames and triggers cursor resync when event burst exceeds StreamBudgetTracker', async () => {
+  test('GoodVibesClient expands incoming $ids frames and takes in every event, however many come at once and however large one is', async () => {
     FakeWs.instances = [];
     FakeWs.failUrls = new Set();
     FakeWs.autoOpenUrls = new Set(['ws://127.0.0.1:4321/ws']);
 
-    const overflows: StreamBudgetSnapshot[] = [];
     const client = new GoodVibesClient({
       wsUrl: 'ws://127.0.0.1:4321/ws',
       webSocketImpl: FakeWs as unknown as typeof WebSocket,
-      streamBudget: { maxItems: 2, maxBytes: 4096 },
-      onStreamOverflow: (snap) => overflows.push(snap),
       reconnect: false,
     });
 
@@ -1001,8 +946,9 @@ describe('StreamBudgetTracker, lossless wire ID compaction, and GoodVibesClient 
     ws.emitMessage(compactedSnap);
     expect(client.getState().sessions.map((s) => s.projectId)).toEqual(['proj_repeat_12345', 'proj_repeat_12345']);
 
-    // Synchronous burst of 3 events exceeds maxItems=2 -> trips overflow and requests cursor=0 resync!
-    for (let i = 1; i <= 3; i += 1) {
+    const sentBefore = ws.sent.length;
+    const last = 1_200;
+    for (let i = 1; i <= last; i += 1) {
       ws.emitMessage({
         kind: 'event',
         envelope: {
@@ -1012,29 +958,18 @@ describe('StreamBudgetTracker, lossless wire ID compaction, and GoodVibesClient 
           sessionId: 'sess_repeat_12345',
           event: {
             type: 'queue.enqueued',
-            item: { id: `q_${i}`, sessionId: 'sess_repeat_12345', content: `item ${i}`, position: i, createdAt: i },
+            item: { id: `q_${i}`, sessionId: 'sess_repeat_12345', content: i === last ? 'x'.repeat(9 * 1024 * 1024) : `item ${i}`, position: i, createdAt: i },
           },
         },
       });
     }
 
-    expect(overflows).toHaveLength(1);
-    expect(overflows[0]?.overflowReason).toBe('max-items');
-    expect(client.getStreamBudgetSnapshot().overflowed).toBe(true);
-    expect(client.getState().cursor).toBe(0);
-    // The 3rd burst event was dropped (only 2 applied before overflow)
-    expect(client.getState().queuedBySession['sess_repeat_12345']).toHaveLength(2);
-    // Client sent a fresh subscribe(sinceSeq: 0) frame to resync
-    const sentFrames = ws.sent.map((s) => JSON.parse(s) as { kind: string; sinceSeq?: number });
-    expect(sentFrames.some((f) => f.kind === 'subscribe' && f.sinceSeq === 0)).toBe(true);
-
-    // Fresh snapshot clears overflow and restores normal streaming
-    ws.emitMessage({
-      kind: 'snapshot',
-      snapshot: { ...rawSnapFrame.snapshot, cursor: 20 },
-    });
-    expect(client.getStreamBudgetSnapshot().overflowed).toBe(false);
-    expect(client.getState().cursor).toBe(20);
+    const queued = client.getState().queuedBySession['sess_repeat_12345']!;
+    expect(queued).toHaveLength(last);
+    expect(queued.at(-1)!.content).toHaveLength(9 * 1024 * 1024);
+    expect(client.getState().cursor).toBe(10 + last);
+    // Nothing is loaded a second time for it
+    expect(ws.sent).toHaveLength(sentBefore);
 
     client.disconnect();
   });
@@ -1069,84 +1004,6 @@ describe('StreamBudgetTracker, lossless wire ID compaction, and GoodVibesClient 
     const winningRoute = await resumePromise;
     expect(winningRoute?.id).toBe('r_lan');
     expect(client.getActiveRoute()?.id).toBe('r_lan');
-
-    client.disconnect();
-  });
-
-  test('StreamBudgetTracker trips overflow across sequential async WS frames (not defeated by queueMicrotask)', async () => {
-    FakeWs.instances = [];
-    FakeWs.failUrls = new Set();
-    FakeWs.autoOpenUrls = new Set(['ws://127.0.0.1:4410/ws']);
-
-    let now = 50_000;
-    const overflows: StreamBudgetSnapshot[] = [];
-    const client = new GoodVibesClient({
-      wsUrl: 'ws://127.0.0.1:4410/ws',
-      webSocketImpl: FakeWs as unknown as typeof WebSocket,
-      streamBudget: { maxItems: 2, maxBytes: 16_384, windowMs: 1_000, nowFn: () => now },
-      onStreamOverflow: (snap) => overflows.push(snap),
-      reconnect: false,
-    });
-    await client.connect();
-    const ws = FakeWs.instances[0]!;
-
-    const emitSeq = (seq: number): void => {
-      ws.emitMessage({
-        kind: 'event',
-        envelope: {
-          seq,
-          eventId: `ev_async_${seq}`,
-          ts: now,
-          sessionId: 'sess_async',
-          event: {
-            type: 'queue.enqueued',
-            item: { id: `q_${seq}`, sessionId: 'sess_async', content: `async ${seq}`, position: seq, createdAt: seq },
-          },
-        },
-      });
-    };
-
-    // Deliver frames across SEPARATE async turns (microtask queues flush between each frame!)
-    emitSeq(1);
-    await Promise.resolve();
-    await Promise.resolve();
-    now += 10;
-    emitSeq(2);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(client.getStreamBudgetSnapshot().items).toBe(2);
-    expect(overflows).toHaveLength(0);
-
-    // 3rd async frame within the 1,000ms window MUST trip overflow!
-    now += 10;
-    emitSeq(3);
-    expect(overflows).toHaveLength(1);
-    expect(overflows[0]?.overflowReason).toBe('max-items');
-    expect(client.getStreamBudgetSnapshot().overflowed).toBe(true);
-
-    // Steady traffic after snapshot reset and window expiration does NOT trip overflow
-    ws.emitMessage({
-      kind: 'snapshot',
-      snapshot: {
-        cursor: 10,
-        permissionMode: 'jev-decides',
-        defaultDriver: 'native',
-        providerDrivers: {},
-        drivers: [],
-        projects: [],
-        sessions: [],
-        approvals: [],
-        fleet: [],
-        previews: [],
-      },
-    });
-    emitSeq(11);
-    emitSeq(12);
-    now += 1_500; // advance past 1,000ms rolling window
-    emitSeq(13);
-    expect(overflows).toHaveLength(1);
-    expect(client.getStreamBudgetSnapshot().overflowed).toBe(false);
-    expect(client.getStreamBudgetSnapshot().items).toBe(1);
 
     client.disconnect();
   });

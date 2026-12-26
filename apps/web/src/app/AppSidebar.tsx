@@ -21,11 +21,13 @@ import {
 import { SECRET_WANTED, secretPromptIn, type ClientRuntimeState, type EnvironmentPoolRecord } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { ImportButton } from '../components/ImportButton.tsx';
+import { ListEnd } from '../components/ListEnd.tsx';
 import type { SettingsSection, UiTheme } from '../components/SettingsModal.tsx';
 import { Spark } from '../components/Spark.tsx';
 import { lazy } from '../lib/lazy-part.ts';
 import type { PluginWidgetEntry } from '../lib/plugin-ui-state.ts';
 import { isInputMethodKey } from '../lib/safe-browser.ts';
+import { LIST_PAGE_ROWS, useStableCallback } from '../lib/use-paged-list.ts';
 import type { Destination } from './routes-and-cluster.ts';
 
 const AppAccountMenu = lazy(() =>
@@ -99,11 +101,11 @@ interface SidebarSessionRowProps {
   readonly isSecretWanted: boolean;
   readonly onChangeRenameText: (text: string) => void;
   readonly onStartRename: (sessionId: string, currentTitle: string) => void;
-  readonly onCommitRename: (sessionId: string) => Promise<void>;
+  readonly onCommitRename: (sessionId: string) => void;
   readonly onCancelRename: () => void;
   readonly onSelectSession: (sessionId: string) => void;
   readonly onTogglePin: (sessionId: string) => void;
-  readonly onForkSession: (sessionId: string) => Promise<void>;
+  readonly onForkSession: (sessionId: string) => void;
   readonly onToggleArchive: (sessionId: string) => void;
   readonly onRequestDeleteSession: (sessionId: string) => void;
 }
@@ -111,7 +113,7 @@ interface SidebarSessionRowProps {
 /** The longest two taps of a double tap are apart. */
 const DOUBLE_TAP_MS = 500;
 
-export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionRowProps) {
+const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarSessionRowProps) {
   const {
     session: s,
     isActive,
@@ -156,11 +158,11 @@ export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarS
           style={{ flex: 1, padding: '3px 6px', fontSize: 13 }}
           value={renameText}
           onChange={(e) => onChangeRenameText(e.target.value)}
-          onKeyDown={async (e) => {
+          onKeyDown={(e) => {
             if (isInputMethodKey(e)) return;
             if (e.key === 'Enter' && renameText.trim()) {
               e.stopPropagation();
-              await onCommitRename(s.id);
+              onCommitRename(s.id);
             } else if (e.key === 'Escape') {
               e.stopPropagation();
               onCancelRename();
@@ -180,7 +182,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarS
               ? <span className="gv-session-waiting" title={SECRET_WANTED}><KeyRound size={11} role="img" aria-label={SECRET_WANTED} /></span>
               : s.status === 'running' && <span className="gv-session-running-dot" title="Running" />}
           </button>
-          <div className="gv-session-hover-actions" onClickCapture={handleActionTap}>
+          <div className="gv-session-hover-actions" role="group" aria-label={`Actions for ${s.title}`} onClickCapture={handleActionTap}>
             <button
               type="button"
               className="gv-icon-btn"
@@ -193,7 +195,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarS
               type="button"
               className="gv-icon-btn"
               title="Fork chat"
-              onClick={() => void onForkSession(s.id)}
+              onClick={() => onForkSession(s.id)}
             >
               <GitBranch size={11} />
             </button>
@@ -228,6 +230,41 @@ export const SidebarSessionRow = memo(function SidebarSessionRow(props: SidebarS
   );
 });
 
+/** The chats, the first ones at once and more when their end is scrolled to. Only a chat that changed is drawn again. */
+function SidebarSessionList(props: AppSidebarProps) {
+  const [drawn, setDrawn] = useState(LIST_PAGE_ROWS);
+  const { filteredSessions, renamingSessionId } = props;
+  const actions = {
+    onChangeRenameText: useStableCallback(props.onChangeRenameText),
+    onStartRename: useStableCallback(props.onStartRename),
+    onCommitRename: useStableCallback((id: string) => void props.onCommitRename(id)),
+    onCancelRename: useStableCallback(props.onCancelRename),
+    onSelectSession: useStableCallback(props.onSelectSession),
+    onTogglePin: useStableCallback(props.onTogglePin),
+    onForkSession: useStableCallback((id: string) => void props.onForkSession(id)),
+    onToggleArchive: useStableCallback(props.onToggleArchive),
+    onRequestDeleteSession: useStableCallback(props.onRequestDeleteSession),
+  };
+  return (
+    <div className="gv-session-list">
+      {filteredSessions.slice(0, drawn).map((s) => (
+        <SidebarSessionRow
+          key={s.id}
+          session={s}
+          isActive={s.id === props.activeSessionId && props.destination === 'chat'}
+          isRenaming={renamingSessionId === s.id}
+          renameText={renamingSessionId === s.id ? props.renameText : ''}
+          isPinned={props.pinnedSet.has(s.id)}
+          isArchived={props.archivedSet.has(s.id)}
+          isSecretWanted={secretPromptIn(props.secretPrompts, s.id) !== undefined}
+          {...actions}
+        />
+      ))}
+      <ListEnd shown={drawn} hasMore={drawn < filteredSessions.length} onMore={() => setDrawn((n) => n + LIST_PAGE_ROWS)} />
+    </div>
+  );
+}
+
 const NAV_ITEMS = [
   ['chat', 'Chat', MessageSquare],
   ['work', 'Work', Briefcase],
@@ -258,21 +295,6 @@ export function AppSidebar(props: AppSidebarProps) {
     filterText,
     onChangeFilterText,
     filteredSessions,
-    secretPrompts,
-    activeSessionId,
-    renamingSessionId,
-    renameText,
-    onChangeRenameText,
-    onStartRename,
-    onCommitRename,
-    onCancelRename,
-    onSelectSession,
-    pinnedSet,
-    archivedSet,
-    onTogglePin,
-    onForkSession,
-    onToggleArchive,
-    onRequestDeleteSession,
     onToggleSidebar,
     onNewChat,
     onOpenPalette,
@@ -330,7 +352,7 @@ export function AppSidebar(props: AppSidebarProps) {
             <button
               type="button"
               className="gv-nav-item"
-              title="Search / Command Palette (Ctrl+K)"
+              title="Search and actions (Ctrl+K)"
               onClick={onOpenPalette}
             >
               <span className="gv-row"><Search size={15} /> Search</span>
@@ -432,29 +454,7 @@ export function AppSidebar(props: AppSidebarProps) {
             </div>
           )}
 
-          <div className="gv-session-list">
-            {filteredSessions.map((s) => (
-              <SidebarSessionRow
-                key={s.id}
-                session={s}
-                isActive={s.id === activeSessionId && destination === 'chat'}
-                isRenaming={renamingSessionId === s.id}
-                renameText={renamingSessionId === s.id ? renameText : ''}
-                isPinned={pinnedSet.has(s.id)}
-                isArchived={archivedSet.has(s.id)}
-                isSecretWanted={secretPromptIn(secretPrompts, s.id) !== undefined}
-                onChangeRenameText={onChangeRenameText}
-                onStartRename={onStartRename}
-                onCommitRename={onCommitRename}
-                onCancelRename={onCancelRename}
-                onSelectSession={onSelectSession}
-                onTogglePin={onTogglePin}
-                onForkSession={onForkSession}
-                onToggleArchive={onToggleArchive}
-                onRequestDeleteSession={onRequestDeleteSession}
-              />
-            ))}
-          </div>
+          <SidebarSessionList {...props} />
 
           {pluginWidgets && pluginWidgets.length > 0 && (
             <section

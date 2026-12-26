@@ -263,7 +263,7 @@ function wasReadWrong(part: ImapPart): boolean {
 }
 
 /** Whether a server has another mail under the number a stored one had. 4.3.0 kept an id with what looked like a password in it hidden. */
-function isOtherMail(stored: string | null, found: string | undefined): boolean {
+export function isOtherMail(stored: string | null, found: string | undefined): boolean {
   const id = sanitizeInboundHeader(found ?? '');
   return stored !== null && id !== '' && id !== stored && redactLocalText(id) !== stored;
 }

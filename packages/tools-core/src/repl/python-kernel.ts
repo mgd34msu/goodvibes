@@ -970,18 +970,12 @@ export class PythonPtcKernelManager {
   ): Promise<PythonPtcEvalResult> {
     const timeoutMs = Math.max(100, Math.floor(input.timeoutMs ?? this.defaultEvalTimeoutMs));
 
-    // Wait for kernel startup banner (bounded by timeoutMs)
-    let readyTimer: ReturnType<typeof setTimeout> | undefined;
+    // The time of the script begins once the kernel is there, which takes longer on a busy computer. One that can't start ends with the reason.
+    const stopWaiting = (): void => session.rejectReady(new Error('Python PTC execution aborted.'));
+    ctx.signal.addEventListener('abort', stopWaiting, { once: true });
     try {
-      await Promise.race([
-        session.readyPromise,
-        new Promise<never>((_resolve, reject) => {
-          readyTimer = setTimeout(() => {
-            reject(new Error(`Python PTC kernel failed to start within ${timeoutMs}ms`));
-          }, timeoutMs);
-          unrefTimer(readyTimer);
-        }),
-      ]);
+      if (ctx.signal.aborted) stopWaiting();
+      await session.readyPromise;
     } catch (err) {
       await this.teardownSession(session.sessionId);
       return {
@@ -991,9 +985,10 @@ export class PythonPtcKernelManager {
         error: err instanceof Error ? err.message : String(err),
         toolCalls: 0,
         backend: 'local-contained',
+        ...(ctx.signal.aborted ? { aborted: true } : {}),
       };
     } finally {
-      if (readyTimer !== undefined) clearTimeout(readyTimer);
+      ctx.signal.removeEventListener('abort', stopWaiting);
     }
 
     const reqId = session.nextReqId;

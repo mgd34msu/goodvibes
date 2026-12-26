@@ -178,7 +178,7 @@ export {
   type RoomFor,
   type TooLargeMessage,
 } from './messages.ts';
-export { JoinedOutput, LongOutput, newLinesIn, wholeCharacters, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
 export {
   endCommand,
   launchDetachedCommand,

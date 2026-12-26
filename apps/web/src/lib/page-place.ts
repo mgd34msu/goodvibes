@@ -3,8 +3,8 @@
  * How that is kept, and what was typed, is in `page-keep.ts`, which isn't needed before.
  */
 import { useInsertionEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
-import { storedIn } from './kept-drafts.ts';
 import { NOTICES_ID } from './modal-portal.ts';
+import { ownCopies, storedIn, takeOwnCopies } from './own-copies.ts';
 import {
   safeGetLocalStorage,
   safeGetSessionStorage,
@@ -25,9 +25,14 @@ export const PLACE_KEY = 'gv_page_place';
 /** What a window of the desktop app leaves to the one that takes its place when the app is started again. */
 const leftFor = (nth: number | string): string => `${PLACE_KEY}:${nth}`;
 
-const mine = leftFor(globalThis.window?.goodvibesWindow ?? 0);
-const left = safeGetLocalStorage(mine);
-if (left !== null && safeSetSessionStorage(PLACE_KEY, left)) safeRemoveLocalStorage(mine);
+const nth = globalThis.window?.goodvibesWindow ?? 0;
+const left = safeGetLocalStorage(leftFor(nth));
+if (left !== null && safeSetSessionStorage(PLACE_KEY, left)) safeRemoveLocalStorage(leftFor(nth));
+const copies = safeGetLocalStorage(leftFor(`own:${nth}`));
+if (copies !== null) {
+  takeOwnCopies(copies);
+  safeRemoveLocalStorage(leftFor(`own:${nth}`));
+}
 
 function read(): Readonly<Record<string, unknown>> | undefined {
   try {
@@ -86,7 +91,7 @@ export const keepPage = (): void => keeper.keep();
 export function forgetPlace(): void {
   wasOpen.clear();
   safeRemoveSessionStorage(PLACE_KEY);
-  for (const nth of storedIn(leftFor(''))) safeRemoveLocalStorage(leftFor(nth));
+  for (const one of storedIn(leftFor(''))) safeRemoveLocalStorage(leftFor(one));
   keeper.forget();
 }
 
@@ -142,7 +147,9 @@ export function watchTyping(): void {
   window.addEventListener('goodvibes:app-ends', (event) => {
     keepPage();
     const kept = safeGetSessionStorage(PLACE_KEY);
-    if (kept !== null) safeSetLocalStorage(leftFor((event as CustomEvent<number>).detail), kept);
+    const nextNth = (event as CustomEvent<number>).detail;
+    if (kept !== null) safeSetLocalStorage(leftFor(nextNth), kept);
+    safeSetLocalStorage(leftFor(`own:${nextNth}`), ownCopies());
   });
   document.addEventListener('focusin', ({ target }) => {
     if (isField(target)) noteField(target, stateOf(target));

@@ -1,15 +1,17 @@
 /** What was typed into mails that are neither sent nor discarded yet, as the browser keeps it. */
 import type { UnsentMail } from '@goodvibes/client-runtime';
-import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
+import { forgetText, hearWindows, keepText, keptText, storedIn, tellWindows } from './own-copies.ts';
 
 const PREFIX = 'gv_unsent_mail:';
 
-/** For browsers that store nothing: what is typed then stays as long as the page. */
-const kept = new Map<string, UnsentMail>();
+/** What this window holds, as it is stored. Also for browsers that store nothing: what is typed then stays as long as the page. */
+const kept = new Map<string, string>();
+/** What was changed here. Of the others the newest text is read each time. */
+const typed = new Set<string>();
 
 const storageKey = (hostId: string, id: string): string => `${PREFIX}${hostId}:${id}`;
 
-function parse(stored: string | null): UnsentMail | undefined {
+function parse(stored: string): UnsentMail | undefined {
   if (!stored) return undefined;
   try {
     const { to, subject, body, from, answers, draftId, files, takenOff } = JSON.parse(stored) as Partial<UnsentMail>;
@@ -24,30 +26,47 @@ function parse(stored: string | null): UnsentMail | undefined {
   }
 }
 
+const textOf = (key: string): string => kept.get(key) ?? keptText(key) ?? '';
+
 /** `id` is that of the answered mail or of the draft; a new mail has one of its own. */
 export function unsentMail(hostId: string, id: string): UnsentMail | undefined {
   const key = storageKey(hostId, id);
-  return kept.get(key) ?? parse(safeGetLocalStorage(key));
+  if (!typed.has(key)) kept.set(key, keptText(key) ?? '');
+  return parse(textOf(key));
 }
 
 export function keepUnsentMail(hostId: string, id: string, mail: UnsentMail): void {
   const key = storageKey(hostId, id);
-  kept.set(key, mail);
-  safeSetLocalStorage(key, JSON.stringify(mail));
+  const was = textOf(key);
+  const text = JSON.stringify(mail);
+  typed.add(key);
+  kept.set(key, text);
+  keepText(key, text, was);
 }
 
+function drop(key: string): void {
+  typed.delete(key);
+  kept.delete(key);
+}
+
+/** It was sent, kept as a draft or discarded. */
 export function forgetUnsentMail(hostId: string, id: string): void {
   const key = storageKey(hostId, id);
-  kept.delete(key);
-  safeRemoveLocalStorage(key);
+  const was = textOf(key);
+  drop(key);
+  keepText(key, '', was);
+  tellWindows(key, was);
 }
+
+hearWindows(PREFIX, (key, done) => {
+  if (textOf(key) !== done) return;
+  drop(key);
+  forgetText(key);
+});
 
 /** For a sign-out. */
 export function forgetAllUnsentMails(): void {
+  typed.clear();
   kept.clear();
-  try {
-    for (const key of Object.keys(window.localStorage)) if (key.startsWith(PREFIX)) safeRemoveLocalStorage(key);
-  } catch {
-    // No storage, so nothing is kept in it.
-  }
+  for (const id of storedIn(PREFIX)) forgetText(PREFIX + id);
 }

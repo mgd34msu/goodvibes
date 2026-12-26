@@ -535,16 +535,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.worktreePath !== undefined && shouldStripHostPathsForPrincipal(caller)) {
         throw new Error('Forbidden: restricted principal cannot set a custom worktreePath');
       }
-      // An outside program ends its reply as it began it; another program or model starts with the next message.
-      const atWork = activeDriverSessions.get(p.sessionId)?.session.driverId ?? existing.driverId;
-      if (
-        (p.worktreePath !== undefined
-          || (atWork === 'native' && (p.driverId !== undefined || p.model !== undefined || p.acpAgentId !== undefined)))
-        && (existing.status !== 'idle' || Boolean(existing.activeTurnId))
-      ) {
-        throw new Error(
-          `Cannot mutate worktreePath, driverId, model, or acpAgentId while session "${p.sessionId}" has an active turn (status: "${existing.status}")`,
-        );
+      // A reply ends as it began; another program or model starts with the next message.
+      const isAnswering = existing.status !== 'idle' || Boolean(existing.activeTurnId);
+      if (p.worktreePath !== undefined && isAnswering) {
+        throw new Error('This chat works in its folder right now. Choose another one when the reply is over.');
       }
       if (p.driverId !== undefined) {
         assertDriverAllowedByManagedPolicy(p.driverId);
@@ -587,7 +581,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       // An outside program is left as it is: the next message starts what the session needs then.
       if (
-        (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined)
+        !isAnswering
+        && (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined)
         && activeDriverSessions.get(p.sessionId)?.session.driverId === 'native'
       ) {
         await idleDriverSessions.closeOf(p.sessionId);

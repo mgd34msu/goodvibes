@@ -7,7 +7,7 @@ import { computeStablePromptCacheKey } from './prompt-cache.ts';
 import { endOfAnswer } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
-import { LevelOfRequest, type ThinkingLevel } from './thinking-levels.ts';
+import { LevelOfRequest, type AskedLevel } from './thinking-levels.ts';
 import {
   asRecord,
   classifyOpenAiErrorStatus,
@@ -85,7 +85,7 @@ export interface OpenAiOptions {
   /** No list knows whether the model takes the thinking level. */
   readonly isLevelUnsure?: boolean | undefined;
   /** The provider takes the request, with this thinking level. */
-  readonly onTaken?: ((level: ThinkingLevel | undefined) => void) | undefined;
+  readonly onTaken?: ((level: AskedLevel | undefined) => void) | undefined;
   /** Whether a refusal sends the request to the other address: then nothing is left out of it here. */
   readonly isAskedElsewhere?: ((refusal: unknown) => boolean) | undefined;
 }
@@ -118,7 +118,7 @@ export async function callOpenAiCompatible(
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
   fetchImpl: FetchLike,
-  firstLevel?: ThinkingLevel,
+  firstLevel?: AskedLevel,
   retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
   cacheOpts?: OpenAiOptions,
   secretValues?: readonly string[] | undefined,

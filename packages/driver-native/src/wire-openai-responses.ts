@@ -7,7 +7,7 @@ import { answerAsGiven, isKeptRefused, keptOutput, serviceMark } from './kept-ou
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
-import { LevelOfRequest, type ThinkingLevel } from './thinking-levels.ts';
+import { LevelOfRequest, type AskedLevel } from './thinking-levels.ts';
 import { requestInit, setCopilotHeaders, type OpenAiOptions } from './wire-openai-chat.ts';
 import {
   asRecord,
@@ -104,7 +104,7 @@ export async function callOpenAiResponses(
   callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
   signal: AbortSignal,
   fetchImpl: FetchLike,
-  firstLevel?: ThinkingLevel,
+  firstLevel?: AskedLevel,
   retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number; readonly canRetry?: (() => boolean) | undefined } = { maxRetries: 2, baseDelayMs: 250 },
   options: ResponsesOptions = {},
   secretValues?: readonly string[] | undefined,

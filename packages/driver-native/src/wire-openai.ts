@@ -1,9 +1,10 @@
 /** Asks a model in OpenAI's format, at the one of its two addresses where the model answers. */
 import type { ReasoningEffort } from '@goodvibes/contracts';
 import { isNoSuchAddress, otherWay, sendsTo, type Way } from './openai-ways.ts';
+import type { ListedThinking } from './listed-thinking.ts';
 import { providerName } from './provider-error.ts';
 import { ProviderHttpError } from './retry.ts';
-import { forgetTakenLevels, levelFor, noteOnLevel, type KnownThinking, type ThinkingLevel } from './thinking-levels.ts';
+import { forgetTakenLevels, levelFor, noteOnLevel, type AskedLevel } from './thinking-levels.ts';
 import { callOpenAiCompatible, forgetStreamOptions } from './wire-openai-chat.ts';
 import { callOpenAiResponses, forgetRefusedParts, type ResponsesOptions } from './wire-openai-responses.ts';
 import { stripProviderPrefix, type ParsedLlmResponse } from './wire-shared.ts';
@@ -12,7 +13,7 @@ type Request = Parameters<typeof callOpenAiResponses>;
 
 export interface OpenAiCall extends Omit<ResponsesOptions, 'isLevelUnsure' | 'onTaken' | 'isAskedElsewhere'> {
   /** What the list of all models says of how it thinks. */
-  readonly thinking?: KnownThinking | undefined;
+  readonly thinking?: ListedThinking | undefined;
   /** Where the model answers, as the list of its server says. */
   readonly endpoints?: readonly string[] | undefined;
   /** Gets what the user is to know of the thinking level. */
@@ -58,8 +59,8 @@ export async function callOpenAi(
     return sendsTo(way, statusCode, body) && !(endpoint.kind === 'openai-responses' && isNoSuchAddress(statusCode, body));
   };
   const ask = (way: Way, isOnlyWay: boolean): Promise<ParsedLlmResponse> => {
-    const onTaken = (sent: ThinkingLevel | undefined): void => {
-      const note = noteOnLevel(name, providerName(endpoint), { chosen, sent, known: thinking, isRefused: sent !== first });
+    const onTaken = (sent: AskedLevel | undefined): void => {
+      const note = noteOnLevel(name, providerName(endpoint), { chosen, sent, listed: thinking, isRefused: sent !== first });
       if (note) onNote?.(note);
     };
     const all = { ...options, isLevelUnsure: !thinking, onTaken, isAskedElsewhere: (refusal: unknown): boolean => !isOnlyWay && isSentTo(otherWay(way), refusal) };

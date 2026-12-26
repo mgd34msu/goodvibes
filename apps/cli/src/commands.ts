@@ -93,7 +93,7 @@ import { inStartFolder, isOnThisComputer } from './session-folder.ts';
 import { waitForWorkflowRunCompletion } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { listChangedFiles, readChangesAsText } from './tui/git-changes.ts';
-import { writeUpdate } from './tui/goodvibes-update.ts';
+import { writeUntoldEnd, writeUpdate } from './tui/goodvibes-update.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import {
   CHANGES_OVER_SSH,
@@ -2227,6 +2227,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           void writeUpdate(call, writeLine).catch((err) => writeLine(`The update failed: ${err instanceof Error ? err.message : String(err)}`));
           return;
         }
+        await writeUntoldEnd(call, writeLine);
         const found = await lookForUpdate(call, true);
         writeLine(`GoodVibes ${versionLine(found)}`);
         if (!found.installed.startsWith(CLI_VERSION)) writeLine(`This window runs ${CLI_VERSION}. Open it again to use the installed version.`);

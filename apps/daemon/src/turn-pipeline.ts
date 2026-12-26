@@ -63,6 +63,7 @@ import {
 } from '@goodvibes/tools-core';
 import {
   assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+  untilSandboxIsKnown,
 } from '@goodvibes/sandbox';
 import {
   createWorktree,
@@ -740,6 +741,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     });
   };
 
+  /** Everything a turn starts may need the sandbox, and it isn't known yet right after the start whether there is one. */
+  const waitForSandbox = async (turn: Parameters<typeof showWait>[0]): Promise<void> => {
+    const known = untilSandboxIsKnown();
+    if (known) await showWait(turn, 'sandbox', 'Waits for the sandbox', known);
+  };
+
   /** Runs the hooks after a tool, and after an error the ones for errors. Gives what they tell the model. */
   const runHooksAfterTool = async ({ toolName, cwd, sessionId, status, summary, error, input, effectClass, signal }: {
     readonly toolName: string;
@@ -804,6 +811,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
     // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
     engine.setLifecycleHooks({
       onPreTurn: async (hctx) => {
+        await waitForSandbox(hctx);
+        if (hctx.signal.aborted) return { allow: true };
         const ofTurns = ['register.tool', 'register.hook', 'register.provider'] as const;
         if (pluginHost.isLoading(ofTurns)) {
           await showWait(hctx, 'plugins', 'Waits until the plugins are loaded', pluginHost.whenLoaded(ofTurns));
@@ -1311,8 +1320,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
             ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
             goodvibesHomes: [dataDir],
-            sandboxed: hasOsContainment() && !isSandboxOff(),
-            canIsolateNetwork: hasOsContainment(),
+            sandboxed: await hasOsContainment() && !isSandboxOff(),
+            canIsolateNetwork: await hasOsContainment(),
             autonomous: isAutonomousSession(ctx.sessionId),
             signal: ctx.signal,
           };
@@ -1587,6 +1596,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       // Taken off again once a program has it, however far this turn gets.
       if (!isHeld) undelivered.add(ctx.session.id, { id: ctx.userMessageId, text: ctx.prompt, attachments: ctx.attachments ?? [] });
       try {
+        await waitForSandbox({ sessionId: ctx.session.id, turnId: ctx.turnId, signal: ctx.signal });
         if (live.daemonStopped || sink.isClosed() || ctx.signal.aborted) {
           throw new Error(`Daemon stopped or turn aborted before start: ${ctx.session.id}`);
         }
@@ -1620,7 +1630,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         if (!ctx.ownTurn) {
           for (const folder of [cwd, ...(daemon.execution?.getSessionWorkspaceContext(ctx.session.id)?.additionalWorkspaceRoots ?? [])]) {
             // Other programs are always in a sandbox where there is one.
-            assertLeadsWhereAdded(folder, resolvePathThroughSymlinks(folder), driver.id === 'native' ? undefined : hasOsContainment());
+            assertLeadsWhereAdded(folder, resolvePathThroughSymlinks(folder), driver.id === 'native' ? undefined : await hasOsContainment());
           }
         }
         const written = !goesOn && driver.id !== 'native' && driver.id === ctx.session.driverId ? ctx.options ?? [] : [];
@@ -2351,8 +2361,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
               ...(taintSpec && taintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: taintSpec.stripQuotedFields } : {}),
               ...(ownerEmail ? { ownerAddresses: [ownerEmail] } : {}),
               goodvibesHomes: [dataDir],
-              sandboxed: hasOsContainment() && !(driver.id === 'native' && isSandboxOff()),
-              canIsolateNetwork: driver.id === 'native' && hasOsContainment(),
+              sandboxed: await hasOsContainment() && !(driver.id === 'native' && isSandboxOff()),
+              canIsolateNetwork: driver.id === 'native' && await hasOsContainment(),
               autonomous: isTurnAutonomous,
               signal: effectiveSignal,
             });
@@ -3135,8 +3145,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       ...(wfTaintSpec && wfTaintSpec.stripQuotedFields.length > 0 ? { stripQuotedFields: wfTaintSpec.stripQuotedFields } : {}),
       ...(wfOwnerEmail ? { ownerAddresses: [wfOwnerEmail] } : {}),
       goodvibesHomes: [dataDir],
-      sandboxed: hasOsContainment() && !isSandboxOff(),
-      canIsolateNetwork: hasOsContainment(),
+      sandboxed: await hasOsContainment() && !isSandboxOff(),
+      canIsolateNetwork: await hasOsContainment(),
       autonomous: isAutonomousSession(sess.id),
       signal: combinedSignal,
     };

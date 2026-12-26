@@ -823,21 +823,12 @@ export function populateOptInCatalog(deps: {
         authoritySync.syncClusterDevices();
       }
       if (live.powerManager) {
-        if (svc) {
-          const activeJobs = svc.coordinator.listNodes().filter((n) => n.online).length;
-          void live.powerManager.setWorkSignal({
-            signal: 'activeClusterWork',
-            action: 'set',
-            count: activeClusterPowerIds.size + (activeJobs > 1 ? 1 : 0),
-          }).catch(() => {});
-        } else {
-          activeClusterPowerIds.clear();
-          void live.powerManager.setWorkSignal({
-            signal: 'activeClusterWork',
-            action: 'set',
-            count: 0,
-          }).catch(() => {});
-        }
+        if (!svc) activeClusterPowerIds.clear();
+        void live.powerManager.setWorkSignal({
+          signal: 'activeClusterWork',
+          action: 'set',
+          count: activeClusterPowerIds.size,
+        }).catch(() => {});
       }
     },
     getClusterRoutes: () => {
@@ -875,7 +866,8 @@ export function populateOptInCatalog(deps: {
       const seenUrls = new Set<string>([localUrl]);
       if (live.clusterService) {
         for (const node of live.clusterService.coordinator.listNodes()) {
-          if (seenUrls.has(node.endpoint)) continue;
+          // The address of its service is only known when it was entered by hand.
+          if (!node.endpoint || seenUrls.has(node.endpoint)) continue;
           seenUrls.add(node.endpoint);
           routes.push({
             id: node.id,

@@ -739,6 +739,8 @@ export abstract class ClusterGroupStateBase {
   }
 
   protected writeAuthorityEntriesInTx(authority: AuthorityDocument | null): void {
+    // As soon as it is in use as well.
+    queueMicrotask(() => this.opts.onChanged?.());
     this.opts.db.exec('DELETE FROM mod_cluster_authority');
     if (!authority) return;
     const stmt = this.opts.db.query('INSERT INTO mod_cluster_authority (entry_key, entry_json) VALUES (?, ?)');
@@ -759,6 +761,7 @@ export abstract class ClusterGroupStateBase {
   }
 
   protected writeConfigReplicaInTx(configState: ConfigReplicaState): void {
+    queueMicrotask(() => this.opts.onChanged?.());
     this.opts.db.exec('DELETE FROM mod_cluster_config_replica');
     const stmt = this.opts.db.query('INSERT INTO mod_cluster_config_replica (path, entry_json) VALUES (?, ?)');
     for (const [path, entry] of Object.entries(configState.entries)) {

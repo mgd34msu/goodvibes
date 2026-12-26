@@ -2572,7 +2572,7 @@ export function createBuiltinCoreTools(options?: {
       prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
       driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
       model: z.string().optional().describe('Optional model override for the child subagent'),
-      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional target cluster node ID for remote execution'),
+      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional name or id of another machine of the user\'s group that is to do it'),
       requiredCapabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional().describe('Optional required cluster worker capabilities'),
       fallbackLocal: z.boolean().optional().describe('Whether to fall back to local execution when no matching remote node is available'),
     }),

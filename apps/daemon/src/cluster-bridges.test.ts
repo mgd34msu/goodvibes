@@ -533,16 +533,9 @@ test('a machine that joins a group keeps its never-run rules and gets those of t
     await call(first, 'permissions.neverRun.add', { pattern: 'terraform destroy' });
     await call(second, 'permissions.neverRun.add', { pattern: 'dropdb' });
     const { joinKey } = await call(first, 'cluster.group.create', { name: 'mine' });
-    const { nodeId } = (await call(second, 'cluster.status'))['group'] as { readonly nodeId: string };
-    const nodeKeys = generateNodeKeyBundle();
-    const { bundle } = await call(first, 'cluster.group.admit', {
-      candidateNodeId: nodeId,
-      candidateLabel: 'Second',
-      candidateVersion: '4.4.0',
-      candidatePublicKeys: { identityPublicPem: nodeKeys.identityPublicPem, agreementPublicPem: nodeKeys.agreementPublicPem },
-      joinKey,
-    });
-    await call(second, 'cluster.group.join', { nodeKeys, bundle });
+    const { text: request } = await call(second, 'cluster.group.request');
+    const { text: answer } = await call(first, 'cluster.group.admit', { request, joinKey });
+    await call(second, 'cluster.group.join', { answer, joinKey });
     const rules = second.engine.policy.listNeverRunPatterns().map(({ pattern }) => pattern).sort();
     expect(rules).toEqual(['dropdb', 'terraform destroy']);
     // What it tells the group next

@@ -828,6 +828,17 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
       db.exec(DAEMON_CHANNEL_TEXTS_DDL);
     },
   },
+  {
+    version: 13,
+    name: 'daemon_channel_texts_of_backups_v13',
+    checksumSource: 'Texts to chats that came here in a backup are known by that.',
+    up(db) {
+      // The import has added it already when it found texts.
+      const columns = db.query<{ name: string }, []>('PRAGMA table_info(daemon_channel_texts)').all();
+      if (columns.some(({ name }) => name === 'from_backup')) return;
+      db.exec('ALTER TABLE daemon_channel_texts ADD COLUMN from_backup INTEGER NOT NULL DEFAULT 0');
+    },
+  },
 ];
 
 export function runDaemonMigrations(sink: EventSink): SchemaMigrationResult {

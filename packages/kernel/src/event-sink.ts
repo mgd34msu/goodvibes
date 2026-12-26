@@ -97,6 +97,8 @@ export interface CommitEntry {
   readonly at?: number | undefined;
 }
 
+type StartedTurn = Omit<Extract<SessionEvent, { type: 'turn.started' }>, 'type' | 'branchId' | 'goesOnFrom'>;
+
 export interface OutboxEffectInput {
   readonly kind: string;
   readonly payload: Record<string, unknown>;
@@ -1837,19 +1839,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     if (!sess || sess.status === 'closed' || sess.status === 'suspended') return;
     this.flushStreamingDeltas();
     this.deltaCoalescer.clearTurn(sessionId, turnId, assistantMessageId);
-    this.commit([{
-      sessionId,
-      event: {
-        type: 'turn.started',
-        sessionId,
-        turnId,
-        userMessageId,
-        assistantMessageId,
-        driverId,
-      },
-    }]);
+    this.commit([this.turnRestarted({ sessionId, turnId, userMessageId, assistantMessageId, driverId })]);
     this.db.query("UPDATE messages SET content = '', thinking = NULL, tools_json = '[]', parts_json = '[]', error = NULL, delivery_state = 'streaming', updated_at = ? WHERE id = ?")
       .run(Date.now(), assistantMessageId);
+  }
+
+  /** A turn that runs again. Its reply stays on its branch. */
+  private turnRestarted(turn: StartedTurn): CommitEntry {
+    const branchId = this.getMessage(turn.userMessageId)?.branchId;
+    return { sessionId: turn.sessionId, event: { type: 'turn.started', ...turn, ...(branchId ? { branchId } : {}) } };
   }
 
   requeueDeadLetterOutbox(id: number): boolean {
@@ -1858,7 +1856,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   private requeueOutboxRowFromStatus(id: number, expectedStatus: 'dead_letter' | 'unknown'): boolean {
     if (this.closed) return false;
-    let turnRestartInfo: { sessionId: string; turnId: string; userMessageId: string; assistantMessageId: string; driverId: SessionRecord['driverId'] } | null = null;
+    let turnRestartInfo: StartedTurn | null = null;
     const ok = this.db.transaction(() => {
       const row = this.db.query<{ kind: string; payload_json: string }, [number, string]>(
         'SELECT kind, payload_json FROM outbox WHERE id = ? AND status = ?',
@@ -1903,18 +1901,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       return res.changes > 0;
     })();
     if (ok && turnRestartInfo) {
-      const info = turnRestartInfo as { sessionId: string; turnId: string; userMessageId: string; assistantMessageId: string; driverId: SessionRecord['driverId'] };
-      this.commit([{
-        sessionId: info.sessionId,
-        event: {
-          type: 'turn.started',
-          sessionId: info.sessionId,
-          turnId: info.turnId,
-          userMessageId: info.userMessageId,
-          assistantMessageId: info.assistantMessageId,
-          driverId: info.driverId,
-        },
-      }]);
+      this.commit([this.turnRestarted(turnRestartInfo as StartedTurn)]);
     }
     return ok;
   }
@@ -2162,7 +2149,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
 
   listSessions(): SessionRecord[] {
     const wsBySession = treeDurable.listAllSessionWorkspacesBySessionInDb(this.db);
-    return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
+    return this.db.query<RawSessionRow, []>('SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id').all().map((r) => rowToSession(r, wsBySession.get(r.id)));
   }
 
   getSession(id: string): SessionRecord | undefined {

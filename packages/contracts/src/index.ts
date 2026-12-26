@@ -231,6 +231,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     upToMessageId: z.string().optional(),
     clearAll: z.boolean().optional(),
     removedCount: z.number().int().nonnegative(),
+    /** The marked place in a session with branches from now on. */
+    activeLeafId: z.string().optional(),
   }),
   z.object({ type: z.literal('message.upserted'), message: MessageRecordSchema }),
   z.object({ type: z.literal('session.noted'), note: SessionNoteSchema }),

@@ -174,7 +174,7 @@ function listSessions(db: Database): SessionRecord[] {
   const wsBySession = listAllSessionWorkspacesBySessionInDb(db);
   return queryAllFinalize<RawSessionRow>(
     db,
-    'SELECT * FROM sessions ORDER BY updated_at DESC',
+    'SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC, id',
   ).map((r) => rowToSession(r, wsBySession.get(r.id)));
 }
 

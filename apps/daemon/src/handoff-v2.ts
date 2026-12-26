@@ -697,7 +697,9 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         });
       }
 
-      const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = [];
+      const withFolders = sent?.attached.length ? daemon.sink.getSession(created.id) : undefined;
+      const batch: Array<{ readonly sessionId: string; readonly event: SessionEvent }> = withFolders
+        ? [{ sessionId: created.id, event: { type: 'session.updated', session: withFolders } }] : [];
       const outputs = (validated.toolOutputs?.[node.session.id] ?? []).map((o) => ({
         ...o,
         text: boundToolOutput({ kind: 'text', text: o.text }).text,

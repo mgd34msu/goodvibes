@@ -262,18 +262,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         ...(p.branchName !== undefined ? { branchName: p.branchName } : {}),
         ...(p.acpAgentId !== undefined ? { acpAgentId: p.acpAgentId } : {}),
       });
-      if (p.parentSessionId !== undefined) {
-        exposure.inherit(p.parentSessionId, created.id);
-        policy.taintLedger.inherit(p.parentSessionId, created.id);
-        if (isTriggerOrigin(p.parentSessionId)) {
-          markTriggerOrigin(created.id, p.parentSessionId);
+      // Another branch stands in for a parent that was deleted.
+      const parentSessionId = created.parentSessionId ?? p.parentSessionId;
+      if (parentSessionId !== undefined) {
+        exposure.inherit(parentSessionId, created.id);
+        policy.taintLedger.inherit(parentSessionId, created.id);
+        if (isTriggerOrigin(parentSessionId)) {
+          markTriggerOrigin(created.id, parentSessionId);
         }
       }
       const isOutside = created.driverId !== 'native';
       if (isOutside && p.reasoningEffort !== undefined) {
         engine.updateSession(created.id, { options: withValue(created.options, THINKING_OPTION, p.reasoningEffort) });
       }
-      daemon.narrowSessionCeiling(created.id, p.parentSessionId, {
+      daemon.narrowSessionCeiling(created.id, parentSessionId, {
         ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
         ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
         ...(p.reasoningEffort !== undefined && !isOutside ? { reasoningEffort: p.reasoningEffort } : {}),

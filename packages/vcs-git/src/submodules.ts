@@ -202,7 +202,7 @@ export async function inspectSubmodules(top: string, entries: readonly string[],
 }
 
 /** The Git folders of submodules below `modules`, also of those that the checked out commit does not have. */
-function gitDirsBelow(modules: string): string[] {
+export function gitDirsBelow(modules: string): string[] {
   let entries: Dirent[];
   try {
     entries = readdirSync(modules, { withFileTypes: true });

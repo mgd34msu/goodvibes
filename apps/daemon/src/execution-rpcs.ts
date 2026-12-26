@@ -10,6 +10,7 @@ import {
   type RpcCall,
   type SessionRecord,
   type SessionWorkspaceRoot,
+  firstChars,
 } from '@goodvibes/contracts';
 import { discoverAcpPresets } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
@@ -68,7 +69,7 @@ function buildAutoBranchSummary(messages: readonly { readonly role: string; read
   const recent = messages.slice(-6);
   const lines = recent.map(({ role, content }) => {
     const oneLine = content.replace(/\s+/g, ' ').trim();
-    const start = oneLine.length > 140 ? `${oneLine.slice(0, 140)}…` : oneLine;
+    const start = oneLine.length > 140 ? `${firstChars(oneLine, 140)}…` : oneLine;
     return `${role === 'user' ? 'You' : role === 'assistant' ? 'GoodVibes' : 'Note'}: ${start || '(no text)'}`;
   });
   const count = messages.length === 1 ? 'One message' : `${messages.length} messages`;

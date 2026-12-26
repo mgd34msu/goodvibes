@@ -1,4 +1,5 @@
 /** What the user wrote, carried word for word through every summary of a conversation. */
+import { firstChars, lastChars } from '@goodvibes/contracts';
 
 /** The share of the model's window it may take, and the most it takes with a large one. */
 const WINDOW_SHARE = 0.1;
@@ -69,11 +70,12 @@ const NOTE_CHARS = 56;
 export function shortened(text: string, max: number): string {
   if (text.length <= max) return text;
   const kept = Math.max(0, max - NOTE_CHARS);
-  const end = Math.floor(kept / 3);
-  const cut = text.slice(kept - end, text.length - end);
+  const end = lastChars(text, Math.floor(kept / 3));
+  const start = firstChars(text, kept - end.length);
+  const cut = text.slice(start.length, text.length - end.length);
   const before = SHORTENED.exec(cut);
   const missing = cut.length + (before ? Number(before[1]?.replaceAll(',', '')) - before[0].length : 0);
-  return `${text.slice(0, kept - end)}\n[… ${missing.toLocaleString('en-US')} characters are left out here …]\n${text.slice(text.length - end)}`;
+  return `${start}\n[… ${missing.toLocaleString('en-US')} characters are left out here …]\n${end}`;
 }
 
 /** The longest each text may be so that all of them take `max` characters together. */

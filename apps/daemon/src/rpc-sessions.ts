@@ -11,6 +11,7 @@ import {
   autonomyLevelToPermissionMode,
   DriverIdSchema,
   foldedSearchTerms,
+  firstChars,
   foldSearchText,
   HandoffSecurityStateSchema,
   PDF_QUESTION,
@@ -100,7 +101,7 @@ import { packTranscript, storeRestored, storeSummary, undoSummary } from './conv
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
-import { storedConversation, withFileTexts } from './model-conversation.ts';
+import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
@@ -1796,7 +1797,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             tokensAfterEstimate: compactedTokens,
             before: sourceMsgs,
             lineage: {
-              originalTask: sourceMsgs.find((m) => m.role === 'user')?.content.slice(0, 200) ?? null,
+              originalTask: sourceMsgs.filter((m) => m.role === 'user').slice(0, 1).map((m) => firstChars(m.content, 200))[0] ?? null,
               entries: [],
             },
           });
@@ -1884,10 +1885,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
   ctx.registerRpc({
     method: 'session.contextEdit',
     riskClass: 'write',
-    description: 'Record or inspect non-destructive append-only context edits (`rewrite` / `omit`) on a native session',
+    description: "Leave a message of a chat with GoodVibes' own agent out of what the model gets (`add` with `omit`), give the model another text in its place (`add` with `rewrite`), `list` what was left out or replaced, or take one of these back (`remove` with its `editId`). The chat itself keeps every message",
     inputSchema: z.object({
       sessionId: z.string().min(1),
-      action: z.enum(['add', 'list']).optional(),
+      action: z.enum(['add', 'list', 'remove']).optional(),
+      editId: z.string().min(1).optional(),
       operation: z.enum(['rewrite', 'omit']).optional(),
       targetMessageId: z.string().min(1).optional(),
       targetIndex: z.number().int().min(0).optional(),
@@ -1911,6 +1913,19 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (sess.status !== 'idle' || Boolean(sess.activeTurnId)) {
         throw new Error(`Cannot edit context while session "${p.sessionId}" is ${sess.status}`);
       }
+      const liveNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
+      if (mode === 'remove') {
+        if (p.editId === undefined) throw new Error('session.contextEdit requires editId when action is "remove"');
+        const all = pendingContextEdits.get(p.sessionId) ?? [];
+        const removed = all.find((edit) => edit.editId === p.editId);
+        const edits = all.filter((edit) => edit !== removed);
+        if (removed) {
+          liveNative?.removeContextEdit?.(removed.editId);
+          pendingContextEdits.set(p.sessionId, edits);
+        }
+        const isInSummary = removed !== undefined && isEditInSummary(sink, dataDir, p.sessionId, removed);
+        return cleanRpcOutputForPrincipal({ ok: true, sessionId: p.sessionId, removed, isInSummary, edits }, caller, buildExportRedactionContext());
+      }
       if (!p.operation) {
         throw new Error('session.contextEdit requires operation ("rewrite" | "omit") when action is "add"');
       }
@@ -1920,7 +1935,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.operation === 'rewrite' && p.replacementContent === undefined) {
         throw new Error('session.contextEdit operation="rewrite" requires replacementContent');
       }
-      const liveNative = activeDriverSessions.get(p.sessionId)?.session as NativeDriverSession | undefined;
       // Resolve 0-based non-system conversation `targetIndex` against the exact hydrated non-system
       // conversation list (matching `turn-pipeline.ts` cold hydration filter) to a stable `targetMessageId`
       // so live multi-round tool turns, `.slice(-40)` cold hydration, and manual `session.compact` all target the exact same message.
@@ -1992,7 +2006,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       const existing = pendingContextEdits.get(p.sessionId) ?? [];
       existing.push(pendingEntry);
       pendingContextEdits.set(p.sessionId, existing);
-      const addPayload = { ok: true, sessionId: p.sessionId, edit: pendingEntry, edits: existing };
+      const isInSummary = isEditInSummary(sink, dataDir, p.sessionId, pendingEntry);
+      const addPayload = { ok: true, sessionId: p.sessionId, edit: pendingEntry, isInSummary, edits: existing };
       return cleanRpcOutputForPrincipal(addPayload, caller, buildExportRedactionContext());
     }),
   });
@@ -2158,7 +2173,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           });
           gitDiff = {
             diffStat: redactExportText(d.diffStat, handoffExportCtx),
-            unifiedDiff: redactExportText(d.unifiedDiff.slice(0, 64 * 1024), handoffExportCtx),
+            unifiedDiff: redactExportText(firstChars(d.unifiedDiff, 64 * 1024), handoffExportCtx),
             changedFiles: d.changedFiles,
           };
         } catch {
@@ -2357,7 +2372,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           p.gitDiff && p.gitDiff.changedFiles.length > 0 ? `Changed files: ${p.gitDiff.changedFiles.join(', ')}` : '',
           p.gitDiff && p.gitDiff.diffStat.trim() ? `Diff stat:\n${p.gitDiff.diffStat.trim()}` : '',
           p.gitDiff && p.gitDiff.unifiedDiff.trim()
-            ? `Unified diff:\n\`\`\`diff\n${p.gitDiff.unifiedDiff.slice(0, 32 * 1024)}\n\`\`\``
+            ? `Unified diff:\n\`\`\`diff\n${firstChars(p.gitDiff.unifiedDiff, 32 * 1024)}\n\`\`\``
             : '',
         ].filter(Boolean).join('\n');
         batch.push({
@@ -2528,8 +2543,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
               status: restoredStatus,
               label: m.toolName || `Tool result (${callId})`,
               ...(storeAsError
-                ? { error: m.content.slice(0, 2000) }
-                : { detail: m.content.slice(0, 2000) }),
+                ? { error: firstChars(m.content, 2000) }
+                : { detail: firstChars(m.content, 2000) }),
               startedAt: ts,
               finishedAt: ts,
             }],
@@ -2543,7 +2558,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const toolsList: ToolActivitySummary[] | undefined = m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0
           ? m.toolCalls.map((tc) => {
               const out = toolResultsByCallId.get(tc.id);
-              const text = out?.content.slice(0, 2000);
+              const text = out ? firstChars(out.content, 2000) : undefined;
               const restoredStatus = resolveRestoredToolStatus(tc.id, Boolean(out?.isError), text);
               const storeAsError = restoredStatus === 'error' || restoredStatus === 'cancelled';
               return {

@@ -984,8 +984,8 @@ describe('ssh overrides and acp', () => {
 
     // Must NOT have called session.update, must stay open, and must display validation error!
     expect(calls.slice(callsBeforeInvalid).some((c) => c.method === 'session.update')).toBe(false);
-    expect(getScreenText()).toContain('GoodVibes Onboarding & Setup');
-    expect(getScreenText()).toContain('Invalid driver "nativeZZZ"');
+    expect(getScreenText()).toContain('✦ Setup');
+    expect(getScreenText()).toContain('There is no program "nativeZZZ"');
 
     // Fix driver back to a valid driver ('codex') via backspace + typing, then trigger RPC failure
     for (let i = 0; i < 9; i += 1) ctrl!.feedInput('\x7f');
@@ -997,7 +997,7 @@ describe('ssh overrides and acp', () => {
 
     // Modal MUST remain open and display the rejected RPC error!
     const afterFail = getScreenText();
-    expect(afterFail).toContain('GoodVibes Onboarding & Setup');
+    expect(afterFail).toContain('✦ Setup');
     expect(afterFail).toContain('daemon rejected driver switch');
 
     // Now allow save to succeed and retry Ctrl+S -> closes cleanly!
@@ -1006,8 +1006,8 @@ describe('ssh overrides and acp', () => {
     await flushMicrotasks();
     await flushMicrotasks();
     const afterOk = getScreenText();
-    expect(afterOk).not.toContain('GoodVibes Onboarding & Setup');
-    expect(afterOk).toContain('Saved Onboarding Wizard configuration');
+    expect(afterOk).not.toContain('✦ Setup');
+    expect(afterOk).toContain('Your setup is saved');
 
     ctrl!.exit();
     await loopPromise;
@@ -1234,10 +1234,10 @@ describe('ssh overrides and acp', () => {
     ctrl!.feedInput('\x07');
     ctrl!.feedInput('m');
     for (let i = 0; i < 6; i += 1) await flushMicrotasks();
-    expect(gridText()).toContain('Model Workspace');
+    expect(gridText()).toContain('✦ Models');
     ctrl!.feedInput('\x1b'); // Esc closes Model Workspace modal
     for (let i = 0; i < 6; i += 1) await flushMicrotasks();
-    expect(gridText()).not.toContain('Model Workspace');
+    expect(gridText()).not.toContain('✦ Models');
 
     // 12c cancellation case: Enter leader chord (Ctrl+G) with non-empty composer, press Ctrl+C (clears composer + cancels leader!),
     // then press 'm' -> MUST insert literal 'm' into composer AND MUST NOT open Model Workspace modal!
@@ -1248,7 +1248,7 @@ describe('ssh overrides and acp', () => {
     for (let i = 0; i < 6; i += 1) await flushMicrotasks();
     const afterLeaderCancel = gridText();
     expect(afterLeaderCancel).toContain('┃  m');
-    expect(afterLeaderCancel).not.toContain('Model Workspace');
+    expect(afterLeaderCancel).not.toContain('✦ Models');
 
     // 12d: Changes modal 'r' revert (opens in 'working' scope) requires 2-step confirmation,
     // then calls git.revertHunk and surfaces error without calling git.revertFile!
@@ -1266,7 +1266,7 @@ describe('ssh overrides and acp', () => {
     expect(calls.some((c) => c.method === 'git.revertHunk')).toBe(true);
     expect(calls.some((c) => c.method === 'git.revertFile')).toBe(false);
     const afterRevertErr = stripAnsi(ctrl!.getLastFrame()!.rows.join('\n'));
-    expect(afterRevertErr).toContain('Git revert error: hunk patch conflict');
+    expect(afterRevertErr).toContain('Not undone: hunk patch conflict');
 
     ctrl!.exit();
     await loopPromise;

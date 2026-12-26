@@ -1,7 +1,7 @@
 /** What a summary made by hand does to the stored conversation, and how it is undone. */
 import type { BranchSummaryRecord, MessageRecord, SessionEvent } from '@goodvibes/contracts';
 import type { CompactableMessage, CompactionSnapshot, ConversationMessage } from '@goodvibes/driver-native';
-import { dropSummaries, putBackBesideMessages, readKeptBesideMessages, type EventSink, type KeptBesideMessages } from '@goodvibes/kernel';
+import { dropSummaries, listContextEdits, putBackBesideMessages, readKeptBesideMessages, type EventSink, type KeptBesideMessages } from '@goodvibes/kernel';
 import { keepConversation } from './model-conversation.ts';
 
 type SessionEntry = { readonly sessionId: string; readonly event: SessionEvent };
@@ -44,8 +44,14 @@ function replaceTranscript(sink: EventSink, sessionId: string, messages: readonl
 
 function putBackTranscript(sink: EventSink, sessionId: string, packed: string): void {
   const { messages, activeLeafId, branchSummaries, beside } = unpackTranscript(packed);
+  // For the messages the summary left standing, what the person left out or replaced since holds.
+  const left = new Set(sink.getSessionTree(sessionId).nodes.map((node) => node.message.id));
+  const contextEdits = [
+    ...beside.contextEdits.filter(({ targetMessageId }) => targetMessageId === undefined || !left.has(targetMessageId)),
+    ...listContextEdits(sink.db, sessionId),
+  ];
   replaceTranscript(sink, sessionId, messages, activeLeafId, () => {
-    putBackBesideMessages(sink.db, sessionId, beside);
+    putBackBesideMessages(sink.db, sessionId, { ...beside, contextEdits });
     for (const summary of branchSummaries) sink.saveBranchSummary(summary);
   });
 }

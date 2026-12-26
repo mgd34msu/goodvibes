@@ -29,12 +29,11 @@ import {
   USAGE_SWITCHES,
 } from '@goodvibes/contracts';
 import { assertProviderDriverCompatible, type DriverSession } from '@goodvibes/driver-core';
-import { MAX_CONFIGURABLE_TOOL_ROUNDS } from '@goodvibes/driver-native';
 import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
 import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
-import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
+import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE, removeIfUnfinished } from '@goodvibes/sandbox';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -362,7 +361,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           if (st.isSymbolicLink()) continue;
           if (st.isDirectory()) {
             walk(full, depth + 1);
-          } else if (st.isFile()) {
+          } else if (st.isFile() && !removeIfUnfinished(full)) {
             const relPath = relative(root, full).replace(/\\/g, '/');
             if (!q || relPath.toLowerCase().includes(q)) {
               out.push(relPath);
@@ -1364,10 +1363,8 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           const parsed = typeof p.value === 'number'
             ? p.value
             : (typeof p.value === 'string' && /^\d+$/.test(p.value.trim()) ? Number(p.value.trim()) : Number.NaN);
-          if (!Number.isInteger(parsed) || parsed < 0 || parsed > MAX_CONFIGURABLE_TOOL_ROUNDS) {
-            throw new Error(
-              `agent.maxToolRounds must be an integer between 0 and ${MAX_CONFIGURABLE_TOOL_ROUNDS} (0 = unlimited)`,
-            );
+          if (!Number.isSafeInteger(parsed) || parsed < 0) {
+            throw new Error('The tool rounds in a reply are a whole number, or 0 for as many as it needs.');
           }
           valueToStore = parsed;
         }

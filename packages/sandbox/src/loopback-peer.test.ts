@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { createServer, connect } from 'node:net';
+import { createServer, connect, type Socket } from 'node:net';
 import {
   DARWIN_SOCKET_FDINFO_SIZE,
   DARWIN_SOI_FAMILY_OFFSET,
@@ -10,10 +10,15 @@ import {
   DARWIN_TCP_LPORT_OFFSET,
   DARWIN_TCP_STATE_OFFSET,
   DARWIN_TCP_VFLAG_OFFSET,
-  isLoopbackPeerSameOwner,
   normalizeLoopbackAddress,
+  ownLoopbackPeerSockets,
   parseDarwinSocketFdInfo,
+  unsentTo,
 } from './index.ts';
+
+function isLoopbackPeerSameOwner(...asked: Parameters<typeof ownLoopbackPeerSockets>): boolean {
+  return ownLoopbackPeerSockets(...asked).length > 0;
+}
 
 function toNetPort(port: number): number {
   return ((port & 0xff) << 8) | ((port >> 8) & 0xff);
@@ -79,6 +84,18 @@ describe('Cross-OS loopback peer-owner verifier', () => {
         currentUid: 1000,
         byteOrder: 'LE',
         readProcFile,
+      }),
+    ).toBe(true);
+
+    // The same row as a big-endian host writes it
+    expect(
+      isLoopbackPeerSameOwner('::ffff:127.0.0.1', 0xc826, boundPort, {
+        platform: 'linux',
+        currentUid: 1000,
+        byteOrder: 'BE',
+        readProcFile: (path) => path === '/proc/net/tcp6'
+          ? tcp6Fixture.replaceAll('0000000000000000FFFF00000100007F', '00000000000000000000FFFF7F000001')
+          : null,
       }),
     ).toBe(true);
 
@@ -322,13 +339,10 @@ describe('Cross-OS loopback peer-owner verifier', () => {
       throw new Error('Failed to bind ephemeral loopback server');
     }
 
-    let clientSocket: ReturnType<typeof connect> | undefined;
+    let clientSocket: Socket | undefined;
     try {
-      const serverConnPromise = new Promise<{ readonly remoteAddress: string | undefined; readonly remotePort: number | undefined }>((resolve) => {
-        server.once('connection', (sock) => {
-          resolve({ remoteAddress: sock.remoteAddress, remotePort: sock.remotePort });
-          sock.once('close', () => {});
-        });
+      const serverConnPromise = new Promise<Socket>((resolve) => {
+        server.once('connection', resolve);
       });
 
       clientSocket = connect({ host: '127.0.0.1', port: addr.port });
@@ -341,6 +355,14 @@ describe('Cross-OS loopback peer-owner verifier', () => {
       expect(isLoopbackPeerSameOwner(peer.remoteAddress, peer.remotePort, addr.port)).toBe(true);
       // Wrong bound port must fail closed
       expect(isLoopbackPeerSameOwner(peer.remoteAddress, peer.remotePort, addr.port === 65535 ? 65534 : addr.port + 1)).toBe(false);
+
+      // What the system still has to send, which only the system itself can tell. The client can't read before the next turn
+      const unsent = unsentTo(peer.remoteAddress!, peer.remotePort!);
+      expect(unsent()).toBe(0);
+      peer.write(new Uint8Array(32 * 1024 * 1024));
+      expect(unsent()).toBeGreaterThan(0);
+      peer.destroy();
+      expect(unsentTo('127.0.0.1', addr.port === 65535 ? 65534 : addr.port + 1)()).toBeUndefined();
     } finally {
       clientSocket?.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));

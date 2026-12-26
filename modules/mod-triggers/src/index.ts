@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   defineModule,
+  firstChars,
   projectAskedOrFrom,
   StartedFromSchema,
   type EventEnvelope,
@@ -959,13 +960,13 @@ export class TriggerEngine {
             : res.refused
               ? 'grant_refused'
               : 'grant_failed';
-          const detail = res.error ?? (res.ok ? `exit=${res.exitCode}` : `exit=${res.exitCode}: ${res.stderr.slice(0, 200)}`);
+          const detail = res.error ?? (res.ok ? `exit=${res.exitCode}` : `exit=${res.exitCode}: ${firstChars(res.stderr, 200)}`);
           this.updateFiringStatus(m.firingId, status, detail);
           outcomes.push({ rule: m.rule, observation: m.observation, firingId: m.firingId, grantResult: res });
         } catch (err) {
           if (this.disposed) break;
           const errMsg = err instanceof Error ? err.message : String(err);
-          this.updateFiringStatus(m.firingId, 'grant_failed', errMsg.slice(0, 240));
+          this.updateFiringStatus(m.firingId, 'grant_failed', firstChars(errMsg, 240));
           outcomes.push({
             rule: m.rule,
             observation: m.observation,

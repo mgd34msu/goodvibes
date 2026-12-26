@@ -1,3 +1,4 @@
+import { lastChars } from '@goodvibes/contracts';
 import type { ContractAttemptRecord, LongText } from './types.ts';
 
 /** How many characters of the earlier failures stand in the prompt of the next attempt, about 5,000 tokens. */
@@ -15,10 +16,9 @@ export function attemptText(attempt: ContractAttemptRecord): string {
 
 /** The last `chars` characters, from the start of a line if one begins soon. */
 function endOf(text: string, chars: number): string {
-  const end = text.slice(-chars);
+  const end = lastChars(text, chars);
   const line = end.indexOf('\n') + 1;
-  if (line > 0 && line < chars / 10) return end.slice(line);
-  return /^[\uDC00-\uDFFF]/.test(end) ? end.slice(1) : end;
+  return line > 0 && line < chars / 10 ? end.slice(line) : end;
 }
 
 /** For the agent that tries next: all of what went wrong before. Of a very long text it gets the end, and where to read the rest. */

@@ -1,5 +1,5 @@
 /** Commands and helpers that end after the reply that left them running. Codex waits for a message then, so it gets one. */
-import { ownTurnName, type OwnTurnCause } from '@goodvibes/contracts';
+import { firstChars, lastChars, ownTurnName, type OwnTurnCause } from '@goodvibes/contracts';
 import type { DriverSessionOptions } from '@goodvibes/driver-core';
 import { words, type Fields } from './fields.ts';
 
@@ -18,7 +18,7 @@ export interface EndedWork {
 
 function shortened(said: string): string {
   const left = said.length - MAX_OUTPUT_START_CHARS - MAX_OUTPUT_END_CHARS;
-  return left <= 0 ? said : `${said.slice(0, MAX_OUTPUT_START_CHARS)}\n[... ${left} characters left out ...]\n${said.slice(-MAX_OUTPUT_END_CHARS)}`;
+  return left <= 0 ? said : `${firstChars(said, MAX_OUTPUT_START_CHARS)}\n[... ${left} characters left out ...]\n${lastChars(said, MAX_OUTPUT_END_CHARS)}`;
 }
 
 const withText = (heading: string, title: string, said: string | undefined): string =>
@@ -38,7 +38,7 @@ export function endedCommand(item: Fields): EndedWork | undefined {
       ...ownTurnName(command),
       ...(code !== undefined ? { exitCode: code } : {}),
     },
-    report: withText(`A command ${how}${command ? `: ${command.slice(0, MAX_COMMAND_CHARS)}` : '.'}`, 'Its output', words(item['aggregatedOutput'])),
+    report: withText(`A command ${how}${command ? `: ${firstChars(command, MAX_COMMAND_CHARS)}` : '.'}`, 'Its output', words(item['aggregatedOutput'])),
   };
 }
 

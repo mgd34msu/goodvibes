@@ -51,6 +51,7 @@ import {
   type SessionRecord,
   worktreeName,
   type WorktreeLoss,
+  firstChars,
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
@@ -100,6 +101,7 @@ import {
   formatUndoSummary,
   runTreeSlashCommand,
 } from './tree-and-checkpoints.ts';
+import type { CommandView } from './typed-command.ts';
 import { usageAsText, usagePeriodOf } from './usage-text.ts';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
@@ -152,7 +154,6 @@ export type ResourceInspectorModalKind =
   | 'channels'
   | 'templates'
   | 'browser'
-  | 'ssh'
   | 'cluster'
   | 'worktrees'
   | 'work'
@@ -186,6 +187,7 @@ export type WorkspaceModalKind =
   | 'dates'
   | 'home'
   | 'purchases'
+  | 'ssh'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -220,6 +222,8 @@ export interface SlashCommandContext {
   readonly onAutonomyChanged?: ((level: AutonomyLevel, mode: PermissionMode) => Promise<void> | void) | undefined;
   readonly openPalette?: (() => Promise<void>) | undefined;
   readonly openWorkspaceModal?: ((kind: WorkspaceModalKind, opts?: WorkspaceModalOptions) => Promise<void> | void) | undefined;
+  /** Shows a command that runs outside of GoodVibes while it runs, and stops it. Without it, only its output is written. */
+  readonly commandView?: CommandView | undefined;
   /** Where the terminal has no screens. */
   readonly lines?: LineTerminal | undefined;
   readonly clearScreen?: (() => void) | undefined;
@@ -396,7 +400,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'help',
       aliases: ['?'],
       category: 'system',
-      summary: 'Open interactive help & shortcuts modal (or "/help all" / "/help <cmd>")',
+      summary: 'Keys and commands ("/help all" lists every command, "/help <command>" explains one)',
       usage: '/help [all|command]',
       async run(args, ctx) {
         const filter = args[0]?.replace(/^\//, '').toLowerCase();
@@ -427,7 +431,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'menu',
       aliases: ['palette'],
       category: 'system',
-      summary: 'Open the interactive Command Palette & Modals (Ctrl+K)',
+      summary: 'Open the menu (Ctrl+K)',
       usage: '/menu',
       async run(_args, ctx) {
         if (ctx.openPalette) {
@@ -442,7 +446,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'new',
       category: 'session',
-      summary: 'Start a fresh chat session in the current workspace',
+      summary: 'Begin a new chat in this folder',
       usage: '/new [title]',
       async run(args, ctx) {
         const title = args.join(' ').trim() || 'New terminal chat';
@@ -460,7 +464,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'sessions',
       aliases: ['ls'],
       category: 'session',
-      summary: 'Open interactive Session Picker modal (or list recent sessions)',
+      summary: 'Your chats: open, search, begin or import one',
       usage: '/sessions',
       async run(_args, ctx) {
         if (ctx.openWorkspaceModal) {
@@ -468,7 +472,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const sessions = ctx.client.getState().sessions;
-        if (sessions.length === 0) { ctx.write('No sessions found.\n'); return; }
+        if (sessions.length === 0) { ctx.write('There are no chats yet.\n'); return; }
         const lines = sessions.map((s) =>
           `  ${s.id === ctx.sessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)}  [${sanitizeDisplayText(s.driverId)}]  ${sanitizeDisplayText(s.title)} (${sanitizeDisplayText(s.status)})`,
         );
@@ -479,7 +483,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'switch',
       aliases: ['resume'],
       category: 'session',
-      summary: 'Switch active TUI session by ID',
+      summary: 'Go to a chat by its ID',
       usage: '/switch <sessionId>',
       async run(args, ctx) {
         const id = args[0];
@@ -499,7 +503,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'rename',
       category: 'session',
-      summary: 'Rename the active session',
+      summary: 'Give this chat another title',
       usage: '/rename <new title>',
       async run(args, ctx) {
         const title = args.join(' ').trim();
@@ -511,7 +515,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'delete',
       category: 'session',
-      summary: 'Delete a session by ID (defaults to active session and opens a fresh one)',
+      summary: 'Delete this chat and begin a new one, or delete another by its ID',
       usage: '/delete [sessionId] [--force-worktree]',
       async run(args, ctx) {
         let forceDeleteWorktree = false;
@@ -559,7 +563,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'fork',
       category: 'session',
-      summary: 'Fork the active session into a new branch session',
+      summary: 'Go on in a new chat that begins as a copy of this one',
       usage: '/fork [title]',
       async run(args, ctx) {
         const title = args.join(' ').trim() || undefined;
@@ -575,7 +579,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'compact',
       category: 'session',
-      summary: 'Compact conversation context in place (saving a restorable snapshot)',
+      summary: 'Shorten what the model reads of this chat, which you can take back',
       usage: '/compact [focus instructions]',
       async run(args, ctx) {
         const focus = args.join(' ').trim();
@@ -585,7 +589,6 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           readonly messagesAfter: number;
           readonly compacted: boolean;
           readonly strategy?: string | undefined;
-          readonly snapshotId?: string | undefined;
         }>('session.compact', {
           sessionId: ctx.sessionId,
           ...(focus ? { focus } : {}),
@@ -596,17 +599,17 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (res.strategy === 'program') return;
         if (res.compacted) {
           ctx.write(
-            `Compacted conversation (${res.messagesBefore} -> ${res.messagesAfter} messages${res.snapshotId ? `, snapshot ${sanitizeDisplayText(res.snapshotId)}` : ''}).\n`,
+            `The chat is shortened for the model: ${res.messagesBefore} messages are now ${res.messagesAfter}.\n`,
           );
         } else {
-          ctx.write(`Conversation is already compact (${res.messagesAfter} messages).\n`);
+          ctx.write(`There is nothing to shorten (${res.messagesAfter} messages).\n`);
         }
       },
     }),
     defineCommand({
       name: 'rewind',
       category: 'session',
-      summary: 'Rewind conversation messages back to a message ID',
+      summary: 'Take the chat back to a message, by its ID',
       usage: '/rewind <messageId>',
       async run(args, ctx) {
         const msgId = args[0];
@@ -622,7 +625,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'undo',
       category: 'session',
-      summary: 'Undo the last turn and restore its pre-turn workspace checkpoint if present',
+      summary: 'Take back your last message with its reply, and the files as they were before it',
       usage: '/undo',
       async run(_args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
@@ -657,7 +660,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'redo',
       category: 'session',
-      summary: 'Re-send the last undone prompt',
+      summary: 'Send the message again that you took back',
       usage: '/redo',
       async run(_args, ctx) {
         const prompt = ctx.popUndoPrompt?.();
@@ -668,7 +671,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'retry',
       category: 'session',
-      summary: 'Regenerate the last assistant response (optionally with a modified prompt)',
+      summary: 'Have the last message answered anew, or a changed one instead of it',
       usage: '/retry [modified prompt]',
       async run(args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
@@ -693,7 +696,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'steer',
       category: 'session',
-      summary: 'Interrupt the active turn and steer immediately with a new instruction',
+      summary: 'Tell the agent something while it works',
       usage: '/steer <instruction>',
       async run(args, ctx) {
         const content = args.join(' ').trim();
@@ -704,7 +707,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'queue',
       category: 'session',
-      summary: 'List, edit, or delete queued follow-up prompts',
+      summary: 'The messages that wait for the reply to end: see, change or delete them',
       usage: '/queue [list|edit <id> <text>|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'edit', 'delete'] : []),
       async run(args, ctx) {
@@ -728,19 +731,19 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'copy',
       category: 'session',
-      summary: 'Copy the last assistant message to the OS clipboard',
+      summary: 'Copy the last reply',
       usage: '/copy',
       async run(_args, ctx) {
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
         const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant' && m.content.trim());
-        if (!lastAssistant) { ctx.write('No assistant message to copy.\n'); return; }
+        if (!lastAssistant) { ctx.write('There is no reply in this chat yet.\n'); return; }
         const res = await copyToClipboard(lastAssistant.content, ctx.cwd);
         if (res.outcome === 'copied') {
-          ctx.write(`Copied ${lastAssistant.content.length} chars to clipboard.\n`);
+          ctx.write('Copied the last reply.\n');
         } else if (res.outcome === 'sent') {
-          ctx.write(`Sent ${lastAssistant.content.length} chars to terminal clipboard (OSC 52).\n`);
+          ctx.write('Gave the last reply to your terminal to copy.\n');
         } else {
-          ctx.write('Clipboard copy failed — no OS clipboard tool or TTY available.\n');
+          ctx.write('Could not copy the last reply: this computer has no program for the clipboard.\n');
         }
       },
     }),
@@ -765,7 +768,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'export',
       category: 'session',
-      summary: 'Export the active session as Markdown or JSON, without your home folder, user name and profile',
+      summary: 'Write out this chat as Markdown or JSON, without your home folder, user name and profile',
       usage: '/export [markdown|json]',
       complete: (a) => (a.length <= 1 ? ['markdown', 'json'] : []),
       async run(args, ctx) {
@@ -781,7 +784,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'search',
       category: 'session',
-      summary: 'Search across sessions and message history',
+      summary: 'Search all chats',
       usage: '/search <query>',
       async run(args, ctx) {
         const query = args.join(' ').trim();
@@ -805,7 +808,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'clear',
       category: 'session',
-      summary: 'Clear the terminal viewport and start a fresh chat session',
+      summary: 'Empty the screen and begin a new chat. This one stays in your chats',
       usage: '/clear',
       async run(_args, ctx) {
         const fresh = await ctx.client.call<SessionRecord>('session.create', {
@@ -826,7 +829,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'tree',
       category: 'session',
-      summary: 'Inspect non-linear conversation tree, switch/summarize branches, or navigate session family',
+      summary: 'The branches of this chat: see them, go to one or sum one up',
       usage: '/tree [list|show|switch <leafId>|summarize [branchId]|goto <sessionId>|label <title>]',
       complete: (a) => (a.length <= 1 ? ['list', 'show', 'switch', 'summarize', 'goto', 'label'] : []),
       run: (args, ctx) => runTreeSlashCommand(args, ctx),
@@ -836,7 +839,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'agent',
       category: 'fleet',
-      summary: 'Toggle the integrated Agent/Autonomy & Fleet cockpit pane',
+      summary: 'Show or hide the agents that work right now',
       usage: '/agent',
       async run(_args, ctx) {
         const open = ctx.toggleAgentPane();
@@ -847,7 +850,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'fleet',
       category: 'fleet',
-      summary: 'Show active agent fleet (--all includes background services)',
+      summary: 'The agents that work right now (--all shows what runs in the background too)',
       usage: '/fleet [--all]',
       complete: (a) => (a.length <= 1 ? ['--all'] : []),
       async run(args, ctx) {
@@ -859,7 +862,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'delegate',
       category: 'fleet',
-      summary: 'Spawn a parallel subagent task in Fleet (supports optional cluster placement flags)',
+      summary: 'Give a task to another agent that works beside this chat, on this machine or another one',
       usage: '/delegate [--node <nodeId>] [--capability <cap>...] [--no-fallback-local] <title> :: <prompt>',
       async run(args, ctx) {
         if (ctx.sshActive) {
@@ -958,7 +961,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'work',
       category: 'fleet',
-      summary: 'List or create autonomous Work Contracts',
+      summary: 'Work contracts: tasks the agent works on until its criteria are met',
       usage: '/work [list|create <title> :: <goal>]',
       complete: (a) => (a.length <= 1 ? ['list', 'create'] : []),
       async run(args, ctx) {
@@ -999,7 +1002,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'driver',
       category: 'model',
-      summary: 'Open interactive Drivers & Harnesses modal, or switch active session AgentDriver',
+      summary: 'Choose which program answers in this chat',
       usage: `/driver [<${DRIVER_IDS.join('|')}>]`,
       complete: (a) => (a.length <= 1 ? DRIVER_IDS : []),
       async run(args, ctx) {
@@ -1029,7 +1032,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'drivers',
       category: 'model',
-      summary: 'Open interactive AgentDrivers & Harnesses modal (or probe installation status)',
+      summary: 'The programs that can answer: choose, install, update or set one up',
       usage: '/drivers',
       async run(_args, ctx) {
         if (ctx.openWorkspaceModal) {
@@ -1056,7 +1059,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'model',
       aliases: ['models'],
       category: 'model',
-      summary: 'Open interactive Model Workspace modal, or set active session model directly',
+      summary: 'Choose the model of this chat',
       usage: '/model [<provider/model|default>]',
       async run(args, ctx) {
         const model = args[0];
@@ -1070,14 +1073,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         }
         const notice = await setSessionModel(ctx.client, answeredSession(ctx), model === 'default' ? undefined : model);
         ctx.refreshStatus?.();
-        ctx.write(model === 'default' ? 'Session model reset to default.\n' : `Session model set to "${sanitizeDisplayText(model)}".\n`);
+        ctx.write(model === 'default' ? 'This chat takes the model you chose for all chats.\n' : `"${sanitizeDisplayText(model)}" answers from now on.\n`);
         if (notice) ctx.write(`${notice}\n`);
       },
     }),
     defineCommand({
       name: 'effort',
       category: 'model',
-      summary: 'Open Reasoning Effort picker modal, or set default reasoning effort directly',
+      summary: 'Choose how much the model thinks before it answers',
       usage: `/effort [<${REASONING_EFFORTS.join('|')}>] (or a level the session's program offers)`,
       complete: (a) => (a.length <= 1 ? REASONING_EFFORTS : []),
       async run(args, ctx) {
@@ -1099,7 +1102,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'providers',
       category: 'model',
-      summary: 'Open interactive Providers & Auth workspace modal across all 50+ providers',
+      summary: 'The providers of models: sign in, enter a key or add your own',
       usage: '/providers [filter]',
       async run(args, ctx) {
         const filter = args.join(' ').trim();
@@ -1127,7 +1130,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'autonomy',
       category: 'permissions',
-      summary: 'Set Autonomy Slider level (off|low|medium|high|max|yolo)',
+      summary: 'Choose what the agent does without asking you (off|low|medium|high|max|yolo)',
       usage: `/autonomy [<${AUTONOMY_LEVELS.join('|')}>]`,
       complete: (a) => (a.length <= 1 ? AUTONOMY_LEVELS : []),
       async run(args, ctx) {
@@ -1154,13 +1157,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.onModeChanged?.(res.permissionMode);
         }
         ctx.refreshStatus?.();
-        ctx.write(`Autonomy set to ${res.spec.label} (${appliedLevel}).\n`);
+        ctx.write(`Autonomy: ${res.spec.label} (${appliedLevel}).\n`);
       },
     }),
     defineCommand({
       name: 'mode',
       category: 'permissions',
-      summary: 'Switch permission mode',
+      summary: 'Choose what the agent does without asking you, by the name of the permission mode',
       usage: `/mode <${PERMISSION_MODES.join('|')}>`,
       complete: (a) => (a.length <= 1 ? PERMISSION_MODES : []),
       async run(args, ctx) {
@@ -1181,13 +1184,13 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const appliedMode = modeRes?.mode ?? mode;
         await ctx.onModeChanged?.(appliedMode);
         ctx.refreshStatus?.();
-        ctx.write(`Permission mode set to "${appliedMode}".\n`);
+        ctx.write(`Permission mode: ${appliedMode}.\n`);
       },
     }),
     defineCommand({
       name: 'permissions',
       category: 'permissions',
-      summary: 'Open Permissions & Safety modal (or manage durable rules and never-run patterns)',
+      summary: 'Rules that allow or deny, and commands that never run',
       usage: '/permissions [never-run list|never-run add <pattern>|never-run remove <id>]',
       complete: (a) => (a.length <= 1 ? ['never-run'] : a[0] === 'never-run' && a.length === 2 ? ['list', 'add', 'remove'] : []),
       async run(args, ctx) {
@@ -1224,7 +1227,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'exposure',
       category: 'permissions',
-      summary: 'Inspect or explicitly clear untrusted external-content exposure for the active session',
+      summary: 'What this chat has read from outside: see it or empty the list',
       usage: '/exposure [clear]',
       complete: (a) => (a.length <= 1 ? ['clear'] : []),
       async run(args, ctx) {
@@ -1258,7 +1261,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'rules',
       category: 'permissions',
-      summary: 'Open Permissions Rules modal (or list, add, or revoke remembered rules)',
+      summary: 'The rules that allow or deny: see, add or remove one',
       usage: '/rules [list|add <allow|deny> <tool> [workspace|always]|revoke <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'revoke'] : a[0] === 'add' && a.length === 2 ? ['allow', 'deny'] : []),
       async run(args, ctx) {
@@ -1293,7 +1296,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'approve',
       category: 'permissions',
-      summary: 'Approve a pending policy request',
+      summary: 'Approve what the agent asks for',
       usage: '/approve <id> [once|session|workspace|always]',
       complete: (a, approvals) => {
         if (a.length !== 2) return [];
@@ -1317,7 +1320,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'deny',
       category: 'permissions',
-      summary: 'Deny a pending policy request',
+      summary: 'Deny what the agent asks for',
       usage: '/deny <id>',
       async run(args, ctx) {
         const id = args[0];
@@ -1329,7 +1332,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'trust',
       category: 'permissions',
-      summary: 'Mark a workspace path as trusted (defaults to current workspace)',
+      summary: 'Trust a folder, this one when you name none',
       usage: '/trust [path]',
       async run(args, ctx) {
         const rawPath = args.join(' ').trim();
@@ -1341,7 +1344,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'untrust',
       category: 'permissions',
-      summary: 'Revoke workspace trust for a path (defaults to current workspace)',
+      summary: 'Trust a folder no more, this one when you name none',
       usage: '/untrust [path]',
       async run(args, ctx) {
         const rawPath = args.join(' ').trim();
@@ -1355,7 +1358,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'diff',
       category: 'workspace',
-      summary: 'Open interactive Changes & Diff Review modal (or print Git status summary)',
+      summary: 'What changed in this folder: review, stage, revert and commit it',
       usage: '/diff',
       async run(_args, ctx) {
         if (ctx.sshActive) {
@@ -1372,7 +1375,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'changes',
       category: 'workspace',
-      summary: 'Open interactive Changes & Diff Review modal (or print unified Git diff)',
+      summary: 'What changed in this folder, line by line',
       usage: '/changes',
       async run(_args, ctx) {
         if (ctx.sshActive) {
@@ -1389,7 +1392,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'checkpoint',
       category: 'workspace',
-      summary: 'Create, list, or restore hidden-ref Git checkpoints',
+      summary: 'Checkpoints of your files: keep one now, see them or bring one back',
       usage: '/checkpoint [create|list|restore <id>]',
       complete: (a) => (a.length <= 1 ? ['create', 'list', 'restore'] : []),
       async run(args, ctx) {
@@ -1425,7 +1428,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'rollback',
       category: 'workspace',
-      summary: 'Restore a Git checkpoint by explicit ID',
+      summary: 'Bring the files back as they were at a checkpoint, by its ID',
       usage: '/rollback <checkpointId>',
       async run(args, ctx) {
         if (ctx.sshActive) {
@@ -1447,7 +1450,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'worktrees',
       category: 'workspace',
-      summary: 'List, create, or remove Git worktrees',
+      summary: 'Git worktrees: see, make or remove one',
       usage: '/worktrees [list|create <branch>|remove <path>]',
       complete: (a) => (a.length <= 1 ? ['list', 'create', 'remove'] : []),
       async run(args, ctx) {
@@ -1487,7 +1490,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'modules',
       category: 'system',
-      summary: 'List or toggle opt-in modules live',
+      summary: 'Turn modules on and off',
       usage: '/modules [enable|disable <id>]',
       complete: (a) => (a.length <= 1 ? ['enable', 'disable'] : []),
       async run(args, ctx) {
@@ -1516,7 +1519,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'mcp',
       category: 'system',
-      summary: 'List, add, reconnect, remove, or import out-of-process MCP servers',
+      summary: 'MCP servers, which give the agent more tools: add, change, remove or import one',
       usage: '/mcp [list|add <id> <url|cmd...>|reconnect <id>|remove <id>|import]',
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'reconnect', 'remove', 'import'] : []),
       async run(args, ctx) {
@@ -1586,7 +1589,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'secret',
       category: 'system',
-      summary: 'Store, list, or delete encrypted secrets (value redacted in history)',
+      summary: 'Keys and passwords GoodVibes keeps encrypted: store, see the names or delete one',
       usage: '/secret [list|set <key> <value>|delete <key>]',
       secretArgIndices: [2],
       complete: (a) => (a.length <= 1 ? ['list', 'set', 'delete'] : []),
@@ -1611,7 +1614,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'settings',
       aliases: ['config'],
       category: 'system',
-      summary: 'Open interactive Settings modal (or read/update a daemon setting directly)',
+      summary: 'All settings of GoodVibes',
       usage: '/settings [get|set <key> [value]]',
       complete: (a) => (a.length <= 1 ? ['get', 'set'] : []),
       async run(args, ctx) {
@@ -1645,7 +1648,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'memory',
       category: 'modules',
-      summary: 'Search, save, list, or delete persistent memories',
+      summary: 'What GoodVibes remembers in every chat: see, search, save or delete it',
       usage: '/memory [list|search <q>|save <title> :: <content>|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'search', 'save', 'delete'] : []),
       async run(args, ctx) {
@@ -1677,7 +1680,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return { items: res.memories, total: res.total ?? 0 };
         });
         if (memories.length === 0) { ctx.write('No memories found.\n'); return; }
-        for (const m of memories) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${sanitizeDisplayText(m.content).slice(0, 100)}\n`);
+        for (const m of memories) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${firstChars(sanitizeDisplayText(m.content), 100)}\n`);
       },
     }),
     defineCommand({
@@ -1715,7 +1718,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'skills',
       category: 'modules',
-      summary: 'Discover, list, read, or govern workspace SKILL.md packages',
+      summary: 'Skills, which tell the agent how a task is done: read, approve or turn one on and off',
       usage: '/skills [list|discover|read <id>|approve <id>|reject <id>|enable <id>|disable <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'discover', 'read', 'approve', 'reject', 'enable', 'disable'] : []),
       async run(args, ctx) {
@@ -1777,7 +1780,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'hooks',
       category: 'modules',
-      summary: 'List, register, or remove lifecycle hooks',
+      summary: 'Hooks, which run by themselves when something happens: see, add or remove one',
       usage: '/hooks [list|add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--timeout <seconds>] [--allow-internal] [--async] <msg...>|remove <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove'] : []),
       async run(args, ctx) {
@@ -1955,7 +1958,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'channels',
       category: 'modules',
-      summary: 'List messaging channels or send a channel message',
+      summary: 'Messaging channels such as Slack and Telegram: connect one or send a message',
       usage: '/channels [list|send <channelId> <message...>]',
       complete: (a) => (a.length <= 1 ? ['list', 'send'] : []),
       async run(args, ctx) {
@@ -1976,7 +1979,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'templates',
       category: 'modules',
-      summary: 'List, render, or delete prompt templates',
+      summary: 'Prompt templates: see, fill in or delete one',
       usage: '/templates [list|render <nameOrId> [--project <projectId>] [k=v...]|delete <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'render', 'delete'] : []),
       async run(args, ctx) {
@@ -2034,7 +2037,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'browser',
       category: 'modules',
-      summary: 'Open, list, or close SSRF-safe browser page sessions',
+      summary: 'The pages open in the browser of the agent: see, open or close one',
       usage: '/browser [list|open <url>|close <pageId>]',
       complete: (a) => (a.length <= 1 ? ['list', 'open', 'close'] : []),
       async run(args, ctx) {
@@ -2060,7 +2063,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'tailscale',
       category: 'modules',
-      summary: 'Inspect Tailscale tailnet status and peers',
+      summary: 'Tailscale: whether it runs, and the machines in it',
       usage: '/tailscale [status|peers]',
       complete: (a) => (a.length <= 1 ? ['status', 'peers'] : []),
       async run(args, ctx) {
@@ -2076,18 +2079,23 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'ssh',
       category: 'modules',
-      summary: 'List registered SSH hosts or execute a remote command',
+      summary: 'The SSH hosts you entered: see them or run a command on one',
       usage: '/ssh [list|exec <hostId> <command...>]',
       complete: (a) => (a.length <= 1 ? ['list', 'exec'] : []),
       async run(args, ctx) {
         if (args[0] === 'exec' && args[1] && args.length >= 3) {
-          const res = await callWithAutoEnable<{ exitCode: number; stdout: string; stderr: string }>(ctx, 'mod-ssh', 'ssh.exec', {
-            hostId: args[1],
-            command: args.slice(2).join(' '),
+          await callWithAutoEnable(ctx, 'mod-ssh', 'ssh.hosts.list', {});
+          const [{ commandInLines }, { onSshHost }, { runTypedCommand }] = await Promise.all([
+            import('./cli/command-in-lines.ts'), import('./ssh-host-command.ts'), import('./typed-command.ts'),
+          ]);
+          await runTypedCommand({
+            command: `/ssh ${args.join(' ')}`,
+            sessionId: ctx.sessionId,
+            dataDir: ctx.dataDir,
+            isRemote: true,
+            start: onSshHost(ctx.client, args[1], args.slice(2).join(' ')),
+            view: ctx.commandView ?? commandInLines({ write: ctx.write, isAtLineStart: () => true, canDraw: false, isTyped: false, drawPrompt: () => {} }),
           });
-          const safeOut = stripAllAnsi(res.stdout);
-          const safeErr = stripAllAnsi(res.stderr);
-          ctx.write(`[exit ${res.exitCode}]\n${safeOut}${safeErr ? `\n${safeErr}` : ''}\n`);
           return;
         }
         if ((!args[0] || args[0] === 'list') && ctx.openWorkspaceModal) {
@@ -2095,14 +2103,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{ hosts: Array<{ id: string; label: string; username: string; host: string; port: number }> }>(ctx, 'mod-ssh', 'ssh.hosts.list', {});
-        if (res.hosts.length === 0) { ctx.write('No SSH hosts registered.\n'); return; }
+        if (res.hosts.length === 0) { ctx.write('There are none yet. Add one in the web app under Places, Machines, SSH Hosts.\n'); return; }
         for (const h of res.hosts) ctx.write(`  ${sanitizeDisplayText(h.id)}  ${sanitizeDisplayText(h.label)} (${sanitizeDisplayText(h.username)}@${sanitizeDisplayText(h.host)}:${h.port})\n`);
       },
     }),
     defineCommand({
       name: 'cluster',
       category: 'modules',
-      summary: 'List cluster worker nodes or route a job by capability',
+      summary: 'The machines that share the work: see them, or which one a task would go to',
       usage: '/cluster [list|route <capability...>]',
       complete: (a) => (a.length <= 1 ? ['list', 'route'] : []),
       async run(args, ctx) {
@@ -2125,7 +2133,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'bug',
       category: 'system',
-      summary: 'Generate a redacted diagnostic support bundle',
+      summary: 'Show what a report of a fault should say about this installation, without keys and passwords',
       usage: '/bug [note]',
       async run(args, ctx) {
         const note = args.join(' ').trim() || 'Generated via TUI /bug';
@@ -2172,7 +2180,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'reload',
       category: 'session',
-      summary: 'Hot-reload plugins and refresh live daemon, tool, and session state',
+      summary: 'Load the plugins, the tools and this chat again',
       usage: '/reload',
       async run(_args, ctx) {
         let pluginSummary = '';
@@ -2227,7 +2235,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'theme',
       aliases: ['themes'],
       category: 'system',
-      summary: 'Open interactive Theme Picker modal with live preview, or switch theme directly',
+      summary: 'Choose the colors',
       usage: `/theme [list|${TUI_THEME_IDS.slice(0, 4).join('|')}|...]`,
       complete: (a) => (a.length <= 1 ? ['list', ...TUI_THEME_IDS] : []),
       async run(args, ctx) {
@@ -2257,20 +2265,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'setup',
       aliases: ['onboarding'],
       category: 'system',
-      summary: 'Open the interactive Onboarding & Setup Wizard modal',
+      summary: 'Go through the setup',
       usage: '/setup',
       async run(_args, ctx) {
         if (ctx.openWorkspaceModal) {
           await ctx.openWorkspaceModal('setup');
           return;
         }
-        ctx.write('Run `goodvibes setup` or press Ctrl+K -> Onboarding Wizard in full-screen TUI.\n');
+        ctx.write('Run `goodvibes setup`, or press Ctrl+K in the terminal app and choose Setup.\n');
       },
     }),
     defineCommand({
       name: 'context',
       category: 'session',
-      summary: 'Open the Context Inspector modal showing token usage breakdown',
+      summary: 'What the model reads of this chat, and how much room is left',
       usage: '/context',
       async run(_args, ctx) {
         if (ctx.openWorkspaceModal) {
@@ -2285,7 +2293,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'bookmarks',
       category: 'workspace',
-      summary: 'Open the Bookmarks & Saved Blocks workspace modal',
+      summary: 'What you bookmarked: read, copy or remove it',
       usage: '/bookmarks',
       async run(_args, ctx) {
         if (ctx.openWorkspaceModal) {
@@ -2299,7 +2307,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'plugins',
       aliases: ['plugin'],
       category: 'modules',
-      summary: 'Open interactive Plugins Manager modal or manage runtime plugins',
+      summary: 'Plugins: install, start, stop or remove one',
       usage: '/plugins [status|reload|unload <id>]',
       complete: (a) => (a.length <= 1 ? ['status', 'reload', 'unload'] : []),
       run: (args, ctx) => runPluginsSlashCommand(args, ctx),
@@ -2308,7 +2316,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'panels',
       aliases: ['panel'],
       category: 'modules',
-      summary: 'Open interactive Plugin Panels modal, or render/invoke a specific panel',
+      summary: 'The pages plugins bring with them',
       usage: '/panels [panelId] [actionId]',
       run: (args, ctx) => runPanelsSlashCommand(args, ctx),
     }),
@@ -2316,7 +2324,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'hosts',
       aliases: ['host'],
       category: 'fleet',
-      summary: 'List discovered cluster daemon hosts or switch the active daemon host',
+      summary: 'The machines GoodVibes runs on: see them or go to another one',
       usage: '/hosts [nodeId|url]',
       async run(args, ctx) {
         const target = args.join(' ').trim();
@@ -2369,7 +2377,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'status',
       category: 'system',
-      summary: 'Show daemon connection, cursor, mode, and active session status',
+      summary: 'Whether GoodVibes is connected, its permission mode and its program',
       usage: '/status',
       run(_args, ctx) {
         const st = ctx.client.getState();
@@ -2380,7 +2388,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'quit',
       aliases: ['exit'],
       category: 'system',
-      summary: 'Exit GoodVibes TUI',
+      summary: 'Leave GoodVibes',
       usage: '/quit',
       run(_args, ctx) {
         ctx.exit();

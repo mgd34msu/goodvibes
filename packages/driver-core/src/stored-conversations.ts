@@ -2,6 +2,7 @@
 import {
   boundToolOutput,
   describeToolOutput,
+  firstChars,
   MAX_ATTACHMENT_BYTES,
   titleFrom,
   type AttachmentRecord,
@@ -148,7 +149,7 @@ export class StoredMessages {
   call(call: { readonly callId: string; readonly toolName: string; readonly label: string }, at: number | undefined): void {
     const callId = call.callId.trim();
     if (!callId) return;
-    const label = call.label.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL_CHARS) || call.toolName;
+    const label = firstChars(call.label.replace(/\s+/g, ' ').trim(), MAX_LABEL_CHARS) || call.toolName;
     const known = this.calls.get(callId);
     const index = known?.tools.findIndex((tool) => tool.callId === callId) ?? -1;
     if (known && index >= 0) {
@@ -185,8 +186,8 @@ export class StoredMessages {
     const finishedAt = result.tookMs !== undefined ? startedAt + Math.max(0, Math.round(result.tookMs))
       : at !== undefined ? now : undefined;
     const output = result.output?.text ? boundToolOutput(result.output) : undefined;
-    const detail = result.detail?.trim().slice(0, MAX_LABEL_CHARS);
-    const error = result.error?.trim().slice(0, MAX_LABEL_CHARS);
+    const detail = firstChars(result.detail?.trim() ?? '', MAX_LABEL_CHARS);
+    const error = firstChars(result.error?.trim() ?? '', MAX_LABEL_CHARS);
     reply.tools[index] = {
       callId: id,
       toolName,

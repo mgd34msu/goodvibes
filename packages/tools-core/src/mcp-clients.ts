@@ -3,7 +3,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { fileSizeText, unrefTimer } from '@goodvibes/contracts';
+import { fileSizeText, lastChars, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { endWholeProgram, markedLaunch, type NotEnded } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
@@ -1099,11 +1099,7 @@ export class McpStdioPluginClient extends McpClientBase {
       const { id, env } = markedLaunch(buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }));
       proc = startIn(cwd, () => Bun.spawn([...wrapped.cmd], {
         cwd,
-        env: {
-          ...env,
-          // Bun can be what puts it in the sandbox. The server itself doesn't get this.
-          ...(wrapped.sandboxBackend === 'landlock' ? { BUN_BE_BUN: '1' } : {}),
-        },
+        env,
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
@@ -1171,7 +1167,7 @@ export class McpStdioPluginClient extends McpClientBase {
     const how = proc.signalCode
       ? `it was ended by ${proc.signalCode}`
       : exitCode === undefined ? 'it closed its output' : `it ended with exit code ${exitCode}`;
-    const said = withoutOwnKeys(this.lastErrorOutput, this.config).slice(-MAX_SAID_AT_END).trim().split('\n').slice(-3).join(' ').trim();
+    const said = lastChars(withoutOwnKeys(this.lastErrorOutput, this.config), MAX_SAID_AT_END).trim().split('\n').slice(-3).join(' ').trim();
     return said ? `${how}: ${said}` : how;
   }
 

@@ -1,3 +1,5 @@
+import { firstChars } from './text-piece.ts';
+
 /** A command, a request or a question of a hook, for as long as it takes. */
 export interface HookRun {
   readonly name: string;
@@ -33,7 +35,7 @@ const MAX_HOOK_CONTEXT_CHARS = 64 * 1024;
 /** What a hook tells the model, or its beginning with how much more there was. */
 export function hookContext(text: string): string {
   const left = text.length - MAX_HOOK_CONTEXT_CHARS;
-  return left > 0 ? `${text.slice(0, MAX_HOOK_CONTEXT_CHARS)}\n[The hook wrote ${left} characters more. They are left out here.]` : text;
+  return left > 0 ? `${firstChars(text, MAX_HOOK_CONTEXT_CHARS)}\n[The hook wrote ${left} characters more. They are left out here.]` : text;
 }
 
 /** An error of a hook that was stopped by hand. */

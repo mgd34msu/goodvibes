@@ -9,6 +9,7 @@ import {
   type ProgramRpcCall,
   type SendRequest,
 } from '@goodvibes/client-runtime';
+import { firstChars } from '@goodvibes/contracts';
 import { getAppBasePath } from './desktop-bridge.ts';
 import { errMsg } from './rpc-helpers.ts';
 import { safeGetSessionStorage } from './safe-browser.ts';
@@ -514,7 +515,7 @@ export async function submitConnectionStepUpAssertion(
     if (!res.ok || parsed?.['ok'] === false) {
       const msg = (typeof parsed?.['message'] === 'string' && parsed['message'].trim())
         || (typeof parsed?.['error'] === 'string' && parsed['error'].trim())
-        || (rawText.trim() ? rawText.trim().slice(0, 200) : `Step-up verification failed (${res.status})`);
+        || (rawText.trim() ? firstChars(rawText.trim(), 200) : `Step-up verification failed (${res.status})`);
       const err = new Error(msg) as Error & Record<string, unknown>;
       err['status'] = res.status;
       if (parsed) {
@@ -732,7 +733,7 @@ async function postRpcOverHttpOrRelay<TResult = unknown>(
     const msg = (typeof nestedErr?.['message'] === 'string' && nestedErr['message'].trim())
       || flatErrText
       || (typeof parsed?.['message'] === 'string' && parsed['message'].trim())
-      || (rawText.trim() ? rawText.trim().slice(0, 200) : `RPC failed (${res.status})`);
+      || (rawText.trim() ? firstChars(rawText.trim(), 200) : `RPC failed (${res.status})`);
     const err = new Error(msg) as Error & Record<string, unknown>;
     err['status'] = res.status;
     if (parsed) {

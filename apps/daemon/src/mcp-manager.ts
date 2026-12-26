@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { isAtServerOf, unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, isAtServerOf, unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
   mcpPromptAnswer,
@@ -786,7 +786,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
             callId: `elicit_${req.serverName}_${String(req.requestId)}_${Date.now().toString(36)}`,
             toolName: mcpElicitationGateToolName(req.serverName),
             riskClass: 'admin',
-            summary: `MCP elicitation from ${req.serverName}: ${req.message.slice(0, 200)}`,
+            summary: `MCP elicitation from ${req.serverName}: ${firstChars(req.message, 200)}`,
             workspaceRoot: activeCall.workspaceRoot,
             ...(gateParty ? { turnInputParty: gateParty } : {}),
             goodvibesHomes: [dataDir],

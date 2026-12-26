@@ -19,6 +19,7 @@ import {
   costText,
   endedForSignIn,
   MAX_SESSION_NOTE_CHARS,
+  firstChars,
   partsOf,
   partTexts,
   permissionModeToAutonomyLevel,
@@ -817,10 +818,12 @@ export function sanitizeTranscriptAnsi(raw: string): string {
   return sanitizeStyledAnsi(raw);
 }
 
-export function formatCopyReceipt(outcome: CopyOutcome, label: string): string {
-  if (outcome === 'copied') return `Copied ${label} to clipboard`;
-  if (outcome === 'sent') return `Sent ${label} to terminal clipboard (OSC 52)`;
-  return `Clipboard copy failed for ${label} — no clipboard tool or TTY available`;
+/** What became of copying `what`: its name, or how many characters it has. */
+export function formatCopyReceipt(outcome: CopyOutcome, what: string | number): string {
+  const named = typeof what === 'number' ? `${what.toLocaleString()} character${what === 1 ? '' : 's'}` : what;
+  if (outcome === 'copied') return `Copied ${named}`;
+  if (outcome === 'sent') return `Gave ${named} to your terminal to copy`;
+  return `Could not copy ${named}: this computer has no program for the clipboard`;
 }
 
 export function extractTranscriptActionBlocks(
@@ -837,7 +840,7 @@ export function extractTranscriptActionBlocks(
   for (const blk of replies) {
     if (!blk.source.trim()) continue;
     seq += 1;
-    const firstLine = blk.source.trim().split('\n', 1)[0]?.replace(/\s+/g, ' ').slice(0, 60) || `Reply #${seq}`;
+    const firstLine = firstChars((blk.source.trim().split('\n', 1)[0] ?? '').replace(/\s+/g, ' '), 60) || `Reply #${seq}`;
     out.push({ id: `prose:${seq}`, kind: 'prose', label: `Assistant reply #${seq}: ${firstLine}`, ext: 'md', content: blk.source });
     const fenceRe = /```([A-Za-z0-9_+-]*)\n([\s\S]*?)```/g;
     let m: RegExpExecArray | null;
@@ -847,7 +850,7 @@ export function extractTranscriptActionBlocks(
       const lang = (m[1] || 'txt').toLowerCase();
       const body = m[2] ?? '';
       if (!body.trim()) continue;
-      const preview = body.trim().split('\n', 1)[0]?.slice(0, 48) || lang;
+      const preview = firstChars(body.trim().split('\n', 1)[0] ?? '', 48) || lang;
       out.push({
         id: `code:${seq}:${codeSeq}`,
         kind: 'code',
@@ -1454,7 +1457,7 @@ function showReply(s: TuiSessionState, m: MessageRecord, isOver: boolean, tree =
   } else {
     const text = [...partTexts(parts, m.content).values()].join('\n\n');
     if (!isOver) {
-      streamReply(s, m.id, text.slice(0, MAX_STREAMED_CHARS));
+      streamReply(s, m.id, firstChars(text, MAX_STREAMED_CHARS));
     } else if (shown?.kind !== 'markdown' || shown.source !== text) {
       if (s.streamedReplyId === m.id) stopStream(s);
       if (text.trim()) putBlock(s, { kind: 'markdown', source: text, renderedCount: 0, replyId: m.id }, isIts);

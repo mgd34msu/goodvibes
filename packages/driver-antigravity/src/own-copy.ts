@@ -16,6 +16,7 @@ import { open, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createGunzip } from 'node:zlib';
+import { firstChars, lastChars } from '@goodvibes/contracts';
 import { whyFetchFailed } from '@goodvibes/contracts/no-answer';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { acpInitializeParams, type AcpSubprocessLike } from '@goodvibes/driver-acp';
@@ -338,7 +339,7 @@ async function requireStart(program: string, version: string, start: Antigravity
       cwd: home,
       env: { ...antigravitySetupEnvironment(process.env, home), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
     });
-    if (proc.stderr) void readLines(proc.stderr, (line) => { stderr = `${stderr}\n${line}`.slice(-16_384); });
+    if (proc.stderr) void readLines(proc.stderr, (line) => { stderr = lastChars(`${stderr}\n${line}`, 16_384); });
     proc.stdin.write(`${JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
@@ -366,7 +367,7 @@ async function requireStart(program: string, version: string, start: Antigravity
   signal.throwIfAborted();
   if (!answer) {
     throw new AntigravityError(machineProblem(stderr)
-      ?? `Antigravity ${version} does not run on this machine.${stderr.trim() ? ` It said: ${stderr.trim().split('\n').at(-1)!.slice(0, 200)}` : ''}`);
+      ?? `Antigravity ${version} does not run on this machine.${stderr.trim() ? ` It said: ${firstChars(stderr.trim().split('\n').at(-1)!, 200)}` : ''}`);
   }
   const missing = lacking(answer, version);
   if (missing) throw new AntigravityError(`GoodVibes cannot use the Antigravity ${version} it downloaded: ${missing}.`);

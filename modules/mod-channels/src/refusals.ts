@@ -1,12 +1,16 @@
 /** Why a channel's service did not take a message, or gave none, in a plain sentence and with the service's own words. */
-import { readBoundedTextStream, wasConnectionLost } from '@goodvibes/sandbox';
+import { firstChars } from '@goodvibes/contracts';
+import { NoAnswerError, readBoundedTextStream, wasNeverSent } from '@goodvibes/sandbox';
 
 type Reason = 'token' | 'address' | 'forbidden' | 'tooMany' | 'tooLong' | 'fault';
 
 export interface Refusal {
   readonly text: string;
+  readonly reason?: Reason | undefined;
   /** How long the service wants to be left alone, when it says so. */
   readonly waitMs?: number | undefined;
+  /** Something in front of the service answered, which had no answer from the service itself. */
+  readonly isEndUnknown?: boolean | undefined;
 }
 
 const BODY_BYTES = 16 * 1024;
@@ -54,6 +58,9 @@ const STATUSES: Readonly<Record<number, Reason>> = {
   429: 'tooMany',
 };
 
+/** Bad gateway and gateway timeout. */
+const GATEWAY_STATUSES: ReadonlySet<number> = new Set([502, 504]);
+
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** Discord says what was wrong only deep inside its answer. */
@@ -83,7 +90,7 @@ function secondsToWait(resp: Response, answer: unknown): number | undefined {
 function sentence(service: string, reason: Reason | undefined, words: string | undefined, status?: number, wait?: number): string {
   const seconds = wait === undefined ? undefined : Math.ceil(wait);
   const next = seconds === undefined ? '' : ` and takes the next one in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}`;
-  const said = words?.replace(/\s+/g, ' ').trim().slice(0, WORDS_CHARS);
+  const said = firstChars(words?.replace(/\s+/g, ' ').trim() ?? '', WORDS_CHARS);
   return `${service} ${reason ? SENTENCES[reason] : 'refused it'}${next}${status === undefined ? '' : ` (HTTP ${status})`}${said ? `: ${said}` : ''}`;
 }
 
@@ -103,29 +110,36 @@ export async function refusalOf(service: string, resp: Response, meaning: Readon
   const words = wordsOf(answer);
   const reason = meaning[resp.status] ?? reasonIn(words) ?? STATUSES[resp.status] ?? (resp.status >= 500 ? 'fault' : undefined);
   const wait = reason === 'tooMany' ? secondsToWait(resp, answer) : undefined;
-  return { text: sentence(service, reason, words, resp.status, wait), ...(wait === undefined ? {} : { waitMs: wait * 1000 }) };
+  return {
+    text: sentence(service, reason, words, resp.status, wait),
+    reason,
+    waitMs: wait === undefined ? undefined : wait * 1000,
+    isEndUnknown: GATEWAY_STATUSES.has(resp.status),
+  };
 }
 
 /** What a service said that answers "OK" and then takes nothing. */
-export const refusalSaid = (service: string, words: string | undefined): string => sentence(service, reasonIn(words), words);
+export function refusalSaid(service: string, words: string | undefined): Refusal {
+  const reason = reasonIn(words);
+  return { text: sentence(service, reason, words), reason };
+}
 
 /** A message is not sent on to another address, which could be anyone's. */
 export const movedText = (service: string, status: number): string =>
   `${service} sends on to another address (HTTP ${status}), so the address of this channel has to be changed`;
 
-const UNREACHABLE: readonly (readonly [RegExp, string])[] = [
-  [/ENOTFOUND|EAI_|getaddrinfo|DNS resolution/i, 'its address was not found'],
-  [/ECONNREFUSED|ConnectionRefused|FailedToOpenSocket|Unable to connect/i, 'nothing answers at its address'],
-  [/EHOSTUNREACH|EHOSTDOWN|ENETUNREACH|ENETDOWN|EADDRNOTAVAIL/i, 'there is no connection to it'],
-  [/CERT_|SELF_SIGNED|UNABLE_TO_|ERR_TLS_|certificate/i, 'its certificate is not valid'],
-];
+export interface NoAnswer {
+  readonly text: string;
+  /** The request was on its way, so the service may have done what it asked for. */
+  readonly isEndUnknown: boolean;
+}
+
+/** What an error says when it means that no answer came; none for any other error. */
+export function noAnswerOf(service: string, err: unknown): NoAnswer | undefined {
+  if (wasNeverSent(err)) return { text: `${service} could not be reached. ${err instanceof Error ? err.message : ''}`, isEndUnknown: false };
+  if (err instanceof NoAnswerError) return { text: err.message, isEndUnknown: true };
+  return err instanceof Error && err.name === 'TimeoutError' ? { text: `${err.message}.`, isEndUnknown: true } : undefined;
+}
 
 /** The error when no answer came, or the message of any other error as it is. */
-export function unreachableText(service: string, err: unknown, isSending = true): string {
-  if (!(err instanceof Error)) return String(err);
-  const maybe = isSending ? ', so the message may have arrived' : '';
-  if (err.name === 'TimeoutError') return `${service} did not answer in time${maybe}`;
-  if (wasConnectionLost(err)) return `${service} ended the connection before it answered${maybe}`;
-  const why = UNREACHABLE.find(([pattern]) => pattern.test(`${'code' in err ? String(err.code) : ''} ${err.message}`))?.[1];
-  return why ? `${service} could not be reached: ${why}` : err.message;
-}
+export const errorText = (service: string, err: unknown): string => noAnswerOf(service, err)?.text ?? (err instanceof Error ? err.message : String(err));

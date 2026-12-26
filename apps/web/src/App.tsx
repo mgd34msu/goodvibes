@@ -9,12 +9,13 @@ import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import type { PluginPromptItem } from './components/Overlays.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
+import { aboutToChange, tellOfClicks } from './lib/click-place.ts';
 import {
   ClientStoreContext, useClientStore, useConnectionState, useDriverState, useFleet,
   useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
 } from './lib/client-store.ts';
 import {
-  consumePairingFragment, defaultSameOriginWsUrl, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
+  consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
 import { useBegunCommits } from './lib/folder-commits.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
@@ -141,7 +142,7 @@ export async function redeemShareToken(
   },
 ): Promise<ShareRedeemOutcome> {
   const fetcher = opts?.fetchImpl ?? fetch;
-  const base = opts?.apiBaseUrl ? opts.apiBaseUrl.replace(/\/+$/, '') : '';
+  const base = opts?.apiBaseUrl ? opts.apiBaseUrl.replace(/\/+$/, '') : getAppBasePath();
   const url = `${base}/api/share/redeem`;
   let resp: Response;
   try {
@@ -401,13 +402,16 @@ export function App() {
 
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    aboutToChange();
     setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
     const timer = setTimeout(() => {
+      aboutToChange();
       toastTimersRef.current.delete(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3500);
     toastTimersRef.current.set(id, timer);
   }, []);
+  useEffect(() => tellOfClicks(notify), [notify]);
 
   const {
     callWithStepUp,

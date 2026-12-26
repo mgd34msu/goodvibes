@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
+  firstChars,
   permissionModeToAutonomyLevel,
   type AutonomyLevel,
   type DriverId,
@@ -89,7 +90,7 @@ export function opensFullScreen({ options, parsed }: { readonly options: CliRunO
     && !options.stdout;
 }
 
-const setsYolo = (override:{ readonly key: string; readonly value: unknown }): boolean =>
+const setsYolo = (override: { readonly key: string; readonly value: unknown }): boolean =>
   ['autonomy.level', 'permissions.mode'].includes(override.key.toLowerCase()) && override.value === 'yolo';
 
 /**
@@ -246,7 +247,7 @@ export async function prepareSessionAndMaybeRunHeadless(input: {
 
   // Resolve or create session (explicit error on --continue when no prior session exists)
   const effectiveDriverForCreate: DriverId | undefined = parsed.sshTarget ? 'native' : parsed.driver;
-  const title = (resolvedRunPrompt || parsed.prompt)?.slice(0, 48) || 'Terminal session';
+  const title = firstChars(resolvedRunPrompt || parsed.prompt || '', 48) || 'Terminal session';
   let session: SessionRecord;
   const existingSessions = snapshot.sessions;
   if (parsed.resumeSessionId) {

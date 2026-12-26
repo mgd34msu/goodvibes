@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { AttachmentRecord } from './core-records.ts';
+import { cutAt } from './text-piece.ts';
 
 /**
  * What a tool call gave back, whole up to a size limit. Messages and events only carry
@@ -33,9 +34,7 @@ export const MAX_TOOL_OUTPUT_KEPT_CHARS = 256 * 1024;
 /** Where to cut a text at or before `at`: at the end of a line when one is near, and never inside of a letter. */
 function cutBefore(text: string, at: number, near: number): number {
   const nl = text.lastIndexOf('\n', at);
-  if (nl > at - near) return nl;
-  const isInsideLetter = /[\uDC00-\uDFFF]/.test(text.charAt(at)) && /[\uD800-\uDBFF]/.test(text.charAt(at - 1));
-  return isInsideLetter ? at - 1 : at;
+  return nl > at - near ? nl : cutAt(text, at);
 }
 
 /** A text of at most about `maxChars`. A command's end says how it went, so a longer one loses its middle, and says so. */

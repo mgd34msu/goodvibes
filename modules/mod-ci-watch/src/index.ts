@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   defineModule,
+  firstChars,
   isBranchName,
+  lastChars,
   projectAskedOrFrom,
   StartedFromSchema,
   unrefTimer,
@@ -15,11 +17,14 @@ import { importedHome, onceAfterImport, runSchemaMigrations } from '@goodvibes/k
 import { asItCounts, type FailedJobMeans, type RunOfCheck } from '@goodvibes/sandbox';
 import { MOD_CI_WATCH_MIGRATIONS } from './migrations.ts';
 import { GitHubForgeService, type GitHubCheckRun } from '@goodvibes/forge-github';
+import type { VcsContainmentOptions } from '@goodvibes/vcs-git';
 import {
-  detectCiPushInCommand,
+  fillInPush,
+  readCommand,
   readRemoteUrls,
   remoteLeadsTo,
   resolveGitPushTarget,
+  type DetectedCiPush,
   type ResolvedGitPushTarget,
 } from './auto-watch.ts';
 import {
@@ -34,6 +39,7 @@ import {
   type CiUntrustedContentScreener,
 } from './abi-routes.ts';
 import { KnownCiFailures, runAddress, type CiBranch, type CiFailure } from './known-failures.ts';
+import { PushWatch } from './pushes.ts';
 import { buildCiRepairPrompt, stripUntrustedLogControls, type CiRepairBrief } from './repair-prompt.ts';
 import { failedJobsOf, noteFailures, parseFailedRuns, type FailedRun } from './told-failures.ts';
 
@@ -231,6 +237,20 @@ export interface AddCiWatchOptions {
   readonly maxRepairs?: number | undefined;
 }
 
+export interface AutoMintOptions extends AddCiWatchOptions, VcsContainmentOptions {
+  readonly resolveTarget?: ((cwd: string, detected: DetectedCiPush) => Promise<ResolvedGitPushTarget | null>) | undefined;
+  /** The project of the folder that was pushed, when no project is named. */
+  readonly projectOf?: ((pushedFolder: string) => string | undefined) | undefined;
+  /** The branch another machine watches, which gave the repair of it to this one. */
+  readonly watchedElsewhere?: CiBranch | undefined;
+}
+
+export interface AutoMintResult {
+  readonly minted: boolean;
+  readonly target?: CiWatchTarget | undefined;
+  readonly reason?: string | undefined;
+}
+
 export interface BeginContinuationInput {
   readonly watchId: string;
   readonly failingChecks: readonly string[];
@@ -318,11 +338,11 @@ function extractFailingJobLogExcerpt(checks: readonly CiCheckRun[]): string | un
     const rawTrimmed = c.jobLogExcerpt.trim();
     if (!rawTrimmed) continue;
     const boundedRaw = rawTrimmed.length > MAX_CHECK_LOG_INPUT_CHARS
-      ? rawTrimmed.slice(0, MAX_CHECK_LOG_INPUT_CHARS)
+      ? firstChars(rawTrimmed, MAX_CHECK_LOG_INPUT_CHARS)
       : rawTrimmed;
     const trimmed = stripUntrustedLogControls(boundedRaw).trim();
     if (!trimmed) continue;
-    const safeName = stripUntrustedLogControls(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2)).slice(0, MAX_CHECK_NAME_CHARS);
+    const safeName = firstChars(stripUntrustedLogControls(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2)), MAX_CHECK_NAME_CHARS);
     const entry = `[${safeName}]\n${trimmed}`;
     parts.push(entry);
     totalPreBounded += entry.length;
@@ -334,7 +354,7 @@ function extractFailingJobLogExcerpt(checks: readonly CiCheckRun[]): string | un
   const head = Math.floor(MAX_JOB_LOG_EXCERPT_CHARS * 0.4);
   const tail = MAX_JOB_LOG_EXCERPT_CHARS - head;
   const omitted = combined.length - MAX_JOB_LOG_EXCERPT_CHARS;
-  return `${combined.slice(0, head)}\n... [${omitted} chars omitted] ...\n${combined.slice(-tail)}`;
+  return `${firstChars(combined, head)}\n... [${omitted} chars omitted] ...\n${lastChars(combined, tail)}`;
 }
 
 function safeParseStringArray(raw: string | null | undefined): string[] {
@@ -432,11 +452,11 @@ export function formatFailingCheckSummary(checks: readonly CiCheckRun[]): string
   if (failing.length === 0) return '';
   return failing
     .map((c) => {
-      const safeName = stripUntrustedLogControls(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2)).slice(0, MAX_CHECK_NAME_CHARS);
+      const safeName = firstChars(stripUntrustedLogControls(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2)), MAX_CHECK_NAME_CHARS);
       const safeUrl = c.detailsUrl ? stripUntrustedLogControls(c.detailsUrl.slice(0, MAX_CHECK_URL_CHARS * 2)).slice(0, MAX_CHECK_URL_CHARS) : '';
       const urlPart = safeUrl ? ` (${safeUrl})` : '';
       const excerptPart = c.jobLogExcerpt?.trim()
-        ? `\n${stripUntrustedLogControls(c.jobLogExcerpt.trim().slice(0, MAX_CHECK_LOG_INPUT_CHARS)).slice(0, 1_000)}`
+        ? `\n${firstChars(stripUntrustedLogControls(c.jobLogExcerpt.trim().slice(0, MAX_CHECK_LOG_INPUT_CHARS)), 1_000)}`
         : '';
       return `${safeName}: ${c.conclusion ?? c.status}${urlPart}${excerptPart}`;
     })
@@ -457,13 +477,13 @@ function sanitizeCheckRuns(rawChecks: readonly CiCheckRun[]): CiCheckRun[] {
       ? c.jobLogExcerpt.slice(0, MAX_CHECK_LOG_INPUT_CHARS * 2)
       : c.jobLogExcerpt;
     return {
-      name: stripUntrustedLogControls(boundedName).slice(0, MAX_CHECK_NAME_CHARS),
+      name: firstChars(stripUntrustedLogControls(boundedName), MAX_CHECK_NAME_CHARS),
       status: stripUntrustedLogControls(c.status.slice(0, MAX_CHECK_STATUS_CHARS * 2)).slice(0, MAX_CHECK_STATUS_CHARS),
       conclusion: c.conclusion !== null
         ? stripUntrustedLogControls(c.conclusion.slice(0, MAX_CHECK_STATUS_CHARS * 2)).slice(0, MAX_CHECK_STATUS_CHARS)
         : null,
       ...(boundedUrl !== undefined ? { detailsUrl: stripUntrustedLogControls(boundedUrl).slice(0, MAX_CHECK_URL_CHARS) } : {}),
-      ...(boundedLog !== undefined ? { jobLogExcerpt: stripUntrustedLogControls(boundedLog).slice(0, MAX_CHECK_LOG_INPUT_CHARS) } : {}),
+      ...(boundedLog !== undefined ? { jobLogExcerpt: firstChars(stripUntrustedLogControls(boundedLog), MAX_CHECK_LOG_INPUT_CHARS) } : {}),
       ...(c.mergeRequest !== undefined ? { mergeRequest: c.mergeRequest } : {}),
       ...(c.startedBy !== undefined ? { startedBy: c.startedBy } : {}),
       ...(c.run ? { run: c.run } : {}),
@@ -549,6 +569,8 @@ export class CiWatchService {
   }
 
   readonly knownFailures: KnownCiFailures;
+  /** Told of the commands that run, it watches what they push. */
+  readonly pushes = new PushWatch<AutoMintOptions>((push, folder, options) => this.autoMint(push, folder, options));
   /** Takes the failures that have waited for the end of a repair. */
   onHeldFailure: ((target: CiWatchTarget, checks: readonly CiCheckRun[]) => void) | undefined;
   /** The repairs that count here as attempts and were made by other machines, by watch, since the start. */
@@ -860,27 +882,20 @@ export class CiWatchService {
     return target;
   }
 
-  /**
-   * Auto-mint a CI watch when a shell command performs `git push` or `gh pr create`.
-   * Reuses an existing non-retired watch for the same owner/repo/ref to prevent duplicates.
-   */
-  async autoMintFromCommand(
-    command: string,
-    cwd: string,
-    opts?: AddCiWatchOptions & {
-      readonly resolveTarget?: ((cwd: string, detected: NonNullable<ReturnType<typeof detectCiPushInCommand>>) => Promise<ResolvedGitPushTarget | null>) | undefined;
-      /** The project of the folder that was pushed, when no project is named. */
-      readonly projectOf?: ((pushedFolder: string) => string | undefined) | undefined;
-      /** The branch another machine watches, which gave the repair of it to this one. */
-      readonly watchedElsewhere?: CiBranch | undefined;
-    },
-  ): Promise<{ readonly minted: boolean; readonly target?: CiWatchTarget | undefined; readonly reason?: string | undefined }> {
+  /** Watches what the words of a command push, or the branch of the pull request that they make. The answer is about one of them. */
+  async autoMintFromCommand(command: string, cwd: string, opts?: AutoMintOptions): Promise<AutoMintResult> {
+    const results: AutoMintResult[] = [];
+    for (const push of readCommand(command, cwd).pushes) {
+      const meant = opts?.resolveTarget ? push : await fillInPush(cwd, push, opts);
+      if (meant) results.push(await this.autoMint(meant, cwd, opts));
+    }
+    return results.find(({ minted }) => minted) ?? results[0] ?? { minted: false, reason: 'Command is not a push or PR creation' };
+  }
+
+  /** Watches the branch that was pushed from this folder. One that is watched already waits for its checks again. */
+  async autoMint(detected: DetectedCiPush, cwd: string, opts?: AutoMintOptions): Promise<AutoMintResult> {
     if (this.disposed) {
       return { minted: false, reason: 'CiWatchService is disposed' };
-    }
-    const detected = detectCiPushInCommand(command);
-    if (!detected) {
-      return { minted: false, reason: 'Command is not a push or PR creation' };
     }
     const targetForge: CiForgeKind = parseForgeKind(opts?.forge);
     if (!opts?.resolveTarget && targetForge !== 'github') {
@@ -892,7 +907,7 @@ export class CiWatchService {
     const gen = this.stateGeneration;
     const resolved = opts?.resolveTarget
       ? await opts.resolveTarget(cwd, detected)
-      : await resolveGitPushTarget(cwd, detected);
+      : await resolveGitPushTarget(cwd, detected, opts);
     if (this.disposed || gen !== this.stateGeneration) {
       return { minted: false, reason: 'CiWatchService disposed or cleared during push resolution' };
     }
@@ -1135,7 +1150,7 @@ export class CiWatchService {
 
     const failingChecks = input.failingChecks
       .slice(0, MAX_FAILING_CHECKS_PER_TARGET)
-      .map((name) => stripUntrustedLogControls(name).slice(0, MAX_CHECK_NAME_CHARS));
+      .map((name) => firstChars(stripUntrustedLogControls(name), MAX_CHECK_NAME_CHARS));
     const cont: CiContinuationRecord = {
       id: `cicont_${randomUUID().slice(0, 10)}`,
       watchId: target.id,

@@ -60,7 +60,7 @@ export function storeHostKey(secrets: EncryptedSecretsStore, host: HostOfKey, ke
   return `${VAULT}host.${host.id}.token`;
 }
 
-export async function deleteHostKey(dataDir: string, host: HostOfKey): Promise<void> {
-  const name = vaultName(host);
-  if (name !== undefined) (await openVault(dataDir)).delete(name);
+/** Deletes what was stored for a host. A name that somebody gave a key of their own isn't touched. */
+export async function deleteHostKey(dataDir: string, { tokenRef }: HostOfKey): Promise<void> {
+  if (tokenRef?.startsWith(`${VAULT}${KEY_OF_HOSTS}`)) (await openVault(dataDir)).delete(tokenRef.slice(VAULT.length));
 }

@@ -1,7 +1,7 @@
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { memoryUsageBattery } from './batteries.ts';
 import type { MemoryConsolidationReceipt, MemoryRecord, MemoryStore } from './index.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * Formats a concise one-line consolidation receipt suitable for session attach banners.
@@ -121,12 +121,12 @@ export class MemoryUsageTracker {
           candidateKeyToMemoryId.set(candidateKey, r.id);
           return {
             id: candidateKey,
-            content: `${r.title}: ${r.content.slice(0, 400)}`,
+            content: `${r.title}: ${firstChars(r.content, 400)}`,
           };
         });
         const ranked = await memoryUsageBattery.rerank(
           port,
-          responseTrimmed.slice(0, 3000),
+          firstChars(responseTrimmed, 3000),
           candidates,
           { site: 'mod-memory.usage-tracker', signal: controller.signal },
         );

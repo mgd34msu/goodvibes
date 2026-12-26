@@ -1,4 +1,5 @@
 import { createInterface, emitKeypressEvents } from 'node:readline';
+import { firstChars } from '@goodvibes/contracts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { getTerminalWidth } from './renderer.ts';
 import { ansiBold, ansiWrap, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
@@ -43,7 +44,7 @@ const smallLabelOf = (item: PickerItem): string => {
 };
 
 /** What of a label can be on a row. */
-export const shownLabel = (item: PickerItem): string => sanitizeDisplayText(item.label.slice(0, 1_000));
+export const shownLabel = (item: PickerItem): string => sanitizeDisplayText(firstChars(item.label, 1_000));
 
 export function filterPickerItems(items: readonly PickerItem[], query: string): PickerItem[] {
   const q = query.trim();

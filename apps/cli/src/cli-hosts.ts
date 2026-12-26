@@ -20,7 +20,7 @@ import {
   whyNoConnection,
   type HostAccess,
 } from '@goodvibes/client-runtime/hosts';
-import type { EventEnvelope, ShellSnapshot } from '@goodvibes/contracts';
+import { firstChars, type EventEnvelope, type ShellSnapshot } from '@goodvibes/contracts';
 import { createHostClient, readHostAccess, type OpenHost } from './host-connection.ts';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
@@ -252,7 +252,7 @@ export function validateSavedHostProfile(raw: {
   const routeTier: RouteKind = mappedTier && VALID_ROUTE_KINDS.has(mappedTier)
     ? (mappedTier as RouteKind)
     : inferRouteKindFromUrl(normalized.wsUrl);
-  const label = sanitizeDisplayText(raw.label ?? '').trim().slice(0, 80) || id;
+  const label = firstChars(sanitizeDisplayText(raw.label ?? '').trim(), 80) || id;
   return {
     id,
     label,

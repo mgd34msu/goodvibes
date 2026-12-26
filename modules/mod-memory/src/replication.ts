@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 import { redactExportText, type ExportRedactionContext } from '@goodvibes/redaction';
 
 /**
@@ -505,15 +506,15 @@ export function ingestReplicatedMemory(
     throw new Error(`Invalid lamportRev ${String(entry.lamportRev)} for replicated memory "${id}"`);
   }
 
-  const safeTitle = entry.title.trim().slice(0, 512);
-  const safeContent = entry.content.trim().slice(0, 32_768);
+  const safeTitle = firstChars(entry.title.trim(), 512);
+  const safeContent = firstChars(entry.content.trim(), 32_768);
   if (!safeTitle || !safeContent) {
     throw new Error(`Replicated memory "${id}" title and content cannot be empty`);
   }
 
   const tags = [...new Set(
     entry.tags
-      .map((t) => t.trim().slice(0, 64).toLowerCase())
+      .map((t) => firstChars(t.trim(), 64).toLowerCase())
       .filter(Boolean),
   )].slice(0, 32);
   const cls = VALID_MEMORY_CLASSES.has(entry.cls) ? entry.cls : 'fact';
@@ -601,7 +602,7 @@ export function ingestReplicatedMemory(
       cls,
       confidence,
       reviewState,
-      entry.staleReason?.trim().slice(0, 512) ?? null,
+      entry.staleReason === undefined ? null : firstChars(entry.staleReason.trim(), 512),
       JSON.stringify(provenance),
       writtenBy,
       entry.validFrom !== undefined && Number.isFinite(entry.validFrom) ? Math.floor(entry.validFrom) : null,

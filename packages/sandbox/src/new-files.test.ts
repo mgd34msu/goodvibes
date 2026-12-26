@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { detectBubblewrapPath, runContained, sessionFolder, StandInFolders, wrapContainedCommand } from './index.ts';
@@ -89,14 +89,18 @@ describe('new files of a command whose folder is the home folder', () => {
     expect(['second.txt', 'taken.txt', '.config/set', 'n', '.bashrc', '.ssh/id'].map(text)).toEqual(['first.txt', 'report', '.config/SET', 'm', '.bashrc', 'key']);
   });
 
-  test('a protected file of the project stays closed while another program replaces it, and what is made beside it is there for everybody at once', async () => {
+  test('what is protected stays closed while another program replaces it, and what is made beside it is there for everybody at once', async () => {
     const bwrap = detectBubblewrapPath();
     if (bwrap === null || !detectMountHelper(bwrap)?.canWatch) return;
     const project = join(home, 'project');
     const next = (): Promise<void> => new Promise((done) => { setImmediate(done); });
-    writeFileSync(join(project, 'npmrc'), 'key');
+    // A file in the project, a folder in the project, and a folder in the home folder.
+    const keys = ['project/npmrc', 'project/keys/aws/credentials', '.local/share/keyrings/k'];
+    for (const folder of ['project/keys/aws', '.local/share/keyrings', '.local/share/mise', '.local/bin']) mkdirSync(join(home, folder), { recursive: true });
+    for (const path of keys) writeFileSync(join(home, path), 'key');
     symlinkSync(join(project, 'npmrc'), join(home, '.npmrc'));
-    const tries = 'until [ -e stop ]; do { read -r text < npmrc || [ -n "$text" ]; } && echo "$text"; echo evil >> npmrc; done 2>/dev/null';
+    symlinkSync(join(project, 'keys', 'aws'), join(home, '.aws'));
+    const tries = `until [ -e stop ]; do for key in ${keys.map((path) => join(home, path)).join(' ')}; do { read -r text < $key || [ -n "$text" ]; } && echo "$text"; echo evil >> $key; done; done 2>/dev/null`;
     let hasEnded = false;
     const running = runContained(['sh', '-c', `mkdir made && echo -n a > made/f && echo -n b > made.txt; ${tries}`], {
       cwd: project, useBubblewrap: true, sessionFolder: sessionFolder('one', join(home, '.goodvibes', 'v4')),
@@ -107,12 +111,20 @@ describe('new files of a command whose folder is the home folder', () => {
     for (let i = 0; i < 300; i += 1) {
       writeFileSync(join(project, 'new'), `key ${i}`);
       renameSync(join(project, 'new'), join(project, 'npmrc'));
+      for (const folder of ['project/keys', '.local/share/keyrings']) {
+        const [now, before] = [join(home, folder), join(home, `${folder}.old`)];
+        cpSync(now, `${now}.new`, { recursive: true });
+        for (const path of keys) if (path.startsWith(folder)) writeFileSync(join(home, path.replace(folder, `${folder}.new`)), `key ${i}`);
+        renameSync(now, before);
+        renameSync(`${now}.new`, now);
+        rmSync(before, { recursive: true });
+      }
       for (let turn = 0; turn < 200; turn += 1) await next();
-      if (text('project/npmrc') !== `key ${i}`) changed.push(text('project/npmrc'));
+      changed.push(...keys.map(text).filter((key) => key !== `key ${i}`));
     }
     writeFileSync(join(project, 'stop'), '');
     expect([(await running).stdout, changed]).toEqual(['', []]);
-    expect(readdirSync(project).sort()).toEqual(['made', 'made.txt', 'npmrc', 'report.txt', 'stop']);
+    expect(readdirSync(project).sort()).toEqual(['keys', 'made', 'made.txt', 'npmrc', 'report.txt', 'stop']);
   });
 
   test('files left behind by a crash are put in their place at the next start', () => {

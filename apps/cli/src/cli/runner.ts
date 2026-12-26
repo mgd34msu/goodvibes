@@ -324,6 +324,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         client: activeClient,
         out,
         errOut,
+        streams: options.stdout || options.stderr ? undefined : [process.stdout, process.stderr],
       });
       if (extCode !== null) return extCode;
 

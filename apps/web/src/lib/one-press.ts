@@ -3,6 +3,7 @@
  * just come to stand under it, such as the next question after one was answered.
  */
 import { APPROVAL_HOTKEY_GRACE_MS } from './approval-hotkey-guard.ts';
+import { controlOf, isForAnother, watchPlaces } from './click-place.ts';
 
 let movedAt = -Infinity;
 let pressedIn: EventTarget | null = null;
@@ -43,17 +44,18 @@ let clicked: Element | null = null;
 function onClick(event: MouseEvent): void {
   // A key on a button, or a label for its checkbox, makes a click as well: those have no number.
   if (event.detail === 0) return;
-  const control = event.target instanceof Element ? event.target.closest('button, a[href], input, select, summary, label, [role="button"]') : null;
-  if (event.detail === 1) {
-    clicked = control;
-  } else if (control && control !== clicked) {
+  const control = controlOf(event.target);
+  if (control && (isForAnother(event) || (event.detail > 1 && control !== clicked))) {
     event.preventDefault();
     event.stopImmediatePropagation();
+  } else if (event.detail === 1) {
+    clicked = control;
   }
 }
 
 /** To be called before anything else listens for keys and clicks. */
 export function onePress(): void {
+  watchPlaces();
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('click', onClick, true);
   // The space bar presses a button when it is let go.

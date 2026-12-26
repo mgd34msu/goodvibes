@@ -1,5 +1,6 @@
 import { open, realpath, stat } from 'node:fs/promises';
 import { basename } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import { runCommand, type CommandRunner } from './run-command.ts';
 
 /** For how long an answer holds that the file itself does not vouch for. */
@@ -87,7 +88,7 @@ export class ProgramChecks {
       ]);
       for (const result of [version, taken]) {
         if (!result || result.stopped || result.exitCode === 0) continue;
-        const said = (result.stderr.trim() || result.stdout.trim()).split('\n').at(-1)?.trim().slice(0, 200);
+        const said = firstChars((result.stderr.trim() || result.stdout.trim()).split('\n').at(-1)?.trim() ?? '', 200);
         return { failure: said || `It ended with exit code ${result.exitCode}.` };
       }
       return { version: version.stopped ? undefined : versionIn(version.stdout) ?? versionIn(version.stderr) };

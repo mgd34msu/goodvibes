@@ -32,7 +32,7 @@ import {
   type OrderAnswerTiming,
   type OrderListReading,
 } from './order-answer.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import type { PurchaseWindowRecord } from './checkout-flow.ts';
 
 type SentPurchase = Pick<PurchaseWindowRecord, 'merchantDomain' | 'summary' | 'totalMinor' | 'currency' | 'createdAt'>;
@@ -640,7 +640,7 @@ export class BrowserCheckoutDriver {
         evaluatedBy: 'deterministic',
         url,
         title,
-        reason: `The shop asked "${answer.refusedQuestion.slice(0, 300)}". That is not part of the approved purchase, so it was answered with Cancel.`,
+        reason: `The shop asked "${firstChars(answer.refusedQuestion, 300)}". That is not part of the approved purchase, so it was answered with Cancel.`,
       };
     }
     return this.judgeAnswer({ ...answer, title, url });
@@ -670,7 +670,7 @@ export class BrowserCheckoutDriver {
         {
           order: `${summary}, ${formatMinorUnits(totalMinor, currency)}, sent ${new Date(createdAt).toISOString().slice(0, 10)}`,
           title: page.title,
-          text: page.text.slice(0, 6_000),
+          text: firstChars(page.text, 6_000),
         },
         { site: 'mod-payments.orderList', signal },
       );
@@ -714,7 +714,7 @@ export class BrowserCheckoutDriver {
   private async judgeAnswer({ url, title, text, reading }: OrderAnswer): Promise<SubmitOrderResult> {
     // A page that shows nothing new has no answer to read; what it said before is about the time before the order.
     const choice = !text ? undefined : await this.decide(async (port, signal) => {
-      const run = await confirmationBattery.run(port, { title, text: text.slice(0, 2_000) }, { site: 'mod-payments.confirmation', signal });
+      const run = await confirmationBattery.run(port, { title, text: firstChars(text, 2_000) }, { site: 'mod-payments.confirmation', signal });
       if (run.readings.outcome.outcome !== 'act') return undefined;
       run.recordAction(`order:${run.readings.outcome.choice}`);
       return run.readings.outcome.choice;

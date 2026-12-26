@@ -20,12 +20,12 @@ import { createBackupRouteHandlers } from './http/backup-routes.ts';
 import {
   canUseLocalSessionBootstrap,
   injectLocalBootstrapMeta,
-  isLoopbackPeerSameUid,
   isOwnPageFetch,
   LOCAL_BOOTSTRAP_HEADER,
   LOCAL_BOOTSTRAP_META_NAME,
   type HttpRequestContext,
 } from './http/loopback-uid.ts';
+import { heldForSlowClient } from './http/held-answer.ts';
 import { createPreviewRouteHandlers, PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
 import { createRpcSseWsHandlers } from './http/rpc-sse-ws.ts';
 import {
@@ -40,7 +40,6 @@ import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
 const IDLE_SECONDS = 10;
 
 export {
-  isLoopbackPeerSameUid,
   LOCAL_BOOTSTRAP_HEADER,
   LOCAL_BOOTSTRAP_META_NAME,
   MAX_RPC_BODY_BYTES,
@@ -241,7 +240,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         ? secFetchDest === null || secFetchDest === 'document' || secFetchDest === 'empty'
         : secFetchMode === null && (secFetchDest === null || secFetchDest === 'document');
       // An open page asks again after a restart, to sign in without being loaded anew.
-      if (!hostIsLoopback || !(isDocNav || isOwnPageFetch(req.headers)) || !canUseLocalSessionBootstrap(host, sink, req, httpCtx, isRelayedContext)) {
+      if (!hostIsLoopback || !(isDocNav || isOwnPageFetch(req.headers)) || !canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayedContext)) {
         return null;
       }
       const html = injectLocalBootstrapMeta(readFileSync(filePath, 'utf8'), state.localSessionBootstrapToken);
@@ -687,12 +686,13 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
             ...(opts.headers ? { headers: opts.headers } : {}),
           }),
         });
+        if (!response) return response;
         // The limit stays with the connection, which may be kept for further requests. A backup goes as fast as the other
         // side can write it to its disk, a page of a dev server as fast as that one makes it.
-        const mayBeSilent = response?.headers.get('content-type')?.startsWith('text/event-stream') || response?.headers.has(BACKUP_BYTES_HEADER)
-          || req.url.includes(PREVIEW_HTTP_PATH);
-        if (response) srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
-        return response;
+        const isOfAnySize = response.headers.has(BACKUP_BYTES_HEADER) || req.url.includes(PREVIEW_HTTP_PATH);
+        const mayBeSilent = isOfAnySize || response.headers.get('content-type')?.startsWith('text/event-stream');
+        srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
+        return isOfAnySize ? heldForSlowClient(response, reqIp) : response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),
     });

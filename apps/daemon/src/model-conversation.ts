@@ -128,6 +128,15 @@ export function storedConversation(sink: EventSink, dataDir: string, sessionId: 
   });
 }
 
+/** A summary holds the message of this edit, or keeps it as the edit made it. So only undoing the summary changes what the model has of it. */
+export function isEditInSummary(sink: EventSink, dataDir: string, sessionId: string, { targetMessageId, operation, replacementContent }: ContextEditEntry): boolean {
+  const shown = targetMessageId === undefined ? undefined : sink.listMessages(sessionId).find((m) => m.id === targetMessageId);
+  if (!shown || !(shown.content.trim() || shown.tools?.length || shown.attachments?.length)) return false;
+  const given = storedConversation(sink, dataDir, sessionId).filter((m) => m.id === shown.id || m.turnMessageId === shown.id);
+  const isRewritten = operation === 'rewrite' && replacementContent && replacementContent !== shown.content;
+  return given.length === 0 || (Boolean(isRewritten) && given.some((m) => m.content === replacementContent));
+}
+
 /** With the text of the files attached to messages that no turn has given to the model yet. `window` is how much the model takes, in tokens. */
 export async function withFileTexts(dataDir: string, sessionId: string, messages: readonly ConversationMessage[], window?: number): Promise<ConversationMessage[]> {
   return Promise.all(messages.map(async (message) => {

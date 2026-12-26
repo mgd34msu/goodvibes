@@ -110,13 +110,30 @@ export async function leaveHost({ lifecycle, client, session, isNewChat }: {
   }
 }
 
+const findDefaultHost = (dataDir: string): SavedHostProfile | undefined =>
+  loadSavedHostProfiles(dataDir).find(({ id, isDefault }) => isDefault === true && id !== 'local');
+
 /** Calls the default host from the start on, and brings the window there. */
 export class DefaultHostCall {
   private readonly call: HostCall<OpenHost>;
   private moving: { readonly client: GoodVibesClient; readonly isOver: Promise<void> } | undefined;
 
-  constructor(private readonly host: SavedHostProfile, dataDir: string) {
-    this.call = new HostCall(`“${sanitizeDisplayText(host.label)}”`, () => openHost(dataDir, host), ({ client }) => client.dispose());
+  constructor(private readonly host: SavedHostProfile, private readonly dataDir: string) {
+    this.call = new HostCall(`“${sanitizeDisplayText(host.label)}”`, () => this.openAsLongAsDefault(), ({ client }) => client.dispose());
+  }
+
+  /** Another window may remove the host meanwhile, choose another default or change the address. */
+  private async openAsLongAsDefault(): Promise<OpenHost | undefined> {
+    const host = this.hostAsDefault();
+    const opened = host && await openHost(this.dataDir, host);
+    if (opened && this.hostAsDefault()?.url === opened.host.url) return opened;
+    opened?.client.dispose();
+    return undefined;
+  }
+
+  private hostAsDefault(): SavedHostProfile | undefined {
+    const host = findDefaultHost(this.dataDir);
+    return host?.id === this.host.id ? host : undefined;
   }
 
   async stop(): Promise<void> {
@@ -201,6 +218,6 @@ export class DefaultHostCall {
 /** Calls the default host, when there is one and nothing on the command line says where to work. */
 export function callDefaultHost(parsed: ParsedCliArgs, dataDir: string): DefaultHostCall | undefined {
   if (parsed.standalone || parsed.sshTarget) return undefined;
-  const host = loadSavedHostProfiles(dataDir).find(({ id, isDefault }) => isDefault === true && id !== 'local');
+  const host = findDefaultHost(dataDir);
   return host && new DefaultHostCall(host, dataDir);
 }

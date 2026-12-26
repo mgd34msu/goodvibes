@@ -338,7 +338,7 @@ describe('Daemon plugin trust confirmation & MCP gateway SSE bounds', () => {
       expect(next.done).toBe(false);
       answers += new TextDecoder().decode(next.value);
     }
-    expect(answers.match(/"id":\d+/g)).toEqual(Array.from({ length: count }, (_, i) => `"id":${i + 1}`));
+    expect([...answers.matchAll(/"id":\d+/g)].map(([id]) => id)).toEqual(Array.from({ length: count }, (_, i) => `"id":${i + 1}`));
 
     // 2. Opening more than MAX_MCP_SSE_STREAMS_PER_SESSION evicts the oldest stream immediately
     const readers: Array<ReadableStreamDefaultReader<Uint8Array>> = [];

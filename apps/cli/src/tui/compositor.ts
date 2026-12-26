@@ -1519,14 +1519,14 @@ export function buildScreenFrame(
       const capFg = fg(tokens.backgroundPanel);
       if (colorOn) footerPreRows.push(fitDisplayWidth(`  ${barFg}╻${rst}${capFg}${'▄'.repeat(fillW)}${rst}`, cols));
       const runCount = state.fleetNodes.filter((n) => n.status === 'running').length;
-      const hdrLeft = `${fg(tokens.primary, { bold: true })}✦ Active Agents & Fleet${rst}  ${fg(tokens.textFaint)}${runCount} running · ${state.fleetNodes.length} total${rst}`;
+      const hdrLeft = `${fg(tokens.primary, { bold: true })}✦ Fleet${rst}  ${fg(tokens.textFaint)}${runCount} running · ${state.fleetNodes.length} total${rst}`;
       const hdrRight = `${renderKeycapPill('F2', tokens, colorOn)} ${fg(tokens.textFaint)}close${rst}`;
       const hdrGap = innerW - getDisplayWidth(stripAnsi(hdrLeft)) - getDisplayWidth(stripAnsi(hdrRight));
       const hdr = hdrGap >= 2 ? `${hdrLeft}${' '.repeat(hdrGap)}${hdrRight}` : fitDisplayWidth(hdrLeft, innerW);
-      footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${fitDisplayWidth(hdr, innerW)}  ${rst}` : `  ┃  Active Agents & Fleet`, cols));
+      footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${fitDisplayWidth(hdr, innerW)}  ${rst}` : `  ┃  Fleet`, cols));
       if (state.fleetNodes.length === 0) {
-        const emptyRow = fitDisplayWidth(`${fg(tokens.textFaint)}No active subagents or external harnesses running. Spawn agents via /agents or subagent tools.${rst}`, innerW);
-        footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${emptyRow}  ${rst}` : `  ┃  No active subagents or external harnesses running.`, cols));
+        const emptyRow = fitDisplayWidth(`${fg(tokens.textFaint)}No agent is at work.${rst}`, innerW);
+        footerPreRows.push(fitDisplayWidth(colorOn ? `  ${barFg}┃${rst}${panelBg}  ${emptyRow}  ${rst}` : `  ┃  No agent is at work.`, cols));
       } else {
         const maxFleetRows = Math.min(4, Math.max(1, fleetBudget - 3));
         for (const n of state.fleetNodes.slice(0, maxFleetRows)) {

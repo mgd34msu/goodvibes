@@ -5,7 +5,7 @@ import { extname } from 'node:path';
  * `main@0793f5bee:platform/state/code-index-chunking.ts`.
  */
 
-import { sliceUtf16SafeStart } from '../sensitive-files.ts';
+import { firstChars } from '@goodvibes/contracts';
 
 export const DEFAULT_WINDOW_LINES = 60;
 export const DEFAULT_WINDOW_OVERLAP_LINES = 10;
@@ -24,7 +24,7 @@ function splitChunkBodyBounded(
   let offset = 0;
   while (offset < body.length) {
     const remaining = body.slice(offset);
-    let piece = sliceUtf16SafeStart(remaining, avail);
+    let piece = firstChars(remaining, avail);
     if (piece.length === 0) {
       piece = remaining.slice(0, 1);
     }
@@ -33,7 +33,7 @@ function splitChunkBodyBounded(
     }
     offset += piece.length;
   }
-  return out.length > 0 ? out : [sliceUtf16SafeStart(full, maxChars)];
+  return out.length > 0 ? out : [firstChars(full, maxChars)];
 }
 
 export interface CodeChunkDraft {

@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { runCommand, type CommandOptions, type CommandRunner } from '@goodvibes/driver-core';
 import { acquireHomeSingleWriterLock, HomeLockBusyError, type HeldHomeLock } from '@goodvibes/kernel';
@@ -14,6 +14,8 @@ import {
   PLAN_FILE,
   PREPARED_FOLDER,
   readPlan,
+  startArgs,
+  startFiles,
   unfinishedPlan,
   UPDATE_FOLDER,
   type CheckoutVersion,
@@ -29,8 +31,6 @@ export interface CheckoutPlace {
 }
 
 const MAX_NAMED_FILES = 3;
-const LAUNCHER = 'goodvibes';
-const MAX_LAUNCHER_BYTES = 4_096;
 /** Where the web app of this checkout is built, below its root. */
 const WEB_APP = join('apps', 'web', 'dist');
 /** Where Bun keeps each package, whole. */
@@ -50,7 +50,7 @@ function messageOf(err: unknown): string {
 export function reasonIn(output: string): string | undefined {
   const lines = Bun.stripANSI(output).split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
   const said = lines.find((line) => /^(?:\w*error|fatal)\b[^:]*:/i.test(line)) ?? lines.at(-1);
-  return said?.replace(/^(?:error|fatal):\s*/i, '').replace(/\.$/, '').slice(0, 300);
+  return said === undefined ? undefined : firstChars(said.replace(/^(?:error|fatal):\s*/i, '').replace(/\.$/, ''), 300);
 }
 
 /** The data folder, unless a service runs on it. */
@@ -502,8 +502,8 @@ export class CheckoutUpdate {
   }
 
   /** Starts what is in the checkout now once, as the service is started. Says why it does not come up. */
-  private async whyNotStarting({ startCommand, cwd, dataDir }: UpdatePlan): Promise<string | undefined> {
-    const { exitCode, stderr, stopped } = await this.run(startCommand, {
+  private async whyNotStarting({ startCommand: [bun = process.execPath, ...args], cwd, dataDir }: UpdatePlan): Promise<string | undefined> {
+    const { exitCode, stderr, stopped } = await this.run([bun, ...startArgs(args)], {
       env: this.env({ [CHECK_START_ENV]: '1', GOODVIBES_HOME: dataDir }),
       cwd: existsSync(cwd) ? cwd : this.root,
       stuckAfterMs: CRASH_LOOP_WINDOW_MS,
@@ -514,17 +514,7 @@ export class CheckoutUpdate {
 
   /** Writes the commands again, where they are ones of this checkout. */
   private async installCommands(): Promise<void> {
-    const folders = [process.env['GOODVIBES_BIN_DIR'], ...(process.env['PATH'] ?? '').split(delimiter), join(homedir(), '.local', 'bin')];
-    const folder = folders.find((dir) => dir && this.isOwnCommand(join(dir, LAUNCHER)));
-    if (folder) await this.do(['bash', join(this.root, 'scripts', 'install-from-checkout.sh')], { env: { GOODVIBES_BIN_DIR: folder } });
-  }
-
-  private isOwnCommand(path: string): boolean {
-    try {
-      if (statSync(path).size > MAX_LAUNCHER_BYTES) return false;
-      return readFileSync(path, 'utf8').replaceAll('\\', '').includes(` ${join(this.root, 'apps', 'cli', 'src', 'index.ts')} `);
-    } catch {
-      return false;
-    }
+    const files = startFiles(this.root);
+    if (files) await this.do(['bash', join(this.root, 'scripts', 'install-from-checkout.sh')], { env: { GOODVIBES_BIN_DIR: files.folder } });
   }
 }

@@ -1,4 +1,4 @@
-import type { ApprovalScope, RiskClass } from '@goodvibes/contracts';
+import { firstChars, type ApprovalScope, type RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { DriverTurnUsage } from '@goodvibes/driver-core';
 
@@ -81,7 +81,7 @@ const MAX_WARNING_CHARS = 512;
 function optionWarning(option: Readonly<Record<string, unknown>>): string | undefined {
   const warning = asRecord(asRecord(option['_meta'])?.['agy.security.warning']);
   const said = [warning?.['message'], warning?.['title']].find((part) => typeof part === 'string' && part.trim() !== '');
-  return typeof said === 'string' ? said.trim().slice(0, MAX_WARNING_CHARS) : undefined;
+  return typeof said === 'string' ? firstChars(said.trim(), MAX_WARNING_CHARS) : undefined;
 }
 
 export const PERMISSION_OPTIONS: readonly AcpPermissionOption[] = [

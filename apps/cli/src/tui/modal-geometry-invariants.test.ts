@@ -1014,8 +1014,8 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
   test('buildTuiShortcutsHelpLines and buildShortcutsHelpModal include Ctrl+G p, d, Ctrl+D and honor user overrides', () => {
     const kb = new KeybindingsManager();
     const defaultLines = buildTuiShortcutsHelpLines(kb).join('\n');
-    expect(defaultLines).toContain('Ctrl+G p=MCP');
-    expect(defaultLines).toContain('Ctrl+G d=Diff');
+    expect(defaultLines).toContain('Ctrl+G p MCP Servers');
+    expect(defaultLines).toContain('Ctrl+G d Changes');
     expect(defaultLines).toContain('Ctrl+D');
     expect(defaultLines).toContain('/ d');
 
@@ -1025,7 +1025,7 @@ describe('Declarative modal KeyContexts & dynamic shortcuts help', () => {
     kb.setBinding('mcp.delete', ['alt+x']);
     const overriddenLines = buildTuiShortcutsHelpLines(kb).join('\n');
     expect(overriddenLines).toContain('Ctrl+L');
-    expect(overriddenLines).toContain('Ctrl+G x=MCP');
+    expect(overriddenLines).toContain('Ctrl+G x MCP Servers');
     expect(overriddenLines).toContain('Alt+X');
 
     const modalLayer = buildShortcutsHelpModal({ cols: 110, rows: 34, keybindings: kb });

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import {
+  firstChars,
   PURCHASE_TOOL,
   unrefTimer,
   type EventEnvelope,
@@ -239,7 +240,7 @@ export function createDaemonChannelBridge(deps: {
   };
 
   const screenUntrustedContent: DaemonChannelBridge['screenUntrustedContent'] = async (origin, rawText) => {
-    const trimmed = rawText.slice(0, 39_000);
+    const trimmed = firstChars(rawText, 39_000);
     const ac = new AbortController();
     const rev = `screen_${++sourceScreeningSeq}`;
     const owner = createProtectedSourceOwner({
@@ -328,7 +329,7 @@ export function createDaemonChannelBridge(deps: {
     const push = (body: string): void => {
       dispatchScopedPush({
         title: `CI failed: ${repo}@${target.ref}`,
-        body: body.slice(0, 180),
+        body: firstChars(body, 180),
         requiredAnyScopes: ['admin', 'session:read'],
       });
     };
@@ -607,7 +608,7 @@ export function createDaemonChannelBridge(deps: {
         if (!opts?.mayGoElsewhere) channelReplies.tellNotTaken(chat, howToGiveProject(channelProjectId));
         return false;
       }
-      const channelTitle = `Channel: ${safeSender.slice(0, 32)}`;
+      const channelTitle = `Channel: ${firstChars(safeSender, 32)}`;
       let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
       try {
         tellWarnings = await runPreSessionHooks({
@@ -1069,7 +1070,7 @@ export function createDaemonChannelBridge(deps: {
     }
     const project = resolveTargetProject(undefined, 'handle Home Assistant turn');
     const safeConvId =
-      (req.conversationId ?? '').slice(0, 256).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 64) || 'assist';
+      firstChars((req.conversationId ?? '').slice(0, 256).replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(), 64) || 'assist';
     const haTitle = `Home Assistant: ${safeConvId}`;
     const tellWarnings = await runPreSessionHooks({
       projectId: project.id,
@@ -1301,7 +1302,7 @@ export function createDaemonChannelBridge(deps: {
           const safeError = redactExportText(ev.error.trim(), exportCtx).trim();
           dispatchScopedPush({
             title: 'GoodVibes turn failed',
-            body: safeError.slice(0, 140) || 'Turn failed',
+            body: firstChars(safeError, 140) || 'Turn failed',
             data: {
               kind: 'failure',
               sessionId: ev.sessionId,
@@ -1322,7 +1323,7 @@ export function createDaemonChannelBridge(deps: {
     const safeContent = redactExportText(content, exportCtx).trim();
     dispatchScopedPush({
       title: 'GoodVibes turn completed',
-      body: safeContent.slice(0, 140) || 'Completed',
+      body: firstChars(safeContent, 140) || 'Completed',
       data: { kind: 'completion', sessionId, turnId },
       requiredAnyScopes: ['admin', 'session:read'],
     });

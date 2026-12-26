@@ -1,5 +1,5 @@
 import type { EnvironmentPowerState, RouteKind } from '@goodvibes/client-runtime';
-import { emptyHost, reachedOver, type TypedHost } from '@goodvibes/client-runtime/hosts';
+import { ADDRESS_EXAMPLE, emptyHost, HOW_TO_GET_ADDRESS, reachedOver, type TypedHost } from '@goodvibes/client-runtime/hosts';
 import { formatRouteTierBadge } from '../../cli-hosts.ts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import {
@@ -145,7 +145,7 @@ export function buildHostsModal(input: {
       },
       {
         label: 'Address',
-        right: formatEditableField(f.url, f.focusedField === 1, 'wss://host:4878/ws', room),
+        right: formatEditableField(f.url, f.focusedField === 1, ADDRESS_EXAMPLE, room),
         selected: f.focusedField === 1,
         hitId: 'host-field:1',
       },
@@ -192,7 +192,7 @@ export function buildHostsModal(input: {
       if (detailW >= 12 && detailH >= 4) {
         const p = inset(frame.canvas, listX1 + 3, curTop, detailW, detailH);
         const lines: InsetLine[] = [
-          { text: 'The address begins with wss:// or https://. Only one on this computer may begin with ws:// or http://.', style: { fg: tokens.textMuted } },
+          { text: `The address begins with https:// or wss://. ${HOW_TO_GET_ADDRESS}`, style: { fg: tokens.textMuted } },
           { text: '' },
           { text: 'It is kept in hosts.json, which only you can read. Keys and passwords do not belong into the address.', style: { fg: tokens.textMuted } },
           { text: '' },

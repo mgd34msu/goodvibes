@@ -302,6 +302,12 @@ export interface HostStore<Host extends SavedHost> {
 
 const RELAY_TEXT = 'gvrelay1.';
 
+export const ADDRESS_EXAMPLE = 'https://my-server.tailnet.ts.net';
+export const HOW_TO_GET_ADDRESS = 'Tailscale Serve or a tunnel gives a computer one. A relay works without one.';
+/** Without an address of its own, the other computer shows the one that leads to itself, wherever it is opened. */
+const LINK_LEADS_HERE = `This link leads to the computer you are on. Enter the address of the other one too, which begins with https:// or wss://. ${HOW_TO_GET_ADDRESS}`;
+const isOnThisComputer = (url: string): boolean => isLoopbackHostName(new URL(url).hostname);
+
 /** Saves a host, and pairs this computer with it when there is a code. Nothing is changed unless all of it works. */
 export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Host>, typed: TypedHost, signal?: AbortSignal): Promise<Host> {
   const saved = await store.list();
@@ -319,13 +325,12 @@ export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Hos
   if (isNewRelay && !code) throw new Error('A relay needs a pairing code too. "goodvibes pair" on the other computer shows one.');
   const relayUrl = isNewRelay ? normalizeDaemonWsUrl((await parseRelayPairingPayload(relayText)).relayUrl)?.httpBaseUrl : relayText;
 
-  // A link made for the other computer itself would lead to this one.
-  const inLink = inCode.address && !isLoopbackHostName(new URL(inCode.address).hostname) ? inCode.address : undefined;
+  const inLink = inCode.address && !isOnThisComputer(inCode.address) ? inCode.address : undefined;
   const ownAddress = inAddress.address ?? (typed.url.trim() || inLink);
   const wanted = ownAddress ?? relayUrl;
-  if (!wanted) throw new Error('An address is missing, such as wss://my-server:4878/ws');
+  if (!wanted) throw new Error(inCode.address ? LINK_LEADS_HERE : `The address of the other computer is missing, such as ${ADDRESS_EXAMPLE}`);
   const url = normalizeDaemonWsUrl(wanted)?.httpBaseUrl;
-  if (!url) throw new Error('The address has to begin with wss:// or https://. Only one on this computer may begin with ws:// or http://.');
+  if (!url) throw new Error(`The address of another computer has to begin with https:// or wss://. ${HOW_TO_GET_ADDRESS}`);
   const host: SavedHost = {
     id: before?.id ?? (typed.id !== undefined && typed.id !== 'local' && HOST_ID.test(typed.id) && !typed.id.includes('..')
       ? typed.id
@@ -342,7 +347,9 @@ export async function saveTypedHost<Host extends SavedHost>(store: HostStore<Hos
   const oldKey = before && await store.readKey(before).catch(() => undefined);
   const way = isNewRelay ? relayText : isOverRelayOnly(host) ? oldKey?.relay : undefined;
   if (isOverRelayOnly(host) && !way) throw new Error(`For a relay it needs the text from the other computer that begins with "${RELAY_TEXT}".`);
-  const key = await redeemHostCode(host, { code, relay: way }, store.deviceName, signal);
+  const key = await redeemHostCode(host, { code, relay: way }, store.deviceName, signal).catch((err: unknown) => {
+    throw inAddress.address && isOnThisComputer(inAddress.address) && !signal?.aborted ? new Error(LINK_LEADS_HERE, { cause: err }) : err;
+  });
   // The way over a relay belongs to the pairing it came with, so that one stays as long as the way is used.
   const relay = key.relay ?? (relayText ? oldKey?.relay : undefined);
   const { relayUrl: relayOfHost, ...rest } = host;
@@ -376,7 +383,8 @@ export class HostCall<Opened> {
   constructor(
     /** What the host is called in a line for a person. */
     readonly name: string,
-    private readonly open: () => Promise<Opened>,
+    /** Nothing comes back when the host isn't wanted any more. That ends the calls. */
+    private readonly open: () => Promise<Opened | undefined>,
     private readonly close: (opened: Opened) => void,
   ) {
     const { promise, resolve } = Promise.withResolvers<undefined>();
@@ -388,7 +396,8 @@ export class HostCall<Opened> {
   private async call(): Promise<void> {
     try {
       const opened = await this.open();
-      if (this.isStopped) this.close(opened);
+      if (opened === undefined) this.stop();
+      else if (this.isStopped) this.close(opened);
       else this.opened = { it: opened };
     } catch (err) {
       this.problem = asError(err);

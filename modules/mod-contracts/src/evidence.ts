@@ -346,7 +346,7 @@ export function verifyWorkspaceArtifacts(
         verified: false,
         artifacts,
         failureCode: 'missing-artifact',
-        reason: `Expected artifact does not exist: ${rawPath}`,
+        reason: `The file "${rawPath}" is expected, but there is no such file.`,
       };
     }
     if (preStat.isSymbolicLink() || !preStat.isFile() || lexicalPath !== absPath) {

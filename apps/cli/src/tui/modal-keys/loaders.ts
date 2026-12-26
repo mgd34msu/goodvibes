@@ -345,7 +345,7 @@ async function readResourceInspector(
         return { items: res.memories, total: res.total ?? 0 };
       }).catch(otherwise([]));
       return {
-        title: 'Persistent Memory',
+        title: 'Memories',
         emptyMessage: 'No memories saved yet. Use /memory save <title> :: <content>.',
         deleteHint: 'delete',
         items: list.map(memoryItem),
@@ -395,14 +395,13 @@ async function readResourceInspector(
           description: string;
           enabled?: boolean;
           reviewState?: 'draft' | 'approved' | 'rejected';
-          sourceTier?: string;
         }>;
       }>(tui, 'mod-skills', 'skills.list', { project: projectFolder(tui) }).catch(otherwise({ skills: [] }));
       const list = Array.isArray(res?.skills) ? res.skills : [];
       return {
-        title: 'Workspace Skills',
-        emptyMessage: 'No SKILL.md packages discovered. Press Ctrl+R to discover or run /skills discover.',
-        primaryHint: 'read skill',
+        title: 'Skills',
+        emptyMessage: 'There are no skills yet. A skill is a folder with a SKILL.md file. Press Ctrl+R to look for them.',
+        primaryHint: 'read',
         items: list.map((s) => {
           const reviewState = s.reviewState ?? 'approved';
           const enabled = s.enabled !== false;
@@ -420,10 +419,10 @@ async function readResourceInspector(
             right: enabled ? reviewState : `${reviewState}, off`,
             status: itemStatus,
             detailLines: [
-              s.description || 'Workspace SKILL.md package',
+              s.description || 'It has no description.',
               '',
               `ID: ${s.id}`,
-              `Status: ${reviewState} · ${enabled ? 'enabled' : 'disabled'}${s.sourceTier ? ` · ${s.sourceTier}` : ''}`,
+              `Status: ${reviewState} · ${enabled ? 'enabled' : 'disabled'}`,
               'Enter: read · Ctrl+T: toggle on/off · Ctrl+A: approve · Ctrl+X: reject',
             ],
           };
@@ -532,13 +531,13 @@ async function readResourceInspector(
             id: t.id,
             label: t.name,
             desc: t.id,
-            right: vars.length > 0 ? `${vars.length} vars` : 'static',
+            right: vars.length > 0 ? `${vars.length} to fill in` : '',
             status: 'ok' as const,
             detailLines: [
-              `Variables: ${vars.length > 0 ? vars.join(', ') : 'none'}`,
+              vars.length > 0 ? `To fill in: ${vars.join(', ')}` : 'There is nothing to fill in.',
               `ID: ${t.id}`,
               '',
-              'Use /templates render <name> [k=v...] to render, or Ctrl+D to delete.',
+              '/templates render <name> [name=value ...] fills it in. Ctrl+D deletes it.',
             ],
           };
         }),

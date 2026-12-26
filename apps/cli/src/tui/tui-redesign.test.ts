@@ -1115,7 +1115,7 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       ctrl!.feedInput('/skills\r');
       await flushMicrotasks();
       await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Workspace Skills');
+      expect(gridText(ctrl!)).toContain('Filter skills');
       pressAnew(ctrl!, '\r'); // read SKILL.md into detail pane
       await flushMicrotasks();
       expect(gridText(ctrl!)).toContain('Run bun run validate first');
@@ -1125,8 +1125,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
 
       ctrl!.feedInput('/memory\r');
       // The list is read page by page
-      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Persistent Memory'); i += 1) await flushMicrotasks();
-      expect(gridText(ctrl!)).toContain('Persistent Memory');
+      for (let i = 0; i < 20 && !gridText(ctrl!).includes('Filter memories'); i += 1) await flushMicrotasks();
+      expect(gridText(ctrl!)).toContain('Filter memories');
       expect(gridText(ctrl!)).toContain('Repo Rule');
       ctrl!.feedInput('\x1b');
       await flushMicrotasks();

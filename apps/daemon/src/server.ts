@@ -52,6 +52,7 @@ import {
   markWhatIsStarted,
   removeUnfinishedFiles,
   setTrustedFolderCheck,
+  shortenCrashFile,
   StandInFolders,
   verifyHomeCustody,
   writeFileAtomic,
@@ -256,6 +257,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     throw new Error(postCreateCustodyRefusal);
   }
   markWhatIsStarted(dataDir);
+  shortenCrashFile();
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   const discoveryPath = join(dataDir, 'daemon.json');

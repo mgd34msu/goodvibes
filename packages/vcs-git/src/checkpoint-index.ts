@@ -239,7 +239,7 @@ export function keepIndex(
     if (isStillLast(index, last)) return last?.hash;
     if (places.tooNew.length + places.toMark.length > 0) changeEntries(index, places, hashSize);
     const now = Date.now();
-    const known: z.input<typeof KeptSchema> = {
+    const known = {
       index: readAtEnd(index, hashSize), own, repositories: [...repositories], keptAt: now, upSince: upSince(now),
     };
     writeFileSync(`${index}.json`, JSON.stringify(known));

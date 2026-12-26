@@ -26,6 +26,7 @@ import { CardCvvField } from './CardCvvField.tsx';
 import { CardExpiryFields, formatExpiry, isCurrentExpiry, NO_EXPIRY } from './CardExpiryFields.tsx';
 import { DatesPage, type TypedDates } from './DatesPage.tsx';
 import { EventForm } from './EventForm.tsx';
+import { Field } from './FormField.tsx';
 import { HomePage } from './HomePage.tsx';
 import { MailPage } from './MailPage.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
@@ -930,25 +931,30 @@ export function PersonalView(props: {
                     Undo Last Change
                   </button>
                 </div>
-                <div className="gv-row" style={{ gap: 6 }}>
-                  <select
-                    className="gv-select"
-                    aria-label="What the note is about"
-                    value={ownerNoteSection}
-                    onChange={(e) => setOwnerNoteSection(e.target.value as typeof ownerNoteSection)}
-                  >
-                    {Object.entries(NOTE_ABOUT).map(([id, about]) => <option key={id} value={id}>{about}</option>)}
-                  </select>
-                  <select
-                    className="gv-select"
-                    aria-label="Whether the agent is told"
-                    value={ownerNoteDisclosure}
-                    onChange={(e) => setOwnerNoteDisclosure(e.target.value as typeof ownerNoteDisclosure)}
-                  >
-                    <option value="auto">The agent is told what you like, and nothing else</option>
-                    <option value="open">The agent is told this note</option>
-                    <option value="closed">The agent is not told this note</option>
-                  </select>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8, fontSize: 12 }}>
+                  <Field label="The note is about">
+                    <select
+                      className="gv-select"
+                      aria-label="What the note is about"
+                      value={ownerNoteSection}
+                      onChange={(e) => setOwnerNoteSection(e.target.value as typeof ownerNoteSection)}
+                    >
+                      {Object.entries(NOTE_ABOUT).map(([id, about]) => <option key={id} value={id}>{about}</option>)}
+                    </select>
+                  </Field>
+                  <Field label="Tell the agent">
+                    <select
+                      className="gv-select"
+                      aria-label="Whether the agent is told"
+                      disabled={ownerNoteSection === 'addresses'}
+                      value={ownerNoteSection === 'addresses' ? 'closed' : ownerNoteDisclosure}
+                      onChange={(e) => setOwnerNoteDisclosure(e.target.value as typeof ownerNoteDisclosure)}
+                    >
+                      <option value="auto">If it is about what you like</option>
+                      <option value="open">Always</option>
+                      <option value="closed">Never</option>
+                    </select>
+                  </Field>
                 </div>
                 <div className="gv-row" style={{ gap: 6 }}>
                   <input

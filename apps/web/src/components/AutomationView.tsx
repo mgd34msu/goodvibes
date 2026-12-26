@@ -590,7 +590,7 @@ export function AutomationView(props: {
                           value={step.placementAffinity}
                           onChange={(e) => updateStep({ placementAffinity: e.target.value as WorkflowDraftStep['placementAffinity'] })}
                         >
-                          <option value="">Runs here, unless a machine is named</option>
+                          <option value="">Runs here unless one is named</option>
                           <option value="prefer-remote">Runs on another machine if it can</option>
                           <option value="require-remote">Runs only on another machine</option>
                           <option value="local">Runs here</option>

@@ -1,17 +1,17 @@
 /** Files of any size for the agent's tool for reading: some lines of a text, some pages of a PDF, a picture made smaller. */
 import { constants } from 'node:fs';
-import { open, readFile, type FileHandle } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { freemem } from 'node:os';
 import { fileSizeText, fileText, MAX_ATTACHMENT_BYTES } from '@goodvibes/contracts';
 import { countPdfPages, cutPdf } from '@goodvibes/documents/pdf';
 import { mediaTypeOf, picturesWithin } from '@goodvibes/documents/pictures';
 import { readableFileText } from './file-text.ts';
 import type { ReadImage, ToolRunOutput } from './index.ts';
+import { sliceUtf16SafeStart } from './sensitive-files.ts';
+import { textPieces } from './text-lines.ts';
 
-const CHUNK_BYTES = 1024 * 1024;
 const HEAD_BYTES = 64 * 1024;
 const LINE_FEED = 0x0a;
-const LINES_AT_ONCE = 400;
 /** What every model reads that reads pictures; for a model with a smaller limit it is made smaller still. */
 const SMALLER_PICTURE = { alsoTakes: ['image/webp', 'image/gif'], maxSide: 8_000, maxBytes: 5 * 1024 * 1024 } as const;
 
@@ -31,6 +31,8 @@ export interface TextPart {
 
 interface TextRange {
   readonly first?: number | undefined;
+  /** The character of the first line to begin with, from 1 on. */
+  readonly column?: number | undefined;
   readonly last?: number | undefined;
   readonly maxChars: number;
 }
@@ -67,70 +69,53 @@ function isText(head: Buffer, sizeBytes: number): boolean {
   return fileText(head.length < sizeBytes ? wholeCharacters(head) : head) !== undefined;
 }
 
-/** The file in pieces, a UTF-16 one as UTF-8. Each piece takes the place of the one before it. */
-async function* piecesOf(file: FileHandle, encoding: Utf16 | undefined): AsyncGenerator<Buffer> {
-  const buffer = Buffer.allocUnsafe(CHUNK_BYTES);
-  const decoder = encoding && new TextDecoder(encoding);
-  for (let at = 0; ;) {
-    const { bytesRead } = await file.read(buffer, 0, CHUNK_BYTES, at);
-    if (bytesRead === 0) return;
-    at += bytesRead;
-    const piece = buffer.subarray(0, bytesRead);
-    yield decoder ? Buffer.from(decoder.decode(piece, { stream: true })) : piece;
-  }
-}
-
 /** Lines of the text in a file, as many as fit into `maxChars`, at least a part of the first. `undefined` when it holds no text. */
-export async function readTextPart(path: string, { first = 1, last = Infinity, maxChars }: TextRange, signal?: AbortSignal): Promise<TextPart | undefined> {
+export async function readTextPart(path: string, { first = 1, column = 1, last = Infinity, maxChars }: TextRange, signal?: AbortSignal): Promise<TextPart | undefined> {
   const file = await open(path, FLAGS);
   try {
     const { size: sizeBytes, dev, ino, mtimeMs } = await file.stat();
     const { buffer, bytesRead } = await file.read(Buffer.alloc(HEAD_BYTES), 0, HEAD_BYTES, 0);
-    const head = buffer.subarray(0, bytesRead);
-    if (!isText(head, sizeBytes)) return undefined;
+    if (!isText(buffer.subarray(0, bytesRead), sizeBytes)) return undefined;
     const key = `${dev} ${ino} ${sizeBytes} ${mtimeMs}`;
     const counted = lineCounts.get(key);
-    // A character takes up to four bytes; what is too much is cut below.
-    const maxBytes = maxChars * 4;
-    const taken: Buffer[] = [];
-    let takenBytes = 0;
-    let line = 1;
-    let endsWithBreak = false;
-    for await (const piece of piecesOf(file, utf16Of(head))) {
+    const lines: string[] = [];
+    let [chars, skipped, end, endsWithBreak] = [0, column - 1, 1, false];
+    for await (const { bytes, line, newLines, before } of textPieces(file.fd)) {
       signal?.throwIfAborted();
-      if (piece.includes(0)) return undefined;
-      const isAfter = line > last;
-      let from = line >= first ? 0 : -1;
-      let to = piece.length;
-      for (let at = piece.indexOf(LINE_FEED); at >= 0; at = piece.indexOf(LINE_FEED, at + 1)) {
-        line += 1;
-        if (line === first) from = at + 1;
-        if (line === last + 1) to = at;
+      if (bytes.includes(0)) return undefined;
+      end = line + newLines;
+      endsWithBreak = bytes.at(-1) === LINE_FEED;
+      if (end >= first && line <= last && chars <= maxChars) {
+        const parts = readableFileText(bytes).split('\n');
+        if (endsWithBreak) parts.pop();
+        for (let i = Math.max(0, first - line); i < parts.length && line + i <= last && chars <= maxChars; i += 1) {
+          let part = parts[i] ?? '';
+          if (line + i === first) {
+            const rest = part.slice(skipped);
+            skipped -= part.length - rest.length;
+            part = rest;
+          }
+          part = part.slice(0, maxChars + 1 - chars);
+          if (i === 0 && before > 0 && lines.length > 0) lines[lines.length - 1] += part;
+          else chars += lines.push(part) > 1 ? 1 : 0;
+          chars += part.length;
+        }
       }
-      endsWithBreak = piece.at(-1) === LINE_FEED;
-      if (from >= 0 && !isAfter && takenBytes < maxBytes) {
-        const wanted = Buffer.from(piece.subarray(from, Math.min(to, from + maxBytes - takenBytes)));
-        taken.push(wanted);
-        takenBytes += wanted.length;
-      }
-      if (counted !== undefined && (line > last || takenBytes >= maxBytes)) break;
+      if (counted !== undefined && (end > last || chars > maxChars)) break;
     }
-    const total = counted ?? line - (endsWithBreak && line > 1 ? 1 : 0);
+    const total = counted ?? end - (endsWithBreak && end > 1 ? 1 : 0);
     if (counted === undefined) rememberLines(key, total);
-    const isTooMuch = takenBytes >= maxBytes;
-    const bytes = Buffer.concat(taken);
-    const all = readableFileText(isTooMuch ? wholeCharacters(bytes) : bytes);
-    const isCut = isTooMuch || all.length > maxChars;
-    const lines = all.slice(0, maxChars).split('\n');
+    const isCut = chars > maxChars;
+    const isLineCut = isCut && lines.length === 1;
     // Only whole lines, unless the first alone is too long.
-    if (isCut && lines.length > 1) lines.pop();
-    const shown = lines.slice(0, Math.max(0, Math.min(last, total) - first + 1));
+    if (isLineCut) lines[0] = sliceUtf16SafeStart(lines[0] ?? '', maxChars);
+    else if (isCut) lines.pop();
     return {
-      lines: shown.map((text) => text.replace(/\r$/, '')),
+      lines: lines.map((text) => text.replace(/\r$/, '')),
       first,
-      last: first + shown.length - 1,
+      last: first + lines.length - 1,
       total,
-      isLineCut: isCut && lines.length === 1,
+      isLineCut,
       sizeBytes,
     };
   } finally {
@@ -161,8 +146,6 @@ async function pagesOf(bytes: Uint8Array, first: number, last: number, signal: A
 export interface LargeFileInput {
   /** What the agent calls the file. */
   readonly path: string;
-  readonly startLine?: number | undefined;
-  readonly endLine?: number | undefined;
   readonly pages?: { readonly first: number; readonly last?: number | undefined } | undefined;
 }
 
@@ -176,27 +159,13 @@ const MOST_PAGES = 100;
 /** Opening a picture or a PDF takes about this many times the size of its file. */
 const IN_MEMORY = 4;
 
-export async function readLargeFile(input: LargeFileInput, { file, forCommands }: LargeFilePlace, maxChars: number, signal?: AbortSignal): Promise<ToolRunOutput> {
+export const noteOnPlace = ({ forCommands }: LargeFilePlace): readonly string[] => (forCommands === undefined ? [] : [`Commands find the file at "${forCommands}".`]);
+
+/** A file that `readTextPart` finds no text in. */
+export async function readLargeFile(input: LargeFileInput, at: LargeFilePlace, signal?: AbortSignal): Promise<ToolRunOutput> {
   const { path } = input;
-  const place = forCommands === undefined ? [] : [`Commands find the file at "${forCommands}".`];
-  const start = input.startLine ?? 1;
-  const part = await readTextPart(file, { first: start, last: input.endLine ?? start + LINES_AT_ONCE - 1, maxChars }, signal);
-  if (part) {
-    if (input.pages) return { ok: false, output: '', error: `"${path}" is not a PDF and has no pages. Use startLine and endLine.` };
-    const { lines, first, last, total, isLineCut } = part;
-    if (first > total) return { ok: true, output: `[Requested startLine ${first} is past end of file "${path}" (${total} lines). No lines to show.]`, summary: `${path} (0/${total} lines)` };
-    const notices = [
-      ...(first > 1 || last < total ? [`Showing ${first === last ? `line ${first}` : `lines ${first}-${last}`} of ${total}.${last < total ? ` Pass startLine=${last + 1} to read more.` : ''}`] : []),
-      ...(isLineCut ? [`Line ${first} is so long that only its first ${lines[0]?.length ?? 0} characters are here. Use a command to read the rest of it.`] : []),
-      ...place,
-    ];
-    return {
-      ok: true,
-      output: [...lines.map((text, i) => `${first + i}: ${text}`), ...(notices.length > 0 ? [`[${notices.join(' ')}]`] : [])].join('\n'),
-      summary: `${path} (${lines.length}/${total} lines)`,
-      shown: { kind: 'code', text: lines.join('\n'), path, firstLine: first },
-    };
-  }
+  const { file } = at;
+  const place = noteOnPlace(at);
   const { head, sizeBytes } = await beginningOf(file);
   const size = fileSizeText(sizeBytes);
   const isPdf = head.includes('%PDF-');

@@ -60,6 +60,15 @@ describe('tools-core', () => {
       const xRes = await execTool.execute({ command: 'echo hello-world' }, ctx);
       expect(xRes.ok).toBe(true);
       expect(xRes.output).toContain('hello-world');
+
+      // Why a build fails is at the end of its output, and what is left out between can be read.
+      const failed = await execTool.execute({ command: 'i=0; while [ $i -lt 9000 ]; do i=$((i+1)); echo "compiling module $i"; done; echo "ERROR in pay.ts"; exit 1' }, ctx);
+      expect(failed.ok).toBe(false);
+      expect(failed.output).toStartWith('compiling module 1\n');
+      expect(failed.output).toEndWith('compiling module 9000\nERROR in pay.ts');
+      const [, from, path] = /lines (\d+) to \d+ of 9001, .* All of it is in (\S+),/.exec(failed.output)!;
+      const rest = await readTool.execute({ path: path!, startLine: Number(from) }, ctx);
+      expect(rest.output).toStartWith(`${from}: compiling module ${from}\n`);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -209,12 +218,13 @@ for await (const chunk of Bun.stdin.stream()) {
       const exposure = new ExposureTracker();
       const ctx = { sessionId: 's-r2', workspaceRoot: root, signal: new AbortController().signal, exposure };
 
-      // 1. the end of a text file of 12 MB can be read
+      // 1. a text of any size is read in parts, and so is a line of any length
       const hugePath = join(root, 'huge.txt');
-      writeFileSync(hugePath, `${'a line of text\n'.repeat(800_000)}the end`, 'utf8');
-      const hugeRes = await reg.get('read')!.execute({ path: 'huge.txt', startLine: 800_000 }, ctx);
-      expect(hugeRes.ok).toBe(true);
-      expect(hugeRes.output).toContain('800001: the end');
+      writeFileSync(hugePath, `${'a line of text\n'.repeat(800_000)}${'a'.repeat(3 * 1024 * 1024)}END\nthe end`, 'utf8');
+      const hugeRes = await reg.get('read')!.execute({ path: 'huge.txt', startLine: 800_001 }, ctx);
+      expect(hugeRes.output).toMatch(/Pass startLine=800001 startColumn=\d+ to read on/);
+      const hugeEnd = await reg.get('read')!.execute({ path: 'huge.txt', startLine: 800_001, startColumn: 3 * 1024 * 1024 + 1 }, ctx);
+      expect(hugeEnd.output).toStartWith('800001: END\n800002: the end');
       rmSync(hugePath);
 
       // 2. edit & multi_edit return structured errors on missing files and directories (never raw ENOENT/EISDIR)

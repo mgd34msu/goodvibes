@@ -20,6 +20,7 @@ import {
 } from './env.ts';
 import { removeTreeSync } from './fs-safety.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
+import { LongOutput, type WholeOutput } from './long-output.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside } from './paths.ts';
 import { wrapContainedCommand } from './wrap.ts';
 
@@ -86,7 +87,13 @@ export interface ContainedRunOptions {
    */
   readonly allowDangerousEnvKeys?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
+  /** For whoever reads the output with a program: what comes after so many bytes is lost, and `truncated` says so. */
   readonly maxOutputBytes?: number | undefined;
+  /**
+   * For whoever reads the output with their eyes, instead of `maxOutputBytes`: `stdout` and `stderr` have the beginning and
+   * the end of a longer output, with a line between them that says what is missing. All of it is in a file in `folder`.
+   */
+  readonly longOutput?: { readonly shown: number; readonly folder?: string | undefined } | undefined;
   /** What the command reads. Nothing without it. */
   readonly input?: Uint8Array | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -105,6 +112,9 @@ export interface ContainedRunResult {
   readonly timedOut: boolean;
   readonly aborted: boolean;
   readonly truncated: boolean;
+  /** With `longOutput`, when `stdout` or `stderr` isn't all of it. */
+  readonly wholeStdout?: WholeOutput | undefined;
+  readonly wholeStderr?: WholeOutput | undefined;
   readonly durationMs: number;
   readonly sandboxedWithBwrap: boolean;
   readonly sandboxBackend?: SandboxBackend | undefined;
@@ -123,36 +133,23 @@ function definedEnv(env: Readonly<Record<string, string | undefined>> | undefine
   return out;
 }
 
-export async function readStreamBounded(
-  stream: ReadableStream<Uint8Array> | null | undefined,
-  maxBytes: number,
+/** Hands on everything that comes until the end, or until `killSignal`. */
+export async function readPieces(
+  stream: ReadableStream<Uint8Array>,
+  take: (piece: Uint8Array) => Promise<void> | void,
   killSignal?: AbortSignal,
-): Promise<{ text: string; truncated: boolean }> {
-  if (!stream) return { text: '', truncated: false };
+): Promise<void> {
   const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  let truncated = false;
   const onKill = (): void => {
     void reader.cancel().catch(() => {});
   };
+  if (killSignal?.aborted) onKill();
   killSignal?.addEventListener('abort', onKill, { once: true });
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      if (!value) continue;
-      if (total + value.byteLength <= maxBytes) {
-        chunks.push(value);
-        total += value.byteLength;
-      } else {
-        const remaining = maxBytes - total;
-        if (remaining > 0) {
-          chunks.push(value.subarray(0, remaining));
-          total += remaining;
-        }
-        truncated = true;
-      }
+      if (value) await take(value);
     }
   } catch {
     // Stream cancelled during forced termination
@@ -160,6 +157,23 @@ export async function readStreamBounded(
     killSignal?.removeEventListener('abort', onKill);
     reader.releaseLock();
   }
+}
+
+export async function readStreamBounded(
+  stream: ReadableStream<Uint8Array> | null | undefined,
+  maxBytes: number,
+  killSignal?: AbortSignal,
+): Promise<{ text: string; truncated: boolean }> {
+  if (!stream) return { text: '', truncated: false };
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  await readPieces(stream, (piece) => {
+    const kept = piece.subarray(0, maxBytes - total);
+    if (kept.byteLength > 0) chunks.push(kept);
+    total += kept.byteLength;
+    if (kept.byteLength < piece.byteLength) truncated = true;
+  }, killSignal);
   const combined = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -340,11 +354,16 @@ export async function runContained(
     }
     options.onStart?.(proc.pid);
 
-    const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-      readStreamBounded(proc.stdout, maxBytes, readerKillController.signal),
-      readStreamBounded(proc.stderr, maxBytes, readerKillController.signal),
-      proc.exited,
-    ]);
+    const { longOutput } = options;
+    const readOutput = async (stream: ReadableStream<Uint8Array>): Promise<{ text: string; truncated: boolean; whole?: WholeOutput | undefined }> => {
+      if (!longOutput) return readStreamBounded(stream, maxBytes, readerKillController.signal);
+      const { shown, folder } = longOutput;
+      const output = new LongOutput(shown, folder === undefined ? undefined : { folder, shownAs: sandboxedWithBwrap ? '/tmp' : '$TMPDIR' });
+      await readPieces(stream, (piece) => output.add(piece), readerKillController.signal);
+      await output.finish();
+      return { text: output.text(), truncated: output.whole !== undefined, whole: output.whole };
+    };
+    const [stdoutRes, stderrRes, exitCode] = await Promise.all([readOutput(proc.stdout), readOutput(proc.stderr), proc.exited]);
     const newFileNotes = release?.() ?? [];
     return {
       exitCode,
@@ -353,6 +372,8 @@ export async function runContained(
       timedOut,
       aborted,
       truncated: stdoutRes.truncated || stderrRes.truncated,
+      ...(stdoutRes.whole ? { wholeStdout: stdoutRes.whole } : {}),
+      ...(stderrRes.whole ? { wholeStderr: stderrRes.whole } : {}),
       durationMs: Date.now() - startedAt,
       sandboxedWithBwrap,
       sandboxBackend,

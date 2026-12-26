@@ -69,7 +69,7 @@ class Arriving {
     });
     if (this.failure) throw this.failure;
     if (this.hasEnded) throw this.broken();
-    if (socket instanceof TLSSocket && !socket.authorized) throw new NoAnswerError(this.from, 'CERT_REJECTED', socket.authorizationError);
+    if (socket instanceof TLSSocket && !socket.authorized) throw new NoAnswerError(this.from, String(socket.authorizationError), undefined);
   }
 
   /** Somebody else reads on. */

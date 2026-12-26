@@ -19,6 +19,7 @@ import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
 import { withCheckedMounts } from './mount-check.ts';
 import { detectMountHelper, helperArgs, helperList, mountArgs, mountsOf, type Mount } from './mounts.ts';
 import { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
+import { IS_COMPILED, throughOwnBun } from './own-bun.ts';
 import { linksInOwnHome } from './own-home.ts';
 import {
   assertIsFolder,
@@ -57,6 +58,9 @@ import {
 import { foldersOfPerson, linksToFolders, noteOnTaken, sessionMounts, sharedTmp } from './session-folder.ts';
 import { closedIn, gitAccessFor, gitFolderView, type GitFolder, ownWorktreeIn, settingsFileOf, worktreesOf } from './worktree-git.ts';
 import { filesOfWorktree, type KnownWorktree, openWorktrees, rightsOfWorktrees, WorktreeCheck, type Worktrees } from './worktree-check.ts';
+
+/** Where bubblewrap shows the program of `isOwnBun`. */
+const OWN_PROGRAM_AT = '/run/goodvibes-program';
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -160,6 +164,11 @@ export function wrapContainedCommand(
     /** For a command that starts no other program by its name, such as Git runs of GoodVibes itself. */
     readonly noOtherPrograms?: boolean | undefined;
     /**
+     * `argv` begins with `bun` and is a program of GoodVibes: the Bun that GoodVibes is itself runs it. Where that is a
+     * compiled program, its file is shown, also from a folder that is closed. Other commands get the Bun of the computer.
+     */
+    readonly isOwnBun?: boolean | undefined;
+    /**
      * For the agent's own commands: the folder of `sessionFolder`, which holds what is `/tmp` for them. Unless `cwd` is
      * read-only, they also see and write the home folder and the person's other folders as they are, except for what is
      * protected. Wherever else they write, they get an error.
@@ -190,6 +199,8 @@ export function wrapContainedCommand(
   const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
   const landlock = !bwrap && !seatbelt && wantSandbox ? detectLandlockBackend() : null;
   const landlockHelper = landlock ? detectLandlockHelper(landlock.abiVersion) : null;
+  const ownProgram = options.isOwnBun && IS_COMPILED ? readRealPath(process.execPath) : undefined;
+  const onHost = options.isOwnBun ? throughOwnBun(argv, process.execPath) : [...argv];
 
   if (needsBoundary && !bwrap && !seatbelt && !landlock) {
     throw new ContainmentUnavailableError(
@@ -362,9 +373,11 @@ export function wrapContainedCommand(
       /** Where one of them really is, if programs look for it under another path. That one was checked, so that one is shown. */
       const realPlaces = new Map<string, string>();
       const seenRoBinds = new Set<string>(['/usr', '/bin', '/sbin', '/lib', '/lib64', '/opt', '/nix/store', '/etc', '/tmp', '/proc', '/dev']);
-      const effectiveArgv = [...argv];
-      const binArg = effectiveArgv[0];
-      if (binArg === 'bun' && process.execPath && existsSync(process.execPath)) {
+      const effectiveArgv = ownProgram ? throughOwnBun(argv, OWN_PROGRAM_AT) : [...argv];
+      if (ownProgram) {
+        addedRoBinds.push(OWN_PROGRAM_AT);
+        realPlaces.set(OWN_PROGRAM_AT, ownProgram);
+      } else if (effectiveArgv[0] === 'bun' && !IS_COMPILED && process.execPath && existsSync(process.execPath)) {
         effectiveArgv[0] = resolveRealOrParent(process.execPath);
       }
       const ownExecPath = process.execPath && existsSync(process.execPath) ? process.execPath : '';
@@ -1341,7 +1354,8 @@ export function wrapContainedCommand(
       top: git.top,
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
     })), gitSettingsFile);
-    const command = gitCommand ? withNamedGits(argv, gitCommand) : argv;
+    const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
+    const command = gitCommand ? withNamedGits(named, gitCommand) : named;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
@@ -1358,7 +1372,7 @@ export function wrapContainedCommand(
     };
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
-      const firstArg = argv[0];
+      const firstArg = named[0];
       if (firstArg) {
         const resolvedBin = isAbsolute(firstArg) ? firstArg : Bun.which(firstArg);
         if (resolvedBin && existsSync(resolvedBin)) {
@@ -1388,6 +1402,7 @@ export function wrapContainedCommand(
               around,
               extraRoFiles: seatbeltRoFiles,
               programFolders,
+              ownProgram,
               gitIdentity,
               gitCommand,
               ownFolders,
@@ -1441,6 +1456,7 @@ export function wrapContainedCommand(
             isSessionTmp,
             readOnlyCwd: options.readOnlyCwd,
             homeDir: rawHome,
+            ownProgram,
             gitIdentity,
             noOtherPrograms: options.noOtherPrograms,
           }),
@@ -1458,7 +1474,7 @@ export function wrapContainedCommand(
     const detail = caps.unavailableReason ? ` (${caps.unavailableReason})` : '';
     return applyPostWrapResourceLimits(
       {
-        cmd: [...argv],
+        cmd: onHost,
         sandboxedWithBwrap: false,
         sandboxBackend: 'none',
         containmentStatus: 'unavailable',
@@ -1468,7 +1484,7 @@ export function wrapContainedCommand(
     );
   }
   return applyPostWrapResourceLimits(
-    { cmd: [...argv], sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' },
+    { cmd: onHost, sandboxedWithBwrap: false, sandboxBackend: 'none', containmentStatus: 'host' },
     options.resourceLimits,
   );
 }

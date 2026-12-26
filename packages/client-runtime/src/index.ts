@@ -10,6 +10,7 @@ export * from './saved-rules.ts';
 export * from './connections.ts';
 export * from './decision-model.ts';
 export * from './channels.ts';
+export * from './machine-group.ts';
 export * from './purchases.ts';
 export * from './plugin-log.ts';
 export * from './running-hooks.ts';

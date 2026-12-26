@@ -14,6 +14,17 @@ export const withoutImages = (text: string, isGone: (token: string) => boolean =
 const imagesIn = ({ text, pasteBlocks }: ComposerDraft): readonly PasteBlock[] =>
   pasteBlocks.filter(({ image, token }) => image && text.includes(token));
 
+/** A paste as it was written down. */
+export function readPasteBlock(value: unknown): PasteBlock | undefined {
+  const { token, content, lineCount, image } = (value ?? {}) as Record<string, unknown>;
+  if (typeof token !== 'string') return undefined;
+  if (image !== undefined) {
+    const pasted = AttachmentRecordSchema.safeParse(image);
+    return pasted.success ? { token, content: token, lineCount: 1, image: pasted.data } : undefined;
+  }
+  return typeof content === 'string' && typeof lineCount === 'number' ? { token, content, lineCount } : undefined;
+}
+
 export class DraftImages {
   /** What the file of each session holds, as far as this app wrote or read it. */
   private readonly kept = new Map<string, readonly PasteBlock[]>();
@@ -46,11 +57,7 @@ export class DraftImages {
     const raw = readRegularPrivateFile(join(this.folder, this.fileOf(sessionId)));
     try {
       const blocks: unknown = raw === null ? [] : JSON.parse(raw);
-      return !Array.isArray(blocks) ? [] : blocks.flatMap((block: { readonly token?: unknown; readonly image?: unknown } | null) => {
-        const image = AttachmentRecordSchema.safeParse(block?.image);
-        const token = block?.token;
-        return image.success && typeof token === 'string' ? [{ token, content: token, lineCount: 1, image: image.data }] : [];
-      });
+      return !Array.isArray(blocks) ? [] : blocks.map(readPasteBlock).filter((block) => block?.image !== undefined) as readonly PasteBlock[];
     } catch {
       return [];
     }

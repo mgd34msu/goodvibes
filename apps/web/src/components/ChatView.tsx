@@ -39,6 +39,7 @@ import {
   acpSelection,
   DRIVER_IDS,
   PROGRAM_NAMES,
+  programKey,
   type ApprovalRecord,
   type ApprovalAnswer,
   type ApprovalScope,
@@ -282,7 +283,8 @@ export function ChatView(props: {
   readonly onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   readonly onSelectSession: (sessionId: string, opts?: { readonly freshlyCreated?: boolean | undefined }) => void;
   readonly onEnsureSession: () => Promise<string | undefined>;
-  readonly onOpenSettings: (section?: SettingsSection) => void;
+  /** `row`: the provider, connection or program that is brought into view there. */
+  readonly onOpenSettings: (section?: SettingsSection, row?: string) => void;
   readonly onOpenInspectorTab: (tab: InspectorTab) => void;
   readonly turnInjectionsOverride?: readonly TurnInjectionProvenanceRecord[] | undefined;
 }) {
@@ -345,6 +347,7 @@ export function ChatView(props: {
   const autonomyLevel = stateProp ? stateProp.autonomyLevel : storeAutonomyLevel;
   const defaultDriver = stateProp ? stateProp.defaultDriver : storeDrivers.defaultDriver;
   const drivers = stateProp ? stateProp.drivers : storeDrivers.drivers;
+  const programAccounts = stateProp ? stateProp.programAccounts : storeAccounts;
   const approvals = stateProp ? stateProp.approvals : storeApprovals;
   const secretPrompts = (stateProp ? stateProp.pendingSecretPrompts : storeSecretPrompts)
     .filter((prompt) => secretPromptIn([prompt], activeSessionId));
@@ -1387,7 +1390,7 @@ export function ChatView(props: {
     ? acpAgents.find((agent) => agent.id === selectedAcpAgentId)?.displayName ?? selectedAcpAgentId
     : PROGRAM_NAMES[activeDriverId];
   /** Why the program of the conversation takes no message now. */
-  const programTrouble = activeSession && accountTrouble(stateProp ? stateProp.programAccounts : storeAccounts, program, activeSession.projectId);
+  const programTrouble = activeSession && accountTrouble(programAccounts, program, activeSession.projectId);
   const chooseModel = async (modelId: string | undefined): Promise<void> => {
     const sid = activeSessionId ?? await onEnsureSession();
     if (!sid || !client) return;
@@ -1443,10 +1446,14 @@ export function ChatView(props: {
     return () => {
       cancelled = true;
     };
-  }, [client, activeDriverId, activeSessionId]);
+    // The service sends the accounts anew when an agent was added or removed.
+  }, [client, activeDriverId, activeSessionId, programAccounts]);
 
+  /** In the settings: where the model of the chat comes from, or its program. */
+  const openProviderSettings = (): void =>
+    onOpenSettings('providers', activeDriverId === 'native' ? activeSession?.model?.split('/', 1)[0] : programKey(activeDriverId, program.acpAgentId));
   const signInToProgram = (): void => {
-    if (activeDriverId === 'native') onOpenSettings('providers');
+    if (activeDriverId === 'native') openProviderSettings();
     else setSignInTo(program);
   };
 
@@ -1813,7 +1820,7 @@ export function ChatView(props: {
               onRetry={messages.findLast((m) => m.role === 'user')?.ownTurn ? undefined : () => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
               onSignIn={signInToProgram}
-              onOpenSettings={onOpenSettings}
+              onOpenSettings={(section) => (section === 'providers' ? openProviderSettings() : onOpenSettings(section))}
             />
           );
         })()}
@@ -1824,7 +1831,7 @@ export function ChatView(props: {
         <div className="gv-banner-warn" style={{ margin: '0 14px 8px' }} role="status">
           <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
             <span>{programTrouble}</span>
-            <button type="button" className="gv-btn" onClick={() => onOpenSettings('providers')}>Settings</button>
+            <button type="button" className="gv-btn" onClick={openProviderSettings}>Settings</button>
           </div>
         </div>
       )}

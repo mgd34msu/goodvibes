@@ -65,6 +65,7 @@ function classifyWireControlKind(raw: string): string | null {
 }
 
 const MAX_PRE_AUTH_AUTHORITY_NOTICES_PER_OUTBOUND_CONN = 2;
+const CONNECTING_ENDED = 'This attempt to connect was ended by a newer one, or by disconnecting.';
 /** What a WebSocket reports when the connection broke off instead of being closed. */
 const CLOSED_WITHOUT_A_WORD = 1006;
 
@@ -1678,6 +1679,10 @@ export class WsMeshTransport implements ClusterTransport {
       throw new Error(`Cluster mesh peer "${peerId}" URL must not contain embedded credentials`);
     }
     const httpLike = `${parsedUrl.protocol === 'wss:' ? 'https:' : 'http:'}//${parsedUrl.host}${parsedUrl.pathname}`;
+    const notAnswered = (): Error =>
+      new Error(`No GoodVibes answered at ${parsedUrl.host}. Check the address, and whether that machine is on.`);
+    const notTheOne = (): Error =>
+      new Error(`What answered at ${parsedUrl.host} did not show that it is the machine you meant.`);
     const startResetEpoch = this.resetEpoch;
     const myPeerEpoch = ++this.peerConnectSeq;
     this.peerConnectEpochs.set(peerId, myPeerEpoch);
@@ -1700,7 +1705,7 @@ export class WsMeshTransport implements ClusterTransport {
         throw new Error('WsMeshTransport is closed');
       }
       if (this.resetEpoch !== startResetEpoch || this.peerConnectEpochs.get(peerId) !== myPeerEpoch) {
-        throw new Error(`Outbound connection to cluster mesh peer "${peerId}" was superseded or disconnected`);
+        throw new Error(CONNECTING_ENDED);
       }
     };
 
@@ -1708,7 +1713,7 @@ export class WsMeshTransport implements ClusterTransport {
       checkStillCurrent();
       const uniqueAddresses = [...new Set(resolvedAddresses.filter((addr) => addr.trim().length > 0))];
       if (uniqueAddresses.length === 0) {
-        throw new Error(`DNS resolution returned no usable IP address for cluster mesh peer "${peerId}"`);
+        throw notAnswered();
       }
 
       if (effectiveLocalId) {
@@ -1742,7 +1747,7 @@ export class WsMeshTransport implements ClusterTransport {
         this.outboundSockets.delete(peerId);
         this.rejectOutboundWaiters(
           existing,
-          new Error(`Outbound connection to cluster mesh peer "${peerId}" was superseded or disconnected`),
+          new Error(CONNECTING_ENDED),
         );
         if (wasAuthed && !this.hasAuthenticatedConnectionForPeer(peerId)) {
           this.notifyPeerDisconnected(peerId);
@@ -1772,7 +1777,7 @@ export class WsMeshTransport implements ClusterTransport {
         const remainingAddresses = dialTargets.length - i;
         const remainingBudgetMs = deadlineMs - Date.now();
         if (remainingBudgetMs <= 0) {
-          lastDialError = new Error(`Timed out connecting to cluster mesh peer "${peerId}"`);
+          lastDialError = notAnswered();
           break;
         }
         const attemptTimeoutMs =
@@ -1783,8 +1788,8 @@ export class WsMeshTransport implements ClusterTransport {
         let ws: WsLikeSocket;
         try {
           ws = this.wsFactory(target.dialUrl, target.wsOptions);
-        } catch (err) {
-          lastDialError = err instanceof Error ? err : new Error(String(err));
+        } catch {
+          lastDialError = notAnswered();
           continue;
         }
         if (ws.readyState === 2 || ws.readyState === 3) {
@@ -1793,7 +1798,7 @@ export class WsMeshTransport implements ClusterTransport {
           } catch {
             // ignore
           }
-          lastDialError = new Error(`WebSocket closed before opening for cluster mesh peer "${peerId}"`);
+          lastDialError = notAnswered();
           continue;
         }
 
@@ -1863,7 +1868,7 @@ export class WsMeshTransport implements ClusterTransport {
                 this.notifyPeerAuthenticated(peerId);
                 return;
               }
-              cleanupFailedSocket(new Error(`Server identity authentication failed for cluster mesh peer "${peerId}"`));
+              cleanupFailedSocket(notTheOne());
               return;
             }
             // Before server identity auth completes, allow ONLY mesh.challenge (to complete mutual auth)
@@ -1872,25 +1877,21 @@ export class WsMeshTransport implements ClusterTransport {
             if (controlKind === 'mesh.challenge') {
               state.preAuthChallenges += 1;
               if (state.preAuthChallenges > MAX_PRE_AUTH_CHALLENGES_PER_OUTBOUND_CONN) {
-                cleanupFailedSocket(
-                  new Error(`Pre-auth mesh.challenge limit exceeded for cluster mesh peer "${peerId}"`),
-                );
+                cleanupFailedSocket(notTheOne());
                 return;
               }
               this.armOutboundPreAuthDeadline(peerId, state);
               if (state.preAuthArmedAt !== null) {
                 const now = this.nowFn();
                 if (now < state.preAuthArmedAt || now - state.preAuthArmedAt >= this.preAuthTimeoutMs) {
-                  cleanupFailedSocket(new Error(`Pre-auth timeout exceeded for cluster mesh peer "${peerId}"`));
+                  cleanupFailedSocket(notTheOne());
                   return;
                 }
               }
             } else if (controlKind === 'authority.signed') {
               state.preAuthAuthorityNotices += 1;
               if (state.preAuthAuthorityNotices > MAX_PRE_AUTH_AUTHORITY_NOTICES_PER_OUTBOUND_CONN) {
-                cleanupFailedSocket(
-                  new Error(`Pre-auth authority.signed limit exceeded for cluster mesh peer "${peerId}"`),
-                );
+                cleanupFailedSocket(notTheOne());
                 return;
               }
               if (state.preAuthArmedAt === null) {
@@ -1899,7 +1900,7 @@ export class WsMeshTransport implements ClusterTransport {
               }
               const now = this.nowFn();
               if (now < state.preAuthArmedAt || now - state.preAuthArmedAt >= this.preAuthTimeoutMs) {
-                cleanupFailedSocket(new Error(`Pre-auth timeout exceeded for cluster mesh peer "${peerId}"`));
+                cleanupFailedSocket(notTheOne());
                 return;
               }
             } else {
@@ -1924,7 +1925,7 @@ export class WsMeshTransport implements ClusterTransport {
           state.pendingQueueBytes = 0;
           const wasActive = this.outboundSockets.get(peerId) === state;
           if (wasActive) this.outboundSockets.delete(peerId);
-          this.rejectOutboundWaiters(state, new Error(`WebSocket closed for cluster mesh peer "${peerId}"`));
+          this.rejectOutboundWaiters(state, notTheOne());
           if (wasActive && wasAuthed && !this.hasAuthenticatedConnectionForPeer(peerId)) {
             this.notifyPeerDisconnected(peerId, code === undefined || code === CLOSED_WITHOUT_A_WORD);
           }
@@ -1935,7 +1936,7 @@ export class WsMeshTransport implements ClusterTransport {
         if (ws.readyState !== 1) {
           if (ws.readyState === 2 || ws.readyState === 3) {
             cleanupFailedSocket();
-            lastDialError = new Error(`WebSocket closed before opening for cluster mesh peer "${peerId}"`);
+            lastDialError = notAnswered();
             continue;
           }
           try {
@@ -1945,7 +1946,7 @@ export class WsMeshTransport implements ClusterTransport {
                 if (settled) return;
                 settled = true;
                 cleanupFailedSocket();
-                rejectPromise(new Error(`Timed out connecting to cluster mesh peer "${peerId}"`));
+                rejectPromise(notAnswered());
               }, attemptTimeoutMs);
               unrefTimer(timer);
 
@@ -1956,7 +1957,7 @@ export class WsMeshTransport implements ClusterTransport {
                 if (this.closed || this.outboundSockets.get(peerId) !== state) {
                   const reason = this.closed
                     ? 'WsMeshTransport is closed'
-                    : `Outbound connection to cluster mesh peer "${peerId}" was superseded or disconnected`;
+                    : CONNECTING_ENDED;
                   cleanupFailedSocket();
                   rejectPromise(new Error(reason));
                   return;
@@ -1968,14 +1969,14 @@ export class WsMeshTransport implements ClusterTransport {
                 settled = true;
                 clearTimeout(timer);
                 cleanupFailedSocket();
-                rejectPromise(new Error(`WebSocket connection failed for cluster mesh peer "${peerId}"`));
+                rejectPromise(notAnswered());
               });
               ws.addEventListener('close', () => {
                 if (settled) return;
                 settled = true;
                 clearTimeout(timer);
                 cleanupFailedSocket();
-                rejectPromise(new Error(`WebSocket closed before opening for cluster mesh peer "${peerId}"`));
+                rejectPromise(notAnswered());
               });
             });
           } catch (err) {
@@ -1992,7 +1993,7 @@ export class WsMeshTransport implements ClusterTransport {
       }
 
       if (!openWs || !openState || !openCleanup) {
-        throw lastDialError ?? new Error(`WebSocket connection failed for cluster mesh peer "${peerId}"`);
+        throw lastDialError ?? notAnswered();
       }
 
       const ws = openWs;
@@ -2001,12 +2002,9 @@ export class WsMeshTransport implements ClusterTransport {
 
       const assertSocketStillLive = (): void => {
         if (this.closed || this.outboundSockets.get(peerId) !== state || ws.readyState !== 1) {
-          const reason = this.closed
-            ? 'WsMeshTransport is closed'
-            : ws.readyState !== 1
-              ? `WebSocket closed for cluster mesh peer "${peerId}"`
-              : `Outbound connection to cluster mesh peer "${peerId}" was superseded or disconnected`;
-          const err = new Error(reason);
+          const err = !this.closed && ws.readyState !== 1
+            ? notTheOne()
+            : new Error(this.closed ? 'WsMeshTransport is closed' : CONNECTING_ENDED);
           cleanupFailedSocket(err);
           throw err;
         }
@@ -2027,7 +2025,7 @@ export class WsMeshTransport implements ClusterTransport {
           const timer = setTimeout(() => {
             if (settled) return;
             settled = true;
-            const err = new Error(`Timed out waiting for mutual Ed25519 authentication with cluster mesh peer "${peerId}"`);
+            const err = notTheOne();
             cleanupFailedSocket(err);
             rejectAuth(err);
           }, remainingMs);
@@ -2070,7 +2068,7 @@ export class WsMeshTransport implements ClusterTransport {
       this.outboundSockets.delete(peerId);
       this.rejectOutboundWaiters(
         out,
-        new Error(`Outbound connection to cluster mesh peer "${peerId}" was superseded or disconnected`),
+        new Error(CONNECTING_ENDED),
       );
     }
     const inboundToClose: Array<ServerWebSocket<InboundPeerSocketData>> = [];

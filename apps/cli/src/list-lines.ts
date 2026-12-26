@@ -1,0 +1,174 @@
+/** What a person reads of the lists of the modules: on the command line, and in a chat that runs line by line. */
+import { stateWords } from '@goodvibes/client-runtime';
+import { tailscaleText, type TailscaleState } from '@goodvibes/client-runtime/tailscale';
+import { firstChars, hookText, SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedHook, type ScheduleList } from '@goodvibes/contracts';
+import { sanitizeDisplayText as clean, stripAllAnsi } from './tui/ansi-sanitize.ts';
+
+const SHOWN_OF_A_MEMORY = 100;
+
+interface InProject {
+  /** The name of its project. */
+  readonly project?: string | undefined;
+}
+
+/** One line for each, or what is said when there is none. */
+const linesOf = <T>(rows: readonly T[], whenNone: string, partsOf: (row: T) => readonly string[]): string =>
+  rows.length === 0
+    ? `${whenNone}\n`
+    : rows.map((row) => `  ${partsOf(row).map(clean).filter((part) => part !== '').join('  ')}\n`).join('');
+
+const inProject = (project: string | undefined): string => (project ? `in ${project}` : '');
+const onOrOff = (isOn: boolean): string => (isOn ? '[on ]' : '[off]');
+
+/** What became of one of them. `isDone` false: the service did not know the ID. */
+export const changedLine = (what: string, id: string, isDone: boolean | undefined, did: string): string =>
+  (isDone === false ? `There is no ${what} "${clean(id)}".\n` : `The ${what} ${clean(id)} is ${did}.\n`);
+
+/** The rows with the names of their projects. */
+export const withProject = <T extends { readonly projectId?: string | undefined }>(
+  rows: readonly T[], projects: ReadonlyArray<{ readonly id: string; readonly name: string }>,
+): Array<T & InProject> => rows.map((row) => ({ ...row, project: projects.find(({ id }) => id === row.projectId)?.name }));
+
+export interface ListedMemory { readonly id: string; readonly title: string; readonly content: string }
+
+export const memoryLines = (memories: readonly ListedMemory[], isSearch: boolean): string =>
+  linesOf(memories, isSearch ? 'No memory has these words.' : 'There are no memories yet.', ({ id, title, content }) => {
+    const whole = clean(content);
+    const shown = firstChars(whole, SHOWN_OF_A_MEMORY);
+    return [id, `${title}: ${shown}${shown === whole ? '' : '…'}`];
+  });
+
+export const knowledgeLines = (entries: ReadonlyArray<{ readonly id: string; readonly title: string }>, isSearch: boolean): string =>
+  linesOf(entries, isSearch ? 'No entry has these words.' : 'There are no entries yet.', ({ id, title }) => [id, title]);
+
+export interface ListedSkill extends InProject {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly reviewState?: string | undefined;
+  readonly enabled?: boolean | undefined;
+  readonly problem?: string | undefined;
+}
+
+/** `find`: the command that looks for new ones. */
+export const skillLines = (skills: readonly ListedSkill[], find: string): string =>
+  linesOf(skills, `There are no skills yet. \`${find}\` looks for them.`, (skill) => [
+    `${skill.id} [${skill.reviewState ?? 'approved'}, ${skill.enabled === false ? 'off' : 'on'}]`,
+    `${skill.name}: ${skill.description} (${skill.project ? 'this project' : 'all projects'})`,
+    skill.problem ?? '',
+  ]);
+
+export const foundSkillsLine = (skills: readonly unknown[]): string => `Found ${skills.length} ${skills.length === 1 ? 'skill' : 'skills'}.\n`;
+
+export interface ChangedSkill { readonly id: string; readonly reviewState?: string | undefined; readonly enabled?: boolean | undefined }
+
+export const changedSkillLine = ({ id, reviewState = 'approved', enabled }: ChangedSkill): string =>
+  `${clean(id)}: ${clean(reviewState)}, switched ${enabled === false ? 'off' : 'on'}.\n`;
+
+export const hookLines = (hooks: readonly ListedHook[]): string =>
+  linesOf(hooks, 'There are no hooks yet.', (hook) => [hook.id, `${hook.name}: ${hookText(hook)}`]);
+
+export function scheduleLines({ schedules, defaultTimeZone, areOn }: Omit<ScheduleList, 'schedules'> & {
+  readonly schedules: ReadonlyArray<ScheduleList['schedules'][number] & InProject>;
+}): string {
+  const lines = linesOf(schedules, 'There are no schedules yet.', (schedule) => [
+    onOrOff(schedule.enabled), schedule.id, scheduleTimeText(schedule, defaultTimeZone), schedule.name, inProject(schedule.project),
+  ]);
+  return schedules.length > 0 && areOn === false ? `  ${SCHEDULES_AND_WATCHERS.whenOff}\n${lines}` : lines;
+}
+
+export interface ListedWorkflow extends InProject { readonly id: string; readonly name: string }
+
+export const workflowLines = (workflows: readonly ListedWorkflow[]): string =>
+  linesOf(workflows, 'There are no workflows yet.', ({ id, name, project }) => [id, name, inProject(project)]);
+
+export interface ListedRun { readonly runId: string; readonly workflowId: string; readonly status: string }
+
+export const workflowRunLines = (runs: readonly ListedRun[]): string =>
+  linesOf(runs, 'No workflow has run yet.', ({ runId, workflowId, status }) => [runId, workflowId, `[${stateWords(status)}]`]);
+
+/** `runs`: the command that shows how it goes. */
+export const startedRunLine = (runId: string, runs: string): string => `The workflow has started (${clean(runId)}). \`${runs}\` shows how it goes.\n`;
+
+export interface EndedStep {
+  readonly stepId: string;
+  readonly status: string;
+  readonly output?: string | undefined;
+  readonly error?: string | undefined;
+}
+
+const indented = (text: string | undefined): string =>
+  (text?.trim() ? `${stripAllAnsi(text).trimEnd().replace(/^/gm, '    ')}\n` : '');
+
+/** How a run has ended, and what each step gave. */
+export const endedRunLines = ({ runId, status, results = [] }: {
+  readonly runId: string; readonly status: string; readonly results?: readonly EndedStep[] | undefined;
+}): string => `The workflow's run ${clean(runId)}: ${clean(stateWords(status))}.\n${results
+  .map((step) => `  ${clean(step.stepId)}  [${clean(stateWords(step.status))}]\n${indented(step.error)}${indented(step.output)}`)
+  .join('')}`;
+
+export interface ListedChannel { readonly id: string; readonly kind: string; readonly label: string; readonly enabled: boolean }
+
+export const channelLines = (channels: readonly ListedChannel[]): string =>
+  linesOf(channels, 'There are no channels yet.', ({ id, kind, label, enabled }) => [onOrOff(enabled), id, `(${kind})`, label]);
+
+export const sentLine = (channelId: string): string => `Sent to ${clean(channelId)}.\n`;
+
+export const tailscaleLine = (state: TailscaleState): string => `${clean(tailscaleText(state))}\n`;
+
+export interface TailscaleDevice { readonly hostName?: string | undefined; readonly dnsName?: string | undefined; readonly online?: boolean | undefined }
+
+export const tailscaleDeviceLines = (devices: readonly TailscaleDevice[]): string =>
+  linesOf(devices, 'No other device is in your Tailscale network.', ({ hostName, dnsName, online }) => [
+    hostName || dnsName || 'a device without a name', hostName && dnsName ? dnsName : '', online ? 'online' : 'offline',
+  ]);
+
+export interface ListedSshHost { readonly id: string; readonly label: string; readonly username: string; readonly host: string; readonly port: number }
+
+export const sshHostLines = (hosts: readonly ListedSshHost[]): string =>
+  linesOf(hosts, 'There are none yet. Add one in the web app under Places, Machines, SSH Hosts.', ({ id, label, username, host, port }) => [
+    id, `${label} (${username}@${host}:${port})`,
+  ]);
+
+export interface ListedMachine { readonly id: string; readonly label: string; readonly online: boolean; readonly draining: boolean }
+
+export const machineLines = (machines: readonly ListedMachine[]): string =>
+  linesOf(machines, 'No machine shares the work yet.', ({ id, label, online, draining }) => [
+    id, `${label}: ${online ? 'can be reached' : "can't be reached"}${draining ? ', takes no work from the others' : ''}`,
+  ]);
+
+export const machineForTaskLine = (machine: { readonly label: string } | null): string =>
+  (machine ? `The task would go to ${clean(machine.label)}.\n` : 'No machine can take such a task now.\n');
+
+export interface OpenPage { readonly pageId: string; readonly title: string; readonly url: string }
+
+export const pageLines = (pages: readonly OpenPage[]): string =>
+  linesOf(pages, 'No page is open.', ({ pageId, title, url }) => [pageId, title ? `${title} (${url})` : url]);
+
+export interface WatchedChecks extends InProject {
+  readonly id: string;
+  readonly owner: string;
+  readonly repo: string;
+  readonly ref: string;
+  readonly lastStatus: string;
+  readonly failingChecks?: readonly string[] | undefined;
+  /** Why they could not be read the last time. */
+  readonly lastError?: string | undefined;
+}
+
+const CHECKS: Readonly<Record<string, string>> = { pending: 'not finished', passing: 'passed', failing: 'failed' };
+
+export const watchedChecksLines = (watched: readonly WatchedChecks[]): string =>
+  linesOf(watched, 'Nothing is watched yet.', ({ id, owner, repo, ref, lastStatus, failingChecks = [], lastError, project }) => [
+    id,
+    `${owner}/${repo} ${ref}: ${CHECKS[lastStatus] ?? lastStatus}${lastStatus === 'failing' && failingChecks.length > 0 ? ` (${failingChecks.join(', ')})` : ''}`,
+    inProject(project),
+    lastError ? `The last look failed: ${lastError}` : '',
+  ]);
+
+export interface ReadCheck { readonly name: string; readonly status: string; readonly conclusion?: string | null | undefined }
+
+/** The checks of one branch, below how they stand together. */
+export const checkLines = ({ target, checks }: { readonly target: WatchedChecks; readonly checks: readonly ReadCheck[] }): string =>
+  watchedChecksLines([{ ...target, failingChecks: [] }])
+  + linesOf(checks, 'There are no checks yet.', ({ name, status, conclusion }) => [`${name}: ${status === 'completed' ? conclusion ?? 'done' : 'not finished'}`]);

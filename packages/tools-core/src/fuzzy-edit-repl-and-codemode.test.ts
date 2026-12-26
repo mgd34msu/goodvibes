@@ -1876,7 +1876,7 @@ describe('Sandboxed JS Plugin Worker, Ed25519 Trust & SHA-256 Capability Bundles
             ref: 'main',
             sha256: '0'.repeat(64),
           },
-          { allowLocalhostUrl: true, cwd: srvWs },
+          { allowLocalhostUrl: true },
         ),
       ).rejects.toThrow(BundlePinRefusal);
       expect(redirectTargetHit).toBe(false);

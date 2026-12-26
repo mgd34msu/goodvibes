@@ -3,27 +3,22 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import type { ModuleContext } from '@goodvibes/contracts';
-import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { ManagedPolicy } from '@goodvibes/policy';
-import {
-  pinnedHttpRequestAnyAddress,
-  readBoundedTextStream,
-  removeTreeSync,
-  resolveSafePublicDestination,
-} from '@goodvibes/sandbox';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import {
   computeEd25519SpkiFingerprint,
   computePluginDirectorySnapshot,
   fetchAndVerifyBundle,
+  fetchCatalog,
   installVerifiedBundle,
   KNOWN_BUNDLE_TRUST_KINDS,
   listInstalledBundles,
   MAX_MANIFEST_BYTES,
-  MAX_MARKETPLACE_INDEX_BYTES,
   parseMarketplaceIndex,
   PLUGIN_NAME_RE,
   planBundleActivation,
   PluginTrustStore,
+  readCatalogFile,
   readRegularFileNoFollow,
   removePluginFolders,
   resolveEffectiveRuntimeTrustTier,
@@ -44,7 +39,6 @@ import {
 import type { DaemonContext } from './daemon-context.ts';
 import type { PanelTables } from './panel-tables.ts';
 
-const CATALOG_FETCH_TIMEOUT_MS = 30_000;
 const CATALOG_SEQUENCES_SETTING_KEY = 'plugins.catalog.sequences';
 const BUNDLE_KIND_SCHEMA = z.enum(['plugin', 'skill', 'hook-pack', 'policy-pack']);
 const KNOWN_KIND_SET: ReadonlySet<string> = new Set<string>(KNOWN_BUNDLE_TRUST_KINDS);
@@ -427,49 +421,9 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
         if (p.url !== undefined && !isHttp) {
           throw new Error('plugins.catalog.browse "url" must be an https:// URL.');
         }
-        if (isHttp) {
-          // Strict SSRF-pinned HTTPS via @goodvibes/sandbox (blocks HTTP, loopback, RFC1918, cloud metadata, DNS rebinding)
-          const signal = AbortSignal.any([AbortSignal.timeout(CATALOG_FETCH_TIMEOUT_MS), ...(call ? [call.signal] : [])]);
-          const dest = await resolveSafePublicDestination(target, undefined, { requireHttps: true, signal });
-          const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-            method: 'GET',
-            headers: {
-              accept: 'application/json',
-              'user-agent': `GoodVibes-Catalog/${GOODVIBES_VERSION}`,
-            },
-            signal,
-          });
-          if (resp.status >= 300 && resp.status < 400) {
-            await resp.body?.cancel().catch(() => {});
-            throw new Error(`HTTP redirects are not allowed for marketplace catalog fetches (HTTP ${resp.status}).`);
-          }
-          if (!resp.ok) {
-            await resp.body?.cancel().catch(() => {});
-            throw new Error(`Failed to fetch marketplace catalog: HTTP ${resp.status}`);
-          }
-          const bounded = await readBoundedTextStream(resp, MAX_MARKETPLACE_INDEX_BYTES);
-          if (bounded.truncated) {
-            throw new Error(`Marketplace catalog exceeded ${MAX_MARKETPLACE_INDEX_BYTES} byte limit.`);
-          }
-          try {
-            rawParsed = JSON.parse(bounded.text);
-          } catch {
-            throw new Error('Marketplace catalog response is not valid JSON.');
-          }
-        } else {
-          const absPath = resolve(target);
-          let fileText: string;
-          try {
-            fileText = readRegularFileNoFollow(absPath, MAX_MARKETPLACE_INDEX_BYTES).toString('utf8');
-          } catch (err) {
-            throw new Error(`Unable to read catalog file: ${err instanceof Error ? err.message : String(err)}`);
-          }
-          try {
-            rawParsed = JSON.parse(fileText);
-          } catch {
-            throw new Error('Catalog file is not valid JSON.');
-          }
-        }
+        rawParsed = isHttp
+          ? await fetchCatalog(target, { stop: call?.signal, requireHttps: true })
+          : readCatalogFile(resolve(target));
       }
 
       const index = parseAndRecordCatalog(rawParsed, {
@@ -496,7 +450,6 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
               publisherKeyFingerprint: index.publisherKeyFingerprint,
             }
           : {}),
-        index,
         bundles: index.bundles.map((entry) => ({
           ...entry,
           allowedByPolicy: isPluginAllowedByAllowlist(entry.id, allowedPlugins, entry.kind),
@@ -527,17 +480,19 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       ref: z.string().trim().min(1).optional(),
       bundleId: z.string().trim().min(1).optional(),
       catalogIndex: z.unknown().optional(),
+      /** What the catalog says of the key that has signed the plugin. */
+      manifestPubkeyFingerprint: z.string().trim().regex(/^[0-9a-fA-F]{64}$/).optional(),
       trustedPublisherFingerprints: z.array(z.string().trim().min(1)).optional(),
       publicKeyPem: z.string().trim().min(1).optional(),
       requireManifestSignature: z.boolean().optional(),
       previewOnly: z.boolean().optional(),
     }),
-    handler: async (p) => {
+    handler: async (p, call) => {
       assertThirdPartyPolicyAllows('plugins.bundles.install');
 
       let resolvedSource: PinnedBundleSource | undefined;
       let expectedBundleId = p.bundleId;
-      let expectedManifestPubkeyFingerprint: string | undefined;
+      let expectedManifestPubkeyFingerprint = p.manifestPubkeyFingerprint?.toLowerCase();
 
       if (p.catalogIndex !== undefined) {
         const verifiedCatalog = parseAndRecordCatalog(p.catalogIndex, {
@@ -595,7 +550,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       }
 
       // Fetch and verify exact 64-hex SHA-256 digest (strict SSRF-pinned HTTPS for remote sources; never allow localhost bypass)
-      const verified = await fetchAndVerifyBundle(resolvedSource, { allowLocalhostUrl: false });
+      const verified = await fetchAndVerifyBundle(resolvedSource, { stop: call?.signal });
       const unpacked = unpackBundleArchive(verified.bytes);
 
       if (expectedBundleId !== undefined && unpacked.manifest.id !== expectedBundleId) {
@@ -612,7 +567,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
       if ((p.requireManifestSignature === true || expectedManifestPubkeyFingerprint !== undefined) && !p.publicKeyPem) {
         throw new Error(
           expectedManifestPubkeyFingerprint !== undefined
-            ? `publicKeyPem is required because the signed catalog pins manifestPubkeyFingerprint (${expectedManifestPubkeyFingerprint}).`
+            ? `The catalog says which key has signed "${unpacked.manifest.id}". To check that, enter the public key of its publisher under "Trust" first. Its fingerprint is ${expectedManifestPubkeyFingerprint}.`
             : 'publicKeyPem is required when requireManifestSignature is true.',
         );
       }
@@ -621,7 +576,7 @@ export function registerPluginAdminRpcs(ctx: ModuleContext, daemon: DaemonContex
           const actualSpkiFp = computeEd25519SpkiFingerprint(p.publicKeyPem);
           if (actualSpkiFp !== expectedManifestPubkeyFingerprint) {
             throw new Error(
-              `Manifest public key fingerprint mismatch (catalog expects ${expectedManifestPubkeyFingerprint}, got ${actualSpkiFp}).`,
+              `The catalog says that another key has signed "${unpacked.manifest.id}" than the one under "Trust": the one with the fingerprint ${expectedManifestPubkeyFingerprint}, not ${actualSpkiFp}.`,
             );
           }
         }

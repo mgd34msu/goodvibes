@@ -76,7 +76,7 @@ export function classifyTurnFailure(rawError: string): ClassifiedTurnFailure {
   if (saysNoAnswer(beginning.split(' (fallbacks failed: ')[0] ?? '')) return connectionFailed;
 
   if (
-    /\b(401|403|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication|not logged in|oauth|token expired|missing\b[^\n]{0,80}api[_\s-]?key)\b/.test(lower)
+    /\b(401|403|unauthorized|invalid[_\s-]?api[_\s-]?key|authentication|not logged in|credentials not configured|oauth|token expired|missing\b[^\n]{0,80}api[_\s-]?key)\b/.test(lower)
   ) {
     return {
       category: 'auth',

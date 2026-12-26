@@ -22,7 +22,7 @@ const ROW = { height: 'calc(1lh + 9px)' };
 /** All rows of a sheet, which can still be coming. Of a large one, only what is near the visible part is in the page. */
 export function SheetTable({ rows }: { readonly rows: Rows }) {
   const { longest } = rows;
-  if (rows.length > PLAIN_ROWS || rows.length * longest.length > PLAIN_CELLS) {
+  if (rows.length > PLAIN_ROWS || longest.length > PLAIN_COLUMNS || rows.length * longest.length > PLAIN_CELLS) {
     const partRows = Math.min(50, Math.max(5, Math.floor(2000 / longest.length)));
     return <LongSheet key={partRows} rows={rows} longest={longest} partRows={partRows} />;
   }

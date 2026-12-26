@@ -403,21 +403,7 @@ describe('CLI `goodvibes plugin` & `goodvibes plugin bundles`', () => {
       pinnedRequestImpl: async () => new Response('', { status: 302, headers: { location: 'http://127.0.0.1/secret' } }),
     });
     expect(redirCode).toBe(1);
-    expect(JSON.parse(out3).error).toContain('sends on to another one');
-
-    // 4. Custom `fetchImpl` injection continues to work cleanly for unit tests
-    let out4 = '';
-    const customFetchCode = await handlePluginSubcommand({
-      subArgs: ['bundles', 'browse', 'https://catalog.example.test/custom.json', '--json'],
-      cwd: work,
-      dataDir,
-      output: 'json',
-      out: (s) => { out4 += s; },
-      errOut: () => {},
-      fetchImpl: (async () => new Response(catalogPayload, { status: 200 })) as unknown as typeof fetch,
-    });
-    expect(customFetchCode).toBe(0);
-    expect(JSON.parse(out4).index.bundles[0].id).toBe('pinned-bundle');
+    expect(JSON.parse(out3).error).toContain('leads on to http://127.0.0.1/secret');
   });
 
   test('bundle uninstall revokes matching trust-store record so re-install starts untrusted', async () => {

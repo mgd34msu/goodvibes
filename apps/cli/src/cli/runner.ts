@@ -355,6 +355,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         stdin: options.stdin,
         stdinText: options.stdinText,
         isTty: options.isTty ?? Boolean(process.stdin.isTTY && process.stdout.isTTY),
+        isReadByPerson: options.isTty ?? (options.stdout === undefined && process.stdout.isTTY),
         accessible: parsed.accessible,
         noColor: parsed.noColor,
         pickerImpl: options.pickerImpl,

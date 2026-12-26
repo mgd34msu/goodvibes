@@ -116,7 +116,16 @@ export {
 export { asTyped, stopCommand } from './stop-command.ts';
 export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { keepBrowserFoldersIn, knownBrowserFolders } from './browser-profiles.ts';
-export { assertLeadsWhereAdded, placesClosedToCommands, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
+export {
+  assertLeadsWhereAdded,
+  placesClosedToCommands,
+  projectPlacesNow,
+  takeProjectPlaces,
+  useProjectPlaces,
+  whyNotThere,
+  type PlacesNow,
+  type ProjectPlaces,
+} from './project-places.ts';
 export {
   buildSanitizedEnv,
   DANGEROUS_INJECTION_ENV_KEYS,

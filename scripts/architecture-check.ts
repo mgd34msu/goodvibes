@@ -24,6 +24,8 @@ const ALLOWED_DIRECT_SPAWN_FILES = new Set([
   // Unsupervised auto-update self-relaunch: spawns the swapped product-owned daemon binary
   // detached (`detached: true, stdio: 'ignore'`) + `unref()` after releasing port & SQLite lock.
   'apps/daemon/src/relaunch.ts',
+  // Starts this program itself after an update, and stays until the new version runs.
+  'apps/daemon/src/start-watched.ts',
   // Starts this program itself to read pictures and PDFs, without any of the user's environment.
   'packages/documents/src/media-worker.ts',
   // Starts the finishing of an update that was cut off, before any package can be loaded.

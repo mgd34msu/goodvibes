@@ -346,6 +346,8 @@ export interface McpClientEntry {
   readonly project?: string | undefined;
 }
 
+export type RemovedMcpServer = Pick<McpConnectConfig, 'id' | 'transport' | 'command' | 'url' | 'project'>;
+
 export interface McpConnectConfig {
   readonly id: string;
   readonly transport?: 'stdio' | 'http' | 'sse' | undefined;
@@ -693,9 +695,13 @@ export interface DaemonContext {
     work: (client: McpClientEntry['client']) => Promise<T>,
     options?: { readonly signal?: AbortSignal | undefined },
   ) => Promise<T>;
-  hasCallsAt:(client: McpClientEntry['client']) => boolean;
-  /** Stops a connection that is not used any more, once its calls have ended, and does `then` after that. It doesn't wait for the calls. */
-  stopMcpClient: (client: McpClientEntry['client'], then?: () => void) => Promise<void>;
+  /**
+   * Stops a connection that is not used any more, once its calls have ended. It doesn't wait for them. `removed` is the
+   * server it was for, when that goes with it.
+   */
+  stopMcpClient: (client: McpClientEntry['client'], removed?: RemovedMcpServer) => Promise<void>;
+  /** The servers that were removed while calls ran at them, until those have ended. Another server may have such a name by now. */
+  removedMcpServersWithCalls: () => readonly RemovedMcpServer[];
   /** Why a program of the server is still there after it was stopped; nothing when none is. */
   whyMcpProgramIsLeft: (id: string) => string | undefined;
   cancelMcpReconnect: (id: string) => void;

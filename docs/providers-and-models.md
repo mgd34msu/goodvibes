@@ -110,6 +110,7 @@ Selecting a model or driver in **any** surface — TUI `/model`, `/driver`, `Mod
 
 - The driver is kept as `drivers.default`. New sessions (`/new`, fresh `goodvibes` launch, WebUI New Chat, `goodvibes run`) start with it.
 - The model and the thinking level belong to the program that answers the session. GoodVibes' own agent keeps them as `model.default` and `model.reasoningEffort`. Every other program, and every ACP agent, keeps its own, for example `drivers.codex.model`, together with the other [options of its models](#working-with-another-agent-program). When you switch the program, you get the model and the options you last picked for it.
+- GoodVibes' own agent asks an OpenAI model for the thinking level you chose. A model that does not have it gets the nearest one it has, by what `models.dev` says; one that has none, or whose provider refuses the level, answers without. The chat says so once.
 - Explicit `--model <id>` or `--driver <id>` CLI flags override a single invocation without overwriting your saved defaults.
 - `/model default` goes back to automatic selection, or to the default of the program that answers the session.
 
@@ -133,6 +134,8 @@ GoodVibes' own agent gives a model every file in the fullest form it reads, whet
 ## Streaming Resilience Across All 4 Native Wire Protocols
 
 All four native streaming adapters (`openai`, `openai-responses`, `anthropic`, `google`) use `classifyResponseStream` to inspect `Content-Type` case-insensitively and peek leading bytes without full-body buffering. Backends or proxies that return SSE frames (`event:` / `data:`) with missing or mismatched `Content-Type` headers (including `chatgpt.com/backend-api/codex/responses`) stream live without JSON parse failures.
+
+OpenAI itself is asked at `/responses`, where all its models work with tools. GitHub Copilot is asked at the address its list names for each model. Every other server in OpenAI's format, also your own proxy in front of OpenAI, is asked at `/chat/completions`, and at `/responses` when it answers that a model is only there.
 
 ---
 

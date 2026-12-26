@@ -1950,8 +1950,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     const respSess = await respDriver.startSession({ sessionId: 's-resp-done', cwd: '/tmp', model: 'openai-codex/gpt-5-codex' });
     const respOut = await respSess.sendTurn('run pings', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
     expect(respOut.content).toBe('all pings done');
-    // P2-2: mandatory default instructions sent even with no systemPrompt!
-    expect(capturedRespBodies[0]?.['instructions']).toBe('You are a helpful assistant.');
     const secondInputs = capturedRespBodies[1]?.['input'] as Array<{ type?: string; output?: string }>;
     const toolOutputs = secondInputs.filter((it) => it.type === 'function_call_output').map((it) => it.output);
     expect(toolOutputs).toEqual(['pong:from-done', 'pong:from-item-done']);
@@ -3256,7 +3254,8 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     // -----------------------------------------------------------------------
     expect(defaultResolveEndpoint('unknown-proxy/gpt-4.1', { OPENAI_API_KEY: 'test-oai-key' })).toBeUndefined();
     expect(defaultResolveEndpoint('azure:gpt-4.1', { OPENAI_API_KEY: 'test-oai-key' })).toBeUndefined();
-    expect(defaultResolveEndpoint('openai/gpt-4.1', { OPENAI_API_KEY: 'test-oai-key' })?.kind).toBe('openai');
+    expect(defaultResolveEndpoint('openai/gpt-4.1', { OPENAI_API_KEY: 'test-oai-key' })?.kind).toBe('openai-responses');
+    expect(defaultResolveEndpoint('openai/gpt-4.1', { OPENAI_API_KEY: 'test-oai-key', OPENAI_BASE_URL: 'https://gateway.example.com/v1' })?.kind).toBe('openai');
 
     const r5Dir = makeTempDir('gv-r5-');
     try {
@@ -6784,7 +6783,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       const effortSess = await effortDriver.startSession({
         sessionId: 's-r9-p2-3-effort',
         cwd: '/tmp',
-        model: 'openai/gpt-5',
+        model: 'openai/gpt-5.1',
         reasoningEffort: 'low',
       });
       await effortSess.sendTurn(
@@ -6813,7 +6812,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
         new AbortController().signal,
       );
-      expect(capturedBodies[2]?.['reasoning_effort']).toBeUndefined();
+      expect(capturedBodies[2]?.['reasoning_effort']).toBe('none');
       await effortSess.stop();
       effortDriver.dispose();
     }

@@ -117,8 +117,7 @@ import {
   type WireMessage,
 } from './wire-shared.ts';
 import { HeaderRateLimitTracker } from './usage-probe.ts';
-import { callOpenAiCompatible, forgetRefusedFields } from './wire-openai-chat.ts';
-import { callOpenAiResponses } from './wire-openai-responses.ts';
+import { callOpenAi, forgetRefusals } from './wire-openai.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
 import {
@@ -601,7 +600,8 @@ export class NativeAgentDriver implements AgentDriver {
       codexAuth: this.codexAuth,
       copilotAuth: this.copilotAuth,
       onContextWindows: (windows) => this.contextWindows.recordProviderReportedWindows(windows),
-      onInputs: (models) => this.modelCatalog.inputs.list(models),
+      onAbout: (models) => this.modelCatalog.inputs.list(models),
+      endpointsOf: (model) => this.modelCatalog.inputs.of(model).endpoints,
     };
   }
 
@@ -650,7 +650,8 @@ export class NativeAgentDriver implements AgentDriver {
   /** Takes over what was just read of a connection, so that its models are there at once, or forgets one that is gone. */
   connectionChanged(id: string, listed: readonly ListedModel[] = []): void {
     this.providerHealth.clearProvider(id);
-    forgetRefusedFields();
+    forgetRefusals();
+    this.modelCatalog.inputs.forget(id);
     const spec = this.loadCustomProviders().find((p) => p.id === id);
     if (!spec || listed.length === 0) {
       this.modelCatalog.forgetList(id);
@@ -659,6 +660,7 @@ export class NativeAgentDriver implements AgentDriver {
     this.modelCatalog.keepList(id, [...new Set(listed.map((model) => `${id}/${model.id}`))], connectionMark(spec));
     this.contextWindows.recordProviderReportedWindows(listed.flatMap(({ id: model, window }) =>
       (window === undefined ? [] : [[`${id}/${model}`, window] as const])));
+    this.modelCatalog.inputs.list(listed.flatMap(({ id: model, about }) => (about ? [[`${id}/${model}`, about] as const] : [])));
   }
 
   /** Return lowercased IDs of configured custom providers (including GOODVIBES_LOCAL_ENDPOINTS) for prefix parsing. */
@@ -853,6 +855,8 @@ export class NativeAgentDriver implements AgentDriver {
     let lastAnswering: string | undefined;
     /** The models that answered since another one was chosen. Of those that take over for it, each is new only once. */
     const answeredFor = { chosen: undefined as string | undefined, models: new Set<string>() };
+    /** What was said about thinking levels. It holds for every answer, and is said with the first. */
+    const saidOfLevels = new Set<string>();
     // Always instantiate the lightweight PromptCacheWarmer (allocates zero timers when `enabled: false`)
     // so toggling `promptCache.warming.enabled` from false -> true or updating `budgetAlertUsd` activates
     // live warming on already-running sessions immediately.
@@ -1392,9 +1396,6 @@ export class NativeAgentDriver implements AgentDriver {
           const extraSecrets = this.getEffectiveSecretValues();
           const effectiveRetryOpts = extra?.canRetry ? { ...retryOpts, canRetry: extra.canRetry } : retryOpts;
           const callSignal = extra?.signal ?? localAbort.signal;
-          const epWithSession: NativeProviderEndpoint = ep.kind === 'openai-responses'
-            ? { ...ep, headers: { ...(ep.headers ?? {}), session_id: sessionOpts.sessionId } }
-            : ep;
           const window = this.contextWindows.resolve(mdl);
           const isWindowKnown = window.provenance !== 'fallback' && window.provenance !== 'accepted_floor';
           /**
@@ -1410,9 +1411,9 @@ export class NativeAgentDriver implements AgentDriver {
           const roomForAnswer = isWindowKnown && usualAnswer !== undefined && roomLeft < usualAnswer ? Math.max(shortestRoom, roomLeft) : undefined;
           const runWireCall = async (msgs: readonly WireMessage[], wireTools: readonly CoreToolDefinition[]): Promise<ParsedLlmResponse> => {
             const ask = (longestAnswer: number | undefined): Promise<ParsedLlmResponse> => {
-              if (epWithSession.kind === 'anthropic') {
+              if (ep.kind === 'anthropic') {
                 return callAnthropic(
-                  epWithSession,
+                  ep,
                   mdl,
                   msgs,
                   wireTools,
@@ -1436,9 +1437,9 @@ export class NativeAgentDriver implements AgentDriver {
                   extraSecrets,
                 );
               }
-              if (epWithSession.kind === 'google') {
+              if (ep.kind === 'google') {
                 return callGemini(
-                  epWithSession,
+                  ep,
                   mdl,
                   msgs,
                   wireTools,
@@ -1453,23 +1454,8 @@ export class NativeAgentDriver implements AgentDriver {
                   this.modelCatalog.thinkingOf(mdl),
                 );
               }
-              if (epWithSession.kind === 'openai-responses') {
-                return callOpenAiResponses(
-                  epWithSession,
-                  mdl,
-                  msgs,
-                  wireTools,
-                  cbs,
-                  callSignal,
-                  fetchImpl,
-                  reasoningEffort,
-                  effectiveRetryOpts,
-                  { noCacheWrite: extra?.noCacheWrite, customProviderIds, longestAnswer },
-                  extraSecrets,
-                );
-              }
-              return callOpenAiCompatible(
-                epWithSession,
+              return callOpenAi(
+                ep,
                 mdl,
                 msgs,
                 wireTools,
@@ -1478,7 +1464,22 @@ export class NativeAgentDriver implements AgentDriver {
                 fetchImpl,
                 reasoningEffort,
                 effectiveRetryOpts,
-                { noCacheWrite: extra?.noCacheWrite, sessionId: sessionOpts.sessionId, providerId: provId, customProviderIds, longestAnswer },
+                {
+                  noCacheWrite: extra?.noCacheWrite,
+                  sessionId: sessionOpts.sessionId,
+                  providerId: normProvId,
+                  customProviderIds,
+                  longestAnswer,
+                  thinking: this.modelCatalog.thinkingOf(mdl),
+                  endpoints: this.modelCatalog.inputs.of(mdl).endpoints,
+                  onNote: (note) => {
+                    if (saidOfLevels.has(note)) return;
+                    saidOfLevels.add(note);
+                    sayNote(note);
+                  },
+                  isWithoutThinking: isThinkingRefused,
+                  onThinkingRefused,
+                },
                 extraSecrets,
               );
             };

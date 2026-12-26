@@ -267,7 +267,7 @@ export class AntigravityAgentDriver implements AgentDriver {
   private async prepare(auth: AntigravityAuthConfig): Promise<void> {
     const found = await this.findProgram();
     if (!found) {
-      throw new AntigravityError('Antigravity is not installed. Install it in the web app under Settings → Harnesses & Routing, or with /drivers in the terminal.');
+      throw new AntigravityError('Antigravity is not installed. Install it in the web app under Settings → Programs, or with /drivers in the terminal.');
     }
     if (found.problem) throw new AntigravityError(`The Antigravity at ${found.path} cannot be used. ${found.problem}`);
     const { paths } = this;

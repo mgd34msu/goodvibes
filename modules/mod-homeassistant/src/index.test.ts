@@ -193,7 +193,7 @@ describe('mod-homeassistant', () => {
         },
         async () => [{ address: '93.184.216.34' }],
       );
-      await expect(cleartextExtClient.listStates()).rejects.toThrow(/cleartext http:\/\//i);
+      await expect(cleartextExtClient.listStates()).rejects.toThrow(/has to begin with https/);
     } finally {
       server.stop(true);
     }
@@ -609,7 +609,7 @@ describe('mod-homeassistant', () => {
           db,
         },
       );
-      await expect(mismatchClient.listStates()).rejects.toThrow(/vault token requires a pinned URL/i);
+      await expect(mismatchClient.listStates()).rejects.toThrow(/no address with it/);
       expect(requests.length).toBe(0);
 
       // 2. Vault token + vault URL ignores env URL override
@@ -679,7 +679,7 @@ describe('mod-homeassistant', () => {
 
       // 3. Deleting HOME_ASSISTANT_TOKEN from secretStore revokes access immediately (zero outbound requests!)
       secretStore.delete('HOME_ASSISTANT_TOKEN');
-      await expect(client.listStates()).rejects.toThrow(/not configured/i);
+      await expect(client.listStates()).rejects.toThrow(/not set up yet/);
       expect(seenAuthHeaders.length).toBe(2);
     } finally {
       db.close();
@@ -995,7 +995,7 @@ describe('mod-homeassistant', () => {
       ]) {
         await expect(
           rpcs.get('ha.configure')!({ baseUrl: 'https://ha.example.test', token: badToken, sessionId: 'sess-clean' }),
-        ).rejects.toThrow(/secret reference URIs are not permitted/i);
+        ).rejects.toThrow(/Enter the token itself/);
       }
 
       // F-2: fabricated/unknown sessionId is refused on ha.configure and cannot pollute exposure/taint on ha.states

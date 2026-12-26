@@ -98,7 +98,7 @@ const VIRTUAL_TABLE_DDL_RE = /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i;
 const WITHOUT_ROWID_DDL_RE = /\bWITHOUT\s+ROWID\b/i;
 const COPY_CHUNK_BYTES = 256 * 1024;
 const ROWID_GAP_PROBE_CAP = 50_000;
-const OUTBOX_QUARANTINE_ERROR = 'Quarantined during offline DB salvage (outcome unknown)';
+const OUTBOX_QUARANTINE_ERROR = 'It was held back when the database was repaired, so it is not known whether it went through.';
 
 function quoteIdent(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
@@ -691,7 +691,7 @@ function enforceGoodVibesDurabilityInvariants(
       const setClauses = ["status = 'denied'"];
       const params: SqliteBindValue[] = [];
       if (appCols.has('decision_reason')) {
-        setClauses.push("decision_reason = COALESCE(decision_reason, 'Denied during offline DB salvage')");
+        setClauses.push("decision_reason = COALESCE(decision_reason, 'The database was repaired before you answered')");
       }
       if (appCols.has('resolved_at')) {
         setClauses.push('resolved_at = COALESCE(resolved_at, ?)');

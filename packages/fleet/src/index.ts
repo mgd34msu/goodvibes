@@ -2273,10 +2273,10 @@ export function createFleetModule(
   return defineModule({
     manifest: {
       id: 'fleet',
-      name: 'Agent Fleet & Harnesses',
+      name: 'Fleet',
       version: '4.4.0',
       kind: 'core',
-      description: 'Active subagents and external CLI harnesses with fine-grained lifecycle control and telemetry',
+      description: 'The agents and programs at work, with pausing and stopping each',
       capabilities: [
         'fleet.list',
         'fleet.inspect',

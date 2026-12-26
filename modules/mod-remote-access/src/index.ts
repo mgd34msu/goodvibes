@@ -2042,7 +2042,7 @@ export function createRemoteAccessModule(
           }
           const relayUrl = (p.relayUrl ?? options?.defaultRelayUrl?.() ?? '').trim();
           if (!relayUrl) {
-            throw new Error('Relay URL is not configured; set remote.relayUrl or pass relayUrl explicitly');
+            throw new Error('No relay is set up yet. Enter its address in Places, Remote Access.');
           }
           // Validate relayUrl and target device/caller BEFORE resolving identity or starting DB transaction!
           validateRelayUrl(relayUrl);

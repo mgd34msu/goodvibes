@@ -1611,12 +1611,12 @@ export function createDefaultOptInCatalog(deps: {
                     if (!resolvedToken) {
                       const link = activePeerStore?.getLinkById(p.linkId) ?? undefined;
                       if (!link || !link.enabled || link.revokedAt !== undefined) {
-                        throw new Error(`Active peer link not found: ${p.linkId}`);
+                        throw new Error('This computer is no longer linked.');
                       }
                       resolvedToken = await resolveStoredPeerOutboundToken(link);
                       if (!resolvedToken) {
                         throw new Error(
-                          `No stored outbound credential found in vault for peer link "${link.id}". Store it via secrets.set ("${peerOutboundTokenSecretKey(link.id)}") or peers.setOutboundToken, or provide bearerToken explicitly.`,
+                          `The token of "${link.label}" is not stored here yet. Enter it in Places, Machines, Linked Computers.`,
                         );
                       }
                     }
@@ -1687,7 +1687,7 @@ export function createDefaultOptInCatalog(deps: {
               }
               const link = activePeerStore?.getLinkById(p.linkId) ?? undefined;
               if (!link || !link.enabled || link.revokedAt !== undefined) {
-                throw new Error(`Active peer link not found: ${p.linkId}`);
+                throw new Error('This computer is no longer linked.');
               }
               deps.secretPort.set(key, p.bearerToken!);
               for (const candidateKey of peerOutboundTokenCandidateKeys({ id: link.id })) {

@@ -8,8 +8,8 @@ import { assertNotSymlinkIfExists } from './backup-archive.ts';
 /** In a database that a version which was undone has left: the list of the rows that no older version has a place for. */
 export const NOT_TAKEN_OVER_TABLE = 'goodvibes_not_taken_over';
 
-const OUTBOX_EXPORT_QUARANTINE_ERROR = 'Quarantined during backup export (outcome unknown)';
-const OUTBOX_IMPORT_QUARANTINE_ERROR = 'Quarantined during backup import (outcome unknown)';
+const OUTBOX_EXPORT_QUARANTINE_ERROR = 'It was under way when the backup was made, so it is not known whether it went through.';
+const OUTBOX_IMPORT_QUARANTINE_ERROR = 'It was under way when the backup was taken back, so it is not known whether it went through.';
 const VEC0_TABLE_NAME_RE = /_vec0(?:_.*)?$/i;
 
 /** A setting that an imported home has until its first start: the sessions whose work the backup cut off. */

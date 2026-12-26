@@ -794,7 +794,7 @@ export async function remediateFailureImpl(
           return {
             evaluatedBy: 'system-one',
             remediation: run.readings.remediation.choice,
-            reason: `System One recommended ${run.readings.remediation.choice}`,
+            reason: `The decision model says ${run.readings.remediation.choice}`,
           };
         }
       } catch { /* fall back to heuristic */ }

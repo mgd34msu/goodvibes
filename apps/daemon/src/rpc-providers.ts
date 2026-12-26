@@ -1353,7 +1353,7 @@ export function registerProviderRpcs(
   ctx.registerRpc({
     method: 'providers.discoverLocal',
     riskClass: 'read',
-    description: 'Open local runtime discovery across loopback OpenAI-compatible servers (defaults + custom endpoints) for both main LLMs and local System One models',
+    description: 'Look for model servers on this computer, for the chat and for the decision model',
     inputSchema: z.object({
       timeoutMs: z.number().int().min(250).max(10_000).optional(),
       includeDefaults: z.boolean().optional(),
@@ -1548,9 +1548,9 @@ export function registerProviderRpcs(
       pruneSubscriptionFlows(Date.now(), true);
       const flowId = `sub_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
       const flowEpoch = bumpProviderFlowEpoch(p.provider);
-      cancelActiveFlowsForProvider(p.provider, 'Superseded by a newer sign-in attempt.', false);
+      cancelActiveFlowsForProvider(p.provider, 'Another sign-in was started since.', false);
       if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) {
-        throw new Error('Sign-in start was superseded or cancelled');
+        throw new Error('This sign-in was cancelled, or another one was started since.');
       }
       if (p.provider === 'openai-codex') {
         const pkce = createOpenAiCodexPkceFlow();
@@ -1589,7 +1589,7 @@ export function registerProviderRpcs(
             }
             if (rec.status === 'authorized') {
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in to GoodVibes</h2><p>OpenAI ChatGPT / Codex subscription connected. You can close this browser tab.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in</h2><p>GoodVibes can use your ChatGPT subscription now. You can close this tab.</p></body></html>',
                 { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             }
@@ -1598,7 +1598,7 @@ export function registerProviderRpcs(
             const presentedState = url.searchParams.get('state')?.trim() ?? '';
             if (!presentedState || !constantTimeEqualUtf8(presentedState, rec.state)) {
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Invalid sign-in state</h2><p>Missing or mismatched OAuth state parameter.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Not signed in</h2><p>This page does not belong to the sign-in you started. Begin again in GoodVibes.</p></body></html>',
                 { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             }
@@ -1610,13 +1610,13 @@ export function registerProviderRpcs(
                 cleanupSubscriptionFlow(flowId, { graceful: true });
               }
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in flow inactive</h2><p>This sign-in attempt is no longer active. Please restart sign-in from GoodVibes.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Not signed in</h2><p>This sign-in has ended. Begin again in GoodVibes.</p></body></html>',
                 { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             }
             if (handlingCallback || rec.completing) {
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Completing sign-in…</h2><p>GoodVibes is finishing your OpenAI ChatGPT / Codex sign-in. You can return to GoodVibes.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signing in…</h2><p>GoodVibes is signing you in to ChatGPT. You can go back to GoodVibes.</p></body></html>',
                 { status: 202, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             }
@@ -1633,7 +1633,7 @@ export function registerProviderRpcs(
               if (!isSubscriptionFlowStillCommitable(flowId, rec, flowEpoch)) {
                 cleanupSubscriptionFlow(flowId, { graceful: true });
                 return new Response(
-                  '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in cancelled</h2><p>This sign-in flow was cancelled, superseded, or signed out before completion.</p></body></html>',
+                  '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Not signed in</h2><p>This sign-in was cancelled, or another one was started since.</p></body></html>',
                   { status: 409, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
                 );
               }
@@ -1646,11 +1646,11 @@ export function registerProviderRpcs(
               nativeDriver?.providerHealth.clearProvider('openai-codex');
               rec.status = 'authorized';
               rec.completedAt = Date.now();
-              rec.message = 'Signed in to OpenAI ChatGPT / Codex subscription.';
+              rec.message = 'You are signed in to ChatGPT.';
               void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
               cleanupSubscriptionFlow(flowId, { graceful: true });
               return new Response(
-                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in to GoodVibes</h2><p>OpenAI ChatGPT / Codex subscription connected. You can close this browser tab.</p></body></html>',
+                '<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#eee"><h2>Signed in</h2><p>GoodVibes can use your ChatGPT subscription now. You can close this tab.</p></body></html>',
                 { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             } catch (err) {
@@ -1663,7 +1663,7 @@ export function registerProviderRpcs(
               }
               cleanupSubscriptionFlow(flowId, { graceful: true });
               return new Response(
-                `<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Sign-in failed</h2><p>${escapeHtml(safeMsg)}</p></body></html>`,
+                `<!doctype html><html><body style="font-family:sans-serif;padding:32px;background:#111;color:#f88"><h2>Not signed in</h2><p>${escapeHtml(safeMsg)}</p></body></html>`,
                 { status: 400, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', connection: 'close' } },
               );
             } finally {
@@ -1700,7 +1700,7 @@ export function registerProviderRpcs(
         || daemonShutdownAbort.signal.aborted
         || sink.isClosed()
       ) {
-        throw new Error('GitHub Copilot sign-in start was cancelled or superseded');
+        throw new Error('This sign-in was cancelled, or another one was started since.');
       }
       const ttlMs = flow.expiresInSec * 1000;
       const rec: ActiveSubscriptionFlow = {
@@ -1773,7 +1773,7 @@ export function registerProviderRpcs(
               nativeDriver?.providerHealth.clearProvider('github-copilot');
               rec.status = 'authorized';
               rec.completedAt = Date.now();
-              rec.message = 'Signed in to GitHub Copilot.';
+              rec.message = 'You are signed in to GitHub Copilot.';
               cleanupSubscriptionFlow(p.flowId);
               void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'github-copilot' }).catch(() => {});
             } else if (polled.status === 'error') {
@@ -1847,7 +1847,7 @@ export function registerProviderRpcs(
           // Re-verify post-await so cancelled, superseded, expired, or post-logout flows NEVER persist tokens.
           if (!isSubscriptionFlowStillCommitable(p.flowId, rec, expectedEpoch)) {
             cleanupSubscriptionFlow(p.flowId);
-            throw new Error(`Sign-in flow "${p.flowId}" was cancelled, superseded, or signed out before completion`);
+            throw new Error('This sign-in was cancelled, or another one was started since.');
           }
           secrets.set('OPENAI_CODEX_ACCESS_TOKEN', bundle.accessToken, 'daemon-needed');
           if (bundle.refreshToken) {
@@ -1858,7 +1858,7 @@ export function registerProviderRpcs(
           nativeDriver?.providerHealth.clearProvider('openai-codex');
           rec.status = 'authorized';
           rec.completedAt = Date.now();
-          rec.message = 'Signed in to OpenAI ChatGPT / Codex subscription.';
+          rec.message = 'You are signed in to ChatGPT.';
           cleanupSubscriptionFlow(p.flowId);
           void nativeDriver?.modelCatalog.refresh({ force: true, providerId: 'openai-codex' }).catch(() => {});
           return { status: 'authorized' as const, provider: rec.provider, message: rec.message };

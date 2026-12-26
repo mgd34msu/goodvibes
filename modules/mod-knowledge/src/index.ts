@@ -2086,7 +2086,7 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.aliases.resolve',
         riskClass: 'write',
-        description: 'Resolve an entity name or abbreviation to its canonical knowledge node via alias table or System One',
+        description: 'Find the note a name or abbreviation stands for',
         inputSchema: z.object({
           name: z.string().trim().min(1).max(MAX_KNOWLEDGE_ALIAS_CHARS),
           context: z.string().max(2_000).optional(),
@@ -2219,7 +2219,7 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.rank',
         riskClass: 'read',
-        description: 'Select retrieval scope and rank candidate knowledge nodes or text snippets via System One batteries',
+        description: 'Have the decision model put notes or pieces of text in order of how well they fit',
         inputSchema: z.object({
           query: z.string().trim().min(1).max(4_000),
           candidates: z.array(z.string().min(1).max(4_000)).max(20).optional(),

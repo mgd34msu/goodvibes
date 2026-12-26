@@ -148,7 +148,7 @@ describe('mod-memory deep vectors, usage tracking, and scheduled consolidation',
     const listed = store.listConsolidationReceipts(5);
     expect(listed.receipts.length).toBeGreaterThanOrEqual(1);
     const formatted = formatConsolidationReceipt(res.receipt);
-    expect(formatted).toContain(res.receipt.scope);
+    expect(formatted).toContain('marked as out of date');
 
     // Review queue surfaces stale/unreviewed entries
     const queue = await store.reviewQueue({ limit: 10 });

@@ -19,6 +19,7 @@ import {
   type AnthropicToolWire,
   type CacheStrategyConfig,
 } from './prompt-cache.ts';
+import { endOfAnswer } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
@@ -823,6 +824,7 @@ async function askAnthropic(
       let cacheWriteLongTokens = 0;
       let thinkingTokens: number | undefined;
       let finishReason: string | undefined;
+      let whyRefused: string | undefined;
       let sawMessageStop = false;
 
       type AnthropicUsageWire = {
@@ -883,6 +885,7 @@ async function askAnthropic(
           applyAnthropicUsage(ev.usage, true);
           const stopReason = nonEmptyString(deltaRec?.['stop_reason']);
           if (stopReason) finishReason = stopReason;
+          whyRefused = nonEmptyString(asRecord(deltaRec?.['stop_details'])?.['explanation']) ?? whyRefused;
         } else if (ev.type === 'content_block_start' && blockRec?.['type'] === 'thinking') {
           const initialThinking = typeof blockRec['thinking'] === 'string' ? blockRec['thinking'] : '';
           const initialSig = typeof blockRec['signature'] === 'string' ? blockRec['signature'] : '';
@@ -1014,6 +1017,7 @@ async function askAnthropic(
           type?: string;
           error?: { type?: string; message?: string };
           stop_reason?: string;
+          stop_details?: unknown;
           content?: Array<{ type: string; text?: string; thinking?: string; signature?: string; data?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
           usage?: AnthropicUsageWire;
         };
@@ -1023,6 +1027,7 @@ async function askAnthropic(
           throw saidError(endpoint, json.error ?? {}, { statusCode: classifyAnthropicErrorStatus(errType), errorCode: errType, secrets: allSecrets });
         }
         finishReason = typeof json.stop_reason === 'string' ? json.stop_reason : undefined;
+        whyRefused = nonEmptyString(asRecord(json.stop_details)?.['explanation']);
         if (!Array.isArray(json.content)) {
           const said = errorInAnswer(rawJson);
           throw said ? saidError(endpoint, said, { statusCode: 502, secrets: allSecrets }) : unreadableAnswer(who, 'there is no reply in it');
@@ -1093,7 +1098,7 @@ async function askAnthropic(
         toolCalls.map(({ id, name, args }) => ({ id, name, input: args })),
         thinkingBlocks,
       );
-      return {
+      return endOfAnswer(endpoint, messages, {
         text,
         ...(thinkingBlocks.length > 0 ? { thinkingBlocks: isBound ? bound() : thinkingBlocks } : {}),
         toolCalls: deduplicateToolCallIds(toolCalls),
@@ -1106,7 +1111,7 @@ async function askAnthropic(
           cacheWriteLongTokens,
           ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
         },
-      };
+      }, { said: whyRefused, secrets: allSecrets, canAskAgain: canRetryAttempt() });
     },
     {
       maxRetries: retryOpts.maxRetries,

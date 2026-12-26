@@ -4851,7 +4851,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       });
       const truncSess = await truncDriver.startSession({ sessionId: 's-r6-p2-4-trunc', cwd: '/tmp', model: 'openai/gpt-4.1' });
       const r1 = await truncSess.sendTurn('turn 1', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
-      expect(r1.content).toBe('cut-off');
+      expect(r1.content).toStartWith('cut-off\n\n[This reply stops here:');
       expect(truncCall).toBe(1);
       await truncSess.sendTurn('turn 2', { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true }, new AbortController().signal);
       expect(seenMessagesPerTurn[1]?.some((m) => m.content.includes('[Completion Repair]'))).toBe(false);

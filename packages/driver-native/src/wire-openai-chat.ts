@@ -5,6 +5,7 @@ import { KeptInMemory } from '@goodvibes/sandbox';
 import { getToolJsonSchema, type CoreToolDefinition } from '@goodvibes/tools-core';
 import { signAwsSigV4Request } from './cloud-auth.ts';
 import { computeStablePromptCacheKey } from './prompt-cache.ts';
+import { endOfAnswer } from './answer-end.ts';
 import { brokenOffAnswer, providerName, saidError, unreadableAnswer } from './provider-error.ts';
 import { ProviderHttpError, withRetry } from './retry.ts';
 import {
@@ -267,7 +268,8 @@ export async function callOpenAiCompatible(
           || (typeof msgRec?.['reasoning'] === 'string' && msgRec['reasoning'])
           || undefined;
         if (reasoningText) emitThinkingDelta(reasoningText);
-        const text = typeof msgRec?.['content'] === 'string' ? msgRec['content'] : '';
+        // A model can also say no in words of its own, which come in another place.
+        const text = nonEmptyString(msgRec?.['content']) ?? nonEmptyString(msgRec?.['refusal']) ?? '';
         if (text) emitDelta(text);
         const rawToolCalls = msgRec?.['tool_calls'];
         if (rawToolCalls !== undefined && rawToolCalls !== null && !Array.isArray(rawToolCalls)) {
@@ -310,7 +312,7 @@ export async function callOpenAiCompatible(
         const promptDetailsRec = asRecord(usageRec?.['prompt_tokens_details']);
         const cacheReadTokens = nonNegativeFiniteNumber(promptDetailsRec?.['cached_tokens']) ?? 0;
         const thinkingTokens = nonNegativeFiniteNumber(asRecord(usageRec?.['completion_tokens_details'])?.['reasoning_tokens']);
-        return {
+        return endOfAnswer(endpoint, messages, {
           text,
           toolCalls: deduplicateToolCallIds(toolCalls),
           ...(finishReason ? { finishReason } : {}),
@@ -322,7 +324,7 @@ export async function callOpenAiCompatible(
                 ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
               }
             : undefined,
-        };
+        }, { secrets: allSecrets, canAskAgain: canRetryAttempt() });
       }
 
       let text = '';
@@ -394,10 +396,11 @@ export async function callOpenAiCompatible(
           kept.add(deltaReasoning.length);
           emitThinkingDelta(deltaReasoning);
         }
-        if (typeof deltaRec?.['content'] === 'string' && deltaRec['content']) {
-          kept.add(deltaRec['content'].length);
-          text += deltaRec['content'];
-          emitDelta(deltaRec['content']);
+        const deltaText = nonEmptyString(deltaRec?.['content']) ?? nonEmptyString(deltaRec?.['refusal']);
+        if (deltaText) {
+          kept.add(deltaText.length);
+          text += deltaText;
+          emitDelta(deltaText);
         }
         const rawDeltaToolCalls = deltaRec?.['tool_calls'];
         if (Array.isArray(rawDeltaToolCalls)) {
@@ -467,7 +470,12 @@ export async function callOpenAiCompatible(
         return { id: tc.id || randomUUID(), name: tc.name, args, ...(malformedArgs ? { malformedArgs: true } : {}) };
       });
 
-      return { text, toolCalls: deduplicateToolCallIds(toolCalls), usage, ...(finishReason ? { finishReason } : {}) };
+      return endOfAnswer(
+        endpoint,
+        messages,
+        { text, toolCalls: deduplicateToolCallIds(toolCalls), usage, ...(finishReason ? { finishReason } : {}) },
+        { secrets: allSecrets, canAskAgain: canRetryAttempt() },
+      );
     },
     {
       maxRetries: retryOpts.maxRetries,

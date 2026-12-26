@@ -52,6 +52,7 @@ import {
   createContextEdit,
   estimateConversationTokens,
   NothingToCompactError,
+  withoutStopped,
   type CompactableMessage,
   type ContextEditEntry,
   type NativeDriverSession,
@@ -1688,7 +1689,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           `Compaction denied by plugin hook: ${pluginPreCompact.reason ?? 'blocked by pre-compact hook'}`,
         );
       }
-      const sourceMsgs = await withFileTexts(dataDir, p.sessionId, storedConversation(sink, dataDir, p.sessionId), windowOf(sessionOrDefaultModel(sink, sess)));
+      const effectiveModel = sessionOrDefaultModel(sink, sess) ?? (sess.driverId === 'native' ? await nativeDriver?.automaticModel() : undefined);
+      const sourceMsgs = withoutStopped(
+        await withFileTexts(dataDir, p.sessionId, storedConversation(sink, dataDir, p.sessionId), windowOf(effectiveModel)),
+        effectiveModel ?? '',
+      );
       const maxChars = p.maxChars ?? 16_000;
       const now = Date.now();
       // An edit that names its message by position counts the messages on screen, and can be about one still to come.
@@ -1708,7 +1713,6 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let strategyUsed = 'manual';
       let focusApplied = false;
       if (nativeDriver && sess.driverId === 'native') {
-        const effectiveModel = sessionOrDefaultModel(sink, sess) ?? await nativeDriver.automaticModel();
         const targetWindow = p.maxChars !== undefined
           ? Math.max(2_048, Math.floor(p.maxChars / 4))
           : nativeDriver.contextWindows.resolve(effectiveModel ?? 'default').tokens;

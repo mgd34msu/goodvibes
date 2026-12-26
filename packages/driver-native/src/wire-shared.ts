@@ -96,6 +96,8 @@ export interface ConversationMessage {
   thinkingBlocks?: readonly ThinkingBlockRecord[] | undefined;
   /** The provider refused the thinking from before this answer: it is not sent again. */
   isEarlierThinkingRefused?: boolean | undefined;
+  /** The rules of a provider ended the turn here. The models named refused its message, and do not get the turn again. */
+  stoppedFor?: readonly string[] | undefined;
   toolCallId?: string | undefined;
   toolName?: string | undefined;
   toolCalls?: Array<{ id: string; name: string; arguments: string; thoughtSignature?: string | undefined }> | undefined;

@@ -2,6 +2,7 @@
 import { ConversationList, conversationTitle, NO_CONVERSATIONS_YET, type ConversationRow } from '@goodvibes/client-runtime';
 import { selectedConversation, type ImportScreen } from './modals/import-conversations.ts';
 import type { ModalKeyEvent, ModalNav } from './modal-keys/loaders.ts';
+import { openChat, type OpenChatActions } from './open-chat.ts';
 import { getActiveSession, type TuiSessionActions, type TuiSessionState } from './tui-state.ts';
 import { deleteLastCodePoint } from './width.ts';
 
@@ -9,7 +10,7 @@ import { deleteLastCodePoint } from './width.ts';
 const READ_AHEAD = 30;
 const PAGE_STEP = 10;
 
-type Actions = Pick<TuiSessionActions, 'renderNow' | 'closeModal' | 'setSessionId' | 'setTransientStatus'>;
+type Actions = OpenChatActions & Pick<TuiSessionActions, 'renderNow' | 'closeModal'>;
 
 const canImport = (screen: ImportScreen, row: ConversationRow): boolean =>
   !row.sessionId && !row.isFolderGone && !screen.importing.has(row.key);
@@ -102,17 +103,7 @@ function pickAll(actions: Actions, screen: ImportScreen): void {
 
 function openConversation(tui: TuiSessionState, actions: Actions, sessionId: string, title: string): void {
   actions.closeModal(null);
-  const { hostGen } = tui;
-  const switchGen = ++tui.sessionSwitchGen;
-  const isOver = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen;
-  void tui.client.loadSessionDetail(sessionId).then(() => {
-    if (isOver()) return;
-    tui.activeModeOverride = undefined;
-    actions.setSessionId(sessionId);
-    actions.setTransientStatus(`Switched to "${title}"`);
-  }).catch((err) => {
-    if (!isOver()) actions.setTransientStatus(`"${title}" could not be opened: ${messageOf(err)}`);
-  });
+  void openChat(tui, actions, { id: sessionId, title });
 }
 
 /** Goes on when the screen is closed. */

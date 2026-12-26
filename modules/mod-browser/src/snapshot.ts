@@ -18,7 +18,11 @@ export interface BrowserControlSnapshot {
   readonly inForm: boolean;
   /** The site of the frame this control is in, when that frame comes from another origin than the page. */
   readonly frame?: string | undefined;
+  readonly place?: ControlPlace | undefined;
 }
+
+/** Shown in the window now, or not to be brought there by scrolling, like the entries of a closed menu. Without it: further on the page. */
+export type ControlPlace = 'screen' | 'hidden';
 
 export interface BrowserPageControlSnapshot {
   readonly pageId: string;
@@ -26,7 +30,21 @@ export interface BrowserPageControlSnapshot {
   readonly title: string;
   readonly capturedAt: number;
   readonly textExcerpt: string;
+  /** In the order of the page. */
   readonly controls: readonly BrowserControlSnapshot[];
+  /** What the page has and what of it is missing here. */
+  readonly missing?: MissingOfPage | undefined;
+}
+
+/** Characters of the text and controls that the free memory had no room for. */
+export interface LeftOut {
+  readonly textChars: number;
+  readonly controls: number;
+}
+
+export interface MissingOfPage extends LeftOut {
+  /** The sites of frames that are still loading or did not answer. */
+  readonly frames: readonly string[];
 }
 
 export interface RawDomControl {
@@ -42,6 +60,30 @@ export interface RawDomControl {
   readonly submits?: boolean;
   readonly inForm?: boolean;
   readonly frame?: string;
+  readonly place?: ControlPlace;
+}
+
+/** What `collectPageScript` gives back. */
+export interface CollectedPage {
+  readonly title?: string;
+  readonly href?: string;
+  readonly text?: string;
+  /** The texts of the frames that belong to the same site. */
+  readonly frameTexts?: readonly string[];
+  /** How many characters all these texts have. */
+  readonly textLength?: number;
+  readonly controls?: readonly RawDomControl[];
+  readonly controlCount?: number;
+  /** The sites of frames that nothing has arrived for yet. */
+  readonly waitingFrames?: readonly string[];
+}
+
+export function leftOutOf(page: CollectedPage): LeftOut {
+  const read = [page.text ?? '', ...(page.frameTexts ?? [])].reduce((sum, text) => sum + text.length, 0);
+  return {
+    textChars: Math.max(0, (page.textLength ?? 0) - read),
+    controls: Math.max(0, (page.controlCount ?? 0) - (page.controls?.length ?? 0)),
+  };
 }
 
 const SENSITIVE_AUTOCOMPLETE = /cc-number|cc-csc|cc-exp|current-password|new-password|one-time-code|card_number|card_expiry|card_cvv|card_holder|password_or_otp/i;
@@ -64,13 +106,25 @@ function stripAncestorBodyTag(selector: string): string {
   return selector.replace(/(^|>>>|[>+~\s])body(?=\s*(?:[>+~]|\s)(?!\s*$))/gi, '$1');
 }
 
+/** The part of a selector that tells what a control is for. An ID far above it names the page or a whole section. */
+function nearestParts(selector: string): string {
+  if (selector.includes(' >>> ')) return selector.split(' >>> ').map(nearestParts).join(' >>> ');
+  let from = selector.length;
+  for (let part = 0; part < 8; part += 1) {
+    from = selector.lastIndexOf(' > ', from - 1);
+    if (from < 0) return selector;
+  }
+  return selector.slice(from + 3);
+}
+
 export function isCardFieldControl(ctrl: RawDomControl): boolean {
   const tag = ctrl.tag.toLowerCase();
   if (tag !== 'input' && tag !== 'select') return false;
   if (ctrl.role.trim().toLowerCase() === 'searchbox') return false;
+  const selector = nearestParts(ctrl.selector);
   const normalizedName = normalizeControlMeta(ctrl.name);
-  const normalizedSelector = normalizeControlMeta(ctrl.selector);
-  const strippedSelector = stripAncestorBodyTag(ctrl.selector);
+  const normalizedSelector = normalizeControlMeta(selector);
+  const strippedSelector = stripAncestorBodyTag(selector);
   const hasExplicitCcAutocomplete = Boolean(ctrl.autocomplete && EXPLICIT_CC_AUTOCOMPLETE.test(ctrl.autocomplete));
   if ((UNSAFE_CARD_META.test(normalizedName) || UNSAFE_CARD_META.test(normalizeControlMeta(strippedSelector))) && !hasExplicitCcAutocomplete) {
     return false;
@@ -95,7 +149,7 @@ export function isSensitiveControl(ctrl: RawDomControl): boolean {
   if (type === 'password') return true;
   if (ctrl.autocomplete && SENSITIVE_AUTOCOMPLETE.test(ctrl.autocomplete)) return true;
   if (SENSITIVE_NAME.test(normalizeControlMeta(ctrl.name))) return true;
-  if (SENSITIVE_NAME.test(normalizeControlMeta(ctrl.selector))) return true;
+  if (SENSITIVE_NAME.test(normalizeControlMeta(nearestParts(ctrl.selector)))) return true;
   return false;
 }
 
@@ -243,18 +297,8 @@ function findEl(sel) {
   return findElInDoc(document, sel, 0);
 }`;
 
-/**
- * Self-contained DOM + open-shadow-DOM interactive control collector evaluated inside CDP.
- * Assigns deterministic unique CSS selectors (scoping nested open shadow roots with ` >>> `)
- * and detects form membership and submit controls.
- */
-export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
-  const MAX_CONTROLS = 160;
-  const results = [];
-  const frameTexts = [];
-  const visited = new Set();
-
-  function cssEscapeIdent(val) {
+/** `nameOf(el, root, labelFor)`: what a control is called. `labelFor` finds the label that names an ID in a document or shadow root. */
+const NAME_HELPER = `function cssEscapeIdent(val) {
     const s = String(val);
     if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(s);
     if (s === '-') return '\\\\-';
@@ -264,63 +308,7 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
       .replace(/^-(\\d)/, (_, d) => '-\\\\3' + d + ' ');
   }
 
-  function hasCollisionInScope(sel, target, scope) {
-    if (!scope || typeof scope.querySelectorAll !== 'function') return false;
-    try {
-      const probe = scope.querySelectorAll('__gv_probe_nonexistent__');
-      if (!probe || probe.length > 0) return false;
-      const matches = scope.querySelectorAll(sel);
-      if (!matches || matches.length === 0) return false;
-      return matches.length > 1 || matches[0] !== target;
-    } catch {
-      return false;
-    }
-  }
-
-  function uniqueSelectorInRoot(el) {
-    const scope = (typeof el.getRootNode === 'function' ? el.getRootNode() : null) || el.ownerDocument || document;
-    if (el.id) {
-      const idSel = '#' + cssEscapeIdent(el.id);
-      if (!hasCollisionInScope(idSel, el, scope)) return idSel;
-    }
-    const parts = [];
-    let cur = el;
-    const MAX_ASCENT_DEPTH = 128;
-    while (cur && cur.nodeType === 1 && parts.length < MAX_ASCENT_DEPTH) {
-      if (cur.id) {
-        const anchored = ['#' + cssEscapeIdent(cur.id)].concat(parts).join(' > ');
-        if (!hasCollisionInScope(anchored, el, scope)) {
-          return anchored;
-        }
-      }
-      let part = cur.tagName.toLowerCase();
-      const parentEl = cur.parentElement;
-      const siblingContainer = parentEl || (cur.parentNode && cur.parentNode.children ? cur.parentNode : null);
-      if (siblingContainer) {
-        const siblings = Array.from(siblingContainer.children).filter((c) => c.tagName === cur.tagName);
-        if (siblings.length > 1) {
-          part += ':nth-of-type(' + (siblings.indexOf(cur) + 1) + ')';
-        }
-      }
-      parts.unshift(part);
-      if (parts.length >= 8) {
-        const candidate = parts.join(' > ');
-        if (!hasCollisionInScope(candidate, el, scope)) {
-          return candidate;
-        }
-      }
-      cur = parentEl;
-    }
-    return parts.join(' > ');
-  }
-
-  function uniqueSelector(el, hostSelectors) {
-    const localSel = uniqueSelectorInRoot(el);
-    if (!hostSelectors || hostSelectors.length === 0) return localSel;
-    return hostSelectors.concat([localSel]).join(' >>> ');
-  }
-
-  function resolveByIdInScope(id, root, ownerDoc) {
+  function firstWithId(id, root, ownerDoc) {
     if (!id) return null;
     if (root && typeof root.getElementById === 'function') {
       const found = root.getElementById(id);
@@ -338,7 +326,7 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
     return null;
   }
 
-  function accessibleName(el, root) {
+  function nameOf(el, root, labelFor) {
     const parts = [];
     const pushPart = (raw) => {
       if (typeof raw !== 'string') return;
@@ -363,7 +351,7 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
       const ids = labelledBy.trim().split(/\\s+/);
       const refTexts = [];
       for (const id of ids) {
-        const refEl = resolveByIdInScope(id, scope, ownerDoc);
+        const refEl = firstWithId(id, scope, ownerDoc);
         if (refEl) {
           const refTxt = (refEl.innerText || refEl.textContent || '').replace(/\\s+/g, ' ').trim();
           if (refTxt) refTexts.push(refTxt);
@@ -374,7 +362,7 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
 
     if (el.id && scope && typeof scope.querySelector === 'function') {
       try {
-        const lbl = scope.querySelector('label[for="' + cssEscapeIdent(el.id) + '"]');
+        const lbl = labelFor(el.id, scope);
         if (lbl && lbl.textContent) pushPart(lbl.textContent);
       } catch {}
     }
@@ -414,6 +402,122 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
     }
 
     return parts.join(' ').slice(0, 160);
+  }`;
+
+/**
+ * `nameNow(el)`: what the control is called now, to compare with the snapshot. Undefined for a field whose own text is what is
+ * typed into it, and for a list, whose text are its choices: both change while it stays the same control.
+ */
+export const NAME_NOW_HELPER = `${NAME_HELPER}
+  function nameNow(el) {
+    if (el.isContentEditable || (el.tagName || '').toLowerCase() === 'select') return undefined;
+    return nameOf(el, el.ownerDocument, (id, scope) => scope.querySelector('label[for="' + cssEscapeIdent(id) + '"]'));
+  }`;
+
+/**
+ * Self-contained DOM + open-shadow-DOM interactive control collector evaluated inside CDP: every control and the whole text.
+ * Assigns deterministic unique CSS selectors (scoping nested open shadow roots with ` >>> `)
+ * and detects form membership and submit controls. A page with more than `maxChars` characters is cut there, and the counts tell.
+ */
+export const collectPageScript = (maxChars: number): string => `(() => {
+  const MAX_CHARS = ${maxChars};
+  const results = [];
+  const frameTexts = [];
+  const waitingFrames = [];
+  const visited = new Set();
+  let controlCount = 0;
+  let controlChars = 0;
+
+  ${NAME_HELPER}
+
+  const answering = new Map();
+  /** Whether questions with a selector get a real answer here. */
+  function answersSelectors(scope) {
+    let answers = answering.get(scope);
+    if (answers === undefined) {
+      try {
+        const probe = scope.querySelectorAll('__gv_probe_nonexistent__');
+        answers = Boolean(probe) && probe.length === 0;
+      } catch {
+        answers = false;
+      }
+      answering.set(scope, answers);
+    }
+    return answers;
+  }
+
+  function isAnotherOne(sel, target, scope) {
+    if (!scope || typeof scope.querySelectorAll !== 'function' || !answersSelectors(scope)) return false;
+    try {
+      const matches = scope.querySelectorAll(sel);
+      return matches.length > 1 || (matches.length === 1 && matches[0] !== target);
+    } catch {
+      return false;
+    }
+  }
+
+  // Each element is looked at once for all the controls in it, so that a page with thousands of them is read quickly.
+  const siblingNumbers = new Map();
+  function selectorPart(el) {
+    const tag = el.tagName.toLowerCase();
+    const container = el.parentElement || (el.parentNode && el.parentNode.children ? el.parentNode : null);
+    if (!container) return tag;
+    let known = siblingNumbers.get(container);
+    if (!known) {
+      known = { count: new Map(), number: new Map() };
+      for (const child of Array.from(container.children)) {
+        const number = (known.count.get(child.tagName) || 0) + 1;
+        known.count.set(child.tagName, number);
+        known.number.set(child, number);
+      }
+      siblingNumbers.set(container, known);
+    }
+    const part = known.count.get(el.tagName) > 1 ? tag + ':nth-of-type(' + known.number.get(el) + ')' : tag;
+    // At the top of a shadow root, where nothing above it can be named.
+    return !el.parentElement && container.nodeType === 11 && container.host ? part + ':not(* > *)' : part;
+  }
+
+  const localSelectors = new Map();
+  function uniqueSelectorInRoot(el) {
+    const scope = (typeof el.getRootNode === 'function' ? el.getRootNode() : null) || el.ownerDocument || document;
+    const below = [];
+    let selector = '';
+    for (let cur = el; cur; cur = cur.parentElement) {
+      const known = localSelectors.get(cur);
+      const byId = known === undefined && cur.id ? '#' + cssEscapeIdent(cur.id) : undefined;
+      if (known !== undefined || (byId !== undefined && !isAnotherOne(byId, cur, scope))) {
+        selector = known !== undefined ? known : byId;
+        localSelectors.set(cur, selector);
+        break;
+      }
+      below.push(cur);
+    }
+    for (const each of below.reverse()) {
+      selector = selector ? selector + ' > ' + selectorPart(each) : selectorPart(each);
+      localSelectors.set(each, selector);
+    }
+    return selector;
+  }
+
+  function uniqueSelector(el, hostSelectors) {
+    const localSel = uniqueSelectorInRoot(el);
+    if (!hostSelectors || hostSelectors.length === 0) return localSel;
+    return hostSelectors.concat([localSel]).join(' >>> ');
+  }
+
+  const labels = new Map();
+  function labelFor(id, scope) {
+    if (!answersSelectors(scope)) return scope.querySelector('label[for="' + cssEscapeIdent(id) + '"]');
+    let known = labels.get(scope);
+    if (!known) {
+      known = new Map();
+      for (const label of scope.querySelectorAll('label[for]')) {
+        const target = label.getAttribute('for');
+        if (!known.has(target)) known.set(target, label);
+      }
+      labels.set(scope, known);
+    }
+    return known.get(id);
   }
 
   function isInteractive(el) {
@@ -427,15 +531,78 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
     return ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'menuitem', 'tab', 'switch'].includes(role);
   }
 
-  function walk(root, hostSelectors, frameDepth) {
-    if (!root || results.length >= MAX_CONTROLS || frameDepth > 4) return;
+  const folded = new Map();
+  /** Whether something around the element is folded to nothing, like a menu that is not open. */
+  function isFoldedAway(el, win) {
+    const passed = [];
+    let answer = false;
+    const above = (each) => each.parentElement || (each.parentNode && each.parentNode.host) || null;
+    for (let around = above(el); around; around = above(around)) {
+      const known = folded.get(around);
+      if (known !== undefined) {
+        answer = known;
+        break;
+      }
+      passed.push(around);
+      const box = around.getBoundingClientRect();
+      if ((box.width < 1 || box.height < 1) && win.getComputedStyle(around).overflow !== 'visible') {
+        answer = true;
+        break;
+      }
+    }
+    for (const around of passed) folded.set(around, answer);
+    return answer;
+  }
+
+  /** 'screen' for what the window shows now, 'hidden' for what no scrolling brings there, nothing for the rest of the page. */
+  function placeOf(el, view) {
+    if (view.hidden) return 'hidden';
+    if (typeof el.checkVisibility !== 'function') return undefined;
+    if (!el.checkVisibility({ visibilityProperty: true, checkVisibilityCSS: true })) return 'hidden';
+    const box = el.getBoundingClientRect();
+    if (box.bottom + view.win.scrollY <= 0 || (view.leftToRight && box.right + view.win.scrollX <= 0) || isFoldedAway(el, view.win)) return 'hidden';
+    const isInWindow = box.width > 0 && box.height > 0
+      && box.bottom > view.top && box.top < view.bottom && box.right > view.left && box.left < view.right;
+    return isInWindow ? 'screen' : undefined;
+  }
+
+  function viewOf(doc, win, part) {
+    const root = doc.documentElement;
+    return { ...part, win, leftToRight: !root || win.getComputedStyle(root).direction !== 'rtl' };
+  }
+
+  /** The part of a frame that shows, measured in the frame. */
+  function viewInFrame(frame, view) {
+    if (typeof frame.checkVisibility !== 'function') return view;
+    const box = frame.getBoundingClientRect();
+    return viewOf(frame.contentDocument, frame.contentWindow, {
+      hidden: placeOf(frame, view) === 'hidden' || box.width < 1 || box.height < 1,
+      left: Math.max(0, view.left - box.left),
+      top: Math.max(0, view.top - box.top),
+      right: Math.min(box.width, view.right - box.left),
+      bottom: Math.min(box.height, view.bottom - box.top),
+    });
+  }
+
+  /** What a shadow root shows. It is not in the text of the elements around it. */
+  function textInShadow(root) {
+    return Array.from(root.childNodes || [])
+      .map((node) => (node.nodeType === 3 ? node.data : typeof node.checkVisibility === 'function' && node.checkVisibility() ? node.innerText : ''))
+      .map((text) => (text || '').trim())
+      .filter(Boolean)
+      .join('\\n');
+  }
+
+  function walk(root, hostSelectors, view, shadowTexts) {
+    if (!root) return;
     const nodes = root.querySelectorAll('*');
     for (const el of nodes) {
-      if (results.length >= MAX_CONTROLS) break;
       if (visited.has(el)) continue;
       visited.add(el);
       if (el.shadowRoot) {
-        walk(el.shadowRoot, hostSelectors.concat([uniqueSelectorInRoot(el)]), frameDepth);
+        const shadowText = view.hidden ? '' : textInShadow(el.shadowRoot);
+        if (shadowText) shadowTexts.push(shadowText);
+        walk(el.shadowRoot, hostSelectors.concat([uniqueSelectorInRoot(el)]), view, shadowTexts);
       }
       if (el.tagName && el.tagName.toLowerCase() === 'iframe') {
         try {
@@ -446,13 +613,20 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
             && el.contentWindow.location.origin === location.origin
           ) {
             visited.add(el.contentDocument);
-            const frameText = el.contentDocument.body ? el.contentDocument.body.innerText : '';
-            if (frameText) frameTexts.push(frameText.slice(0, 8192));
-            walk(el.contentDocument, hostSelectors.concat([uniqueSelectorInRoot(el)]), frameDepth + 1);
+            const inside = viewInFrame(el, view);
+            const texts = [el.contentDocument.body && !inside.hidden ? el.contentDocument.body.innerText : ''];
+            const place = frameTexts.push('') - 1;
+            walk(el.contentDocument, hostSelectors.concat([uniqueSelectorInRoot(el)]), inside, texts);
+            frameTexts[place] = texts.filter(Boolean).join('\\n\\n');
+          } else if (/^https?:/.test(el.src) && el.contentDocument && el.contentDocument.URL === 'about:blank') {
+            // Until something has arrived for it, the frame holds an empty document of this page.
+            waitingFrames.push(new URL(el.src).hostname);
           }
         } catch { /* cross-origin iframe skipped */ }
       }
       if (!isInteractive(el)) continue;
+      controlCount += 1;
+      if (controlChars > MAX_CHARS) continue;
       const tag = el.tagName.toLowerCase();
       const rawType = (el.getAttribute('type') || '').toLowerCase();
       const trimmedType = rawType.trim();
@@ -464,10 +638,10 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
       // only exact 'button' and 'reset' do not submit.
       const submits = (tag === 'button' && rawType !== 'button' && rawType !== 'reset' && inForm)
         || (tag === 'input' && (trimmedType === 'submit' || trimmedType === 'image' || idlType === 'submit' || idlType === 'image'));
-      results.push({
+      const control = {
         tag,
         role,
-        name: accessibleName(el, root).slice(0, 160),
+        name: nameOf(el, root, labelFor),
         selector: uniqueSelector(el, hostSelectors),
         inputType,
         autocomplete: el.getAttribute('autocomplete') || undefined,
@@ -476,18 +650,37 @@ export const COLLECT_CONTROLS_CDP_SCRIPT = `(() => {
         checked: typeof el.checked === 'boolean' ? el.checked : undefined,
         submits,
         inForm,
-      });
+        place: placeOf(el, view),
+      };
+      controlChars += control.name.length + control.selector.length + (control.value || '').length + 200;
+      results.push(control);
     }
   }
 
   visited.add(document);
-  walk(document, [], 0);
+  const pageTexts = [document.body ? document.body.innerText || '' : ''];
+  walk(document, [], typeof getComputedStyle === 'function'
+    ? viewOf(document, window, {
+      hidden: window.top !== window && (innerWidth < 1 || innerHeight < 1),
+      left: 0, top: 0, right: innerWidth, bottom: innerHeight,
+    })
+    : { hidden: false }, pageTexts);
+  const texts = [pageTexts.filter(Boolean).join('\\n\\n'), ...frameTexts.filter(Boolean)];
+  let room = MAX_CHARS;
+  const fitting = texts.map((text) => {
+    const part = text.slice(0, room);
+    room -= part.length;
+    return part;
+  });
   return JSON.stringify({
     title: document.title || '',
     href: location.href || '',
-    text: (document.body ? document.body.innerText : '').slice(0, 17408),
-    frameTexts: frameTexts.slice(0, 12),
+    text: fitting[0],
+    frameTexts: fitting.slice(1).filter(Boolean),
+    textLength: texts.reduce((sum, text) => sum + text.length, 0),
     controls: results,
+    controlCount,
+    waitingFrames,
   });
 })()`;
 
@@ -502,9 +695,12 @@ export function buildControlSnapshot(params: {
   readonly title: string;
   readonly textExcerpt: string;
   readonly rawControls: readonly RawDomControl[];
+  /** The ref of each control. Without them the controls are counted. */
+  readonly refs?: readonly string[] | undefined;
   readonly guard: CardFieldGuard;
   readonly secretContained?: boolean | undefined;
   readonly extraSensitiveSelectors?: ReadonlySet<string> | undefined;
+  readonly missing?: MissingOfPage | undefined;
 }): BrowserPageControlSnapshot {
   const scrub = (raw: string): string =>
     params.guard.redact(raw, params.sessionId, params.pageId);
@@ -526,7 +722,7 @@ export function buildControlSnapshot(params: {
       ? (raw.value ? '[REDACTED_SENSITIVE_INPUT]' : (filledSecret || raw.value !== undefined ? '' : undefined))
       : (raw.value !== undefined ? scrub(raw.value) : undefined);
     return {
-      ref: `e${idx + 1}`,
+      ref: params.refs?.[idx] ?? `e${idx + 1}`,
       tag: safeTag,
       role: safeRole,
       name: safeName,
@@ -541,6 +737,7 @@ export function buildControlSnapshot(params: {
       cardField,
       inForm: Boolean(raw.inForm),
       ...(raw.frame !== undefined ? { frame: scrub(raw.frame) } : {}),
+      ...(raw.place !== undefined ? { place: raw.place } : {}),
     };
   });
 
@@ -549,7 +746,8 @@ export function buildControlSnapshot(params: {
     url: scrub(params.url),
     title: firstChars(scrub(params.title || 'Untitled page'), 200),
     capturedAt: Date.now(),
-    textExcerpt: firstChars(scrub(params.textExcerpt), 16_384),
+    textExcerpt: scrub(params.textExcerpt),
     controls,
+    ...(params.missing ? { missing: params.missing } : {}),
   };
 }

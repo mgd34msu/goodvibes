@@ -9,6 +9,7 @@ import type { ImportStart } from './components/ImportConversations.tsx';
 import type { InspectorTab } from './components/InspectorPanels.tsx';
 import type { PluginPromptItem } from './components/Overlays.tsx';
 import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
+import { tellOfClicks } from './lib/click-place.ts';
 import {
   ClientStoreContext, useClientStore, useConnectionState, useDriverState, useFleet,
   useHasCursor, useLastError, usePendingApprovals, usePendingSecretPrompts, usePermissionState, useProjectList, useSessionList,
@@ -408,6 +409,7 @@ export function App() {
     }, 3500);
     toastTimersRef.current.set(id, timer);
   }, []);
+  useEffect(() => tellOfClicks(notify), [notify]);
 
   const {
     callWithStepUp,

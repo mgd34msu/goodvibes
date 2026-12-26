@@ -26,7 +26,9 @@ import {
   MODULE_HTTP_SCOPE_PATTERN,
   OUTBOX_REPLAY_CLASSES,
   RPC_PARTS_PATH,
+  RPC_RESEND_WITHIN_MS,
   SOCKET_FILES_CHARS,
+  unrefTimer,
   WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
@@ -70,8 +72,8 @@ const IDEMPOTENCY_SENSITIVE_VALUE_RE =
 
 const MAX_IDEMPOTENCY_RESPONSE_BYTES = 64 * 1024;
 
-function isIdempotencyPersistenceAllowed(method: string, riskClass: RiskClass): boolean {
-  if (riskClass === 'admin') return false;
+/** Whether a call with a key is done only once. The others take in or give out secrets, and nothing is kept of them. */
+function isDoneOncePerKey(method: string): boolean {
   const lower = method.toLowerCase();
   if (IDEMPOTENCY_DENIED_METHOD_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
     return false;
@@ -82,17 +84,13 @@ function isIdempotencyPersistenceAllowed(method: string, riskClass: RiskClass): 
   return true;
 }
 
-function isSafeToPersistIdempotentResponse(result: unknown): boolean {
-  let serialized: string;
-  try {
-    serialized = JSON.stringify(result ?? null);
-  } catch {
-    return false;
-  }
-  if (Buffer.byteLength(serialized, 'utf8') > MAX_IDEMPOTENCY_RESPONSE_BYTES) {
-    return false;
-  }
-  return !IDEMPOTENCY_SENSITIVE_VALUE_RE.test(serialized);
+/** An answer as JSON, or '' for one that is not written down: it is large, or may hold a secret. */
+function answerToSave(result: unknown, riskClass: RiskClass): string {
+  if (riskClass === 'admin') return '';
+  const serialized = JSON.stringify(result ?? null);
+  return Buffer.byteLength(serialized, 'utf8') > MAX_IDEMPOTENCY_RESPONSE_BYTES || IDEMPOTENCY_SENSITIVE_VALUE_RE.test(serialized)
+    ? ''
+    : serialized;
 }
 
 export interface ModuleToolBridge {
@@ -381,7 +379,8 @@ export class ModuleRegistry {
   private readonly outboxHandlers = new Map<string, RegisteredOutboxHandler>();
   private readonly moduleHttpRoutes = new Map<string, InternalHttpRouteEntry>();
   private readonly storageOwnership = createModuleStorageOwnershipRegistry();
-  private readonly inFlightIdempotent = new Map<string, Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }>>();
+  /** Calls with a key that are under way, and for a while those whose answer is not written down. */
+  private readonly keyedCalls = new Map<string, Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }>>();
   private readonly rpcLatency = new RpcLatencyTracker();
   private readonly sink: EventSink;
   private readonly toolBridge?: ModuleToolBridge | undefined;
@@ -887,17 +886,18 @@ export class ModuleRegistry {
         status: 400,
       };
     }
-    const effectiveIdempotencyKey =
-      idempotencyKey && isIdempotencyPersistenceAllowed(reg.method, reg.riskClass)
-        ? idempotencyKey
-        : undefined;
-    const scopedIdemKey = effectiveIdempotencyKey
-      ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${effectiveIdempotencyKey}`
+    const scopedIdemKey = idempotencyKey && isDoneOncePerKey(reg.method)
+      ? `${principalScope}:${createHash('sha256').update(JSON.stringify(parsed.data ?? null)).digest('hex').slice(0, 16)}:${idempotencyKey}`
       : undefined;
     if (scopedIdemKey) {
+      const here = this.keyedCalls.get(`${method}\0${scopedIdemKey}`);
+      if (here) return here;
       try {
-        const cached = this.sink.getIdempotentResponse(scopedIdemKey, method);
-        if (cached !== undefined) return { ok: true, result: cached };
+        const saved = this.sink.getIdempotentResponse(scopedIdemKey, method);
+        if (saved === '') {
+          return { ok: false, code: 'DONE_ALREADY', message: 'This was done already. GoodVibes no longer has the answer to it.', status: 409 };
+        }
+        if (saved !== undefined) return { ok: true, result: JSON.parse(saved) as unknown };
       } catch (error) {
         return {
           ok: false,
@@ -906,15 +906,12 @@ export class ModuleRegistry {
           status: 500,
         };
       }
-      const pending = this.inFlightIdempotent.get(`${method}\0${scopedIdemKey}`);
-      if (pending) return pending;
     }
+    let isSaved = true;
     const run = (async (): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> => {
       try {
         const result = await reg.handler(parsed.data);
-        if (scopedIdemKey && isSafeToPersistIdempotentResponse(result)) {
-          this.sink.saveIdempotentResponse(scopedIdemKey, method, result);
-        }
+        if (scopedIdemKey) isSaved = this.saveAnswer(scopedIdemKey, reg, result);
         return { ok: true, result };
       } catch (error) {
         return {
@@ -926,15 +923,27 @@ export class ModuleRegistry {
       }
     })();
     if (scopedIdemKey) {
-      const inflightKey = `${method}\0${scopedIdemKey}`;
-      this.inFlightIdempotent.set(inflightKey, run);
+      const callKey = `${method}\0${scopedIdemKey}`;
+      this.keyedCalls.set(callKey, run);
+      const forget = (): void => { this.keyedCalls.delete(callKey); };
       void run.finally(() => {
-        if (this.inFlightIdempotent.get(inflightKey) === run) {
-          this.inFlightIdempotent.delete(inflightKey);
-        }
+        if (isSaved) forget();
+        else unrefTimer(setTimeout(forget, RPC_RESEND_WITHIN_MS));
       });
     }
     return run;
+  }
+
+  /** Keeps the answer for a client that did not get it and calls again. False when only the fact could be written down. */
+  private saveAnswer(key: string, { method, riskClass }: RpcMethodRegistration, result: unknown): boolean {
+    try {
+      const answer = answerToSave(result, riskClass);
+      this.sink.saveIdempotentResponse(key, method, answer);
+      return answer !== '';
+    } catch {
+      // What was asked for is done all the same
+      return false;
+    }
   }
 
   async disposeAll(): Promise<void> {

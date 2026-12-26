@@ -2,7 +2,7 @@ import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
   approvalChoices, approvalDetailLabel, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates, fleetNodeStatus,
-  type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type GoodVibesClient,
+  newIdempotencyKey, type ChangeableContract, type ClientRuntimeState, type ContractChange as ContractChangeInput, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import type { ApprovalAnswer, ApprovalScope, DriverId } from '@goodvibes/contracts';
@@ -395,7 +395,7 @@ export function WorkView(props: {
     if (!reqClient) return false;
     const reqHostGen = hostGenRef.current;
     try {
-      await callWithStepUp('contracts.amend', { contractId, instruction, add, reword, dropIds });
+      await callWithStepUp('contracts.amend', { contractId, instruction, add, reword, dropIds }, { idempotencyKey: newIdempotencyKey() });
       if (!isCurrentHost(reqClient, reqHostGen)) return false;
       await loadContractDetail(contractId);
       if (isCurrentHost(reqClient, reqHostGen)) onNotify('Changed the contract. It has new rounds.', 'success');
@@ -562,7 +562,7 @@ export function WorkView(props: {
                           await callWithStepUp('contracts.run', {
                             contractId: reqContractId,
                             candidates,
-                          });
+                          }, { idempotencyKey: newIdempotencyKey() });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           await loadContractDetail(reqContractId);
                           if (isCurrentHost(reqClient, reqHostGen)) onNotify(`Launched Best-of-${bestOfCount} contract run`, 'success');

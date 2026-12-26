@@ -1521,6 +1521,7 @@ export function SettingsModal(props: {
                 <DiagnosticsPanel
                   client={client}
                   connected={state.connection === 'connected'}
+                  sessions={state.sessions}
                   onNotify={onNotify}
                 />
               </Suspense>

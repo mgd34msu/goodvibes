@@ -1,7 +1,8 @@
 import { useLayoutEffect, useMemo, useSyncExternalStore, type Dispatch, type SetStateAction } from 'react';
-import { isOfService, keptOfDeleted, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { keptOfDeleted, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { MessageRecord, QueuedMessageRecord } from '@goodvibes/contracts';
-import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage, withBrowserStore } from './safe-browser.ts';
+import { alsoForget, forgetDraft, hasSignedOutSince, SENT_PREFIX, SERVICE_PREFIX, serviceOf, storedIn, TEXT_PREFIX, withFiles } from './kept-drafts.ts';
+import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 
 export interface DraftFile {
   readonly id: string;
@@ -65,9 +66,6 @@ interface Conversation {
   readonly queued: readonly Pick<QueuedMessageRecord, 'id' | 'content'>[];
 }
 
-const TEXT_PREFIX = 'gv_draft:';
-const SENT_PREFIX = 'gv_sent:';
-const SERVICE_PREFIX = 'gv_draft_for:';
 /** Begins the key of what is typed while there is no session yet. */
 const BEFORE_SESSION = 'new:';
 const NOTHING: Draft = { text: '', files: [], sending: [] };
@@ -86,11 +84,6 @@ const notShownIn = new Map<string, readonly string[]>();
 /** The messages that are on their way. Others wait for the one before them. */
 const begun = new WeakSet<Sending>();
 const listeners = new Set<() => void>();
-
-/** Runs one request on the kept files. Undefined where the browser keeps none. */
-function withFiles<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
-  return withBrowserStore('goodvibes-drafts', 'files', mode, run);
-}
 
 function put(key: string, draft: Draft): void {
   drafts.set(key, draft);
@@ -150,11 +143,13 @@ function moveDraft(from: string, to: string, service: string | undefined): void 
  * that nothing of it is lost, before what was written there.
  * @param sessionId none when no session could be made for it
  */
-export function putInBox(sessionId: string | undefined, hostId: string, service: string | undefined, { text, files = [], failure }: {
+export function putInBox(sessionId: string | undefined, hostId: string, service: string | undefined, { text, files = [], failure, sentAt }: {
   readonly text: string;
   readonly files?: readonly DraftFile[] | undefined;
   readonly failure: string | undefined;
+  readonly sentAt: number;
 }): void {
+  if (hasSignedOutSince(sentAt)) return;
   const key = sessionId ?? `${BEFORE_SESSION}${hostId}`;
   if (sessionId !== undefined) noteService(sessionId, service);
   // What got no answer stays the first, so that it is still known as the message it was
@@ -264,36 +259,23 @@ export function dropArrived(sessionId: string, { messages, queued }: Conversatio
   })));
 }
 
-function forgetDraft(sessionId: string): void {
-  loads.delete(sessionId);
-  unanswered.set(sessionId, undefined);
-  for (const prefix of [TEXT_PREFIX, SENT_PREFIX, SERVICE_PREFIX]) safeRemoveLocalStorage(prefix + sessionId);
-  void withFiles('readwrite', (store) => store.delete(sessionId));
-  put(sessionId, NOTHING);
-}
-
-/** What the names that begin with `prefix` go on with. */
-function storedIn(prefix: string): readonly string[] {
-  try {
-    return Object.keys(window.localStorage).filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
-  } catch {
-    // No storage, so nothing is kept in it.
-    return [];
+alsoForget((sessionId) => {
+  if (sessionId === undefined) {
+    loads.clear();
+    unanswered.clear();
+    for (const key of [...drafts.keys()]) put(key, NOTHING);
+  } else {
+    loads.delete(sessionId);
+    unanswered.set(sessionId, undefined);
+    put(sessionId, NOTHING);
   }
-}
-
-const serviceOf = (sessionId: string): string | undefined => safeGetLocalStorage(SERVICE_PREFIX + sessionId) ?? undefined;
+});
 
 /** Notes the service whose session something was written in. */
 function noteService(sessionId: string, service: string | undefined): void {
   if (serviceOf(sessionId) === service) return;
   if (service === undefined) safeRemoveLocalStorage(SERVICE_PREFIX + sessionId);
   else safeSetLocalStorage(SERVICE_PREFIX + sessionId, service);
-}
-
-/** The service says that this session is deleted. `hasOthers` is for drafts that nobody knows the service of. */
-export function forgetDeletedDraft(client: Pick<GoodVibesClient, 'getState'>, sessionId: string, hasOthers: boolean): void {
-  if (isOfService(client.getState().serviceId, { service: serviceOf(sessionId) }, hasOthers)) forgetDraft(sessionId);
 }
 
 /** For the sessions that were deleted while this page was not there to hear of it. */
@@ -307,15 +289,6 @@ export async function forgetDeletedDrafts(client: Pick<GoodVibesClient, 'call' |
   } catch {
     // An older service can't say.
   }
-}
-
-/** For a sign-out. */
-export function forgetAllDrafts(): void {
-  loads.clear();
-  unanswered.clear();
-  for (const prefix of [TEXT_PREFIX, SENT_PREFIX, SERVICE_PREFIX]) for (const key of storedIn(prefix)) safeRemoveLocalStorage(prefix + key);
-  void withFiles('readwrite', (store) => store.clear());
-  for (const key of [...drafts.keys()]) put(key, NOTHING);
 }
 
 function subscribe(listener: () => void): () => void {

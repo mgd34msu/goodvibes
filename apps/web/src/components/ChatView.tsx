@@ -1239,13 +1239,14 @@ export function ChatView(props: {
   };
 
   /** A message that was to go out again and was refused stands in the box of its chat, where the reason is told too. */
-  const putBack = (sessionId: string, { content, attachments }: Pick<MessageRecord, 'content' | 'attachments'>, err: unknown): void => {
+  const putBack = (sessionId: string, { content, attachments }: Pick<MessageRecord, 'content' | 'attachments'>, sentAt: number, err: unknown): void => {
     // Once this page was left, the reason is inside
     const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
     putInBox(sessionId, hostId, stateProp ? stateProp.serviceId : storeServiceId, {
       text: content,
       files: attachments,
       failure: reason === undefined ? undefined : isPasskeyMissing(reason) ? PASSKEY_WANTED : errMsg(reason),
+      sentAt,
     });
   };
 
@@ -1255,6 +1256,7 @@ export function ChatView(props: {
     if (!reqClient || !reqSessionId || !newText.trim() || branchActionInFlightRef.current) return;
     const reqHostGen = hostGenRef.current;
     const reqBranchGen = ++branchActionGenRef.current;
+    const sentAt = performance.now();
     branchActionInFlightRef.current = true;
     setBranchActionBusy(true);
     try {
@@ -1300,7 +1302,7 @@ export function ChatView(props: {
           ...(attachments?.length ? { attachments } : {}),
         }, { idempotencyKey: newIdempotencyKey() });
       } catch (err) {
-        putBack(targetBranch.id, { content: newText.trim(), attachments }, err);
+        putBack(targetBranch.id, { content: newText.trim(), attachments }, sentAt, err);
         return;
       }
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
@@ -1343,6 +1345,7 @@ export function ChatView(props: {
     if (!reqClient || !reqSessionId || retryingTurnRef.current) return;
     const reqHostGen = hostGenRef.current;
     const reqRetryGen = ++retryGenRef.current;
+    const sentAt = performance.now();
     retryingTurnRef.current = true;
     setRetryingTurn(true);
     const isSameHost = (): boolean =>
@@ -1364,7 +1367,7 @@ export function ChatView(props: {
         messages: known.map((m) => (whole && m === prompt ? whole : m)),
         shouldContinue: isStillActiveSession,
         shouldContinueAfterRewind: isSameHost,
-        onRefused: (message, err) => putBack(reqSessionId, message, err),
+        onRefused: (message, err) => putBack(reqSessionId, message, sentAt, err),
       });
       if (retried && isStillActiveSession()) {
         onNotify('Trying it again…', 'info');

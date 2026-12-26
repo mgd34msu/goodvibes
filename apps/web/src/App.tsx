@@ -26,7 +26,6 @@ import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui
 import { resolvePushHostScope } from './lib/push-scope.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './lib/safe-browser.ts';
-import { putInBox } from './lib/drafts.ts';
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
@@ -1100,6 +1099,7 @@ export function App() {
   const sendToChat = async (text: string): Promise<void> => {
     const client = clientRef.current;
     const reqEpoch = hostEpochRef.current;
+    const sentAt = performance.now();
     navigate('chat');
     const sid = await ensureSession();
     let failure: string | undefined;
@@ -1112,7 +1112,8 @@ export function App() {
     } catch (err) {
       if (!isStepUpCancelledError(err)) failure = errMsg(err);
     }
-    putInBox(sid, activeEnvId, client?.getState().serviceId, { text, failure });
+    const { putInBox } = await loadPart(() => import('./lib/drafts.ts'));
+    putInBox(sid, activeEnvId, client?.getState().serviceId, { text, failure, sentAt });
   };
 
   const handleNewChat = useCallback(async (): Promise<void> => {

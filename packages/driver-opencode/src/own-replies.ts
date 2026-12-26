@@ -74,6 +74,8 @@ export class OpenCodeOwnReplies {
     readonly isAtWork: (signal: AbortSignal) => Promise<boolean | undefined>;
     /** Ends what OpenCode does now. */
     readonly stopReply: () => void;
+    /** Takes each part of a message, of any session. */
+    readonly notePart: (sessionId: string, part: Fields) => void;
     readonly serverExited: AbortSignal;
     readonly session: DriverSessionOptions;
   }) {
@@ -250,6 +252,7 @@ export class OpenCodeOwnReplies {
   private onEvent(event: OpenCodeEvent): void {
     const { data } = event;
     const sessionId = words(data['sessionID']) ?? words(record(data['part'])['sessionID']) ?? words(record(data['info'])['sessionID']);
+    if (sessionId && data['part']) this.input.notePart(sessionId, record(data['part']));
     if (sessionId === this.input.sessionId()) this.onOwnEvent(event);
     // A helper's question while the reply waits is asked with it.
     else if (this.own && (event.type.startsWith('permission.') || event.type.startsWith('question.'))) this.keep(this.own, event);

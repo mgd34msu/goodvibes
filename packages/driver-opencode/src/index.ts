@@ -73,6 +73,7 @@ import { isHelperReport, isMarked, isOfCompaction } from './own-messages.ts';
 import { OpenCodeOwnReplies } from './own-replies.ts';
 import { pointsInCopy } from './rewound-copy.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
+import { isEndedCommand, OpenCodeShellCommands } from './shell-commands.ts';
 import { takeBack } from './take-back.ts';
 import { watchReply } from './reply-watch.ts';
 import { unrefTimer } from '@goodvibes/contracts';
@@ -613,12 +614,24 @@ export class OpenCodeAgentDriver implements AgentDriver {
     const handledPermissions = new Set<string>();
     /** OpenCode's ids of the messages we sent; their parts are our own words. */
     const userMessageIds = new Set<string>();
+    const shellCommands = new OpenCodeShellCommands(sessionOpts.onShellCommand);
+    const notePart = (sessionId: string, part: Readonly<Record<string, unknown>>): void => {
+      if (!isEndedCommand(part)) return;
+      if (sessionId === remoteSessionId) {
+        shellCommands.note(part);
+        return;
+      }
+      void helpers.isHelper(sessionId).then((ours) => {
+        if (ours) shellCommands.note(part);
+      }).catch(() => {});
+    };
     const ownReplies = new OpenCodeOwnReplies({
       server,
       sessionId: () => remoteSessionId,
       isShown: (id) => userMessageIds.has(id),
       isAtWork: (signal) => isReplyAtWork(signal),
       stopReply: () => { void stopReply(); },
+      notePart,
       serverExited: childExitAbort.signal,
       session: sessionOpts,
     });
@@ -865,6 +878,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           closeCard(firstString(propsRec?.['requestID'], propsRec?.['permissionID']));
           return;
         }
+        if (partRec) notePart(evSession ?? remoteSessionId, partRec);
         // Fail closed on shared /event bus: only our session, and what its helpers ask.
         if (filterSessionId && evSession !== filterSessionId) {
           const asks = evType === 'permission.asked' || evType === 'permission.updated' || evType === 'question.asked';

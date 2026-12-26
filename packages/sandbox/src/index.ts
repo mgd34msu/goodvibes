@@ -188,6 +188,8 @@ export {
   type TooLargeMessage,
 } from './messages.ts';
 export { JoinedOutput, LongOutput, newLinesIn, shownOutput, wholeCharacters, type OutputParts, type OutputPlace, type WholeOutput } from './long-output.ts';
+export { listenForPushes } from './git-pushes.ts';
+export type { GitPush } from './git-reports.ts';
 export {
   commandsEnded,
   endCommand,

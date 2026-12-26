@@ -1,5 +1,5 @@
 /** What Codex still runs, also after its reply: commands, and helpers in threads of their own. */
-import { backgroundWorkLabel, type DriverBackgroundWork } from '@goodvibes/driver-core';
+import { backgroundWorkLabel, ShellCommands, type DriverBackgroundWork, type DriverSessionOptions } from '@goodvibes/driver-core';
 import { endedCommand, endedHelper, type EndedWork } from './ended-work.ts';
 import { list, record, words, type Fields } from './fields.ts';
 
@@ -39,6 +39,7 @@ export class CodexRunningWork {
   /** Turns that were stopped or failed. Nothing they left is reported. */
   private readonly unwantedTurns = new Set<unknown>();
   private readonly helpers = new Map<string, Helper>();
+  private readonly shell: ShellCommands;
 
   constructor(
     /** Asks Codex for the terminals of a thread, one page at a time. */
@@ -48,7 +49,10 @@ export class CodexRunningWork {
     private readonly onEnded: (ended: EndedWork) => void,
     /** Whether Codex is in a turn, in which it sees for itself what its helpers do. */
     private readonly isReplying: () => boolean,
-  ) {}
+    onShellCommand?: DriverSessionOptions['onShellCommand'],
+  ) {
+    this.shell = new ShellCommands(onShellCommand);
+  }
 
   helperName(threadId: string): string | undefined {
     return this.helpers.get(threadId)?.name;
@@ -72,6 +76,7 @@ export class CodexRunningWork {
       this.leftRunning.clear();
       this.busyHelpers.clear();
     });
+    this.shell.endAll();
   }
 
   /** Takes a notice of Codex about the thread `inThread`. */
@@ -91,6 +96,7 @@ export class CodexRunningWork {
             processId: item['processId'],
             label: commandLabel(item['command']),
           });
+          this.shell.note(String(item['id']), { text: item['command'], folder: item['cwd'] });
           return;
         case 'item/completed':
           if (item) ended = this.noteItemEnd(item, inThread, isHelper);
@@ -121,13 +127,20 @@ export class CodexRunningWork {
 
   private forget(isGone: (command: RunningCommand) => boolean): void {
     for (const [itemId, command] of this.commands) {
-      if (isGone(command)) this.commands.delete(itemId);
+      if (!isGone(command)) continue;
+      this.commands.delete(itemId);
+      this.shell.end(itemId, false);
     }
   }
 
   private noteItemEnd(item: Fields, inThread: string, isHelper: boolean): EndedWork | undefined {
     const id = String(item['id']);
     this.commands.delete(id);
+    if (item['type'] === 'commandExecution') {
+      const tookMs = typeof item['durationMs'] === 'number' ? item['durationMs'] : 0;
+      this.shell.note(id, { text: item['command'], folder: item['cwd'] }, Date.now() - tookMs);
+      this.shell.end(id, item['status'] === 'completed');
+    }
     if (this.leftRunning.delete(id)) return endedCommand(item);
     if (isHelper && item['type'] === 'agentMessage') this.learn(inThread, { said: words(item['text']) });
     if (!isHelper && item['type'] === 'collabAgentToolCall' && item['tool'] === 'spawnAgent') {
@@ -165,6 +178,7 @@ export class CodexRunningWork {
       return;
     }
     const left = [...this.commands].filter(([, command]) => isOfTurn(command));
+    for (const [id] of left) this.shell.leave(id);
     if (!isHelper) for (const [id] of left) this.leftRunning.add(id);
     if (left.length > 0) void this.forgetExited(threadId, isOfTurn);
   }

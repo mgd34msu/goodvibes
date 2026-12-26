@@ -21,6 +21,8 @@ import {
 import { removeTreeSync } from './fs-safety.ts';
 import { quote } from './git-filters.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
+import { listenForPushes } from './git-pushes.ts';
+import type { GitPush } from './git-reports.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
@@ -109,6 +111,8 @@ export interface ContainedRunOptions {
   readonly signal?: AbortSignal | undefined;
   /** Gets the number of the process once it runs. */
   readonly onStart?: ((pid: number) => void) | undefined;
+  /** The folder of the session, for `pushes` of the result: see `listenForPushes`. */
+  readonly pushesOf?: string | undefined;
   readonly boundary?: 'required' | 'host-allowed' | undefined;
   readonly isolateNetwork?: boolean | undefined;
   readonly useBubblewrap?: boolean | undefined;
@@ -132,6 +136,8 @@ export interface ContainedRunResult {
   readonly containmentWarning?: string | undefined;
   /** What to know about files the command newly made in the home folder, such as a name that was already taken. */
   readonly newFileNotes?: readonly string[] | undefined;
+  /** With `pushesOf`, what every Git of the command has pushed, a moment later. */
+  readonly pushes?: Promise<readonly GitPush[]> | undefined;
 }
 
 /** The entries of `env` that have a value, for callers that pass a complete environment. */
@@ -319,6 +325,7 @@ export async function runContained(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   let release: (() => readonly string[]) | undefined;
+  let hearPushes: ReturnType<typeof listenForPushes>;
 
   try {
     const given = {
@@ -359,6 +366,7 @@ export async function runContained(
       // (unset inside the launcher immediately before `execvp` so the target command never sees it).
       env['BUN_BE_BUN'] = '1';
     }
+    hearPushes = listenForPushes(wrapped, options.pushesOf, env);
 
     let timedOut = false;
     let aborted = false;
@@ -415,6 +423,8 @@ export async function runContained(
       proc.exited,
     ]);
     const newFileNotes = release?.() ?? [];
+    const pushes = hearPushes?.();
+    hearPushes = undefined;
     return {
       exitCode,
       stdout: stdoutRes.text,
@@ -430,9 +440,11 @@ export async function runContained(
       containmentStatus,
       ...(containmentWarning !== undefined ? { containmentWarning } : {}),
       ...(newFileNotes.length > 0 ? { newFileNotes } : {}),
+      ...(pushes ? { pushes } : {}),
     };
   } finally {
     release?.();
+    void hearPushes?.();
     if (timer) clearTimeout(timer);
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
     if (madeTmpDir) {

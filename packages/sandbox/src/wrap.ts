@@ -46,6 +46,7 @@ import {
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import { withNamedGits } from './git-command.ts';
+import type { GitPush } from './git-reports.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { buildSeatbeltProfile, seatbeltStart } from './seatbelt.ts';
@@ -71,6 +72,8 @@ export interface WrappedCommand {
   readonly release?: (() => readonly string[]) | undefined;
   /** For a command that goes on when GoodVibes is killed: the process that has to end before its folders are cleared. */
   readonly keepFor?: ((pid: number) => void) | undefined;
+  /** What every Git of the command has pushed, once it is released. Only where they report to the sandbox anyway, see `listenForPushes`. */
+  readonly pushes?: readonly GitPush[] | undefined;
 }
 
 function applyPostWrapResourceLimits(
@@ -1346,6 +1349,7 @@ export function wrapContainedCommand(
           }
         : {}),
       ...(gitCopies ? { keepFor: (pid: number) => gitCopies.keepFor(pid) } : {}),
+      ...(gitCommand ? { pushes: gitCommand.pushes } : {}),
     };
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];

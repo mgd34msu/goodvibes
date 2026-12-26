@@ -41,6 +41,7 @@ import {
   SEATBELT_WRITE_ONLY_DENIED_HOME_ENTRIES,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
+import { withNamedGits } from './git-command.ts';
 import { LINUXBREW_FOLDER, programPlaces } from './program-folders.ts';
 import { buildSeatbeltProfile, seatbeltStart } from './seatbelt.ts';
 import {
@@ -1253,6 +1254,8 @@ export function wrapContainedCommand(
       );
     }
     const gitIdentity = gitIdentityFolder(realHome, [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around], false) ?? undefined;
+    // Git gives up when it can't open the person's own settings, so it gets others in their place.
+    const gitSettingsFile = gitIdentity ? join(gitIdentity, '0') : '/dev/null';
     const isSessionTmp = Boolean(sessionFolder && options.privateTmpDir === join(sessionFolder, 'tmp'));
     // Git saves which remote branch belongs to a branch in the settings, which are closed. So it gets a copy of them.
     const writableGitFolders = isOfSession && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable) : [];
@@ -1263,7 +1266,8 @@ export function wrapContainedCommand(
       real: git.path,
       top: git.top,
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
-    })));
+    })), gitSettingsFile);
+    const command = gitCommand ? withNamedGits(argv, gitCommand) : argv;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
@@ -1308,9 +1312,9 @@ export function wrapContainedCommand(
               readOnlyCwd: options.readOnlyCwd,
             }),
             '--',
-            ...seatbeltStart(gitIdentity ? join(gitIdentity, '0') : '/dev/null', gitCommand?.folder, seatbeltRoFiles),
+            ...seatbeltStart({ GIT_CONFIG_GLOBAL: gitSettingsFile, ...gitCommand?.env }, gitCommand?.folder, seatbeltRoFiles),
             ...before,
-            ...argv,
+            ...command,
           ],
           ...release,
           sandboxedWithBwrap: false,
@@ -1326,7 +1330,7 @@ export function wrapContainedCommand(
         : ensurePrivateSafeTmpCwd('goodvibes-sandbox-tmp');
       return applyPostWrapResourceLimits(
         {
-          cmd: buildLandlockWrappedCommand(argv, {
+          cmd: buildLandlockWrappedCommand(command, {
             launcherPath: landlock.launcherPath,
             abiVersion: landlock.abiVersion,
             cwd: realCwd,

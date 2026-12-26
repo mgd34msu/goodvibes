@@ -507,14 +507,7 @@ function linkForNotification(data, action) {
     typeof safeData.approvalId === 'string' &&
     safeData.approvalId.length > 0
   ) {
-    if (action === 'approve' || action === 'deny') {
-      return (
-        '#/work?approvalAction=' +
-        encodeURIComponent(action) +
-        '&approvalId=' +
-        encodeURIComponent(safeData.approvalId)
-      );
-    }
+    if (action === 'deny') return '#/work?approvalAction=deny&approvalId=' + encodeURIComponent(safeData.approvalId);
     return '#/work?approvalId=' + encodeURIComponent(safeData.approvalId);
   }
   if (safeData.kind === 'approval') return '#/work';
@@ -633,7 +626,7 @@ self.addEventListener('push', (event) => {
     ...(isApproval
       ? {
           actions: [
-            { action: 'approve', title: 'Allow' },
+            { action: 'look', title: 'Look at It' },
             { action: 'deny', title: 'Deny' },
           ],
         }
@@ -888,6 +881,23 @@ self.addEventListener('pushsubscriptionchange', (event) => {
   event.waitUntil(handlePushSubscriptionChange(event));
 });
 
+/**
+ * The window that shows the chat, otherwise the last used one on that computer, otherwise the last used one, which says so.
+ * What each shows is in the name of a lock it holds (src/lib/shown-here.ts).
+ */
+async function windowFor(clients, sessionId, hostScope) {
+  const locks = self.navigator && self.navigator.locks;
+  const { held } = locks ? await locks.query().catch(() => ({ held: [] })) : { held: [] };
+  const shownIn = new Map(held
+    .filter(({ name }) => name.startsWith('gv_window:'))
+    .map(({ name, clientId }) => [clientId, JSON.parse(name.slice('gv_window:'.length))]));
+  // A push without it is from the computer this browser gets its pushes from
+  const scope = hostScope || ((await readPushMeta()) || {}).hostScope;
+  return clients.find(({ id }) => sessionId && shownIn.has(id) && shownIn.get(id).sessionId === sessionId)
+    || clients.find(({ id }) => scope && shownIn.has(id) && shownIn.get(id).scope === scope)
+    || clients[0];
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = (event.notification && event.notification.data) || {};
@@ -903,33 +913,34 @@ self.addEventListener('notificationclick', (event) => {
   const isApprovalNotification = Boolean(
     data && data.kind === 'approval' && typeof data.approvalId === 'string' && data.approvalId.length > 0,
   );
+  // One a window has shown by itself for another computer than the pushes come from
+  const originatingPush = data.fromPage !== true;
   let coldTarget = target;
   if (isApprovalNotification) {
     const sep = coldTarget.includes('?') ? '&' : '?';
-    const extras = ['originatingPush=1'];
+    const extras = originatingPush ? ['originatingPush=1'] : [];
     if (hostScope) {
       extras.push('hostScope=' + encodeURIComponent(hostScope));
     }
-    coldTarget = `${coldTarget}${sep}${extras.join('&')}`;
+    if (extras.length > 0) coldTarget = `${coldTarget}${sep}${extras.join('&')}`;
   }
   const openTarget = `${basePath}/${coldTarget}`;
 
   event.waitUntil(
     getScopedWindowClients().then(async (clients) => {
-      for (const client of clients) {
-        if ('focus' in client) {
-          client.postMessage({
-            type: 'goodvibes-navigate',
-            route: target,
-            action,
-            data,
-            originatingPush: true,
-            swScope: `${basePath}/`,
-            ...(hostScope ? { hostScope } : {}),
-          });
-          await Promise.resolve(client.focus()).catch(() => undefined);
-          return undefined;
-        }
+      const client = await windowFor(clients.filter((one) => 'focus' in one), data.sessionId, hostScope);
+      if (client) {
+        client.postMessage({
+          type: 'goodvibes-navigate',
+          route: target,
+          action,
+          data,
+          originatingPush,
+          swScope: `${basePath}/`,
+          ...(hostScope ? { hostScope } : {}),
+        });
+        await Promise.resolve(client.focus()).catch(() => undefined);
+        return undefined;
       }
       if (self.clients.openWindow) {
         return self.clients.openWindow(openTarget);

@@ -511,16 +511,6 @@ export async function discoverLocalDaemon(): Promise<DaemonDiscoveryInfo | null>
   }
 }
 
-export async function sendDesktopNotification(title: string, body: string): Promise<void> {
-  if (isTauriDesktop()) {
-    await invokeTauri<void>('send_notification', { title, body }).catch(() => {});
-    return;
-  }
-  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-    new Notification(title, { body });
-  }
-}
-
 /** What the connections to the computers in the desktop app's list are called: this and the name of the host. */
 export const HOST_ENV = 'host:';
 

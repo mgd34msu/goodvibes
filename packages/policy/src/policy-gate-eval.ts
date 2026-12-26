@@ -14,6 +14,7 @@ import {
 } from './product-reach.ts';
 import { shellQuoteArgv } from './product-reach-paths.ts';
 import { MAX_SCRIPT_BYTES, walkShellCommand, type WalkedProgram } from './shell-ast/index.ts';
+import { remembering, type Memory } from './shell-ast/remembered.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { detectScriptLanguage, readLocalScriptBounded } from './shell-ast/walk-paths.ts';
 import { writtenOut } from './shell-ast/written-out.ts';
@@ -38,6 +39,7 @@ import {
   hasCatastrophicRm,
   hasCatastrophicRmInPrograms,
   hasCatastrophicSystemOpInPrograms,
+  namesNothingBig,
 } from './destructive-ops.ts';
 import {
   BUILTIN_NEVER_RUN_PATTERNS,
@@ -496,11 +498,12 @@ const WHAT_IT_DOES: Readonly<Record<RiskClass, string>> = {
 
 /**
  * The same list for what the command comes to: `C="rm -rf /"; $C` is refused as `rm -rf /` is, and so is what a shell carries out
- * before it comes to something that can't be read. Where a value isn't known, nothing changes.
+ * before it comes to something that can't be read. Where a value isn't known, nothing changes. One that goes on for longer than
+ * can be read is refused.
  */
 function checkWithValues(
   command: string,
-  { walkedByCwd, readScripts }: NeverRunReading,
+  { walkedByCwd, readScripts, astUnread }: NeverRunReading,
   knownFolders: KnownFolders | undefined,
   isOnAnotherMachine: boolean,
 ): string | undefined {
@@ -514,16 +517,27 @@ function checkWithValues(
     const read = readScripts && !isOnAnotherMachine ? readLocalScriptBounded(path, MAX_SCRIPT_BYTES) : undefined;
     return read?.ok && detectScriptLanguage(path, read.content) === 'shell' ? read.content : undefined;
   };
-  // On another machine a command begins in the home folder.
-  for (const start of isOnAnotherMachine ? [home] : walkedByCwd.map(({ cwd }) => cwd)) {
-    for (const { text, cwd } of writtenOut(command, { cwd: start, variable, script })) {
-      const plain = plainCommand(text, cwd);
-      const reason = checkBuiltInNeverRun(plain, readForNeverRun(plain, cwd, undefined, knownFolders));
+  const { found, isWhole } = writtenOut(command, {
+    // On another machine a command begins in the home folder.
+    startsIn: isOnAnotherMachine ? [home] : walkedByCwd.map(({ cwd }) => cwd),
+    variable,
+    script,
+    isHarmless: namesNothingBig,
+  }, astUnread !== undefined);
+  const check = (text: string, cwd: string): string | undefined => {
+    const plain = plainCommand(text, cwd);
+    return checkBuiltInNeverRun(plain, readForNeverRun(plain, cwd, undefined, knownFolders))
+      ?? (findDeletions({ commands: [text], inlineCode: [], cwd }).refused === everything ? everything : undefined);
+  };
+  for (const { commands, cwd } of found) {
+    if (check(commands.join('\n'), cwd) === undefined) continue;
+    // It has to be one of them by itself, not what two of them would come to in one text.
+    for (const each of commands) {
+      const reason = check(each, cwd);
       if (reason !== undefined) return reason;
-      if (findDeletions({ commands: [text], inlineCode: [], cwd }).refused === everything) return everything;
     }
   }
-  return undefined;
+  return isWhole ? undefined : 'This command does too much to be checked to its end for what is never run. Do it in smaller parts.';
 }
 
 const WHERE_YOU_SAID_SO: Readonly<Record<ApprovalScope, string>> = {
@@ -545,8 +559,9 @@ function lostForGood(what: string): string {
 export const runsOnAnotherMachine = (toolName: string): boolean => toolName.startsWith('ssh.') || toolName === 'ssh_exec';
 
 export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: PolicyRequest): Promise<PolicyDecision> {
-  const deletions = findRequestedDeletions(rawReq);
-  const decision = await decide(ctx, rawReq, deletions);
+  const memory: Memory = new Map();
+  const deletions = remembering(() => findRequestedDeletions(rawReq), memory);
+  const decision = await remembering(() => decide(ctx, rawReq, deletions), memory);
   // A path worked out on this machine would be wrong for another one.
   return decision.action !== 'deny' && deletions.paths.length > 0 && !runsOnAnotherMachine(rawReq.toolName)
     ? { ...decision, deletes: deletions.paths }

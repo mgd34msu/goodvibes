@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { PLUGIN_PANEL_HTML_SANDBOX_CSP } from '@goodvibes/client-runtime/sandbox-html';
-import { isThisComputer, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
+import { deviceRemovedAnswer, isThisComputer, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION, RPC_PARTS_PATH } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { BACKUP_BYTES_HEADER } from '@goodvibes/secrets';
@@ -53,7 +53,7 @@ export interface DaemonHttpRouter {
     req: Request,
     httpCtx: HttpRequestContext,
   ) => Response | Promise<Response | undefined> | undefined;
-  readonly createBunServer: () => ReturnType<typeof Bun.serve<WsData>>;
+  readonly createBunServer: (hostname: string, port: number) => ReturnType<typeof Bun.serve<WsData>>;
 }
 
 function escapeHtml(raw: string): string {
@@ -129,8 +129,6 @@ function assetBeforeUpdate(webDistDir: string, rel: string): string | null {
 export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter {
   const {
     version: DAEMON_VERSION,
-    host,
-    requestedPort,
     options,
     sink,
     registry,
@@ -626,10 +624,23 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
       .then((page) => page ?? new Response('Not Found', { status: 404 }));
   };
 
-  const createBunServer = (): ReturnType<typeof Bun.serve<WsData>> =>
+  /** A device that was removed is told so, whatever it tries. */
+  const answerRequest: DaemonHttpRouter['handleHttpRequest'] = (req, httpCtx) => {
+    const orRemoved = (answer: Response | undefined): Response | undefined => {
+      if (answer?.status !== 401 || !daemon.auth.isFromRemovedDevice(req.headers)) return answer;
+      const headers = new Headers(answer.headers);
+      headers.delete('content-length');
+      headers.delete('content-type');
+      return Response.json(deviceRemovedAnswer(daemon.sink.serviceId), { status: 401, headers });
+    };
+    const answer = handleHttpRequest(req, httpCtx);
+    return answer instanceof Promise ? answer.then(orRemoved) : orRemoved(answer);
+  };
+
+  const createBunServer = (hostname: string, port: number): ReturnType<typeof Bun.serve<WsData>> =>
     Bun.serve<WsData>({
-      hostname: host,
-      port: requestedPort,
+      hostname,
+      port,
       // Every route reads its body itself, piece by piece, and says why when it is too much (`http/shared.ts`).
       maxRequestBodySize: Number.MAX_SAFE_INTEGER,
       idleTimeout: IDLE_SECONDS,
@@ -640,7 +651,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const hasBody = req.headers.has('transfer-encoding') || Number(req.headers.get('content-length') ?? 0) > 0;
         if (!hasBody) srv.timeout(req, 0);
         const httpCtx: HttpRequestContext = {
-          boundPort: srv.port ?? requestedPort,
+          boundPort: srv.port ?? port,
           remoteAddress: reqIp?.address ?? '',
           remotePort: reqIp?.port,
           upgradeWs: (r, opts) => srv.upgrade(r, {
@@ -649,7 +660,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
           }),
           endWhenIdle: () => srv.timeout(req, IDLE_SECONDS),
         };
-        const response = await handleHttpRequest(req, httpCtx);
+        const response = await answerRequest(req, httpCtx);
         if (!response) return response;
         // The limit stays with the connection, which may be kept for further requests. A backup goes as fast as the other
         // side can write it to its disk, a page of a dev server as fast as that one makes it.
@@ -664,7 +675,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
 
   return {
     universalHttpMcp: rpcSseWs.universalHttpMcp,
-    handleHttpRequest,
+    handleHttpRequest: answerRequest,
     createBunServer,
   };
 }

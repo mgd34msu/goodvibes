@@ -410,7 +410,7 @@ export async function listBedrockModels(options: {
 
   // Best-effort system-defined inference profiles (preferred when lower rank e.g. global.* / us.*)
   try {
-    const ipUrl = `${baseUrl}/inference-profiles?typeEquals=SYSTEM_DEFINED&maxResults=1000`;
+    const ipUrl = `${baseUrl}/inference-profiles?type=SYSTEM_DEFINED&maxResults=1000`;
     const ipRes = await fetchPinnedDestination(dest, fetchFn, {
       method: 'GET',
       headers: authHeadersFor(ipUrl),
@@ -793,29 +793,37 @@ export async function listVertexAnthropicModels(options: {
     'Vertex AI base URL',
     { dnsLookupFn: options.dnsLookupFn, signal: options.signal },
   );
-  const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
-  const res = await fetchPinnedDestination(dest, fetchFn, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${options.accessToken}`,
-      Accept: 'application/json',
-      ...(options.quotaProjectId ? { 'x-goog-user-project': options.quotaProjectId } : {}),
-    },
-    redirect: 'manual',
-    signal: options.signal,
-  }, new URL(`${baseUrl}/publishers/anthropic/models`));
-  const json = await readModelList('Google Cloud', res);
-  const publisherModels = json['publisherModels'];
-  if (publisherModels !== undefined && !Array.isArray(publisherModels)) {
-    throw new ProviderHttpError('Google Vertex answers, but not with a list of models', { statusCode: 502 });
-  }
+  // Google has this list only here, and answers the models themselves at /v1.
+  const url = new URL(`${dest.url.origin}${dest.url.pathname.replace(/\/$/, '').replace(/\/v1$/, '/v1beta1')}/publishers/anthropic/models`);
   const seen = new Set<string>();
-  for (const rawItem of publisherModels ?? []) {
-    const item = asRecord(rawItem);
-    const name = typeof item?.['name'] === 'string' ? item['name'] : '';
-    if (!name) continue;
-    const clean = name.replace(/^publishers\/anthropic\/models\//, '').replace(/@.*$/, '');
-    if (clean) seen.add(`anthropic-vertex/${clean}`);
+  for (let hasMore = true; hasMore;) {
+    const res = await fetchPinnedDestination(dest, fetchFn, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${options.accessToken}`,
+        Accept: 'application/json',
+        ...(options.quotaProjectId ? { 'x-goog-user-project': options.quotaProjectId } : {}),
+      },
+      redirect: 'manual',
+      signal: options.signal,
+    }, url);
+    const json = await readModelList('Google Cloud', res);
+    const publisherModels = json['publisherModels'];
+    if (publisherModels !== undefined && !Array.isArray(publisherModels)) {
+      throw new ProviderHttpError('Google Vertex answers, but not with a list of models', { statusCode: 502 });
+    }
+    const before = seen.size;
+    for (const rawItem of publisherModels ?? []) {
+      const item = asRecord(rawItem);
+      const name = typeof item?.['name'] === 'string' ? item['name'] : '';
+      if (!name) continue;
+      const clean = name.replace(/^publishers\/anthropic\/models\//, '').replace(/@.*$/, '');
+      if (clean) seen.add(`anthropic-vertex/${clean}`);
+    }
+    const next = json['nextPageToken'];
+    // A page that brings nothing new would come for ever.
+    hasMore = typeof next === 'string' && next !== '' && seen.size > before;
+    if (hasMore) url.searchParams.set('pageToken', String(next));
   }
   return [...seen].sort();
 }

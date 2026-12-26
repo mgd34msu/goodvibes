@@ -16,7 +16,7 @@ import {
 } from '@goodvibes/driver-core';
 import { Pace } from '@goodvibes/sandbox';
 import { record, records, time, words, type Json } from './fields.ts';
-import { filesOfMessages } from './stored-files.ts';
+import { sentIn } from './stored-files.ts';
 import { putItem, type ItemSources } from './stored-items.ts';
 
 const DAY_MS = 86_400_000;
@@ -56,7 +56,7 @@ export async function addedIn(read: Json, { sessionId, cwd, known, readAt, readO
   const from = items.findLastIndex(isKnown) + 1;
   // What was left out for its size here would never be seen.
   const said = new StoredMessages(Number.POSITIVE_INFINITY);
-  const filesOf = await filesOfMessages(read, items.slice(from).filter(({ kind }) => kind === 'userMessage'));
+  const sent = await sentIn(read, items.slice(from).filter(({ kind }) => kind === 'userMessage'));
   const pace = new Pace();
   let isTheirs = false;
   /** Where the last turn begins that has a message of the user. */
@@ -69,7 +69,7 @@ export async function addedIn(read: Json, { sessionId, cwd, known, readAt, readO
       isTheirs = !isOurs(sessionId, turnId);
       begin = i;
     }
-    if (isTheirs) await putItem(said, item, `plan-${begin}`, { filesOf, readOutput });
+    if (isTheirs) await putItem(said, item, `plan-${begin}`, { sent, readOutput, cwd });
     if (pace.isDue()) await pace.rest();
   }
   const { messages } = said.finish({ cwd });

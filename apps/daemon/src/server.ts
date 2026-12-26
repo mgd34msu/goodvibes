@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { existsSync, rmSync, statSync, watch } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
   acpSelection,
@@ -93,6 +93,7 @@ import {
   isLoopbackHostName,
   isPrincipalAllowedProject,
   isValidWildcardOriginPattern,
+  needsLocalAddress,
   ownBrowserOrigins,
   requestPrincipalStorage,
   toPrincipalKey,
@@ -124,6 +125,7 @@ import { Connections } from './connections.ts';
 import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
 import { FormerKeys } from './former-keys.ts';
+import { FormerSummaries } from './former-summaries.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
@@ -209,6 +211,7 @@ import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.t
 import { forgetDrafts } from './unsent-drafts.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
+import { noteVersionOfData } from './version-of-data.ts';
 import { readPlan } from './whole-checkout.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
 
@@ -503,13 +506,15 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
-    const sink = new EventSink(dbPath, { dataDir, serviceId });
+    // macOS adds `.local` to the name.
+    const sink = new EventSink(dbPath, { dataDir, serviceId, computerName: hostname().replace(/\.local$/i, '') });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
     sink.subscribe(({ event }) => {
       if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId, serviceId);
     });
     runDaemonMigrations(sink);
+    noteVersionOfData(sink.db, DAEMON_VERSION);
     keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());
     // Recover any sessions/outbox rows left stuck from an unclean prior crash
     const { cutOffTurns } = sink.recoverInterruptedWork();
@@ -826,7 +831,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       dataDir,
     );
     const nextMessages = new NextMessages(sink);
-    const provenance = createSessionProvenanceTracker({ sink, live, isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId) });
+    const provenance = createSessionProvenanceTracker({
+      sink,
+      live,
+      isCutOffByPause: (sessionId) => engine.isCutOffByPause(sessionId),
+      hasOtherParty: (sessionId) => engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other',
+    });
     const codeIndexStores = new Map<string, CodeIndexStore>();
     cleanupRefs.codeIndexStores = codeIndexStores;
     const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
@@ -838,7 +848,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const mcpPinStore = new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json'));
 
     let daemonCtxRef: DaemonContext | undefined;
-    const getBoundPort = (): number => cleanupRefs.server?.port ?? requestedPort;
+    const getBoundPort = (): number => cleanupRefs.servers[0]?.port ?? requestedPort;
     const auth = createDaemonAuthManager({
       host,
       requestedPort,
@@ -1234,6 +1244,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     await stopLeftoverPrograms(dataDir);
 
     const formerKeys = new FormerKeys({ dataDir, secrets, sink });
+    const formerSummaries = new FormerSummaries(sink, dataDir);
     if (dbPath !== ':memory:' && !options.checkStartOnly) {
       try {
         takeOverSecretsOfNamedAccounts({ secrets, sink });
@@ -1266,6 +1277,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     });
     if (!options.checkStartOnly) {
       noteWhatKeysAreFor(secrets, { ...mcpKeyPlaces(sink.db), ...oidcSecretPlace(sink), ...programAccounts.secretPlaces() });
+      programAccounts.noteWhatReferencesAreFor();
     }
     const driversBundle = createDaemonDrivers({
       programAccounts,
@@ -1568,7 +1580,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       exposure,
       fleet,
       pluginHost,
-      nativeDriver,
       sharedCardRedactor,
       live,
       daemonShutdownAbort,
@@ -1584,7 +1595,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
-      activeTriggerSlotSessions: provenance.activeTriggerSlotSessions,
       getInMemoryTurnInjectionHistory: () => inMemoryTurnInjectionHistory,
       getPersistentTurnInjectionHistory: () => persistentTurnInjectionHistory,
       secretValuesProvider,
@@ -1597,9 +1607,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isTriggerOrigin: provenance.isTriggerOrigin,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
-      tryAcquireTriggerSlotForSession: provenance.tryAcquireTriggerSlotForSession,
-      registerTransferredTriggerSlot: provenance.registerTransferredTriggerSlot,
-      releaseTriggerSlotForSession: provenance.releaseTriggerSlotForSession,
+      whenTriggerReplyEnded: provenance.whenTriggerReplyEnded,
+      triggerReplyEnded: provenance.triggerReplyEnded,
       narrowSessionCeiling: (sid, sourceSid, extra) => narrowSessionCeilingRef(sid, sourceSid, extra),
       clearCoreToolSession: (sid) => clearCoreToolSessionRef(sid),
     });
@@ -1648,6 +1657,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runningHooks,
       exposure,
       pageContexts: new PageContexts(),
+      formerSummaries,
       bootRollback,
       autoUpdater,
       updates,
@@ -1695,7 +1705,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       delegatedChildSessions: provenance.delegatedChildSessions,
       delegationDepth: provenance.delegationDepth,
       triggerOriginSessions: provenance.triggerOriginSessions,
-      activeTriggerSlotSessions: provenance.activeTriggerSlotSessions,
       codeIndexStores,
       codeIndexSchedulers,
       optInMap,
@@ -1733,11 +1742,10 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       isSurfaceLeader,
       markTriggerOrigin: provenance.markTriggerOrigin,
       isTriggerOrigin: provenance.isTriggerOrigin,
+      worksByItself: provenance.worksByItself,
       markDelegatedChild: provenance.markDelegatedChild,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
-      tryAcquireTriggerSlotForSession: provenance.tryAcquireTriggerSlotForSession,
-      releaseTriggerSlotForSession: provenance.releaseTriggerSlotForSession,
       resolveTargetProject,
       resolveSessionCwd,
       screenUntrustedContent: channelBridge.screenUntrustedContent,
@@ -1854,7 +1862,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activeClusterPowerIds,
       activeSchedulePowerIds,
       getBoundPort,
-      isServerBound: () => Boolean(cleanupRefs.server),
+      isServerBound: () => cleanupRefs.servers.length > 0,
       isDaemonIdle,
       secretValuesProvider,
       resolvePrimaryWorkspaceRoot,
@@ -1869,7 +1877,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       subscribeSetting,
       releaseDelegatedChild: provenance.releaseDelegatedChild,
       deleteSessionProvenance: provenance.deleteSessionProvenance,
-      clearTriggerSlots: provenance.clearTriggerSlots,
     });
 
     await registerCoreAndBuiltinModules({
@@ -1947,10 +1954,21 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     bootTimer.startPhase('listenMs');
     await cleanupRefs.startNotice?.stop();
-    const server = httpRouter.createBunServer();
+    const server = httpRouter.createBunServer(host, requestedPort);
+    cleanupRefs.servers.push(server);
+    const actualPort = server.port ?? requestedPort;
+    let hasLocalAddress = false;
+    if (needsLocalAddress(host)) {
+      try {
+        // At the same port, which previews and their tunnels leave alone.
+        cleanupRefs.servers.push(httpRouter.createBunServer('127.0.0.1', actualPort));
+        hasLocalAddress = true;
+      } catch (err) {
+        logProblem(`GoodVibes is reached at ${host} only, as port ${actualPort} of 127.0.0.1 is taken`, err, dataDir);
+      }
+    }
     bootTimer.endPhase('listenMs');
-    cleanupRefs.server = server;
-    preview.setDaemonServedPort(server.port ?? requestedPort);
+    preview.setDaemonServedPort(actualPort);
     if (!options.checkStartOnly) getReadyForPages(daemonCtx);
 
     if (
@@ -2014,7 +2032,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       }
     }
 
-    const actualPort = server.port ?? requestedPort;
     const connectableHost = host === '0.0.0.0'
       ? '127.0.0.1'
       : host === '::' || host === '[::]'
@@ -2023,11 +2040,22 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
           ? `[${host}]`
           : host;
     const httpUrl = `http://${connectableHost}:${actualPort}`;
-    const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
+    const localHost = hasLocalAddress ? '127.0.0.1' : connectableHost;
+    const localUrl = `http://${localHost}:${actualPort}`;
+    const wsUrl = `ws://${localHost}:${actualPort}/ws`;
     if (options.writeDiscoveryFile !== false && !options.checkStartOnly) {
       writeFileAtomic(
         discoveryPath,
-        JSON.stringify({ pid: process.pid, host, port: actualPort, url: httpUrl, wsUrl, token, startedAt: Date.now() }, null, 2),
+        JSON.stringify({
+          pid: process.pid,
+          host: hasLocalAddress ? localHost : host,
+          port: actualPort,
+          url: localUrl,
+          wsUrl,
+          token,
+          startedAt: Date.now(),
+          ...(hasLocalAddress ? { listensAt: host } : {}),
+        }, null, 2),
         { mode: 0o600, ensurePrivateParent: true },
       );
     }
@@ -2037,6 +2065,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (hasMended) hub.startAllOver();
       });
       void sink.fillSearchIndex();
+      void formerSummaries.takeOver();
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {
@@ -2074,6 +2103,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         } catch (err) {
           logProblem('The former key of the decision model is removed after the next start', err, dataDir);
         }
+        formerSummaries.removeFiles().catch((err: unknown) => {
+          logProblem('The files with what was there before chats were shortened are removed after the next start', err, dataDir);
+        });
         letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
           if (live.daemonStopped) return;
           logProblem('What is left of removed accounts is cleared after the next start', err, dataDir);
@@ -2096,7 +2128,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       autoUpdater,
       unsubRuntimeEvents,
       activePreviewTunnels,
-      server,
       hub,
       deviceRequests,
       pluginHost,
@@ -2139,6 +2170,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       port: actualPort,
       host,
       url: httpUrl,
+      localUrl,
       wsUrl,
       token,
       dataDir,

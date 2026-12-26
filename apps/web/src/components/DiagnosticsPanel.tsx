@@ -190,8 +190,8 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
                 {Math.round((transport.ws.memoizedSerializationHits / writes) * 100)}%
               </Fact>
             )}
-            <Fact label="Tools running">{transport.outboxWorker.runningEffects} of at most {transport.outboxWorker.maxConcurrentEffects} at a time</Fact>
-            <Fact label="Tools waiting for you">{transport.outboxWorker.waitingApprovalEffects}</Fact>
+            <Fact label="Replies that began by themselves">{transport.outboxWorker.runningEffects} of at most {transport.outboxWorker.maxConcurrentEffects} at a time</Fact>
+            <Fact label="Replies waiting for you">{transport.outboxWorker.waitingApprovalEffects}</Fact>
           </>
         )}
       </Card>

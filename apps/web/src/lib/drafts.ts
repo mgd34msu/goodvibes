@@ -3,25 +3,30 @@ import { keptOfDeleted, newIdempotencyKey, type GoodVibesClient } from '@goodvib
 import type { MessageRecord, QueuedMessageRecord } from '@goodvibes/contracts';
 import {
   alsoForget,
+  BEFORE_SESSION,
+  changeKeptFiles,
   EDITED_PREFIX,
   FILES_PREFIX,
-  forgetDraft,
+  forgetDeletedDraft,
   hasSignedOutSince,
+  ownFilesOf,
   SENT_PREFIX,
-  SERVICE_PREFIX,
   serviceOf,
+  sharedServiceOf,
   TEXT_PREFIX,
   withFiles,
 } from './kept-drafts.ts';
 import {
   fieldsOf,
+  forgetText,
   hearWindows,
   keepFields,
   keepText,
+  keptIn,
   keptText,
   ownCopy,
+  SERVICE_PREFIX,
   setOwnCopy,
-  storedIn,
   tellWindows,
 } from './own-copies.ts';
 import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
@@ -103,8 +108,6 @@ interface Conversation {
   readonly queued: readonly Pick<QueuedMessageRecord, 'id' | 'content'>[];
 }
 
-/** Begins the key of what is typed while there is no session yet. */
-const BEFORE_SESSION = 'new:';
 const NOTHING: Draft = { text: '', files: [], edited: {}, sending: [] };
 
 const joined = (texts: readonly string[]): string => texts.filter(Boolean).join('\n');
@@ -162,30 +165,15 @@ const areSame = (some: readonly DraftFile[], others: readonly DraftFile[]): bool
   some.length === others.length && some.every((file, i) => file === others[i]);
 
 type FileName = Pick<DraftFile, 'id' | 'name'>;
-/** The ids of the kept files that belong to what is written in this window. Undefined when nothing is. */
-const ownFilesOf = (key: string): readonly string[] | undefined => JSON.parse(ownCopy(FILES_PREFIX + key) ?? 'null') ?? undefined;
 function noteOwn(key: string, draft: Draft): void {
   const files = allFiles(draft);
   setOwnCopy(FILES_PREFIX + key, files.length === 0 && allText(draft) === '' ? '' : JSON.stringify(files.map(({ id }) => id)));
 }
+const isWrittenHere = (key: string): boolean => ownFilesOf(key) !== undefined || ownCopy(EDITED_PREFIX + key) !== null;
 /** The files that a window has given to the browser and that are not kept yet. */
 const notKeptOf = (key: string): readonly FileName[] => JSON.parse(safeGetLocalStorage(FILES_PREFIX + key) ?? '[]');
 function noteNotKept(key: string, files: readonly FileName[]): void {
   if (files.length === 0 || !safeSetLocalStorage(FILES_PREFIX + key, JSON.stringify(files))) safeRemoveLocalStorage(FILES_PREFIX + key);
-}
-
-/** The files of all windows are kept together, so a window only puts its own there and takes them away. False when that failed. */
-async function changeKeptFiles(key: string, gone: readonly string[], files: readonly DraftFile[]): Promise<boolean> {
-  return await withFiles('readwrite', (store) => {
-    const reading = store.get(key) as IDBRequest<readonly DraftFile[] | undefined>;
-    reading.onsuccess = () => {
-      const kept = (reading.result ?? []).filter(({ id }) => !gone.includes(id));
-      const now = [...kept, ...files.filter(({ id }) => !kept.some((one) => one.id === id))];
-      if (now.length > 0) store.put(now, key);
-      else store.delete(key);
-    };
-    return store.count();
-  }) !== undefined;
 }
 
 /** Their names stay noted until the browser has kept them, as there may be no room, or the page may be closed before that. */
@@ -196,7 +184,7 @@ function keepFiles(key: string, files: readonly DraftFile[], before: readonly Dr
     ...notKeptOf(key).filter((file) => !isHere(file) && !gone.includes(file.id)),
     ...files.map(({ id, name }) => ({ id, name })),
   ]);
-  void changeKeptFiles(key, gone, files).then((isKept) => {
+  void changeKeptFiles(key, ({ id }) => !gone.includes(id), files).then((isKept) => {
     if (isKept) noteNotKept(key, notKeptOf(key).filter((file) => !isHere(file)));
     if (gone.length > 0) tellWindows(FILES_PREFIX + key);
   });
@@ -223,6 +211,7 @@ function change(key: string, next: (now: Draft) => Draft): void {
   const kept = allFiles(before);
   if (!areSame(files, kept)) keepFiles(key, files, kept);
   if (text !== was || !areSame(files, kept)) noteOwn(key, draft);
+  if (!isWrittenHere(key)) setOwnCopy(SERVICE_PREFIX + key, '');
   // With another text in the box, the same words typed later are a message of their own
   if (draft.sending.length === 0 && !draft.text.startsWith(unanswered.get(key)?.text ?? '')) forgetUnanswered(key);
   put(key, draft);
@@ -406,7 +395,7 @@ hearWindows(TEXT_PREFIX, (name, arrived) => {
 hearWindows(FILES_PREFIX, (name) => {
   const key = name.slice(FILES_PREFIX.length);
   const files = allFiles(drafts.get(key) ?? NOTHING);
-  if (files.length > 0 && ownFilesOf(key) && !key.startsWith(BEFORE_SESSION)) void changeKeptFiles(key, [], files);
+  if (files.length > 0 && ownFilesOf(key) && !key.startsWith(BEFORE_SESSION)) void changeKeptFiles(key, () => true, files);
 });
 
 hearWindows(EDITED_PREFIX, (name, done) => {
@@ -417,7 +406,8 @@ hearWindows(EDITED_PREFIX, (name, done) => {
   if (one?.text === text) change(key, (now) => ({ ...now, edited: others }));
 });
 
-alsoForget((sessionId) => {
+alsoForget((sessionId, serviceId) => {
+  if (sessionId === undefined && serviceId !== undefined) return;
   if (sessionId === undefined) {
     loads.clear();
     unanswered.clear();
@@ -431,19 +421,21 @@ alsoForget((sessionId) => {
 
 /** Notes the service whose session something was written in. */
 function noteService(sessionId: string, service: string | undefined): void {
-  if (serviceOf(sessionId) === service) return;
-  if (service === undefined) safeRemoveLocalStorage(SERVICE_PREFIX + sessionId);
-  else safeSetLocalStorage(SERVICE_PREFIX + sessionId, service);
+  const key = SERVICE_PREFIX + sessionId;
+  if (isWrittenHere(sessionId) && ownCopy(key) !== service) setOwnCopy(key, service ?? '');
+  if (sharedServiceOf(sessionId) === service) return;
+  if (service === undefined) safeRemoveLocalStorage(key);
+  else safeSetLocalStorage(key, service);
 }
 
 /** For the sessions that were deleted while this page was not there to hear of it. */
 export async function forgetDeletedDrafts(client: Pick<GoodVibesClient, 'call' | 'getState'>, hasOthers: boolean): Promise<void> {
   const withFile = (await withFiles('readonly', (store) => store.getAllKeys()) ?? []).map(String);
-  const kept = new Set([TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, FILES_PREFIX].flatMap(storedIn).concat(withFile).filter((key) => !key.startsWith(BEFORE_SESSION)));
-  for (const sessionId of storedIn(SERVICE_PREFIX)) if (!kept.has(sessionId)) noteService(sessionId, undefined);
+  const kept = new Set([TEXT_PREFIX, SENT_PREFIX, EDITED_PREFIX, FILES_PREFIX].flatMap(keptIn).concat(withFile).filter((key) => !key.startsWith(BEFORE_SESSION)));
+  for (const sessionId of keptIn(SERVICE_PREFIX)) if (!kept.has(sessionId)) forgetText(SERVICE_PREFIX + sessionId);
   try {
-    const all = [...kept].map((sessionId) => ({ sessionId, service: serviceOf(sessionId) }));
-    for (const { sessionId } of await keptOfDeleted(client, all, hasOthers)) forgetDraft(sessionId);
+    const all = [...kept].flatMap((sessionId) => [serviceOf(sessionId), sharedServiceOf(sessionId)].map((service) => ({ sessionId, service })));
+    for (const { sessionId } of await keptOfDeleted(client, all, hasOthers)) forgetDeletedDraft(client, sessionId, hasOthers);
   } catch {
     // An older service can't say.
   }

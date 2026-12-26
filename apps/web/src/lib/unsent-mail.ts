@@ -1,26 +1,21 @@
 /** What was typed into mails that are neither sent nor discarded yet, as the browser keeps it. */
 import type { UnsentMail } from '@goodvibes/client-runtime';
-import { forgetText, hearWindows, keepText, keptText, storedIn, tellWindows } from './own-copies.ts';
-
-const PREFIX = 'gv_unsent_mail:';
+import { MAILS } from './kept-names.ts';
+import { forgetText, hearWindows, keepText, keptText, tellWindows } from './own-copies.ts';
+import { alsoForgotten } from './safe-browser.ts';
 
 /** What this window holds, as it is stored. Also for browsers that store nothing: what is typed then stays as long as the page. */
 const kept = new Map<string, string>();
 /** What was changed here. Of the others the newest text is read each time. */
 const typed = new Set<string>();
 
-const storageKey = (hostId: string, id: string): string => `${PREFIX}${hostId}:${id}`;
+const storageKey = (hostId: string, id: string): string => `${MAILS}${hostId}:${id}`;
 
 function parse(stored: string): UnsentMail | undefined {
   if (!stored) return undefined;
   try {
-    const { to, subject, body, from, answers, draftId, files, takenOff } = JSON.parse(stored) as Partial<UnsentMail>;
-    if (typeof to !== 'string' || typeof subject !== 'string' || typeof body !== 'string') return undefined;
-    return {
-      to, subject, body,
-      ...(from === undefined ? {} : { from }), ...(answers ? { answers } : {}), ...(draftId ? { draftId } : {}),
-      ...(files ? { files } : {}), ...(takenOff ? { takenOff } : {}),
-    };
+    const mail = JSON.parse(stored) as UnsentMail;
+    return typeof mail.to === 'string' && typeof mail.subject === 'string' && typeof mail.body === 'string' ? mail : undefined;
   } catch {
     return undefined;
   }
@@ -58,15 +53,12 @@ export function forgetUnsentMail(hostId: string, id: string): void {
   tellWindows(key, was);
 }
 
-hearWindows(PREFIX, (key, done) => {
+hearWindows(MAILS, (key, done) => {
   if (textOf(key) !== done) return;
   drop(key);
   forgetText(key);
 });
 
-/** For a sign-out. */
-export function forgetAllUnsentMails(): void {
-  typed.clear();
-  kept.clear();
-  for (const id of storedIn(PREFIX)) forgetText(PREFIX + id);
-}
+alsoForgotten((isForgotten) => {
+  for (const key of kept.keys()) if (isForgotten(key)) drop(key);
+});

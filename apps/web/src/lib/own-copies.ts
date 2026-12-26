@@ -4,15 +4,20 @@
  * holds itself. So two windows on one chat or one form don't lose each other's words.
  */
 import {
+  alsoForgotten,
   safeGetLocalStorage,
   safeGetSessionStorage,
   safeRemoveLocalStorage,
   safeRemoveSessionStorage,
   safeSetLocalStorage,
   safeSetSessionStorage,
+  storedIn,
 } from './safe-browser.ts';
 
 const OWN = 'own:';
+/** Before the id of a session: the service that has it. */
+export const SERVICE_PREFIX = 'gv_draft_for:';
+const OF_SESSION = /^gv_(?:draft|sent|edited):/;
 /** What is put back into the shared copy when another window drops its own there. What belongs to no chat yet goes on in the window that has it. */
 const SHARED_AGAIN = /^gv_(?:draft:(?!new:)|sent:|edited:|form:|unsent_mail:)/;
 const HAS_FIELDS = /^gv_(?:edited|form):/;
@@ -66,18 +71,37 @@ export function forgetText(key: string): void {
   safeRemoveLocalStorage(key);
 }
 
-function namesIn(storage: () => Storage, prefix: string): readonly string[] {
+function ownNames(): readonly string[] {
   try {
-    return Object.keys(storage()).filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
+    return Object.keys(window.sessionStorage).filter((key) => key.startsWith(OWN)).map((key) => key.slice(OWN.length));
   } catch {
     // No storage, so nothing is kept in it.
     return [];
   }
 }
 
-/** What the names that begin with `prefix` go on with. */
-export const storedIn = (prefix: string): readonly string[] =>
-  [...new Set([...namesIn(() => window.localStorage, prefix), ...namesIn(() => window.sessionStorage, OWN + prefix)])];
+/** What the names that begin with `prefix` go on with, in both copies. */
+export const keptIn = (prefix: string): readonly string[] =>
+  [...new Set([...storedIn(prefix), ...ownNames().filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length))])];
+
+const forgetOwn = (isForgotten: (key: string) => boolean): void => { for (const key of ownNames()) if (isForgotten(key)) setOwnCopy(key, ''); };
+alsoForgotten(forgetOwn);
+
+/** Holds something else each time after somebody has signed out, or a computer has removed this device. */
+const FORGOTTEN = 'gv_forgotten';
+const noteHeard = (): void => setOwnCopy(FORGOTTEN, safeGetLocalStorage(FORGOTTEN) ?? '');
+
+/** To be called when something is forgotten. A window that is closed by now, and is opened again later, doesn't bring back its copies. */
+export function voidClosedWindows(): void {
+  safeSetLocalStorage(FORGOTTEN, String(Date.now()));
+  noteHeard();
+}
+
+function checkOwn(): void {
+  if ((ownCopy(FORGOTTEN) ?? '') !== (safeGetLocalStorage(FORGOTTEN) ?? '')) forgetOwn(() => true);
+  noteHeard();
+}
+checkOwn();
 
 interface Told {
   readonly key: string;
@@ -90,28 +114,40 @@ export function tellWindows(key: string, done?: unknown): void {
   channel?.postMessage({ key, done } satisfies Told);
 }
 
-export function hearWindows(prefix: string, hear: (key: string, done: unknown) => void): void {
-  channel?.addEventListener('message', ({ data }: MessageEvent<Told>) => {
+/** @returns what ends it */
+export function hearWindows(prefix: string, hear: (key: string, done: unknown) => void): () => void {
+  const onMessage = ({ data }: MessageEvent<Told>): void => {
     if (data.key.startsWith(prefix)) hear(data.key, data.done);
-  });
+  };
+  channel?.addEventListener('message', onMessage);
+  return () => channel?.removeEventListener('message', onMessage);
+}
+
+/** Puts what this window holds under `key` into the shared copy, where nothing stands now, with the service it is for. */
+export function shareAgain(key: string): void {
+  const own = SHARED_AGAIN.test(key) ? ownCopy(key) : null;
+  if (own === null) return;
+  safeSetLocalStorage(key, own);
+  const note = key.replace(OF_SESSION, SERVICE_PREFIX);
+  const service = ownCopy(note);
+  if (note !== key && service !== null) safeSetLocalStorage(note, service);
 }
 
 if (channel) {
   window.addEventListener('storage', ({ key, newValue }) => {
-    const own = key && SHARED_AGAIN.test(key) ? ownCopy(key) : null;
-    if (key === null || own === null) return;
-    if (newValue === null) {
-      safeSetLocalStorage(key, own);
-    } else if (HAS_FIELDS.test(key)) {
-      const text = textOf({ ...fieldsOf(own), ...fieldsOf(newValue) });
-      if (text !== newValue && Object.keys(fieldsOf(own)).some((name) => !(name in fieldsOf(newValue)))) safeSetLocalStorage(key, text);
-    }
+    if (key === FORGOTTEN) return noteHeard();
+    if (key === null) return;
+    if (newValue === null) return shareAgain(key);
+    const own = fieldsOf(HAS_FIELDS.test(key) ? ownCopy(key) : null);
+    const shared = fieldsOf(newValue);
+    if (Object.keys(own).some((name) => !(name in shared))) safeSetLocalStorage(key, textOf({ ...own, ...shared }));
   });
 }
 
 /** The copies of this window, for the one that takes its place when the desktop app is started again. */
-export const ownCopies = (): string => JSON.stringify(Object.fromEntries(namesIn(() => window.sessionStorage, OWN).map((key) => [key, ownCopy(key)])));
+export const ownCopies = (): string => JSON.stringify(Object.fromEntries(ownNames().map((key) => [key, ownCopy(key)])));
 
 export function takeOwnCopies(copies: string): void {
   for (const [key, text] of Object.entries(fieldsOf(copies))) if (typeof text === 'string') setOwnCopy(key, text);
+  checkOwn();
 }

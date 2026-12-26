@@ -21,6 +21,7 @@ import {
   type ToolActivitySummary,
   type TurnUsage,
   nameProgramWork,
+  PLACE_WAIT,
   sameValues,
   unrefTimer,
   waitRowId,
@@ -83,6 +84,7 @@ import {
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
+import { addSummary } from './conversation-summary.ts';
 import type {
   ActiveDriverSessionEntry,
   DaemonContext,
@@ -113,7 +115,6 @@ import { noteReadOutside, readableOutputs, workflowSources } from './workflow-so
 import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
-const MAX_CONCURRENT_SUBAGENTS = 8;
 /** A program that starts faster is not worth a line in the chat. */
 const SHOW_START_AFTER_MS = 3_000;
 /** Everything else has its turn between the steps that end a longer reply. */
@@ -226,6 +227,7 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
 }): ApprovalAwareStepTimeout {
   const pendingApprovalIds = new Set<string>();
   let sessionWaitingApproval = false;
+  let waitsForPlace = false;
   let disposed = false;
 
   const isClosedOrStopped = (): boolean =>
@@ -247,7 +249,7 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
     const liveStatus = !isClosedOrStopped()
       ? options.sink.getSession(options.sessionId)?.status
       : undefined;
-    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || liveStatus === 'waiting_approval' || options.isPaused?.()) {
+    if (pendingApprovalIds.size > 0 || sessionWaitingApproval || waitsForPlace || liveStatus === 'waiting_approval' || options.isPaused?.()) {
       stepTimeout.pause();
     } else {
       stepTimeout.resume();
@@ -273,6 +275,9 @@ export function createApprovalAwareStepTimeout<THandle = ReturnType<typeof setTi
       syncApprovalPause();
     } else if (ev.type === 'session.updated' && ev.session.id === options.sessionId) {
       sessionWaitingApproval = ev.session.status === 'waiting_approval';
+      syncApprovalPause();
+    } else if (ev.type === 'turn.tool_call' && ev.sessionId === options.sessionId && ev.tool.callId === waitRowId(ev.turnId, PLACE_WAIT)) {
+      waitsForPlace = ev.tool.status === 'running';
       syncApprovalPause();
     } else if ((ev.type === 'turn.cancelled' || ev.type === 'turn.started') && ev.sessionId === options.sessionId) {
       syncApprovalPause();
@@ -534,9 +539,6 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       throw new Error(`Delegation depth limit (${MAX_DELEGATE_DEPTH}) reached; cannot spawn nested subagent`);
     }
     const activeOrPendingCount = delegatedChildSessions.size + pendingDelegateReservations.size;
-    if (activeOrPendingCount >= MAX_CONCURRENT_SUBAGENTS) {
-      throw new Error(`Maximum concurrent subagents (${MAX_CONCURRENT_SUBAGENTS}) reached; wait for an active subagent to finish`);
-    }
     const hasConcurrentSubagent = activeOrPendingCount > 0;
     const reservationId = `pending_${randomUUID()}`;
     pendingDelegateReservations.add(reservationId);
@@ -2243,6 +2245,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           inputTokens: u.inputTokens,
           outputTokens: u.outputTokens,
           ...(u.cacheReadTokens !== undefined ? { cacheReadTokens: u.cacheReadTokens } : {}),
+          ...(u.cacheWriteTokens !== undefined ? { cacheWriteTokens: u.cacheWriteTokens } : {}),
           ...addCosts(u),
           model: u.model ?? recordedModel ?? driver.id,
         });
@@ -2501,9 +2504,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           let isConversationKept = false;
           /** Keeps what the model was given, so that the session can be opened with it again. */
-          const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, summaryId) => {
+          const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, shortened) => {
             if (sink.isClosed() || !sink.getMessage(ctx.userMessageId)) return;
-            keepConversation(sink, dataDir, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, { startsTurn: !isConversationKept, summaryId });
+            const summary = shortened?.summary;
+            sink.db.transaction(() => {
+              keepConversation(sink, dataDir, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, {
+                startsTurn: !isConversationKept,
+                summaryId: shortened && (summary?.snapshotId ?? ''),
+              });
+              if (summary) addSummary(sink, summary);
+            })();
             isConversationKept = true;
             program.seenThrough = ctx.assistantMessageId;
           };

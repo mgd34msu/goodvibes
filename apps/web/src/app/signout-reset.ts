@@ -1,15 +1,14 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { forgetBegunCommits } from '../lib/begun-commits.ts';
 import { HOST_OF_WINDOW, isDesktopShell } from '../lib/desktop-bridge.ts';
-import { forgetAllDrafts } from '../lib/kept-drafts.ts';
-import { forgetKeptForms } from '../lib/kept-form.ts';
+import { forgetAllDrafts, forgetDraftsOf } from '../lib/kept-drafts.ts';
+import { forgetWorkOf } from '../lib/kept-names.ts';
+import { hearWindows, tellWindows, voidClosedWindows } from '../lib/own-copies.ts';
 import { clearPluginUiState } from '../lib/plugin-ui-state.ts';
 import { forgetAnswers } from '../lib/pooled-machines.ts';
 import { forgetAllPairings, tellOtherTabs } from '../lib/relay-pairings.ts';
 import { safeRemoveSessionStorage, safeSetSessionStorage } from '../lib/safe-browser.ts';
 import { endSignIns } from '../lib/sign-out.ts';
 import { clearCachedStepUpWsTickets } from '../lib/step-up-rpc.ts';
-import { forgetAllUnsentMails } from '../lib/unsent-mail.ts';
 
 export const TURN_FAILURES_STORAGE_KEY = 'gv_last_failure_by_session';
 
@@ -24,6 +23,39 @@ export interface SignOutResetHooks {
   /** A service could not be told yet. It is told as soon as it answers. */
   readonly onNotReached?: (() => void) | undefined;
 }
+
+/**
+ * A computer has removed this device: what is kept here of its chats, mails, forms and commits goes. What is of another one stays.
+ * @param serviceId nothing when the page is connected to it another way: what was typed in its chats stays then
+ * @param hasOthers for what nobody knows the computer of
+ */
+export async function forgetComputer(environmentId: string, serviceId: string | undefined, hasOthers: boolean): Promise<void> {
+  voidClosedWindows();
+  tellWindows(REMOVED + environmentId, [serviceId, hasOthers]);
+  await forgetHere(environmentId, serviceId, hasOthers);
+}
+
+const REMOVED = 'removed:';
+
+async function forgetHere(environmentId: string, serviceId: string | undefined, hasOthers: boolean): Promise<void> {
+  clearPluginUiState(environmentId);
+  forgetWorkOf(environmentId);
+  forgetAnswers(environmentId);
+  if (serviceId) await forgetDraftsOf(environmentId, serviceId, hasOthers);
+}
+
+/**
+ * Forgets with the other windows what they are told of there, as this one can still hold what was typed for a computer that it
+ * isn't connected to now.
+ * @param isConnected whether it is, and hears by itself then
+ * @returns what ends it
+ */
+export const forgetWithOthers = (isConnected: (environmentId: string, serviceId: string | undefined) => boolean): (() => void) =>
+  hearWindows(REMOVED, (key, told) => {
+    const environmentId = key.slice(REMOVED.length);
+    const [serviceId, hasOthers] = told as readonly [string | undefined, boolean];
+    if (!isConnected(environmentId, serviceId)) void forgetHere(environmentId, serviceId, hasOthers);
+  });
 
 /**
  * Wipes what this browser holds and ends its sign-ins in the service: that of the client on the screen and those of the other
@@ -43,11 +75,10 @@ export function performSignOutReset(hooks: SignOutResetHooks): void {
   safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
   clearPluginUiState();
   forgetAllDrafts();
-  forgetAllUnsentMails();
-  forgetBegunCommits();
-  forgetKeptForms();
+  forgetWorkOf();
   forgetAllPairings();
   forgetAnswers();
+  voidClosedWindows();
   if (!hooks.isToldByOtherTab) tellOtherTabs();
 
   const clients = new Set([...(prevClient ? [prevClient] : []), ...extraClients]);

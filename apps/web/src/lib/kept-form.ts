@@ -3,13 +3,13 @@
  * another project was open or the page was loaded again. Not for keys and passwords, which are never written down.
  */
 import { useCallback, useSyncExternalStore } from 'react';
-import { fieldsOf, forgetText, hearWindows, keepFields, keptText, storedIn, tellWindows } from './own-copies.ts';
+import { FORMS } from './kept-names.ts';
+import { fieldsOf, hearWindows, keepFields, keptText, tellWindows } from './own-copies.ts';
 import { errMsg } from './rpc-helpers.ts';
+import { alsoForgotten } from './safe-browser.ts';
 import { isStepUpCancelledError } from './step-up-rpc.ts';
 import { emptiedSince } from './typed-text.ts';
 import type { Notify } from './use-client-calls.ts';
-
-const PREFIX = 'gv_form:';
 
 /** By the name of the field. One that is missing was not touched. */
 export type KeptForm = Readonly<Record<string, string | undefined>>;
@@ -50,7 +50,7 @@ function subscribe(listener: () => void): () => void {
 }
 
 export function useKeptForm(hostId: string, name: string): readonly [KeptForm, (change: ChangeForm) => void] {
-  const key = `${PREFIX}${hostId}:${name}`;
+  const key = `${FORMS}${hostId}:${name}`;
   const now = (): KeptForm => read(key);
   const typed = useSyncExternalStore(subscribe, now, now);
   const type = useCallback((change: ChangeForm): void => {
@@ -64,7 +64,7 @@ export function useKeptForm(hostId: string, name: string): readonly [KeptForm, (
 }
 
 // What was sent in another window is not sent here once more.
-hearWindows(PREFIX, (key, fields) => {
+hearWindows(FORMS, (key, fields) => {
   const mine = read(key);
   const gone = Object.entries(fields as KeptForm).filter(([field, text]) => text && mine[field] === text);
   if (gone.length > 0) write(key, Object.fromEntries(gone.map(([field]) => [field, undefined])));
@@ -104,9 +104,7 @@ export function useSending(name: string, onNotify: Notify): readonly [boolean, (
   return [useSyncExternalStore(subscribe, isSending, isSending), send];
 }
 
-/** For a sign-out. */
-export function forgetKeptForms(): void {
-  forms.clear();
-  for (const name of storedIn(PREFIX)) forgetText(PREFIX + name);
+alsoForgotten((isForgotten) => {
+  for (const key of forms.keys()) if (isForgotten(key)) forms.delete(key);
   tellAll();
-}
+});

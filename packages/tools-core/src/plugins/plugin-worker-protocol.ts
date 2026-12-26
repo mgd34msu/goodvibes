@@ -14,6 +14,9 @@ import type {
 export const PLUGIN_WORKER_INTERRUPT_RUNNING = 0;
 export const PLUGIN_WORKER_INTERRUPT_TIMEOUT = 1;
 export const PLUGIN_WORKER_INTERRUPT_DISPOSED = 2;
+/** The size of `LoadLimitedPluginOptions.interruptBuf`, and where in it the sandbox counts how often it has looked at the script's time. */
+export const PLUGIN_WORKER_INTERRUPT_BYTES = 12;
+export const PLUGIN_WORKER_LOOKS = 2;
 
 /**
  * SharedArrayBuffer layout for synchronous Worker -> Main host callbacks
@@ -229,6 +232,12 @@ export type MainToWorkerMessage =
       readonly refusal?: SerializedTierRefusal | undefined;
     };
 
+/** What a plugin's thread sends. It says whether there are BigInts in it, so that the service needn't look through all of it. */
+export interface SentByThread {
+  readonly msg: WorkerToMainMessage;
+  readonly hasBigInts: boolean;
+}
+
 export type WorkerToMainMessage =
   /** The plugin's own code begins to run. */
   | { readonly type: 'started' }
@@ -238,6 +247,7 @@ export type WorkerToMainMessage =
       readonly grantedCapabilities?: readonly PluginCapability[] | undefined;
       readonly css?: string | undefined;
       readonly leftOut?: readonly LeftOutAddress[] | undefined;
+      readonly hasDeactivate?: boolean | undefined;
       readonly error?: string | undefined;
       readonly refusal?: SerializedTierRefusal | undefined;
     }
@@ -248,7 +258,7 @@ export type WorkerToMainMessage =
   | { readonly type: 'host-ui-status'; readonly key: string; readonly text: string }
   | { readonly type: 'host-ui-widget'; readonly id: string; readonly content: string }
   | { readonly type: 'host-quarantined'; readonly reason: string }
-  | { readonly type: 'cmd-print'; readonly callId: number; readonly line: string }
+  | { readonly type: 'cmd-print'; readonly callId: number; readonly lines: readonly string[] }
   | {
       readonly type: 'vm-res';
       readonly callId: number;

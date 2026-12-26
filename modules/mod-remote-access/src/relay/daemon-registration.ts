@@ -1,4 +1,4 @@
-import { unrefTimer } from '@goodvibes/contracts';
+import { unrefTimer, type DeviceRemovedAnswer } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { base64UrlDecode, base64UrlEncode, type RelayIdentityKeyPair } from '../relay-crypto.ts';
 import { respondRelayHandshake, respondX25519RelayHandshake, type RelaySecureChannel } from '../relay-handshake.ts';
@@ -147,6 +147,7 @@ export class RelayDaemonRegistration {
     private readonly options: {
       readonly identity: RelayIdentityKeyPair;
       readonly verifyRelayCode?: ((code: string) => boolean) | undefined;
+      readonly answerToRemovedDevice?: ((code: string) => DeviceRemovedAnswer | undefined) | undefined;
       readonly dispatchLocalRequest: (req: {
         readonly method: string;
         readonly path: string;
@@ -707,12 +708,13 @@ export class RelayDaemonRegistration {
     if (this.options.verifyRelayCode) {
       if (!presentedCode || !this.options.verifyRelayCode(presentedCode)) {
         pipe.closing = true;
+        const refusal = (presentedCode && this.options.answerToRemovedDevice?.(presentedCode)) || { error: 'Invalid or revoked relay code' };
         void this.sendTunnelResponse(pipe, {
           kind: 'response',
           id: msg.id,
           status: 401,
           headers: { 'content-type': 'application/json' },
-          bodyBase64: Buffer.from(JSON.stringify({ error: 'Invalid or revoked relay code' })).toString('base64url'),
+          bodyBase64: Buffer.from(JSON.stringify(refusal)).toString('base64url'),
         })
           .catch(() => {})
           .finally(() => {

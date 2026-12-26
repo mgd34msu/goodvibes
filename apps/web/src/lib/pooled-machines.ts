@@ -20,15 +20,15 @@ export interface Machine extends EnvironmentPoolRecord {
 const SERVICES_KEY = 'gv_services';
 
 /** What a service tells of itself. One before 4.5.0 tells nothing. */
-type Answer = Pick<EnvironmentPoolRecord, 'serviceId'>;
+type Answer = Pick<EnvironmentPoolRecord, 'serviceId' | 'computerName'>;
 
 /** By connection, which service has answered over it. */
 let answered: Record<string, Answer> | undefined;
 
 const textOf = (value: unknown): string | undefined => (typeof value === 'string' && value ? value : undefined);
 function answerIn(said: unknown): Answer {
-  const { serviceId } = Object(said) as Readonly<Record<keyof Answer, unknown>>;
-  return { serviceId: textOf(serviceId) };
+  const { serviceId, computerName } = Object(said) as Readonly<Record<keyof Answer, unknown>>;
+  return { serviceId: textOf(serviceId), computerName: textOf(computerName) };
 }
 
 function readAnswered(): Record<string, Answer> {
@@ -43,10 +43,10 @@ function readAnswered(): Record<string, Answer> {
 
 const answerOf = (environmentId: string): Answer | undefined => (answered ??= readAnswered())[environmentId];
 
-function noteAnswer(environmentId: string, { serviceId }: Answer): void {
+function noteAnswer(environmentId: string, { serviceId, computerName }: Answer): void {
   const known = answerOf(environmentId);
-  const now = { serviceId: serviceId ?? known?.serviceId };
-  if (known && now.serviceId === known.serviceId) return;
+  const now = { serviceId: serviceId ?? known?.serviceId, computerName: computerName ?? known?.computerName };
+  if (known && now.serviceId === known.serviceId && now.computerName === known.computerName) return;
   answered = { ...answered, [environmentId]: now };
   safeSetLocalStorage(SERVICES_KEY, JSON.stringify(answered));
 }
@@ -57,22 +57,25 @@ export function noteAnswers(records: readonly EnvironmentPoolRecord[]): void {
 
 export const hasAnswered = (environmentId: string): boolean => answerOf(environmentId) !== undefined;
 
-/** For a sign-out. */
-export function forgetAnswers(): void {
-  answered = {};
-  safeRemoveLocalStorage(SERVICES_KEY);
+/** Of one connection, whose computer has removed this device, or of all of them for a sign-out. */
+export function forgetAnswers(environmentId?: string): void {
+  answered = environmentId === undefined ? {} : Object.fromEntries(Object.entries(readAnswered()).filter(([id]) => id !== environmentId));
+  if (Object.keys(answered).length > 0) safeSetLocalStorage(SERVICES_KEY, JSON.stringify(answered));
+  else safeRemoveLocalStorage(SERVICES_KEY);
 }
 
 const isRelay = ({ routes }: EnvironmentPoolRecord): boolean => routes[0]?.kind === 'relay';
 /** Up to 4.4.0 every computer that is reached over a relay was called that. */
 const FORMER_NAME = 'Relay Daemon';
 
-/** The name a machine was given, else the address it is reached at. */
+/** The name a machine was given, else what it calls itself. That one is asked for because a relay has no name for it. */
 function nameOf(all: readonly EnvironmentPoolRecord[]): string | undefined {
   const given = ({ label }: EnvironmentPoolRecord): readonly string[] => (label && label !== ANOTHER_COMPUTER && label !== FORMER_NAME ? [label] : []);
+  const relays = all.filter(isRelay);
   return [
     ...all.flatMap(given).filter((label) => label === THIS_COMPUTER),
-    ...all.filter(isRelay).flatMap(given),
+    ...relays.flatMap(given),
+    ...(relays.length > 0 ? all.flatMap(({ environmentId, computerName = answerOf(environmentId)?.computerName }) => computerName ?? []) : []),
     ...all.flatMap(given),
   ][0];
 }

@@ -4,7 +4,7 @@
  */
 import { useInsertionEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { NOTICES_ID } from './modal-portal.ts';
-import { ownCopies, storedIn, takeOwnCopies } from './own-copies.ts';
+import { ownCopies, takeOwnCopies } from './own-copies.ts';
 import {
   safeGetLocalStorage,
   safeGetSessionStorage,
@@ -12,6 +12,7 @@ import {
   safeRemoveSessionStorage,
   safeSetLocalStorage,
   safeSetSessionStorage,
+  storedIn,
 } from './safe-browser.ts';
 
 declare global {

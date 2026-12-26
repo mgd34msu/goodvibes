@@ -1622,6 +1622,10 @@ export function handleDaemonEvent(
     return;
   }
 
+  if (env.event.type === 'session.updated' && env.event.branchSwitched && env.event.session.id === tui.activeSessionId) {
+    actions.resyncActiveSession('Switched to another branch of this session');
+  }
+
   if (env.event.type === 'session.deleted') {
     const deletedId = env.event.sessionId ?? env.sessionId;
     if (deletedId === tui.activeSessionId) {

@@ -452,6 +452,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const { userMessageId } = env.event;
       const asked = activeClient.getState().messagesBySession[state.activeSessionId]?.findLast((m) => m.id === userMessageId);
       if (asked?.ownTurn) writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(shownMessage(asked)))}\n`);
+    } else if (env.event.type === 'session.updated' && env.event.branchSwitched) {
+      writeInline(`\n${ansiWrap(theme.muted, 'Switched to another branch of this session.')}\n`);
+      repaintPromptFn?.();
     } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
       writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);
     } else if (env.event.type === 'turn.thinking_delta') {

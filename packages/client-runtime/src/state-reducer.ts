@@ -98,6 +98,8 @@ export interface ClientRuntimeState {
   readonly lastSignalBySession?: Readonly<Record<string, SessionSignalSummary>> | undefined;
   readonly rewindBySession?: Readonly<Record<string, SessionRewindWatermark>> | undefined;
   readonly deletedAtCursorBySession?: Readonly<Record<string, number>> | undefined;
+  /** When a session last changed to another branch of its tree. What was loaded before that is not what it shows now. */
+  readonly switchedAtCursorBySession?: Readonly<Record<string, number>> | undefined;
   readonly messageCursorById?: Readonly<Record<string, number>> | undefined;
   readonly needsResync?: boolean | undefined;
   readonly resyncSessionIds?: readonly string[] | undefined;
@@ -386,6 +388,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   const {
     olderMessagesBySession: prevOlderMessages,
     loadedSessions: prevLoadedSessions,
+    switchedAtCursorBySession: prevSwitchedAt,
     suspendedBySession: _prevSuspended,
     lastSignalBySession: _prevSignal,
     rewindBySession: _prevRewind,
@@ -413,6 +416,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     messagesBySession,
     ...(prevLoadedSessions && !clearDetailCaches ? { loadedSessions: prevLoadedSessions } : {}),
     ...(prevOlderMessages && !clearDetailCaches ? { olderMessagesBySession: prevOlderMessages } : {}),
+    ...(prevSwitchedAt && !clearDetailCaches ? { switchedAtCursorBySession: prevSwitchedAt } : {}),
     queuedBySession,
     checkpointsBySession,
     ptyOutputById: {},
@@ -433,6 +437,11 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   if (deletedAt !== undefined && detail.cursor <= deletedAt) {
     return state;
   }
+  const switchedAt = getOwn(state.switchedAtCursorBySession, sid);
+  if (switchedAt !== undefined && detail.cursor < switchedAt) return state;
+  /** Whether the messages that came with events belong to the branch of the detail. */
+  const isOfBranch = (messageId: string): boolean =>
+    switchedAt === undefined || (getOwn(state.messageCursorById, messageId) ?? -1) > switchedAt;
   const isStaleSnapshot = typeof detail.cursor === 'number' && state.cursor > 0 && detail.cursor < state.cursor;
   const existingMessages = getOwn(state.messagesBySession, sid) ?? [];
   const existingById = new Map<string, MessageRecord>();
@@ -550,7 +559,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   if (isStaleSnapshot) {
     const newestAt = isPart ? incomingMessages.at(-1)!.createdAt : 0;
     for (const existing of existingMessages) {
-      if (!detailIds.has(existing.id) && !olderIds.has(existing.id) && existing.createdAt >= newestAt) {
+      if (!detailIds.has(existing.id) && !olderIds.has(existing.id) && existing.createdAt >= newestAt && isOfBranch(existing.id)) {
         mergedMessages.push(existing);
       }
     }
@@ -581,7 +590,9 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   const resyncPatch = removeResyncSessionId(state, sid);
   const messages = keepsOlder ? [...olderKept, ...mergedMessages] : mergedMessages;
   const knownRuns = getOwn(state.agentRunsBySession, sid) ?? [];
-  const knownNotes = getOwn(state.notesBySession, sid) ?? [];
+  const shownIds = new Set(messages.map((m) => m.id));
+  const knownNotes = (getOwn(state.notesBySession, sid) ?? [])
+    .filter((note) => switchedAt === undefined || note.afterMessageId === undefined || shownIds.has(note.afterMessageId));
   const {
     messageCursorById: _prevMsgCursors,
     olderMessagesBySession: _prevOlder,
@@ -871,7 +882,11 @@ export function applySessionEvent(
       return { ...state, sessions: putToldSession(state.sessions, ev.session) };
     }
     case 'session.updated':
-      return { ...state, sessions: putToldSession(state.sessions, ev.session) };
+      return {
+        ...state,
+        sessions: putToldSession(state.sessions, ev.session),
+        ...(ev.branchSwitched ? { switchedAtCursorBySession: setOwnRecordEntry(state.switchedAtCursorBySession, ev.session.id, eventSeq ?? state.cursor) } : {}),
+      };
     case 'session.deleted': {
       const deletedMessages = getOwn(state.messagesBySession, ev.sessionId) ?? [];
       const restMessages = deleteOwnRecordEntry(state.messagesBySession, ev.sessionId);

@@ -1360,6 +1360,7 @@ export function switchSessionBranchWithBridge(
         event: {
           type: 'session.updated',
           session: { ...session, activeLeafId: targetLeafId, updatedAt: now },
+          branchSwitched: true,
         },
       }],
     };

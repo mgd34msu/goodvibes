@@ -48,7 +48,7 @@ export {
 export { hasUnfinishedName, isLeftBehind, isMakerRunning, removeIfUnfinished, removeUnfinishedFiles, unfinishedName } from './unfinished-files.ts';
 export { WrittenFolders } from './written-folders.ts';
 export { freeMemory, hasRoomForText, LONGEST_TEXT, roomForGrowing } from './free-memory.ts';
-export { fetchPublicFile } from './public-file.ts';
+export { fetchPublicFile, piecesOfBody } from './public-file.ts';
 export { reasonGiven, serviceRefusal } from './service-refusal.ts';
 export { endThread, startThread } from './busy-threads.ts';
 export { KeptThread } from './kept-thread.ts';

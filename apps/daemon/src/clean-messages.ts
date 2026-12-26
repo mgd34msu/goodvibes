@@ -169,7 +169,7 @@ export function* cleanShownMessageInSteps(message: MessageRecord, ctx: ExportRed
 
 export const cleanMessage = (message: MessageRecord, ctx: ExportRedactionContext): MessageRecord => doAtOnce(cleanMessageInSteps(message, ctx));
 
-function* cleanMessageInSteps(message: MessageRecord, ctx: ExportRedactionContext): Generator<void, MessageRecord> {
+export function* cleanMessageInSteps(message: MessageRecord, ctx: ExportRedactionContext): Generator<void, MessageRecord> {
   const { tools, parts, ...rest } = message;
   const { content, thinking } = message;
   const cleaned: Cleaned = new Map();

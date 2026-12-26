@@ -47,12 +47,13 @@ export const STOPPED_CODE = 'STOPPED';
 /** For a handler whose call was stopped, when something is to be said about what it had begun. The person reads this in the place of "Stopped". */
 export class StoppedError extends Error {}
 
-/** The refusals that an app answers in its own way, and doesn't only show. */
+/** The refusals that an app, or the service of another computer, answers in its own way, and doesn't only show. */
 export type RefusalCode =
   | 'ANSWERS_WRONG'
   | 'APPROVAL_NEEDED'
   | 'BRANCH_NOT_THERE'
   | 'CHANNEL_MOVED'
+  | 'CHAT_FILES_MISSING'
   | 'FORBIDDEN'
   | 'NEEDS_CLIENT_ID'
   | 'NO_ADDRESS'

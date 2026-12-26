@@ -6,6 +6,7 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./chat-handover": "./src/chat-handover.ts",
     "./deleted-chats": "./src/deleted-chats.ts",
     "./hosts": "./src/hosts.ts",
     "./large-files": "./src/large-files.ts",

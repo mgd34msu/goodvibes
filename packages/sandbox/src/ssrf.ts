@@ -602,6 +602,8 @@ export interface PinnedRequestInit {
   readonly isOpenEnded?: boolean | undefined;
   /** Asks for a compressed answer, which a slow line carries several times as fast, and unpacks it. */
   readonly isPacked?: boolean | undefined;
+  /** For many requests one after the other: they go over one connection, which a line with a long way needs time to open. */
+  readonly keepsConnection?: boolean | undefined;
 }
 
 /** No answer came, or not all of it. The sentence is for the person; whatever decides goes by `code`. */
@@ -727,7 +729,7 @@ export function pinnedHttpRequest(targetUrl: URL, pinnedAddress: string, init?: 
       path,
       method: init?.method ?? 'GET',
       headers,
-      agent: false,
+      ...(init?.keepsConnection ? {} : { agent: false }),
       lookup,
       ...(isHttps ? { servername: IP_LITERAL_RE.test(hostname) ? undefined : hostname } : {}),
     };

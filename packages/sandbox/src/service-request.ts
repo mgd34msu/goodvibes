@@ -35,11 +35,13 @@ export interface OtherService {
   readonly requestFn?: typeof pinnedHttpRequestAnyAddress | undefined;
   /** Used instead of a request to one of the addresses. */
   readonly fetchImpl?: ((url: string, init: RequestInit) => Promise<Response>) | undefined;
+  /** For many requests one after the other, as `PinnedRequestInit` has it. */
+  readonly keepsConnection?: boolean | undefined;
 }
 
 /** Makes requests to it that last as long as the connection does. An answer may be as long as there is memory for it. */
 export function requestsToOther(service: OtherService): (path: string, init: RequestInit) => Promise<Response> {
-  const { name, url, addresses, requestFn = pinnedHttpRequestAnyAddress, fetchImpl } = service;
+  const { name, url, addresses, requestFn = pinnedHttpRequestAnyAddress, fetchImpl, keepsConnection } = service;
   const base = `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
   return async (path, init) => {
     const resp = fetchImpl
@@ -50,6 +52,7 @@ export function requestsToOther(service: OtherService): (path: string, init: Req
         body: init.body as string | Uint8Array | undefined,
         signal: init.signal ?? undefined,
         isOpenEnded: true,
+        keepsConnection,
       });
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});

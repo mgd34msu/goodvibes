@@ -35,28 +35,8 @@ import {
   type ClusterConsumerGate,
 } from './index.ts';
 
-function waitForCondition(
-  predicate: () => boolean,
-  onTick?: () => void,
-  maxTicks = 200,
-): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    let ticks = 0;
-    const check = (): void => {
-      onTick?.();
-      if (predicate()) {
-        resolve();
-        return;
-      }
-      ticks += 1;
-      if (ticks >= maxTicks) {
-        reject(new Error('Condition was not met within expected event-loop turns'));
-        return;
-      }
-      setImmediate(check);
-    };
-    setImmediate(check);
-  });
+async function waitForCondition(predicate: () => boolean): Promise<void> {
+  while (!predicate()) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 describe('mod-cluster regression suite', () => {

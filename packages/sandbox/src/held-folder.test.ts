@@ -2,17 +2,54 @@ import { expect, test } from 'bun:test';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openFolder, putWholeIn } from './held-folder.ts';
+import { openFolder, putWholeIn, writeWholeIn } from './held-folder.ts';
 
 const isMac = process.platform === 'darwin';
 
+const runnerIn = (dir: string) => (...argv: string[]): string => {
+  const { exitCode, stdout, stderr } = Bun.spawnSync(argv, { cwd: dir });
+  if (exitCode !== 0) throw new Error(`${argv.join(' ')}: ${stderr}`);
+  return stdout.toString();
+};
+
+test('a new file is open to the same people as one that any other program makes there', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gv-held-'));
+  const run = runnerIn(dir);
+  const umask = process.umask();
+  const folder = openFolder(dir);
+  try {
+    // Without the name, the size and the times.
+    const rightsOf = (name: string): string => (isMac
+      ? run('/bin/ls', '-lne', name).replace(/^(\S+).*/, '$1')
+      : `${(statSync(join(dir, name)).mode & 0o7777).toString(8)} ${Bun.which('getfacl') ? run('getfacl', '-cn', name) : ''}`);
+    const compare = async (about: string, mask: number): Promise<string> => {
+      process.umask(mask);
+      run('touch', `${about}-theirs`);
+      await putWholeIn(folder, `${about}-changed`, Buffer.from('new'), () => {});
+      writeWholeIn(folder, `${about}-made`, Buffer.from('new'));
+      const theirs = rightsOf(`${about}-theirs`);
+      expect([rightsOf(`${about}-changed`), rightsOf(`${about}-made`)]).toEqual([theirs, theirs]);
+      return theirs;
+    };
+    await compare('closed', 0o077);
+    expect(statSync(join(dir, 'closed-made')).mode & 0o777).toBe(0o600);
+    await compare('shared', 0o002);
+    expect(statSync(join(dir, 'shared-made')).mode & 0o777).toBe(0o664);
+    // What the folder gives on counts more than the umask.
+    if (isMac) run('/bin/chmod', '+a', 'nobody allow read,file_inherit', '.');
+    else if (Bun.which('setfacl')) run('setfacl', '-d', '-m', 'g:65534:rw', '.');
+    else return;
+    expect(await compare('listed', 0o077)).toContain(isMac ? 'nobody' : 'group:65534:rw');
+  } finally {
+    process.umask(umask);
+    folder.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a file that takes the place of another one is open to the same people and keeps its attributes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'gv-held-'));
-  const run = (...argv: string[]): string => {
-    const { exitCode, stdout, stderr } = Bun.spawnSync(argv, { cwd: dir });
-    if (exitCode !== 0) throw new Error(`${argv.join(' ')}: ${stderr}`);
-    return stdout.toString();
-  };
+  const run = runnerIn(dir);
   try {
     writeFileSync(join(dir, 'a.txt'), 'before');
     const about: string[][] = [];
@@ -39,7 +76,7 @@ test('a file that takes the place of another one is open to the same people and 
 
     const folder = openFolder(dir);
     try {
-      await putWholeIn(folder, 'a.txt', Buffer.from('after'), 0o644, () => {});
+      await putWholeIn(folder, 'a.txt', Buffer.from('after'), () => {});
     } finally {
       folder.close();
     }

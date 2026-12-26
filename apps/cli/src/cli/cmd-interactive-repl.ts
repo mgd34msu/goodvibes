@@ -994,7 +994,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       } else if (kind === 'theme') {
         const lines = getAllTuiThemes(dataDir).map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
-      } else if (kind === 'sessions') {
+      } else if (kind === 'sessions' && !opts?.initialQuery) {
         const { sessions, pendingSecretPrompts } = activeClient.getState();
         writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
       } else if (kind === 'modules') {
@@ -1013,9 +1013,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         const cmdName =
           kind === 'checkpoints'
             ? 'checkpoint'
-            : kind === 'permissions' && opts?.initialTab === 'exposure'
-              ? 'exposure'
-              : kind;
+            : kind === 'sessions'
+              ? 'search'
+              : kind === 'permissions' && opts?.initialTab === 'exposure'
+                ? 'exposure'
+                : kind;
         const cmd = slashMap.get(cmdName);
         if (cmd) {
           const fallbackArgs =

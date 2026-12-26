@@ -75,6 +75,7 @@ import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
   deleteSessionCeiling,
+  getPrincipalAllowedSessionIds,
   isAdminPrincipal,
   isPeerPrincipal,
   isPrincipalAllowedProject,
@@ -97,6 +98,7 @@ import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.
 import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
+import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
 import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
@@ -556,9 +558,21 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     method: 'session.search',
     riskClass: 'read',
     description: 'Search sessions and message transcripts across the workspace',
-    inputSchema: z.object({ query: z.string(), limit: z.number().int().min(1).max(200).optional() }),
-    handler: async (p) => {
+    inputSchema: z.object({
+      query: z.string(),
+      limit: z.number().int().min(1).max(200).optional(),
+      offset: z.number().int().min(0).optional(),
+      /** One entry for each chat with the number of its messages that match. Apps up to 4.4.0 ask for messages. */
+      byChat: z.literal(true).optional(),
+    }),
+    handler: async (p, call) => {
       const caller = requestPrincipalStorage.getStore();
+      if (p.byChat) {
+        const search = { query: p.query, limit: p.limit ?? 50, offset: p.offset ?? 0, sessionIds: getPrincipalAllowedSessionIds(caller, sink) };
+        if (!isRestrictedDevicePrincipal(caller)) return sink.searchChats(search, call?.signal);
+        const exportCtx = buildExportRedactionContext();
+        return findCleanedChats(sink, search, (text) => cleanRpcOutputForPrincipal(text, caller, exportCtx), call?.signal);
+      }
       const rawResults = await sink.searchSessionsAndMessagesAsync(p.query, p.limit ?? 50);
       const exportCtx = buildExportRedactionContext();
       const filteredSessions = rawResults.sessions

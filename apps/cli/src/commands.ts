@@ -6,9 +6,11 @@ import {
   commitAndWatch,
   commitDoneLine,
   commitRunLine,
+  foundText,
   lookForUpdate,
   newIdempotencyKey,
   readWholeList,
+  searchChats,
   sendToChannel,
   unofferedApprovalText,
   versionLine,
@@ -750,16 +752,20 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       async run(args, ctx) {
         const query = args.join(' ').trim();
         if (!query) { ctx.write('Usage: /search <query>\n'); return; }
-        const res = await ctx.client.call<{
-          sessions: Array<{ id: string; title: string }>;
-          messages: Array<{ sessionId: string; sessionTitle: string; message: { content: string } }>;
-        }>('session.search', { query, limit: 15 });
-        if (res.sessions.length === 0 && res.messages.length === 0) {
-          ctx.write('No matches found.\n');
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('sessions', { initialQuery: query });
           return;
         }
-        for (const s of res.sessions) ctx.write(`  [session] ${sanitizeDisplayText(s.id)}: ${sanitizeDisplayText(s.title)}\n`);
-        for (const m of res.messages) ctx.write(`  [msg]     ${sanitizeDisplayText(m.sessionId)} (${sanitizeDisplayText(m.sessionTitle)}): ${sanitizeDisplayText(m.message.content).slice(0, 80)}\n`);
+        for (let offset = 0; ;) {
+          const { chats, total } = await searchChats(ctx.client, query, { offset, limit: 50 });
+          if (offset === 0) ctx.write(chats.length === 0 ? 'No matches found.\n' : `${total} ${total === 1 ? 'chat' : 'chats'}:\n`);
+          for (const chat of chats) {
+            ctx.write(`  ${sanitizeDisplayText(chat.sessionId)}  ${sanitizeDisplayText(chat.title)} (${foundText(chat)})\n`);
+            if (chat.excerpt) ctx.write(`      ${sanitizeDisplayText(chat.excerpt)}\n`);
+          }
+          offset += chats.length;
+          if (chats.length === 0 || offset >= total) return;
+        }
       },
     }),
     defineCommand({

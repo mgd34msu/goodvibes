@@ -68,6 +68,7 @@ import { buildTuiShortcutsHelpLines } from './compositor.ts';
 import { refreshChannels } from './channel-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
+import { endLeftSearch, searchMessages, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -188,6 +189,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     loadContextUse(tui, renderNow);
     openSearchedRow(tui, renderNow);
     loadConversationTotal(tui, renderNow);
+    endLeftSearch(tui);
     syncSpinner();
   }, { syncRender, ...deps.frameSchedulerOptions });
   const scheduleRender = (priority: RenderPriority = 'immediate'): void => frameScheduler.scheduleRender(priority);
@@ -1080,16 +1082,21 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         model: s.model,
         status: s.status,
         branchName: s.branchName,
-        messageCount: (st.messagesBySession[s.id] ?? []).length,
+        // Known once it was loaded
+        messageCount: st.loadedSessions?.[s.id]
+          ? (st.olderMessagesBySession?.[s.id] ?? 0) + (st.messagesBySession[s.id] ?? []).length
+          : undefined,
         updatedAt: s.updatedAt,
       }));
-      const curIdx = Math.max(0, sessions.findIndex((s) => s.id === tui.activeSessionId));
-      tui.activeWorkspaceModal = {
+      const query = opts?.initialQuery ?? '';
+      const list: SessionsModal = {
         kind: 'sessions',
         sessions,
-        query: '',
-        selectedIndex: curIdx,
+        query,
+        selectedIndex: query ? 0 : Math.max(0, sessions.findIndex((s) => s.id === tui.activeSessionId)),
       };
+      tui.activeWorkspaceModal = list;
+      searchMessages(tui, actions, list);
       renderNow();
       return;
     }

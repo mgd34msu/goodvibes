@@ -66,6 +66,7 @@ import {
   type ScreenFrame,
 } from './compositor.ts';
 import type { ContextUse } from './context-use.ts';
+import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
 import type { McpForm } from './mcp-form.ts';
@@ -323,6 +324,8 @@ export type ActiveWorkspaceModal =
       sessions: SessionModalEntry[];
       query: string;
       selectedIndex: number;
+      /** The chats whose messages hold the words of the search. */
+      found?: FoundInMessages | undefined;
     }
   | ImportScreen
   | {
@@ -655,6 +658,8 @@ export interface TuiSessionState {
   activeWorkspaceModal: ActiveWorkspaceModal | null;
   modalResolve: ((picked: PickerItem | null) => void) | null;
   search: CompositorSearchState;
+  /** The search over all chats that the service may be at. */
+  chatSearch: FoundInMessages | undefined;
   slashCompletionIndex: number;
   slashSelectionMoved: boolean;
   autonomyFallbackActive: boolean;
@@ -966,6 +971,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     activeWorkspaceModal: null,
     modalResolve: null,
     search: { active: false, query: '', matchIndex: 0 },
+    chatSearch: undefined,
     slashCompletionIndex: 0,
     slashSelectionMoved: false,
     autonomyFallbackActive: false,

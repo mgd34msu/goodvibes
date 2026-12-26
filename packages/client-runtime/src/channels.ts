@@ -13,7 +13,7 @@ export interface MessagingChannel {
   readonly listenerActive?: boolean | undefined;
   /** The names of the secrets it can't listen or answer without and that are not saved. */
   readonly missingSecrets?: readonly string[] | undefined;
-  /** Why what was written while nothing listened can't be fetched, as a sentence. */
+  /** Why what was written while nothing listened can't be fetched, or what of it was left out, in whole sentences. */
   readonly missedProblem?: string | undefined;
   /** Only added accounts can write to GoodVibes here. */
   readonly accountRequired?: boolean | undefined;

@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { FolderGit2, Plus } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import { PROGRAM_NAMES, type SessionRecord } from '@goodvibes/contracts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED } from './FormField.tsx';
@@ -34,8 +35,9 @@ export function ChatFolders({ client, call, isConnected, session, onNotify }: {
   });
   const add = async (): Promise<void> => {
     const wanted = path.trim();
+    const emptied = emptiedSince();
     const isAdded = await change('session.workspace.attach', { path: wanted, ...(isReadOnly ? { readOnly: true } : {}) }, `Added ${wanted}.`);
-    if (isAdded) setPath((now) => (now === path ? '' : now));
+    if (isAdded) setPath(emptied(path));
   };
 
   return (

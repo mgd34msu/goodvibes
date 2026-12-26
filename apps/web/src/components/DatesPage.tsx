@@ -84,9 +84,15 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
   const [leaving, setLeaving] = useState<{ readonly date: Occasion } | { readonly plan: OccasionPlan }>();
   const { readings, load } = useReadings(client);
   const setTyped = (part: Partial<TypedDates>): void => {
-    const next = { ...typed, ...part };
+    const next = { ...(unsaved.current ?? typed), ...part };
     unsaved.current = next;
     setTypedState(next);
+  };
+  /** Empties a form once what stood in it is saved. What was typed there since stays. */
+  const emptyOnce = (sent: Partial<TypedDates>): void => {
+    const now = unsaved.current ?? typed;
+    if (sent.date && sent.date === now.date) setTyped({ date: NEW_OCCASION });
+    if (sent.plan && sent.plan === now.plan) setTyped({ plan: NEW_PLAN });
   };
   const { run } = useClientCalls(client, onNotify, () => {
     setAll(NONE);
@@ -163,7 +169,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
           className="gv-btn gv-btn-accent"
           disabled={newGiftProblem !== undefined}
           onClick={() => void run((c) => addGift(c, date.id, gift), async () => {
-            setGift(newGift());
+            setGift((now) => (now === gift ? newGift() : now));
             await readGifts(date.id, { isByPerson: true, isChanged: true });
             onNotify(`Noted ${gift.item.trim()}`, 'success');
           })}
@@ -186,7 +192,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
             type="button"
             className="gv-btn gv-btn-accent"
             disabled={dateProblem !== undefined}
-            onClick={() => void change((c) => saveOccasion(c, typed.date), `Added ${typed.date.title.trim()}`, () => setTyped({ date: NEW_OCCASION }))}
+            onClick={() => void change((c) => saveOccasion(c, typed.date), `Added ${typed.date.title.trim()}`, () => emptyOnce({ date: typed.date }))}
           >
             Add Date
           </button>
@@ -204,7 +210,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
             type="button"
             className="gv-btn gv-btn-accent"
             disabled={newPlanProblem !== undefined}
-            onClick={() => void change((c) => savePlan(c, typed.plan), `Added ${typed.plan.title.trim()}`, () => setTyped({ plan: NEW_PLAN }))}
+            onClick={() => void change((c) => savePlan(c, typed.plan), `Added ${typed.plan.title.trim()}`, () => emptyOnce({ plan: typed.plan }))}
           >
             Add Plan
           </button>
@@ -261,7 +267,7 @@ export function DatesPage({ client, isConnected, changes, unsaved, onNotify, onM
                         type="button"
                         className="gv-btn gv-btn-accent"
                         disabled={problem !== undefined}
-                        onClick={() => void change((c) => saveOccasion(c, draft, date.id), `Changed ${draft.title.trim()}`, () => setEdited(undefined))}
+                        onClick={() => void change((c) => saveOccasion(c, draft, date.id), `Changed ${draft.title.trim()}`, () => setEdited((now) => (now?.draft === draft ? undefined : now)))}
                       >
                         Save Changes
                       </button>

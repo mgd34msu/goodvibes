@@ -395,6 +395,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             className="gv-input"
             rows={3}
             value={editingText}
+            readOnly={branchActionBusy}
             onChange={(e) => onChangeEditingText(e.target.value)}
           />
           <div className="gv-row">

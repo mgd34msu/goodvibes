@@ -10,6 +10,7 @@ import {
   type BoardCard, type BoardColumn, type BoardSource, type IncomingItem,
 } from '@goodvibes/contracts/board';
 import { isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
 import { LongText } from './LongText.tsx';
@@ -237,9 +238,10 @@ function NewCard({ isBusy, onAdd }: {
           className="gv-btn gv-btn-accent"
           disabled={isBusy || !title.trim()}
           onClick={async () => {
+            const emptied = emptiedSince();
             if (!await onAdd({ title: title.trim(), description: description.trim(), status })) return;
-            setTitle((now) => (now === title ? '' : now));
-            setDescription((now) => (now === description ? '' : now));
+            setTitle(emptied(title));
+            setDescription(emptied(description));
           }}
         >
           <Plus size={12} /> Add

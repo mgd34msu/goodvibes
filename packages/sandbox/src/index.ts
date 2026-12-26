@@ -160,6 +160,7 @@ export { Pace, rest, STEP_MS } from './pace.ts';
 export {
   endCommand,
   launchDetachedCommand,
+  readStreamBounded,
   runContained,
   runInteractiveTtyCommand,
   signalCommand,

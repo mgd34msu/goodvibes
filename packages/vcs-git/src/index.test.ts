@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { CheckpointRecord } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
 import {
   createHiddenCheckpoint,
@@ -415,13 +416,15 @@ describe('vcs-git', () => {
   test('a checkpoint after another one holds every change, whatever the settings of the repository, and going back writes only the changed files', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-kept-index-'));
     const git = (...args: string[]) => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
-    const [changed, still] = [join(dir, 'changed.txt'), join(dir, 'still.txt')];
+    const [changed, still, ends] = [join(dir, 'changed.txt'), join(dir, 'still.txt'), join(dir, 'ends.txt')];
     try {
       await git('init', '-b', 'main');
       await git('config', 'user.email', 'test@goodvibes.local');
       await git('config', 'user.name', 'GoodVibes Test');
-      writeFileSync(join(dir, '.gitattributes'), 'still.txt text\n');
+      // Git stores these two with other line ends than they have.
+      writeFileSync(join(dir, '.gitattributes'), 'still.txt text\nends.txt text\n');
       writeFileSync(changed, 'one');
+      writeFileSync(ends, 'none\n');
       writeFileSync(still, 'a\r\nb\r\n');
       await git('add', '-A');
       await git('commit', '-m', 'init');
@@ -430,15 +433,24 @@ describe('vcs-git', () => {
       }
       const { mtimeMs: writtenAt } = lstatSync(still);
       const { atime, mtime } = lstatSync(changed);
-      const checkpoints = [];
-      for (const [i, text] of ['one', 'two', 'six'].entries()) {
-        writeFileSync(changed, text);
-        utimesSync(changed, atime, mtime);
-        checkpoints.push(await createHiddenCheckpoint({ cwd: dir, sessionId: 's-kept', turnNumber: i }));
+      // Git compares times by the second. All three are to be written within one, which can take a few attempts.
+      const checkpoints: CheckpointRecord[] = [];
+      const secondsOfWriting = new Set<number>();
+      for (let attempt = 0; attempt < 20 && secondsOfWriting.size !== 1; attempt += 1) {
+        checkpoints.length = 0;
+        secondsOfWriting.clear();
+        for (const [i, text] of ['one', 'two', 'six'].entries()) {
+          writeFileSync(changed, text);
+          utimesSync(changed, atime, mtime);
+          writeFileSync(ends, `${text}\r\n`);
+          secondsOfWriting.add(Math.floor(lstatSync(changed).ctimeMs / 1000));
+          checkpoints.push(await createHiddenCheckpoint({ cwd: dir, sessionId: 's-kept', turnNumber: i }));
+        }
       }
       for (const [i, text] of [[1, 'two'], [0, 'one'], [2, 'six']] as const) {
         await restoreHiddenCheckpoint({ cwd: dir, checkpoint: checkpoints[i]! });
         expect(readFileSync(changed, 'utf8')).toBe(text);
+        expect(readFileSync(ends, 'utf8')).toBe(`${text}\r\n`);
       }
       expect(readFileSync(still, 'utf8')).toBe('a\r\nb\r\n');
       expect(lstatSync(still).mtimeMs).toBe(writtenAt);

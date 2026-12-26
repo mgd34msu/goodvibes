@@ -86,6 +86,8 @@ export interface ContainedRunOptions {
   readonly allowDangerousEnvKeys?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
   readonly maxOutputBytes?: number | undefined;
+  /** Gets what the command writes, as it comes. Then `stdout` stays empty, and there is no limit to it. */
+  readonly onOutput?: ((piece: Uint8Array) => void) | undefined;
   /** What the command reads. Nothing without it. */
   readonly input?: Uint8Array | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -126,6 +128,8 @@ export async function readStreamBounded(
   stream: ReadableStream<Uint8Array> | null | undefined,
   maxBytes: number,
   killSignal?: AbortSignal,
+  /** Gets the pieces instead, all of them. */
+  onPiece?: (piece: Uint8Array) => void,
 ): Promise<{ text: string; truncated: boolean }> {
   if (!stream) return { text: '', truncated: false };
   const reader = stream.getReader();
@@ -141,7 +145,9 @@ export async function readStreamBounded(
       const { value, done } = await reader.read();
       if (done) break;
       if (!value) continue;
-      if (total + value.byteLength <= maxBytes) {
+      if (onPiece) {
+        onPiece(value);
+      } else if (total + value.byteLength <= maxBytes) {
         chunks.push(value);
         total += value.byteLength;
       } else {
@@ -340,7 +346,7 @@ export async function runContained(
     options.onStart?.(proc.pid);
 
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-      readStreamBounded(proc.stdout, maxBytes, readerKillController.signal),
+      readStreamBounded(proc.stdout, maxBytes, readerKillController.signal, options.onOutput),
       readStreamBounded(proc.stderr, maxBytes, readerKillController.signal),
       proc.exited,
     ]);

@@ -1,10 +1,8 @@
 import { copyFileSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, type Dirent } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { isDamagedName } from './file-names.ts';
+import { join } from 'node:path';
+import { folderOf, listAllGit, listChangedFiles, listGit, look, nameText, placeOf, readGit } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import {
-  CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
-  countPorcelainZEntries,
   createTempCheckpointIndexDir,
   execHardenedGit,
   type GitExecOptions,
@@ -32,7 +30,20 @@ export interface SubmoduleWork {
 const SUBMODULES_AT_A_TIME = 8;
 const NOTHING = { files: 0, commits: 0, stashed: false, hidesChanges: false } as const;
 
-const HIDDEN_FROM_STATUS = /(?:^|\0)([Sa-z]) (\d+ [0-9a-f]+) \d\t([^\0]+)/;
+const HIDDEN_FROM_STATUS = /^([Sa-z]) (\d+ [0-9a-f]+) \d\t/;
+const SUBMODULE = /^(\S) 160000 [^\t]*\t/;
+
+/**
+ * The submodules in the index of `top`, and the files that it marks so that Git leaves them out of its status, as
+ * `git ls-files -v --stage` says them. Names are as `listGit` gives them.
+ */
+export async function listMarkedFiles(top: string, options: GitExecOptions): Promise<readonly string[]> {
+  const found: string[] = [];
+  await listGit(top, ['ls-files', '-v', '--stage', '-z'], options, (entry) => {
+    if (HIDDEN_FROM_STATUS.test(entry) || SUBMODULE.test(entry)) found.push(entry);
+  });
+  return found;
+}
 
 export interface FilesHiddenFromStatus {
   /** What a sparse checkout does not put on disk, each with its mode and content. */
@@ -41,62 +52,58 @@ export interface FilesHiddenFromStatus {
   readonly mayHaveChanged: readonly string[];
 }
 
-/**
- * The files that the index marks so that Git leaves them out of its status: skip-worktree is `S`, assume-unchanged a
- * small letter. `listing` is what `git ls-files -v --stage -z` says in `top`.
- */
-export function filesHiddenFromStatus(top: string, listing: string): FilesHiddenFromStatus {
+/** The files that Git leaves out of its status, among the entries of `listMarkedFiles`: skip-worktree is `S`, assume-unchanged a small letter. */
+export function filesHiddenFromStatus(top: string, entries: Iterable<string>): FilesHiddenFromStatus {
   const isFolderThere = new Map<string, boolean>();
-  const isThere = (path: string): boolean => {
-    const folder = dirname(path);
-    let there = folder === '.' || isFolderThere.get(folder);
+  const isThere = (name: string): boolean => {
+    const folder = folderOf(name);
+    let there = folder === '' || isFolderThere.get(folder);
     if (there === undefined) {
       there = isThere(folder);
       isFolderThere.set(folder, there);
     }
-    if (!there) return false;
-    try {
-      lstatSync(join(top, path));
-      return true;
-    } catch {
-      return false;
-    }
+    return there && look(placeOf(top, name)) !== undefined;
   };
   const leftOut = new Map<string, string>();
   const mayHaveChanged: string[] = [];
-  for (const [, mark, content, path] of listing.matchAll(new RegExp(HIDDEN_FROM_STATUS, 'g'))) {
-    if (mark === 'S' && !isThere(path!)) leftOut.set(path!, content!);
-    else mayHaveChanged.push(path!);
+  for (const entry of entries) {
+    const [, mark, content] = HIDDEN_FROM_STATUS.exec(entry) ?? [];
+    if (content === undefined) continue;
+    const name = entry.slice(entry.indexOf('\t') + 1);
+    if (mark === 'S' && !isThere(name)) leftOut.set(name, content);
+    else mayHaveChanged.push(name);
   }
   return { leftOut, mayHaveChanged };
 }
 
-/** The changed files that Git keeps quiet about, because the index marks them so. `listing` as above. */
-async function findChangesNotShown(top: string, listing: string, c: VcsContainmentOptions | undefined): Promise<readonly string[]> {
-  const marked = filesHiddenFromStatus(top, listing).mayHaveChanged.filter((path) => !isDamagedName(path));
+/** The changed files that Git keeps quiet about, because the index marks them so. `entries` as above. */
+async function findChangesNotShown(top: string, entries: readonly string[], c: VcsContainmentOptions | undefined): Promise<readonly string[]> {
+  const marked = filesHiddenFromStatus(top, entries).mayHaveChanged;
   const { gitDir } = discoverRepoLayout(top);
   if (marked.length === 0 || gitDir === undefined) return [];
   // Without the marks, and in a copy of the index: the user's own keeps them.
   const dir = await createTempCheckpointIndexDir(top, c);
   try {
-    const copy: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(dir, 'index') }, extraRwBinds: [dir], maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES };
+    const copy: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: join(dir, 'index') }, extraRwBinds: [dir] };
     copyFileSync(join(gitDir, 'index'), join(dir, 'index'));
-    const names = marked.map((path) => [path]);
-    await updateIndex(top, ['--no-assume-unchanged', '--'], names, copy);
-    await updateIndex(top, ['--no-skip-worktree', '--'], names, copy);
-    const changed = await execHardenedGit(top, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--name-only', '-z'], copy);
-    if (!changed.ok) throw new Error(`git diff failed: ${changed.stderr.trim()}`);
+    await updateIndex(top, ['--no-assume-unchanged'], marked, copy);
+    await updateIndex(top, ['--no-skip-worktree'], marked, copy);
     const isMarked = new Set(marked);
-    return changed.stdout.split('\0').filter((path) => isMarked.has(path));
+    const changed = await listAllGit(top, ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', '--name-only', '-z'], copy);
+    return changed.filter((name) => isMarked.has(name));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-/** The submodules in the listing, without those that a sparse checkout leaves out. */
-function submodulesIn(top: string, listing: string): string[] {
-  return [...listing.matchAll(/(?:^|\0)(\S) 160000 [^\t]*\t([^\0]+)/g)]
-    .flatMap(([, mark, path]) => (mark === 'S' && !existsSync(join(top, path!)) ? [] : [path!]));
+/** The submodules among the entries, without those that a sparse checkout leaves out. */
+function submodulesIn(top: string, entries: readonly string[]): string[] {
+  return entries.flatMap((entry) => {
+    const mark = SUBMODULE.exec(entry)?.[1];
+    // A folder that is not in UTF-8 is not one that Git can be started in.
+    const path = nameText(entry.slice(entry.indexOf('\t') + 1));
+    return mark === undefined || (mark === 'S' && !existsSync(join(top, path))) ? [] : [path];
+  });
 }
 
 /**
@@ -150,38 +157,34 @@ async function inspectOne(folder: string, path: string, c: VcsContainmentOptions
     return [{ ...NOTHING, path, problem: `There are files in the folder of the submodule "${path}", but it is not checked out: they are in no commit` }];
   }
   try {
-    const listing = { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES };
-    const [status, files, stash, commits] = await Promise.all([
+    const [changed, marked, stash, commits] = await Promise.all([
       // Of the submodules inside it, Git compares only the commits: it would run what their settings say to look at their files.
-      execHardenedGit(folder, ['-c', 'status.showUntrackedFiles=normal', 'status', '--porcelain', '--ignore-submodules=dirty', '-z'], listing),
-      execHardenedGit(folder, ['ls-files', '-v', '--stage', '-z'], listing),
-      execHardenedGit(folder, ['for-each-ref', '--format=%(refname)', 'refs/stash'], c),
+      listChangedFiles(folder, ['-c', 'status.showUntrackedFiles=normal', 'status', '--ignore-submodules=dirty'], c),
+      listMarkedFiles(folder, c ?? {}),
+      readGit(folder, ['for-each-ref', '--format=%(refname)', 'refs/stash'], c ?? {}),
       countCommitsOnlyHere(folder, ['HEAD', '--branches'], c),
     ]);
-    if (!status.ok || !files.ok || files.truncated || !stash.ok || commits === undefined) {
-      const reason = (status.stderr || files.stderr || stash.stderr).trim() || 'its files or commits can\'t be listed';
-      return [{ ...NOTHING, path, problem: `The submodule "${path}" can't be checked: ${reason}` }];
-    }
+    if (commits === undefined) return [{ ...NOTHING, path, problem: `The submodule "${path}" can't be checked: its commits can't be listed` }];
     const { gitDir } = discoverRepoLayout(folder);
     return [
       {
         path,
         ...(gitDir !== undefined ? { gitDir } : {}),
-        files: countPorcelainZEntries(status.stdout) + (await findChangesNotShown(folder, files.stdout, c)).length,
+        files: changed.length + (await findChangesNotShown(folder, marked, c)).length,
         commits,
-        stashed: stash.stdout.trim() !== '',
-        hidesChanges: HIDDEN_FROM_STATUS.test(files.stdout),
+        stashed: stash.length > 0,
+        hidesChanges: marked.some((entry) => HIDDEN_FROM_STATUS.test(entry)),
       },
-      ...await inspectListed(folder, files.stdout, c, `${path}/`),
+      ...await inspectListed(folder, marked, c, `${path}/`),
     ];
   } catch (err) {
     return [{ ...NOTHING, path, problem: `The submodule "${path}" can't be checked: ${err instanceof Error ? err.message : String(err)}` }];
   }
 }
 
-async function inspectListed(top: string, listing: string, c: VcsContainmentOptions | undefined, within: string): Promise<SubmoduleWork[]> {
+async function inspectListed(top: string, entries: readonly string[], c: VcsContainmentOptions | undefined, within: string): Promise<SubmoduleWork[]> {
   const found: SubmoduleWork[] = [];
-  const paths = submodulesIn(top, listing);
+  const paths = submodulesIn(top, entries);
   for (let at = 0; at < paths.length; at += SUBMODULES_AT_A_TIME) {
     const some = await Promise.all(paths.slice(at, at + SUBMODULES_AT_A_TIME).map((path) => inspectOne(join(top, path), `${within}${path}`, c)));
     found.push(...some.flat());
@@ -191,10 +194,10 @@ async function inspectListed(top: string, listing: string, c: VcsContainmentOpti
 
 /**
  * All submodules in the worktree at `top`, also those inside others, with what is only in them.
- * `listing` is what `git ls-files -v --stage -z` says there.
+ * `entries` is what `listMarkedFiles` says there.
  */
-export async function inspectSubmodules(top: string, listing: string, containment?: VcsContainmentOptions): Promise<readonly SubmoduleWork[]> {
-  return await inspectListed(top, listing, containment, '');
+export async function inspectSubmodules(top: string, entries: readonly string[], containment?: VcsContainmentOptions): Promise<readonly SubmoduleWork[]> {
+  return await inspectListed(top, entries, containment, '');
 }
 
 /** The Git folders of submodules below `modules`, also of those that the checked out commit does not have. */
@@ -224,13 +227,10 @@ export interface WorkNotInStatus {
  */
 export async function findWorkNotInStatus(folder: string, containment?: VcsContainmentOptions): Promise<WorkNotInStatus> {
   const { worktreeRoot: top = folder, gitDir: adminDir, commonDir } = discoverRepoLayout(folder);
-  const files = await execHardenedGit(top, ['ls-files', '-v', '--stage', '-z'], { ...containment, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES });
-  if (!files.ok || files.truncated) {
-    throw new Error(`The submodules can't be listed: ${files.truncated ? 'there are too many files' : files.stderr.trim()}`);
-  }
-  const [notShown, all] = await Promise.all([findChangesNotShown(top, files.stdout, containment), inspectSubmodules(top, files.stdout, containment)]);
+  const marked = await listMarkedFiles(top, containment ?? {});
+  const [notShown, all] = await Promise.all([findChangesNotShown(top, marked, containment), inspectSubmodules(top, marked, containment)]);
   const work = all.filter((submodule) => submodule.files > 0 || submodule.commits > 0 || submodule.stashed || submodule.problem !== undefined);
-  const found = { files: notShown, submodules: work };
+  const found = { files: notShown.map(nameText), submodules: work };
   // A linked worktree has its own part of the Git folder, which goes with it. The Git folders of its submodules are in there.
   if (adminDir === undefined || commonDir === undefined || commonDir === adminDir) return found;
   const modules = join(adminDir, 'modules');

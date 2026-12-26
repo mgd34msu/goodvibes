@@ -2729,7 +2729,7 @@ export class SessionEngine {
 
 function isTransientEffectError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
-  if ('retryable' in error && (error as { retryable?: unknown }).retryable === true) return true;
+  if ('retryable' in error && typeof error.retryable === 'boolean') return error.retryable;
   const code = 'code' in error && typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : '';
   return code === 'SQLITE_BUSY' || code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EAGAIN';
 }

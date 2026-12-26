@@ -1095,25 +1095,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }
       }
       offerToPurchase(p.sessionId, p.content);
-      if (pausedFleetSessions.has(p.sessionId)) {
-        const now = Date.now();
-        const existingQueue = sink.listQueued(p.sessionId);
-        const item: QueuedMessageRecord = {
-          id: `q_${randomUUID().slice(0, 12)}`,
-          sessionId: p.sessionId,
-          content: effectiveContent,
-          position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
-          ...(p.attachments && p.attachments.length > 0 ? { attachments: p.attachments } : {}),
-          createdAt: now,
-        };
-        sink.enqueueQueuedMessage(item, p.attachments);
-        return { queued: true as const, paused: true as const, messageId: item.id, queuedItem: item };
-      }
-      fleet.clearSessionTerminated(p.sessionId);
-      return nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
+      const paused = pausedFleetSessions.has(p.sessionId);
+      if (!paused) fleet.clearSessionTerminated(p.sessionId);
+      const sent = nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
         attachments: p.attachments,
         explicitOwnerTurn: true,
       }));
+      return paused ? { ...sent, paused } : sent;
     }),
   });
 

@@ -84,7 +84,7 @@ describe('mod-channels', () => {
     try {
       const alerts: Array<{ notifyChannelId: string; failedChannelId: string }> = [];
       const mockFetch = (async (): Promise<Response> =>
-        new Response('<html>502 Bad Gateway</html>', { status: 502, headers: { 'content-type': 'text/html' } })
+        new Response('<html>403 Forbidden</html>', { status: 403, headers: { 'content-type': 'text/html' } })
       ) as unknown as typeof fetch;
       const mgr = new ChannelManager(db, undefined, undefined, {
         fetchImpl: mockFetch,
@@ -101,10 +101,10 @@ describe('mod-channels', () => {
       mgr.upsertProfile({ id: 'ch_wa_wild', kind: 'whatsapp', label: 'WA Wild', target: '100:*' });
       const waPinned = mgr.upsertProfile({ id: 'ch_wa_pin', kind: 'whatsapp', label: 'WA Pin', target: '100:+15551234567' });
 
-      // L-8: Slack 502 HTML returns { delivered: false, error: 'HTTP 502' } instead of throwing JSON parse error
+      // L-8: Slack 403 HTML returns { delivered: false, error: 'HTTP 403' } instead of throwing JSON parse error
       const res1 = await mgr.send(slackCh.id, 'hello 1');
       expect(res1.delivered).toBe(false);
-      expect(res1.error).toContain('HTTP 502');
+      expect(res1.error).toContain('HTTP 403');
       await mgr.send(slackCh.id, 'hello 2');
       await mgr.send(slackCh.id, 'hello 3');
       expect(alerts.length).toBeGreaterThan(0);
@@ -113,7 +113,7 @@ describe('mod-channels', () => {
       // M-7: throwOnUndelivered propagates HTTP failure so durable outbox retries instead of dropping alerts
       await expect(
         mgr.send(slackCh.id, 'health alert', { skipDlq: true, throwOnUndelivered: true }),
-      ).rejects.toThrow(/HTTP 502/);
+      ).rejects.toThrow(/HTTP 403/);
     } finally {
       db.close();
     }

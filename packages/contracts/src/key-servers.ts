@@ -147,7 +147,7 @@ export function noteAfter(
 ): string | undefined {
   const to = SENT_TO.get(key);
   const saved = to && addressIn(to, after);
-  const inForce = (): string | undefined => (saved === undefined ? serverOfKey(key, env) : serverIn(saved, to));
+  const inForce = (): string | undefined => (to && saved !== undefined ? serverIn(saved, to) : serverOfKey(key, env));
   if (isNew) return note ?? inForce();
   const kept = note ?? serverOfOlderKey(key, before, env);
   const isSavedNow = to !== undefined && saved !== undefined && saved !== addressIn(to, before);

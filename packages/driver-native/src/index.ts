@@ -87,7 +87,7 @@ import {
   statedRoomForAnswer,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
-import { isAsked, isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
+import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
 import { providerName } from './provider-error.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';

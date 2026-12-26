@@ -12,7 +12,7 @@ const having = (content: string, cursor = 0): ClientRuntimeState => ({
 });
 /** The end of a reply, as the service sends it to an app that has its text already. */
 const endOf = (content: string): EventEnvelope => ({
-  seq: 9, ts: 2, sessionId: 's', event: { type: 'turn.completed', sessionId: 's', turnId: 't', assistantMessageId: 'reply', content: '' },
+  seq: 9, eventId: 'end', ts: 2, sessionId: 's', event: { type: 'turn.completed', sessionId: 's', turnId: 't', assistantMessageId: 'reply', content: '' },
   textsLeftOut: { content: markOfText(content) },
 });
 

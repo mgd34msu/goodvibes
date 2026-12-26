@@ -190,10 +190,10 @@ describe('ModelCatalogService (models.dev + live provider refresh + disk TTL cac
       };
 
       const svc1 = makeService(onlineFetch);
-      // Initial snapshot before refresh is stale and built-in only
+      // Before anything is asked, the models are those of the list that comes with GoodVibes
       const before = svc1.getSnapshot();
       expect(before.stale).toBe(true);
-      expect(before.sources.modelsDev).toBe(0);
+      expect(before.sources.modelsDev).toBeGreaterThan(0);
 
       // 1. Live refresh fetches models.dev + live OpenRouter /models and writes disk caches
       const firstRefresh = await svc1.refresh({ force: false });

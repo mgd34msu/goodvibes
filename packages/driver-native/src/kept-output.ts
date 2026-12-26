@@ -33,7 +33,7 @@ const idOf = (item: Item): { readonly id?: string } => {
 };
 
 const partsOf = (item: Item): Item[] =>
-  (Array.isArray(item['content']) ? item['content'] : []).flatMap((part: unknown) => asRecord(part) ?? []);
+  (Array.isArray(item['content']) ? item['content'] : []).map(asRecord).filter((part) => part !== null);
 
 function isSame(written: string, args: string): boolean {
   try { return JSON.stringify(parseJsonExactly(written)) === args; } catch { return false; }

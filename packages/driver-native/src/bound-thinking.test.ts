@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { tmpdir } from 'node:os';
 import { ToolRegistry } from '@goodvibes/tools-core';
 import { z } from 'zod';
-import { NativeAgentDriver } from './index.ts';
+import { NativeAgentDriver, type NativeDriverTurnCallbacks } from './index.ts';
 import type { ConversationMessage } from './wire-shared.ts';
 
 interface Block { readonly type: string; readonly text?: string; readonly signature?: string; readonly cache_control?: unknown }
@@ -54,9 +54,10 @@ async function chat(history?: readonly ConversationMessage[]) {
     /** Every request the message took: its status, and how many blocks of thinking went along. */
     say: async (text: string): Promise<string> => {
       const from = requests.length;
-      await session.sendTurn(text, {
+      const callbacks: NativeDriverTurnCallbacks = {
         onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true, onConversation: (news) => { kept.push(...news); },
-      }, new AbortController().signal);
+      };
+      await session.sendTurn(text, callbacks, new AbortController().signal);
       return requests.slice(from).map(({ status, thinking }) => `${status}/${thinking}`).join(' ');
     },
   };

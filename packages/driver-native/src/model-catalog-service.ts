@@ -889,7 +889,13 @@ export class ModelCatalogService {
   /** What models.dev has of a provider. */
   private modelsOf(providerId: string): readonly StoredModelsDevEntry[] {
     if (this.byProvider.from !== this.modelsDevCache) {
-      this.byProvider = { from: this.modelsDevCache, models: Map.groupBy(this.modelsDevCache?.models ?? [], ({ provider }) => provider) };
+      const models = new Map<string, StoredModelsDevEntry[]>();
+      for (const entry of this.modelsDevCache?.models ?? []) {
+        const known = models.get(entry.provider);
+        if (known) known.push(entry);
+        else models.set(entry.provider, [entry]);
+      }
+      this.byProvider = { from: this.modelsDevCache, models };
       this.suggested.clear();
     }
     return this.byProvider.models.get(providerId) ?? [];
@@ -1553,7 +1559,7 @@ export class ModelCatalogService {
                 { address: rt.baseUrl, format: 'openai', key: apiKey },
                 { fetchImpl: this.options.fetchImpl, dnsLookupFn: this.options.dnsLookupFn },
               );
-              this.inputs.list(listed.flatMap(({ id, inputs }) => (inputs ? [[qualifyModel(pid, id), inputs] as const] : [])));
+              this.inputs.list(listed.flatMap(({ id, about }) => (about ? [[qualifyModel(pid, id), about] as const] : [])));
               if (mySeq < (this.providerLastCommittedSeq.get(pid) ?? 0)) return;
               keep(pid, listed.map(({ id }) => id), savedNow() ?? prev, mySeq, own?.account);
             } catch (error) {

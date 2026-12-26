@@ -8,7 +8,7 @@ import { LIMITED_PLUGIN_MEMORY_BYTES, MAX_PLUGIN_EVENTS_AT_ONCE } from './valida
  */
 export class UnderWay {
   /** `counter` can be shared with the plugin's thread. */
-  constructor(private readonly counter = new Int32Array(1)) {}
+  constructor(private readonly counter: Int32Array = new Int32Array(1)) {}
 
   /** False when there is no room for them. */
   take(bytes: number): boolean {

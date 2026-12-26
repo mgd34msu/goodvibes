@@ -288,8 +288,8 @@ export interface OpenCodeV2SessionInput {
   readonly moveTo: (remoteSessionId: string) => Promise<void>;
   /** What has to be so before OpenCode gets a message. */
   readonly beforeTurn: (callbacks: DriverTurnCallbacks) => Promise<void>;
-  /** The user has stopped a reply. */
-  readonly onStop: () => void;
+  /** A reply is over, with all OpenCode does for it: ends the calls to MCP servers whose results it has not asked for. */
+  readonly stopCalls: () => void;
   readonly systemAppend: string;
   /** The conversation before this session, as text for the first message. */
   readonly handoffPrefix: string;
@@ -571,6 +571,8 @@ class OpenCodeV2Conversation implements DriverSession {
       this.startedAnew = false;
       isolated(() => { callbacks.onStartedAnew?.(); });
     }
+    // The message begins a reply of its own, unless OpenCode or a helper is still at work for the one before.
+    if (!this.isAtWork && ![...this.work.values()].some(({ kind }) => kind === 'subagent')) this.input.stopCalls();
     // OpenCode can be at work on what a finished command or helper gave back. It takes the message into that.
     turn.hasBegun = !this.isAtWork;
     if (this.isAtWork && this.ownReply) this.showKept(turn, this.ownReply);
@@ -707,6 +709,7 @@ class OpenCodeV2Conversation implements DriverSession {
     if (end instanceof Error) turn.result.reject(end);
     else turn.result.resolve({ content: turn.content, cancelled: end === 'cancelled', ...(turn.usage ? { usage: turn.usage } : {}) });
     if (this.backgroundWork().length > 0) this.onWorkChanged();
+    if (!this.hasBackgroundWork()) this.input.stopCalls();
   }
 
   // --- Stop --------------------------------------------------------------------------------------
@@ -730,7 +733,7 @@ class OpenCodeV2Conversation implements DriverSession {
 
   private async stopReply(turn: Turn, end: TurnEnd): Promise<void> {
     turn.over.abort();
-    if (end === 'cancelled') this.input.onStop();
+    if (end === 'cancelled') this.input.stopCalls();
     if (turn.sending) {
       const limit = AbortSignal.any([AbortSignal.timeout(OPENCODE_STOP_LIMIT_MS), this.input.serverExited]);
       await this.stopExecution(turn, turn.sending, limit).catch(() => this.endServer(false));

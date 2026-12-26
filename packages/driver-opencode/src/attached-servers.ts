@@ -55,7 +55,7 @@ class AttachedServer {
   private settling = Promise.withResolvers<string | undefined>();
   /** The requests OpenCode waits for, each with the id its call came with first. */
   private readonly waiting = new Map<unknown, unknown>();
-  /** The calls OpenCode does not wait for any longer, until the agent asks for their results again. */
+  /** The calls OpenCode does not wait for any longer, until the agent asks for their results or its reply is over. */
   private unanswered: readonly RunningCall[] = [];
 
   constructor(private readonly list: ServerList, readonly spec: DriverMcpServerSpec) {}
@@ -70,7 +70,7 @@ class AttachedServer {
     return this.settling.promise;
   }
 
-  /** The user has stopped the reply, so nobody asks for these results again. */
+  /** The reply is over, so nobody asks for these results again. */
   stopCalls(): void {
     for (const { cancel } of this.unanswered) cancel();
     this.unanswered = [];

@@ -42,7 +42,7 @@ export class BroughtServers {
     return this.atWork(this.bringBack());
   }
 
-  /** The user has stopped the reply: what nobody waits for at the moment ends as well. */
+  /** The reply is over: what nobody waits for at the moment ends as well. */
   stopCalls(): void {
     this.attached.stopCalls();
   }

@@ -1503,7 +1503,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
           encodedRemoteSessionId = encodedCopyId;
         },
         beforeTurn: readyServers,
-        onStop: () => { inGiven?.stopCalls(); },
+        stopCalls: () => { inGiven?.stopCalls(); },
         systemAppend: appendSystem,
         handoffPrefix,
         startedAnew,

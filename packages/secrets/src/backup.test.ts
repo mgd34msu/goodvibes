@@ -696,7 +696,7 @@ describe('Encrypted Home Backup & Import', () => {
           secretsStoreOptions: { keyStorage: 'file' },
           kdfN: TEST_KDF_N,
         }),
-      ).rejects.toThrow(/locked by an active writer/i);
+      ).rejects.toThrow('GoodVibes runs with the data in');
 
       const onlineOut = join(outDir, 'online-ok.gvbackup');
       const expRes = await exportEncryptedHomeBackup({

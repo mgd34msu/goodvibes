@@ -413,7 +413,7 @@ export function createBackupRouteHandlers(daemon: DaemonContext): BackupRouteHan
           ok: false,
           code: 'BACKUP_IMPORT_OFFLINE_ONLY',
           message:
-            'Backup import is strictly offline and cannot be invoked over HTTP or remote relay. Stop the daemon and run `goodvibes backup import` locally.',
+            'A backup can only be imported on the computer itself, while GoodVibes is stopped: goodvibes service stop, then goodvibes backup import <file>',
         },
         405,
         { Allow: '' },

@@ -350,13 +350,13 @@ async function stoppable<T>(
 }
 
 /** Keeps a service from starting in the home folder while a backup goes into it. */
-function lockImportTarget(targetDir: string, what: string): HeldHomeLock | null {
+function lockImportTarget(targetDir: string): HeldHomeLock | null {
   if (!existsSync(join(targetDir, 'owner.writer.sqlite'))) return null;
   try {
     return acquireHomeSingleWriterLock(targetDir, { retryMs: 0 });
   } catch (err) {
     if (err instanceof HomeLockBusyError || err instanceof HomeLockUnavailableError) {
-      throw new Error(`Cannot import ${what} into "${targetDir}" while a live daemon holds the writer lock. Stop the daemon first. (${err.message})`);
+      throw new Error(`The backup was not imported. ${err.message}`);
     }
     throw err;
   }
@@ -734,7 +734,7 @@ export async function runBackupCommand(
         );
       }
       const entered = await passphrase();
-      const heldLock = lockImportTarget(importTarget, 'backup');
+      const heldLock = lockImportTarget(importTarget);
       try {
         const res = await stoppable(progressTo, (signal, onProgress) => importFrom(resolve(cwd, inArg), entered, signal, onProgress));
         if (output === 'json' || output === 'stream-json') {
@@ -809,7 +809,7 @@ export async function runBackupCommand(
       || mode !== undefined
       || transferOutFile === undefined;
     // What stands in the way of the import is told before anything is downloaded.
-    const heldLock = shouldImportLocally ? lockImportTarget(importTarget, 'transferred backup') : null;
+    const heldLock = shouldImportLocally ? lockImportTarget(importTarget) : null;
     try {
       if (shouldImportLocally) checkImportTarget(importTarget, force);
       return await stoppable(progressTo, async (signal, onProgress) => {

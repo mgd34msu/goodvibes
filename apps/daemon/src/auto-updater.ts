@@ -557,7 +557,7 @@ export class DaemonAutoUpdater {
   }
 
   private feedForUser(): string {
-    if (!this.binaryPath) throw new Error('only an installed release, or the service `goodvibes` starts from its Git checkout, can be updated');
+    if (!this.binaryPath) throw new Error('GoodVibes can only update itself when it was installed from a release or runs from its Git checkout');
     return this.resolveFeedUrl() ?? this.releasesLatestUrl ?? DEFAULT_RELEASES_URL;
   }
 

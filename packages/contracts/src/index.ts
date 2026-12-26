@@ -318,6 +318,8 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('contract.updated'), contractId: z.string() }),
   /** A messaging channel changed, or has begun or stopped to listen. A screen that shows the channels loads them again. Not stored. */
   z.object({ type: z.literal('channels.updated') }),
+  /** Mails came in, were changed or went. A screen that lists them reads its list again. Not stored. */
+  z.object({ type: z.literal('mail.updated') }),
   z.object({
     type: z.literal('turn.completed'),
     sessionId: z.string(),
@@ -455,6 +457,7 @@ export function getEventDomain(event: SessionEvent): EventDomain {
     case 'project.deleted':
     case 'contract.updated':
     case 'channels.updated':
+    case 'mail.updated':
       return 'project';
     case 'session.created':
     case 'session.updated':

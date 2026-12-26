@@ -1043,6 +1043,9 @@ export function populateOptInCatalog(deps: {
       return mailNotices.arrived(notice);
     },
     onEmailAccounts: (accounts) => mailNotices.accountsChanged(accounts),
+    onMailsChanged: () => {
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'mail.updated' }, { adminOnly: true });
+    },
     messageSharing,
     onOccasionDue: (due) => {
       if (live.daemonStopped || sink.isClosed() || due.length === 0) return;

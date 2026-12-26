@@ -89,6 +89,8 @@ export interface ClientRuntimeState {
   readonly contractChanges?: Readonly<Record<string, number>> | undefined;
   /** The same for the messaging channels. */
   readonly channelChanges?: number | undefined;
+  /** The same for the mails. */
+  readonly mailChanges?: number | undefined;
   /** What came of the sign-ins that MCP servers of the programs needed. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   /** The accounts of the outside programs; missing until a session or the list of them was opened. */
@@ -1031,6 +1033,8 @@ export function applySessionEvent(
       };
     case 'channels.updated':
       return { ...state, channelChanges: (state.channelChanges ?? 0) + 1 };
+    case 'mail.updated':
+      return { ...state, mailChanges: (state.mailChanges ?? 0) + 1 };
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
       // A message from before the loaded ones comes with its part when that is loaded.

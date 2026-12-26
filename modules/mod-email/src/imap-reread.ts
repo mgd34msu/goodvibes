@@ -68,6 +68,7 @@ export async function rereadOldImapMails(job: {
   /** The id under which the mail with a UID is stored, for the numbering `uidValidity` stands for. */
   readonly storedId: (uid: number) => string;
   readonly isStopped: () => boolean;
+  readonly onChanged: () => void;
 }): Promise<void> {
   const { db, accountId, isStopped } = job;
   const setTries = (mail: OldMail, tries: number | null): void => {
@@ -121,6 +122,7 @@ export async function rereadOldImapMails(job: {
       await new Promise<void>((resolve) => { setImmediate(resolve); });
       if (isStopped()) return;
     }
+    job.onChanged();
     if (nextOldMails(db, accountId).length === 0) return;
     await pause(REREAD_PAUSE_MS, job.mailbox.signal);
   }

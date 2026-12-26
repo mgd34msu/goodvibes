@@ -94,6 +94,7 @@ export async function lookAtOldMails(job: OldMailLookUp & {
   readonly accountId: string;
   readonly signal: AbortSignal;
   readonly isStopped: () => boolean;
+  readonly onChanged: () => void;
 }): Promise<void> {
   const { db, accountId, isStopped } = job;
   let mails = nextOldMails(db, accountId, job);
@@ -111,6 +112,7 @@ export async function lookAtOldMails(job: OldMailLookUp & {
       }
     })();
     if (!found) return;
+    if (found.size > 0) job.onChanged();
     mails = nextOldMails(db, accountId, job);
     if (mails.length > 0 && job.pauseMs > 0) await pause(job.pauseMs, job.signal);
   }

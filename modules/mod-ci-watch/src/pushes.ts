@@ -14,6 +14,9 @@ export interface RunCommand {
   readonly isBackground?: boolean | undefined;
   /** What every Git of it has reported, where that is known. */
   readonly pushes?: readonly GitPush[] | undefined;
+  readonly session?: string | undefined;
+  /** The folders of its conversation. A script can push from another one than it was started in. */
+  readonly otherFolders?: readonly string[] | undefined;
 }
 
 /** Where a push can have been noted, and since when. */
@@ -26,6 +29,9 @@ interface Place {
 /** More than can be pushed while one command runs. */
 const MAX_SEEN = 10_000;
 
+/** A part of a command goes on by itself, as in `./release.sh &`. In `a && b`, `2>&1` and `&> log` none does. */
+const LEAVES_RUNNING = /(?<![&<>|])&(?![&>])/;
+
 /**
  * Finds out what a command has pushed, so that the checks of it are watched. Git notes every branch it has pushed, see
  * `findNotedPushes`, whatever has called it: a script, an alias or another program. Only what Git keeps no notes of is
@@ -34,10 +40,15 @@ const MAX_SEEN = 10_000;
 export class PushWatch<Options extends VcsContainmentOptions> {
   /** Another command can have run at the same time in the same repository. */
   private readonly seen = new Set<string>();
+  /** Looks for what still runs of the commands of a conversation, once its reply ends. */
+  private readonly later = new Map<string, (() => Promise<void>)[]>();
 
   constructor(private readonly watch: (push: DetectedCiPush, folder: string, options: Options) => Promise<unknown>) {}
 
-  async after({ text, folder, startedAt, isDone, isBackground, pushes }: RunCommand, options: Options): Promise<void> {
+  async after(
+    { text, folder, startedAt, isDone, isBackground, pushes, session, otherFolders = [] }: RunCommand,
+    options: Options,
+  ): Promise<void> {
     if (pushes) {
       const shown = text !== undefined && /\b(?:push|pr)\b/.test(text) ? readCommand(text, folder).pushes : [];
       await this.look([
@@ -52,15 +63,24 @@ export class PushWatch<Options extends VcsContainmentOptions> {
       return;
     }
     const shown = readCommand(text ?? '', folder);
-    // Meanwhile the person can have pushed something. So one in the background counts only when it is to push.
-    if (!shown.canPush || (isBackground && !shown.isToPush)) return;
-    const others = [...shown.folders].filter((other) => other !== folder);
-    await this.look(
-      [{ folder, since: startedAt, alsoSubmodules: true }, ...others.map((other) => ({ folder: other, since: startedAt }))],
-      isDone ? shown.pushes : [],
-      folder,
-      options,
-    );
+    // Meanwhile the person can have pushed something. So a server in the background that was stopped after hours doesn't count.
+    if (!shown.canPush || (isBackground && !isDone && !shown.isToPush)) return;
+    const ofSession = new Set([folder, ...otherFolders]);
+    const places: readonly Place[] = [
+      ...[...ofSession].map((place) => ({ folder: place, since: startedAt, alsoSubmodules: true })),
+      ...[...shown.folders].filter((place) => !ofSession.has(place)).map((place) => ({ folder: place, since: startedAt })),
+    ];
+    if (session !== undefined && text !== undefined && LEAVES_RUNNING.test(text)) {
+      this.later.set(session, [...this.later.get(session) ?? [], () => this.look(places, [], folder, options)]);
+    }
+    await this.look(places, isDone ? shown.pushes : [], folder, options);
+  }
+
+  /** The reply of a conversation has ended. */
+  async replyEnded(session: string): Promise<void> {
+    const looks = this.later.get(session) ?? [];
+    this.later.delete(session);
+    for (const look of looks) await look();
   }
 
   private async look(places: readonly Place[], said: readonly DetectedCiPush[], folder: string, options: Options): Promise<void> {

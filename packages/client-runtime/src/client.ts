@@ -880,7 +880,7 @@ export class GoodVibesClient {
             // Also when a load runs already, which may have begun before the switch
             if (ev.branchSwitched && this.openedSessions.has(ev.session.id)) this.loadAgain(ev.session.id);
           } else if (
-            (ev.type === 'turn.delta_ack' || ev.type === 'session.rewound')
+            (ev.type === 'turn.delta_ack' || ev.type === 'turn.delta' || ev.type === 'turn.thinking_delta' || ev.type === 'session.rewound')
             && nextState.needsResync
             && nextState.resyncSessionIds?.includes(ev.sessionId)
             && !this.loadsAgain.has(ev.sessionId)

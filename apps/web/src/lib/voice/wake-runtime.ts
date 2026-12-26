@@ -1,5 +1,5 @@
 import { errMsg } from '../rpc-helpers.ts';
-import { ONE_CHANNEL, microphoneProblem } from './microphone-problem.ts';
+import { ONE_CHANNEL, microphoneProblem, onAndroid } from './microphone-problem.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   WAKE_PHRASE_STORAGE_KEY,
@@ -131,12 +131,12 @@ function phraseEnd(heard: readonly HeardSign[], at: number, words: readonly Phra
 
 /**
  * Checks whether a spoken transcript contains a configured wake phrase on whole word boundaries, in any of its spellings.
- * Returns any trailing command spoken right after the wake phrase.
+ * Returns any trailing command spoken right after the wake phrase, and whether something was said before the phrase.
  */
 export function matchWakePhrase(
   transcript: string,
   phrases: readonly string[] = DEFAULT_WAKE_PHRASES,
-): { readonly matched: boolean; readonly phrase?: string; readonly remainder: string } {
+): { readonly matched: boolean; readonly phrase?: string; readonly remainder: string; readonly isAtStart?: boolean } {
   const spoken = transcript.normalize('NFC');
   const heard = heardSigns(spoken);
   for (const rawPhrase of phrases) {
@@ -149,7 +149,7 @@ export function matchWakePhrase(
       const end = phraseEnd(heard, at, words);
       if (end === undefined) continue;
       const rest = spoken.slice(heard[end - 1]!.end).replace(/^[\s\p{Pd}\p{Pe}\p{Pf},.:;!?…،、。，．：；！？]+/u, '').trim();
-      return { matched: true, phrase, remainder: /[\p{L}\p{N}]/u.test(rest) ? rest : '' };
+      return { matched: true, phrase, remainder: /[\p{L}\p{N}]/u.test(rest) ? rest : '', isAtStart: at === 0 };
     }
   }
   return { matched: false, remainder: '' };
@@ -175,6 +175,7 @@ export interface SpeechRecognitionLike {
   lang: string;
   onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
   onerror: ((ev: { error?: string }) => void) | null;
+  onspeechstart?: (() => void) | null;
   onend: (() => void) | null;
   start(): void;
   stop(): void;
@@ -185,9 +186,19 @@ export type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 export interface WebLocksLike {
   request(
     name: string,
-    opts: { ifAvailable: boolean },
+    opts: { readonly ifAvailable: boolean } | { readonly signal: AbortSignal },
     cb: (lock: unknown) => Promise<void>,
   ): Promise<void>;
+}
+
+/** What is said after the wake phrase, on its way to where it belongs. */
+export interface SpokenCommand {
+  /** The next of it, as soon as it is understood. */
+  readonly onText: (text: string) => void;
+  /** It is over. */
+  readonly onEnd: (isHeard: boolean) => void;
+  /** Somebody ends it before. */
+  readonly stop: AbortSignal;
 }
 
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
@@ -227,8 +238,12 @@ export interface WakeControllerOptions {
   /** The language to listen for, such as "de-DE". English when it is left out. */
   readonly language?: string | undefined;
   readonly onStateChange: (state: WakeRuntimeState, detail?: string) => void;
-  readonly onTranscript: (text: string) => void;
-  /** Records a command until nothing more is said, says when that is, and puts it where it belongs. Done when all of that is. */
+  /** A command begins that the recognition itself hears. Gives nothing when it is not wanted now. */
+  readonly onCommand: () => SpokenCommand | undefined;
+  /**
+   * Records a command until nothing more is said, says when that is, and puts it where it belongs. Done when all of that
+   * is. Only for a browser whose recognition ends with the wake phrase, so that it would miss how the command begins.
+   */
   readonly takeCommand?: ((stream: MediaStream, onRecorded: () => void) => Promise<void>) | undefined;
   /** Ends a command that is being recorded. */
   readonly stopCommand?: (() => void) | undefined;
@@ -236,17 +251,40 @@ export interface WakeControllerOptions {
   readonly locks?: WebLocksLike | null | undefined;
   readonly getUserMedia?: ((constraints: MediaStreamConstraints) => Promise<MediaStream>) | undefined;
   readonly isSecureContext?: boolean | undefined;
-  readonly maxConsecutiveRestarts?: number | undefined;
   readonly baseRestartDelayMs?: number | undefined;
 }
 
-const DEFAULT_MAX_CONSECUTIVE_RESTARTS = 8;
 const DEFAULT_BASE_RESTART_DELAY_MS = 400;
 const MAX_RESTART_DELAY_MS = 15_000;
 const WAKE_LOCK_NAME = 'goodvibes-wake-word-owner';
+/** A recognition that has gone on for so long works. */
+const WORKS_MS = 3_000;
+/** One that has ended so often without that has a problem to tell of. */
+const FAILURES_TO_TELL = 2;
+/** For whoever thinks before the first word of a command. */
+const FIRST_WORD_MS = 10_000;
+/** After so long without another word a command is over. The recognition tells of a word about half a second after it. */
+const NEXT_WORD_MS = 2_000;
 
 const notStarted = (err: unknown): string => `The speech recognition of this browser can't be started: ${err instanceof Error ? err.message : String(err)}`;
 
+const PROBLEMS: Readonly<Record<string, string>> = {
+  network: 'The speech recognition of this browser can\'t reach its service on the internet',
+  'audio-capture': 'The speech recognition of this browser gets no sound from the microphone',
+  aborted: 'This browser needs its speech recognition for something else',
+};
+const problemOf = (error: string | undefined): string => PROBLEMS[error ?? ''] ?? 'The speech recognition of this browser keeps stopping';
+
+/** One of these does not go away by itself. */
+function refusalOf(error: string | undefined, language: string): string | undefined {
+  if (error === 'not-allowed') return 'The browser doesn\'t let GoodVibes use the microphone';
+  if (error === 'service-not-allowed') return 'The browser doesn\'t let GoodVibes use its speech recognition';
+  if (error !== 'language-not-supported') return undefined;
+  const name = new Intl.DisplayNames(['en'], { type: 'language' }).of(language) ?? language;
+  return `The speech recognition of this browser doesn't know ${name}. You can pick another language in the settings, under Voice`;
+}
+
+const isHidden = (): boolean => typeof document !== 'undefined' && document.visibilityState === 'hidden';
 interface PendingWakeLockEntry {
   readonly promise: Promise<void>;
   releasing: boolean;
@@ -266,20 +304,39 @@ function getProviderLockMap(locks: WebLocksLike): Map<string, PendingWakeLockEnt
   return map;
 }
 
+/** A command the recognition hears itself. */
+interface HeardCommand extends SpokenCommand {
+  isHeard: boolean;
+  /** Heard after the last complete phrase. */
+  unfinished: string;
+  /** When it began, or its last phrase was complete. */
+  since: number;
+}
+
 /**
- * Coordinates single-tab wake-word detection using `navigator.locks` and the Web Speech API,
- * exponential restart backoff + tab-visibility gating, and a Web Audio chime before a spoken command is taken.
+ * Listens for the wake phrase with the speech recognition of the browser, in one tab at a time and only while that is
+ * looked at. A command after it is heard by the same recognition, which misses nothing that way.
  */
 export class WakeWordController {
   private running = false;
+  /** Whoever waits for something goes on only while this is still the same. */
   private runGen = 0;
+  private isPaused = false;
   private capturing = false;
+  private command: HeardCommand | null = null;
+  private commandTimer: ReturnType<typeof setTimeout> | undefined;
   private recognition: SpeechRecognitionLike | null = null;
   private lockRelease: (() => void) | null = null;
+  private lockWait: AbortController | null = null;
   private activeLockEntry: PendingWakeLockEntry | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private worksTimer: ReturnType<typeof setTimeout> | undefined;
   private visibilityListener: (() => void) | null = null;
-  private consecutiveRestarts = 0;
+  private failures = 0;
+  /** How long the longest of them went on before it failed: the next one works only when it goes on for longer. */
+  private slowestFailureMs = 0;
+  /** Why it doesn't work at the moment, once it is worth telling. */
+  private problem: string | undefined;
 
   constructor(private readonly options: WakeControllerOptions) {}
 
@@ -303,9 +360,24 @@ export class WakeWordController {
     }
 
     this.running = true;
-    const gen = ++this.runGen;
-    this.consecutiveRestarts = 0;
+    this.failures = 0;
+    this.problem = undefined;
+    if (typeof document !== 'undefined') {
+      this.visibilityListener = () => {
+        if (isHidden()) this.pause();
+        else if (this.isPaused) void this.listen(Ctor);
+      };
+      document.addEventListener('visibilitychange', this.visibilityListener);
+    }
+    await this.listen(Ctor);
+  }
 
+  /** Waits for its turn when another tab listens. */
+  private async listen(Ctor: SpeechRecognitionCtor): Promise<void> {
+    this.isPaused = isHidden();
+    if (this.isPaused) return;
+    const gen = ++this.runGen;
+    const isCurrent = (): boolean => this.running && this.runGen === gen;
     const rawNavigatorLocks: unknown = typeof navigator !== 'undefined' ? Reflect.get(navigator, 'locks') : undefined;
     const locks: WebLocksLike | null | undefined =
       this.options.locks !== undefined
@@ -322,30 +394,31 @@ export class WakeWordController {
         const existing = lockMap.get(WAKE_LOCK_NAME);
         if (!existing || !existing.releasing) break;
         await existing.promise.catch(() => {});
-        if (!this.running || this.runGen !== gen) return;
+        if (!isCurrent()) return;
       }
       let entry!: PendingWakeLockEntry;
-      const lockPromise = locks
-        .request(WAKE_LOCK_NAME, { ifAvailable: true }, async (lock) => {
-          if (!this.running || this.runGen !== gen) return;
-          if (!lock) {
-            if (this.runGen === gen) {
-              this.running = false;
-              this.options.onStateChange('blocked-other-tab', 'GoodVibes already listens for the wake word in another tab');
-            }
-            return;
-          }
-          this.beginRecognition(Ctor, gen);
-          await new Promise<void>((resolve) => {
-            if (!this.running || this.runGen !== gen) {
-              resolve();
-              return;
-            }
-            this.lockRelease = resolve;
-          });
-        })
+      const wait = new AbortController();
+      this.lockWait = wait;
+      const hold = async (): Promise<void> => {
+        if (!isCurrent()) return;
+        this.beginRecognition(Ctor, gen);
+        await new Promise<void>((resolve) => {
+          if (isCurrent()) this.lockRelease = resolve;
+          else resolve();
+        });
+      };
+      const takeTurn = async (): Promise<void> => {
+        let isFree = true;
+        await locks.request(WAKE_LOCK_NAME, { ifAvailable: true }, async (lock) => {
+          isFree = lock !== null;
+          if (isFree) await hold();
+          else if (isCurrent()) this.options.onStateChange('blocked-other-tab', 'GoodVibes already listens for the wake word in another tab');
+        });
+        if (!isFree && isCurrent()) await locks.request(WAKE_LOCK_NAME, { signal: wait.signal }, hold);
+      };
+      const lockPromise = takeTurn()
         .catch((err: unknown) => {
-          if (this.running && this.runGen === gen) this.failFatally(notStarted(err));
+          if (isCurrent()) this.failFatally(notStarted(err));
         })
         .finally(() => {
           if (lockMap.get(WAKE_LOCK_NAME) === entry) {
@@ -355,7 +428,7 @@ export class WakeWordController {
             this.activeLockEntry = null;
           }
         });
-      entry = { promise: lockPromise, releasing: !this.running || this.runGen !== gen };
+      entry = { promise: lockPromise, releasing: !isCurrent() };
       this.activeLockEntry = entry;
       // Only claim the shared slot if no non-releasing holder is currently registered
       if (!lockMap.has(WAKE_LOCK_NAME)) {
@@ -371,15 +444,102 @@ export class WakeWordController {
     this.recognition.onresult = null;
     this.recognition.onerror = null;
     this.recognition.onend = null;
+    this.recognition.onspeechstart = null;
     try { this.recognition.stop(); } catch { /* ignore */ }
     this.recognition = null;
   }
 
-  private clearVisibilityListener(): void {
-    if (this.visibilityListener && typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', this.visibilityListener);
-      this.visibilityListener = null;
+  private stopTimers(): void {
+    if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.restartTimer = null;
+    clearTimeout(this.worksTimer);
+  }
+
+  private letAnotherTabListen(): void {
+    if (this.activeLockEntry) this.activeLockEntry.releasing = true;
+    this.lockWait?.abort();
+    this.lockWait = null;
+    const release = this.lockRelease;
+    this.lockRelease = null;
+    release?.();
+  }
+
+  /** Nobody looks at this page any more. What is being said to it still counts. */
+  private pause(): void {
+    if (this.isPaused || this.capturing || this.command) return;
+    this.isPaused = true;
+    this.runGen += 1;
+    this.stopTimers();
+    this.detachRecognition();
+    this.letAnotherTabListen();
+  }
+
+  private showState(): void {
+    if (this.command) this.options.onStateChange('capturing');
+    else if (this.problem) this.options.onStateChange('waiting', `${this.problem}. GoodVibes goes on trying`);
+    else this.options.onStateChange('armed');
+  }
+
+  private works(): void {
+    clearTimeout(this.worksTimer);
+    this.failures = 0;
+    this.slowestFailureMs = 0;
+    if (!this.problem) return;
+    this.problem = undefined;
+    this.showState();
+  }
+
+  /** Ends the command when nothing more is said. */
+  private waitForMore(command: HeardCommand): void {
+    clearTimeout(this.commandTimer);
+    const left = (command.isHeard ? NEXT_WORD_MS : FIRST_WORD_MS) - (Date.now() - command.since);
+    if (left > 0) this.commandTimer = setTimeout(() => this.endCommand(), left);
+    else this.endCommand();
+  }
+
+  private addToCommand(command: HeardCommand, text: string): void {
+    command.unfinished = '';
+    command.since = Date.now();
+    if (/[\p{L}\p{N}]/u.test(text)) {
+      command.isHeard = true;
+      command.onText(text);
     }
+    this.waitForMore(command);
+  }
+
+  private endCommand(): void {
+    const { command } = this;
+    if (!command) return;
+    this.command = null;
+    clearTimeout(this.commandTimer);
+    const rest = command.unfinished.trim();
+    if (rest) command.onText(rest);
+    command.onEnd(command.isHeard || rest !== '');
+    if (!this.running) return;
+    if (isHidden()) this.pause();
+    else this.showState();
+  }
+
+  /** A phrase is complete. */
+  private hear(text: string, Ctor: SpeechRecognitionCtor, gen: number): void {
+    const match = matchWakePhrase(text, this.options.phrases);
+    if (this.command) {
+      this.addToCommand(this.command, match.isAtStart ? match.remainder : text.trim());
+      return;
+    }
+    if (!match.matched) return;
+    if (!match.remainder && this.options.takeCommand) {
+      void this.captureVoiceCommand(Ctor, gen);
+      return;
+    }
+    const begun = this.options.onCommand();
+    if (!begun) return;
+    playWakeChime();
+    const command: HeardCommand = { ...begun, isHeard: false, unfinished: '', since: 0 };
+    this.command = command;
+    begun.stop.addEventListener('abort', () => { if (this.command === command) this.endCommand(); }, { once: true });
+    this.showState();
+    this.addToCommand(command, match.remainder);
   }
 
   private async openMicrophone(): Promise<MediaStream> {
@@ -396,59 +556,54 @@ export class WakeWordController {
   }
 
   private beginRecognition(Ctor: SpeechRecognitionCtor, gen: number): void {
-    if (!this.running || this.capturing || this.runGen !== gen) return;
+    const isCurrent = (): boolean => this.running && !this.capturing && this.runGen === gen;
+    if (!isCurrent()) return;
     this.detachRecognition();
-    this.clearVisibilityListener();
-
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      const onVisible = (): void => {
-        if (document.visibilityState === 'visible' && this.running && !this.capturing && this.runGen === gen) {
-          this.clearVisibilityListener();
-          this.beginRecognition(Ctor, gen);
-        }
-      };
-      this.visibilityListener = onVisible;
-      document.addEventListener('visibilitychange', onVisible);
-      return;
-    }
+    this.stopTimers();
+    const language = this.options.language ?? 'en-US';
 
     try {
       const rec = new Ctor();
-      rec.continuous = true;
-      rec.interimResults = true;
-      rec.lang = this.options.language ?? 'en-US';
+      const isAndroid = onAndroid();
+      // Chrome on Android took every word it was not sure of yet for a complete phrase in a recognition that goes on
+      rec.continuous = !isAndroid;
+      rec.interimResults = !isAndroid;
+      rec.lang = language;
       this.recognition = rec;
-      this.options.onStateChange('armed');
+      this.showState();
+      if (this.problem) this.worksTimer = setTimeout(() => this.works(), this.slowestFailureMs + WORKS_MS);
       const sessionStartedAt = Date.now();
-      let sessionError: string | null = null;
+      let sessionError: string | undefined;
+      let hasHeard = false;
 
       rec.onresult = (ev) => {
-        if (!this.running || this.capturing || this.runGen !== gen) return;
-        this.consecutiveRestarts = 0;
-        sessionError = null;
+        if (!isCurrent()) return;
+        this.works();
+        sessionError = undefined;
+        hasHeard = true;
+        let unfinished = '';
         for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
           const res = ev.results[i];
           const text = res?.[0]?.transcript ?? '';
-          const match = matchWakePhrase(text, this.options.phrases);
-          if (match.matched) {
-            if (match.remainder && res?.isFinal) {
-              playWakeChime();
-              if (this.running && this.runGen === gen) this.options.onTranscript(match.remainder);
-              return;
-            }
-            if (res?.isFinal && !match.remainder) {
-              void this.captureVoiceCommand(Ctor, gen);
-              return;
-            }
-          }
+          if (res?.isFinal) this.hear(text, Ctor, gen);
+          else unfinished += text;
+          if (!isCurrent()) return;
         }
+        if (!this.command) return;
+        this.command.unfinished = unfinished;
+        if (unfinished.trim()) clearTimeout(this.commandTimer);
+        else this.waitForMore(this.command);
       };
+
+      // Where only complete phrases come, this tells that somebody speaks
+      if (isAndroid) rec.onspeechstart = () => clearTimeout(this.commandTimer);
 
       rec.onerror = (ev) => {
         if (!this.running || this.runGen !== gen) return;
         sessionError = ev.error ?? 'unknown';
-        if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
-          this.failFatally('The browser doesn\'t let GoodVibes use the microphone');
+        const refusal = refusalOf(ev.error, language);
+        if (refusal) {
+          this.failFatally(refusal);
           return;
         }
         if (ev.error === 'audio-capture') {
@@ -463,39 +618,35 @@ export class WakeWordController {
       };
 
       rec.onend = () => {
-        if (!this.running || this.capturing || this.runGen !== gen) return;
-        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-          this.beginRecognition(Ctor, gen);
-          return;
-        }
+        if (!isCurrent()) return;
+        clearTimeout(this.worksTimer);
+        const { command } = this;
+        if (command?.unfinished.trim()) this.addToCommand(command, command.unfinished.trim());
+        else if (command) this.waitForMore(command);
+        // The end of a command can be the end of listening
+        if (!isCurrent()) return;
+        const lastedMs = Date.now() - sessionStartedAt;
         const baseDelay = this.options.baseRestartDelayMs ?? DEFAULT_BASE_RESTART_DELAY_MS;
-        const ranHealthyDuration = sessionError === null && Date.now() - sessionStartedAt >= 3_000;
-        const isQuietNoSpeechTimeout = sessionError === 'no-speech';
-
-        let delayMs: number;
-        if (isQuietNoSpeechTimeout || ranHealthyDuration) {
-          // Quiet-room `no-speech` cycles and long healthy sessions should re-arm indefinitely
-          // without counting toward fatal restart exhaustion.
-          this.consecutiveRestarts = 0;
-          delayMs = baseDelay;
-        } else {
-          const maxRestarts = this.options.maxConsecutiveRestarts ?? DEFAULT_MAX_CONSECUTIVE_RESTARTS;
-          this.consecutiveRestarts += 1;
-          if (this.consecutiveRestarts > maxRestarts) {
-            this.failFatally('The speech recognition of this browser keeps stopping, so GoodVibes no longer listens for the wake word');
+        let delayMs = baseDelay;
+        if (hasHeard || sessionError === 'no-speech' || (sessionError === undefined && lastedMs >= WORKS_MS)) {
+          // Browsers end a recognition after a phrase or a while without one
+          this.works();
+          if (hasHeard || lastedMs >= 1_000) {
+            this.beginRecognition(Ctor, gen);
             return;
           }
-          delayMs = Math.min(
-            MAX_RESTART_DELAY_MS,
-            baseDelay * 2 ** Math.min(this.consecutiveRestarts - 1, 5),
-          );
+        } else {
+          this.failures += 1;
+          this.slowestFailureMs = Math.max(this.slowestFailureMs, lastedMs);
+          if (this.failures >= FAILURES_TO_TELL) {
+            this.problem = problemOf(sessionError);
+            this.showState();
+          }
+          delayMs = Math.min(MAX_RESTART_DELAY_MS, baseDelay * 2 ** Math.min(this.failures - 1, 6));
         }
-        if (this.restartTimer) clearTimeout(this.restartTimer);
         this.restartTimer = setTimeout(() => {
           this.restartTimer = null;
-          if (this.running && !this.capturing && this.runGen === gen) {
-            this.beginRecognition(Ctor, gen);
-          }
+          this.beginRecognition(Ctor, gen);
         }, delayMs);
       };
 
@@ -509,10 +660,7 @@ export class WakeWordController {
     const { takeCommand } = this.options;
     if (!this.running || this.capturing || this.runGen !== gen || !takeCommand) return;
     this.capturing = true;
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
+    this.stopTimers();
     this.detachRecognition();
     playWakeChime();
     this.options.onStateChange('capturing');
@@ -520,7 +668,8 @@ export class WakeWordController {
     const resumeListening = (): void => {
       if (this.runGen !== gen) return;
       this.capturing = false;
-      if (this.running) this.beginRecognition(Ctor, gen);
+      if (isHidden()) this.pause();
+      else this.beginRecognition(Ctor, gen);
     };
 
     try {
@@ -547,21 +696,12 @@ export class WakeWordController {
     this.running = false;
     if (this.capturing) this.options.stopCommand?.();
     this.capturing = false;
-    this.consecutiveRestarts = 0;
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
-    this.clearVisibilityListener();
+    this.endCommand();
+    this.stopTimers();
+    if (this.visibilityListener) document.removeEventListener('visibilitychange', this.visibilityListener);
+    this.visibilityListener = null;
     this.detachRecognition();
-    if (this.activeLockEntry) {
-      this.activeLockEntry.releasing = true;
-    }
-    if (this.lockRelease) {
-      const release = this.lockRelease;
-      this.lockRelease = null;
-      release();
-    }
+    this.letAnotherTabListen();
     if (emitOff) {
       this.options.onStateChange('off');
     }

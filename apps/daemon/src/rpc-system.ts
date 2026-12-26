@@ -34,7 +34,7 @@ import { archiveLegacyV3ToSubdir, importFromV3 } from '@goodvibes/import-v3';
 import { validateRelayUrl } from './opt-in-ports.ts';
 import { findLocalCalibrationRecord, gateRegistry, platformDecisionRegistry } from '@goodvibes/policy';
 import { redactValue } from '@goodvibes/redaction';
-import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
+import { assertSafePublicHttpsUrlResolved, assertSafeServiceBaseUrlResolved, ONLY_TO_SAVE } from '@goodvibes/sandbox';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -1360,7 +1360,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error(`${p.key} must be a string or null`);
         }
         if (typeof p.value === 'string' && p.value.trim()) {
-          await assertSafeServiceBaseUrlResolved(p.value.trim(), p.key);
+          await assertSafeServiceBaseUrlResolved(p.value.trim(), p.key, ONLY_TO_SAVE);
         }
       }
       if (p.key === 'decision.model') {
@@ -1370,12 +1370,13 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
       }
       if (p.key === 'decision.fallbacks') {
         if (!Array.isArray(p.value)) throw new Error('decision.fallbacks must be an array');
-        for (const entry of p.value) {
+        const addresses = p.value.map((entry: unknown): string => {
           if (!entry || typeof entry !== 'object' || typeof (entry as Record<string, unknown>)['baseUrl'] !== 'string') {
             throw new Error('Each decision.fallbacks entry must include a string baseUrl');
           }
-          await assertSafeServiceBaseUrlResolved(((entry as Record<string, unknown>)['baseUrl'] as string).trim(), 'decision.fallbacks[].baseUrl');
-        }
+          return ((entry as Record<string, unknown>)['baseUrl'] as string).trim();
+        });
+        await Promise.all(addresses.map((address) => assertSafeServiceBaseUrlResolved(address, 'decision.fallbacks[].baseUrl', ONLY_TO_SAVE)));
       }
       if (p.key.startsWith('session.overrides.')) {
         throw new Error('session.overrides.* must be updated via session.setOverrides');
@@ -1394,7 +1395,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error('embeddings.apiKeyOrigin must be a string or null');
         }
         if (typeof p.value === 'string' && p.value.trim()) {
-          const safeOriginUrl = await assertSafeServiceBaseUrlResolved(p.value.trim(), 'embeddings.apiKeyOrigin');
+          const safeOriginUrl = await assertSafeServiceBaseUrlResolved(p.value.trim(), 'embeddings.apiKeyOrigin', ONLY_TO_SAVE);
           valueToStore = new URL(safeOriginUrl).origin;
         }
       }
@@ -1477,7 +1478,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
           throw new Error('update.releasesUrl must be a string or null');
         }
         if (typeof p.value === 'string' && p.value.trim()) {
-          await assertSafePublicHttpsUrlResolved(p.value.trim());
+          await assertSafePublicHttpsUrlResolved(p.value.trim(), ONLY_TO_SAVE.dnsLookupFn, ONLY_TO_SAVE);
         }
       }
       if (

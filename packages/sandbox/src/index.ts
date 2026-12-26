@@ -9,6 +9,7 @@ export {
   isCloudMetadataHost,
   isRestrictedHost,
   NoAnswerError,
+  ONLY_TO_SAVE,
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
   pinnedHttpsFetch,

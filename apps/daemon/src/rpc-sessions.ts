@@ -9,6 +9,7 @@ import {
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
+  failureInWords,
   foldedSearchTerms,
   firstChars,
   foldSearchText,
@@ -1039,7 +1040,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       return cleanRpcOutputForPrincipal(
-        { outputs: sink.getToolOutputs(p.sessionId, p.turnId, p.callIds) },
+        {
+          outputs: sink.getToolOutputs(p.sessionId, p.turnId, p.callIds).map(({ callId, text }) => ({
+            callId,
+            text: /^(?:Error: [^\n]{0,100}\n)?\[subagent \S{1,100} status=failed\]\n/.test(text) ? failureInWords(text) : text,
+          })),
+        },
         requestPrincipalStorage.getStore(),
         buildExportRedactionContext(),
       );

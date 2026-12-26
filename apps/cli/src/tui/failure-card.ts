@@ -1,5 +1,6 @@
 /** What stands under a reply that failed: why, and a row for each thing that can be done about it. */
-import { classifyTurnFailure, failureInWords } from '@goodvibes/client-runtime/turn-failure';
+import { classifyTurnFailure } from '@goodvibes/client-runtime/turn-failure';
+import { failureInWords } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import { stringToLine, type Line, type WayOn } from './cell-grid.ts';
 import { ansiWrap, getThemeTokens, hexToFgSgr, type TuiThemePalette } from './themes.ts';

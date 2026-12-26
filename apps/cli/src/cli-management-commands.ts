@@ -75,7 +75,7 @@ import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
-import { confirmDestructiveCliAction, deleteStoredKey, readHiddenSecretFromTty } from './subcommands.ts';
+import { confirmDestructiveCliAction, deleteStoredKey, ensureModuleRpc, readHiddenSecretFromTty } from './subcommands.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { truncateDisplay } from './tui/width.ts';
 
@@ -400,11 +400,11 @@ export async function handleDoctorCommand(input: {
     configuredProvidersFromEnv: configuredProviders,
     driversInstalled: {
       native: true,
-      'claude-code': Boolean(Bun.which('claude')),
-      codex: Boolean(Bun.which('codex')),
-      opencode: Boolean(Bun.which('opencode')),
-      muse: Boolean(Bun.which('muse')),
-      acp: Boolean(Bun.which('acp')) || acpPresets.some((p) => p.installed),
+      'claude-code': Boolean(resolveHarnessBinary('claude')),
+      codex: Boolean(resolveHarnessBinary('codex')),
+      opencode: Boolean(resolveHarnessBinary('opencode')),
+      muse: Boolean(resolveHarnessBinary('muse')),
+      acp: Boolean(resolveHarnessBinary('acp')) || acpPresets.some((p) => p.installed),
       antigravity: agyInstalled,
     },
     acpPresets: acpPresets.map((p) => ({
@@ -617,7 +617,9 @@ export async function handleDaemonManagementCommand(input: {
         return emitUsageError('Usage: goodvibes providers use <model>', parsed.output, out, errOut);
       }
       await client.call('settings.set', { key: 'model.default', value: parsed.subArgs[1] });
-      out(`New chats use ${sanitizeDisplayText(parsed.subArgs[1])} from now on.\n`);
+      out(parsed.output === 'json'
+        ? `${JSON.stringify({ ok: true, defaultModel: parsed.subArgs[1] })}\n`
+        : `New chats use ${sanitizeDisplayText(parsed.subArgs[1])} from now on.\n`);
       return 0;
     }
     if (sub === 'discover') {
@@ -874,7 +876,9 @@ export async function handleDaemonManagementCommand(input: {
       let val: unknown = parsed.subArgs[2];
       try { val = JSON.parse(parsed.subArgs[2]); } catch { /* plain string */ }
       await client.call('settings.set', { key: parsed.subArgs[1], value: val });
-      out(`${sanitizeDisplayText(parsed.subArgs[1])} is changed.\n`);
+      out(parsed.output === 'json'
+        ? `${JSON.stringify({ ok: true, key: parsed.subArgs[1] })}\n`
+        : `${sanitizeDisplayText(parsed.subArgs[1])} is changed.\n`);
       return 0;
     }
     if (parsed.subArgs[0] === 'get' && parsed.subArgs[1]) {
@@ -891,9 +895,10 @@ export async function handleDaemonManagementCommand(input: {
       if (!parsed.subArgs[1]) {
         return emitUsageError('Usage: goodvibes work show <contractId>', parsed.output, out, errOut);
       }
-      await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
       const contractId = parsed.subArgs[1];
-      const { nextAttempts, attempts, ...about } = await client.call<{ attempts: ReadonlyArray<{ id: string }>; nextAttempts?: string }>('contracts.detail', { contractId });
+      const { nextAttempts, attempts, ...about } = await ensureModuleRpc<{ attempts: ReadonlyArray<{ id: string }>; nextAttempts?: string }>(
+        client, 'mod-contracts', 'contracts.detail', { contractId }, { autoEnable: false },
+      );
       const { items: all } = await readListPage(undefined, async (cursor) => {
         if (!cursor) return { items: attempts, nextCursor: nextAttempts };
         const page = await client.call<{ attempts: typeof attempts; nextCursor?: string }>('contracts.attempts.list', { contractId, cursor });
@@ -906,19 +911,19 @@ export async function handleDaemonManagementCommand(input: {
       if (!parsed.subArgs[1] || !parsed.subArgs[2]) {
         return emitUsageError('Usage: goodvibes work create <title> <goal>', parsed.output, out, errOut);
       }
-      await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
       const proj = await projectToStartIn(client, cwd);
       const goal = parsed.subArgs.slice(2).join(' ');
-      const res = await client.call('contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal, criteria: parseContractCriteria(goal) });
+      const res = await ensureModuleRpc(client, 'mod-contracts', 'contracts.create', { projectId: proj.id, title: parsed.subArgs[1], goal, criteria: parseContractCriteria(goal) });
       out(`${JSON.stringify(res, null, 2)}\n`);
       return 0;
     }
     if (sub !== 'list') {
       return emitUsageError(`Unknown work subcommand "${sub}". Usage: goodvibes work [list|show <contractId>|create <title> <goal>]`, parsed.output, out, errOut);
     }
-    await client.call('modules.setEnabled', { moduleId: 'mod-contracts', enabled: true }).catch(() => {});
     const { items: contracts } = await readListPage(undefined, async (cursor) => {
-      const page = await client.call<{ contracts: ReadonlyArray<{ id: string }>; nextCursor?: string }>('contracts.list', cursor ? { cursor } : {});
+      const page = await ensureModuleRpc<{ contracts: ReadonlyArray<{ id: string }>; nextCursor?: string }>(
+        client, 'mod-contracts', 'contracts.list', cursor ? { cursor } : {}, { autoEnable: false },
+      );
       return { items: page.contracts, nextCursor: page.nextCursor };
     }, ({ id }) => id);
     out(`${JSON.stringify({ contracts }, null, 2)}\n`);
@@ -1076,7 +1081,9 @@ export async function handleDaemonManagementCommand(input: {
       const outJson = `${JSON.stringify(res.bundle, null, 2)}\n`;
       const dest = resolve(cwd, parsed.subArgs[1]);
       writeRestrictedExportFile(dest, outJson);
-      out(`The report is written to ${sanitizeDisplayText(dest)}, without passwords, keys and who you are.\n`);
+      out(parsed.output === 'json'
+        ? `${JSON.stringify({ ok: true, file: dest })}\n`
+        : `The report is written to ${sanitizeDisplayText(dest)}, without passwords, keys and who you are.\n`);
       return 0;
     }
     if (sub === 'inspect' || sub === 'import') {
@@ -1206,7 +1213,7 @@ export async function handleAcpCommand(input: {
           validateAcpMcpServers(mcpServers);
           const safeIds = mcpServers.map((s) => sanitizeDisplayText(s.id).slice(0, 64) || 'unnamed').join(', ');
           throw new Error(
-            `Per-session ACP MCP servers (${safeIds}) are not yet supported by the GoodVibes daemon; configure MCP servers via 'goodvibes mcp'.`,
+            `GoodVibes takes no MCP servers from an editor (${safeIds}). Take them out there, and add them to GoodVibes with: goodvibes mcp add`,
           );
         }
         const p = await projectToStartIn(client!, sessionCwd);
@@ -1330,7 +1337,7 @@ export async function handleAcpCommand(input: {
             if (!done && st.connection === 'disconnected') {
               done = true;
               cleanup();
-              rejectTurn(new Error('Daemon disconnected during ACP prompt'));
+              rejectTurn(new Error('The connection to GoodVibes was lost during this reply.'));
             }
           });
           const acpDeltaDedup = new StreamingDeltaDeduplicator();
@@ -1531,11 +1538,11 @@ export async function handleAcpCommand(input: {
         });
         inflightLines.add(p);
       },
-      onOversizedLine: () => {
+      onOversizedLine: (id) => {
         if (acpShuttingDown) return;
         out(`${JSON.stringify({
           jsonrpc: '2.0',
-          id: null,
+          id,
           error: { code: -32600, message: CALL_TOO_LARGE },
         })}\n`);
       },

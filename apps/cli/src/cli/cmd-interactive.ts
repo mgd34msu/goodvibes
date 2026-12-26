@@ -621,6 +621,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
       cliVersion: CLI_VERSION,
       initialSession: session,
       initialAgentPaneOpen: state.agentPaneOpen,
+      initialScreen: parsed.screen,
       initialThemeId: state.themeId,
       initialModeOverride: state.activeModeOverride,
       initialAutonomyLevel: state.activeAutonomyLevel,

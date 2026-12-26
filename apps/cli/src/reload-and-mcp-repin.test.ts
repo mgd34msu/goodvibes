@@ -174,7 +174,7 @@ describe('/reload slash command, mcp repin/oauth, and plugin status/reload', () 
 
     // Corrupt pin file fails closed
     writeFileSync(pinPath, '{not valid json', { mode: 0o600 });
-    expect(() => repinMcpServerOffline(dataDir, 'linear')).toThrow(/Corrupt MCP tool pin file/);
+    expect(() => repinMcpServerOffline(dataDir, 'linear')).toThrow(/is damaged, so nothing was changed/);
   });
 
   test('goodvibes mcp repin and mcp oauth invoke daemon RPCs when connected', async () => {

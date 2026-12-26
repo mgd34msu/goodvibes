@@ -2244,6 +2244,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           inputTokens: u.inputTokens,
           outputTokens: u.outputTokens,
           ...(u.cacheReadTokens !== undefined ? { cacheReadTokens: u.cacheReadTokens } : {}),
+          ...(u.cacheWriteTokens !== undefined ? { cacheWriteTokens: u.cacheWriteTokens } : {}),
           ...addCosts(u),
           model: u.model ?? recordedModel ?? driver.id,
         });

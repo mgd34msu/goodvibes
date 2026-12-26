@@ -15,6 +15,7 @@ import {
 } from '../lib/preview-tunnel-client.ts';
 import {
   getSharedPhoneNodeExecutor,
+  NOT_ALLOWED,
   parseDispatchEnvelope,
   resetSharedPhoneNodeExecutorForTests,
 } from '../lib/phone-node.ts';
@@ -821,7 +822,7 @@ describe('Cluster routes display, Relay auth tab, & WebAuthn step-up verificatio
     expect(execA.getGrants().clipboard).toBe('deny');
     const denied = await execA.executeWork({ workId: 'wk_revoke_1', capability: 'clipboard' });
     expect(denied.status).toBe('failed');
-    expect(denied.error).toContain('denied');
+    expect(denied.error).toBe(NOT_ALLOWED);
     unsub();
 
     const parsedSwMsg = parseDispatchEnvelope({

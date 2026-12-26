@@ -631,7 +631,7 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
       clickElement(revokeBtn);
       await flushMicrotasks();
     });
-    const confirmRevoke = win.document.querySelectorAll('button').find((b) => b.textContent.trim() === 'Revoke Trust')!;
+    const confirmRevoke = win.document.querySelectorAll('button').find((b) => b.textContent.trim() === 'Take It Back')!;
     await act(async () => {
       clickElement(confirmRevoke);
       await flushMicrotasks();
@@ -646,8 +646,8 @@ describe('Plugin Manager, MCP App Frame & Kanban CAS Contracts', () => {
     expect(rootEl.textContent).toContain('Missing goodvibes-bundle.json');
     expect(notices.some((n) => n.tone === 'error' && n.msg.includes('Missing goodvibes-bundle.json'))).toBe(true);
 
-    const catUrlIn = rootEl.querySelector('input[aria-label="Catalog index URL"]')!;
-    const fpIn = rootEl.querySelector('input[aria-label="Trusted publisher key fingerprints"]')!;
+    const catUrlIn = rootEl.querySelector('input[aria-label="Address of the catalog"]')!;
+    const fpIn = rootEl.querySelector('input[placeholder="Trusted key fingerprints"]')!;
     await act(async () => {
       changeInput(catUrlIn, 'https://catalog.example.test/v2.json');
       changeInput(fpIn, 'f'.repeat(64));

@@ -130,7 +130,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                 aria-label={`Reveal ${file.path} in folder`}
                 onClick={() => {
                   void revealInFileManager(file.path, workspaceRoot).then((ok) => {
-                    if (!ok) onNotify?.(`Could not reveal ${file.path} inside workspace`, 'error');
+                    if (!ok) onNotify?.(`The folder of ${file.path} could not be shown.`, 'error');
                   });
                 }}
               >
@@ -143,7 +143,7 @@ export const DiffFileCard = memo(function DiffFileCard(props: DiffFileCardProps)
                 aria-label={`Open ${file.path}`}
                 onClick={() => {
                   void openWorkspaceFile(file.path, workspaceRoot).then((ok) => {
-                    if (!ok) onNotify?.(`Could not open ${file.path} inside workspace`, 'error');
+                    if (!ok) onNotify?.(`${file.path} could not be opened.`, 'error');
                   });
                 }}
               >

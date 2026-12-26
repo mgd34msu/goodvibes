@@ -373,7 +373,7 @@ describe('#3: Retain partial output/tools/thinking on mid-turn failure & reconci
     );
     expect(errorOnlyHtml).not.toContain('gv-message assistant');
     expect(errorOnlyHtml).toContain('gv-turn-failure-row');
-    expect(errorOnlyHtml).toContain('Authentication required');
+    expect(errorOnlyHtml).toContain('Sign-in needed');
 
     // Case B: Mid-turn failure with partial streamed text + duplicate `\n\n> **Error:** ...` suffix
     const partialTextState: ClientRuntimeState = {
@@ -413,7 +413,7 @@ describe('#3: Retain partial output/tools/thinking on mid-turn failure & reconci
     expect(partialTextHtml).toContain('I inspected src/index.ts and found two bugs.');
     expect(partialTextHtml).not.toContain('<strong>Error:</strong> 429 rate limit exceeded');
     expect(partialTextHtml).toContain('gv-turn-failure-row');
-    expect(partialTextHtml).toContain('Rate limit or quota reached');
+    expect(partialTextHtml).toContain('Limit reached');
 
     // Case C: Mid-turn failure with executed tool cards AND reasoning block (even when text is error-only)
     const toolsAndThinkingMsg = mkMsg({
@@ -467,7 +467,7 @@ describe('#3: Retain partial output/tools/thinking on mid-turn failure & reconci
     expect(toolsHtml).toContain('Run bun test');
     expect(toolsHtml).toContain('Reasoning (44 chars)');
     expect(toolsHtml).toContain('gv-turn-failure-row');
-    expect(toolsHtml).toContain('Upstream connection failed');
+    expect(toolsHtml).toContain('The model could not be reached');
 
     // Direct helper check for thinking-only message without tools
     const thinkingOnly = prepareFailedAssistantDisplay({

@@ -23,12 +23,15 @@ export function validateRelayUrlSyntax(
   options?: { readonly allowInsecureWs?: boolean | undefined },
 ): URL {
   const trimmed = rawUrl.trim();
-  if (!trimmed) throw new Error('Relay URL cannot be empty');
+  if (!trimmed) throw new Error('Enter the address of the relay.');
+  if (!URL.canParse(trimmed)) throw new Error(RELAY_ADDRESS_BEGINS);
   const parsed = new URL(trimmed);
   if (parsed.username || parsed.password) {
-    throw new Error('Embedded credentials are not allowed in relay URL');
+    throw new Error('The address of the relay has a name or password in it. Leave them out.');
   }
   if (parsed.protocol === 'wss:') return parsed;
   if (parsed.protocol === 'ws:' && options?.allowInsecureWs) return parsed;
-  throw new Error(`Relay URL must use ${options?.allowInsecureWs ? 'wss:// or ws://' : 'wss://'} (got ${parsed.protocol})`);
+  throw new Error(RELAY_ADDRESS_BEGINS);
 }
+
+const RELAY_ADDRESS_BEGINS = 'The address of a relay begins with wss://.';

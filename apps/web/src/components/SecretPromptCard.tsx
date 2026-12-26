@@ -74,7 +74,7 @@ export function SecretPromptCard(props: SecretPromptCardProps) {
   const handleSubmit = async (): Promise<void> => {
     if (!client || submitting || !value) return;
     if (saveToVault && !vaultKey.trim()) {
-      setErrorText('Enter a vault key name when "Save to Vault" is enabled.');
+      setErrorText('Enter the name it is kept under.');
       return;
     }
     await answer('secretPrompt.submit', {
@@ -105,7 +105,7 @@ export function SecretPromptCard(props: SecretPromptCardProps) {
         aria-label={`Secret value for ${prompt.label}`}
         autoComplete="off"
         spellCheck={false}
-        placeholder="Enter secret value..."
+        placeholder="Type or paste it here"
         value={value}
         disabled={submitting}
         onText={(text) => change({ value: text })}
@@ -123,16 +123,16 @@ export function SecretPromptCard(props: SecretPromptCardProps) {
           disabled={submitting}
           onChange={(e) => change({ saveToVault: e.target.checked })}
         />
-        <span>Save to Vault (scope: <code>daemon-needed</code>)</span>
+        <span>Also keep it, encrypted, under Places, Keys and Passwords</span>
       </label>
       {saveToVault && (
         <input
           type="text"
           className="gv-input gv-mono"
           style={{ width: '100%' }}
-          aria-label="Vault key name"
+          aria-label="Name it is kept under"
           autoComplete="off"
-          placeholder="Vault key (e.g. mcp.my_server.token)"
+          placeholder="Name, such as mcp.my_server.token"
           value={vaultKey}
           disabled={submitting}
           onChange={(e) => change({ vaultKey: e.target.value })}

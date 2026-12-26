@@ -48,11 +48,11 @@ export function startPairingQrSession(opts: PairingQrSessionOptions): {
   const start = async (): Promise<void> => {
     opts.onError(null);
     if (!opts.isSecureContext) {
-      opts.onError('Camera QR scanning requires HTTPS or localhost (secure context). Paste the pairing code instead.');
+      opts.onError('Browsers allow the camera only on https:// pages. Type the pairing code instead.');
       return;
     }
     if (!opts.getUserMedia) {
-      opts.onError('Camera API is unavailable in this browser.');
+      opts.onError("This browser doesn't give GoodVibes the camera. Type the pairing code instead.");
       return;
     }
     try {
@@ -76,7 +76,7 @@ export function startPairingQrSession(opts: PairingQrSessionOptions): {
         cleanup();
         return;
       }
-      opts.onStatus('Point camera at the GoodVibes pairing QR code…');
+      opts.onStatus('Point the camera at the code GoodVibes shows.');
 
       const scanLoop = async (): Promise<void> => {
         const currentVideo = opts.getVideo();
@@ -108,7 +108,7 @@ export function startPairingQrSession(opts: PairingQrSessionOptions): {
       const wasActive = active;
       cleanup();
       if (wasActive) {
-        opts.onError(err instanceof Error ? err.message : 'Unable to access camera');
+        opts.onError(`The camera could not be used: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
   };
@@ -159,9 +159,9 @@ export function PairingQrScanner(props: {
 
   const modal = (
     <div ref={backdropRef} className="gv-modal-backdrop" onClick={onClose}>
-      <div ref={dialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label="Scan Pairing QR Code" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} tabIndex={-1} className="gv-modal" role="dialog" aria-modal="true" aria-label="Scan the Pairing Code" onClick={(e) => e.stopPropagation()}>
         <div className="gv-row-between">
-          <h3><Camera size={16} /> Scan Pairing QR</h3>
+          <h3><Camera size={16} /> Scan the Pairing Code</h3>
           <button type="button" className="gv-icon-btn" aria-label="Close scanner" onClick={onClose}>
             <X size={16} />
           </button>

@@ -94,6 +94,9 @@ import {
 } from './routes-and-cluster.ts';
 import type { AskForPasskey } from './useStepUpQueue.ts';
 
+const THIS_COMPUTER = 'This computer';
+const ANOTHER_COMPUTER = 'Another computer';
+
 function hasAnyStoredPhoneNodeIdentity(): boolean {
   if (typeof window === 'undefined' || !window.localStorage) return false;
   try {
@@ -488,7 +491,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       if (direct.ok) {
         ensurePool().registerEnvironment({
           environmentId: 'default',
-          label: isDefaultLocalDaemonTarget(direct) || isTauriDesktop() ? 'Local Daemon' : 'Primary Daemon',
+          label: isDefaultLocalDaemonTarget(direct) || isTauriDesktop() ? THIS_COMPUTER : window.location.host,
           routes: buildClientRoutes(direct.wsUrl),
           powerState: 'online',
         });
@@ -526,8 +529,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           : (initialValidated.ok ? `direct:${initialValidated.httpBaseUrl.toLowerCase()}` : 'remote:custom'));
       setManualExplicitTokenForEnv(initialEnvId, Boolean(cfg.token?.trim()));
       const initialLabel = isPrimaryDefaultOrigin
-        ? (isDefaultLocalTarget || isTauriDesktop() ? 'Local Daemon' : 'Primary Daemon')
-        : (savedEnvLabel || (initialValidated.ok ? initialValidated.httpBaseUrl : 'Remote Daemon'));
+        ? (isDefaultLocalTarget || isTauriDesktop() ? THIS_COMPUTER : window.location.host)
+        : (savedEnvLabel || (initialValidated.ok ? initialValidated.httpBaseUrl : ANOTHER_COMPUTER));
       connectClient(cfg.wsUrl, cfg.token, {
         environmentId: initialEnvId,
         label: initialLabel,
@@ -614,9 +617,9 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           }
           return false;
         },
-        onOutcome: (outcome, cmd) => {
+        onOutcome: (outcome) => {
           if (outcome.status === 'failed' && outcome.error) {
-            notify(`Phone node (${cmd.capability}): ${outcome.error}`, 'error');
+            notify(`What the agent asked of this device didn't work: ${outcome.error}`, 'error');
           }
         },
       });
@@ -867,7 +870,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           return;
         }
         if (currentRawClient) goOnWith({ wsUrl: info.wsUrl, token: nextToken ?? '' });
-        else connectClient(info.wsUrl, info.token, { label: 'Local Daemon', forceReset: true });
+        else connectClient(info.wsUrl, info.token, { label: THIS_COMPUTER, forceReset: true });
       } finally {
         polling = false;
       }
@@ -934,7 +937,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const isDefaultLocal = isDefaultLocalDaemonTarget(validated);
     if (isDefaultLocal) {
       targetEnvId = 'default';
-      targetLabel = 'Local Daemon';
+      targetLabel = THIS_COMPUTER;
     } else {
       const activeRecord = records.find((r) => r.environmentId === activeEnvIdRef.current);
       if (activeRecord && activeRecord.environmentId !== 'default' && (recordMatchesWs(activeRecord) || activeRecord.routes.length === 0)) {
@@ -1037,7 +1040,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const fullRelayId = `relay:${parsedRelayHost}:${relay.rendezvousId.trim()}`;
     const targetEnvId = opts?.environmentId?.trim() || fullRelayId;
     const targetRouteId = opts?.routeId?.trim() || fullRelayId;
-    const targetLabel = opts?.label?.trim() || relay.label || 'Relay Daemon';
+    const targetLabel = opts?.label?.trim() || relay.label || ANOTHER_COMPUTER;
 
     setSignedOut(false);
     initialPairPendingRef.current = false;
@@ -1072,7 +1075,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       });
     }
     connectClient('', cleanToken || undefined, { ...relayEnvironment(pairing), forceReset: true });
-    notify(`Connecting via E2EE relay (${targetLabel})`, 'info');
+    notify(`Connecting to ${targetLabel} over the relay…`, 'info');
   }, [
     connectClient,
     initialPairPendingRef,
@@ -1089,11 +1092,11 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const rawClient = pool.getClient(envId);
     const record = pool.listEnvironments().find((e) => e.environmentId === envId);
     if (!rawClient || !record) {
-      notify(`Environment "${envId}" is no longer registered in the connection pool`, 'error');
+      notify('This connection is not in the list any more. Connect to the computer again.', 'error');
       return;
     }
     if (record.powerState === 'sleeping' || record.powerState === 'offline') {
-      notify(`Host "${record.label ?? envId}" is currently ${record.powerState}`, 'error');
+      notify(`${record.label ?? 'That computer'} is ${record.powerState === 'sleeping' ? 'asleep' : 'not reachable'} at the moment.`, 'error');
       return;
     }
     const primaryRoute = record.activeRoute ?? record.routes[0] ?? null;
@@ -1172,7 +1175,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       void pool.connectEnvironment(envId).catch(() => {});
     }
     setPoolEnvironments(pool.listEnvironments());
-    notify(`Now on ${record.label ?? envId}`, 'info');
+    notify(`Now on ${record.label ?? 'the other computer'}`, 'info');
   }, [
     activeEnvIdRef,
     cancelAllGlobalStepUps,
@@ -1345,8 +1348,9 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     const client = pool.getClient(envId);
     if (!client) return;
     client.disconnect();
-    setPoolEnvironments(pool.listEnvironments());
-    notify(`Disconnected standby host "${envId}"`, 'info');
+    const environments = pool.listEnvironments();
+    setPoolEnvironments(environments);
+    notify(`${environments.find((e) => e.environmentId === envId)?.label ?? 'The other computer'} is disconnected.`, 'info');
   }, [activeEnvIdRef, notify]);
 
   const handleSignOut = useCallback(() => {
@@ -1411,7 +1415,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         }
         detachedPool = null;
         if (!poolRef.current && !clientRef.current) {
-          notify('Signed out and revoked browser session', 'info');
+          notify('You are signed out.', 'info');
         }
       },
     });

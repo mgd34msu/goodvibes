@@ -142,7 +142,7 @@ export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
   if (!parsed) {
     return {
       ok: false,
-      error: 'Invalid daemon URL (expected ws://, wss://, http://, or https:// without embedded credentials).',
+      error: 'This is not an address of GoodVibes. It begins with https:// or wss:// and has no name or password in it.',
     };
   }
   const isTls = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
@@ -160,7 +160,7 @@ export function validateDaemonWsUrl(raw: string): DaemonWsUrlValidation {
   if (!isTls && !isLoopback && !isSameOrigin) {
     return {
       ok: false,
-      error: `Refusing plaintext remote daemon URL (${parsed.host}); use wss:// or https:// for non-loopback hosts.`,
+      error: `The way to ${parsed.host} would not be encrypted. Use an address with https:// or wss://.`,
     };
   }
 
@@ -286,7 +286,7 @@ export async function resolveDaemonConnection(opts?: {
       blockedExternalWs = {
         wsUrl: validated.wsUrl,
         ...(queryToken ? { token: queryToken } : {}),
-        reason: `Blocked unconfirmed external daemon URL from query parameter (${validated.wsUrl}). Confirm in the connection bar if you trust this host.`,
+        reason: `This link leads to another computer, ${validated.wsUrl}. GoodVibes has not connected to it.`,
       };
     } else {
       blockedExternalWs = {

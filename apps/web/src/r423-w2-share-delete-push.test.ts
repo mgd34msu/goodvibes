@@ -94,7 +94,7 @@ describe('R423-W2 WebUI helpers: guest share links, safe session delete, and SW 
   test('formatSessionDeleteOutcome surfaces preserved managed worktree warnings clearly', () => {
     expect(formatSessionDeleteOutcome({ ok: true })).toEqual({
       preserved: false,
-      message: 'Deleted chat session',
+      message: 'The chat was deleted.',
     });
 
     const preserved = formatSessionDeleteOutcome({

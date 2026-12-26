@@ -62,7 +62,6 @@ interface UndoEntry {
 export interface PasteBlock {
   readonly token: string;
   readonly content: string;
-  readonly lineCount: number;
   /** A pasted image: its token stays in the text and the image is sent beside it. */
   readonly image?: AttachmentRecord | undefined;
   /** A long prompt from before. Its text is read when somebody asks for `content`. */
@@ -219,6 +218,9 @@ export function countLineBreaks(text: string): number {
   return breaks;
 }
 
+/** The text is read whenever somebody asks for it: 20 MB take 0.05 s. */
+const earlierPaste = (token: string, earlier: LongPrompt): PasteBlock => ({ token, earlier, get content() { return earlier.read(); } });
+
 /**
  * A paste or an earlier prompt as it is shown where it is written: a large one (4 lines or 400 characters) as a token for its text.
  * A long earlier prompt is read when it is sent.
@@ -226,28 +228,34 @@ export function countLineBreaks(text: string): number {
 export function foldPaste(raw: EarlierPrompt, id: number): { readonly shown: string; readonly block?: PasteBlock } {
   if (typeof raw !== 'string') {
     const token = tokenFor(raw.lines, id);
-    return { shown: token, block: { token, lineCount: raw.lines, earlier: raw, get content() { return cleanText(raw.read()); } } };
+    return { shown: token, block: earlierPaste(token, raw) };
   }
   const content = cleanText(raw);
   const lineCount = countLineBreaks(content) + 1;
   if (lineCount < 4 && content.length < 400) return { shown: content };
   const token = tokenFor(lineCount, id);
-  return { shown: token, block: { token, content, lineCount } };
+  return { shown: token, block: { token, content } };
 }
 
 const pasteIdOf = ({ token }: PasteBlock): number => Number(/\d+(?=\]$)/.exec(token)?.[0] ?? 0);
 
-/** A text from before with its images. When it is very long, it is shown as a paste is. */
-export function foldDraft(text: string, images: readonly PasteBlock[]): ComposerDraft {
-  if (text.length <= MAX_SHOWN_CHARS) return { text, cursor: text.length, pasteBlocks: images };
-  const pasteBlocks = [...images];
-  const shown = text.split(/(\[Image #\d+\])/).map((part) => {
-    if (images.some(({ token }) => token === part)) return part;
-    const { shown: folded, block } = foldPaste(part, Math.max(0, ...pasteBlocks.map(pasteIdOf)) + 1);
-    if (block) pasteBlocks.push(block);
-    return folded;
-  }).join('');
-  return { text: shown, cursor: shown.length, pasteBlocks };
+/** Whether two tokens stand for the same thing. It neither reads a file nor compares more than two texts of the same length. */
+export const isSamePaste = (one: PasteBlock, other: PasteBlock): boolean => one === other || (one.image || other.image
+  ? one.image === other.image
+  : one.earlier || other.earlier ? one.earlier === other.earlier : one.content === other.content);
+
+/** The tokens in a text, each once. */
+export const tokensIn = (text: string): readonly string[] => [...new Set(text.match(PASTE_TOKENS))];
+
+/** The text with other tokens in place of those that `tokenOf` knows. */
+export const withTokens = (text: string, tokenOf: (token: string) => string | undefined): string =>
+  text.replace(PASTE_TOKENS, (token) => tokenOf(token) ?? token);
+
+/** A message that was not written in the input. When it is very long, it is shown as a paste is. */
+export function foldDraft(text: string): ComposerDraft {
+  if (text.length <= MAX_SHOWN_CHARS) return { text, cursor: text.length, pasteBlocks: [] };
+  const token = tokenFor(countLineBreaks(text) + 1, 1);
+  return { text: token, cursor: token.length, pasteBlocks: [{ token, content: text }] };
 }
 
 /** Several messages as one, each in a paragraph of its own. Of two pastes with the same number, the later one gets another. */
@@ -262,9 +270,11 @@ export function joinDrafts(drafts: readonly ComposerDraft[]): ComposerDraft {
       const isTaken = pasteBlocks.some((other) => pasteIdOf(other) === pasteIdOf(block));
       const token = isTaken ? block.token.replace(/\d+(?=\]$)/, String(Math.max(...pasteBlocks.map(pasteIdOf)) + 1)) : block.token;
       tokens.set(block.token, token);
-      pasteBlocks.push(isTaken ? { ...block, token, ...(block.image ? { content: token } : {}) } : block);
+      if (!isTaken) pasteBlocks.push(block);
+      else if (block.earlier) pasteBlocks.push(earlierPaste(token, block.earlier));
+      else pasteBlocks.push({ ...block, token, ...(block.image ? { content: token } : {}) });
     }
-    return draft.text.replace(PASTE_TOKENS, (token) => tokens.get(token) ?? token);
+    return withTokens(draft.text, (token) => tokens.get(token));
   });
   const text = [first.text, ...texts].join(BETWEEN_DRAFTS);
   return { text, cursor: text.length, pasteBlocks };
@@ -296,7 +306,7 @@ export function withoutMessage({ text, cursor, pasteBlocks }: ComposerDraft, mes
 
 /** The text with everything that was pasted, in place of the tokens. */
 export function unfoldPastes(text: string, blocks: ReadonlyMap<string, PasteBlock>): string {
-  return blocks.size === 0 ? text : text.replace(PASTE_TOKENS, (token) => blocks.get(token)?.content ?? token);
+  return blocks.size === 0 ? text : withTokens(text, (token) => blocks.get(token)?.content);
 }
 
 /**
@@ -527,7 +537,6 @@ export class ComposerBuffer {
     this.pasteBlocks.set(token, {
       token,
       content: token,
-      lineCount: 1,
       image: {
         id: `image-${id}`,
         name: `image-${id}.${mimeType.slice('image/'.length)}`,

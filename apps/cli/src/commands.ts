@@ -2507,7 +2507,7 @@ async function switchOrPair(
     return await switchHost(target);
   } catch (err) {
     if (!(err instanceof HostNotPairedError)) throw err;
-    if (!lines) throw new Error(`${err.message} Choose it under Hosts in the menu (Ctrl+K) to enter the code.`, { cause: err });
+    if (!lines || dataDir === undefined) throw new Error(`${err.message} Choose it under Hosts in the menu (Ctrl+K) to enter the code.`, { cause: err });
     lines.write(`${err.message} "goodvibes pair" there shows one. Ctrl+C cancels.\n`);
     let host: SavedHostProfile | undefined;
     await lines.untilStopped(async (stopped) => {

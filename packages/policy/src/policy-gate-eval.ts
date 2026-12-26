@@ -474,7 +474,7 @@ function runsLikeMax(modelUnavailableReason: string): PolicyDecision {
 }
 
 /** The tools of an `--ssh` session, and the one for registered SSH hosts. */
-const runsOnAnotherMachine = (toolName: string): boolean => toolName.startsWith('ssh.') || toolName === 'ssh_exec';
+export const runsOnAnotherMachine = (toolName: string): boolean => toolName.startsWith('ssh.') || toolName === 'ssh_exec';
 
 export async function evaluatePolicyRequest(ctx: PolicyGateEvalContext, rawReq: PolicyRequest): Promise<PolicyDecision> {
   const deletions = findRequestedDeletions(rawReq);

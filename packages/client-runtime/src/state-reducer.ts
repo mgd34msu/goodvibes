@@ -62,6 +62,8 @@ export interface SessionSignalSummary {
 export interface ClientRuntimeState {
   readonly connection: ConnectionState;
   readonly cursor: number;
+  /** Which service this is. Those before 4.5.0 don't say it. */
+  readonly serviceId?: string | undefined;
   readonly permissionMode: PermissionMode;
   readonly autonomyLevel: AutonomyLevel;
   readonly defaultDriver: DriverId;
@@ -424,6 +426,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     ...baseState,
     cursor: nextCursor,
     resyncEpoch: nextResyncEpoch,
+    serviceId: snap.serviceId,
     permissionMode: snap.permissionMode,
     autonomyLevel: snap.autonomyLevel ?? permissionModeToAutonomyLevel(snap.permissionMode),
     defaultDriver: snap.defaultDriver,

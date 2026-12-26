@@ -1187,7 +1187,8 @@ export class ChannelManager implements MessageTaker {
     // The user's account is still to be added here.
     if (accountCodeIn(message.content) !== undefined) return void await this.pass(message, channelId);
     if (this.isTaken(message) || !this.accepts(message)) return;
-    const isAnswered = await this.options?.sharing?.isKnown(message) === true;
+    const { sharing } = this.options ?? {};
+    const isAnswered = sharing?.isSharedWithEarlier(message.place) === true || await sharing?.isKnown(message) === true;
     this.db.transaction(() => {
       this.noteTaken(message);
       if (!isAnswered) this.heard.leaveOut(channelId, writtenAt);
@@ -3409,7 +3410,7 @@ export function createChannelsModule(
           messageId: z.string().max(128).optional(),
           deviceId: z.string().trim().min(1).max(128),
           area: z.string().max(128).optional(),
-          text: z.string().min(1).max(16_384),
+          text: z.string().min(1),
           inputMode: z.enum(['typed', 'spoken']),
         }),
         handler: async (p) => {

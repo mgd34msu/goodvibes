@@ -5,8 +5,6 @@ import {
   isLoopbackHostName,
   isTauriDesktop,
   parseSafeDaemonUrl,
-  type DesktopHostProfile,
-  type DesktopHostsStore,
 } from './desktop-bridge.ts';
 import { blobAsBase64 } from './safe-browser.ts';
 
@@ -15,6 +13,8 @@ export interface DesktopInfo {
   readonly platform: string;
   readonly stateDir: string;
   readonly isDesktop: boolean;
+  /** What this computer is called in its network. */
+  readonly computerName?: string | null | undefined;
 }
 
 export interface DesktopScreenshotResult {
@@ -104,34 +104,6 @@ export async function runLocalDaemon(command: 'start_local_daemon' | 'restart_lo
       wsUrl: typeof obj['wsUrl'] === 'string' && obj['wsUrl'].trim() ? obj['wsUrl'] : null,
       ...diag,
     };
-  } catch {
-    return null;
-  }
-}
-
-export async function saveDesktopHost(host: DesktopHostProfile): Promise<DesktopHostsStore | null> {
-  if (!isTauriDesktop()) return null;
-  try {
-    return await invokeTauri<DesktopHostsStore>('save_desktop_host', {
-      host: {
-        id: host.id,
-        label: host.label,
-        url: host.url,
-        relayUrl: host.relayUrl ?? host.relay_url ?? null,
-        routeTier: host.routeTier ?? host.route_tier ?? 'local',
-        isDefault: host.isDefault ?? host.is_default ?? false,
-      },
-    });
-  } catch {
-    return null;
-  }
-}
-
-export async function switchDesktopHost(hostId: string): Promise<DesktopHostProfile | null> {
-  const cleanId = hostId.trim();
-  if (!cleanId || !isTauriDesktop()) return null;
-  try {
-    return await invokeTauri<DesktopHostProfile>('switch_desktop_host', { hostId: cleanId });
   } catch {
     return null;
   }

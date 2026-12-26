@@ -1,18 +1,23 @@
 /** Writes down what is not sent yet while it is being written, so that it is there again when the app ended without a chance to keep it. */
 import { readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import type { KeptOfChat } from '@goodvibes/client-runtime';
 import { isProcessRunning, processName } from '@goodvibes/sandbox';
-import { readRegularPrivateFile, writePrivateJsonAtomic } from '../private-state-file.ts';
+import {
+  ensurePrivateStateDir, readRegularPrivateFile, writePrivateJsonAtomic, writePrivateTextAside, writePrivateTextAtomic,
+} from '../private-state-file.ts';
 import type { UnansweredMessage } from '../send-message.ts';
-import type { ComposerDraft, PasteBlock } from './composer.ts';
-import { readPasteBlock } from './draft-images.ts';
+import { isSamePaste, tokensIn, type ComposerDraft, type PasteBlock } from './composer.ts';
+import { readImageBlock } from './draft-images.ts';
 import type { EnteredLine } from './entered-lines.ts';
 import { readUnanswered } from './work-tree.ts';
 
 export interface UnsentText {
   readonly draft: ComposerDraft;
-  /** The messages in it that were sent, and nobody here knows whether they arrived. */
+  /** The messages in it that were sent, and nobody here knows whether they arrived. A paste stands in them as its token in the draft. */
   readonly unanswered: readonly UnansweredMessage[];
+  /** The service whose session it was written in, where that is known. */
+  readonly service: string | undefined;
 }
 
 /** A message that was entered and is not known to be in its conversation. */
@@ -25,6 +30,11 @@ export interface EnteredMessage {
   readonly unanswered?: UnansweredMessage | undefined;
 }
 
+/** A paste that is written beside the work, and where it is once it is complete. */
+interface Aside {
+  path?: string;
+}
+
 interface OwnSession {
   /** What the app starts with anyway, as `stateOf` gives it. */
   start: string;
@@ -34,14 +44,20 @@ interface OwnSession {
   written?: string | undefined;
   /** The pastes in that folder, by their tokens. */
   readonly pastes: Map<string, PasteBlock>;
+  /** By their texts. */
+  readonly aside: Map<string, Aside>;
 }
 
 const WRITE_EVERY_MS = 250;
+/** A longer paste is written beside the work. Of this one nobody notices anything. */
+const AT_ONCE_CHARS = 100_000;
 const TEXT_FILE = 'text.json';
 const LABEL = 'unsent message';
 
-const pasteFile = (token: string): string => `${encodeURIComponent(token)}.json`;
+const pasteFile = (token: string): string => `${encodeURIComponent(token)}.txt`;
+const imageFile = (token: string): string => `${encodeURIComponent(token)}.json`;
 const stateOf = (text: string, unanswered: readonly UnansweredMessage[]): string => JSON.stringify([text, unanswered]);
+const NOTHING = stateOf('', []);
 
 function readJson(path: string): Record<string, unknown> {
   try {
@@ -67,6 +83,11 @@ function changedAt(path: string): number {
   }
 }
 
+function readPaste(folder: string, token: string): PasteBlock | undefined {
+  const content = readRegularPrivateFile(join(folder, pasteFile(token)));
+  return content === null ? readImageBlock(readJson(join(folder, imageFile(token)))) : { token, content };
+}
+
 /** Each app has a folder of its own for each session, named after its process. */
 export class LiveDrafts {
   private readonly sessions = new Map<string, OwnSession>();
@@ -75,6 +96,7 @@ export class LiveDrafts {
     { sessionId: '', text: '', entered: [] };
   private timer: ReturnType<typeof setTimeout> | undefined;
   private app: string | undefined;
+  private isEnding = false;
 
   /** `unsentOf` says what there is of a session, without what must not be written down. */
   constructor(private readonly folder: string, private readonly unsentOf: (sessionId: string) => UnsentText) {}
@@ -95,8 +117,73 @@ export class LiveDrafts {
     }
   }
 
-  /** Writes down at once what changed. */
-  flush(): void {
+  /** Writes down what changed. From now on nothing is written beside the work, where the end of the app would cut it off. */
+  end(): void {
+    this.isEnding = true;
+    for (const [sessionId, { aside }] of this.sessions) if (aside.size > 0) this.changed.add(sessionId);
+    this.flush();
+  }
+
+  /** `kept` is the text that the app starts with in the session anyway. Undefined when it is only here. */
+  keep(sessionId: string, { draft, unanswered }: UnsentText, kept: string | undefined): void {
+    Object.assign(this.own(sessionId), { start: kept === undefined ? NOTHING : stateOf(draft.text, unanswered), kept: kept ?? '' });
+    this.changed.delete(sessionId);
+    this.update(sessionId);
+  }
+
+  /** What there is, from this app or another one. */
+  kept(): readonly KeptOfChat[] {
+    return filesIn(this.folder).map((name) => ({ sessionId: decodeURIComponent(name.slice(0, name.lastIndexOf('@'))), service: this.serviceOf(name) }));
+  }
+
+  /** The session is gone, and what was written in it as well. */
+  forget({ sessionId, service }: KeptOfChat): void {
+    const own = this.nameOf(sessionId);
+    for (const name of [...this.leftIn(sessionId), own]) {
+      if (this.serviceOf(name) !== service) continue;
+      rmSync(join(this.folder, name), { recursive: true, force: true });
+      if (name !== own) continue;
+      this.sessions.delete(sessionId);
+      this.changed.delete(sessionId);
+    }
+  }
+
+  private serviceOf(name: string): string | undefined {
+    const { service } = readJson(join(this.folder, name, TEXT_FILE));
+    return typeof service === 'string' ? service : undefined;
+  }
+
+  /**
+   * What an app that has ended left in a session. While something else was kept there after it, that comes first, and this
+   * the next time.
+   */
+  take(sessionId: string, kept: string): UnsentText | undefined {
+    const left = this.leftIn(sessionId).flatMap((name) => {
+      const file = join(this.folder, name, TEXT_FILE);
+      const { text, before, unanswered } = readJson(file);
+      // The app ended while it wrote there for the first time.
+      if (typeof text !== 'string') rmSync(join(this.folder, name), { recursive: true, force: true });
+      if (typeof text !== 'string' || (kept && kept !== before)) return [];
+      return [{ name, text, unanswered: readUnanswered(unanswered), service: this.serviceOf(name), at: changedAt(file) }];
+    }).sort((a, b) => b.at - a.at)[0];
+    if (!left) return undefined;
+    const folder = join(this.folder, this.nameOf(sessionId));
+    try {
+      renameSync(join(this.folder, left.name), folder);
+    } catch {
+      return undefined;
+    }
+    const tokens = tokensIn(left.text);
+    const pasteBlocks = tokens.flatMap((token) => readPaste(folder, token) ?? []);
+    // Pastes that were deleted again, and one that was cut off.
+    const known = new Set([TEXT_FILE, ...tokens.flatMap((token) => [pasteFile(token), imageFile(token)])]);
+    for (const file of filesIn(folder)) if (!known.has(file)) rmSync(join(folder, file), { force: true });
+    const pastes = new Map(pasteBlocks.map((block) => [block.token, block]));
+    this.sessions.set(sessionId, { start: stateOf(kept, []), kept, written: '', pastes, aside: new Map() });
+    return { draft: { text: left.text, cursor: left.text.length, pasteBlocks }, unanswered: left.unanswered, service: left.service };
+  }
+
+  private flush(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
     const changed = [...this.changed];
@@ -104,50 +191,8 @@ export class LiveDrafts {
     for (const sessionId of changed) this.update(sessionId);
   }
 
-  /** The app starts with this in the session anyway. `kept` is its text where the app looks for it. */
-  keep(sessionId: string, { draft, unanswered }: UnsentText, kept: string): void {
-    Object.assign(this.own(sessionId), { start: stateOf(draft.text, unanswered), kept });
-    this.changed.delete(sessionId);
-    this.update(sessionId);
-  }
-
-  /** The session is gone, and what was written in it as well. */
-  forget(sessionId: string): void {
-    this.sessions.delete(sessionId);
-    this.changed.delete(sessionId);
-    for (const name of [...this.leftIn(sessionId), this.nameOf(sessionId)]) {
-      rmSync(join(this.folder, name), { recursive: true, force: true });
-    }
-  }
-
-  /**
-   * What an app that ended without a word left in a session. While something else was kept there after it, that comes
-   * first, and this the next time.
-   */
-  take(sessionId: string, kept: string): UnsentText | undefined {
-    const left = this.leftIn(sessionId).flatMap((name) => {
-      const folder = join(this.folder, name);
-      const { text, before, unanswered } = readJson(join(folder, TEXT_FILE));
-      if (typeof text !== 'string' || (kept && kept !== before)) return [];
-      return [{ folder, text, unanswered: readUnanswered(unanswered), at: changedAt(join(folder, TEXT_FILE)) }];
-    }).sort((a, b) => b.at - a.at)[0];
-    if (!left) return undefined;
-    const pasteBlocks = filesIn(left.folder).flatMap((file) => {
-      const block = file === TEXT_FILE ? undefined : readPasteBlock(readJson(join(left.folder, file)));
-      return block && left.text.includes(block.token) ? [block] : [];
-    });
-    try {
-      renameSync(left.folder, join(this.folder, this.nameOf(sessionId)));
-    } catch {
-      return undefined;
-    }
-    const pastes = new Map(pasteBlocks.map((block) => [block.token, block]));
-    this.sessions.set(sessionId, { start: stateOf(kept, []), kept, written: '', pastes });
-    return { draft: { text: left.text, cursor: left.text.length, pasteBlocks }, unanswered: left.unanswered };
-  }
-
   private own(sessionId: string): OwnSession {
-    const own = this.sessions.get(sessionId) ?? { start: stateOf('', []), kept: '', pastes: new Map() };
+    const own = this.sessions.get(sessionId) ?? { start: NOTHING, kept: '', pastes: new Map(), aside: new Map() };
     this.sessions.set(sessionId, own);
     return own;
   }
@@ -158,7 +203,7 @@ export class LiveDrafts {
     } catch { /* it is still in the input */ }
   }
 
-  private write(sessionId: string, { draft: { text, pasteBlocks }, unanswered }: UnsentText): void {
+  private write(sessionId: string, { draft: { text, pasteBlocks }, unanswered, service }: UnsentText): void {
     const own = this.own(sessionId);
     const folder = join(this.folder, this.nameOf(sessionId));
     if (stateOf(text, unanswered) === own.start) {
@@ -166,19 +211,64 @@ export class LiveDrafts {
       rmSync(folder, { recursive: true, force: true });
       own.written = undefined;
       own.pastes.clear();
+      own.aside.clear();
       return;
     }
-    const written = JSON.stringify({ text, before: own.kept, unanswered });
+    const missing = pasteBlocks.filter((block) => {
+      const before = own.pastes.get(block.token);
+      return text.includes(block.token) && !(before && isSamePaste(before, block));
+    });
+    const texts = missing.flatMap((block) => block.image || block.earlier ? [] : [block.content]);
+    for (const [content, { path }] of own.aside) {
+      if (!path || texts.includes(content)) continue;
+      own.aside.delete(content);
+      rmSync(path, { force: true });
+    }
+    const written = JSON.stringify({ text, before: own.kept, unanswered, service });
     if (written === own.written) return;
     own.written ??= '';
-    for (const block of pasteBlocks) {
-      const before = own.pastes.get(block.token);
-      if (!text.includes(block.token) || before === block || (before?.content === block.content && before.image === block.image)) continue;
-      writePrivateJsonAtomic(join(folder, pasteFile(block.token)), JSON.stringify(block), LABEL);
+    const long = this.isEnding ? [] : texts.filter((content) => content.length > AT_ONCE_CHARS && !own.aside.get(content)?.path);
+    for (const content of long) if (!own.aside.has(content)) void this.writeAside(sessionId, own, content);
+    // Its token means nothing without it. This goes on when it is there.
+    if (long.length > 0) return;
+    ensurePrivateStateDir(folder, LABEL);
+    for (const block of missing) {
+      this.writePaste(folder, own, block);
       own.pastes.set(block.token, block);
     }
     writePrivateJsonAtomic(join(folder, TEXT_FILE), written, LABEL);
     own.written = written;
+  }
+
+  private writePaste(folder: string, { aside }: OwnSession, block: PasteBlock): void {
+    if (block.image) {
+      writePrivateJsonAtomic(join(folder, imageFile(block.token)), JSON.stringify(block), LABEL);
+      return;
+    }
+    const path = join(folder, pasteFile(block.token));
+    if (block.earlier?.keepAt(path)) return;
+    const { content } = block;
+    const ready = aside.get(content)?.path;
+    aside.delete(content);
+    if (ready) renameSync(ready, path);
+    else writePrivateTextAtomic(path, content, LABEL);
+  }
+
+  private async writeAside(sessionId: string, own: OwnSession, content: string): Promise<void> {
+    const aside: Aside = {};
+    own.aside.set(content, aside);
+    try {
+      const path = await writePrivateTextAside(join(this.folder, this.nameOf(sessionId), 'paste'), content, LABEL);
+      if (own.aside.get(content) !== aside) {
+        rmSync(path, { force: true });
+        return;
+      }
+      aside.path = path;
+      this.update(sessionId);
+    } catch {
+      // It is still in the input, and tried again with the next change.
+      if (own.aside.get(content) === aside) own.aside.delete(content);
+    }
   }
 
   /** The folders of this session whose app doesn't run any more. */

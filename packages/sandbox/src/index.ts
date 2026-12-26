@@ -100,6 +100,7 @@ export {
   resolvePathThroughSymlinks,
   startIn,
 } from './paths.ts';
+export { BROWSER_FOLDERS } from './browser-folders.ts';
 export { assertLeadsWhereAdded, useProjectPlaces, whyNotThere, type ProjectPlaces } from './project-places.ts';
 export {
   buildSanitizedEnv,
@@ -117,7 +118,6 @@ export {
   hasOsContainmentBackend,
   type ContainmentCapabilities,
   type ContainmentResourceLimits,
-  type DetectContainmentCapabilitiesOptions,
   type LandlockBackendInfo,
   type SandboxBackend,
 } from './backends.ts';
@@ -129,7 +129,6 @@ export {
 export {
   buildSystemdRunScopeArgv,
   detectLinuxCgroupAvailability,
-  detectLinuxCgroupStaticHint,
   formatSystemdCpuQuota,
   wrapWithLinuxCgroup,
   type DetectLinuxCgroupOptions,
@@ -159,13 +158,15 @@ export {
   type LoopbackPeerOwnerOptions,
   type LoopbackTcpSocketRecord,
 } from './loopback-peer.ts';
-export { isHeldByUser, markWhatIsStarted } from './connection-holder.ts';
+export { markWhatIsStarted } from './connection-holder.ts';
+export { shortenCrashFile } from './crash-file.ts';
+export { isUsersConnection } from './holder-thread.ts';
 export { buildSeatbeltProfile } from './seatbelt.ts';
 export { buildLandlockWrappedCommand } from './landlock.ts';
 export { carryOverNewFiles, newFolderBehindLink, StandInFolders } from './new-files.ts';
 export { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 export { folderOfGitFolder, isOwnWorktreeSetting, setTrustedFolderCheck } from './worktree-git.ts';
-export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse,type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
+export { canLeaveOutFiles, planGitFilters, runGitAlsoOutsideSparse, type GitFilterInput, type GitFilterPlan } from './git-filters.ts';
 export {
   CommitHookRun, findCommitHooks, hookLabel, HooksUnderWay, type CommitHook, type CommitHookEnd, type CommitHookProgram, type CommitHooks,
 } from './git-hooks.ts';
@@ -178,6 +179,7 @@ export { MAX_LIST_CURSOR_CHARS, MAX_LIST_PAGE_BYTES, nextPageQuery, pageQuery, q
 export { asItCounts, meaningOfFailedJob, type FailedJobMeans, type RunOfCheck, type RunOfJob } from './workflow-jobs.ts';
 export { Pace, rest, STEP_MS } from './pace.ts';
 export { unsentTo } from './connection-checks.ts';
+export { OUT_OF_MEMORY, startExpendable, watchMemory } from './memory-shortage.ts';
 export { proxyTo, requestHeld, type HeldRequestInit } from './held-request.ts';
 export { requestUntilSilent, SILENCE_MS } from './until-silent.ts';
 export {
@@ -201,6 +203,7 @@ export {
   letCommandsFinish,
   readPieces,
   readStreamBounded,
+  detectWhatConfines,
   runContained,
   runInteractiveTtyCommand,
   signalCommand,

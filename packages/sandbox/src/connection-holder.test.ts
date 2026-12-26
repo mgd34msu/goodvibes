@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isHeldByUser, markWhatIsStarted, type HolderOptions, type ProcessFacts } from './connection-holder.ts';
+import { areHeldByUser, currentMarking, markWhatIsStarted, type ProcessFacts } from './connection-holder.ts';
+import { isUsersConnection } from './holder-thread.ts';
+import type { AskedConnection } from './holder-worker-entry.ts';
 import { ownLoopbackPeerSockets } from './loopback-peer.ts';
 
 const dataDir = mkdtempSync(join(tmpdir(), 'gv-holder-'));
@@ -24,27 +26,31 @@ const HOLDS = ['/bin/bash', '-c', `exec 3<>/dev/tcp/127.0.0.1/${port}; read -r _
 /** A new session, no parent, no environment. */
 const LEAVES = 'use POSIX; fork and exit; POSIX::setsid(); fork and exit; %ENV = (); exec @ARGV';
 
-/** Whether the connection that `start` brings about counts as one of a program of the user. */
-async function isUsers(start: () => unknown, options: Partial<HolderOptions> = {}): Promise<boolean> {
+/** The connection that `start` brings about. */
+async function connectionOf(start: () => unknown): Promise<Omit<AskedConnection, 'terminals'>> {
   nextConnection = Promise.withResolvers<Socket>();
   start();
   const { remoteAddress, remotePort } = await nextConnection.promise;
-  return isHeldByUser(ownLoopbackPeerSockets(remoteAddress, remotePort, port), { terminals: [], ...options });
+  return { remoteAddress: remoteAddress!, remotePort: remotePort!, boundPort: port };
+}
+
+/** Whether the connection that `start` brings about counts as one of a program of the user. */
+async function isUsers(start: () => unknown): Promise<boolean> {
+  return isUsersConnection({ ...await connectionOf(start), terminals: [] });
 }
 
 const run = (...cmd: string[]) => Bun.spawn(cmd, { stdin: 'ignore', stdout: 'ignore', stderr: 'inherit', detached: true });
 
 test('only a program that the service did not start is one of the user', async () => {
   // Started before the service begins its work, like what the user has running.
-  nextConnection = Promise.withResolvers<Socket>();
-  run(...HOLDS);
-  const { remoteAddress, remotePort } = await nextConnection.promise;
-  const before = ownLoopbackPeerSockets(remoteAddress, remotePort, port);
+  const before = await connectionOf(() => run(...HOLDS));
   markWhatIsStarted(dataDir);
   const other = run('/usr/bin/tail', '-f', '/dev/null');
   try {
+    const sockets = ownLoopbackPeerSockets(before.remoteAddress, before.remotePort, port);
     // On macOS the look goes by the parents, so there the service is another process here.
-    expect(isHeldByUser(before, { terminals: [], ...(process.platform === 'darwin' ? { service: other.pid } : {}) })).toBe(true);
+    const service = process.platform === 'darwin' ? other.pid : process.pid;
+    expect(areHeldByUser([{ sockets, terminals: [] }, { sockets: [], terminals: [] }], { marking: currentMarking(), service })).toEqual([true, false]);
   } finally {
     other.kill('SIGKILL');
   }
@@ -52,15 +58,11 @@ test('only a program that the service did not start is one of the user', async (
   expect(await isUsers(() => run(...HOLDS))).toBe(false);
   expect(await isUsers(() => run('/usr/bin/perl', '-e', LEAVES, ...HOLDS))).toBe(false);
   expect(await isUsers(() => accepted.push(connect(port, '127.0.0.1')))).toBe(false);
-  expect(isHeldByUser([], { terminals: [] })).toBe(false);
 
   // What runs in a terminal the user has opened is theirs, also when its parent has ended.
-  const terminal = run('/bin/bash', '-c', '(sleep 0; exec "$@") & wait', 'bash', ...HOLDS);
-  nextConnection = Promise.withResolvers<Socket>();
-  const inTerminal = await nextConnection.promise;
-  const sockets = ownLoopbackPeerSockets(inTerminal.remoteAddress, inTerminal.remotePort, port);
-  expect(isHeldByUser(sockets, { terminals: [terminal.pid] })).toBe(true);
-  expect(isHeldByUser(sockets, { terminals: [] })).toBe(false);
+  let terminal = 0;
+  const inTerminal = await connectionOf(() => { terminal = run('/bin/bash', '-c', '(sleep 0; exec "$@") & wait', 'bash', ...HOLDS).pid; });
+  expect(await Promise.all([[terminal], []].map((terminals) => isUsersConnection({ ...inTerminal, terminals })))).toEqual([true, false]);
 });
 
 test('macOS: the numbers of the jobs tell what the service has started', () => {
@@ -81,11 +83,14 @@ test('macOS: the numbers of the jobs tell what the service has started', () => {
     [502, process('firefox', 500, 5n)],
     [503, process('curl', 1, 5n)],
   ]);
-  const isUsersOne = (ownerPid: number | undefined, service = 100): boolean => isHeldByUser(
-    [{ family: 'ipv4', localAddress: '127.0.0.1', localPort: 1, remoteAddress: '127.0.0.1', remotePort: 2, state: 'ESTABLISHED', ownerPid }],
-    { terminals: [103], service, darwinProcess: (pid) => processes.get(pid) ?? null },
+  const areUsers = (pids: readonly (number | undefined)[], service = 100): boolean[] => areHeldByUser(
+    pids.map((ownerPid) => ({
+      sockets: [{ family: 'ipv4', localAddress: '127.0.0.1', localPort: 1, remoteAddress: '127.0.0.1', remotePort: 2, state: 'ESTABLISHED', ownerPid }],
+      terminals: [103],
+    })),
+    { marking: null, service, darwinProcess: (pid) => processes.get(pid) ?? null },
   );
-  expect([200, 103, 104].map((pid) => isUsersOne(pid))).toEqual([true, true, true]);
-  expect([100, 101, 102, 300, 400, 999, undefined].map((pid) => isUsersOne(pid))).toEqual(Array<boolean>(7).fill(false));
-  expect([502, 503].map((pid) => isUsersOne(pid, 501))).toEqual([true, false]);
+  expect(areUsers([200, 103, 104])).toEqual([true, true, true]);
+  expect(areUsers([100, 101, 102, 300, 400, 999, undefined])).toEqual(Array<boolean>(7).fill(false));
+  expect(areUsers([502, 503], 501)).toEqual([true, false]);
 });

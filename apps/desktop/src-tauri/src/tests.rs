@@ -1040,7 +1040,8 @@ fn verifies_desktop_bridge_and_tauri_csp_conformance() {
     assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-restart-local-daemon")));
     assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-list-desktop-hosts")));
     assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-save-desktop-host")));
-    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-switch-desktop-host")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-remove-desktop-host")));
+    assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-show-desktop-host")));
     assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-open-preview-window")));
     assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-close-preview-window")));
     assert!(cap_perms.iter().any(|p| p.as_str() == Some("allow-capture-desktop-screenshot")));
@@ -1184,7 +1185,18 @@ fn persists_desktop_hosts_store_with_0600_permissions_and_validates_profiles() {
     assert_eq!(prod.route_tier, "tailscale");
     assert_eq!(prod.url, "https://gpu.tail.ts.net:4878");
     assert_eq!(prod.relay_url.as_deref(), Some("https://relay.goodvibes.example"));
-    assert_eq!(format_desktop_window_title(prod), "GoodVibes — Prod GPU [tailscale]");
+    let mut shown = ShownHost {
+        host_id: Some(prod.id.clone()),
+        label: prod.label.clone(),
+        route_tier: prod.route_tier.clone(),
+        is_connected: true,
+    };
+    assert_eq!(format_desktop_window_title(&shown), "GoodVibes — Prod GPU [tailscale]");
+    shown.is_connected = false;
+    assert_eq!(
+        format_desktop_window_title(&shown),
+        "GoodVibes — Prod GPU [tailscale] (not connected)"
+    );
 
     let file_path = dir.join("desktop-hosts.json");
     assert!(file_path.is_file());
@@ -1198,18 +1210,28 @@ fn persists_desktop_hosts_store_with_0600_permissions_and_validates_profiles() {
         assert_eq!(mode, 0o600, "desktop-hosts.json must be mode 0600 on Unix");
     }
 
-    // 3. Reload & switch active host
-    let (switched_store, active) =
-        switch_desktop_host_in(&dir, "prod-gpu.1").expect("switch to prod host");
-    assert_eq!(switched_store.active_host_id, "prod-gpu.1");
-    assert_eq!(active.id, "prod-gpu.1");
+    // 3. The default is read back. Without its host this computer is the default, and it can't be removed itself
     let reloaded = load_desktop_hosts_from(&dir);
     assert_eq!(reloaded.active_host_id, "prod-gpu.1");
     assert_eq!(reloaded.hosts.len(), 2);
+    let without = remove_desktop_host_in(&dir, "prod-gpu.1").expect("remove prod host");
+    assert_eq!(without.active_host_id, "local");
+    assert_eq!(without.hosts.len(), 1);
+    assert!(without.hosts[0].is_default);
+    assert!(remove_desktop_host_in(&dir, "local").is_err());
 
-    // 4. Reject unknown host on switch, invalid IDs, plaintext non-loopback URLs, userinfo URLs
-    assert!(switch_desktop_host_in(&dir, "does-not-exist").is_err());
-    assert!(switch_desktop_host_in(&dir, "../escape").is_err());
+    // 4. A file of GoodVibes 4.4.0, whose active host is the one chosen last, without this computer in it
+    fs::write(
+        &file_path,
+        r#"{"activeHostId":"b","hosts":[{"id":"a","label":"A","url":"https://a.example","routeTier":"lan","isDefault":true},{"id":"b","label":"B","url":"https://b.example","routeTier":"lan","isDefault":false}]}"#,
+    )
+    .expect("write old file");
+    let old = load_desktop_hosts_from(&dir);
+    assert_eq!(old.active_host_id, "a");
+    assert!(old.hosts.iter().any(|h| h.id == "local"));
+    assert_eq!(old.hosts.iter().filter(|h| h.is_default).count(), 1);
+
+    // 5. Reject invalid IDs, plaintext non-loopback URLs, userinfo URLs
     for bad_profile in [
         DesktopHostProfile {
             id: "../evil".to_string(),
@@ -1250,7 +1272,7 @@ fn persists_desktop_hosts_store_with_0600_permissions_and_validates_profiles() {
         );
     }
 
-    // 5. Corrupt desktop-hosts.json falls back cleanly to default local store
+    // 6. Corrupt desktop-hosts.json falls back cleanly to default local store
     fs::write(&file_path, "{not-valid-json").expect("corrupt json");
     let fallback = load_desktop_hosts_from(&dir);
     assert_eq!(fallback.active_host_id, "local");

@@ -37,6 +37,8 @@ export interface MeshLinkPort {
   isInGroup(): boolean;
   /** Whether the group has other machines. */
   knowsOthers(): boolean;
+  /** Whether machines of a group that this one is no longer in may still ask for it. */
+  isAwaited(): boolean;
   isRevoked(peerId: string): boolean;
   isListening(): boolean;
   listen(place: { readonly host: string; readonly port: number }): void;
@@ -77,7 +79,10 @@ export class MeshLinks {
   /** Opens again what was open before a restart. */
   start(): void {
     this.place = ListenSchema.safeParse(this.read('mesh.listen')).data;
-    for (const { peerId, ...peer } of PeersSchema.safeParse(this.read('mesh.peers')).data ?? []) this.peers.set(peerId, peer);
+    for (const { peerId, ...peer } of PeersSchema.safeParse(this.read('mesh.peers')).data ?? []) {
+      // Up to 4.4.0 every address was typed in.
+      this.peers.set(peerId, peer.typed === undefined && peer.said === undefined ? { ...peer, typed: peer.url } : peer);
+    }
     for (const peerId of z.array(z.string()).safeParse(this.read('mesh.closed')).data ?? []) this.closed.add(peerId);
     if (!this.place && this.peers.size === 0) return;
     this.lookingSince = Date.now();
@@ -94,8 +99,10 @@ export class MeshLinks {
   }
 
   private isNeeded(): boolean {
+    const isToListen = this.place !== undefined && !this.port.isListening();
+    if (!this.port.isInGroup()) return isToListen && this.port.isAwaited();
     // Without another machine there is nobody to look for.
-    return this.port.isInGroup() && (this.port.knowsOthers() || (this.place !== undefined && !this.port.isListening()));
+    return isToListen || this.port.knowsOthers();
   }
 
   stop(): void {

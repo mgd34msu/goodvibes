@@ -4,7 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
-import type { AttachmentRecord } from '@goodvibes/contracts';
+import { lastChars, shortTitle, type AttachmentRecord } from '@goodvibes/contracts';
 import { fetchPublicFile } from '@goodvibes/sandbox';
 import { storedFiles, writeLoose, type LooseFile } from './arriving-files.ts';
 import { keepWholeFile } from './seen-files.ts';
@@ -140,12 +140,12 @@ function nameAt(address: string): string | undefined {
 }
 
 /** A name as it can stand in a message and in a folder. */
-const plainName = (name: string): string => name.replace(/[\p{Cc}/\\[\]]+/gu, '_').slice(-200);
+const plainName = (name: string): string => lastChars(name.replace(/[\p{Cc}/\\[\]]+/gu, '_'), 200);
 
 const plainType = (type = ''): string | undefined => /^[\w.+-]{1,100}\/[\w.+-]{1,100}$/.exec(type.trim().toLowerCase())?.[0];
 
 /** An address as it can stand in a sentence. */
-const shortened = (address: string): string => (address.length > 200 ? `${address.slice(0, 199)}…` : address);
+const shortened = (address: string): string => shortTitle(address, 200);
 
 interface Content {
   readonly mimeType: string;

@@ -22,8 +22,8 @@ export interface Route {
   readonly limit?: number | undefined;
   readonly sizeOf?: ((text: string) => number) | undefined;
   /**
-   * The same message has the same `id` each time. Throws when no answer came. `end` says that GoodVibes ends, which
-   * only a service that takes a message line by line has to look at.
+   * The same message has the same `id` each time. Throws when no answer came. After `stop` none is waited for any more.
+   * `end` says that GoodVibes ends, which only a service that takes a message line by line has to look at.
    */
   send(message: string, id: string, stop: AbortSignal | undefined, end: AbortSignal): Promise<Sent>;
   /** Whether the service has a message that was sent at `since` or later; undefined when it doesn't tell. */
@@ -69,6 +69,8 @@ const FIRST_PAUSE_MS = 4_000;
 const LONGEST_PAUSE_MS = 5 * 60_000;
 /** A service that finds a message of this size too long does not say what it means. */
 const SMALLEST = 100;
+/** When GoodVibes ends, an answer is still waited for so long. One that works gives it by then, and a silent one doesn't hold up the end. */
+export const LAST_ANSWER_MS = 3_000;
 
 const idOf = (onceId: string, rest: string): string => `gv${createHash('sha256').update(`${onceId}\0${rest}`).digest('hex').slice(0, 22)}`;
 
@@ -99,7 +101,35 @@ function whyNot(text: string, rest: string, message: string, reason: string, isE
   return `${sentence} ${message.length < rest.trimEnd().length ? some(message.length) : 'The message'} may have arrived.`;
 }
 
+/** Ends `afterMs` after `givenUp` was aborted, also when `answer` waits for something that can't be stopped, such as the address of a name. */
+function atLast<T>(answer: Promise<T>, givenUp: AbortSignal, afterMs: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let last: ReturnType<typeof setTimeout> | undefined;
+    const onGivenUp = (): void => { last = setTimeout(() => reject(givenUp.reason), afterMs); };
+    if (givenUp.aborted) onGivenUp();
+    else givenUp.addEventListener('abort', onGivenUp, { once: true });
+    void answer.then(resolve, reject).finally(() => {
+      clearTimeout(last);
+      givenUp.removeEventListener('abort', onGivenUp);
+    });
+  });
+}
+
 export async function deliver(route: Route, text: string, end: AbortSignal, options: DeliveryOptions = {}): Promise<Delivery> {
+  const tooLate = new AbortController();
+  let last: ReturnType<typeof setTimeout> | undefined;
+  const onEnd = (): void => { last = setTimeout(() => tooLate.abort(), LAST_ANSWER_MS); };
+  end.addEventListener('abort', onEnd, { once: true });
+  try {
+    return await deliverUntil(options.stop ? AbortSignal.any([options.stop, tooLate.signal]) : tooLate.signal, route, text, end, options);
+  } finally {
+    clearTimeout(last);
+    end.removeEventListener('abort', onEnd);
+  }
+}
+
+/** No answer is waited for any more once `givenUp` is aborted. */
+async function deliverUntil(givenUp: AbortSignal, route: Route, text: string, end: AbortSignal, options: DeliveryOptions): Promise<Delivery> {
   const { onceId = randomUUID(), stop } = options;
   const sizeOf = route.sizeOf ?? (({ length }: string): number => length);
   let limit = route.limit ?? Number.POSITIVE_INFINITY;
@@ -126,31 +156,33 @@ export async function deliver(route: Route, text: string, end: AbortSignal, opti
       return failed({ isStopped: true });
     }
     if (end.aborted) {
-      reason = 'GoodVibes ended before it was sent.';
+      reason = triedAt === undefined ? 'GoodVibes ended before it was sent.' : `GoodVibes ended before ${route.service} had answered.`;
       return failed({ isCutShort: true });
     }
     const id = idOf(onceId, rest);
     if (triedAt !== undefined) {
-      const isThere = await route.isThere?.(message, id, triedAt).catch(() => undefined);
+      const asked = route.isThere?.(message, id, triedAt);
+      const isThere = asked && await atLast(asked, givenUp, 0).catch(() => undefined);
       if (isThere) {
         goOnWith(next);
         continue;
       }
-      if (isThere === undefined && !mayRepeat && Date.now() - triedAt >= (route.onceForMs ?? 0)) return failed();
-      mayRepeat = false;
       if (isThere === false) triedAt = undefined;
+      if (stop?.aborted || end.aborted) continue;
+      if (triedAt !== undefined && !mayRepeat && Date.now() - triedAt >= (route.onceForMs ?? 0)) return failed();
+      mayRepeat = false;
     }
     const begunAt = Date.now();
     options.onMessage?.(rest, triedAt ?? begunAt);
     let sent: Sent;
     try {
-      sent = await route.send(message, id, stop, end);
+      // A stopped IRC connection still finds out within `LAST_ANSWER_MS` which lines have arrived.
+      sent = await atLast(route.send(message, id, givenUp, end), givenUp, LAST_ANSWER_MS + 1_000);
     } catch (err) {
       const noAnswer = noAnswerOf(route.service, err);
-      if (stop?.aborted) {
-        reason = 'It was stopped.';
+      if (givenUp.aborted) {
         if (noAnswer?.isEndUnknown !== false) triedAt ??= begunAt;
-        return failed({ isStopped: true });
+        continue;
       }
       if (noAnswer) {
         sent = { noAnswer: noAnswer.text, isEndUnknown: noAnswer.isEndUnknown };
@@ -169,6 +201,7 @@ export async function deliver(route: Route, text: string, end: AbortSignal, opti
     // A service that can be asked is asked what a fault of its own has left.
     const isEndUnknown = sent.isEndUnknown || refusal?.isEndUnknown || (route.isThere !== undefined && refusal?.reason === 'fault');
     if (isEndUnknown) triedAt ??= begunAt;
+    if (!refusal && (stop?.aborted || end.aborted)) continue;
     const size = sizeOf(message);
     if (refusal?.reason === 'tooLong' && size > SMALLEST) {
       limit = Math.floor(size / 2);

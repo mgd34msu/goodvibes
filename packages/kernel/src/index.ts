@@ -57,8 +57,10 @@ export {
   withMessageIds,
   type KeptBesideMessages,
   type KeptContextEdit,
+  type KeptModelMessages,
   type KeptOfChat,
   type KeptOfTurns,
+  type KeptToolOutput,
   type ModelMessage,
   type ModelMessagesPart,
 } from './model-conversation.ts';

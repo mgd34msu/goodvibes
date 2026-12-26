@@ -637,7 +637,7 @@ describe('mod-schedules POSIX cron parser, timezones, run pruning & lifecycle sa
     });
     await new Promise((done) => setImmediate(done));
     const historyOf = ({ id }: { readonly id: string }) => store.listRuns(id).map(({ status, dueAt }) => [status, dueAt && new Date(dueAt).toISOString().slice(0, 16)]);
-    const late = (at: string): unknown[] => (isServiceStarting ? [['missed_catchup', at]] : []);
+    const late = (at: string): ReturnType<typeof historyOf> => (isServiceStarting ? [['missed_catchup', at]] : []);
     expect(ran.sort()).toEqual(isServiceStarting ? ['daily', 'interval', 'once'] : []);
     expect(historyOf(once)).toEqual([[isServiceStarting ? 'missed_catchup' : 'skipped', '2026-04-20T09:00']]);
     expect(historyOf(daily)).toEqual(late('2026-06-30T18:00'));

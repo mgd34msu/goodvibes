@@ -526,7 +526,7 @@ export class WorkflowEngine {
   /** The runs that are being worked on. */
   private readonly working = new Map<string, WorkingRun>();
   /** Settles when a run is over, or with nothing when the engine stops. */
-  private readonly ends = new Map<string, PromiseWithResolvers<WorkflowRunRecord | null>>();
+  private readonly ends = new Map<string, ReturnType<typeof Promise.withResolvers<WorkflowRunRecord | null>>>();
   private readonly maxRecursionDepth: number;
   private readonly resolveParentRunId?: ((sessionId: string) => string | undefined) | undefined;
   private readonly writeLarge: (write: () => void) => void;
@@ -1669,7 +1669,8 @@ export class WorkflowEngine {
    */
   private waitForPlace(runId: string, ancestorRunIds: readonly string[], signal: AbortSignal): Promise<void> | undefined {
     if (signal.aborted || [runId, ...ancestorRunIds].some((id) => this.placeOf.has(id))) return undefined;
-    const { promise, resolve: goOn } = Promise.withResolvers<void>();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const goOn = (): void => { resolve(); };
     const leaveLine = this.places.enter((leave) => {
       if (signal.aborted) leave();
       else this.placeOf.set(runId, leave);

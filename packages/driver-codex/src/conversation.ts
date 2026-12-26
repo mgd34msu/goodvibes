@@ -453,19 +453,13 @@ export class CodexConversation implements DriverSession {
       // A message that came into such a turn would end with it.
       if (this.ownTurnStopped) await doneOrAborted(this.ownTurnStopped, turn.over.signal);
       await doneOrAborted(this.hold.take(), turn.over.signal);
-      if (turn.stopping) {
-        this.settle(turn, turn.stopping.as);
-        return;
-      }
+      if (this.endedByStop(turn)) return;
       if (isCompaction) {
         await request('thread/compact/start', { threadId: this.threadId });
         return;
       }
       await doneOrAborted(Promise.race([this.offerRead, pause(MODEL_LIST_WAIT_MS)]), turn.over.signal);
-      if (turn.stopping) {
-        this.settle(turn, turn.stopping.as);
-        return;
-      }
+      if (this.endedByStop(turn)) return;
       const { params, extras, refused } = this.turnParams(prompt, callbacks.attachments, this.offer);
       let left = refused;
       try {
@@ -538,6 +532,12 @@ export class CodexConversation implements DriverSession {
       extras: { ...(serviceTier ? { serviceTier } : {}), ...(cyberAccessProgram ? { cyberAccessProgram } : {}) },
       refused: chosen.refused,
     };
+  }
+
+  /** Whether the turn was stopped before Codex had it, which ends it. */
+  private endedByStop(turn: CodexTurn): boolean {
+    if (turn.stopping) this.settle(turn, turn.stopping.as);
+    return turn.stopping !== undefined;
   }
 
   private settle(turn: CodexTurn, end: CodexTurnEnd): void {

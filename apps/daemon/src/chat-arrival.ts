@@ -95,7 +95,7 @@ const callKey = (turnId: string, callId: string): string => `${turnId}\0${callId
 
 /** One of the sessions of a chat that arrives. */
 class ArrivingSession {
-  readonly id = randomUUID();
+  readonly id: string = randomUUID();
   /** By the ids they had. */
   readonly messageIds = new Map<string, string>();
   /** What came of the tools whose message is still to come. */

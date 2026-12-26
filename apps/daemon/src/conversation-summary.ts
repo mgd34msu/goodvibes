@@ -92,8 +92,8 @@ function inOrder(messages: readonly MessageRecord[], stored: readonly MessageRec
   for (let i = ordered.length - 2; i >= 0; i -= 1) {
     const [message, next] = [ordered[i]!, ordered[i + 1]!];
     const [place, nextPlace] = [places.get(message.id), places.get(next.id)];
-    const isStoredBefore = nextPlace === undefined || (place !== undefined && place < nextPlace && !isNextMoved);
-    const latest = isStoredBefore ? next.createdAt : next.createdAt - 1;
+    const isStoredBefore: boolean = nextPlace === undefined || (place !== undefined && place < nextPlace && !isNextMoved);
+    const latest: number = isStoredBefore ? next.createdAt : next.createdAt - 1;
     isNextMoved = message.createdAt > latest;
     if (isNextMoved) ordered[i] = { ...message, createdAt: latest };
   }

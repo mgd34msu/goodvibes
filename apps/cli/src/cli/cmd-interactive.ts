@@ -171,9 +171,9 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
   const onRemovedByHost = (listener: (removal: RemovalByHost) => void): void => {
     hostController.onRemoved = listener;
     let wasRemoved = false;
-    const look = ({ isRemoved = false }: ClientRuntimeState): void => {
+    const look = ({ isRemoved }: ClientRuntimeState): void => {
       if (isRemoved && !wasRemoved) void hostController.noteRemoval();
-      wasRemoved = isRemoved;
+      wasRemoved = isRemoved === true;
     };
     stopNotingRemovals = activeClient.subscribeState(look);
     look(activeClient.getState());

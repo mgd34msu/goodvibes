@@ -7,7 +7,7 @@ import {
   assertPluginAllowedDomain,
   assertPluginAllowedPath,
 } from './path-domain-guard.ts';
-import { stopOfPluginCall, type PluginHostCall } from './host-calls.ts';
+import { Pace, stopOfPluginCall, stopsOfPlugin, Turns, weightOf, type PluginHostCall } from './host-calls.ts';
 import { getActivePluginWorkspaceRoot } from './workspace-context.ts';
 import { FORBIDDEN_DUMP_KEYS, NotPassedOnError } from '../quickjs-values.ts';
 import type { QuickJsVmSession } from './quickjs-bridge.ts';
@@ -19,20 +19,16 @@ import {
 import {
   ALLOWED_PLUGIN_FETCH_METHODS,
   FORBIDDEN_PLUGIN_FETCH_HEADERS,
+  MAX_PLUGIN_CALLS_AT_ONCE,
+  MAX_PLUGIN_EVENTS_IN_A_SECOND,
   MAX_PLUGIN_STORAGE_KEY_CHARS,
   MAX_PLUGIN_STORAGE_KEYS_PER_PLUGIN,
   MAX_PLUGIN_STORAGE_TOTAL_BYTES_PER_PLUGIN,
   MAX_PLUGIN_STORAGE_VALUE_BYTES,
-  MAX_SANDBOX_CONCURRENT_HOST_CALLS,
   MAX_SANDBOX_CONCURRENT_UI_PROMPTS,
   MAX_SANDBOX_EVENT_DEPTH,
   MAX_SANDBOX_EVENT_NAME_CHARS,
-  MAX_SANDBOX_EVENTS_PER_WINDOW,
-  MAX_SANDBOX_HOST_CALLS_PER_WINDOW,
-  MAX_SANDBOX_PENDING_EVENTS,
   MAX_SANDBOX_UI_PROMPTS_PER_WINDOW,
-  SANDBOX_EVENT_WINDOW_MS,
-  SANDBOX_HOST_CALL_WINDOW_MS,
   SANDBOX_UI_PROMPT_WINDOW_MS,
   isPluginEventEmissionAllowed,
   timeLimit,
@@ -51,12 +47,21 @@ export function attachPluginHostApis(
   localEventDepthStore: AsyncLocalStorage<number>,
 ): void {
   const { ctx } = vm;
-  let localEventWindowStartMs = 0;
-  let localEventWindowCount = 0;
   let uiPromptWindowStartMs = 0;
   let uiPromptWindowCount = 0;
-  let hostCallWindowStartMs = 0;
-  let hostCallWindowCount = 0;
+  const eventPace = new Pace(MAX_PLUGIN_EVENTS_IN_A_SECOND);
+  const refusalPace = new Pace(MAX_PLUGIN_EVENTS_IN_A_SECOND);
+  /**
+   * What ends a call that begins now. When its waiter has stopped it before, it is refused, but not at once each time: a
+   * script that catches the refusal and asks again and again would do nothing else, until the whole plugin is stopped for it.
+   */
+  const stopsOfCall = async (): Promise<readonly AbortSignal[]> => {
+    const stops = stopsOfPlugin(vm.ended.signal);
+    if (stops.some(({ aborted }) => aborted)) await refusalPace.wait([vm.ended.signal]);
+    return stops;
+  };
+  // A program can run for as long as it likes, and must not keep the plugin from its files meanwhile
+  const turns = { file: new Turns(MAX_PLUGIN_CALLS_AT_ONCE), request: new Turns(MAX_PLUGIN_CALLS_AT_ONCE), program: new Turns(MAX_PLUGIN_CALLS_AT_ONCE) };
 
   vm.attachFn(apiObj, 'emitEvent', (nameH, payloadH) => {
     if (vm.isDisposed() || vm.isCpuQuarantined() || vm.isHostOom()) {
@@ -84,24 +89,6 @@ export function attachPluginHostApis(
         new Error(emitCheck.reason ?? `Plugin "${options.pluginId}" is not permitted to emit event "${eventName.slice(0, 64)}".`),
       );
     }
-    // With a host, each plugin that listens counts what it still works on
-    if (!options.host?.onEventEmitted && vm.getActiveWaits('event') >= MAX_SANDBOX_PENDING_EVENTS) {
-      return vm.rejectPromiseWithError(
-        new Error(`Plugin "${options.pluginId}" exceeded max pending events (${MAX_SANDBOX_PENDING_EVENTS})`),
-      );
-    }
-    const now = Date.now();
-    if (now - localEventWindowStartMs >= SANDBOX_EVENT_WINDOW_MS) {
-      localEventWindowStartMs = now;
-      localEventWindowCount = 0;
-    }
-    if (localEventWindowCount >= MAX_SANDBOX_EVENTS_PER_WINDOW) {
-      return vm.rejectPromiseWithError(
-        new Error(
-          `Plugin "${options.pluginId}" exceeded event emission rate limit (${MAX_SANDBOX_EVENTS_PER_WINDOW} events per ${SANDBOX_EVENT_WINDOW_MS}ms)`,
-        ),
-      );
-    }
 
     // Take the depth SYNCHRONOUSLY BEFORE scheduling the microtask so
     // fire-and-forget microtask event loops cannot reset it back to 0.
@@ -122,17 +109,28 @@ export function attachPluginHostApis(
     let scheduled = false;
     let deferred: QuickJSDeferredPromise | undefined;
     let endWait: (() => void) | undefined;
+    let bytes = 0;
     try {
-      const payload = payloadH ? vm.dumpVm(payloadH) : undefined;
+      const payload = payloadH ? vm.takeSent(payloadH, `The event "${eventName}"`) : undefined;
+      bytes = weightOf(payload);
+      if (!vm.underWay.take(bytes)) {
+        bytes = 0;
+        throw tooLargeForPlugin(`The event "${eventName}"`);
+      }
       const checkedDeferred = vm.newCheckedPromise();
       if (!checkedDeferred) {
+        vm.underWay.giveBack(bytes);
         return ctx.undefined;
       }
       deferred = checkedDeferred;
-      const over = vm.beginWait('event');
+      const endEventWait = vm.beginWait('event');
+      const over = (): void => {
+        endEventWait();
+        vm.underWay.giveBack(bytes);
+        bytes = 0;
+      };
       endWait = over;
       vm.registerPendingDeferred(deferred, over);
-      localEventWindowCount += 1;
 
       const activeDeferred = deferred;
       const settleRejectArmed = (err: unknown): void => {
@@ -157,7 +155,8 @@ export function attachPluginHostApis(
         }
       };
 
-      void Promise.resolve()
+      void stopsOfCall()
+        .then((stops) => eventPace.wait(stops))
         .then(async () => {
           if (vm.isDisposed() || vm.isCpuQuarantined()) return;
           if (options.host?.onEventEmitted) {
@@ -196,8 +195,9 @@ export function attachPluginHostApis(
           try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
         endWait?.();
+        vm.underWay.giveBack(bytes);
       }
-      throw err;
+      return vm.rejectPromiseWithError(err);
     }
   });
 
@@ -335,14 +335,16 @@ export function attachPluginHostApis(
 
   const callOfPlugin = (): PluginHostCall => ({ signal: stopOfPluginCall(vm.ended.signal), underWay: vm.underWay });
 
-  /** The bytes of the texts that the call being prepared sends. */
+  /** The bytes that the call being prepared sends. */
   let bytesTaken = 0;
-  /** A text that leaves the sandbox. It counts as under way until the call is over. */
-  const takeText = (textH: QuickJSHandle, what: string): string => {
-    const text = vm.takeText(textH, what);
-    const bytes = Buffer.byteLength(text);
+  /** What leaves the sandbox counts as under way until the call is over, also while the call waits for its turn. */
+  const takeRoom = (bytes: number, what: string): void => {
     if (!vm.underWay.take(bytes)) throw tooLargeForPlugin(what);
     bytesTaken += bytes;
+  };
+  const takeText = (textH: QuickJSHandle, what: string): string => {
+    const text = vm.takeText(textH, what);
+    takeRoom(Buffer.byteLength(text), what);
     return text;
   };
 
@@ -350,30 +352,12 @@ export function attachPluginHostApis(
   const bridgeAsyncHost = (
     target: QuickJSHandle,
     name: string,
+    kind: keyof typeof turns,
     prepare: (...fnArgs: QuickJSHandle[]) => () => Promise<unknown>,
   ): void => {
     vm.attachFn(target, name, (...fnArgs) => {
       if (vm.isDisposed() || vm.isCpuQuarantined() || vm.isHostOom()) {
         return vm.returnSafeError(vm.getCpuQuarantineReason() ?? `Plugin "${options.pluginId}" is disposed`);
-      }
-      if (vm.getActiveWaits('host') >= MAX_SANDBOX_CONCURRENT_HOST_CALLS) {
-        return vm.rejectPromiseWithError(
-          new Error(
-            `Plugin "${options.pluginId}" exceeded concurrent host call limit (${MAX_SANDBOX_CONCURRENT_HOST_CALLS}).`,
-          ),
-        );
-      }
-      const now = Date.now();
-      if (now - hostCallWindowStartMs >= SANDBOX_HOST_CALL_WINDOW_MS) {
-        hostCallWindowStartMs = now;
-        hostCallWindowCount = 0;
-      }
-      if (hostCallWindowCount >= MAX_SANDBOX_HOST_CALLS_PER_WINDOW) {
-        return vm.rejectPromiseWithError(
-          new Error(
-            `Plugin "${options.pluginId}" exceeded host call rate limit (${MAX_SANDBOX_HOST_CALLS_PER_WINDOW} calls per ${SANDBOX_HOST_CALL_WINDOW_MS}ms).`,
-          ),
-        );
       }
       let run: () => Promise<unknown>;
       const bytesOfOther = bytesTaken;
@@ -393,7 +377,6 @@ export function attachPluginHostApis(
         vm.underWay.giveBack(bytes);
         return ctx.undefined;
       }
-      hostCallWindowCount += 1;
       const endHostIoWait = vm.beginWait('host');
       vm.registerPendingDeferred(deferred, endHostIoWait);
       const settleRejectArmed = (err: unknown): void => {
@@ -416,13 +399,12 @@ export function attachPluginHostApis(
           try { deferred.dispose(); } catch { /* disposed or OOM */ }
         }
       };
-      void Promise.resolve()
-        .then(() => {
-          if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(deferred)) {
-            return undefined;
-          }
-          return run();
-        })
+      void stopsOfCall().then((stops) => turns[kind].take(stops, async () => {
+        if (vm.isDisposed() || vm.isCpuQuarantined() || !vm.hasPendingDeferred(deferred)) {
+          return undefined;
+        }
+        return run();
+      }))
         .finally(() => vm.underWay.giveBack(bytes))
         .then((val) => {
           endHostIoWait();
@@ -465,8 +447,9 @@ export function attachPluginHostApis(
   const checkAllowedPath = (
     relPath: string,
     capability: 'filesystem.read' | 'filesystem.write' = 'filesystem.read',
-  ): string =>
-    assertPluginAllowedPath(
+  ): string => {
+    takeRoom(weightOf(relPath), 'The path');
+    return assertPluginAllowedPath(
       options.pluginId,
       relPath,
       options.allowedPaths,
@@ -474,6 +457,7 @@ export function attachPluginHostApis(
       capability,
       resolveAllowedWorkspaceRoot(),
     );
+  };
 
   const checkAllowedDomain = (rawUrl: string): void => {
     assertPluginAllowedDomain(options.pluginId, rawUrl, options.allowedDomains);
@@ -516,7 +500,7 @@ export function attachPluginHostApis(
 
   const storageObj = ctx.newObject();
   try {
-    bridgeAsyncHost(storageObj, 'get', (keyH) => {
+    bridgeAsyncHost(storageObj, 'get', 'file', (keyH) => {
       const key = validateStorageKey(keyH, 'get');
       const handler = options.host?.hostStorageGet;
       if (handler) {
@@ -528,7 +512,7 @@ export function attachPluginHostApis(
       };
     });
 
-    bridgeAsyncHost(storageObj, 'set', (keyH, valH) => {
+    bridgeAsyncHost(storageObj, 'set', 'file', (keyH, valH) => {
       const key = validateStorageKey(keyH, 'set');
       const dumped = valH ? vm.takeVm(valH) : undefined;
       if (dumped === undefined) {
@@ -548,6 +532,7 @@ export function attachPluginHostApis(
       if (valueBytes > MAX_PLUGIN_STORAGE_VALUE_BYTES) {
         throw new Error(`api.storage.set value for "${key}" exceeds ${MAX_PLUGIN_STORAGE_VALUE_BYTES} byte limit`);
       }
+      takeRoom(valueBytes, `The value for "${key}"`);
       const parsedValue = parseJsonExactly(serialized);
       const handler = options.host?.hostStorageSet;
       if (handler) {
@@ -573,7 +558,7 @@ export function attachPluginHostApis(
       };
     });
 
-    bridgeAsyncHost(storageObj, 'delete', (keyH) => {
+    bridgeAsyncHost(storageObj, 'delete', 'file', (keyH) => {
       const key = validateStorageKey(keyH, 'delete');
       const handler = options.host?.hostStorageDelete;
       if (handler) {
@@ -588,7 +573,7 @@ export function attachPluginHostApis(
       };
     });
 
-    bridgeAsyncHost(storageObj, 'list', (prefixH) => {
+    bridgeAsyncHost(storageObj, 'list', 'file', (prefixH) => {
       const rawPrefix = prefixH ? vm.dumpVm(prefixH) : undefined;
       if (rawPrefix !== undefined && rawPrefix !== null) {
         if (
@@ -619,7 +604,7 @@ export function attachPluginHostApis(
 
   const fsObj = ctx.newObject();
   try {
-    bridgeAsyncHost(fsObj, 'readText', (relPathH) => {
+    bridgeAsyncHost(fsObj, 'readText', 'file', (relPathH) => {
       assertHostCap('filesystem.read', 'untrusted');
       const rawPath = relPathH ? vm.dumpVm(relPathH) : undefined;
       if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
@@ -633,7 +618,7 @@ export function attachPluginHostApis(
       return async () => handler(options.pluginId, relPath, callOfPlugin());
     });
 
-    bridgeAsyncHost(fsObj, 'writeText', (relPathH, contentH) => {
+    bridgeAsyncHost(fsObj, 'writeText', 'file', (relPathH, contentH) => {
       assertHostCap('filesystem.write', 'trusted');
       const rawPath = relPathH ? vm.dumpVm(relPathH) : undefined;
       if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
@@ -653,7 +638,7 @@ export function attachPluginHostApis(
       };
     });
 
-    bridgeAsyncHost(fsObj, 'listDir', (relPathH) => {
+    bridgeAsyncHost(fsObj, 'listDir', 'file', (relPathH) => {
       assertHostCap('filesystem.read', 'untrusted');
       const rawPath = relPathH ? vm.dumpVm(relPathH) : undefined;
       if (rawPath !== undefined && rawPath !== null && (typeof rawPath !== 'string' || rawPath.includes('\0'))) {
@@ -669,7 +654,7 @@ export function attachPluginHostApis(
       return async () => [...(await handler(options.pluginId, relPath))];
     });
 
-    bridgeAsyncHost(fsObj, 'exists', (relPathH) => {
+    bridgeAsyncHost(fsObj, 'exists', 'file', (relPathH) => {
       assertHostCap('filesystem.read', 'untrusted');
       const rawPath = relPathH ? vm.dumpVm(relPathH) : undefined;
       if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
@@ -688,7 +673,7 @@ export function attachPluginHostApis(
     fsObj.dispose();
   }
 
-  bridgeAsyncHost(apiObj, 'fetch', (urlH, initH) => {
+  bridgeAsyncHost(apiObj, 'fetch', 'request', (urlH, initH) => {
     assertHostCap('network.outbound', 'trusted');
     const rawUrl = urlH ? vm.dumpVm(urlH) : undefined;
     if (typeof rawUrl !== 'string' || !rawUrl.trim() || /[\r\n\0]/.test(rawUrl)) {
@@ -699,6 +684,7 @@ export function attachPluginHostApis(
     const safeUrl = assertSafePublicHttpUrl(url).toString();
     checkAllowedDomain(url);
     checkAllowedDomain(safeUrl);
+    takeRoom(weightOf(safeUrl), 'The address');
     let fetchInit: PluginHostFetchInit | undefined;
     if (vm.isNonNullObject(initH)) {
       const inInit = <T>(name: string, take: (valueH: QuickJSHandle) => T): T => {
@@ -725,6 +711,7 @@ export function attachPluginHostApis(
             safeHeaders[trimmedKey] = v;
           }
         }
+        takeRoom(weightOf(safeHeaders), `What is asked of ${new URL(safeUrl).host}`);
       }
       let method: string | undefined;
       if (rawMethod !== undefined) {
@@ -764,7 +751,7 @@ export function attachPluginHostApis(
     return async () => handler(options.pluginId, safeUrl, fetchInit, callOfPlugin());
   });
 
-  bridgeAsyncHost(apiObj, 'exec', (commandH, argsH, optsH) => {
+  bridgeAsyncHost(apiObj, 'exec', 'program', (commandH, argsH, optsH) => {
     assertHostCap('shell.exec', 'trusted');
     const rawCommand = commandH ? vm.dumpVm(commandH) : undefined;
     if (typeof rawCommand !== 'string' || !rawCommand.trim() || rawCommand.includes('\0')) {
@@ -784,6 +771,7 @@ export function attachPluginHostApis(
         }
         execArgs.push(a);
       }
+      takeRoom(weightOf(execArgs), 'What the program is called with');
     }
     let execOpts: PluginHostExecOptions | undefined;
     if (vm.isNonNullObject(optsH)) {

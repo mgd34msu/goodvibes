@@ -99,7 +99,6 @@ export class PluginRuntimeHost {
   private readonly beingLoaded = new Map<string, AbortController>();
   private readonly fallbackPluginKv = new Map<string, Map<string, { readonly json: string; readonly bytes: number }>>();
   private readonly hostEventListeners = new Map<string, Set<PluginHostEventListener>>();
-  private readonly pluginEventWindows = new Map<string, { count: number; windowStartMs: number }>();
   private readonly eventDepthStore = new AsyncLocalStorage<number>();
   private hotReloadWatcher: DevPluginHotReloadWatcher | null = null;
   private disposed = false;
@@ -165,7 +164,6 @@ export class PluginRuntimeHost {
       unwanted: this.unwanted,
       beingLoaded: this.beingLoaded,
       hostEventListeners: this.hostEventListeners,
-      pluginEventWindows: this.pluginEventWindows,
       hookRuns: new Map(),
       eventDepthStore: this.eventDepthStore,
       isDisposed: () => this.disposed,
@@ -658,7 +656,6 @@ export class PluginRuntimeHost {
     }
     this.statuses.clear();
     this.hostEventListeners.clear();
-    this.pluginEventWindows.clear();
     this.bundleLoader.dispose();
   }
 }

@@ -600,7 +600,7 @@ export async function handlePluginSubcommand(input: {
       return 0;
     } catch (err) {
       return emitError(
-        `Failed to query plugin status: ${err instanceof Error ? err.message : String(err)}`,
+        whyNotDone('Failed to query plugin status', err),
         1,
         'plugin_status_failed',
       );
@@ -712,7 +712,7 @@ export async function handlePluginSubcommand(input: {
         return 0;
       } catch (err) {
         return emitError(
-          `Failed to list plugin panels: ${err instanceof Error ? err.message : String(err)}`,
+          whyNotDone('Failed to list plugin panels', err),
           1,
           'plugin_panel_list_failed',
         );
@@ -726,7 +726,7 @@ export async function handlePluginSubcommand(input: {
         return 0;
       } catch (err) {
         return emitError(
-          `Failed to render plugin panel "${panelId}": ${err instanceof Error ? err.message : String(err)}`,
+          whyNotDone(`Failed to render plugin panel "${panelId}"`, err),
           1,
           'plugin_panel_render_failed',
         );

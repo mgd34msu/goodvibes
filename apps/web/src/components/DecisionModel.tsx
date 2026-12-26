@@ -10,6 +10,7 @@ import {
   NEW_FALLBACK,
   saveDecisionModel,
   testDecisionModel,
+  whyNotDone,
   whyNotLoaded,
   type DecisionChange,
   type DecisionDraft,
@@ -235,7 +236,7 @@ export function DecisionModel({ settings, problem, typed, isSaving, type, save, 
         <strong>Decision model</strong>
         {problem === undefined
           ? <span className="gv-muted" style={{ fontSize: 12 }}>Loading…</span>
-          : <span role="alert" style={WARNING}>Its settings could not be loaded: {problem}</span>}
+          : <span role="alert" style={WARNING}>{whyNotDone('Its settings could not be loaded', problem)}</span>}
       </div>
     );
   }
@@ -329,7 +330,7 @@ export function DecisionModel({ settings, problem, typed, isSaving, type, save, 
         </button>
         <button type="submit" className="gv-btn gv-btn-accent" disabled={isSaving || !isTyped}>{isSaving ? 'Saving…' : 'Save'}</button>
       </div>
-      {problem && <span role="alert" style={WARNING}>These settings could not be loaded again: {problem}</span>}
+      {problem && <span role="alert" style={WARNING}>{whyNotDone('These settings could not be loaded again', problem)}</span>}
     </form>
   );
 }

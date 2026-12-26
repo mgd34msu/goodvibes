@@ -1,5 +1,5 @@
 /** Says how it stands with what is read here: that it is on its way, why it isn't there, or that it waits for a press. */
-import { NotReachedError, whyNotLoaded } from '@goodvibes/client-runtime';
+import { NotReachedError, whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import { useIsServiceAway } from '../lib/lazy-part.ts';
 import type { Reading } from '../lib/readings.ts';
 import { WARNING } from './FormField.tsx';
@@ -39,7 +39,7 @@ export function ReadingLine({ reading, what, onLoad }: {
   if (reading.problem !== undefined) {
     return (
       <div className="gv-row-wrap" role="alert" style={WARNING}>
-        <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{what} could not be loaded: {reading.problem}</span>
+        <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{whyNotDone(`${what} could not be loaded`, reading.problem)}</span>
         {onLoad && !reading.isRefused && <button type="button" className="gv-btn" onClick={() => onLoad()}>Try again</button>}
       </div>
     );

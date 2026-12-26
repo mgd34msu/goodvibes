@@ -1,4 +1,4 @@
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { whyNotDone, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { HostCall, HostNotPairedError, sameEndpointUrl } from '@goodvibes/client-runtime/hosts';
 import type { SessionRecord, ShellSnapshot } from '@goodvibes/contracts';
 import { emitUsageError, type ParsedCliArgs } from '../cli-args.ts';
@@ -232,7 +232,7 @@ export class DefaultHostCall {
         window.goOnThere(ready, said.trim());
       }
     } catch (err) {
-      window.say(`${name} can't be used: ${asError(err).message.trim().replace(/\.$/, '')}. This window is on this computer.`);
+      window.say(`${whyNotDone(`${name} can't be used`, asError(err)).trim().replace(/\.$/, '')}. This window is on this computer.`);
     }
   }
 }

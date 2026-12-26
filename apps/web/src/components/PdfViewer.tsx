@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut } from 'lucide-react';
+import { whyNotDone } from '@goodvibes/client-runtime';
 import {
   layoutOf,
   pageAt,
@@ -56,7 +57,7 @@ const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part
           style={{ left: part.part.x * scale, top: part.part.y * scale, width: part.part.width * scale, height: part.part.height * scale }}
         />
       )}
-      {problem !== undefined && <p className="gv-pdf-problem">This page can't be shown here: {problem}</p>}
+      {problem !== undefined && <p className="gv-pdf-problem">{whyNotDone("This page can't be shown here", problem)}</p>}
       {onShow && !picture && problem === undefined && (
         <p className="gv-pdf-problem">
           Over this connection, the pages are only shown with your passkey. <button type="button" className="gv-btn" onClick={onShow}>Show them</button>
@@ -196,7 +197,7 @@ export function PdfViewer({ name, file, ask }: ShownPdf) {
   )), [pdf, layout, version]);
 
   if (pdf.problem !== undefined) {
-    return <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>This PDF can't be shown here: {pdf.problem}</div>;
+    return <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>{whyNotDone("This PDF can't be shown here", pdf.problem)}</div>;
   }
   const count = sizes?.length;
   const goTo = (page: number): void => {

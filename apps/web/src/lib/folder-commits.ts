@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import {
-  commitAndWatch, commitDoneLine, followCommit, parseBegunCommit, splitCommitError, type BegunCommit, type GoodVibesClient,
+  COMMIT_NOT_BEGUN, commitAndWatch, commitDoneLine, followCommit, parseBegunCommit, splitCommitError, StoppedWaitingError,
+  type BegunCommit, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { CommitOutcome, CommitRun, CommitState } from '@goodvibes/contracts';
 import { keysOf } from './begun-commits.ts';
@@ -116,7 +117,7 @@ export class FolderCommits {
       if (stageAll) await this.client.call('git.stage', { cwd: this.cwd, paths: ['.'] });
       outcome = { id: '', result: await commitAndWatch(this.client, this.cwd, message, (run) => this.set({ run }), this.keep) };
     } catch (err) {
-      outcome = { id: '', error: errMsg(err) };
+      outcome = { id: '', error: err instanceof StoppedWaitingError ? COMMIT_NOT_BEGUN : errMsg(err) };
     }
     this.set({ isCommitting: false, run: null, outcome, refusedMessage: 'error' in outcome ? message : '' });
     return outcome;

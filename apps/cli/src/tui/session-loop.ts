@@ -1097,7 +1097,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const reader = () => {
     const notRead = new Map<string, string>();
     const ask = <T>(row: string, asked: Promise<T>): Promise<T | undefined> => asked.catch((err: unknown) => {
-      notRead.set(row, `This could not be loaded: ${whyNotLoaded(err).replace(/[.\s]+$/, '')}.`);
+      notRead.set(row, `${whyNotDone('This could not be loaded', whyNotLoaded(err)).replace(/[.\s]+$/, '')}.`);
       return undefined;
     });
     return {
@@ -2925,8 +2925,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .add(line, () => deps.executeLine(targetLine, hooksFor(line)), () => (trimmed === ':wq' ? 'after-commands' : 'at-once'))
         .catch((err) => {
           if (trimmed === ':wq') {
-            const reason = `Not committed: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`;
-            showNote(tui, reason, true, undefined, line.sessionId);
+            showNote(tui, stripAllAnsi(whyNotDone('Not committed', err)), true, undefined, line.sessionId);
             renderNow();
           } else {
             screenHooks.exitTui();
@@ -2994,7 +2993,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       copying = undefined;
       if (outcome) setTransientStatus(formatCopyReceipt(outcome, text.length));
       else if (saysSo) setTransientStatus('There is no text in what you selected');
-    })().catch((err: unknown) => setTransientStatus(`Could not copy: ${err instanceof Error ? err.message : String(err)}`));
+    })().catch((err: unknown) => setTransientStatus(whyNotDone('Could not copy', err)));
   };
 
   /** Said once the chat is there, also when it was asked for once more meanwhile. */

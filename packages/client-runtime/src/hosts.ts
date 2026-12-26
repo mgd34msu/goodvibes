@@ -2,6 +2,7 @@
 import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { GoodVibesClient } from './client.ts';
 import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere } from './host-address.ts';
+import { whyNotDone } from './not-reached.ts';
 import { parseRelayPairingPayload } from './relay-client.ts';
 import { redeemPairingCodeOverRelay } from './relay-pair-redeem.ts';
 import { inferRouteKindFromUrl, type ClientRoute, type RouteKind } from './routes.ts';
@@ -389,7 +390,7 @@ const asError = (err: unknown): Error => (err instanceof Error ? err : new Error
 /** Why a host can't be used right now, in one sentence. */
 export function whyNotOpen(name: string, err: unknown): string {
   const { message } = asError(err);
-  return err instanceof HostNotPairedError ? message : `${name} can't be reached: ${message.trim().replace(/\.$/, '')}.`;
+  return err instanceof HostNotPairedError ? message : `${whyNotDone(`${name} can't be reached`, message.trim().replace(/\.$/, ''))}.`;
 }
 
 /** Calls a host from now on, and goes on calling while it can't be reached. */

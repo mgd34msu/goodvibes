@@ -1,3 +1,5 @@
+import { whyNotDone } from './not-reached.ts';
+
 /** What a list of mails lacks, as `email.list` tells it: mails that are still only on their mail server. */
 export interface MailOnServer {
   /** Mails from before this time, in milliseconds, can be missing in the list. */
@@ -36,8 +38,8 @@ export function olderMailLines(list: {
     const text = error === undefined
       ? isSearch ? 'Searching the mail server…' : 'Loading older mail…'
       : isSearch
-        ? `${whose.charAt(0).toUpperCase()}${whose.slice(1)} could not be searched${mailbox === undefined ? '' : ' on its mail server'}: ${error}`
-        : `Older mail${mailbox === undefined ? '' : ` of ${mailbox}`} could not be loaded: ${error}`;
+        ? whyNotDone(`${whose.charAt(0).toUpperCase()}${whose.slice(1)} could not be searched${mailbox === undefined ? '' : ' on its mail server'}`, error)
+        : whyNotDone(`Older mail${mailbox === undefined ? '' : ` of ${mailbox}`} could not be loaded`, error);
     return [{ index: older < 0 ? mails.length : older, text, isProblem: error !== undefined }];
   });
 }

@@ -5,6 +5,7 @@ import {
   approvedText,
   commitDoneLine,
   commitRunLine,
+  COMMIT_NOT_BEGUN,
   foundText,
   isUnknownMethod,
   lookForUpdate,
@@ -15,6 +16,7 @@ import {
   searchChats,
   sendToChannel,
   stateWords,
+  StoppedWaitingError,
   unofferedApprovalText,
   versionLine,
   whyNotDone,
@@ -2537,7 +2539,11 @@ async function commitBeforeQuit(ctx: WriteQuitContext, message: string): Promise
       await Promise.race([made.catch(() => {}), new Promise((go) => { stopped.addEventListener('abort', go, { once: true }); })]);
     });
     if (isOver) break;
-    const answer: { readonly stopped: boolean } = await client.call('git.commit.stop', { cwd, force });
+    const answer = await client.call<{ readonly stopped: boolean }>('git.commit.stop', { cwd, force }).catch((err: unknown) => {
+      // The commit goes on, and how it ends is still said.
+      ctx.write(`${stripAllAnsi(whyNotDone('The hook could not be stopped', err)).trim()}\n`);
+      return { stopped: false };
+    });
     if (answer.stopped && !force) ctx.write('Stopping the hook. Ctrl+C again ends it at once.\n');
     force ||= answer.stopped;
   }
@@ -2589,7 +2595,7 @@ export async function executeWriteQuit(ctx: WriteQuitContext): Promise<void> {
       ctx.exit();
       return;
     }
-    ctx.write(`Not committed: ${stripAllAnsi(msg).trim()}\n`);
+    ctx.write(err instanceof StoppedWaitingError ? `${COMMIT_NOT_BEGUN}\n` : `Not committed: ${stripAllAnsi(msg).trim()}\n`);
   }
 }
 

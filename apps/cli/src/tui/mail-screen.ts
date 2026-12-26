@@ -81,13 +81,14 @@ async function getNewMail(tui: TuiSessionState, actions: TuiSessionActions, scre
   screen.isSyncing = true;
   say(tui, actions, screen, 'Getting new mail…');
   try {
-    const { synced, mailboxes, failed } = await tui.client.call<{
-      synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }>;
-    }>('email.sync', { limit: 15 }, { timeoutMs: 120_000 });
+    const { synced, mailboxes, failed, goesOn } = await tui.client.call<{
+      synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }>; goesOn: boolean;
+    }>('email.sync', { limit: 15 }, { timeoutMs: 0 });
     await screen.mails.reload();
+    const news = `${synced} new mail${synced === 1 ? '' : 's'}`;
     say(tui, actions, screen, [
       mailboxes === 0 ? 'No email account is connected. Connect one in the web app under Personal, Mail.'
-        : synced === 0 ? 'No new mail' : `${synced} new mail${synced === 1 ? '' : 's'}`,
+        : goesOn ? `${news}, and more are on their way` : synced === 0 ? 'No new mail' : news,
       ...failed.map(({ mailbox, error }) => `Could not fetch mail for ${mailbox}: ${error}`),
     ].join('. '), failed.length > 0);
   } catch (err) {

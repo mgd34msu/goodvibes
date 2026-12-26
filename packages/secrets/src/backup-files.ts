@@ -1,10 +1,10 @@
 /* Where a backup is put together and written: a private folder for the copies of the databases, and a file that is there only when it is whole. */
 import { randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
 import { open, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { freeSpaceIn, liesInMemory, sizeText, syncDirectoryBestEffort } from '@goodvibes/sandbox';
+import { freeSpaceIn, liesInMemory, removeTreeSync, sizeText, syncDirectoryBestEffort } from '@goodvibes/sandbox';
 import { assertNotSymlinkIfExists } from './backup-archive.ts';
 import { processOfStage, stageFolderName } from './backup-content.ts';
 
@@ -38,7 +38,7 @@ function clearLeftovers(folder: string, processOf: (name: string) => number | un
     const path = join(folder, name);
     if (!isLeftOver(path, processOf(name))) continue;
     try {
-      rmSync(path, { recursive: true, force: true });
+      removeTreeSync(path);
     } catch {
       // The next one tries again.
     }
@@ -104,7 +104,7 @@ export function makeStageFolder(dataDir: string, needed: number, what: string): 
 
 export function dropStageFolder(stage: string): void {
   try {
-    rmSync(stage, { recursive: true, force: true });
+    removeTreeSync(stage);
   } catch {
     // The next backup or the next start of the service tries again.
   }

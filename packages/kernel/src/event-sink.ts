@@ -2352,7 +2352,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       for (const row of rows) {
         const files = JSON.parse(row.attachments_json) as AttachmentRecord[];
         const found = files.find(({ id }) => id === idOrName) ?? files.find(({ name }) => name === idOrName);
-        if (found?.dataBase64 !== undefined) return found;
+        if (found?.dataBase64 !== undefined || found?.storedAs !== undefined) return found;
       }
       at = this.getSession(at)?.parentSessionId;
     }

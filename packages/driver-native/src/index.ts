@@ -2331,7 +2331,7 @@ export class NativeAgentDriver implements AgentDriver {
               sessionId: sessionOpts.sessionId, cwd: sessionOpts.cwd,
               additionalWorkspaceRoots: sessionOpts.additionalWorkspaceRoots,
               readOnlyWorkspaceRoots: sessionOpts.readOnlyWorkspaceRoots,
-              isReadOnlySession,
+              isReadOnlySession, workingCopiesDir: sessionOpts.workingCopiesDir,
               maxParallelToolCalls, activeRepairContext, signal: localAbort.signal, callbacks,
               exposure: this.options.exposure, taintLedger: this.options.taintLedger,
               judgmentPort: this.options.judgmentPort,

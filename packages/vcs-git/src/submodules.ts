@@ -1,5 +1,6 @@
-import { copyFileSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, type Dirent } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type Dirent } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { removeTreeSync } from '@goodvibes/sandbox';
 import { isDamagedName } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import {
@@ -89,7 +90,7 @@ async function findChangesNotShown(top: string, listing: string, c: VcsContainme
     const isMarked = new Set(marked);
     return changed.stdout.split('\0').filter((path) => isMarked.has(path));
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }
 

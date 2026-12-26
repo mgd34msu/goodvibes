@@ -220,11 +220,11 @@ for await (const chunk of Bun.stdin.stream()) {
 
       // 1. a text of any size is read in parts, and so is a line of any length
       const hugePath = join(root, 'huge.txt');
-      writeFileSync(hugePath, `${'a'.repeat(11 * 1024 * 1024)}END\nlast line`, 'utf8');
-      const hugeRes = await reg.get('read')!.execute({ path: 'huge.txt' }, ctx);
-      expect(hugeRes.output).toMatch(/Pass startLine=1 startColumn=\d+ to read on/);
-      const hugeEnd = await reg.get('read')!.execute({ path: 'huge.txt', startLine: 1, startColumn: 11 * 1024 * 1024 + 1 }, ctx);
-      expect(hugeEnd.output).toStartWith('1: END\n2: last line');
+      writeFileSync(hugePath, `${'a line of text\n'.repeat(800_000)}${'a'.repeat(3 * 1024 * 1024)}END\nthe end`, 'utf8');
+      const hugeRes = await reg.get('read')!.execute({ path: 'huge.txt', startLine: 800_001 }, ctx);
+      expect(hugeRes.output).toMatch(/Pass startLine=800001 startColumn=\d+ to read on/);
+      const hugeEnd = await reg.get('read')!.execute({ path: 'huge.txt', startLine: 800_001, startColumn: 3 * 1024 * 1024 + 1 }, ctx);
+      expect(hugeEnd.output).toStartWith('800001: END\n800002: the end');
       rmSync(hugePath);
 
       // 2. edit & multi_edit return structured errors on missing files and directories (never raw ENOENT/EISDIR)

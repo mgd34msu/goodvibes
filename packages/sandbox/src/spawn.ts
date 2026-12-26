@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeSync } from 'node:fs';
+import { mkdtempSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -18,6 +18,7 @@ import {
   SECRET_ENV_PATTERN,
   stripDynamicLinkerEnv,
 } from './env.ts';
+import { removeTreeSync } from './fs-safety.ts';
 import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside } from './paths.ts';
@@ -385,7 +386,7 @@ export async function runContained(
     if (timer) clearTimeout(timer);
     if (onAbort) options.signal?.removeEventListener('abort', onAbort);
     if (madeTmpDir) {
-      try { rmSync(madeTmpDir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
+      try { removeTreeSync(madeTmpDir); } catch { /* ignore cleanup errors */ }
     }
   }
 }
@@ -616,7 +617,7 @@ export function spawnContainedProcess(
       exitedContainedProcesses.add(handle);
       for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
       if (madeTmpDir) {
-        try { rmSync(madeTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        try { removeTreeSync(madeTmpDir); } catch { /* ignore */ }
       }
     });
 
@@ -655,7 +656,7 @@ export function spawnContainedProcess(
   } catch (err) {
     release?.();
     if (madeTmpDir) {
-      try { rmSync(madeTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      try { removeTreeSync(madeTmpDir); } catch { /* ignore */ }
     }
     throw err;
   }

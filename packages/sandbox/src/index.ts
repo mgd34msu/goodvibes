@@ -30,6 +30,8 @@ export {
   ensurePrivateDir,
   readFileNoFollowSync,
   readTextFileNoFollowSync,
+  removeTree,
+  removeTreeSync,
   syncDirectoryBestEffort,
   verifyHomeCustody,
   writeAllSync,

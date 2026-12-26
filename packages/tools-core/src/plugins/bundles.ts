@@ -21,6 +21,7 @@ import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } fr
 import {
   assertSafePublicHttpsUrl,
   pinnedHttpRequestAnyAddress,
+  removeTreeSync,
   resolveSafePublicDestination,
   resolveSafeServiceDestination,
   spawnContainedProcess,
@@ -644,7 +645,7 @@ export async function fetchAndVerifyBundle(
         bytes = localArchiveRes.stdout;
       }
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
+      removeTreeSync(tmpDir);
     }
   }
 
@@ -1090,7 +1091,7 @@ export function installVerifiedBundle(params: {
       } catch { /* best-effort cleanup */ }
       if (swappedInstallDir) {
         try {
-          rmSync(installDir, { recursive: true, force: true });
+          removeTreeSync(installDir);
         } catch { /* best-effort rollback */ }
       }
       if (hadExisting && existsSync(backupDir) && !existsSync(installDir)) {
@@ -1099,11 +1100,11 @@ export function installVerifiedBundle(params: {
       throw swapErr;
     }
     if (hadExisting && existsSync(backupDir)) {
-      rmSync(backupDir, { recursive: true, force: true });
+      removeTreeSync(backupDir);
     }
     return receipt;
   } catch (err) {
-    rmSync(stageDir, { recursive: true, force: true });
+    removeTreeSync(stageDir);
     throw err;
   }
 }
@@ -1225,7 +1226,7 @@ export function uninstallBundle(
       if (escapesRoot(bundlesRootReal, realInstall)) {
         throw new Error(`Refused to remove bundle directory outside "${bundlesRootReal}": "${match.installDir}"`);
       }
-      rmSync(realInstall, { recursive: true, force: true });
+      removeTreeSync(realInstall);
     }
   }
   const receiptsRoot = resolve(ecosystemDir, 'installed');

@@ -31,7 +31,6 @@ import {
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
-  sizeText,
   wholeCharacters,
   wrapContainedCommand,
   writeFileAtomic,
@@ -62,9 +61,10 @@ import {
 import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
 import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
 import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, type FileEncoding } from './file-text.ts';
+import { noteOnPlace, readLargeFile, readTextPart, type LargeFilePlace } from './large-files.ts';
 import { writeNewFile } from './new-file.ts';
 import { inspectSessionFile } from './session-files.ts';
-import { linesOfFile, linesOfText, numberedLines, openFile, type LineRange, type SomeLines } from './text-lines.ts';
+import { linesOfText, numberedLines, type LineRange, type SomeLines } from './text-lines.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
 
 export {
@@ -85,6 +85,7 @@ export {
 export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
+export { beginningOf, readTextPart, type TextPart } from './large-files.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
@@ -181,7 +182,15 @@ export interface ReadImage {
   readonly fileId?: string | undefined;
   /** Of a PDF only these pages, from 1 on. */
   readonly pages?: { readonly first: number; readonly last?: number | undefined } | undefined;
+  /** How many pages the whole PDF has, when `dataBase64` holds only `pages` of it. */
+  readonly partOf?: number | undefined;
 }
+
+/**
+ * A file of the conversation: its bytes, with its text when that is not what they are; or, when it can be large, where it
+ * is, and where a command finds it.
+ */
+export type AttachedFile = { readonly bytes: Buffer; readonly text?: string | undefined } | LargeFilePlace;
 
 /** What the path of a file begins with that is attached to the conversation: "attachment:<id>/<name>". */
 export const ATTACHMENT_PATH = 'attachment:';
@@ -218,6 +227,7 @@ export interface ToolExecutionContext {
   readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
   /** When true (e.g. plan mode or non-owner turn), all workspace roots including `cwd` are treated as read-only. */
   readonly isReadOnlySession?: boolean | undefined;
+  readonly workingCopiesDir?: string | undefined;
   readonly signal: AbortSignal;
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
@@ -605,8 +615,7 @@ export function createBuiltinCoreTools(options?: {
   readonly runContainedImpl?: typeof runContained | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
   readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
-  /** A file of the conversation, by its ID and name, with its text when that is not what its bytes are. */
-  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<{ readonly bytes: Buffer; readonly text?: string | undefined } | undefined>) | undefined;
+  readonly readAttachment?: ((sessionId: string, idAndName: string) => Promise<AttachedFile | undefined>) | undefined;
   readonly sessionState?: CoreToolSessionState | undefined;
   readonly secretRefStore?: OneUseSecretRefStore | undefined;
 }): CoreToolDefinition[] {
@@ -868,26 +877,23 @@ export function createBuiltinCoreTools(options?: {
     readonly pages?: string | undefined;
   }
 
+  const rangeOf = ({ startLine = 1, startColumn = 1, endLine = startLine + 399 }: ReadInput): LineRange => ({ start: startLine, column: startColumn, end: endLine });
+
   /** What `read` gives of a text: the lines asked for, as many as there is room for, and where the rest is. */
-  const readLines = async (
-    input: ReadInput,
-    linesIn: (range: LineRange) => SomeLines | Promise<SomeLines>,
-    size = '',
-  ): Promise<ToolRunOutput> => {
+  const showLines = (input: ReadInput, { lines, total }: SomeLines, notes: readonly string[] = []): ToolRunOutput => {
     if (input.pages !== undefined) {
       return { ok: false, output: '', error: `"${input.path}" is not a PDF and has no pages. Use startLine and endLine.` };
     }
-    const start = input.startLine ?? 1;
-    if (input.endLine !== undefined && input.endLine < start) {
+    const range = rangeOf(input);
+    const { start } = range;
+    if (range.end < start) {
       return {
         ok: false,
         output: '',
-        error: `Invalid line range for "${input.path}": endLine (${input.endLine}) must be >= startLine (${start}).`,
+        error: `Invalid line range for "${input.path}": endLine (${range.end}) must be >= startLine (${start}).`,
       };
     }
-    const range = { start, column: input.startColumn ?? 1, end: input.endLine ?? start + 399 };
-    const { lines, total } = await linesIn(range);
-    if (total !== undefined && start > total) {
+    if (start > total) {
       return {
         ok: true,
         output: `[Requested startLine ${start} is past end of file "${input.path}" (${total} lines). No lines to show.]`,
@@ -901,18 +907,19 @@ export function createBuiltinCoreTools(options?: {
       notices.push(`[Line ${start} is longer: shown are its characters ${range.column}-${nextColumn - 1}. Pass startLine=${start} startColumn=${nextColumn} to read on.]`);
     }
     if (start > 1 || range.column > 1 || end !== total) {
-      notices.push(`[Showing lines ${start}-${end} of ${total ?? `a file of ${size}`}.${end === total ? '' : ` Pass startLine=${end + 1} to read more.`}]`);
+      notices.push(`[Showing lines ${start}-${end} of ${total}.${end === total ? '' : ` Pass startLine=${end + 1} to read more.`}]`);
     }
+    notices.push(...notes.map((note) => `[${note}]`));
     return {
       ok: true,
       output: notices.length > 0 ? `${text}\n${notices.join(' ')}` : text,
-      summary: `${input.path} (${total === undefined ? `${shown.length} lines of ${size}` : `${shown.length}/${total} lines`})`,
+      summary: `${input.path} (${shown.length}/${total} lines)`,
       shown: { kind: 'code', text: shown.join('\n'), path: input.path, firstLine: start },
     };
   };
 
   /** What `read` gives of a file it has opened. */
-  const readBytes = async (input: ReadInput, bytes: Buffer, extracted?: string): Promise<ToolRunOutput> => {
+  const readBytes = (input: ReadInput, bytes: Buffer, extracted?: string): ToolRunOutput => {
     const mime = mediaTypeOf(bytes)
       // Something can stand before the head of a PDF.
       ?? (/\.pdf$/i.test(input.path) && bytes.subarray(0, 1024).includes('%PDF-') ? 'application/pdf' : undefined);
@@ -930,7 +937,17 @@ export function createBuiltinCoreTools(options?: {
         summary: `${input.path} (${mime}, ${pages ? `pages ${input.pages}` : `${bytes.byteLength} bytes`})`,
       };
     }
-    return readLines(input, (range) => linesOfText(extracted ?? readableFileText(bytes), range));
+    return showLines(input, linesOfText(extracted ?? readableFileText(bytes), rangeOf(input)));
+  };
+
+  /** What `read` gives of a file that is too large to be opened as a whole. */
+  const readLarge = async (input: ReadInput, place: LargeFilePlace, signal: AbortSignal | undefined): Promise<ToolRunOutput> => {
+    const { start: first, column, end: last } = rangeOf(input);
+    const part = await readTextPart(place.file, { first, column, last, maxChars: MAX_READ_OUTPUT_CHARS }, signal);
+    if (part) return showLines(input, part, noteOnPlace(place));
+    const pages = input.pages === undefined ? undefined : pageRange(input.pages);
+    if (input.pages !== undefined && !pages) return { ok: false, output: '', error: `"${input.pages}" is not a range of pages. Pass one like "12" or "12-30".` };
+    return readLargeFile({ path: input.path, pages }, place, signal);
   };
 
   /** A file or folder a path of the workspace leads to, or one the session's commands made in their temporary folder. */
@@ -972,16 +989,15 @@ export function createBuiltinCoreTools(options?: {
     async execute(input, ctx) {
       if (input.path.startsWith(ATTACHMENT_PATH)) {
         const file = await options?.readAttachment?.(ctx.sessionId, input.path.slice(ATTACHMENT_PATH.length));
-        return file
-          ? readBytes(input, file.bytes, file.text)
-          : { ok: false, output: '', error: `Nothing with the path "${input.path}" is attached to this conversation.` };
+        if (!file) return { ok: false, output: '', error: `Nothing with the path "${input.path}" is attached to this conversation.` };
+        return 'file' in file ? readLarge(input, file, ctx.signal) : readBytes(input, file.bytes, file.text);
       }
       const inspected = inspectReadPath(ctx, input.path);
       if (!inspected.ok) {
         if (inspected.reason === 'directory' && inspected.folder !== undefined) {
           const entries = (await readdir(inspected.folder, { withFileTypes: true })).map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).sort();
           if (entries.length === 0) return { ok: true, output: `[The folder "${input.path}" is empty.]`, summary: `${input.path} (empty)` };
-          const list = await readLines(input, (range) => linesOfText(entries.join('\n'), range));
+          const list = showLines(input, linesOfText(entries.join('\n'), rangeOf(input)));
           return list.ok ? { ...list, output: `[The folder "${input.path}" has ${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}:]\n${list.output}` } : list;
         }
         return { ok: false, output: '', error: inspected.error };
@@ -990,15 +1006,7 @@ export function createBuiltinCoreTools(options?: {
       const isNamedMedia = MEDIA_ENDINGS.test(full);
       const textRead = readRegularFileNoFollowBounded(full, isNamedMedia ? MAX_ATTACHMENT_BYTES : MAX_TEXT_READ_BYTES, input.path, 'read');
       if (textRead.ok) return readBytes(input, textRead.bytes);
-      if (textRead.reason !== 'too-large') return { ok: false, output: '', error: textRead.error };
-      if (isNamedMedia) return { ok: false, output: '', error: `Media file exceeds ${MAX_ATTACHMENT_BYTES} byte limit` };
-      const file = openFile(full);
-      if (!file) return { ok: false, output: '', error: `"${input.path}" is not a regular file.` };
-      try {
-        return await readLines(input, (range) => linesOfFile(file.fd, range, MAX_READ_OUTPUT_CHARS, ctx.signal), sizeText(file.size));
-      } finally {
-        closeSync(file.fd);
-      }
+      return textRead.reason === 'too-large' ? readLarge(input, { file: full }, ctx.signal) : { ok: false, output: '', error: textRead.error };
     },
   };
 

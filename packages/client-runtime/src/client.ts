@@ -973,7 +973,7 @@ export class GoodVibesClient {
       ? { ...idempotencyKeyOrOptions, timeoutMs: idempotencyKeyOrOptions.timeoutMs ?? limitMs }
       : { idempotencyKey: idempotencyKeyOrOptions, timeoutMs: limitMs };
     if (this.options.showsFiles) this.lateFiles.keep(params);
-    return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.idempotencyKey !== undefined);
+    return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.isRepeatable ?? callOptions.idempotencyKey !== undefined);
   }
 
   /**

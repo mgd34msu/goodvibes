@@ -1,20 +1,10 @@
-import { closeSync, constants, fstatSync, openSync, read } from 'node:fs';
+import { read } from 'node:fs';
 import { newLinesIn } from '@goodvibes/sandbox';
-import { readableFileText } from './file-text.ts';
 import { sliceUtf16SafeStart } from './sensitive-files.ts';
 
 /** So much of a file is read at once. */
 const PIECE = 1024 * 1024;
 const NEW_LINE = 10;
-
-/** Opens a file for reading, but no link. Null for a folder or anything else that isn't a file. */
-export function openFile(path: string): { readonly fd: number; readonly size: number } | null {
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-  const st = fstatSync(fd);
-  if (st.isFile()) return { fd, size: st.size };
-  closeSync(fd);
-  return null;
-}
 
 const readAt = (fd: number, bytes: Buffer): Promise<number> => new Promise((done, failed) => {
   read(fd, bytes, 0, bytes.length, null, (err, count) => (err ? failed(err) : done(count)));
@@ -79,40 +69,13 @@ export interface LineRange {
 export interface SomeLines {
   /** Those of the range, but no more once there is enough; the first one from its column on. */
   readonly lines: readonly string[];
-  /** How many the text has; undefined when it wasn't read to its end. */
-  readonly total?: number | undefined;
+  /** How many the text has. */
+  readonly total: number;
 }
 
 export function linesOfText(text: string, { start, column, end }: LineRange): SomeLines {
   const all = text.split('\n');
   return { lines: all.slice(start - 1, end).map((line, i) => (i === 0 ? line.slice(column - 1) : line)), total: all.length };
-}
-
-/** For a file of any size, of which no more than about `enough` characters stay in memory. */
-export async function linesOfFile(fd: number, range: LineRange, enough: number, signal?: AbortSignal): Promise<SomeLines> {
-  const lines: string[] = [];
-  let [chars, total, isAtLineStart, skip] = [0, 1, true, range.column - 1];
-  for await (const { bytes, line, newLines, before } of textPieces(fd)) {
-    signal?.throwIfAborted();
-    total = line + newLines;
-    isAtLineStart = bytes.at(-1) === NEW_LINE;
-    if (total < range.start) continue;
-    const parts = readableFileText(bytes).split('\n');
-    // What comes behind the last line of a piece is in the next one.
-    if (isAtLineStart) parts.pop();
-    for (const [i, part] of parts.entries()) {
-      const number = line + i;
-      if (number < range.start) continue;
-      if (number > range.end || chars >= enough) return { lines };
-      const kept = number === range.start ? part.slice(skip) : part;
-      if (number === range.start) skip = Math.max(0, skip - part.length);
-      if (i === 0 && before > 0 && lines.length > 0) lines[lines.length - 1] += kept;
-      else lines.push(kept);
-      chars += kept.length;
-    }
-  }
-  if (isAtLineStart && total >= range.start && total <= range.end) lines.push('');
-  return { lines, total };
 }
 
 /** As many lines as there is room for, each with its number before it. A first line that is too long is cut. */

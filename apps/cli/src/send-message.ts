@@ -1,5 +1,6 @@
 import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AttachmentRecord } from '@goodvibes/contracts';
+import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
 import { readSentPrompt } from './tui-helpers.ts';
 
 export interface OutgoingMessage {
@@ -22,7 +23,20 @@ export interface UnansweredMessage {
 export interface MessageHooks {
   /** The message waits for a connection. What is entered after it does not. */
   readonly onWaiting?: (() => void) | undefined;
+  /** How far the files are that are too large for the message and go before it. Undefined once they are there. */
+  readonly onFiles?: ((files: FilesOnTheWay | undefined) => void) | undefined;
   readonly onFailed: (err: unknown) => void;
+}
+
+export interface FilesOnTheWay {
+  readonly sentBytes: number;
+  readonly totalBytes: number;
+  readonly stop: () => void;
+}
+
+/** The person stopped the files of a message, so that it did not go out. */
+export class SendingStoppedError extends Error {
+  override readonly name = 'SendingStoppedError';
 }
 
 type Sender = Pick<GoodVibesClient, 'call' | 'getState' | 'subscribeState'>;
@@ -96,8 +110,48 @@ export async function stopSending(client: Sender): Promise<void> {
   own.giveUp = new AbortController();
 }
 
-async function send(client: Sender, method: 'turn.send' | 'turn.steer', message: OutgoingMessage, outbox: Outbox): Promise<string> {
-  const { sessionId } = message;
+/** The files of a message as they stand in it, once the large ones among them are with the service. */
+async function sendFiles(
+  client: Sender,
+  { sessionId, attachments = [] }: OutgoingMessage,
+  onFiles: MessageHooks['onFiles'],
+): Promise<readonly AttachmentRecord[]> {
+  const inMessage: AttachmentRecord[] = [];
+  for (const file of attachments) if (standsInMessage(file.sizeBytes, inMessage)) inMessage.push(file);
+  const large = attachments.filter((file) => !inMessage.includes(file));
+  if (large.length === 0) return attachments;
+  const { sendLargeFile } = await import('@goodvibes/client-runtime/large-files');
+  const stopper = new AbortController();
+  const signal = AbortSignal.any([stopper.signal, outboxesOf(client).giveUp.signal]);
+  const totalBytes = large.reduce((sum, { sizeBytes }) => sum + sizeBytes, 0);
+  const sent = new Map<AttachmentRecord, AttachmentRecord>();
+  let before = 0;
+  const onBytes = (bytes: number): void => onFiles?.({ sentBytes: before + bytes, totalBytes, stop: () => stopper.abort() });
+  try {
+    onBytes(0);
+    for (const file of large) {
+      const bytes = Buffer.from(file.dataBase64 ?? '', 'base64');
+      const read = async (from: number, to: number): Promise<string> => bytes.toString('base64', from, to);
+      sent.set(file, await sendLargeFile(client, sessionId, { ...file, read }, { onBytes, signal }));
+      before += file.sizeBytes;
+    }
+  } catch (err) {
+    throw stopper.signal.aborted ? new SendingStoppedError('Stopped before the message went out') : err;
+  } finally {
+    onFiles?.(undefined);
+  }
+  return attachments.map((file) => sent.get(file) ?? file);
+}
+
+async function send(
+  client: Sender,
+  method: 'turn.send' | 'turn.steer',
+  withFiles: OutgoingMessage,
+  outbox: Outbox,
+  onFiles: MessageHooks['onFiles'],
+): Promise<string> {
+  const { sessionId } = withFiles;
+  const message = withFiles.attachments ? { ...withFiles, attachments: await sendFiles(client, withFiles, onFiles) } : withFiles;
   const text = readSentPrompt(message.content).text.trim();
   const there = sentMessages(client, sessionId);
   outbox.notShown = outbox.notShown.filter((id) => !there?.some((shown) => shown.id === id));
@@ -144,7 +198,7 @@ export async function sendMessage(
   hooks?: MessageHooks & { readonly onSent?: ((messageId: string) => void) | undefined },
 ): Promise<boolean> {
   const outbox = outboxOf(client, message.sessionId);
-  const sending = outbox.last.then(() => send(client, method, message, outbox)).then((messageId) => {
+  const sending = outbox.last.then(() => send(client, method, message, outbox, hooks?.onFiles)).then((messageId) => {
     hooks?.onSent?.(messageId);
     return true;
   });

@@ -1,7 +1,8 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runBackendSyncProbe } from './backends.ts';
+import { removeTreeSync } from './fs-safety.ts';
 import { BUN_LANDLOCK, SHELL_WAITS } from './landlock-bun.ts';
 import { BUN_START, PERL_ANSWERS } from './mount-helper.ts';
 import { callsForLandlock, LANDLOCK_HAS_SOCKETS } from './mounts.ts';
@@ -1492,6 +1493,6 @@ function works(helper: LandlockHelper, abiVersion: number): boolean {
   } catch {
     return false;
   } finally {
-    if (folder) rmSync(folder, { recursive: true, force: true });
+    if (folder) removeTreeSync(folder);
   }
 }

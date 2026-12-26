@@ -20,6 +20,7 @@ export interface AstGrepNodeLike {
   kind(): unknown;
   field(name: string): AstGrepNodeLike | null;
   parent(): AstGrepNodeLike | null;
+  children(): AstGrepNodeLike[];
   getMatch(name: string): AstGrepNodeLike | null;
   getMultipleMatches(name: string): AstGrepNodeLike[];
   findAll(pattern: string | Record<string, unknown>): AstGrepNodeLike[];

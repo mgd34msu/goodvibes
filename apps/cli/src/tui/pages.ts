@@ -39,6 +39,8 @@ export interface Pages<Page, Visit> {
   statusNotice?: string | undefined;
   /** The row the selection stands on, and since when. */
   underSelection?: { readonly id: string | undefined; readonly since: number } | undefined;
+  /** When the page put the selection on the first entry of what came late. */
+  begunAt?: number | undefined;
 }
 
 export type Row<Visit> = PageRow & {
@@ -309,7 +311,9 @@ export function pressOnPage<Page, Visit>(
     screen.statusNotice = undefined;
     const row = rows[selected];
     const { id, since = 0 } = screen.underSelection ?? {};
-    if (row?.decides && row.id === id && Date.now() - since < JUST_SHOWN_MS) {
+    const { begunAt = 0 } = screen;
+    screen.begunAt = undefined;
+    if (row && Date.now() - (row.decides && row.id === id ? since : begunAt) < JUST_SHOWN_MS) {
       screen.statusNotice = 'This has only just come up. Press Enter again to choose it.';
       screen.underSelection = { id, since: 0 };
     } else if (row?.decides) visit.doOnce(() => row.run?.(visit));
@@ -418,6 +422,18 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
     if (!this.isOver()) this.renderNow();
   }
 
+  /** The person has moved the selection or typed in the search. */
+  protected isTouched = false;
+
+  /** Selects the first entry of what came late. */
+  protected beginAt(index: number): void {
+    const { screen } = this;
+    if (this.isOver() || index < 0 || index === screen.selectedIndex) return;
+    screen.selectedIndex = index;
+    screen.begunAt = Date.now();
+    this.renderNow();
+  }
+
   private isBusy = false;
 
   /** Does something that takes a while, once at a time, and says what came of it. */
@@ -455,19 +471,27 @@ export abstract class PagesScreen<Page> extends PagesVisit<Page, unknown, Pages<
   press(ev: ModalKeyEvent, nav: ModalNav): void {
     const { page } = this;
     this.isDropping = false;
-    const before = this.screen.selectedIndex;
+    const { selectedIndex: before, search } = this.screen;
     if (!pressOnPage(this.screen, () => this.view(this.page), this, ev, nav)) return;
-    if (this.page === page && this.screen.selectedIndex !== before) this.selected(page, this.screen.selectedIndex);
+    const hasMoved = this.page === page && this.screen.selectedIndex !== before;
+    if (hasMoved || this.screen.search !== search) this.isTouched = true;
+    if (hasMoved) this.selected(page, this.screen.selectedIndex);
     this.renderNow();
   }
 
   type(text: string): void {
-    if (typeOnPage(this.screen, text, this.view(this.page).search !== undefined)) this.renderNow();
+    if (!typeOnPage(this.screen, text, this.view(this.page).search !== undefined)) return;
+    if (this.screen.search) this.isTouched = true;
+    this.renderNow();
   }
 
   click(hitId: string): void {
     const at = rowOfHit(hitId);
     if (this.screen.editor || at === undefined) return;
+    if (at !== this.screen.selectedIndex) {
+      this.isTouched = true;
+      this.screen.begunAt = undefined;
+    }
     this.screen.selectedIndex = at;
     this.press({ kind: 'key', name: 'return' }, 'choose');
   }

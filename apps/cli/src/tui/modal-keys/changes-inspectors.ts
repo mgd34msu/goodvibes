@@ -53,7 +53,7 @@ import {
   checkOrArmModalConfirm,
   clearModalConfirm,
 } from './loaders.ts';
-import { foundItems, searchMemories, showItems, shownItems } from './inspector-items.ts';
+import { foundItems, isForItemBefore, searchMemories, showItems, shownItems } from './inspector-items.ts';
 import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
 
 type ChangesModal = Extract<ActiveWorkspaceModal, { kind: 'changes' }>;
@@ -709,6 +709,11 @@ export function handleInspectorModalKey(
   ev: ModalKeyEvent,
   nav: ModalNav,
 ): void {
+  if (isForItemBefore(wm, ev, nav)) {
+    wm.statusNotice = 'The list has only just changed. Press the key again if you mean this one.';
+    actions.renderNow();
+    return;
+  }
   const filtered = shownItems(wm);
   const selected = filtered[Math.max(0, Math.min(filtered.length - 1, wm.selectedIndex))];
   if (selected?.isSearch && (nav === 'choose' || ev.name === 'return')) {

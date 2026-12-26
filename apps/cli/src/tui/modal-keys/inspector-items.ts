@@ -89,15 +89,20 @@ const isSame = (a: ResourceInspectorItem | undefined, b: ResourceInspectorItem |
 
 /**
  * Changes what stands in the list. The selected item stays selected, and open if it was, as long as it is among them. A list
- * that comes late begins at its first entry like any other, not at the row that was there without it.
+ * that comes late begins at its first entry like any other, not at the row that was there without it. What the person just
+ * made is selected.
  */
 export function keepSelected(wm: InspectorModal, change: () => void): void {
   const before = shownItems(wm)[wm.selectedIndex];
   change();
   const shown = shownItems(wm);
-  const at = !wm.isTouched && (before?.isNew || before?.isSearch)
-    ? shown.findIndex((item) => !item.isRunning)
-    : shown.findIndex((item) => isSame(item, before));
+  const made = wm.justMade === undefined ? -1 : shown.findIndex((item) => item.id === wm.justMade);
+  const at = made >= 0
+    ? made
+    : !wm.isTouched && (before?.isNew || before?.isSearch)
+      ? shown.findIndex((item) => !item.isRunning)
+      : shown.findIndex((item) => isSame(item, before));
+  if (made >= 0) wm.justMade = undefined;
   if (at < 0) wm.readFrom = undefined;
   wm.selectedIndex = at < 0 ? Math.max(0, Math.min(wm.selectedIndex, shown.length - 1)) : at;
   if (before && !isSame(shown[wm.selectedIndex], before)) wm.cameUnderAt = Date.now();
@@ -109,7 +114,10 @@ export function isForItemBefore(wm: InspectorModal, { name, ctrl = false }: Moda
   const { cameUnderAt = 0 } = wm;
   wm.cameUnderAt = undefined;
   const isForItem = nav === 'choose' || name === 'return' || name === 'delete' || (nav === null && ctrl && name !== 'u');
-  if (!isForItem) wm.isTouched = true;
+  if (!isForItem) {
+    wm.isTouched = true;
+    wm.justMade = undefined;
+  }
   return isForItem && Date.now() - cameUnderAt < JUST_SHOWN_MS;
 }
 

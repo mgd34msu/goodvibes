@@ -390,15 +390,31 @@ describe('Encrypted Home Backup & Import', () => {
     put(from, 'skills/release/templates/owner.md', 'owner');
     symlinkSync('templates/owner.md', join(from, 'skills/release/latest.md'));
     symlinkSync('/nowhere/else', join(from, 'skills/release/away.md'));
+    // What agents have not committed yet, a file from a mail that the user has changed, and a sign-in of the agent's browser
+    put(from, 'worktrees/subagent-1/src/new.ts', 'not committed');
+    put(from, 'worktrees/subagent-1/node_modules/left/index.js', 'again');
+    symlinkSync('/nowhere/else', join(from, 'worktrees/subagent-1/shared'));
+    const cutOff = 'opened-files/file_1/0b0f0a0c-1111-4222-8333-444455556666.part';
+    put(from, 'opened-files/file_1/Offer.docx', 'changed');
+    put(from, cutOff, 'cha');
+    const profile = 'browser/profiles/default';
+    put(from, `${profile}/Default/Cookies`, 'signed in');
+    put(from, `${profile}/Default/Code Cache/js/1`, 'again');
+    symlinkSync('computer-1234', join(from, profile, 'SingletonLock'));
+    put(from, 'notes.txt', 'mine');
     put(to, `${home}/Notes/old.txt`, 'old');
     symlinkSync('/nowhere', join(to, home, 'run'));
     put(to, 'skills/release/templates/former.md', 'old');
 
     const exported = await exportEncryptedHomeBackup({ dataDir: from, outFile, passphrase, secretsStoreOptions: { keyStorage: 'file' }, kdfN: TEST_KDF_N });
     expect(exported.leftOut).toEqual([
+      { path: `${profile}/Default/Code Cache`, reason: 'it is a cache' },
+      { path: 'notes.txt', reason: 'GoodVibes does not know it' },
+      { path: cutOff, reason: 'it was cut off before it was whole' },
       { path: `${home}/.cache`, reason: 'it is a cache' },
       { path: `${home}/build`, reason: 'it is a cache' },
       { path: 'skills/release/away.md', reason: 'it is a link to "/nowhere/else", which is somewhere else' },
+      { path: 'worktrees/subagent-1/node_modules', reason: 'package managers fill it again' },
     ]);
     const imported = await importEncryptedHomeBackup({ inFile: outFile, targetDir: to, passphrase, mode: 'migrate', force: true, keyStorage: 'file' });
     expect(imported.leftOut).toEqual(exported.leftOut);
@@ -414,6 +430,10 @@ describe('Encrypted Home Backup & Import', () => {
     expect(readFileSync(join(to, home, 'Notes/Prüfung.txt'), 'utf8')).toBe('mine');
     expect(statSync(join(to, home, '.local/bin/tool')).mode & 0o777).toBe(0o700);
     expect([readlinkSync(join(to, home, 'run')), readlinkSync(join(to, home, 'away'))]).toEqual(['.local/bin/tool', '/nowhere/else']);
+    expect(readFileSync(join(to, 'worktrees/subagent-1/src/new.ts'), 'utf8')).toBe('not committed');
+    expect(readlinkSync(join(to, 'worktrees/subagent-1/shared'))).toBe('/nowhere/else');
+    expect(readFileSync(join(to, 'opened-files/file_1/Offer.docx'), 'utf8')).toBe('changed');
+    expect(readdirSync(join(to, profile), { recursive: true }).map(String).sort()).toEqual(['Default', 'Default/Cookies']);
   });
 
   test('mode="clone" rotates mod_cluster_identity.node_id, clears all 11 host-bound tables, and binds secrets to target OS keychain', async () => {

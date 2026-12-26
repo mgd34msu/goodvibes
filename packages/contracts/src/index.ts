@@ -96,6 +96,7 @@ export {
   type EnteredKey,
   type EnteredKeys,
 } from './key-servers.ts';
+export { homeAssistantSignIn } from './home-assistant-sign-in.ts';
 export * from './acting-chat.ts';
 export type * from './mcp-pages.ts';
 export * from './time-zone.ts';

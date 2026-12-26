@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   addressNotSaved, cantBeRead, chatsOf, defineModule, firstChars, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, userTimeZone,
-  type GoodVibesModule,
+  whyNotSent, type GoodVibesModule,
 } from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
@@ -888,6 +888,8 @@ export class CalendarStore {
       readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
       readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
       readonly secretStore?: CalendarSecretStorePort | undefined;
+      /** The server that a saved password was saved for. */
+      readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly dnsLookupFn?: DnsLookupFn | undefined;
       readonly exposure?: ExposureTracker | undefined;
@@ -1471,6 +1473,14 @@ export class CalendarStore {
     return this.upsert({ ...existing, attendees: list });
   }
 
+  /** Refuses when the address was changed after the password was saved. */
+  private assertPasswordIsFor(password: string, url: string): void {
+    const problem = whyNotSent(
+      'CALDAV_PASSWORD', { value: password, isSaved: true }, { value: url, isSaved: true }, { env: process.env, savedFor: this.options?.serverOfToken },
+    );
+    if (problem !== undefined) throw new Error(problem);
+  }
+
   private async resolvePinnedGlobalCaldavCredsAsync(targetOrigin: string): Promise<{ readonly username: string; readonly password: string } | null> {
     const vaultPassword = await this.lookupVaultDetailedAsync('CALDAV_PASSWORD', false);
     if (vaultPassword.present) {
@@ -1484,6 +1494,7 @@ export class CalendarStore {
       if (!vaultUrl.value) return null;
       const safeVaultUrl = assertSafeServiceBaseUrl(vaultUrl.value, 'CALDAV_URL', { preserveTrailingSlash: true });
       if (new URL(safeVaultUrl).origin !== targetOrigin) return null;
+      this.assertPasswordIsFor(vaultPassword.value, vaultUrl.value);
       const vaultUser = await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false);
       if (vaultUser.present && !vaultUser.value) {
         throw new Error(cantBeRead('CALDAV_USERNAME'));
@@ -2077,6 +2088,7 @@ export class CalendarStore {
         if (targetOrigin !== pinnedVaultOrigin) {
           throw new Error(signInIsFor(pinnedVaultOrigin, targetOrigin));
         }
+        if (explicitPass === undefined) this.assertPasswordIsFor(vaultPassword.value, vaultUrl.value);
         const vaultUser = explicitUser !== undefined ? { present: false, value: undefined } : await this.lookupVaultDetailedAsync('CALDAV_USERNAME', false);
         if (vaultUser.present && !vaultUser.value) {
           throw new Error(cantBeRead('CALDAV_USERNAME'));
@@ -3016,6 +3028,7 @@ export function createCalendarModule(
     readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
     readonly secretStore?: CalendarSecretStorePort | undefined;
+    readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly dnsLookupFn?: DnsLookupFn | undefined;
     readonly exposure?: ExposureTracker | undefined;

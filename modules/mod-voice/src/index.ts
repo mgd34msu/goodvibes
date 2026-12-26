@@ -1,13 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  addressNotSaved,
   cantBeRead,
   defineModule,
   notEntered,
   speechLanguage,
   speechRequests,
   spokenText,
+  whyNotSent,
+  type EnteredKey,
   type GoodVibesModule,
   type KeptRecording,
 } from '@goodvibes/contracts';
@@ -241,6 +242,8 @@ export class VoiceService {
       readonly onChange?: ((recordings: readonly KeptRecording[]) => void) | undefined;
       readonly device?: (() => string) | undefined;
     } = {},
+    /** The server that a saved key was saved for. */
+    private readonly savedFor?: (key: string) => string | undefined,
   ) {
     this.recordings = new Recordings(kept.dir, async (part) => (await this.soundToText(part)).text, kept.onChange, kept.device);
     this.extraSecrets = extraSecrets;
@@ -368,39 +371,20 @@ export class VoiceService {
     return new Error(notEntered(keys[0]));
   }
 
+  private async enteredAsync(key: string): Promise<EnteredKey> {
+    const { present, value } = await this.lookupVaultDetailedAsync(key);
+    if (present && !value) throw new Error(cantBeRead(key));
+    return present ? { value, isSaved: true } : { value: await this.lookupEnvAsync(key), isSaved: false };
+  }
+
   private async resolveOpenAiConfigAsync(): Promise<{ readonly apiKey: string; readonly baseUrl: string }> {
-    const vaultKey = await this.lookupVaultDetailedAsync('OPENAI_API_KEY', false);
-    if (vaultKey.present) {
-      if (!vaultKey.value) throw new Error(cantBeRead('OPENAI_API_KEY'));
-      const vaultBaseUrl = await this.lookupVaultDetailedAsync('OPENAI_BASE_URL', true);
-      if (vaultBaseUrl.present) {
-        if (!vaultBaseUrl.value) throw new Error(cantBeRead('OPENAI_BASE_URL'));
-        return { apiKey: vaultKey.value, baseUrl: vaultBaseUrl.value };
-      }
-      if (this.env['OPENAI_BASE_URL']?.trim()) throw new Error(addressNotSaved('OPENAI_API_KEY', 'OPENAI_BASE_URL'));
-      return { apiKey: vaultKey.value, baseUrl: 'https://api.openai.com/v1' };
-    }
-
-    const envKey = await this.lookupEnvAsync('OPENAI_API_KEY');
-    if (!envKey) throw await this.nothingFor('OPENAI_API_KEY');
-
-    const vaultBaseUrl = await this.lookupVaultDetailedAsync('OPENAI_BASE_URL', true);
-    if (vaultBaseUrl.present) {
-      if (!vaultBaseUrl.value) throw new Error(cantBeRead('OPENAI_BASE_URL'));
-      return { apiKey: envKey, baseUrl: vaultBaseUrl.value };
-    }
-
-    const rawEnvBaseUrl = this.env['OPENAI_BASE_URL']?.trim();
-    if (rawEnvBaseUrl) {
-      const resolvedEnvBaseUrl = await this.lookupEnvAsync('OPENAI_BASE_URL');
-      if (!resolvedEnvBaseUrl) throw new Error(cantBeRead('OPENAI_BASE_URL'));
-      return { apiKey: envKey, baseUrl: resolvedEnvBaseUrl };
-    }
-
-    return {
-      apiKey: envKey,
-      baseUrl: 'https://api.openai.com/v1',
-    };
+    const key = await this.enteredAsync('OPENAI_API_KEY');
+    if (!key.value) throw await this.nothingFor('OPENAI_API_KEY');
+    const address = await this.enteredAsync('OPENAI_BASE_URL');
+    if (!address.value && this.env['OPENAI_BASE_URL']?.trim()) throw new Error(cantBeRead('OPENAI_BASE_URL'));
+    const problem = whyNotSent('OPENAI_API_KEY', key, address, { env: this.env, savedFor: this.savedFor });
+    if (problem !== undefined) throw new Error(problem);
+    return { apiKey: key.value, baseUrl: address.value ?? 'https://api.openai.com/v1' };
   }
 
   private async postServiceEndpoint(dest: ResolvedDestination, pathSuffix: string, init: ServiceRequestInit): Promise<Response> {

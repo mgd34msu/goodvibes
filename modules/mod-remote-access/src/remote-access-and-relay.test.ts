@@ -249,10 +249,10 @@ describe('mod-remote-access', () => {
     expect(decoded.c).toBe('gvrc_secretcode');
 
     // Relay URL validator rejects userinfo, non-loopback ws://, private/metadata IPs
-    expect(() => validateRelayUrl('wss://user:pass@relay.example.test/ws')).toThrow(/credentials/i);
+    expect(() => validateRelayUrl('wss://user:pass@relay.example.test/ws')).toThrow(/name or password in it/);
     expect(() => validateRelayUrl('ws://relay.example.test/ws')).toThrow(/wss:\/\//i);
-    expect(() => validateRelayUrl('wss://169.254.169.254/ws')).toThrow(/metadata|restricted/i);
-    expect(() => validateRelayUrl('wss://10.0.0.5/ws')).toThrow(/restricted/i);
+    expect(() => validateRelayUrl('wss://169.254.169.254/ws')).toThrow(/does not connect to/);
+    expect(() => validateRelayUrl('wss://10.0.0.5/ws')).toThrow(/does not connect to/);
   });
 
   test('Full E2EE bidirectional tunnel over real loopback Bun.serve WebSocket relay server proves zero-knowledge ciphertext, whole streams, and heartbeat', async () => {
@@ -484,7 +484,7 @@ describe('mod-remote-access', () => {
     db.close();
 
     // 3. SSRF-safe DNS-pinned reachability probe (rejects metadata, private DNS rebinding, 3xx redirects, accepts 200 OK)
-    await expect(probeRelayReachability('wss://169.254.169.254/ws')).rejects.toThrow(/metadata|restricted/i);
+    await expect(probeRelayReachability('wss://169.254.169.254/ws')).rejects.toThrow(/does not connect to/);
     await expect(
       probeRelayReachability('wss://rebind.example.test/ws', {
         dnsLookupFn: async () => [{ address: '127.0.0.1' }],
@@ -1090,7 +1090,7 @@ describe('mod-remote-access', () => {
         baseUrl: 'https://goodvibes.example.test',
         offers: ['relay'],
         relayUrl: 'wss://169.254.169.254/ws',
-      })).rejects.toThrow(/metadata|restricted/i);
+      })).rejects.toThrow(/does not connect to/);
       expect(svc.relayCodes.list(true).length).toBe(0);
       expect(db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_pairing_codes').get()?.c).toBe(0);
 
@@ -1185,7 +1185,7 @@ describe('mod-remote-access', () => {
           deviceId: 'dev_ssrf',
           name: 'SSRF Test',
           relayUrl: 'wss://10.0.0.1/ws',
-        })).rejects.toThrow(/restricted/i);
+        })).rejects.toThrow(/does not connect to 10\.0\.0\.1/);
         expect(modDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_relay_codes').get()?.c).toBe(0);
 
         // relay.pairing.mint fails closed when neither relayUrl nor defaultRelayUrl is configured
@@ -1193,7 +1193,7 @@ describe('mod-remote-access', () => {
           deviceId: 'dev_default_qr',
           name: 'Unconfigured Relay QR',
           label: 'Home Workstation',
-        })).rejects.toThrow(/Relay URL is not configured; set remote\.relayUrl or pass relayUrl explicitly/);
+        })).rejects.toThrow(/No relay is set up yet/);
         expect(modDb.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_relay_codes').get()?.c).toBe(0);
 
         // relay.pairing.mint with explicit relayUrl succeeds with full QR!
@@ -3974,7 +3974,7 @@ describe('mod-remote-access', () => {
         expect(() => svc.registerPushSubscription({
           deviceId: activeDev.id,
           endpoint: tooLongEndpoint,
-        })).toThrow(/maximum length/i);
+        })).toThrow(/at most 2,048 characters/);
 
         svc.registerPushSubscription({
           deviceId: activeDev.id,
@@ -4017,7 +4017,7 @@ describe('mod-remote-access', () => {
         expect(svc.isDeviceActive('dev_revoked_0')).toBe(false);
         expect(svc.isDeviceActive('dev_missing')).toBe(false);
 
-        const activeOnly = svc.listDevices(50, { includeRevoked: false });
+        const activeOnly = svc.listDevices({ includeRevoked: false });
         expect(activeOnly.map((d) => d.id)).toEqual([activeDev.id]);
 
         // dispatchPushToAll MUST find and deliver to activeDev despite 210 newer revoked rows!

@@ -10,6 +10,7 @@ import {
   matchesCurrentSwScope,
   takePendingDeepLink,
 } from '../lib/desktop-bridge.ts';
+import { loadPart } from '../lib/lazy-part.ts';
 import {
   getPushOwnerScope,
   PUSH_NEEDS_PASSKEY,
@@ -55,7 +56,7 @@ export interface UseDeepLinksParams {
   readonly pendingApprovalAction: PendingApprovalActionState | null;
   readonly setPendingApprovalAction: Dispatch<SetStateAction<PendingApprovalActionState | null>>;
   readonly setConfirmDenyApproval: Dispatch<SetStateAction<ConfirmDenyApprovalState | null>>;
-  readonly setDestination: Dispatch<SetStateAction<Destination>>;
+  readonly setDestination: (next: Destination) => void;
   readonly setActiveSessionId: Dispatch<SetStateAction<string | undefined>>;
   readonly setSidebarOpen: Dispatch<SetStateAction<boolean>>;
   readonly setPlacesInitialTab: Dispatch<SetStateAction<TabDeepLinkRequest<'mcp' | 'phone'> | undefined>>;
@@ -345,7 +346,7 @@ export function useDeepLinks(params: UseDeepLinksParams): void {
           const targetClient = ownerClient;
           const targetEnvId = ownerEnvId;
           const sub = data.subscription;
-          void import('../lib/push-client.ts')
+          void loadPart(() => import('../lib/push-client.ts'))
             .then(({ syncPushSubscriptionChange }) =>
               syncPushSubscriptionChange(targetClient, sub, { envId: targetEnvId }),
             )

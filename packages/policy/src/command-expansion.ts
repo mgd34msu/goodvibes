@@ -224,19 +224,19 @@ const TEE_HEAD_RE = /\btee\b/;
 const TEE_RAW_DEV_RE = new RegExp(`\\s${RAW_BLOCK_DEV_SUFFIX_SRC}(?=$|[\\s;|&)])`);
 
 export const BUILTIN_NEVER_RUN_PATTERNS: ReadonlyArray<{ readonly test: (s: string) => boolean; readonly label: string }> = [
-  { test: (s) => /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(s), label: 'shell fork bomb' },
-  { test: (s) => /\bmkfs(?:\.[a-z0-9]+)?\b/.test(s), label: 'formatting a filesystem with mkfs' },
+  { test: (s) => /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/.test(s), label: 'a command that starts itself over and over until nothing else can run (fork bomb)' },
+  { test: (s) => /\bmkfs(?:\.[a-z0-9]+)?\b/.test(s), label: 'formatting a disk (mkfs)' },
   {
     test: (s) => s.includes('/dev/') && lineHasOrderedMatch(s, DD_HEAD_RE, DD_OF_RAW_DEV_RE),
-    label: 'overwriting a raw block device with dd',
+    label: 'overwriting a disk (dd)',
   },
   {
     test: (s) => s.includes('/dev/') && new RegExp(`(?:&>>?|>>?|>\\||<>)\\s*${RAW_BLOCK_DEV_SUFFIX_SRC}`).test(s),
-    label: 'redirecting output onto a raw block device',
+    label: 'writing straight onto a disk',
   },
   {
     test: (s) => s.includes('/dev/') && lineHasOrderedMatch(s, TEE_HEAD_RE, TEE_RAW_DEV_RE),
-    label: 'writing directly to a raw block device with tee',
+    label: 'writing straight onto a disk (tee)',
   },
 ];
 

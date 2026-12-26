@@ -125,7 +125,7 @@ describe('Kernel without a decision model', () => {
       engine.setSessionOverrides(outside.id, { turnInputParty: { party: 'other', who: 'channel' } });
       for (const [mode, level] of [['jev-decides', 'high'], ['just-vibes', 'max'], ['yolo', 'yolo']] as const) {
         engine.setPermissionMode(mode, level);
-        expect((await unwatched('echo hi', outside.id)).reason, level).toContain('restricted to read-only');
+        expect((await unwatched('echo hi', outside.id)).reason, level).toContain('may only read');
       }
       expect(sink.listApprovals(false)).toEqual([]);
     } finally {

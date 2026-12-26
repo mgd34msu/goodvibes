@@ -380,12 +380,12 @@ export function createSystemOnePort(config: JudgmentConfig): JudgmentPort {
                 checkCancellation();
                 if (!result || typeof result.model !== 'string' || keys.some((key) => result.model.includes(key)) || !result.answers || !result.usage
                   || ![result.usage.input_tokens, result.usage.output_tokens].every((n) => Number.isFinite(n) && n >= 0)) {
-                  throw new JudgmentError('invalid-response', 'System One returned an invalid result envelope', { reason: 'malformed-response' });
+                  throw new JudgmentError('invalid-response', 'the decision model gave no answer that can be read', { reason: 'malformed-response' });
                 }
                 try { checkAnswers(part.questions, result.answers, requestId); }
                 catch (error) {
                   if (!(error instanceof JudgmentError) || error.kind !== 'invalid-response') throw error;
-                  throw new JudgmentError('invalid-response', 'System One returned answers that do not match the requested questions', { reason: 'malformed-response' });
+                  throw new JudgmentError('invalid-response', 'the decision model answered something else than it was asked', { reason: 'malformed-response' });
                 }
                 if (!acceptsBackendModel(target.endpoint, targetModel, result.model)) throw new JudgmentError('invalid-response', 'the decision model does not match this configured target or its declared alias', { reason: 'model-mismatch' });
                 if (partsModel !== undefined && result.model !== partsModel) {

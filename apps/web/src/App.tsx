@@ -18,9 +18,8 @@ import {
   consumePairingFragment, defaultSameOriginWsUrl, getAppBasePath, HOST_ENV, isDesktopShell, sendDesktopNotification, subscribeDesktopMenuEvents,
   type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
-import { useBegunCommits } from './lib/folder-commits.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
-import { lazy, loadPart } from './lib/lazy-part.ts';
+import { lazy, loadPart, whenIdle } from './lib/lazy-part.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import { dispatchPermissionModeChange, YOLO_MESSAGE } from './lib/permission-mode-guard.ts';
 import { usePersistPluginUiState, usePluginUiPersistence } from './lib/plugin-ui-state.ts';
@@ -30,7 +29,6 @@ import { isMobileViewport, safeGetLocalStorage, safeSetLocalStorage } from './li
 import { forgetEndedSecretDrafts } from './lib/secret-drafts.ts';
 import { keepShareSignIn, setSharePageState, sharePageState } from './lib/share-page.ts';
 import { isStepUpCancelledError, submitConnectionStepUpAssertion } from './lib/step-up-rpc.ts';
-import { useBegunUpdate } from './lib/update-watch.ts';
 import { normalizeDeepLinkPath, type TabDeepLinkRequest, type WorkSubTab } from './lib/work-deeplink.ts';
 import { AppTopbar } from './app/AppTopbar.tsx';
 import { ArtifactsPanelBridge, ClientStateBridge } from './app/ClientStoreBridge.tsx';
@@ -234,6 +232,7 @@ export {
   type AppPaletteContext, type AppSlashCommandContext, type SignOutResetHooks, type WebAuthnStepUpRequest,
 };
 
+const AfterStart = lazy(() => import('./components/AfterStart.tsx').then((m) => ({ default: m.AfterStart })));
 const AppSidebar = lazy(() => import('./app/AppSidebar.tsx').then((m) => ({ default: m.AppSidebar })));
 const LazyCommandPaletteHost = lazy(() => import('./app/LazyCommandPaletteHost.tsx').then((m) => ({ default: m.LazyCommandPaletteHost })));
 const ConfirmDialog = lazy(() => import('./components/Overlays.tsx').then((m) => ({ default: m.ConfirmDialog })));
@@ -468,6 +467,7 @@ export function App() {
   }, [resetPluginUiState]);
 
   const onSwitchEnvironmentResetUi = useCallback((): void => {
+    setSettingsOpen(false);
     setConfirmDeleteId(null);
     setPreservedWorktreeConfirm(null);
     setConfirmYoloPending(null);
@@ -555,8 +555,6 @@ export function App() {
     onSignOutResetUi,
   });
 
-  useBegunUpdate(activeClientState, notify);
-  useBegunCommits(activeClientState, activeEnvId, notify);
   usePersistPluginUiState(activeEnvId, signedOut, {
     inspectorTab,
     selectedPluginPanelKey,
@@ -761,6 +759,14 @@ export function App() {
     if (panelKey) setActivePluginPageKey(panelKey);
   }, []);
 
+  /** What a link leads to is not to come up behind the settings or the search. */
+  const showLinked = useCallback((next: Destination): void => {
+    setDestination(next);
+    setSettingsOpen(false);
+    setPaletteOpen(false);
+    setShortcutsOpen(false);
+  }, []);
+
   useDeepLinks({
     rawClientRef,
     clientRef,
@@ -772,7 +778,7 @@ export function App() {
     pendingApprovalAction,
     setPendingApprovalAction,
     setConfirmDenyApproval,
-    setDestination,
+    setDestination: showLinked,
     setActiveSessionId,
     setSidebarOpen,
     setPlacesInitialTab,
@@ -906,6 +912,8 @@ export function App() {
   useEffect(() => {
     if (connection === 'connected') void checkForPwaUpdate().catch(() => undefined);
   }, [connection]);
+  const [isAfterStart, setIsAfterStart] = useState(false);
+  useEffect(() => whenIdle(() => setIsAfterStart(true)), []);
 
   useEffect(() => {
     const activeClient = activeClientState ?? clientRef.current;
@@ -2152,6 +2160,11 @@ export function App() {
         {activePhoneExecutor && clientRef.current && (
           <Suspense fallback={null}>
             <PhoneAnswers client={clientRef.current} executor={activePhoneExecutor} onNotify={notify} />
+          </Suspense>
+        )}
+        {isAfterStart && (
+          <Suspense fallback={null}>
+            <AfterStart client={activeClientState} computer={activeEnvId} store={clientStore} onNotify={notify} />
           </Suspense>
         )}
       </ToastStack>

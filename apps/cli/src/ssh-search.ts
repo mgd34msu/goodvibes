@@ -17,6 +17,7 @@ import {
   type ToolRunOutput,
 } from '@goodvibes/tools-core';
 import { throughLinks, type JudgedCall } from './ssh-files.ts';
+import { PYTHON_SSH_IGNORED } from './ssh-ignored.ts';
 
 /** The part that runs on the other computer: `file-walk.ts`, `search-in-file.ts`, `text-search.ts` and `pattern-scan.ts` in Python. */
 export const PYTHON_SSH_SEARCH = String.raw`
@@ -41,17 +42,7 @@ def is_secret(path):
     or any(len(name) > len(end) and name.endswith(end) for end in SECRET["endings"])
   )
 
-class NamePattern:
-  # "parts" is what is before, between and after the stars of a name. Each is looked for where it comes first after the one
-  # before, so that nothing is tried a second time.
-  def __init__(self, parts):
-    self.first, *self.others = [re.compile(part + ("\\Z" if i + 1 == len(parts) else ""), re.S) for i, part in enumerate(parts)]
-
-  def fits(self, name):
-    found = self.first.match(name)
-    for part in self.others:
-      found = found and part.search(name, found.end())
-    return found is not None
+${PYTHON_SSH_IGNORED}
 
 def steps_of(alternatives):
   return [[
@@ -109,32 +100,36 @@ def entries_of(fd):
     if stat.S_ISDIR(mode) or stat.S_ISREG(mode):
       yield name, stat.S_ISDIR(mode)
 
-def walk_files(top, below, wanted, is_left_out, unreadable, unnamed):
+def walk_files(top, below, wanted, is_left_out, unreadable, unnamed, named=None):
   # The files in and below a folder that fit, in the order of their paths, each with the open folder it is in. Every folder
-  # is opened in the one before, so that a link that takes the place of one meanwhile leads nowhere else.
+  # is opened in the one before, so that a link that takes the place of one meanwhile leads nowhere else. With "named", what
+  # is ignored is left out, and otherwise what is made or installed.
   open_folders = []
-  def enter(fd, path, steps):
+  def enter(fd, own, path, steps, above):
     left = []
-    open_folders.append((fd, left))
-    for name, is_folder in entries_of(fd):
-      if name.lower() == ".goodvibes":
-        continue
+    open_folders.append((fd, left, None))
+    entries = [entry for entry in entries_of(fd) if entry[0].lower() != ".goodvibes"]
+    ignored = None
+    if above:
+      there = {name for name, _ in entries if name == ".git" or name.endswith("ignore")}
+      ignored = above.inside(own, fd, os.path.join(ROOT, below, path), there.__contains__)
+      open_folders[-1] = fd, left, ignored
+    for name, is_folder in entries:
       shown = os.fsencode(name).decode("utf-8", "replace")
-      fits, inside, is_unnamed = fitting(wanted, steps, shown, "folder" if is_folder else "file")
-      if not is_folder:
-        if fits and not is_left_out(path + shown):
-          left.append((shown, name, path + shown, None))
-      elif inside:
-        if not is_left_out(path + shown + "/"):
-          left.append((shown + "/", name, path + shown + "/", inside))
+      fits, inside, is_unnamed = fitting(wanted, steps, shown, "any" if ignored else "folder" if is_folder else "file")
+      if inside if is_folder else fits:
+        full = path + shown + ("/" if is_folder else "")
+        if (not ignored or is_to_search(name, path + shown, is_folder, fits, ignored, named)) and not is_left_out(full):
+          left.append((shown + "/" if is_folder else shown, name, full, inside if is_folder else None))
       elif is_unnamed and len(unnamed) < RULES["mostUnnamed"]:
         unnamed.append(below + path + shown)
     left.sort(key=lambda entry: entry[0].encode("utf-16-be"), reverse=True)
   try:
     if top is not None:
-      enter(top, "", [(n, 0) for n in range(len(wanted))])
+      folder = os.path.join(ROOT, below).rstrip("/") or "/"
+      enter(top, os.path.basename(folder), "", [(n, 0) for n in range(len(wanted))], ignored_above(folder) if named else None)
     while open_folders:
-      fd, left = open_folders[-1]
+      fd, left, ignored = open_folders[-1]
       if not left:
         open_folders.pop()
         if fd != top:
@@ -146,12 +141,12 @@ def walk_files(top, below, wanted, is_left_out, unreadable, unnamed):
         continue
       go_on_reading()
       try:
-        enter(os.open(name, FOLDER, dir_fd=fd), path, inside)
+        enter(os.open(name, FOLDER, dir_fd=fd), name, path, inside, ignored)
       except OSError as err:
         if err.errno not in NOTHING_THERE:
           unreadable.append(below + path[:-1])
   finally:
-    for fd, _ in open_folders:
+    for fd, _, _ in open_folders:
       if fd != top:
         os.close(fd)
 
@@ -714,6 +709,12 @@ class WantedPattern:
       where = end if end > start else end + 1
       found.go_on()
 
+def is_folder_in(fd, path):
+  try:
+    return stat.S_ISDIR(os.stat(path, dir_fd=fd, follow_symlinks=False).st_mode)
+  except (OSError, ValueError):
+    return False
+
 def find_text(params):
   found = Found(params)
   excluded = steps_of(params.get("notFiles"))
@@ -727,7 +728,9 @@ def find_text(params):
     elif below and is_secret(below + "_"):
       found.unreadable.clear()
     else:
-      for path, name, folder in walk_files(top, below, steps_of(params["files"]), is_left_out, found.unreadable, []):
+      # It can also be the name of a folder, and then all that is in it is meant.
+      files = params["inFolder"] if top is not None and params.get("inFolder") and is_folder_in(top, params["inFolder"]["named"]["folder"]) else params
+      for path, name, folder in walk_files(top, below, steps_of(files["files"]), is_left_out, found.unreadable, [], files["named"]):
         found.is_at_least = found.is_at_least or found.is_over()
         if found.is_at_least:
           break

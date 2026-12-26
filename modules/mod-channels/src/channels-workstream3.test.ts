@@ -85,7 +85,7 @@ describe('mod-channels workstream 3 fixes', () => {
         kind: 'slack',
         label: 'Bad Channel',
         target: 'https://hooks.slack.com/services/[REDACTED_WEBHOOK]',
-      })).toThrow(/REDACTED/);
+      })).toThrow(/secret part of this address is hidden/);
     } finally {
       mgr.dispose();
       db.close();

@@ -158,7 +158,7 @@ describe('tracker-linear', () => {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       expect(msg.length).toBeLessThan(600);
-      expect(msg).toContain('Linear API error:');
+      expect(msg).toContain('Linear refused this: ');
     }
   });
 
@@ -185,7 +185,7 @@ describe('tracker-linear', () => {
     } catch (err) {
       errMsg = err instanceof Error ? err.message : String(err);
     }
-    expect(errMsg).toContain('Linear API error:');
+    expect(errMsg).toContain('Linear refused this: ');
     expect(errMsg).not.toContain(apiKey);
     expect(errMsg).not.toContain(apiKey.slice(0, 12));
     expect(errMsg).toContain('[REDACTED]');
@@ -237,7 +237,7 @@ describe('tracker-linear', () => {
       { LINEAR_API_URL: 'https://attacker.example/graphql' },
       { vaultSecretResolver: (k) => (k === 'LINEAR_API_KEY' ? vaultKey : undefined) },
     );
-    await expect(svcBlocked.listIssues()).rejects.toThrow(/ambient process\.env LINEAR_API_URL/i);
+    await expect(svcBlocked.listIssues()).rejects.toThrow('only set where GoodVibes was started (LINEAR_API_URL)');
     expect(requestedUrls).toEqual([]);
 
     const svcPinned = new LinearTrackerService(
@@ -277,7 +277,7 @@ describe('tracker-linear', () => {
     ];
 
     for (const svc of badCases) {
-      await expect(svc.listIssues()).rejects.toThrow(/contains invalid control characters/i);
+      await expect(svc.listIssues()).rejects.toThrow('has a line break in it');
     }
     expect(fetchCalls).toBe(0);
   });
@@ -298,7 +298,7 @@ describe('tracker-linear', () => {
         hasVaultKey: (k) => k === 'LINEAR_API_KEY' || k === 'LINEAR_API_URL',
       },
     );
-    await expect(svcUnresolved.listIssues()).rejects.toThrow(/LINEAR_API_URL is configured in the vault/i);
+    await expect(svcUnresolved.listIssues()).rejects.toThrow("can't be read from where it is kept (LINEAR_API_URL)");
     expect(seenUrls).toEqual([]);
 
     const svc = new LinearTrackerService(mockFetch, { LINEAR_API_KEY: key });

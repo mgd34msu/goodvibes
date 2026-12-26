@@ -94,7 +94,7 @@ export function judgmentConfigFromEnv(
   overrides: Partial<Omit<JudgmentConfig, 'endpoint'>> = {},
 ): JudgmentConfig {
   const baseURL = env['TYPESAFE_BASE_URL']?.trim() || HOSTED_BASE_URL;
-  if (!validEndpointURL(baseURL)) throw new JudgmentError('invalid-request', 'invalid System One endpoint URL; credentials, query, fragment, and metadata hosts are not allowed');
+  if (!validEndpointURL(baseURL)) throw new JudgmentError('invalid-request', "the address of the decision model can't be used; it takes a plain address without sign-in data, ? or #");
   const kind = endpointKind(baseURL);
   const apiKey = env['GOODVIBES_DECISION_API_KEY']?.trim() || env['TYPESAFE_API_KEY']?.trim() || '';
   if (!apiKey && kind !== 'local') {

@@ -8,6 +8,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+import { movedText, refusalOf, refusalSaid } from './refusals.ts';
 
 export interface SlackSocketEnvelope {
   readonly envelope_id?: string | undefined;
@@ -179,7 +180,7 @@ export class SlackSocketModeClient {
   async openSocketUrl(): Promise<string> {
     const appToken = this.options.appToken.trim();
     if (!appToken || isUnresolvedSecretValue(appToken)) {
-      throw new Error('Slack appToken is missing, malformed, or contains an unresolved secret reference');
+      throw new Error('The saved token for the Slack app is not one (SLACK_APP_TOKEN).');
     }
     const fetchImpl = this.options.fetchImpl ?? fetch;
     const openApiUrl = 'https://slack.com/api/apps.connections.open';
@@ -188,7 +189,7 @@ export class SlackSocketModeClient {
     const ac = new AbortController();
     this.bootstrapAbort = ac;
     const timer = setTimeout(() => {
-      try { ac.abort(new Error('Slack apps.connections.open timed out after 15000ms')); } catch { /* ignore */ }
+      try { ac.abort(new Error('Slack did not answer within 15 seconds.')); } catch { /* ignore */ }
     }, 15_000);
     unrefTimer(timer);
     try {
@@ -199,7 +200,7 @@ export class SlackSocketModeClient {
         resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'POST', headers, signal: ac.signal });
         if (resp.status >= 300 && resp.status < 400) {
           await resp.body?.cancel().catch(() => {});
-          throw new Error(`Slack apps.connections.open redirect rejected (HTTP ${resp.status})`);
+          throw new Error(movedText('Slack', resp.status));
         }
       } else {
         resp = await fetchImpl(openApiUrl, {
@@ -210,22 +211,17 @@ export class SlackSocketModeClient {
         });
       }
       if (!resp.ok) {
-        await resp.body?.cancel().catch(() => {});
-        if (resp.status === 401 || resp.status === 403) {
-          throw new SlackFatalAuthError(`Slack apps.connections.open auth failed: HTTP ${resp.status}`);
-        }
-        throw new Error(`Slack apps.connections.open failed: HTTP ${resp.status}`);
+        const { text } = await refusalOf('Slack', resp);
+        throw resp.status === 401 || resp.status === 403 ? new SlackFatalAuthError(text) : new Error(text);
       }
       const rawData = await readBoundedJsonWithAbort(resp, 64 * 1024, 'Slack connections.open', ac.signal);
       const data = (rawData && typeof rawData === 'object' && !Array.isArray(rawData))
         ? (rawData as { ok?: boolean; url?: string; error?: string })
         : {};
       if (!data.ok || typeof data.url !== 'string' || !data.url) {
-        const errCode = typeof data.error === 'string' ? data.error : 'unknown error';
-        if (SLACK_FATAL_AUTH_ERRORS.has(errCode)) {
-          throw new SlackFatalAuthError(`Slack Socket Mode auth rejected: ${errCode}`);
-        }
-        throw new Error(`Slack Socket Mode rejected: ${errCode}`);
+        const said = typeof data.error === 'string' ? data.error : undefined;
+        const { text } = refusalSaid('Slack', said);
+        throw said !== undefined && SLACK_FATAL_AUTH_ERRORS.has(said) ? new SlackFatalAuthError(text) : new Error(text);
       }
       const parsed = new URL(data.url);
       if (parsed.username || parsed.password) {

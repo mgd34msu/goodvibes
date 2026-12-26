@@ -177,7 +177,7 @@ describe('mod-remote-access workstream 3 fixes', () => {
         expectedIssuer: 'https://idp.example.com',
         jwks,
       }),
-    ).toThrow(/allowlist/i);
+    ).toThrow(/is not among the email addresses/);
 
     // Rejected when email claim is absent while allowlist is active
     expect(() =>
@@ -186,6 +186,6 @@ describe('mod-remote-access workstream 3 fixes', () => {
         expectedIssuer: 'https://idp.example.com',
         jwks,
       }),
-    ).toThrow(/email claim is required/i);
+    ).toThrow(/did not say the one of this account/);
   });
 });

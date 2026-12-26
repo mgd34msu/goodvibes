@@ -53,29 +53,37 @@ const WELL_KNOWN_OP_ENV_KEYS: readonly string[] = [
   'OP_ISO_TIMESTAMPS',
 ];
 
+const REFERENCE_SHAPE = 'A 1Password reference looks like op://vault/item/field. 1Password copies it with "Copy Secret Reference".';
+
 export function validateOpSecretRef(raw: string): string {
   const ref = raw.trim();
   if (!ref.startsWith('op://')) {
-    throw new Error('1Password reference must start with op://');
+    throw new Error(REFERENCE_SHAPE);
   }
   const rest = ref.slice('op://'.length);
   const parts = rest.split('/');
   if (parts.length < 3 || parts.length > 4) {
-    throw new Error('1Password reference must have shape op://<vault>/<item>/[section/]<field>');
+    throw new Error(REFERENCE_SHAPE);
   }
   for (const part of parts) {
     const trimmed = part.trim();
     if (!trimmed || trimmed === '.' || trimmed === '..' || trimmed.startsWith('-') || UNSAFE_SEG_RE.test(part)) {
-      throw new Error('Invalid segment in 1Password op:// reference');
+      throw new Error(trimmed ? `"${redactLocalText(trimmed)}" can't be part of a 1Password reference.` : REFERENCE_SHAPE);
     }
   }
   return ref;
 }
 
+/** Why the program of 1Password failed, in its own words. */
+function said({ exitCode, stdout, stderr }: { readonly exitCode: number; readonly stdout: string; readonly stderr: string }, secrets: readonly string[]): string {
+  const words = redactLocalText(stderr || stdout, secrets).trim();
+  return words ? `1Password says: ${words}` : `The program of 1Password ended with ${exitCode} and said nothing.`;
+}
+
 function validateVaultName(raw: string): string {
   const vault = raw.trim();
   if (!SAFE_VAULT_RE.test(vault)) {
-    throw new Error(`Invalid 1Password vault name: "${redactLocalText(vault)}"`);
+    throw new Error(`"${redactLocalText(vault)}" can't be the name of a vault in 1Password.`);
   }
   return vault;
 }
@@ -94,6 +102,9 @@ export class OnePasswordService {
     private readonly options?: OnePasswordServiceOptions,
   ) {
     this.runner = runner ?? (async (args) => {
+      if (Bun.which('op', { PATH: process.env['PATH'] ?? '' }) === null) {
+        throw new Error('The program of 1Password for the terminal, op, is not installed on this computer.');
+      }
       const safeConnectHost = this.validateConnectHost();
       if (safeConnectHost !== undefined) {
         await assertSafeServiceBaseUrlResolved(safeConnectHost, '1Password Connect host');
@@ -145,7 +156,8 @@ export class OnePasswordService {
         cwd: ensurePrivateSafeTmpCwd('goodvibes-1password'),
         env: opEnv,
         timeoutMs: 15_000,
-        maxOutputBytes: 512 * 1024,
+        // Each entry in the list takes a few hundred bytes, and a vault can have many thousands.
+        maxOutputBytes: 32 * 1024 * 1024,
         allowSecretEnvKeys: [],
       });
       return {
@@ -171,7 +183,7 @@ export class OnePasswordService {
     const hasVaultAuth = Boolean(vaultConnectToken || vaultServiceAccountToken || hasVaultSession);
     if (hasVaultAuth && !vaultConnectHost && envConnectHost) {
       throw new Error(
-        'Refusing to pair vault-stored 1Password credentials with ambient process.env OP_CONNECT_HOST; store OP_CONNECT_HOST in the encrypted vault or unset ambient OP_CONNECT_HOST.',
+        'The sign-in for 1Password is saved in GoodVibes, but the address of its Connect server (OP_CONNECT_HOST) is only set in the environment GoodVibes was started in. Save the address in GoodVibes too, or take it out of the environment.',
       );
     }
     const rawHost = hasVaultAuth
@@ -217,18 +229,18 @@ export class OnePasswordService {
     const secrets = this.getRedactionSecrets();
     const res = await this.runner(args);
     if (res.exitCode !== 0) {
-      throw new Error(`1Password item list failed (${res.exitCode}): ${redactLocalText(res.stderr || res.stdout, secrets).trim()}`);
+      throw new Error(said(res, secrets));
     }
     if (res.truncated) {
-      throw new Error('1Password item list output exceeded maximum allowed size and was truncated; narrow the query by specifying a vault.');
+      throw new Error('The list of 1Password is too long to be read at once. Enter the name of a vault.');
     }
     const trimmedOut = res.stdout.trim();
     if (!trimmedOut) return [];
     let rows: unknown;
     try {
       rows = JSON.parse(trimmedOut) as unknown;
-    } catch (err) {
-      throw new Error(`1Password item list returned invalid JSON: ${redactLocalText(err instanceof Error ? err.message : String(err), secrets)}`);
+    } catch {
+      throw new Error('GoodVibes does not understand the answer of 1Password.');
     }
     return (Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : []).map((r) => {
       const v = (r['vault'] ?? {}) as Record<string, unknown>;
@@ -251,10 +263,10 @@ export class OnePasswordService {
     const secrets = this.getRedactionSecrets();
     const res = await this.runner(['read', '--no-newline', '--', ref]);
     if (res.exitCode !== 0) {
-      throw new Error(`1Password read failed (${res.exitCode}): ${redactLocalText(res.stderr, secrets).trim()}`);
+      throw new Error(said({ ...res, stdout: '' }, secrets));
     }
     if (res.truncated) {
-      throw new Error('1Password secret output exceeded maximum allowed size and was truncated; refusing to return partial secret value.');
+      throw new Error('What 1Password keeps there is too long for a password or key.');
     }
     return res.stdout;
   }

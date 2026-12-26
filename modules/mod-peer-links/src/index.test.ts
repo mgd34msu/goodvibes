@@ -221,7 +221,7 @@ describe('mod-peer-links', () => {
       store.revokeLink(link.id);
       await expect(
         store.forwardHandoffChunks(link.id, {}, [], {}, { bearerToken }),
-      ).rejects.toThrow(/Active peer link not found/i);
+      ).rejects.toThrow(/no longer linked/);
     } finally {
       db.close();
     }

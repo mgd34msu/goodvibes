@@ -23,8 +23,6 @@ const DEFAULT_MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 const RECENT_COMMITS = 50;
 /** A bundle is smaller than the same objects on the disk; beyond this many times the limit none is tried. */
 const DISK_TO_BUNDLE = 4;
-/** For what reads or writes all files or all of the history. */
-const LONG_GIT_TIMEOUT_MS = 10 * 60_000;
 
 const STRICT_SHA_RE = /^[0-9a-f]{40,64}$/i;
 const STRICT_SHA256_RE = /^[0-9a-f]{64}$/i;
@@ -183,7 +181,6 @@ async function runHardenedBundleGit(
   options?: Pick<GitExecOptions, 'extraRwBinds' | 'extraRoBinds'> & VcsContainmentOptions,
 ): Promise<{ readonly ok: boolean; readonly stdout: string; readonly stderr: string }> {
   return execHardenedGit(cwd, [...FSCK_FLAGS, ...args], {
-    timeoutMs: LONG_GIT_TIMEOUT_MS,
     maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
     ...containmentOf(options),
     ...(options?.extraRwBinds !== undefined ? { extraRwBinds: options.extraRwBinds } : {}),
@@ -195,7 +192,6 @@ async function runHardenedBundleGit(
 async function gitOutput(cwd: string, args: readonly string[], doing: string, options: GitExecOptions): Promise<string> {
   const res = await execHardenedGit(cwd, args, {
     maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
-    timeoutMs: LONG_GIT_TIMEOUT_MS,
     ...options,
   });
   if (!res.ok || res.truncated) {
@@ -261,7 +257,6 @@ async function withTemporaryIndex<T>(
       env: { GIT_INDEX_FILE: join(dir, 'index') },
       extraRwBinds: [dir],
       exactFiles: true,
-      timeoutMs: LONG_GIT_TIMEOUT_MS,
     }, dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -332,7 +327,7 @@ async function commitWorktree(
 
   let staged: StoredFiles | undefined;
   if (headSha) {
-    const written = await execHardenedGit(worktree, ['write-tree'], { ...c, timeoutMs: LONG_GIT_TIMEOUT_MS });
+    const written = await execHardenedGit(worktree, ['write-tree'], c);
     if (written.ok) {
       const headTree = await gitOutput(worktree, ['rev-parse', `${headSha}^{tree}`], 'read the last commit', c);
       if (written.stdout.trim() !== headTree.trim()) staged = await storeTree(worktree, written.stdout.trim(), headSha, c);
@@ -787,7 +782,7 @@ export async function materializeHandoffWorktree(input: {
     });
     if (input.stagedSha) await gitOutput(worktree.path, ['read-tree', input.stagedSha], 'stage what was staged', c);
     // Its exit code only says that files differ, which is what changes are.
-    await execHardenedGit(worktree.path, ['update-index', '-q', '--refresh'], { ...c, timeoutMs: LONG_GIT_TIMEOUT_MS });
+    await execHardenedGit(worktree.path, ['update-index', '-q', '--refresh'], c);
     return { worktreePath: worktree.path, branchName };
   } catch (err) {
     await removeManagedWorktree(repoRoot, worktree.path, { ...c, force: true, deleteBranch: true, branchName }).catch(() => {});

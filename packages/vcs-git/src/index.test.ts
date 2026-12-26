@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runContained } from '@goodvibes/sandbox';
@@ -407,6 +407,41 @@ describe('vcs-git', () => {
         (n) => (n.startsWith('gv-git-idx-') || n.startsWith('gv-index-') || n.startsWith('gv-restore-index-')) && !beforeEntries.has(n),
       );
       expect(afterEntries).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a checkpoint after another one holds every change, whatever the settings of the repository, and going back writes only the changed files', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-kept-index-'));
+    const git = (...args: string[]) => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
+    const [changed, still] = [join(dir, 'changed.txt'), join(dir, 'still.txt')];
+    try {
+      await git('init', '-b', 'main');
+      await git('config', 'user.email', 'test@goodvibes.local');
+      await git('config', 'user.name', 'GoodVibes Test');
+      writeFileSync(join(dir, '.gitattributes'), 'still.txt text\n');
+      writeFileSync(changed, 'one');
+      writeFileSync(still, 'a\r\nb\r\n');
+      await git('add', '-A');
+      await git('commit', '-m', 'init');
+      for (const [key, value] of [['core.ignoreStat', 'true'], ['core.checkStat', 'minimal'], ['core.trustctime', 'false'], ['core.splitIndex', 'true'], ['index.skipHash', 'true']] as const) {
+        await git('config', key, value);
+      }
+      const { mtimeMs: writtenAt } = lstatSync(still);
+      const { atime, mtime } = lstatSync(changed);
+      const checkpoints = [];
+      for (const [i, text] of ['one', 'two', 'six'].entries()) {
+        writeFileSync(changed, text);
+        utimesSync(changed, atime, mtime);
+        checkpoints.push(await createHiddenCheckpoint({ cwd: dir, sessionId: 's-kept', turnNumber: i }));
+      }
+      for (const [i, text] of [[1, 'two'], [0, 'one'], [2, 'six']] as const) {
+        await restoreHiddenCheckpoint({ cwd: dir, checkpoint: checkpoints[i]! });
+        expect(readFileSync(changed, 'utf8')).toBe(text);
+      }
+      expect(readFileSync(still, 'utf8')).toBe('a\r\nb\r\n');
+      expect(lstatSync(still).mtimeMs).toBe(writtenAt);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

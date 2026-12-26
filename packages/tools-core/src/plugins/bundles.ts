@@ -63,7 +63,6 @@ export {
 export const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 export const MAX_BUNDLE_ENTRIES = 4_096;
 export const MAX_MARKETPLACE_INDEX_BYTES = 4 * 1024 * 1024;
-export const BUNDLE_FETCH_TIMEOUT_MS = 60_000;
 export const MAX_BUNDLE_REDIRECTS = 5;
 export const RESERVED_GRANT_FILENAME = '.bundle-grant.json';
 export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
@@ -412,17 +411,9 @@ export async function fetchAndVerifyBundle(
       if (!LOOPBACK_BUNDLE_HOSTS.has(dest.url.hostname.toLowerCase())) {
         allowLoopback = false;
       }
-      const signal = AbortSignal.timeout(BUNDLE_FETCH_TIMEOUT_MS);
       resp = useRealTransport
-        ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, {
-            method: 'GET',
-            signal,
-          })
-        : await fetcher(dest.url.toString(), {
-            method: 'GET',
-            redirect: 'manual',
-            signal,
-          });
+        ? await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { method: 'GET', isOpenEnded: true })
+        : await fetcher(dest.url.toString(), { method: 'GET', redirect: 'manual' });
       if (resp.status >= 300 && resp.status < 400) {
         const loc = resp.headers.get('location');
         await resp.body?.cancel().catch(() => {});
@@ -534,12 +525,10 @@ export async function fetchAndVerifyBundle(
       args: readonly string[],
       cwd: string,
       maxStdoutBytes: number,
-      timeoutMs: number,
     ): Promise<{
       readonly exitCode: number;
       readonly stdout: Uint8Array;
       readonly stderr: Uint8Array;
-      readonly timedOut: boolean;
       readonly exceededCap: boolean;
     }> => {
       const proc = spawnContainedProcess([...args], {
@@ -551,7 +540,6 @@ export async function fetchAndVerifyBundle(
         env: gitEnv,
         allowDangerousEnvKeys: ['GIT_CONFIG_GLOBAL'],
       });
-      let timedOut = false;
       let exceededCap = false;
       let killTimer: ReturnType<typeof setTimeout> | undefined;
       const terminateProc = (): void => {
@@ -563,11 +551,6 @@ export async function fetchAndVerifyBundle(
           unrefTimer(killTimer);
         }
       };
-      const timeoutTimer = setTimeout(() => {
-        timedOut = true;
-        terminateProc();
-      }, Math.max(1, timeoutMs));
-      unrefTimer(timeoutTimer);
 
       try {
         const [stdout, stderr, exitCode] = await Promise.all([
@@ -580,15 +563,12 @@ export async function fetchAndVerifyBundle(
           }),
           proc.exited,
         ]);
-        return { exitCode, stdout, stderr, timedOut, exceededCap };
+        return { exitCode, stdout, stderr, exceededCap };
       } finally {
-        clearTimeout(timeoutTimer);
         if (killTimer) clearTimeout(killTimer);
       }
     };
 
-    const deadlineMs = Date.now() + BUNDLE_FETCH_TIMEOUT_MS;
-    const remainingTimeoutMs = (): number => Math.max(1, deadlineMs - Date.now());
     const tmpDir = mkdtempSync(join(tmpdir(), 'gv-git-bundle-'));
     try {
       // Fast path: try `git archive --remote` first (supported by SSH/git-daemon/custom remotes).
@@ -604,13 +584,9 @@ export async function fetchAndVerifyBundle(
         remoteArchiveArgs,
         tmpDir,
         MAX_BUNDLE_BYTES,
-        remainingTimeoutMs(),
       );
       if (remoteRes.exceededCap) {
         throw new BundlePinRefusal(`Git bundle archive exceeded ${MAX_BUNDLE_BYTES} byte limit.`);
-      }
-      if (remoteRes.timedOut) {
-        throw new BundlePinRefusal(`git archive timed out after ${BUNDLE_FETCH_TIMEOUT_MS}ms.`);
       }
       if (remoteRes.exitCode === 0) {
         bytes = remoteRes.stdout;
@@ -625,11 +601,7 @@ export async function fetchAndVerifyBundle(
           [...gitBaseArgs, 'init', '--bare', '--quiet', bareRepoDir],
           tmpDir,
           64 * 1024,
-          remainingTimeoutMs(),
         );
-        if (initRes.timedOut) {
-          throw new BundlePinRefusal(`git init timed out after ${BUNDLE_FETCH_TIMEOUT_MS}ms.`);
-        }
         if (initRes.exitCode !== 0) {
           const initErr = new TextDecoder('utf-8').decode(initRes.stderr).trim();
           throw new BundlePinRefusal(`git archive failed (exit ${remoteRes.exitCode}: ${remoteErr}); bare fallback init failed (exit ${initRes.exitCode}): ${initErr}`);
@@ -649,11 +621,7 @@ export async function fetchAndVerifyBundle(
           ],
           tmpDir,
           64 * 1024,
-          remainingTimeoutMs(),
         );
-        if (fetchRes.timedOut) {
-          throw new BundlePinRefusal(`git fetch timed out after ${BUNDLE_FETCH_TIMEOUT_MS}ms.`);
-        }
         if (fetchRes.exitCode !== 0) {
           const fetchErr = new TextDecoder('utf-8').decode(fetchRes.stderr).trim();
           throw new BundlePinRefusal(
@@ -665,13 +633,9 @@ export async function fetchAndVerifyBundle(
           [...gitBaseArgs, '-C', bareRepoDir, 'archive', '--format=tar', 'FETCH_HEAD'],
           tmpDir,
           MAX_BUNDLE_BYTES,
-          remainingTimeoutMs(),
         );
         if (localArchiveRes.exceededCap) {
           throw new BundlePinRefusal(`Git bundle archive exceeded ${MAX_BUNDLE_BYTES} byte limit.`);
-        }
-        if (localArchiveRes.timedOut) {
-          throw new BundlePinRefusal(`git archive timed out after ${BUNDLE_FETCH_TIMEOUT_MS}ms.`);
         }
         if (localArchiveRes.exitCode !== 0) {
           const localErr = new TextDecoder('utf-8').decode(localArchiveRes.stderr).trim();

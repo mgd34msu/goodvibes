@@ -35,6 +35,11 @@ export class KeptInMemory {
     if (!this.hasRoom(this.chars)) throw new TooLargeError(`${this.what} is too large for the free memory of this computer (more than ${sizeText(this.chars)}).`);
   }
 
+  /** How much came, in characters. */
+  get length(): number {
+    return this.chars;
+  }
+
   /** Nothing of it is kept any more. */
   clear(): void {
     this.chars = 0;

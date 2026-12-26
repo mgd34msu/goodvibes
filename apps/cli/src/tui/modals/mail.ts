@@ -1,5 +1,5 @@
 /** The mail in the terminal: the mails of a folder, and one of them with its files and its text. */
-import { fileSizeText, mailTextWithFiles } from '@goodvibes/contracts';
+import { fileSizeText, MAIL_IS_INCOMPLETE, mailTextWithFiles } from '@goodvibes/contracts';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import { rowsInView, type RowsView } from '../paged-rows.ts';
 import {
@@ -49,12 +49,13 @@ export interface Mail {
   readonly body: string;
   readonly receivedAt: number;
   readonly attachments?: readonly MailFile[] | undefined;
+  readonly isIncomplete?: boolean | undefined;
 }
 
 export interface OpenedMail {
-  readonly mail: Mail;
+  mail: Mail;
   /** The whole text is still on its way. */
-  readonly isLoading: boolean;
+  isLoading: boolean;
   /** One of its files, shown here as text. */
   readonly shownFile?: { readonly name: string; readonly text: string } | undefined;
   fileIndex: number;
@@ -104,6 +105,7 @@ function openedParts(screen: MailScreen, opened: OpenedMail, { cols, rows }: Dra
     ...(mail.toAddr ? [`To: ${oneLine(mail.toAddr)}`] : []),
     ...(mail.replyTo ? [`Reply to: ${oneLine(mail.replyTo)}`] : []),
     new Date(mail.receivedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }),
+    ...(mail.isIncomplete ? [MAIL_IS_INCOMPLETE] : []),
   ].flatMap((line) => wrapAnsiLine(line, layout.innerWidth).slice(0, 4));
   const files = shownFile ? [] : mail.attachments ?? [];
   // Many files leave room for the text; the list of them scrolls.

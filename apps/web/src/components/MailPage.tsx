@@ -2,12 +2,14 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, PenLine, Reply } from 'lucide-react';
 import {
   mailSenders,
+  openMail,
   otherSenderNotice,
   replyStart,
   senderOfAccount,
   type GoodVibesClient,
   type MailAccounts,
 } from '@goodvibes/client-runtime';
+import { MAIL_IS_INCOMPLETE } from '@goodvibes/contracts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { forgetUnsentMail, keepUnsentMail, unsentMail, type UnsentMail } from '../lib/unsent-mail.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
@@ -42,6 +44,7 @@ interface Mail {
   readonly accountId?: string | undefined;
   readonly receivedAt: number;
   readonly attachments?: readonly MailAttachment[] | undefined;
+  readonly isIncomplete?: boolean | undefined;
 }
 
 const NO_MAILS: readonly Mail[] = [];
@@ -96,6 +99,7 @@ function OpenedMail({ mail, isLoading, client, onNotify }: {
         From: {mail.fromAddr}{mail.toAddr ? ` · To: ${mail.toAddr}` : ''}
         {mail.replyTo ? ` · Reply to: ${mail.replyTo}` : ''} · {mailTime(mail.receivedAt)}
       </div>
+      {mail.isIncomplete && <div className="gv-muted">{MAIL_IS_INCOMPLETE}</div>}
       {isLoading
         ? <div className="gv-muted">Loading…</div>
         : <MailContent client={client} body={mail.body} attachments={mail.attachments} onNotify={onNotify} />}
@@ -216,16 +220,18 @@ export function MailPage(props: {
     setWritten(mail);
     setAsked((n) => n + 1);
   };
-  const openMail = async (mail: Mail): Promise<void> => {
+  const showMail = async (mail: Mail): Promise<void> => {
     open({ kind: 'mail', mail, isLoading: true });
     setWritten(unsentMail(hostId, mail.id));
     const gen = reading.current;
-    const isRead = await run((c) => c.call<Mail>('email.read', { id: mail.id }), (whole) => {
+    let isHere = false;
+    await run((c) => openMail<Mail>(c, mail.id, (whole) => {
+      isHere = true;
       if (gen === reading.current) setOpened({ kind: 'mail', mail: whole, isLoading: false });
-    });
-    if (!isRead && gen === reading.current) back();
+    }));
+    if (!isHere && gen === reading.current) back();
   };
-  const openListed = useStableCallback((mail: Mail) => void openMail(mail));
+  const openListed = useStableCallback((mail: Mail) => void showMail(mail));
   const newMail = (): void => {
     open({ kind: 'new' });
     write(unsentMail(hostId, NEW_MAIL) ?? { to: '', subject: '', body: '' });

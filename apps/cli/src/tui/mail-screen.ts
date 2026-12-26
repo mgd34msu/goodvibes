@@ -1,6 +1,6 @@
 /** The mail in the terminal: what it asks for, and what its keys and clicks do. */
 import { basename, dirname } from 'node:path';
-import { readMailFile } from '@goodvibes/client-runtime';
+import { openMail, readMailFile } from '@goodvibes/client-runtime';
 import { fileText } from '@goodvibes/contracts';
 import { openWithDesktop } from './full-table.ts';
 import { callAutoEnableRpc, type ModalKeyEvent, type ModalNav } from './modal-keys/loaders.ts';
@@ -97,22 +97,20 @@ async function getNewMail(tui: TuiSessionState, actions: TuiSessionActions, scre
   }
 }
 
-async function openMail(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, listed: Mail): Promise<void> {
+async function showMail(tui: TuiSessionState, actions: TuiSessionActions, screen: MailModal, listed: Mail): Promise<void> {
   screen.opened = { mail: listed, isLoading: true, fileIndex: 0, scroll: 0 };
   screen.notice = undefined;
   draw(actions, screen);
-  /** The mail as it stands open now: one of its files may be shown already. */
-  const stillLoading = (): OpenedMail | undefined =>
-    (screen.opened?.mail.id === listed.id && screen.opened.isLoading ? screen.opened : undefined);
+  const isOpen = (): boolean => screen.opened?.mail.id === listed.id;
   try {
-    const mail = await tui.client.call<Mail>('email.read', { id: listed.id });
-    const open = stillLoading();
-    if (!open) return;
-    screen.opened = { ...open, mail, isLoading: false };
-    draw(actions, screen);
+    await openMail<Mail>(tui.client, listed.id, (mail) => {
+      if (!isOpen()) return;
+      Object.assign(screen.opened!, { mail, isLoading: false });
+      draw(actions, screen);
+    });
   } catch (err) {
-    if (!stillLoading()) return;
-    screen.opened = undefined;
+    if (!isOpen()) return;
+    if (screen.opened!.isLoading) screen.opened = undefined;
     say(tui, actions, screen, messageOf(err), true);
   }
 }
@@ -233,7 +231,7 @@ export function handleMailKey(tui: TuiSessionState, actions: TuiSessionActions, 
   if (ev.ctrl && ev.name === 'r') return void getNewMail(tui, actions, screen);
   if (ev.ctrl && ev.name === 'u') return searchMails(actions, screen, '');
   if (nav === 'choose' || ev.name === 'return') {
-    if (mails.selected) void openMail(tui, actions, screen, mails.selected);
+    if (mails.selected) void showMail(tui, actions, screen, mails.selected);
   } else if (ev.name === 'backspace') searchMails(actions, screen, deleteLastCodePoint(screen.query));
   else if (ev.char && !ev.ctrl && !ev.alt) searchMails(actions, screen, screen.query + ev.char);
 }

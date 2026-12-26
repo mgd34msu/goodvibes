@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, fileSizeText, mailTextWithFiles, PDF_QUESTION, textPiece, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, fileSizeText, MAIL_IS_INCOMPLETE, mailTextWithFiles, PDF_QUESTION, textPiece, type GoodVibesModule } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
 import type {
   EmailAccountCredentials,
@@ -152,10 +152,11 @@ export function createEmailModule(
       ctx.registerRpc({
         method: 'email.read',
         riskClass: 'admin',
-        description: 'Read a single email (taints reading session on inbound mail)',
-        inputSchema: z.object({ id: z.string().min(1), sessionId: z.string().trim().min(1).optional() }),
+        description: 'Read a single email (taints reading session on inbound mail); with complete, what its mail server has not sent yet is asked for first',
+        inputSchema: z.object({ id: z.string().min(1), complete: z.boolean().optional(), sessionId: z.string().trim().min(1).optional() }),
         handler: async (p) => {
           const sessionId = assertOwnerSession('email.read', p.sessionId);
+          if (p.complete) await getService().completeMail(p.id);
           return getService().read(p.id, sessionId);
         },
       });
@@ -234,6 +235,7 @@ export function createEmailModule(
           if (refused) return refused;
           const svc = getService();
           const p = input as { id: string; offset?: number };
+          if (!p.offset) await svc.completeMail(p.id, toolCtx?.signal);
           const m = svc.read(p.id, sessionId);
           const account = svc.accountOf(m);
           const head = [
@@ -243,6 +245,7 @@ export function createEmailModule(
             ...(account ? [`Account: ${account}`] : []),
             `Date: ${mailDate(m.receivedAt)} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`,
             `Subject: ${m.subject}`,
+            ...(m.isIncomplete ? [MAIL_IS_INCOMPLETE] : []),
             ...(m.attachments ? ['Attachments:'] : []),
             ...(m.attachments ?? []).map((a) => (a.link
               ? `- ${a.filename} (not in the mail but kept online: ${a.link})`

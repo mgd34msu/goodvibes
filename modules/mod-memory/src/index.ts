@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, firstChars, type GoodVibesModule, type RpcCall, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule, ledSoOnly, type RpcCall, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
 import { matchOfWord, runSchemaMigrations, wordsOf } from '@goodvibes/kernel';
 import { MOD_MEMORY_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
@@ -2105,16 +2105,10 @@ export function createMemoryModule(
           if (nonOwner) {
             const projectId = resolveSessionProjectId();
             if (!projectId) {
-              return {
-                output: 'Non-owner session cannot save memories without a scoped project.',
-                isError: true,
-              };
+              return { output: ledSoOnly('save memories for its project, and it has no project'), isError: true };
             }
             if (parsed.scope === 'global' || parsed.scope === 'session') {
-              return {
-                output: `Non-owner session cannot save memories with scope "${parsed.scope}"; only project scope is permitted.`,
-                isError: true,
-              };
+              return { output: ledSoOnly(`save memories for its project (scope "project"), not with the scope "${parsed.scope}"`), isError: true };
             }
             effectiveScope = 'project';
             scopeId = projectId;
@@ -2190,10 +2184,7 @@ export function createMemoryModule(
             const projectId = (trimmedSessionId ? options?.getSessionProjectId?.(trimmedSessionId)?.trim() : undefined)
               || (rawSessionId && rawSessionId !== trimmedSessionId ? options?.getSessionProjectId?.(rawSessionId)?.trim() : undefined);
             if (!projectId) {
-              return {
-                output: 'Non-owner session cannot search owner memories without a scoped project.',
-                isError: true,
-              };
+              return { output: ledSoOnly('search the memories of its project, and it has no project'), isError: true };
             }
             scopeFilter = { scope: 'project', scopeId: projectId };
           }

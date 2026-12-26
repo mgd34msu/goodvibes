@@ -5592,7 +5592,7 @@ describe('mod-payments', () => {
           totalMinor: 1000,
           currency: 'USD',
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
 
       await expect(
         call('payments.recordPurchase', {
@@ -5601,7 +5601,7 @@ describe('mod-payments', () => {
           amountUsd: 10,
           sessionId: 'sess_peer_non_owner',
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
 
       // Even if a pre-existing approved window exists for that session (e.g., session later became peer-exposed!), fillCard & submit refuse unconditionally!
       const peerWin = readyHandle!.windows.openWindow({
@@ -5623,7 +5623,7 @@ describe('mod-payments', () => {
           pageId: 'page_peer',
           selectors: { number: '#card-number' },
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
 
       await expect(
         call('payments.checkout.submit', {
@@ -5633,7 +5633,7 @@ describe('mod-payments', () => {
           submitRef: 'e2',
           requireLiveCardFilled: false,
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
 
       await mod.dispose?.();
     } finally {
@@ -6228,7 +6228,7 @@ describe('mod-payments', () => {
           profileId: prof.id,
           securityCode: '742',
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
       expect(handle!.cardStore.summarize(prof.id).hasSecurityCode).toBe(false);
 
       // P3-3: payments.checkout.fillCard missing-profile journals 'fill:refused' and returns FillCardResult { ok: false, filled: [], reason }
@@ -6496,7 +6496,7 @@ describe('mod-payments', () => {
       const totals = { approvedTotal: '10.00', newTotal: '15.00', currency: 'USD' };
       await expect(
         rpcs.get('payments.checkout.reprice')!({ sessionId: 'sess-peer-r35', ...totals }),
-      ).rejects.toThrow(/Refused payments\.checkout\.reprice: non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
       expect(await rpcs.get('payments.checkout.reprice')!({ sessionId: 'sess-owner-r35', ...totals })).toMatchObject({ action: 'decide_again' });
 
       await mod.dispose?.();
@@ -6988,7 +6988,7 @@ describe('mod-payments', () => {
           amountUsd: 10,
           sessionId: ' peer-sess ',
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
 
       // Whitespace-padded and whitespace-only sessionId on payments.card.setSecurityCode MUST fail closed
       await expect(
@@ -7004,7 +7004,7 @@ describe('mod-payments', () => {
           profileId: prof.id,
           securityCode: TEST_CVV,
         }),
-      ).rejects.toThrow(/non-owner/i);
+      ).rejects.toThrow(/led by messages from a channel/);
 
       await mod.dispose?.();
     } finally {
@@ -7353,7 +7353,7 @@ describe('mod-payments', () => {
           amountUsd: 15,
           sessionId: 'nonexistent-clean',
         }),
-      ).rejects.toThrow(/unknown or closed sessionId/i);
+      ).rejects.toThrow(/closed or no longer exists/);
 
       await expect(
         rpcs.get('payments.windows.open')!({
@@ -7365,7 +7365,7 @@ describe('mod-payments', () => {
           totalMinor: 1500,
           currency: 'USD',
         }),
-      ).rejects.toThrow(/unknown or closed sessionId/i);
+      ).rejects.toThrow(/closed or no longer exists/);
 
       // 2. Closed sessionId MUST be refused
       await expect(
@@ -7375,7 +7375,7 @@ describe('mod-payments', () => {
           amountUsd: 15,
           sessionId: 'sess-closed',
         }),
-      ).rejects.toThrow(/unknown or closed sessionId/i);
+      ).rejects.toThrow(/closed or no longer exists/);
 
       // 3. Verified active clean session SUCCEEDS on recordPurchase
       const rec = (await rpcs.get('payments.recordPurchase')!({
@@ -7395,7 +7395,7 @@ describe('mod-payments', () => {
           amountUsd: 15,
           sessionId: 'sess-active-clean',
         }),
-      ).rejects.toThrow(/does not match caller session/i);
+      ).rejects.toThrow(/only act in its own name/);
 
       // 5. A caller omitting sessionId inherits its own verified session and succeeds
       const rec2 = (await rpcs.get('payments.recordPurchase')!({

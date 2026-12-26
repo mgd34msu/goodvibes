@@ -761,8 +761,8 @@ export class BrowserController {
     if (callerSessionId !== undefined && page.sessionId !== callerSessionId) {
       throw new Error(
         page.sessionId
-          ? `Refused browser access to page "${pageId}": page belongs to another session.`
-          : `Refused browser access to page "${pageId}": unowned operator page cannot be accessed by a session-scoped caller.`,
+          ? `The page ${pageId} was opened in another chat.`
+          : `The page ${pageId} was not opened in a chat, so a chat can't use it.`,
       );
     }
   }

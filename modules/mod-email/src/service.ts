@@ -397,14 +397,8 @@ export class EmailService {
     }
   }
 
-  hasSessionVerifier(): boolean {
-    return this.transport?.isKnownSession !== undefined || this.hasSessionsTable();
-  }
-
   isVerifiedSession(sessionId: string): boolean {
-    if (this.transport?.isKnownSession) {
-      return Boolean(this.transport.isKnownSession(sessionId));
-    }
+    if (this.transport?.isKnownSession) return this.transport.isKnownSession(sessionId);
     if (this.hasSessionsTable()) {
       try {
         const row = this.db.query<{ status: string }, [string]>(

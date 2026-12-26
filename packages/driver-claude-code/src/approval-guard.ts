@@ -1,5 +1,5 @@
 import { stripVTControlCharacters } from 'node:util';
-import type { RiskClass } from '@goodvibes/contracts';
+import { ledSoOnly, type RiskClass } from '@goodvibes/contracts';
 import {
   extractHarnessApprovalTargets,
   hasHarnessWritePayload,
@@ -235,7 +235,7 @@ export function evaluateClaudeCanUseToolRequest(params: {
   const hardDenyReason = driverHardDeny
     ? (unverifiableReason
       ? `Blocked unverifiable tool input: ${unverifiableReason}`
-      : 'Non-owner session is strictly read-only')
+      : ledSoOnly('read'))
     : undefined;
 
   return {
@@ -286,7 +286,7 @@ export function validateClaudeUpdatedToolInput(params: {
     const denyReason = updatedUnverifiableReason
       ? `Blocked unverifiable rewritten tool input: ${updatedUnverifiableReason}`
       : params.isNonOwnerSession && updatedRiskClass !== 'read'
-        ? 'Blocked rewritten tool input: non-owner session is strictly read-only'
+        ? ledSoOnly('read')
         : `Blocked rewritten tool input: escalated risk class from "${params.initialRiskClass}" to "${updatedRiskClass}"`;
     return { ok: false, denyReason };
   }

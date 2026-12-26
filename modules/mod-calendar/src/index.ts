@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
-  addressNotSaved, cantBeRead, defineModule, firstChars, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, userTimeZone,
+  addressNotSaved, cantBeRead, chatsOf, defineModule, firstChars, notEntered, onlySaysWhere, PageTrail, partHasLineBreak, partsNotRead, userTimeZone,
   type GoodVibesModule,
 } from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
@@ -849,21 +849,6 @@ export function removeDateFromIcs(
   return { kind: 'put', icsData: outLines.join('\r\n') };
 }
 
-function normalizeCalendarSessionId(
-  sessionId?: string,
-  opts?: { readonly rejectBlank?: boolean | undefined },
-): string | undefined {
-  if (sessionId === undefined) return undefined;
-  const trimmed = sessionId.trim();
-  if (!trimmed) {
-    if (opts?.rejectBlank) {
-      throw new Error('sessionId cannot be empty or whitespace-only.');
-    }
-    return undefined;
-  }
-  return trimmed;
-}
-
 interface CaldavSyncInput {
   readonly url?: string | undefined;
   readonly accountId?: string | undefined;
@@ -1046,14 +1031,8 @@ export class CalendarStore {
     }
   }
 
-  hasSessionVerifier(): boolean {
-    return this.options?.isKnownSession !== undefined || this.hasSessionsTable();
-  }
-
   isVerifiedSession(sessionId: string): boolean {
-    if (this.options?.isKnownSession) {
-      return Boolean(this.options.isKnownSession(sessionId));
-    }
+    if (this.options?.isKnownSession) return this.options.isKnownSession(sessionId);
     if (this.hasSessionsTable()) {
       try {
         const row = this.db.query<{ status: string }, [string]>(
@@ -1202,7 +1181,7 @@ export class CalendarStore {
   }
 
   private recordReadExposure(ev: CalendarEventRecord, sessionId?: string): void {
-    const cleanSessionId = normalizeCalendarSessionId(sessionId);
+    const cleanSessionId = sessionId?.trim();
     if (!cleanSessionId || !this.isVerifiedSession(cleanSessionId)) return;
     if (ev.untrustedExternal || ev.organizer) {
       const origin = ev.organizer ? `calendar:${ev.organizer}` : `calendar:${ev.calendarId}`;
@@ -3096,27 +3075,7 @@ export function createCalendarModule(
       const opened = requireStore();
       void options?.whenStarted?.().then(() => opened.keepInStep(), () => {});
       stopListening = options?.onSecretChanged?.((key) => opened.secretChanged(key));
-      // H-25: Fail closed — ALWAYS invoke isNonOwnerSession even when sessionId is omitted.
-      const assertOwnerSession = (method: string, sessionId?: string): string | undefined => {
-        const clean = normalizeCalendarSessionId(sessionId, { rejectBlank: true });
-        const callerSessionId = normalizeCalendarSessionId(options?.resolveCallerSessionId?.());
-        if (callerSessionId !== undefined && clean !== undefined && clean !== callerSessionId) {
-          throw new Error(
-            `Refused ${method}: sessionId "${clean}" does not match caller session "${callerSessionId}".`,
-          );
-        }
-        const effectiveSessionId = clean ?? callerSessionId;
-        const normalized = effectiveSessionId ?? '';
-        if (options?.isNonOwnerSession?.(normalized)) {
-          throw new Error(
-            `Refused ${method}: non-owner / peer-exposed session${normalized ? ` "${normalized}"` : ''} cannot access private owner calendar.`,
-          );
-        }
-        if (effectiveSessionId && requireStore().hasSessionVerifier() && !requireStore().isVerifiedSession(effectiveSessionId)) {
-          throw new Error(`Refused ${method}: unknown or closed sessionId "${effectiveSessionId}".`);
-        }
-        return effectiveSessionId;
-      };
+      const chats = chatsOf({ ...options, isKnownSession: (id) => requireStore().isVerifiedSession(id) }, 'your calendar');
       ctx.registerRpc({
         method: 'calendar.upsert',
         riskClass: 'admin',
@@ -3142,7 +3101,7 @@ export function createCalendarModule(
           })).max(200).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('calendar.upsert');
+          chats.ofCall();
           assertGivesDates(p);
           const { attendees, ...rest } = p;
           return requireStore().upsert({
@@ -3172,7 +3131,7 @@ export function createCalendarModule(
           notes: z.string().optional(),
         }).refine((p) => (p.startIso === undefined) === (p.endIso === undefined), 'Give the start and the end together'),
         handler: async ({ id, scope, title, startIso, endIso, allDay = false, location, notes }) => {
-          assertOwnerSession('calendar.change');
+          chats.ofCall();
           const times = startIso !== undefined && endIso !== undefined
             ? { start: { ms: parseStrictIso(startIso, 'startIso').ms, isDate: allDay }, end: { ms: parseStrictIso(endIso, 'endIso').ms, isDate: allDay } }
             : {};
@@ -3192,7 +3151,7 @@ export function createCalendarModule(
           timeZone: z.string().optional(),
         }),
         handler: async (p) => {
-          const cleanSessionId = assertOwnerSession('calendar.range', p.sessionId);
+          const cleanSessionId = chats.ofCall(p.sessionId);
           const active = requireStore();
           return { events: active.withKeeper(active.range(p.fromIso, p.toIso, p.calendarId, p.limit ?? 500, cleanSessionId, p.timeZone)) };
         },
@@ -3207,7 +3166,7 @@ export function createCalendarModule(
           status: z.enum(['ACCEPTED', 'DECLINED', 'TENTATIVE', 'NEEDS-ACTION']),
         }),
         handler: async (p) => {
-          assertOwnerSession('calendar.rsvp');
+          chats.ofCall();
           return requireStore().rsvpWithSync(p.eventId, p.attendeeEmail, p.status);
         },
       });
@@ -3228,7 +3187,7 @@ export function createCalendarModule(
           }).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('calendar.importIcs');
+          chats.ofCall();
           const file = p.part ? arrivingFiles.take(p.part, p.ics) : p.ics;
           if (file === undefined) return { imported: 0, waitingForMore: true };
           return requireStore().importIcs(file, p.calendarId ?? 'imported', true, p.timeZone);
@@ -3245,7 +3204,7 @@ export function createCalendarModule(
           sessionId: z.string().optional(),
         }),
         handler: async (p) => {
-          const cleanSessionId = assertOwnerSession('calendar.exportIcs', p.sessionId);
+          const cleanSessionId = chats.ofCall(p.sessionId);
           return { ics: requireStore().exportIcs(p.fromIso, p.toIso, p.calendarId, cleanSessionId) };
         },
       });
@@ -3263,7 +3222,7 @@ export function createCalendarModule(
           toIso: z.string().optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('calendar.syncCalDav');
+          chats.ofCall();
           return requireStore().syncCalDav(p);
         },
       });
@@ -3273,7 +3232,7 @@ export function createCalendarModule(
         description: 'Discover CalDAV calendar collections via PROPFIND',
         inputSchema: z.object({ url: z.string().url(), username: z.string(), password: z.string() }),
         handler: async (p) => {
-          assertOwnerSession('calendar.caldav.discover');
+          chats.ofCall();
           return {
             calendars: await requireStore().discoverCalDav({
               url: p.url,
@@ -3289,7 +3248,7 @@ export function createCalendarModule(
         description: 'Sync upcoming events from Google Calendar REST API (supports registered OAuth account or env token)',
         inputSchema: z.object({ calendarId: z.string().optional(), accountId: z.string().optional() }).optional(),
         handler: async (p) => {
-          assertOwnerSession('calendar.syncGoogle');
+          chats.ofCall();
           return requireStore().syncGoogleCalendar(p?.calendarId ?? 'primary', p?.accountId);
         },
       });
@@ -3303,7 +3262,7 @@ export function createCalendarModule(
           limit: z.number().int().min(1).max(100).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('calendar.syncMicrosoftGraph');
+          chats.ofCall();
           return requireStore().syncMicrosoftGraphCalendar(p.accountId, p.calendarId ?? 'msgraph', p.limit);
         },
       });
@@ -3330,7 +3289,7 @@ export function createCalendarModule(
           }).optional(),
         }),
         handler: async (p) => {
-          assertOwnerSession('calendar.accounts.register');
+          chats.ofCall();
           return requireStore().accounts.registerAccount({
             ...p,
             provider: p.provider as CalendarAccountProvider,
@@ -3344,7 +3303,7 @@ export function createCalendarModule(
         description: 'List the connected calendars, and under `withoutAccount` those set up through secrets or environment values. `problem` says why the last sync of one failed',
         inputSchema: z.object({}).optional(),
         handler: async () => {
-          assertOwnerSession('calendar.accounts.list');
+          chats.ofCall();
           const active = requireStore();
           const withoutAccount = await active.calendarsWithoutAccount();
           return {
@@ -3359,7 +3318,7 @@ export function createCalendarModule(
         description: 'Remove a calendar account and its encrypted credentials',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('calendar.accounts.remove');
+          chats.ofCall();
           return { removed: requireStore().accounts.removeAccount(p.id) };
         },
       });
@@ -3369,7 +3328,7 @@ export function createCalendarModule(
         description: 'Subscribe to an external ICS feed (URL secret stored encrypted; only masked URL stored in SQLite)',
         inputSchema: z.object({ label: z.string().min(1), url: z.string().min(1), calendarId: z.string().optional() }),
         handler: async (p) => {
-          assertOwnerSession('calendar.subscriptions.add');
+          chats.ofCall();
           return requireStore().accounts.addSubscription(p);
         },
       });
@@ -3379,7 +3338,7 @@ export function createCalendarModule(
         description: 'List subscribed ICS feeds (masked URLs). `problem` says why the last sync of one failed',
         inputSchema: z.object({}).optional(),
         handler: async () => {
-          assertOwnerSession('calendar.subscriptions.list');
+          chats.ofCall();
           const active = requireStore();
           return { subscriptions: active.accounts.listSubscriptions().map((feed) => ({ ...feed, ...active.syncStateOf(feed.id, feed.lastSyncedAt) })) };
         },
@@ -3390,7 +3349,7 @@ export function createCalendarModule(
         description: 'Sync an ICS subscription using ETag / If-None-Match conditional GET',
         inputSchema: z.object({ subscriptionId: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('calendar.subscriptions.sync');
+          chats.ofCall();
           return requireStore().syncSubscription(p.subscriptionId);
         },
       });
@@ -3400,7 +3359,7 @@ export function createCalendarModule(
         description: 'Remove a calendar ICS subscription and its stored URL secret',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          assertOwnerSession('calendar.subscriptions.remove');
+          chats.ofCall();
           return { removed: await requireStore().removeSubscription(p.id) };
         },
       });
@@ -3410,7 +3369,7 @@ export function createCalendarModule(
         description: 'Delete a calendar event locally and at the calendar it comes from; for a repeating event `scope` says whether one date goes or the whole series',
         inputSchema: z.object({ id: z.string().min(1), scope: z.enum(['date', 'series']).optional() }),
         handler: async (p) => {
-          assertOwnerSession('calendar.delete');
+          chats.ofCall();
           return { deleted: await requireStore().deleteWithSync(p.id, p.scope) };
         },
       });
@@ -3422,29 +3381,10 @@ export function createCalendarModule(
         activityLabel: (input) => `Checking calendar ${(input as { fromIso?: string }).fromIso ?? ''}`,
         execute: async (input, toolCtx) => {
           const active = requireStore();
-          const toolSessionId = normalizeCalendarSessionId(toolCtx?.sessionId);
-          const callerSessionId = normalizeCalendarSessionId(options?.resolveCallerSessionId?.());
-          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused calendar_range: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const sid = toolSessionId ?? callerSessionId;
-          if (options?.isNonOwnerSession?.(sid ?? '')) {
-            return {
-              output: 'Refused calendar_range: non-owner / peer-exposed session cannot read private owner data.',
-              isError: true,
-            };
-          }
-          if (sid && active.hasSessionVerifier() && !active.isVerifiedSession(sid)) {
-            return {
-              output: `Refused calendar_range: unknown or closed sessionId "${sid}".`,
-              isError: true,
-            };
-          }
+          const from = chats.ofTool(toolCtx?.sessionId);
+          if (from.refusal !== undefined) return { output: from.refusal, isError: true };
           const p = input as { fromIso: string; toIso: string };
-          const evs = active.range(p.fromIso, p.toIso, undefined, MAX_AGENT_EVENTS, sid);
+          const evs = active.range(p.fromIso, p.toIso, undefined, MAX_AGENT_EVENTS, from.sessionId);
           const cutOff = evs.length === MAX_AGENT_EVENTS ? `\nOnly the first ${MAX_AGENT_EVENTS} events are listed. The next ones: fromIso ${evs.at(-1)!.startIso}.` : '';
           return {
             output: evs.length === 0 ? '(no events)' : `${active.listForAgent(evs)}${cutOff}`,
@@ -3478,27 +3418,8 @@ export function createCalendarModule(
         },
         execute: async (input, toolCtx) => {
           const active = requireStore();
-          const toolSessionId = normalizeCalendarSessionId(toolCtx?.sessionId);
-          const callerSessionId = normalizeCalendarSessionId(options?.resolveCallerSessionId?.());
-          if (callerSessionId !== undefined && toolSessionId !== undefined && toolSessionId !== callerSessionId) {
-            return {
-              output: `Refused calendar_upsert: sessionId "${toolSessionId}" does not match caller session "${callerSessionId}".`,
-              isError: true,
-            };
-          }
-          const sid = (toolSessionId ?? callerSessionId) ?? '';
-          if (options?.isNonOwnerSession?.(sid)) {
-            return {
-              output: 'Refused calendar_upsert: non-owner / peer-exposed session cannot modify private owner calendar.',
-              isError: true,
-            };
-          }
-          if (sid && active.hasSessionVerifier() && !active.isVerifiedSession(sid)) {
-            return {
-              output: `Refused calendar_upsert: unknown or closed sessionId "${sid}".`,
-              isError: true,
-            };
-          }
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const p = input as { id?: string; title: string; startIso?: string; endIso?: string; timeZone?: string; location?: string; notes?: string; rrule?: string };
           const zone = active.localTimeZone();
           const start = p.startIso === undefined ? undefined : readAgentTime(p.startIso, 'startIso');

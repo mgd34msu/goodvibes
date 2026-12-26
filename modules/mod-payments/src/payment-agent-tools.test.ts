@@ -390,7 +390,7 @@ describe('mod-payments governed agent tools', () => {
       for (const [toolName, payload] of peerCalls) {
         const res = await harness.callTool(toolName, payload, 'sess_peer');
         expect(res.isError).toBe(true);
-        expect(res.output).toMatch(/non-owner|peer-exposed/i);
+        expect(res.output).toMatch(/led by messages from a channel/);
       }
     } finally {
       await mod.dispose?.();

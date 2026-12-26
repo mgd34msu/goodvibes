@@ -96,7 +96,7 @@ describe('mod-templates', () => {
       // Forged unknown sessionId is refused
       expect(() =>
         store.save({ name: 'hijack', body: 'injected', sessionId: 'sess-forged-clean' }),
-      ).toThrow(/unknown or closed sessionId/i);
+      ).toThrow(/closed or no longer exists/);
 
       // Verified session succeeds
       const saved = store.save({ name: 'deploy', body: `password: ${password}`, sessionId: 'sess-clean' });
@@ -106,7 +106,7 @@ describe('mod-templates', () => {
       callerSid = 'sess-other';
       expect(() =>
         store.delete(saved.id, { sessionId: 'sess-clean' }),
-      ).toThrow(/does not match caller session/i);
+      ).toThrow(/only act in its own name/);
       expect(store.delete(saved.id)).toBe(true);
     } finally {
       db.close();

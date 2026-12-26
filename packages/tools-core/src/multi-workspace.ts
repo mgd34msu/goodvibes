@@ -5,6 +5,8 @@ import {
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
+  foldCase,
+  isCaseInsensitivePlatform,
   newFolderBehindLink,
   openInPlace,
   resolvePathThroughSymlinks,
@@ -68,13 +70,9 @@ export type WorkspacePathInspection =
       readonly error: string;
     };
 
-function isCaseInsensitiveFs(): boolean {
-  return process.platform === 'darwin' || process.platform === 'win32';
-}
-
 function normalizeComparePath(p: string): string {
   const norm = p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
-  return isCaseInsensitiveFs() ? norm.toLowerCase() : norm;
+  return isCaseInsensitivePlatform() ? foldCase(norm) : norm;
 }
 
 function joinRawRootPath(baseDir: string, rawPath: string): string {

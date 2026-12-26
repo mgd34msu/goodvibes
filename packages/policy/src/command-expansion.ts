@@ -6,7 +6,7 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute } from 'node:path';
-import { assertWithinWorkspace, BROWSER_FOLDERS, isWindowsStylePath, knownBrowserFolders, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, BROWSER_FOLDERS, foldCase, inPlainLetters, isWindowsStylePath, knownBrowserFolders, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { extractTokenPathCandidates } from './short-flag-paths.ts';
 import { extractRawInputPaths, normalizeCandidatePath } from './product-reach.ts';
 import {
@@ -629,20 +629,21 @@ function namesFoundBrowser(text: string): boolean {
   const folders = knownBrowserFolders();
   if (folders.size === 0) return false;
   const home = process.env['HOME']?.trim() || homedir();
-  const lowerText = text.toLowerCase();
+  const lowerText = foldCase(text);
   return [...folders].some((folder) => {
     const inHome = folder.startsWith(`${home}/`) ? ['~', '$HOME', '${HOME}'].map((name) => `${name}${folder.slice(home.length)}`) : [];
     return [folder, ...inHome].some((name) => {
-      const lowerName = name.toLowerCase();
+      const lowerName = foldCase(name);
       for (let at = lowerText.indexOf(lowerName); at >= 0; at = lowerText.indexOf(lowerName, at + 1)) {
-        if (/^(?:$|[\s/"';|&><)`*?[\]{}])/.test(text.slice(at + name.length, at + name.length + 1))) return true;
+        if (/^(?:$|[\s/"';|&><)`*?[\]{}])/.test(lowerText.slice(at + lowerName.length, at + lowerName.length + 1))) return true;
       }
       return false;
     });
   });
 }
 
-export function pathMatchesSensitivePattern(rawPath: string): boolean {
+export function pathMatchesSensitivePattern(asWritten: string): boolean {
+  const rawPath = inPlainLetters(asWritten);
   const slashPath = rawPath.replace(/\\/g, '/');
   if (SENSITIVE_PATH_PATTERNS.some((re) => re.test(rawPath) || re.test(slashPath)) || namesFoundBrowser(rawPath)) return true;
   const braceRes = rawPath.includes('{') && rawPath.includes('}') ? expandShellBraces(rawPath, 64) : { values: [rawPath], truncated: false };

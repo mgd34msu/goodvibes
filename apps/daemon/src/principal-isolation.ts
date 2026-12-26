@@ -991,7 +991,7 @@ export function* sanitizeSessionDetailForPrincipal(
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const ctx = getPrincipalRedactionContext(principal, redactionContext);
   const { session, messages, queued, checkpoints, agents, notes, suggestion, activity, ...rest } = detail;
-  const cleaned: Required<Pick<SessionDetailSnapshot, 'messages' | 'queued' | 'agents' | 'notes'>> = { messages: [], queued: [], agents: [], notes: [] };
+  const cleaned: { [K in 'messages' | 'queued' | 'agents' | 'notes']: NonNullable<SessionDetailSnapshot[K]> } = { messages: [], queued: [], agents: [], notes: [] };
   for (const m of messages) {
     cleaned.messages.push(yield* cleanShownMessageInSteps(m, ctx));
     yield;

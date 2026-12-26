@@ -71,7 +71,7 @@ const curved = (light: number): number => (light < 0.0031308 ? 12.92 * light : 1
 
 /** Makes red, green and blue of what stands in their places. */
 export function toRgb(pixels: Uint8Array, colours: number): void {
-  const rgba = new Uint8ClampedArray(pixels.buffer);
+  const rgba = new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.length);
   if (LABS.has(colours)) labToRgb(rgba);
   if (![WHITE_IS_ZERO, CMYK, YCBCR].includes(colours)) return;
   for (let i = 0; i < rgba.length; i += 4) {
@@ -95,10 +95,13 @@ export function toRgb(pixels: Uint8Array, colours: number): void {
   }
 }
 
+const LIGHTS = 16_384;
+/** The byte of each light, from none to all of it. Made when it is needed. */
+let shownLights: Uint8Array | undefined;
+
 function labToRgb(rgba: Uint8ClampedArray): void {
-  const steps = 16_384;
-  const shown = Uint8Array.from({ length: steps + 1 }, (_, light) => Math.round(curved(light / steps) * 255));
-  const byteOf = (light: number): number => shown[Math.round(Math.min(1, Math.max(0, light)) * steps)]!;
+  const shown = shownLights ??= Uint8Array.from({ length: LIGHTS + 1 }, (_, light) => Math.round(curved(light / LIGHTS) * 255));
+  const byteOf = (light: number): number => shown[Math.round(Math.min(1, Math.max(0, light)) * LIGHTS)]!;
   const lightOf = (root: number): number => (root > 6 / 29 ? root ** 3 : (root - 4 / 29) * (108 / 841));
   for (let i = 0; i < rgba.length; i += 4) {
     const middle = (rgba[i]! / 2.55 + 16) / 116;

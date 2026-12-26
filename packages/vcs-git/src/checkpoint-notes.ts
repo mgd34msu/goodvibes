@@ -157,8 +157,20 @@ export async function findLeftOut(
       return false;
     }
   };
-  if (!ok && (files.length === 0 || files.some(canBeRead))) return undefined;
+  // With something to leave out in a folder that is ignored, Git ends as if it had been told to add that folder.
+  const onlyLeftOut = /^The following paths are ignored by /m.test(stderr) && !/^(?:error|fatal): /m.test(stderr);
+  if (!ok && !onlyLeftOut && (files.length === 0 || files.some(canBeRead))) return undefined;
   return [...new Set([...files, ...await named(/^warning: could not open directory '(.+?)'/gm)])];
+}
+
+/** The repository at which `git add` ended because it can't open what says where its data is, by what it says. */
+export async function findClosedRepository(
+  top: string,
+  { ok, stderr }: { readonly ok: boolean; readonly stderr: string },
+  c: VcsContainmentOptions,
+): Promise<string | undefined> {
+  const [, folder] = (ok ? null : /^fatal: error opening '(.+)\/\.git': /m.exec(stderr)) ?? [];
+  return folder === undefined ? undefined : (await findNameBytes(top, [folder], c))[0]?.toString('latin1');
 }
 
 const NOTES_COMMIT = {

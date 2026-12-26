@@ -6,7 +6,7 @@ import {
   beginIndex, compareIndexes, contentOf, isStillLast, keepIndex, linkOrCopy, rememberCheckpoint, repositoriesAfter, takeLastIndex,
   type ChangedFiles, type LastCheckpoint, type LastIndex,
 } from './checkpoint-index.ts';
-import { findIgnoredNow, findLeftOut, isReadable, makeReadable, readIgnoreRules, storeNotes, type IgnoreRules } from './checkpoint-notes.ts';
+import { findClosedRepository, findIgnoredNow, findLeftOut, isReadable, makeReadable, readIgnoreRules, storeNotes, type IgnoreRules } from './checkpoint-notes.ts';
 import { hashSizeOf, NO_OWN_BYTES, storeAsTheyAre, storeOwnBytes, type OwnBytes, type Worktree } from './exact-files.ts';
 import { folderOf, isSafeName, listAllGit, listGit, look, placeOf, readGit, textName } from './file-names.ts';
 import { readFileSettings } from './file-settings.ts';
@@ -17,6 +17,7 @@ import {
 } from './index.ts';
 import { createFolderLookup, createNestedRepositoryLookup, entriesOf, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { addToIndex, keepLeftOutFiles, updateIndex } from './sparse-checkout.ts';
+import { addWithoutSubmodules } from './submodule-commits.ts';
 import { findInIndex, findInTree, listDifferences, SUBMODULE, type Differences } from './tree-files.ts';
 import { whenAllEnded } from './when-all-ended.ts';
 
@@ -86,7 +87,8 @@ async function forceAdd(worktree: Worktree, ignored: readonly string[], options:
     look(placeOf(top, path))?.isDirectory() === false && isFolder(folderOf(path)) && nested.around(path) === undefined;
   let files = [...new Set(ignored)].filter(isThere);
   while (files.length > 0) {
-    const res = await git(top, ['--literal-pathspecs', 'add', '--force', ...FROM_INPUT], { ...options, input: asInput(files) });
+    // Only what has one of these names is looked at, so no submodule is.
+    const res = await git(top, ['--literal-pathspecs', 'add', '--force', ...FROM_INPUT], { ...options, submodules: [], input: asInput(files) });
     if (res.ok) return true;
     // Git refuses them all when one was deleted just now.
     const left = files.filter(isThere);
@@ -124,34 +126,49 @@ async function listFilesToEncode(top: string, options: GitExecOptions): Promise<
 
 /**
  * Adds all files, as they are now, to the index of a checkpoint, without those in the folders `except`. Returns those that
- * Git left out because it can't read them, or because they are a repository without a commit.
+ * Git left out because it can't read them, or because they are a repository without a commit. `submodules` are those in
+ * the index, each with its commit, when they are marked in there.
  */
-export async function addAllFiles(worktree: Worktree, options: GitExecOptions, except: readonly string[] = []): Promise<readonly string[]> {
+export async function addAllFiles(
+  worktree: Worktree,
+  options: GitExecOptions,
+  except: readonly string[] = [],
+  submodules?: ReadonlyMap<string, string>,
+): Promise<readonly string[]> {
   const { top, containment: c } = worktree;
-  const addWithout = (names: readonly string[]): ReturnType<typeof git> => git(
-    top,
-    // Without `--ignore-errors` Git refuses the whole project over one file that can't be read.
-    ['add', '-A', '--ignore-errors', ...(names.length > 0 ? FROM_INPUT : [])],
-    {
-      ...options,
-      // It names each of those files.
-      maxOutputBytes: Infinity,
-      ...(names.length > 0 ? { input: asInput([':(top)', ...names.map((name) => `:(top,exclude,literal)${name}`)]) } : {}),
-    },
-  );
-  const first = await addWithout(except);
+  const addWithout = (names: readonly string[], known?: ReadonlyMap<string, string>): ReturnType<typeof git> =>
+    addWithoutSubmodules(worktree, options, except, known, (addOptions) => git(
+      top,
+      // Without `--ignore-errors` Git refuses the whole project over one file that can't be read.
+      ['add', '-A', '--ignore-errors', ...(names.length > 0 ? FROM_INPUT : [])],
+      {
+        ...addOptions,
+        // It names each of those files.
+        maxOutputBytes: Infinity,
+        ...(names.length > 0 ? { input: asInput([':(top)', ...names.map((name) => `:(top,exclude,literal)${name}`)]) } : {}),
+      },
+    ));
+  const closed: string[] = [];
+  const addOpen = async (names: readonly string[], known?: ReadonlyMap<string, string>): ReturnType<typeof git> => {
+    const result = await addWithout([...names, ...closed], known);
+    const folder = await findClosedRepository(top, result, c);
+    if (folder === undefined || closed.includes(folder)) return result;
+    closed.push(folder);
+    return addOpen(names);
+  };
+  const first = await addOpen(except, submodules);
   const leftOut = await findLeftOut(top, first, c);
-  if (leftOut) return leftOut;
+  if (leftOut) return [...closed, ...leftOut];
   // It ends as well when a file is not in the encoding that the project says it has. These are stored as they are.
   const toEncode = (await listFilesToEncode(top, options)).filter((name) => !except.some((folder) => name.startsWith(`${folder}/`)));
   if (toEncode.length === 0) throw new Error(`Git could not store the files: ${first.stderr || first.stdout}`);
-  const second = await addWithout([...except, ...toEncode]);
+  const second = await addOpen([...except, ...toEncode]);
   const alsoLeftOut = await findLeftOut(top, second, c);
   if (!alsoLeftOut) throw new Error(`Git could not store the files: ${second.stderr || second.stdout}`);
   const stored = await storeAsTheyAre(worktree, toEncode);
   await updateIndex(top, ['--force-remove'], toEncode.filter((name) => !stored.has(name)), options);
   await addToIndex(top, stored, options);
-  return alsoLeftOut;
+  return [...closed, ...alsoLeftOut];
 }
 
 /** How a checkpoint differs from the last commit when there is none: all files are new. */
@@ -274,8 +291,8 @@ export interface StoredFiles {
   readonly ignoredFiles: readonly string[];
   /** Other ignored files, which are there because of `beforeRestoring`. */
   readonly inTheWay: readonly string[];
-  /** Repositories inside the project that have a commit. */
-  readonly repositories: readonly string[];
+  /** Repositories inside the project, each with its commit. */
+  readonly repositories: ReadonlyMap<string, string>;
 }
 
 /**
@@ -358,11 +375,12 @@ async function readWorktree({ beforeRestoring, cwd, top, tmpDir, last, c }: {
     if (!res.ok) throw new Error(`Checkpoint ${args[0]} failed: ${res.stderr || res.stdout}`);
     return res.stdout.trim();
   };
-  const addAll = async (index: string, hashSize: HashSize): Promise<readonly string[]> => {
-    const leftOut = await addAllFiles({ top, tmpDir, hashSize, containment: c }, optionsFor(index));
+  const addAll = async (index: string, hashSize: HashSize, submodules?: ReadonlyMap<string, string>): Promise<readonly string[]> => {
+    const leftOut = await addAllFiles({ top, tmpDir, hashSize, containment: c }, optionsFor(index), [], submodules);
     if (leftOut.length > 0) {
       // Nor does it hold what they were like in the last commit.
-      await readGit(top, ['--literal-pathspecs', 'rm', '-r', '-f', '-q', '--cached', '--ignore-unmatch', ...FROM_INPUT], { ...optionsFor(index), input: asInput(leftOut) });
+      const options = { ...optionsFor(index), submodules: [], input: asInput(leftOut) };
+      await readGit(top, ['--literal-pathspecs', 'rm', '-r', '-f', '-q', '--cached', '--ignore-unmatch', ...FROM_INPUT], options);
     }
     return leftOut;
   };
@@ -380,7 +398,7 @@ async function readWorktree({ beforeRestoring, cwd, top, tmpDir, last, c }: {
   };
   const goOn = async (): Promise<readonly string[]> => {
     linkOrCopy(last!.file, onLast);
-    return addAll(onLast, hashSizeOf(last!.hash));
+    return addAll(onLast, hashSizeOf(last!.hash), last!.repositories);
   };
   const readSettings = readFileSettings(top, c);
   const [parent, ignoredFiles, settings, rules, leftOutOnLast] = await whenAllEnded([
@@ -391,7 +409,7 @@ async function readWorktree({ beforeRestoring, cwd, top, tmpDir, last, c }: {
   const worktree: Worktree = { top, tmpDir, hashSize, containment: c };
   const rulesText = JSON.stringify([rules.ignored, rules.ignoreFiles]);
   const readChanges = async (index: string): Promise<ChangedFiles> => (goesOn && index === onLast && isStillLast(index, last)
-    ? { changed: [], gone: [], hasAttributes: false, tooNew: [], absent: before.absent }
+    ? { changed: [], gone: [], hasAttributes: false, tooNew: [], toMark: [], absent: before.absent }
     : compareIndexes(index, last, hashSize, startedAt, ignoredFiles));
 
   let index = onLast;
@@ -448,7 +466,7 @@ async function readWorktree({ beforeRestoring, cwd, top, tmpDir, last, c }: {
       notHeld: [...leftOut.filter((path) => look(placeOf(top, path))), ...unreadable],
       ignoredFiles,
       inTheWay,
-      repositories: repositoriesAfter(last?.repositories ?? [], changes),
+      repositories: repositoriesAfter(last?.repositories ?? new Map(), changes),
     },
     cwd, top, c, run, index, last, before, hashSize, rules, rulesText, notThere, changes, hasGoneOn,
   };
@@ -487,7 +505,8 @@ async function nameCheckpoint(
   const id = `cp_${randomUUID().slice(0, 12)}`;
   const refName = `refs/goodvibes/checkpoints/${sanitizeCheckpointSessionSegment(input.sessionId)}/${id}`;
   await run(['update-ref', '--stdin'], { ...c, input: Buffer.from(`${isStillThere(before)}create ${refName} ${commitSha}\n`) });
-  const kept = keepIndex(top, index, last, { own, repositories: files.repositories, tooNew: changes.tooNew, hashSize }, c);
+  const { tooNew, toMark } = changes;
+  const kept = keepIndex(top, index, last, { own, repositories: files.repositories, tooNew, toMark, hashSize }, c);
   if (kept !== undefined) {
     rememberCheckpoint(top, c, kept, { ref: refName, commit: commitSha, tree, parent, notes, rules: rulesText, ignoredFiles, absent: changes.absent, differences });
   }

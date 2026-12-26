@@ -2,13 +2,14 @@ import { accessSync, closeSync, constants as fsConstants, lstatSync, openSync, r
 import { freemem, homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { isOwnWorktreeSetting, withoutHook, withoutPersonalHooks } from '@goodvibes/sandbox';
-import { fileStamp, isSettled, readSubmodulePaths, type HashSize } from './index-file.ts';
+import { fileStamp, isSettled, readSubmodules, type HashSize, type Submodules } from './index-file.ts';
 
 /** A path fits into this, and nothing else stands in these files. */
 const MAX_GITFILE_BYTES = 8 * 1024;
 const MAX_HEAD_PROBE_BYTES = 255;
 /** To read the settings takes so many times their size. */
 const CONFIG_MEMORY = 16;
+const SMALL_CONFIG_BYTES = 1024 * 1024;
 /** Git itself follows no more than these. */
 const MAX_INCLUDE_DEPTH = 10;
 const MAX_SYMLINK_HOPS = 40;
@@ -210,12 +211,12 @@ interface ParsedConfigEntry {
 
 /** Settings of any size are read, as long as there is the memory for it. */
 function readConfigFile(filePath: string, label: string): string | null {
-  return readBoundedRegularTextFile(filePath, Math.floor(freemem() / CONFIG_MEMORY), label, true);
+  return readBoundedRegularTextFile(filePath, undefined, label, true);
 }
 
 function readBoundedRegularTextFile(
   filePath: string,
-  maxBytes: number,
+  mostBytes: number | undefined,
   label: string,
   allowMissing: boolean,
 ): string | null {
@@ -232,6 +233,8 @@ function readBoundedRegularTextFile(
   if (st.isSymbolicLink() || !st.isFile()) {
     throw new GitHardeningError(`Refusing non-regular ${label} at "${filePath}"`);
   }
+  // To ask for the free memory takes longer than to read a small file.
+  const maxBytes = mostBytes ?? (st.size < SMALL_CONFIG_BYTES ? SMALL_CONFIG_BYTES : Math.floor(freemem() / CONFIG_MEMORY));
   if (st.size > maxBytes) {
     throw new GitHardeningError(`${label} at "${filePath}" exceeds maximum safe size (${st.size} > ${maxBytes} bytes)`);
   }
@@ -620,10 +623,11 @@ function collectModulesDirConfigFiles(
   scan.completedModulesRoots.add(realModulesRoot);
 }
 
+/** Without `outModuleConfigs`, the submodules are not looked at. There can be very many. */
 function collectGitDirConfigFiles(
   gitDir: string,
   out: Set<string>,
-  outModuleConfigs: Set<string> = out,
+  outModuleConfigs: Set<string> | null = out,
   scan: ModuleScan = beginModuleScan(),
 ): void {
   const realGitDir = canonicalizeDirForCycleCheck(gitDir);
@@ -639,7 +643,7 @@ function collectGitDirConfigFiles(
     if (commonDir !== null) {
       collectGitDirConfigFiles(commonDir, out, outModuleConfigs, scan);
     }
-    collectModulesDirConfigFiles(gitDir, outModuleConfigs, scan);
+    if (outModuleConfigs !== null) collectModulesDirConfigFiles(gitDir, outModuleConfigs, scan);
   } finally {
     scan.activeGitDirs.delete(realGitDir);
   }
@@ -711,7 +715,8 @@ function isValidGitDirectory(dirPath: string): boolean {
 
 export interface DiscoveredRepoLayout {
   readonly configFiles: readonly string[];
-  readonly submoduleConfigFiles: readonly string[];
+  /** Looks through the Git folders of the submodules. */
+  readonly findSubmoduleConfigFiles: () => ReadonlySet<string>;
   readonly gitDir?: string | undefined;
   readonly commonDir?: string | undefined;
   readonly worktreeRoot?: string | undefined;
@@ -728,8 +733,17 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
     }
   }
   const collected = new Set<string>();
-  const submoduleCollected = new Set<string>();
-  const scan = beginModuleScan();
+  const gitDirs: string[] = [];
+  const collect = (dir: string): void => {
+    collectGitDirConfigFiles(dir, collected, null);
+    gitDirs.push(dir);
+  };
+  const findSubmoduleConfigFiles = (): ReadonlySet<string> => {
+    const found = new Set<string>();
+    const scan = beginModuleScan();
+    for (const dir of gitDirs) collectGitDirConfigFiles(dir, new Set(), found, scan);
+    return found;
+  };
   let cur = startDir;
   let bareGitDir: string | undefined;
 
@@ -753,12 +767,12 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
         // Always inspect commondir + config files on `.git/` directories, and only terminate
         // the upward walk when `.git/` is a genuine Git directory (preventing empty/decoy `.git/`
         // subdirectories from masking an enclosing parent repository's `.git/config`).
-        collectGitDirConfigFiles(dotGit, collected, submoduleCollected, scan);
+        collect(dotGit);
         if (isValidGitDirectory(dotGit)) {
           const commonDir = resolveGitCommonDir(dotGit) ?? undefined;
           return {
             configFiles: [...collected],
-            submoduleConfigFiles: [...submoduleCollected],
+            findSubmoduleConfigFiles,
             gitDir: dotGit,
             ...(commonDir !== undefined ? { commonDir } : {}),
             worktreeRoot: cur,
@@ -779,10 +793,10 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
         }
         assertExistingRealDir(gitDir, 'gitdir target');
         const commonDir = resolveGitCommonDir(gitDir) ?? undefined;
-        collectGitDirConfigFiles(gitDir, collected, submoduleCollected, scan);
+        collect(gitDir);
         return {
           configFiles: [...collected],
-          submoduleConfigFiles: [...submoduleCollected],
+          findSubmoduleConfigFiles,
           gitDir,
           ...(commonDir !== undefined ? { commonDir } : {}),
           worktreeRoot: cur,
@@ -794,7 +808,7 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
 
     const bareCheck = inspectGitDirectoryStructure(cur);
     if (bareCheck.hasRepoMarkers) {
-      collectGitDirConfigFiles(cur, collected, submoduleCollected, scan);
+      collect(cur);
       // Do NOT stop early on bare-looking directories without `.git`: keep walking upward so
       // any enclosing ancestor `.git/config` is also inspected and neutralized even if C Git
       // rejects this bare candidate and climbs to an enclosing parent repository.
@@ -811,23 +825,23 @@ export function discoverRepoLayout(repoRoot: string): DiscoveredRepoLayout {
   const bareCommonDir = bareGitDir !== undefined ? (resolveGitCommonDir(bareGitDir) ?? undefined) : undefined;
   return {
     configFiles: [...collected],
-    submoduleConfigFiles: [...submoduleCollected],
+    findSubmoduleConfigFiles,
     ...(bareGitDir !== undefined ? { gitDir: bareGitDir } : {}),
     ...(bareCommonDir !== undefined ? { commonDir: bareCommonDir } : {}),
   };
 }
 
-function gitlinksIn(indexPath: string, hashSize: HashSize): readonly string[] {
+function submodulesIn(indexPath: string, hashSize: HashSize): Submodules {
   switch (inspectGitDirEntry(indexPath)) {
     case 'missing':
-      return [];
+      return new Map();
     case 'file':
       break;
     default:
       throw new GitHardeningError(`Refusing non-regular git index at "${indexPath}"`);
   }
   try {
-    return readSubmodulePaths(indexPath, hashSize);
+    return readSubmodules(indexPath, hashSize);
   } catch (err) {
     throw new GitHardeningError(`Failed to read git index at "${indexPath}": ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -857,13 +871,33 @@ function assertSafeSubmoduleRelPath(rawPath: string, sourceLabel: string): strin
  */
 const OWN_SUBMODULE_SETTINGS: ReadonlySet<string> = new Set(['ignore', 'update', 'fetchrecursesubmodules']);
 
+/** Git goes into no submodule that has a link in its place, or on the way to it. */
+function isFolderItself(root: string, relPath: string): boolean {
+  let at = root;
+  try {
+    return relPath.split('/').every((part) => {
+      at = join(at, part);
+      return lstatSync(at).isDirectory();
+    });
+  } catch {
+    // It isn't there, or Git can't go there either.
+    return false;
+  }
+}
+
+/**
+ * Finds the settings of the submodules that Git can go into, or of `only` some of them, and of those in them. Their Git
+ * folders can hold those of `others`.
+ */
 function collectWorktreeSubmodules(
   worktreeRoot: string,
   gitDir: string,
   outConfigs: Set<string>,
+  others: Set<string>,
   outSubmoduleNames: Set<string>,
   hashSize: HashSize,
   visitedWorktrees: Set<string>,
+  only?: readonly string[],
 ): void {
   let realWorktree = resolve(worktreeRoot);
   try {
@@ -891,16 +925,14 @@ function collectWorktreeSubmodules(
     }
   }
 
-  for (const gitlinkPath of gitlinksIn(join(gitDir, 'index'), hashSize)) {
+  if (only) candidatePaths.clear();
+  for (const gitlinkPath of only ?? submodulesIn(join(gitDir, 'index'), hashSize).keys()) {
     candidatePaths.add(assertSafeSubmoduleRelPath(gitlinkPath, join(gitDir, 'index')));
   }
 
   for (const relSubPath of candidatePaths) {
-    const subDir = resolvePathPosixStrict(realWorktree, relSubPath, 'submodule worktree path', {
-      allowMissingLeaf: true,
-      rejectSymlinkLeaf: true,
-    });
-    if (subDir === null) continue;
+    if (!isFolderItself(realWorktree, relSubPath)) continue;
+    const subDir = join(realWorktree, relSubPath);
 
     const subDotGit = join(subDir, '.git');
     let subSt: ReturnType<typeof lstatSync> | null = null;
@@ -919,11 +951,12 @@ function collectWorktreeSubmodules(
       throw new GitHardeningError(`Refusing symlinked submodule .git entry at "${subDotGit}"`);
     }
     if (subSt.isDirectory()) {
-      collectGitDirConfigFiles(subDotGit, outConfigs);
+      collectGitDirConfigFiles(subDotGit, outConfigs, others);
       collectWorktreeSubmodules(
         subDir,
         subDotGit,
         outConfigs,
+        others,
         outSubmoduleNames,
         hashSize,
         visitedWorktrees,
@@ -935,18 +968,18 @@ function collectWorktreeSubmodules(
       }
       const rawTarget = parseStrictGitPointerPath(content, 'gitdir: ', 'submodule .git file', subDotGit);
       const subGitDir = resolvePathPosixStrict(subDir, rawTarget, 'submodule gitdir target', {
-        allowMissingLeaf: false,
+        allowMissingLeaf: true,
         rejectSymlinkLeaf: true,
       });
-      if (subGitDir === null) {
-        throw new GitHardeningError(`Missing submodule gitdir target "${rawTarget}" in "${subDotGit}"`);
-      }
+      // Nothing is there that Git could run. If it needs the submodule, it says itself what is wrong.
+      if (subGitDir === null) continue;
       assertExistingRealDir(subGitDir, 'submodule gitdir target');
-      collectGitDirConfigFiles(subGitDir, outConfigs);
+      collectGitDirConfigFiles(subGitDir, outConfigs, others);
       collectWorktreeSubmodules(
         subDir,
         subGitDir,
         outConfigs,
+        others,
         outSubmoduleNames,
         hashSize,
         visitedWorktrees,
@@ -1280,6 +1313,7 @@ function assertSafeSubmoduleCoreWorktree(
   configPath: string,
   rawValue: string,
   allowedWorktreeRoots: readonly string[],
+  isNotInPlace: boolean,
 ): void {
   const trimmed = rawValue.trim();
   if (
@@ -1302,11 +1336,18 @@ function assertSafeSubmoduleCoreWorktree(
       `Refusing repo-local "core.worktree" override in "${configPath}"`,
     );
   }
-  const resolved = resolvePathPosixStrict(realConfigDir, trimmed, 'submodule core.worktree', {
-    allowMissingLeaf: true,
-    rejectSymlinkLeaf: true,
-  });
-  const candidate = resolved ?? resolve(realConfigDir, trimmed);
+  let candidate = resolve(realConfigDir, trimmed);
+  if (!isNotInPlace) {
+    // Git writes every `..` at the start. After a link, one would lead elsewhere than it reads.
+    if (/[\x00-\x1f\x7f]/.test(trimmed) || trimmed.replace(/^(?:\.\.?\/+)+/, '').split('/').includes('..')) {
+      throw new GitHardeningError(`Refusing malformed submodule core.worktree: "${trimmed}" in "${configPath}"`);
+    }
+    try {
+      candidate = realpathSync(candidate);
+    } catch {
+      // Nothing is there.
+    }
+  }
   if (!allowedWorktreeRoots.some((rootDir) => isStrictlyInsideWorktree(rootDir, candidate))) {
     throw new GitHardeningError(
       `Refusing out-of-worktree submodule "core.worktree" override in "${configPath}"`,
@@ -1344,6 +1385,8 @@ interface OpenedRepository {
 
 interface InspectConfigOptions {
   readonly isSubmoduleConfig?: boolean | undefined;
+  /** The submodule is not checked out where it belongs. There can be a link by now that leads elsewhere. */
+  readonly isNotInPlace?: boolean | undefined;
   readonly allowedWorktreeRoots?: readonly string[] | undefined;
   /** The settings are the ones of the repository that Git is opened in, here. */
   readonly opened?: OpenedRepository | undefined;
@@ -1376,6 +1419,17 @@ function readOwnConfig(file: string): readonly ParsedConfigEntry[] | null {
   return entries;
 }
 
+const isObjectFormat = ({ section, subsection, key }: ParsedConfigEntry): boolean =>
+  section === 'extensions' && subsection === undefined && key === 'objectformat';
+
+/** How long the names are that the repository at `gitDir` gives to what it stores. */
+export function readHashSize(gitDir: string, commonDir = gitDir): HashSize {
+  return readOwnConfig(join(commonDir, 'config'))?.findLast(isObjectFormat)?.value.trim().toLowerCase() === 'sha256' ? 32 : 20;
+}
+
+/** The submodules in the user's index, from the top of the repository. */
+export const listSubmodules = (gitDir: string, hashSize: HashSize): Submodules => submodulesIn(join(gitDir, 'index'), hashSize);
+
 function inspectConfigFileRecursive(
   filePath: string,
   depth: number,
@@ -1405,7 +1459,7 @@ function inspectConfigFileRecursive(
       }
     } else if (entry.section === 'core' && entry.subsection === undefined && entry.key === 'worktree') {
       if (options?.isSubmoduleConfig === true && depth === 0) {
-        assertSafeSubmoduleCoreWorktree(normalized, entry.value, options.allowedWorktreeRoots ?? []);
+        assertSafeSubmoduleCoreWorktree(normalized, entry.value, options.allowedWorktreeRoots ?? [], options.isNotInPlace ?? false);
       } else if (options?.opened !== undefined && depth === 0) {
         const separateSettings = entries.some((other) =>
           other.section === 'extensions' && other.subsection === undefined && other.key === 'worktreeconfig' && !/^(?:false|no|off|0*)$/i.test(other.value.trim()));
@@ -1465,7 +1519,7 @@ function inspectConfigFileRecursive(
       if (OWN_SUBMODULE_SETTINGS.has(entry.key)) {
         findings.submodules.add(assertNeutralizableSubsection(entry.subsection, 'submodule', normalized));
       }
-    } else if (entry.section === 'extensions' && entry.subsection === undefined && entry.key === 'objectformat') {
+    } else if (isObjectFormat(entry)) {
       if (entry.value.trim().toLowerCase() === 'sha256') {
         findings.objectFormatSha256 = true;
       }
@@ -1600,6 +1654,33 @@ export interface BuildHardenedGitArgsOptions {
   /** For a run that reaches a remote over HTTPS. */
   readonly allowHttpsProtocol?: boolean | undefined;
   readonly onRepository?: ((found: RepositoryFilters) => void) | undefined;
+  /** The submodules that this run can go into. The settings of others don't matter, and aren't read. Without it, that's all. */
+  readonly submodules?: readonly string[] | undefined;
+}
+
+/** Commands that go into no submodule. What the repository says otherwise, the flags for all of them overrule. */
+const LEAVE_SUBMODULES: ReadonlySet<string> = new Set([
+  'branch', 'bundle', 'cat-file', 'check-attr', 'check-ignore', 'checkout-index', 'commit-tree', 'config', 'count-objects', 'diff-tree', 'for-each-ref',
+  'hash-object', 'log', 'ls-files', 'ls-tree', 'merge-base', 'mktree', 'push', 'read-tree', 'remote', 'reset', 'rev-list', 'rev-parse', 'show', 'symbolic-ref',
+  'update-index', 'update-ref', 'write-tree',
+]);
+/** What to do with worktrees without looking for changes in them. */
+const LEAVE_WORKTREES: ReadonlySet<string | undefined> = new Set(['add', 'list']);
+/** These look for changed files in there, unless they are told not to, or don't look at files at all. */
+const CAN_LEAVE_SUBMODULES: ReadonlySet<string> = new Set(['diff', 'diff-files', 'diff-index', 'status']);
+const TELLS_TO_LEAVE_THEM = /^--(?:cached|ignore-submodules=(?:all|dirty))$/;
+
+/**
+ * Whether Git keeps out of the submodules when it is started like this. In a repository with a thousand of them, it
+ * takes longer to read all their settings than Git needs for its work.
+ */
+export function leavesSubmodules(args: readonly string[]): boolean {
+  let at = 0;
+  while (args[at] === '-c' || args[at] === '--literal-pathspecs') at += args[at] === '-c' ? 2 : 1;
+  const [command = '', ...rest] = args.slice(at);
+  if (LEAVE_SUBMODULES.has(command) || (command === 'worktree' && LEAVE_WORKTREES.has(rest[0]))) return true;
+  const end = rest.indexOf('--');
+  return CAN_LEAVE_SUBMODULES.has(command) && rest.slice(0, end < 0 ? undefined : end).some((arg) => TELLS_TO_LEAVE_THEM.test(arg));
 }
 
 /**
@@ -1617,7 +1698,7 @@ export interface BuildHardenedGitArgsOptions {
 export function buildHardenedGitArgs(
   repoRoot: string | undefined,
   args: readonly string[],
-  { allowHttpsProtocol = false, onRepository }: BuildHardenedGitArgsOptions = {},
+  { allowHttpsProtocol = false, onRepository, submodules }: BuildHardenedGitArgsOptions = {},
 ): string[] {
   const hardenedFlags: string[] = [
     ...STATIC_HARDENED_GIT_FLAGS,
@@ -1679,23 +1760,27 @@ export function buildHardenedGitArgs(
       isSubmoduleConfig: true,
       allowedWorktreeRoots,
     };
-    for (const cfg of layout.submoduleConfigFiles) {
-      inspectConfigFileRecursive(cfg, 0, visited, findings, subConfigOpts);
-    }
-
-    if (layout.worktreeRoot !== undefined && layout.gitDir !== undefined) {
-      const subConfigs = new Set<string>();
-      const hashSize: HashSize = findings.objectFormatSha256 ? 32 : 20;
-      collectWorktreeSubmodules(
-        layout.worktreeRoot,
-        layout.gitDir,
-        subConfigs,
-        findings.submodules,
-        hashSize,
-        new Set<string>(),
-      );
-      for (const cfg of subConfigs) {
-        inspectConfigFileRecursive(cfg, 0, visited, findings, subConfigOpts);
+    if (submodules?.length !== 0) {
+      const others = new Set(submodules === undefined ? layout.findSubmoduleConfigFiles() : []);
+      if (layout.worktreeRoot !== undefined && layout.gitDir !== undefined) {
+        const subConfigs = new Set<string>();
+        const hashSize: HashSize = findings.objectFormatSha256 ? 32 : 20;
+        collectWorktreeSubmodules(
+          layout.worktreeRoot,
+          layout.gitDir,
+          subConfigs,
+          others,
+          findings.submodules,
+          hashSize,
+          new Set<string>(),
+          submodules,
+        );
+        for (const cfg of subConfigs) {
+          inspectConfigFileRecursive(cfg, 0, visited, findings, subConfigOpts);
+        }
+      }
+      for (const cfg of others) {
+        inspectConfigFileRecursive(cfg, 0, visited, findings, { ...subConfigOpts, isNotInPlace: true });
       }
     }
 

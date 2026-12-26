@@ -9,8 +9,15 @@ export const PIECE = 1024 * 1024;
 /** Where the mode of an entry is. The name of its content comes after the times, the numbers of the file and its size. */
 const MODE_AT = 24;
 const CONTENT_AT = 40;
+/** The flags come after that name. Each of these is in their first byte, or in the first of those that can follow. */
+export const MARK = 0x80;
+const VERSIONS = 0x30;
+const LEFT_OUT = 0x40;
 const HAS_MORE_FLAGS = 0x4000;
-const SUBMODULE = 0o160000;
+export const SUBMODULE_MODE = 0o160000;
+
+/** Where in the index the mark of the entry is that begins there. */
+export const markPlace = (at: number, hashSize: HashSize): number => at + CONTENT_AT + hashSize;
 
 /** One file in an index. */
 export interface IndexEntry {
@@ -19,6 +26,12 @@ export interface IndexEntry {
   sha(): string;
   /** The path from the top of the repository, each byte as one character. */
   name(): string;
+  /** Whether Git takes it as unchanged without looking at it (assume-unchanged). */
+  isMarked(): boolean;
+  /** Whether it is one of the versions that a merge could not bring together. */
+  isInConflict(): boolean;
+  /** Whether a sparse checkout leaves it out (skip-worktree). */
+  isLeftOut(): boolean;
   /** When and as what the file was read, and what it contains, byte for byte as it is in the index. */
   readonly state: Buffer;
   /** Where in the index it begins. */
@@ -61,7 +74,8 @@ export function* indexEntries(file: string, hashSize: HashSize): Generator<Index
     for (let i = 0; i < count; i += 1) {
       let nameAt = CONTENT_AT + hashSize + 2;
       if (!have(nameAt + 2)) return undefined;
-      if (version > 2 && (piece.readUInt16BE(at + nameAt - 2) & HAS_MORE_FLAGS) !== 0) nameAt += 2;
+      const hasMoreFlags = version > 2 && (piece.readUInt16BE(at + nameAt - 2) & HAS_MORE_FLAGS) !== 0;
+      if (hasMoreFlags) nameAt += 2;
       if (version === 4) {
         let cut = -1;
         for (let more = true; more; nameAt += 1) {
@@ -85,6 +99,9 @@ export function* indexEntries(file: string, hashSize: HashSize): Generator<Index
         state: bytes.subarray(start, start + CONTENT_AT + hashSize),
         at: position - bytes.length + start,
         sha: () => bytes.toString('hex', start + CONTENT_AT, start + CONTENT_AT + hashSize),
+        isMarked: () => (bytes[start + CONTENT_AT + hashSize]! & MARK) !== 0,
+        isInConflict: () => (bytes[start + CONTENT_AT + hashSize]! & VERSIONS) !== 0,
+        isLeftOut: () => hasMoreFlags && (bytes[start + CONTENT_AT + hashSize + 2]! & LEFT_OUT) !== 0,
         name: () => (version === 4 ? last : bytes.toString('latin1', from, to)),
       };
       // All versions but the fourth fill an entry up to a multiple of eight. Those bytes can lie in the next piece.
@@ -120,28 +137,37 @@ export const fileStamp = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats): st
 /** A file that has only just been written can change once more without its times telling. */
 export const isSettled = ({ ctimeNs }: BigIntStats, now: number): boolean => Number(ctimeNs / 1_000_000n) + TIMES_APART_MS < now;
 
-const knownSubmodules = new Map<string, { readonly stamp: string; readonly paths: readonly string[] }>();
+/** Each with its commit, or nothing for one in conflict and in an index that is split. */
+export type Submodules = ReadonlyMap<string, string>;
+
+const knownSubmodules = new Map<string, { readonly stamp: string; readonly submodules: Submodules }>();
 
 /** Where the index of a repository has other repositories (submodules). It is read again only when it has changed. */
-export function readSubmodulePaths(file: string, hashSize: HashSize): readonly string[] {
+export function readSubmodules(file: string, hashSize: HashSize): Submodules {
   const now = Date.now();
   const st = lstatSync(file, { bigint: true });
   const stamp = `${hashSize} ${fileStamp(st)}`;
   const known = knownSubmodules.get(file);
-  if (known?.stamp === stamp) return known.paths;
-  const paths: string[] = [];
+  if (known?.stamp === stamp) return known.submodules;
+  const submodules = new Map<string, string>();
   const read = (from: string): string | undefined => {
     const entries = indexEntries(from, hashSize);
     let step = entries.next();
     for (; !step.done; step = entries.next()) {
-      if (step.value.mode === SUBMODULE) paths.push(Buffer.from(step.value.name(), 'latin1').toString('utf8'));
+      const entry = step.value;
+      const name = entry.mode === SUBMODULE_MODE ? entry.name() : '';
+      // In a split index, one that takes the place of another has no name of its own.
+      if (name !== '') submodules.set(Buffer.from(name, 'latin1').toString('utf8'), entry.isInConflict() ? '' : entry.sha());
     }
     return step.value;
   };
   const others = read(file);
-  // The name of that file is the hash of what is in it.
-  if (others !== undefined) read(join(dirname(file), others));
-  if (isSettled(st, now)) knownSubmodules.set(file, { stamp, paths });
+  if (others !== undefined) {
+    // The name of that file is the hash of what is in it.
+    read(join(dirname(file), others));
+    for (const name of submodules.keys()) submodules.set(name, '');
+  }
+  if (isSettled(st, now)) knownSubmodules.set(file, { stamp, submodules });
   else knownSubmodules.delete(file);
-  return paths;
+  return submodules;
 }

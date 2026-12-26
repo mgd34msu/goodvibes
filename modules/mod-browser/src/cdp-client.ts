@@ -4,6 +4,8 @@ import { PageBoxOpenError, readPageBox, type PageBox } from './page-box.ts';
 /** Calls that only the page itself can answer, which it doesn't while a box is open on it. */
 const ANSWERED_BY_THE_PAGE = /^(?:Runtime\.evaluate|Page\.(?:getFrameTree|createIsolatedWorld|captureScreenshot)|Input\.)/;
 
+const CONNECTION_CLOSED = 'The connection to the browser is closed. Open the page again.';
+
 /** Lightweight Chrome DevTools Protocol (CDP) JSON-RPC client over WebSocket with single-flight connect, flattened session routing, fail-closed disconnect, and leak-free close. */
 export class CdpSessionClient {
   private nextId = 1;
@@ -111,7 +113,7 @@ export class CdpSessionClient {
   }
 
   async connect(): Promise<void> {
-    if (this.closed) throw new Error('CDP session closed');
+    if (this.closed) throw new Error(CONNECTION_CLOSED);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
     if (this.connectPromise) return this.connectPromise;
     this.connectPromise = new Promise<void>((resolve, reject) => {
@@ -140,7 +142,7 @@ export class CdpSessionClient {
       this.connectingWs = ws;
       this.connectReject = settleReject;
       const timer = setTimeout(() => {
-        const err = new Error('CDP WebSocket connection timed out');
+        const err = new Error('The browser did not answer for 8 seconds.');
         this.failClosedOnDisconnect(err.message);
         clearConnectState(ws);
         settleReject(err);
@@ -153,14 +155,14 @@ export class CdpSessionClient {
         clearConnectState(ws);
         if (this.closed) {
           try { ws.close(); } catch { /* ignore */ }
-          settleReject(new Error('CDP session closed'));
+          settleReject(new Error(CONNECTION_CLOSED));
           return;
         }
         this.ws = ws;
         settleResolve();
       });
       ws.addEventListener('error', () => {
-        const err = new Error('CDP WebSocket connection failed');
+        const err = new Error('The browser can\'t be reached. It may have ended.');
         this.failClosedOnDisconnect(err.message);
         clearConnectState(ws);
         settleReject(err);
@@ -182,7 +184,7 @@ export class CdpSessionClient {
             if (p) {
               this.pending.delete(msg.id);
               if (msg.error) {
-                const err = new Error(msg.error.message ?? 'CDP error') as Error & { cdpCode?: number };
+                const err = new Error(msg.error.message ?? 'The browser refused this without a reason.') as Error & { cdpCode?: number };
                 if (typeof msg.error.code === 'number') err.cdpCode = msg.error.code;
                 p.reject(err);
               } else {
@@ -203,7 +205,7 @@ export class CdpSessionClient {
         } catch { /* ignore malformed frames */ }
       });
       ws.addEventListener('close', () => {
-        const err = new Error('CDP session closed');
+        const err = new Error(CONNECTION_CLOSED);
         // H1: Never silently reconnect after a CDP WebSocket disconnect because Chromium
         // clears all session-scoped Fetch/Target/Network/script guards on disconnect.
         this.failClosedOnDisconnect(err.message);
@@ -238,11 +240,11 @@ export class CdpSessionClient {
     stopsAtBox = false,
     work?: { readonly stop?: AbortSignal | undefined },
   ): Promise<Record<string, unknown>> {
-    if (this.closed) throw new Error('CDP session closed');
+    if (this.closed) throw new Error(CONNECTION_CLOSED);
     await this.connect();
     work?.stop?.throwIfAborted();
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      throw new Error('CDP session closed');
+      throw new Error(CONNECTION_CLOSED);
     }
     const onPage = stopsAtBox && ANSWERED_BY_THE_PAGE.test(method) ? method : undefined;
     if (onPage !== undefined && this.box) throw new PageBoxOpenError();
@@ -254,7 +256,7 @@ export class CdpSessionClient {
         end();
         reject(why);
       };
-      const timer = work ? undefined : setTimeout(() => giveUp(new Error(`CDP call "${method}" timed out`)), 15_000);
+      const timer = work ? undefined : setTimeout(() => giveUp(new Error(`The browser did not answer for 15 seconds (${method}).`)), 15_000);
       if (timer) unrefTimer(timer);
       const stopped = (): void => giveUp(work?.stop?.reason);
       work?.stop?.addEventListener('abort', stopped, { once: true });
@@ -294,9 +296,9 @@ export class CdpSessionClient {
     const pendingEntries = [...this.pending.values()];
     this.pending.clear();
     for (const p of pendingEntries) {
-      p.reject(new Error('CDP session closed'));
+      p.reject(new Error(CONNECTION_CLOSED));
     }
-    connectReject?.(new Error('CDP session closed'));
+    connectReject?.(new Error(CONNECTION_CLOSED));
     try { ws?.close(); } catch { /* ignore */ }
     if (connecting && connecting !== ws) {
       try { connecting.close(); } catch { /* ignore */ }

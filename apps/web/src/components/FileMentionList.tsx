@@ -11,10 +11,11 @@ const TYPING_MS = 80;
 
 interface FilePage {
   readonly files: readonly string[];
-  readonly total: number;
+  /** Missing from a service up to 4.4.0, as are the two after it. */
+  readonly total?: number;
   readonly next?: number;
   /** The service still looks through the project. */
-  readonly isListing: boolean;
+  readonly isListing?: boolean;
 }
 
 interface Found extends FilePage {
@@ -82,7 +83,7 @@ export function FileMentionList({ client, folder, begun, keys, onPick }: {
     };
   }, [client, folder, query]);
 
-  const { files = [], total = 0, next, isListing = false } = found ?? {};
+  const { files = [], total = files.length, next, isListing = false } = found ?? {};
   const isCurrent = found?.query === query;
   const index = Math.max(0, chosen === undefined ? 0 : files.indexOf(chosen));
 
@@ -96,7 +97,7 @@ export function FileMentionList({ client, folder, begun, keys, onPick }: {
         if (now?.query !== query || now.next !== next) return now;
         const all = [...new Set([...now.files, ...page.files])];
         shown.current = all.length;
-        return { ...page, query, files: all, isListing: now.isListing };
+        return { ...page, query, files: all, isListing: now.isListing === true };
       });
     }).catch(() => {}).finally(() => { isMoreAsked.current = false; });
   };
@@ -151,7 +152,9 @@ export function FileMentionList({ client, folder, begun, keys, onPick }: {
       ))}
       <ListEnd shown={files.length} hasMore={isCurrent && next !== undefined} onMore={more} />
       <div className="gv-muted" role="status" style={{ fontSize: 12, padding: '7px 10px' }}>
-        {trouble ?? (isListing ? 'Looking through the project…' : `${files.length.toLocaleString()} of ${total.toLocaleString()}`)}
+        {trouble ?? (isListing ? 'Looking through the project…'
+          : total > files.length ? `${files.length.toLocaleString()} of ${total.toLocaleString()}`
+            : files.length === 1 ? '1 file' : `${files.length.toLocaleString()} files`)}
       </div>
     </div>
   );

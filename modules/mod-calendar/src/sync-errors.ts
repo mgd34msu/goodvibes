@@ -31,6 +31,11 @@ export function whyRequestFailed(err: unknown, method = 'GET'): string {
   return `${said.replace(/\.$/, '')}. The change can have been made there all the same. Sync the calendar to see it.`;
 }
 
+/** What came is stored. What did not is not taken away here, for it can still be there. */
+export function partlySynced(who: string): CalendarSyncError {
+  return new CalendarSyncError('other', `${who} gave only a part of the events of this calendar.`);
+}
+
 /** What the status of an answer means for a sync. `whatNow` says what the person can do when it is a refusal. */
 export function refusedSync(who: string, status: number, whatNow: string): CalendarSyncError {
   if (status === 401 || status === 403) return new CalendarSyncError('refused', `${who} does not accept the sign-in (HTTP ${status}). ${whatNow}`);

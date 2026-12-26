@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/speech-language';
+import { splitForSpeech } from '@goodvibes/contracts/speech-parts';
 import { endDesktopSpeech, transcribeDesktopSpeech } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
 import { askForVoices, PIECE_CHARS, speakWithBrowserVoices } from '../lib/voice/browser-voice.ts';
-import { splitForSpeech } from '../lib/voice/speech-parts.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   getStoredWakePhrase,
@@ -578,7 +578,10 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       const result = await next;
       if (!isCurrent() || result.interrupted) return [];
       const pieces = [...result.chunks, ...(result.withoutVoice ?? [])].sort((a, b) => a.index - b.index);
-      if (pieces.length === 0) return parts.slice(i);
+      if (pieces.length === 0) {
+        if (result.failure) say(result.failure, 'error');
+        return parts.slice(i);
+      }
       const following = parts[i + 1];
       if (following) next = activeStream.speakText(following, { ...options, follows: activeStream.getSpokenGeneration() });
       for (const [at, piece] of pieces.entries()) {

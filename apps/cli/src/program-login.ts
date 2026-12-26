@@ -179,7 +179,10 @@ export async function signInToProgramInLines(client: Client, program: ProgramRef
   const call: ProgramRpcCall = (method, params, callOptions) => client.call(method, params, callOptions);
   const say = (text: string): void => terminal.write(`${sanitizeDisplayText(text)}\n`);
   await terminal.untilStopped(async (stopped) => {
-    const known = await unlessStopped(loadProgramAccount(call, program), stopped);
+    let told: string | undefined;
+    const known = await unlessStopped(loadProgramAccount(call, program, ({ isStarting, detail }) => {
+      if (isStarting && detail && detail !== told) say(told = detail);
+    }, () => stopped.aborted), stopped);
     if (!known) return;
     const { methods, name, help, signIn } = known;
     let running = signIn && !isSignInOver(signIn) ? signIn : undefined;

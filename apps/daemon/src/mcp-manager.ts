@@ -561,9 +561,21 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     await untilServersAre(() => !isBeingStarted(id), signal);
   };
 
-  const whenMcpServerIsUp: DaemonContext['whenMcpServerIsUp'] = async (id) => {
-    await untilServersAre(() => !isBeingStarted(id), daemonShutdownAbort.signal);
+  /** A person has had enough of a start: its program is ended, and it isn't started again by itself before the service is. */
+  const stopStarting = (id: string): Promise<void> => runWithMcpServerLock(mcpServerLocks, id, async () => {
+    if (isStopping() || !isBeingStarted(id)) return;
+    clearReconnectTimerOnly(id);
+    mcpServerStates.set(id, { id, status: 'offline', lastError: 'It was stopped while it was starting.', lastAttemptAt: Date.now(), attemptCount: 0 });
+    tellWaiting();
+  });
+
+  const whenMcpServerIsUp: DaemonContext['whenMcpServerIsUp'] = async (id, stop) => {
+    await untilServersAre(() => !isBeingStarted(id), stop ? AbortSignal.any([daemonShutdownAbort.signal, stop]) : daemonShutdownAbort.signal);
     if (isStopping()) throw new Error('Daemon shutting down');
+    if (stop?.aborted && isBeingStarted(id)) {
+      await stopStarting(id);
+      throw new Error(`Stopped. The MCP server "${id}" is saved, but it was not started.`);
+    }
     const entry = mcpClients.get(id);
     if (entry && isUsable(entry.client)) return { id, toolNames: entry.toolNames, digest: entry.client.getToolsDigest() };
     const state = mcpServerStates.get(id);
@@ -974,15 +986,15 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
 
   const assertIsNew = ({ id, persist, replace }: McpConnectConfig): void => {
     if (replace) return;
-    if (mcpClients.has(id)) throw new Error(`MCP server already connected: ${id}`);
     if (persist !== false && loadSavedMcpServerRow(id)) throw new Error(`MCP server already configured: ${id}`);
+    if (mcpClients.has(id)) throw new Error(`MCP server already connected: ${id}`);
   };
 
   const connectAndPersistMcpServer = async (given: McpConnectConfig): Promise<McpConnectResult> => {
     assertRunning();
     // Neither ends what is underway with the server.
     assertIsNew(given);
-    const { id, replace, keepsTheRest, savesBeforeSignIn: _saves, project, ...others } = given;
+    const { id, replace, keepsTheRest, savesBeforeSignIn: _saves, stop: _stop, project, ...others } = given;
     const saved = replace && keepsTheRest && project !== undefined ? loadSavedMcpServerRow(id) : null;
     if (saved && project !== undefined && Object.values(others).every((v) => v === undefined)) return giveToProject(saved, project);
     return connectInTurn(given);
@@ -1038,7 +1050,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       const sentKeyHeader = isProgram ? undefined : keyHeaderOf(effectiveHeaders, keyHeader);
       /** The new key takes the place of a sign-in: both would be sent in the same header. */
       const replacesSignIn = Boolean(cfg.key) && isAuthorization(sentKeyHeader);
-      const end = AbortSignal.any([daemonShutdownAbort.signal, isWanted]);
+      const end = AbortSignal.any([daemonShutdownAbort.signal, isWanted, ...(cfg.stop ? [cfg.stop] : [])]);
       const resolvedHeaders = await orAborted(resolveMcpRecordSecretRefs(secrets, cfg.id, effectiveHeaders, 'header'), end);
       const resolvedEnv = await orAborted(resolveMcpRecordSecretRefs(secrets, cfg.id, effectiveEnv, 'env'), end);
       const prevOrigin = prevEntry ? clientCredentialOrigin.get(prevEntry.client) : undefined;
@@ -1273,7 +1285,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
           ? await client.listPinnedTools()
           : { tools: await client.listTools(), changed: [] };
         assertRunning();
-        isWanted.throwIfAborted();
+        end.throwIfAborted();
         // Check live AND persisted conflicts BEFORE mutating SQLite or encrypted secrets.
         assertIsNew(cfg);
         const livePrevEntry = mcpClients.get(cfg.id);
@@ -1337,6 +1349,9 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
         else await client.stop().catch(() => {});
         if (isStopping()) throw new Error('Daemon shutting down', { cause: err });
         isWanted.throwIfAborted();
+        if (cfg.stop?.aborted) {
+          throw new Error(goesOnMeanwhile ? `Stopped. The MCP server "${cfg.renames ?? cfg.id}" runs on as before.` : 'Stopped.', { cause: err });
+        }
         const needs = await orAborted(needsOf(err, client.config, sendsKey(client.config, sentKeyHeader)), end);
         if (!needs || isStopping()) {
           if (!goesOnMeanwhile || cfg.persist === false) throw err;
@@ -1589,12 +1604,12 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     reconnectTimers.set(id, timer);
   };
 
-  const reconnectMcpServer: DaemonContext['reconnectMcpServer'] = async (id, why = 'reconnect', { waitsForStart = true } = {}) => {
+  const reconnectMcpServer: DaemonContext['reconnectMcpServer'] = async (id, why = 'reconnect', { waitsForStart = true, stop } = {}) => {
     reconnects.set(id, (reconnects.get(id) ?? 0) + 1);
     let res: McpReconnectResult | undefined;
     try {
       do {
-        res = await reconnectInTurn(id, why, why === 'change' ? 'change' : 'user');
+        res = await reconnectInTurn(id, why, why === 'change' ? 'change' : 'user', stop);
       } while (!res && why === 'change');
     } finally {
       const left = (reconnects.get(id) ?? 1) - 1;
@@ -1604,13 +1619,13 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     }
     if (res && !(res.isStarting && waitsForStart)) return res;
     // What the user did after it decides.
-    const up = await whenMcpServerIsUp(id);
+    const up = await whenMcpServerIsUp(id, stop);
     if (up.needsSignIn || up.needsKey) throw new McpRefusedError(id, up, undefined);
     return { id, toolNames: up.toolNames, digest: up.digest ?? '' };
   };
 
   /** Nothing when it was given up for something else that the user does with the server. */
-  const reconnectInTurn = (id: string, why: 'change' | 'reconnect', by: McpServerLocker): Promise<McpReconnectResult | undefined> =>
+  const reconnectInTurn = (id: string, why: 'change' | 'reconnect', by: McpServerLocker, stop?: AbortSignal): Promise<McpReconnectResult | undefined> =>
     runWithMcpServerLock(mcpServerLocks, id, async (isWanted): Promise<McpReconnectResult | undefined> => {
       assertRunning();
       const row = loadSavedMcpServerRow(id);
@@ -1634,7 +1649,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       const gen = reconnectGeneration.get(id) ?? 0;
       const isForChange = why === 'change' || mcpServerStates.get(id)?.afterCalls === 'change';
       try {
-        const res = await connectAndPersistMcpServer(buildConnectConfigFromSavedRow(row));
+        const res = await connectAndPersistMcpServer({ ...buildConnectConfigFromSavedRow(row), stop });
         if (res.afterCalls) return afterCalls(res.toolNames);
         return { id: res.id, toolNames: res.toolNames, digest: res.digest ?? digest };
       } catch (err) {

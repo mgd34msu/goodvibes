@@ -52,7 +52,7 @@ export class CiFailures {
     /** Whether a repair of this branch is at work here, or was given away here and is at work there. */
     private readonly isRepairing: (failure: CiFailure) => boolean,
   ) {
-    this.asker = new MeshAsker(svc, ASK_KIND, 'ci.answer');
+    this.asker = new MeshAsker(svc.group, ASK_KIND, 'ci.answer');
   }
 
   private reachable(): string[] {

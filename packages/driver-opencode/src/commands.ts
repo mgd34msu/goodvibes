@@ -1,27 +1,21 @@
 import { COMPACT_COMMAND, programCommand, type DriverCommand } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
-import type { OpenCodeGeneration, OpenCodeServer } from './session-controls.ts';
+import { messagePages } from './message-pages.ts';
+import { discardBody, requestOpenCode, type OpenCodeGeneration, type OpenCodeServer } from './session-controls.ts';
 
-const COMMAND_LIST_TIMEOUT_MS = 5_000;
 const MAX_COMMAND_LIST_JSON_BYTES = 8 * 1024 * 1024;
-const MAX_MESSAGE_LIST_JSON_BYTES = 32 * 1024 * 1024;
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
-async function readList(server: OpenCodeServer, path: string, maxBytes: number, what: string): Promise<readonly unknown[]> {
-  const resp = await server.fetchImpl(`${server.baseClean}${path}`, {
-    method: 'GET',
-    redirect: 'error',
-    headers: server.headers,
-    signal: AbortSignal.timeout(COMMAND_LIST_TIMEOUT_MS),
-  });
+async function readCommands(server: OpenCodeServer, path: string): Promise<readonly unknown[]> {
+  const resp = await requestOpenCode(server, 'GET', path);
   if (!resp.ok) {
-    await resp.body?.cancel().catch(() => {});
+    await discardBody(resp);
     return [];
   }
-  const body = await readBoundedJsonStrict(resp, maxBytes, what);
+  const body = await readBoundedJsonStrict(resp, MAX_COMMAND_LIST_JSON_BYTES, 'OpenCode commands');
   const list = Array.isArray(body) ? body : asRecord(body)?.['data'];
   return Array.isArray(list) ? list : [];
 }
@@ -35,7 +29,7 @@ export async function listOpenCodeCommands(
   const path = generation === 'v2'
     ? `/api/command?${new URLSearchParams({ 'location[directory]': directory }).toString()}`
     : '/command';
-  const listed = await readList(server, path, MAX_COMMAND_LIST_JSON_BYTES, 'OpenCode commands').catch(() => []);
+  const listed = await readCommands(server, path).catch(() => []);
   return [COMPACT_COMMAND, ...listed.flatMap((entry) => {
     const { name, description } = asRecord(entry) ?? {};
     if (typeof name !== 'string' || !name || name === COMPACT_COMMAND.name) return [];
@@ -57,11 +51,12 @@ export async function openCodeCommandOf(
 export async function openCodeLastModel(
   server: OpenCodeServer,
   encodedSessionId: string,
+  signal: AbortSignal,
 ): Promise<{ readonly providerID: string; readonly modelID: string } | undefined> {
-  const messages = await readList(server, `/session/${encodedSessionId}/message`, MAX_MESSAGE_LIST_JSON_BYTES, 'OpenCode messages');
-  for (const message of [...messages].reverse()) {
-    const { providerID, modelID } = asRecord(asRecord(message)?.['info']) ?? {};
-    if (typeof providerID === 'string' && typeof modelID === 'string') return { providerID, modelID };
+  for await (const { messages } of messagePages(server, encodedSessionId, { atOnce: 10, signalOf: () => signal })) {
+    for (const { info: { providerID, modelID } } of messages.toReversed()) {
+      if (typeof providerID === 'string' && typeof modelID === 'string') return { providerID, modelID };
+    }
   }
   return undefined;
 }

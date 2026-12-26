@@ -10,23 +10,25 @@ import {
 } from 'node:fs';
 import { builtinModules } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import {
   addressInStyleSheet,
-  ALLOWED_PLUGIN_EXTENSIONS,
   assertNoPluginImportMacros,
+  assertPluginSandboxTakes,
   bundleErrorText,
   bundleLimitedPluginSource,
   capturePluginDirectorySnapshot,
   createBundleCapabilityGuard,
   isStyleSheetImport,
-  MAX_LIMITED_PLUGIN_FILE_BYTES,
+  MAX_MANIFEST_BYTES,
+  MAX_PLUGIN_BYTES,
   parseHookPackBundleFromDir,
   parsePolicyPackBundleFromDir,
   parseSkillBundleFromDir,
   pickStricterMinRuntimeVersion,
   planBundleActivation,
+  pluginTooLarge,
   readRegularFileNoFollow,
   STYLE_SHEET_FILE_TYPES,
   StyleSheetAddresses,
@@ -44,11 +46,6 @@ import {
 } from '@goodvibes/tools-core';
 import { CONFINED_PLUGIN_BUILD_NS, publishPluginBuild } from './plugin-build-output.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
-
-export const MAX_PLUGIN_SNAPSHOT_FILE_BYTES = MAX_LIMITED_PLUGIN_FILE_BYTES; // 2 MiB
-export const MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES = 8 * 1024 * 1024; // 8 MiB
-export const MAX_BUNDLED_NPM_FILES = 250;
-export const MAX_BUNDLED_NPM_BYTES = 4 * 1024 * 1024; // 4 MiB
 
 const NODE_AND_BUN_BUILTIN_MODULES: ReadonlySet<string> = new Set([
   'bun',
@@ -168,69 +165,23 @@ function assertNoSymlinksOrNodeModules(rootDir: string): void {
 }
 
 /**
- * Full dry-run validation for a plugin directory before `validate`, `sign`, or after `build`:
- * 1. Captures a symlink-free snapshot and enforces `<= 2 MiB`/file & `<= 8 MiB` total captured bytes.
- * 2. Runs AST import-macro checks (`assertNoPluginImportMacros`) across every JS/TS source file.
- * 3. Runs `bundleLimitedPluginSource` dry-run against the captured snapshot so broken bare imports,
- *    unresolved relative imports, syntax errors, and import macros fail fast.
+ * What the service does with a plugin before it runs, for `validate`, `sign` and `build`: the folder has no links and is
+ * not too large, what the entry reaches is free of macros and can be bundled, and the sandbox takes the result.
  */
 export async function validatePluginDirectoryBundleAndLimits(
   pluginDir: string,
   entryFile: string,
 ): Promise<PluginDirectoryDryRunResult> {
   const absDir = resolve(pluginDir);
-  const snapshot = capturePluginDirectorySnapshot(absDir, entryFile, {
-    maxFileBytes: MAX_PLUGIN_SNAPSHOT_FILE_BYTES,
-    maxTotalBytes: MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES,
-    shouldCapture: () => true,
-  });
-
-  let totalCapturedBytes = 0;
-  for (const relPosix of Object.keys(snapshot.files).sort()) {
-    const captured = snapshot.fileContents[relPosix];
-    if (!captured) {
-      let actualSize: number | undefined;
-      try {
-        actualSize = lstatSync(join(snapshot.rootRealpath, ...relPosix.split('/'))).size;
-      } catch {
-        // ignore stat errors
-      }
-      if (actualSize !== undefined && actualSize > MAX_PLUGIN_SNAPSHOT_FILE_BYTES) {
-        throw new Error(
-          `Plugin file "${relPosix}" (${actualSize} bytes) exceeds per-file snapshot limit of ${MAX_PLUGIN_SNAPSHOT_FILE_BYTES} bytes (2 MiB).`,
-        );
-      }
-      throw new Error(
-        `Plugin directory exceeded total captured snapshot limit of ${MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES} bytes (8 MiB) at "${relPosix}".`,
-      );
-    }
-    if (captured.byteLength > MAX_PLUGIN_SNAPSHOT_FILE_BYTES) {
-      throw new Error(
-        `Plugin file "${relPosix}" (${captured.byteLength} bytes) exceeds per-file snapshot limit of ${MAX_PLUGIN_SNAPSHOT_FILE_BYTES} bytes (2 MiB).`,
-      );
-    }
-    totalCapturedBytes += captured.byteLength;
-    if (totalCapturedBytes > MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES) {
-      throw new Error(
-        `Plugin directory total captured size (${totalCapturedBytes} bytes) exceeds snapshot limit of ${MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES} bytes (8 MiB).`,
-      );
-    }
-
-    const ext = posix.extname(relPosix).toLowerCase();
-    if (AST_CHECK_EXTENSIONS.has(ext) && ALLOWED_PLUGIN_EXTENSIONS.has(ext)) {
-      const sourceText = captured.toString('utf8');
-      assertNoPluginImportMacros(sourceText, ext, relPosix);
-      assertNoForbiddenBunScanImports(sourceText, ext, relPosix);
-    }
-  }
-
+  const snapshot = capturePluginDirectorySnapshot(absDir, entryFile, { shouldCapture: () => false });
   const bundled = await bundleLimitedPluginSource(absDir, entryFile, { snapshot });
+  await assertPluginSandboxTakes(bundled.code);
   return {
     snapshot,
     entry: entryFile,
     bundledFiles: bundled.files,
     bundledBytes: Buffer.byteLength(bundled.code, 'utf8'),
-    totalCapturedBytes,
+    totalCapturedBytes: snapshot.totalBytes,
   };
 }
 
@@ -263,8 +214,9 @@ function bunScanLoaderForExt(ext: string): 'ts' | 'tsx' | 'js' | 'jsx' {
  * so any specifier visible to Bun's bundler (including parser-differential tricks) that targets
  * `bun`, URL schemes (`node:*`, `bun:*`, `file:*`, `http:*`, ...), absolute paths, illegal chars,
  * or forbidden `.git`/`.bundle-grant.json` segments is refused BEFORE `Bun.build` parses the file.
+ * `isReplaced` tells the names that the build takes something else for.
  */
-function assertNoForbiddenBunScanImports(source: string, ext: string, relLabel: string): void {
+function assertNoForbiddenBunScanImports(source: string, ext: string, relLabel: string, isReplaced: (name: string) => boolean): void {
   const loader = bunScanLoaderForExt(ext);
   let scanned: ReturnType<Bun.Transpiler['scanImports']>;
   try {
@@ -280,6 +232,7 @@ function assertNoForbiddenBunScanImports(source: string, ext: string, relLabel: 
     if (String(imp.kind) === 'macro') {
       throw new Error(`Plugin build refused import macro "${spec}" in "${relLabel}"`);
     }
+    if (isReplaced(spec)) continue;
     if (spec.includes('\0') || spec.includes('?') || spec.includes('#')) {
       throw new Error(`Plugin build refused import with illegal characters "${spec}" in "${relLabel}"`);
     }
@@ -299,9 +252,9 @@ function assertNoForbiddenBunScanImports(source: string, ext: string, relLabel: 
 }
 
 /**
- * Canonicalize `--out` so ancestor/self checks against `srcReal` and `preScanSourceFilesForMacros`
- * exclusion work accurately even through symlinked parent directories (e.g., macOS `/tmp -> /private/tmp`
- * or symlinked workspaces), while always refusing a symlink at `--out` itself.
+ * Canonicalize `--out` so ancestor/self checks against `srcReal` work accurately even through symlinked
+ * parent directories (e.g., macOS `/tmp -> /private/tmp` or symlinked workspaces), while always refusing a
+ * symlink at `--out` itself.
  */
 function resolveCanonicalOutputDir(outDir: string): string {
   const absOut = resolve(outDir);
@@ -526,7 +479,8 @@ function resolveExportConditions(node: unknown, depth: number): string | null {
   }
   if (typeof node !== 'object') return null;
   const rec = node as Record<string, unknown>;
-  for (const cond of ['browser', 'import', 'module', 'default', 'require']) {
+  // A plugin runs like a worker: with neither the pages of a browser nor what Node has.
+  for (const cond of ['worker', 'browser', 'import', 'module', 'default', 'require']) {
     if (Object.hasOwn(rec, cond)) {
       const hit = resolveExportConditions(rec[cond], depth + 1);
       if (hit) return hit;
@@ -553,7 +507,7 @@ function resolvePackageJsonExport(exportsField: unknown, subpathKey: string): Bu
   if (typeof exportsField !== 'object') return { matched: false };
   const rec = exportsField as Record<string, unknown>;
   const keys = Object.keys(rec);
-  const hasSubpathKeys = keys.some((k) => k === '.' || k.startsWith('./'));
+  const hasSubpathKeys = keys.some((k) => k === '.' || k.startsWith('./') || k.startsWith('#'));
   if (!hasSubpathKeys) {
     return subpathKey === '.'
       ? { matched: true, target: resolveExportConditions(rec, 1) }
@@ -591,6 +545,51 @@ function resolvePackageJsonExport(exportsField: unknown, subpathKey: string): Bu
     return { matched: true, target: template.replaceAll('*', bestPattern.matchedPart) };
   }
   return { matched: true, target: null };
+}
+
+/** Holds an empty module for one that a package does without in a browser. */
+const EMPTY_MODULE_NS = 'goodvibes-plugin-build-empty';
+
+/**
+ * What a package.json says about modules of its package: `browser` names those that only Node has, with a file to take
+ * instead or `false` for an empty module, and `imports` gives files the names that begin with `#`.
+ */
+interface PackageRules {
+  readonly dir: string;
+  readonly browser: Readonly<Record<string, unknown>>;
+  readonly imports: unknown;
+}
+
+const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function packageRulesFor(srcReal: string, nodeModulesReal: string, folder: string): PackageRules | undefined {
+  for (let dir = folder; isStrictlyInside(nodeModulesReal, dir) && basename(dir) !== 'node_modules'; dir = dirname(dir)) {
+    const path = join(dir, 'package.json');
+    if (!existsSync(path)) continue;
+    const { browser, imports } = JSON.parse(
+      readRegularFileNoFollow(assertConfinedPluginBuildPath(srcReal, path, true), MAX_PLUGIN_BYTES).toString('utf8'),
+    ) as { readonly browser?: unknown; readonly imports?: unknown };
+    if (isRecord(browser) || isRecord(imports)) return { dir, browser: isRecord(browser) ? browser : {}, imports };
+  }
+  return undefined;
+}
+
+/** `module` is the name of one, or the path of a file of the package. */
+function targetInRules({ dir, browser, imports }: PackageRules, module: string): string | false | undefined {
+  if (module.startsWith('#')) {
+    const own = resolvePackageJsonExport(imports, module);
+    return own.matched ? own.target ?? undefined : undefined;
+  }
+  const names = [module];
+  if (isAbsolute(module)) {
+    const file = `./${relative(dir, module).split(sep).join('/')}`;
+    const withoutEnding = file.slice(0, -extname(file).length);
+    names.splice(0, 1, file, withoutEnding, withoutEnding.replace(/\/index$/, ''));
+  }
+  const name = names.find((n) => Object.hasOwn(browser, n));
+  const target = name === undefined ? undefined : browser[name];
+  return typeof target === 'string' || target === false ? target : undefined;
 }
 
 function resolvePluginNodeModulesReal(srcReal: string, specifier: string): string {
@@ -719,7 +718,7 @@ function resolveConfinedBareImport(
         throw new Error(`Plugin build refused package.json escaping package "${pkgName}"`);
       }
       const rawPkg = JSON.parse(
-        readRegularFileNoFollow(pkgJsonReal, MAX_PLUGIN_SNAPSHOT_FILE_BYTES).toString('utf8'),
+        readRegularFileNoFollow(pkgJsonReal, MAX_PLUGIN_BYTES).toString('utf8'),
       ) as Record<string, unknown>;
       const subpathKey = subpath ? `./${subpath}` : '.';
       const exportRes = resolvePackageJsonExport(rawPkg['exports'], subpathKey);
@@ -753,45 +752,10 @@ function resolveConfinedBareImport(
   throw new Error(`Plugin build could not resolve bare import "${specifier}" inside "${nodeModulesReal}"`);
 }
 
-function preScanSourceFilesForMacros(srcRoot: string, skipOutDir: string): void {
-  const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir)) {
-      if (entry === 'node_modules' || entry === '.git') continue;
-      const full = join(dir, entry);
-      if (isPathInsideOrSame(skipOutDir, full)) continue;
-      const lst = lstatSync(full);
-      if (lst.isSymbolicLink()) {
-        throw new Error(
-          `Plugin source directory contains forbidden symbolic link "${relative(srcRoot, full).split(sep).join('/')}".`,
-        );
-      }
-      if (lst.isDirectory()) {
-        walk(full);
-        continue;
-      }
-      if (!lst.isFile()) continue;
-      const ext = extname(entry).toLowerCase();
-      if (!AST_CHECK_EXTENSIONS.has(ext)) continue;
-      if (lst.size > MAX_PLUGIN_SNAPSHOT_FILE_BYTES) {
-        throw new Error(
-          `Source file "${relative(srcRoot, full)}" (${lst.size} bytes) exceeds ${MAX_PLUGIN_SNAPSHOT_FILE_BYTES} byte limit.`,
-        );
-      }
-      const relPosix = relative(srcRoot, full).split(sep).join('/');
-      const source = readRegularFileNoFollow(full, MAX_PLUGIN_SNAPSHOT_FILE_BYTES).toString('utf8');
-      assertNoPluginImportMacros(source, astExtForMacroCheck(ext), relPosix);
-      assertNoForbiddenBunScanImports(source, ext, relPosix);
-    }
-  };
-  walk(srcRoot);
-}
-
 interface PluginBuildInput {
   readonly srcDir: string;
   readonly outDir: string;
   readonly bundleNpm?: boolean | undefined;
-  readonly maxBundledFiles?: number | undefined;
-  readonly maxBundledBytes?: number | undefined;
   /** Where the files of each build are written down, so that the next one replaces only those. */
   readonly recordFile?: string | undefined;
 }
@@ -828,14 +792,6 @@ async function buildPluginInto(
   input: PluginBuildInput,
 ): Promise<Omit<PluginBuildResult, 'otherFiles'>> {
   const bundleNpm = input.bundleNpm === true;
-  const maxBundledFiles = Math.max(
-    1,
-    Math.min(Math.floor(input.maxBundledFiles ?? MAX_BUNDLED_NPM_FILES), MAX_BUNDLED_NPM_FILES),
-  );
-  const maxBundledBytes = Math.max(
-    1,
-    Math.min(Math.floor(input.maxBundledBytes ?? MAX_BUNDLED_NPM_BYTES), MAX_BUNDLED_NPM_BYTES),
-  );
   const absSrc = resolve(input.srcDir);
   if (!existsSync(absSrc) || !statSync(absSrc).isDirectory()) {
     throw new Error(`Plugin source directory does not exist: ${absSrc}`);
@@ -862,7 +818,7 @@ async function buildPluginInto(
   if (hasBundle) {
     const bundleReal = assertConfinedPluginBuildPath(srcReal, bundlePath, false);
     const raw = JSON.parse(
-      readRegularFileNoFollow(bundleReal, MAX_PLUGIN_SNAPSHOT_FILE_BYTES).toString('utf8'),
+      readRegularFileNoFollow(bundleReal, MAX_MANIFEST_BYTES).toString('utf8'),
     ) as Record<string, unknown>;
     const bRes = validateBundleManifest(raw);
     if (!bRes.ok) {
@@ -879,7 +835,7 @@ async function buildPluginInto(
   if (hasManifest) {
     const manifestReal = assertConfinedPluginBuildPath(srcReal, manifestPath, false);
     const raw = JSON.parse(
-      readRegularFileNoFollow(manifestReal, MAX_PLUGIN_SNAPSHOT_FILE_BYTES).toString('utf8'),
+      readRegularFileNoFollow(manifestReal, MAX_MANIFEST_BYTES).toString('utf8'),
     ) as Record<string, unknown>;
     const pRes = validatePluginManifest(raw);
     if (!pRes.ok) {
@@ -924,13 +880,9 @@ async function buildPluginInto(
         if (rel === 'goodvibes-bundle.json' || rel === 'manifest.json') {
           continue;
         }
-        const buf = readRegularFileNoFollow(full, MAX_PLUGIN_SNAPSHOT_FILE_BYTES);
-        totalCopiedBytes += buf.byteLength;
-        if (totalCopiedBytes > MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES) {
-          throw new Error(`Non-code bundle exceeded ${MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES} byte total limit.`);
-        }
-        mkdirSync(dirname(destAbs), { recursive: true });
-        writeFileSync(destAbs, buf);
+        totalCopiedBytes += lst.size;
+        if (totalCopiedBytes > MAX_PLUGIN_BYTES) throw pluginTooLarge(rel, totalCopiedBytes);
+        writeFileSync(destAbs, readRegularFileNoFollow(full, MAX_PLUGIN_BYTES));
       }
     };
     copyNonCodeDir(srcReal);
@@ -968,18 +920,14 @@ async function buildPluginInto(
           ? 'rules.json'
           : 'goodvibes-bundle.json';
     }
-    const snapshot = capturePluginDirectorySnapshot(stagedDir, primaryEntry, {
-      maxFileBytes: MAX_PLUGIN_SNAPSHOT_FILE_BYTES,
-      maxTotalBytes: MAX_PLUGIN_SNAPSHOT_TOTAL_BYTES,
-    });
-    const totalCapturedBytes = Object.values(snapshot.fileContents).reduce((acc, b) => acc + b.byteLength, 0);
+    const snapshot = capturePluginDirectorySnapshot(stagedDir, primaryEntry, { shouldCapture: () => false });
     return {
       srcDir: srcReal,
       outDir: outCanonical,
       entry: primaryEntry,
       files: Object.keys(snapshot.files).sort(),
       bundledBytes: totalCopiedBytes,
-      totalCapturedBytes,
+      totalCapturedBytes: snapshot.totalBytes,
       bundleNpm: false,
       leftOut: [],
     };
@@ -990,9 +938,6 @@ async function buildPluginInto(
     throw new Error(`Plugin entrypoint "${entryRel}" not found inside "${srcReal}".`);
   }
   const entryReal = assertConfinedPluginBuildPath(srcReal, entryAbs, false);
-
-  // AST-check local plugin source files BEFORE Bun.build sees them (blocks compile-time macros & symlinks).
-  preScanSourceFilesForMacros(srcReal, outCanonical);
 
   let pluginRejection: Error | undefined;
   const rejectBuild = (message: string): never => {
@@ -1014,13 +959,6 @@ async function buildPluginInto(
     return resolve(srcReal, ...relPosix.split('/'));
   };
 
-  const loadedVirtualPaths = new Set<string>();
-  const countBundledFile = (vPath: string): void => {
-    if (bundleNpm && !loadedVirtualPaths.has(vPath) && loadedVirtualPaths.size >= maxBundledFiles) {
-      rejectBuild(`Plugin build refused: exceeded maximum bundled file count (${maxBundledFiles} files).`);
-    }
-    loadedVirtualPaths.add(vPath);
-  };
   const styleSheetAddresses = new StyleSheetAddresses();
   let cachedNodeModulesReal: string | undefined;
   const getNodeModulesReal = (specifier: string): string => {
@@ -1028,6 +966,30 @@ async function buildPluginInto(
       cachedNodeModulesReal = resolvePluginNodeModulesReal(srcReal, specifier);
     }
     return cachedNodeModulesReal;
+  };
+
+  const packageRules = new Map<string, PackageRules | undefined>();
+  /** What the package of `importer` takes instead of `module`, with the folder it is in. */
+  const insteadOf = (importer: string, module: string): { readonly dir: string; readonly target: string | false } | undefined => {
+    if (!cachedNodeModulesReal || !isStrictlyInside(cachedNodeModulesReal, importer)) return undefined;
+    const folder = dirname(importer);
+    if (!packageRules.has(folder)) packageRules.set(folder, packageRulesFor(srcReal, cachedNodeModulesReal, folder));
+    const rules = packageRules.get(folder);
+    const target = rules && targetInRules(rules, /^\.\.?(\/|$)/.test(module) ? resolve(folder, module) : module);
+    return target === undefined ? undefined : { dir: rules!.dir, target };
+  };
+  const takenInstead = (importer: string, module: string): Bun.OnResolveResult | undefined => {
+    const instead = insteadOf(importer, module);
+    if (!instead) return undefined;
+    const { dir, target } = instead;
+    if (target === false) return { path: 'empty.js', namespace: EMPTY_MODULE_NS };
+    assertNotNativeAddonSpecifier(target);
+    const own = resolve(dir, target);
+    if (!isStrictlyInside(dir, own)) rejectBuild(`Plugin build refused "${target}": package.json names it outside its package.`);
+    const found = probeConfinedCandidate(srcReal, own, true)
+      ?? resolveConfinedBareImport(srcReal, getNodeModulesReal(target), join(dir, 'package.json'), target);
+    assertNotNativeAddonSpecifier(found);
+    return { path: toVirtualPath(found), namespace: CONFINED_PLUGIN_BUILD_NS };
   };
 
   let built: Awaited<ReturnType<typeof Bun.build>>;
@@ -1077,6 +1039,8 @@ async function buildPluginInto(
                 const usedFile = isStyleImport ? undefined : place;
                 if (usedFile && !STYLE_SHEET_FILE_TYPES.has(extname(usedFile.path).toLowerCase())) return leaveOut(false);
                 const wanted = place?.path ?? args.path;
+                const instead = place ? undefined : takenInstead(importer, wanted);
+                if (instead) return instead;
                 if (wanted.includes('\0') || (!place && (wanted.includes('?') || wanted.includes('#')))) {
                   rejectBuild(`Plugin build refused import with illegal characters: "${args.path}"`);
                 }
@@ -1119,10 +1083,8 @@ async function buildPluginInto(
                       );
                     }
                     assertNotNativeAddonSpecifier(found);
-                    const path = toVirtualPath(found);
-                    if (!usedFile) return { path, namespace: CONFINED_PLUGIN_BUILD_NS };
-                    countBundledFile(path);
-                    return styleSheetAddresses.take(found, usedFile.fragment, () => readRegularFileNoFollow(found, MAX_PLUGIN_SNAPSHOT_FILE_BYTES));
+                    if (!usedFile) return takenInstead(found, found) ?? { path: toVirtualPath(found), namespace: CONFINED_PLUGIN_BUILD_NS };
+                    return styleSheetAddresses.take(found, usedFile.fragment, () => readRegularFileNoFollow(found, MAX_PLUGIN_BYTES));
                   }
                 }
                 if (!bundleNpm) {
@@ -1133,7 +1095,7 @@ async function buildPluginInto(
                 const packagePath = place ? wanted.slice('./'.length) : wanted;
                 const nmReal = getNodeModulesReal(packagePath);
                 const resolvedBare = resolveConfinedBareImport(srcReal, nmReal, importer, packagePath);
-                return { path: toVirtualPath(resolvedBare), namespace: CONFINED_PLUGIN_BUILD_NS };
+                return takenInstead(resolvedBare, resolvedBare) ?? { path: toVirtualPath(resolvedBare), namespace: CONFINED_PLUGIN_BUILD_NS };
               } catch (err) {
                 if (!pluginRejection) {
                   pluginRejection = err instanceof Error ? err : new Error(String(err));
@@ -1143,9 +1105,9 @@ async function buildPluginInto(
             });
 
             styleSheetAddresses.register(build);
+            build.onLoad({ filter: /.*/, namespace: EMPTY_MODULE_NS }, () => ({ contents: 'module.exports = {};', loader: 'js' }));
             build.onLoad({ filter: /.*/, namespace: CONFINED_PLUGIN_BUILD_NS }, (args) => {
               try {
-                countBundledFile(args.path);
                 const candidateAbs = fromVirtualPath(args.path);
                 const relFromRoot = relative(srcReal, candidateAbs);
                 const inNodeModules = relFromRoot.split(sep).includes('node_modules');
@@ -1162,12 +1124,12 @@ async function buildPluginInto(
                 assertNotNativeAddonSpecifier(safeReal);
                 const ext = extname(safeReal).toLowerCase();
                 const loader = buildLoaderForExt(ext);
-                const bytes = readRegularFileNoFollow(safeReal, MAX_PLUGIN_SNAPSHOT_FILE_BYTES);
+                const bytes = readRegularFileNoFollow(safeReal, MAX_PLUGIN_BYTES);
                 const source = bytes.toString('utf8');
                 if (AST_CHECK_EXTENSIONS.has(ext)) {
                   const relPosix = relative(srcReal, safeReal).split(sep).join('/');
                   assertNoPluginImportMacros(source, astExtForMacroCheck(ext), relPosix);
-                  assertNoForbiddenBunScanImports(source, ext, relPosix);
+                  assertNoForbiddenBunScanImports(source, ext, relPosix, (name) => insteadOf(safeReal, name) !== undefined);
                 }
                 return { contents: source, loader };
               } catch (err) {
@@ -1214,11 +1176,6 @@ async function buildPluginInto(
   }
   writeFileSync(join(stagedDir, builtEntry), code, 'utf8');
   const builtEntrySize = Buffer.byteLength(code, 'utf8') + Buffer.byteLength(css ?? '', 'utf8');
-  if (bundleNpm && builtEntrySize > maxBundledBytes) {
-    throw new Error(
-      `Plugin build refused: bundled output (${builtEntrySize} bytes) exceeds maximum size (${maxBundledBytes} bytes).`,
-    );
-  }
 
   if (parsedManifestObj) {
     const cleanedManifest: Record<string, unknown> = { ...parsedManifestObj, main: builtEntry };

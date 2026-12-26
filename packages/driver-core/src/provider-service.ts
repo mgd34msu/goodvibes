@@ -17,6 +17,7 @@ import {
 import { AccountUnavailableError } from './program-accounts.ts';
 import { mergeSessionList, mergeSessionModels, ProgramSignInNeededError, SavedModelLists, type DriverModelList } from './program-models.ts';
 import { ProgramSignIns } from './program-sign-ins.ts';
+import { SharedQuestion } from './shared-question.ts';
 
 /**
  * Harness Provider Service lifted from `main@0793f5bee:harnesses/provider-service.ts`:
@@ -31,6 +32,8 @@ import { ProgramSignIns } from './program-sign-ins.ts';
 export const HARNESS_USAGE_CACHE_TTL_MS = 5 * 60_000;
 /** How long a program's list holds before a picker asks for it again. */
 const PROGRAM_MODELS_TTL_MS = 15 * 60_000;
+/** How long somebody who looks at an account waits before it is shown that the program is still starting. */
+const ACCOUNT_WAIT_MS = 8_000;
 /** A program that gave no list is not asked again before this, unless the user asks. */
 const PROGRAM_MODELS_RETRY_MS = 30_000;
 
@@ -54,8 +57,9 @@ export class HarnessProviderService {
   private readonly savedLists: SavedModelLists;
   /** The lists that were read since the start; a saved one is shown, and the program asked again. */
   private readonly askedModels = new Set<string>();
-  private readonly modelRequests = new Map<string, Promise<ProgramModels>>();
-  private readonly modelGenerations = new Map<string, number>();
+  private readonly modelRequests = new Map<string, { readonly answer: Promise<ProgramModels>; readonly stop: AbortController }>();
+  private readonly accountQuestions = new Map<string, SharedQuestion<DriverAuthStatus>>();
+  private isDisposed = false;
   private readonly modelFailures = new Map<string, {
     readonly problem: NonNullable<ProgramModels['problem']>;
     readonly at: number;
@@ -118,11 +122,14 @@ export class HarnessProviderService {
     this.askAgain(programKey(driverId, account.acpAgentId));
   }
 
+  /** What was known no longer holds. Whoever waits for an answer gets the next one. */
   private askAgain(key: string): void {
-    this.modelGenerations.set(key, (this.modelGenerations.get(key) ?? 0) + 1);
     this.askedModels.delete(key);
     this.modelFailures.delete(key);
+    this.accountQuestions.get(key)?.stop();
+    const running = this.modelRequests.get(key);
     this.modelRequests.delete(key);
+    running?.stop.abort();
   }
 
   private refreshModels(driverId: DriverId, account: ProgramAccount): void {
@@ -275,20 +282,30 @@ export class HarnessProviderService {
   ): Promise<ProgramModels> {
     const driver = this.getDriver(driverId);
     // After an update the program is asked in any case.
-    if (!driver?.probeModels || this.isUpdating?.(driverId)) return this.savedModels(driverId, options);
+    if (!driver?.probeModels || this.isDisposed || this.isUpdating?.(driverId)) return this.savedModels(driverId, options);
     const key = programKey(driverId, options?.acpAgentId);
     const running = this.modelRequests.get(key);
-    if (running) return running;
+    if (running && !options?.forceRefresh) return running.answer;
+    // Asked for again by the user, a program that says nothing does not hold the list up any longer.
+    if (running) this.askAgain(key);
     if (!options?.forceRefresh) {
       const known = this.savedModels(driverId, options);
       const failedAt = this.modelFailures.get(key)?.at;
       if (!known.stale || (failedAt !== undefined && this.now() - failedAt < PROGRAM_MODELS_RETRY_MS)) return known;
     }
-    const request = this.askForModels(driver, key, options, options?.forceRefresh).finally(() => {
-      if (this.modelRequests.get(key) === request) this.modelRequests.delete(key);
+    const stop = new AbortController();
+    const answer = this.askForModels(driver, key, options, options?.forceRefresh, stop.signal).finally(() => {
+      if (this.modelRequests.get(key)?.stop === stop) this.modelRequests.delete(key);
     });
-    this.modelRequests.set(key, request);
-    return request;
+    this.modelRequests.set(key, { answer, stop });
+    return answer;
+  }
+
+  /** The service ends, and with it the programs that were started for a question. */
+  dispose(): void {
+    this.isDisposed = true;
+    for (const { stop } of this.modelRequests.values()) stop.abort();
+    for (const question of this.accountQuestions.values()) question.stop();
   }
 
   /** Keeps what a running session says its program offers. */
@@ -308,14 +325,14 @@ export class HarnessProviderService {
     key: string,
     account: ProgramAccount | undefined,
     forceRefresh: boolean | undefined,
+    signal: AbortSignal,
   ): Promise<ProgramModels> {
-    const generation = this.modelGenerations.get(key) ?? 0;
     let problem: ProgramModels['problem'];
     try {
-      const list = await driver.probeModels!({ acpAgentId: account?.acpAgentId, forceRefresh });
+      const list = await driver.probeModels!({ acpAgentId: account?.acpAgentId, forceRefresh, signal });
       if (list.models.length > 0 || list.options?.length) {
         // The account changed while the program answered: this list may be the earlier account's.
-        if ((this.modelGenerations.get(key) ?? 0) !== generation) return this.getModels(driver.id, account);
+        if (signal.aborted) return this.getModels(driver.id, account);
         // What conversations have shown of the account's other models stays known.
         const saved = this.savedLists.get(key);
         const models = saved && saved.account === list.account ? mergeSessionModels(saved.models, list.models) : list.models;
@@ -326,9 +343,10 @@ export class HarnessProviderService {
       }
       problem = await this.whyNoModels(driver, key, account, undefined);
     } catch (err) {
+      if (signal.aborted) return this.getModels(driver.id, account);
       problem = await this.whyNoModels(driver, key, account, err);
     }
-    if ((this.modelGenerations.get(key) ?? 0) !== generation) return this.getModels(driver.id, account);
+    if (signal.aborted) return this.getModels(driver.id, account);
     if (problem.reason === 'not-signed-in') {
       this.savedLists.delete(key);
       problem = { ...problem, canSignIn: driver.startAuthLogin !== undefined };
@@ -348,8 +366,11 @@ export class HarnessProviderService {
     const status = await driver.probeStatus(account).catch(() => undefined);
     const name = status?.displayName ?? driver.displayName;
     if (status && !status.installed) return { reason: 'not-installed', message: `${name} is not installed.` };
-    const auth = await driver.authStatus?.({ acpAgentId: account?.acpAgentId }).catch(() => undefined);
-    if (!(auth ? auth.loggedIn || auth.isUnknown || auth.isNotNeeded : status?.authenticated ?? true)) {
+    const auth = driver.authStatus && await this.askAccount(driver, key, accountOf(account ?? {})).catch(() => undefined);
+    const isSignedOut = driver.authStatus
+      ? auth !== undefined && !auth.loggedIn && !auth.isUnknown && !auth.isNotNeeded
+      : status?.authenticated === false;
+    if (isSignedOut) {
       return { reason: 'not-signed-in', message: `${name} is not signed in.` };
     }
     const saved = this.savedLists.get(key);
@@ -362,6 +383,16 @@ export class HarnessProviderService {
   async refreshStatus(driverId: DriverId, account: ProgramAccount): Promise<void> {
     if (this.isUpdating?.(driverId) || this.isSigningIn(driverId, account)) return;
     await this.getDriver(driverId)?.refreshStatus?.(account);
+  }
+
+  /** What the program says of its account; undefined while it is still starting. */
+  private async askAccount(driver: AgentDriver, key: string, account: ProgramAccount): Promise<DriverAuthStatus | undefined> {
+    let question = this.accountQuestions.get(key);
+    if (!question) {
+      question = new SharedQuestion(async (signal) => driver.authStatus!({ ...account, signal }));
+      this.accountQuestions.set(key, question);
+    }
+    return (await question.within(ACCOUNT_WAIT_MS))?.answer;
   }
 
   /** The account of a program as the program itself describes it, with the sign-in that runs for it. */
@@ -383,11 +414,20 @@ export class HarnessProviderService {
     }
     const under = this.signIns.isUnderway(key);
     // Nothing else may run on the account while it changes.
-    const auth: DriverAuthStatus = under
-      ? { driverId, loggedIn: false, supported: true, isUnknown: true }
-      : await driver.authStatus?.(account) ?? { driverId, loggedIn: found.authenticated, supported: false };
+    const asked = under ? undefined
+      : driver.authStatus ? await this.askAccount(driver, key, account)
+        : { driverId, loggedIn: found.authenticated, supported: false };
+    const isStarting = !under && asked === undefined;
+    const auth: DriverAuthStatus = asked ?? {
+      driverId,
+      loggedIn: false,
+      supported: true,
+      isUnknown: true,
+      ...(isStarting ? { detail: `${shared.name} is still starting.` } : {}),
+    };
     if (auth.loggedIn && auth.supported) this.subscriptions.set(driverId, auth.subscriptionType !== undefined);
-    const methods = under ? [] : await driver.signInMethods?.(account) ?? [];
+    // An ACP agent names them itself, once it has started.
+    const methods = under || (isStarting && driverId === 'acp') ? [] : await driver.signInMethods?.(account) ?? [];
     const help = auth.help ?? driver.signInHelp;
     const latest = this.signIns.of(key, device);
     // What went wrong earlier is of no interest once the program is signed in. Who follows that sign-in still hears of it.
@@ -395,6 +435,7 @@ export class HarnessProviderService {
     return {
       ...shared,
       state: auth.loggedIn ? 'signed-in' : auth.isNotNeeded ? 'not-needed' : auth.isUnknown ? 'unknown' : 'signed-out',
+      ...(isStarting ? { isStarting } : {}),
       ...(auth.email ? { email: auth.email } : {}),
       ...(auth.planLabel ?? auth.subscriptionType ? { plan: auth.planLabel ?? auth.subscriptionType } : {}),
       ...(auth.detail ? { detail: auth.detail } : {}),
@@ -434,6 +475,7 @@ export class HarnessProviderService {
       },
       begin: () => {
         this.invalidate(driverId);
+        this.accountQuestions.get(programKey(driverId, account.acpAgentId))?.stop();
         return start({
           ...account,
           method: options.method,

@@ -36,22 +36,6 @@ const algorithmOf = (hashSize: HashSize): 'sha1' | 'sha256' => (hashSize === 32 
 /** Which hash a repository uses, by a name in it. */
 export const hashSizeOf = (sha: string): HashSize => (sha.length === 64 ? 32 : 20);
 
-/** Whether the settings let Git store files here in another form than they have on disk. */
-export async function readConversions(top: string, c: VcsContainmentOptions): Promise<{ readonly contents: boolean; readonly modes: boolean }> {
-  const { commonDir, gitDir } = discoverRepoLayout(top);
-  const { stdout } = await execHardenedGit(top, ['config', '-z', '--get-regexp', '^(core\\.(autocrlf|filemode|symlinks)|attr\\.tree)$'], c);
-  const settings = new Map(stdout.split('\0').filter(Boolean).map((entry) => {
-    const [name, value = 'true'] = entry.split('\n', 2) as [string, string?];
-    return [name, value];
-  }));
-  const isOff = (name: string): boolean => /^(?:false|no|off|0|)$/i.test(settings.get(name) ?? 'true');
-  return {
-    contents: (settings.has('core.autocrlf') && !isOff('core.autocrlf')) || settings.has('attr.tree')
-      || look(join(commonDir ?? gitDir ?? join(top, '.git'), 'info', 'attributes')) !== undefined,
-    modes: isOff('core.filemode') || isOff('core.symlinks'),
-  };
-}
-
 /** The name that Git gives to contents. */
 const blobName = (contents: Uint8Array, hashSize: HashSize): string =>
   createHash(algorithmOf(hashSize)).update(`blob ${contents.byteLength}\0`).update(contents).digest('hex');
@@ -208,7 +192,7 @@ export async function storeOwnBytes(
   canDiffer: { readonly contents: boolean; readonly modes: boolean },
 ): Promise<OwnBytes> {
   const { top, tmpDir, hashSize, containment } = worktree;
-  const touched = new Set([...gone, ...changed.map(({ name }) => name)]);
+  const touched = new Set([...gone, ...changed].map(({ name }) => name));
   const lfs = before.lfs.filter((name) => !touched.has(name));
   const own = new Map<string, string>();
   const modesDiffer = canDiffer.modes && keepsExecutableBit(tmpDir);

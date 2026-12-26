@@ -30,6 +30,9 @@ import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
 import type { DaemonTurnPipeline } from './turn-pipeline.ts';
 
+/** The modules end the programs and connections they have; each of those has a time of its own to go. */
+const MODULES_END_WITHIN_MS = 60_000;
+
 export interface DaemonCleanupRefs {
   homeLock: HeldHomeLock | null;
   sink: EventSink | null;
@@ -175,6 +178,7 @@ export function createDaemonStopper(deps: {
   return (): Promise<void> => {
     if (stopPromise) return stopPromise;
     live.daemonStopped = true;
+    try { cleanupRefs.homeLock?.noteService('ending'); } catch { /* ignore */ }
     // Before the steps are cut off, so that their runs stay unfinished and go on after the restart.
     try { live.workflowsEngine?.dispose(); } catch { /* ignore */ }
     daemonShutdownAbort.abort();
@@ -312,14 +316,15 @@ export function createDaemonStopper(deps: {
       }
       codeIndexStores.clear();
       try { universalHttpMcp.close(); } catch { /* ignore */ }
-      try { await cleanupRefs.execution?.dispose(); } catch { /* ignore */ }
+      await runBoundedPhase([Promise.resolve(cleanupRefs.execution?.dispose())]);
       try { turnPipeline.clearAllCoreToolState(); } catch { /* ignore */ }
       try { stopAllBackgroundProcesses(); } catch { /* ignore */ }
-      try { await registry.disposeAll(); } catch { /* ignore */ }
+      // One that does not end must not keep the rest from being stored, which may take any time.
+      await runBoundedPhase([registry.disposeAll()], MODULES_END_WITHIN_MS);
       try { server.stop(true); } catch { /* ignore */ }
       try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
       cleanupRefs.decisionLog = null;
-      try { sink.close(); } catch { /* ignore */ }
+      try { await sink.closeAsync(); } catch { /* ignore */ }
       try { secrets.dispose(); } catch { /* ignore */ }
       cleanupRefs.secrets = null;
       // Unlink discovery file BEFORE releasing `homeLock` so a replacement daemon cannot race and lose its new `daemon.json`

@@ -4,6 +4,7 @@ import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import {
   discardBody,
   encodeSafePathSegment,
+  OPENCODE_REQUEST_TIMEOUT_MS,
   refusalOf,
   requestOpenCode,
   type OpenCodeGeneration,
@@ -113,9 +114,11 @@ export async function listServers({ server, generation, directory }: ServerList,
 
 /** OpenCode 1 can only switch a server off: it stays in the list as one that is not in use, until OpenCode ends. */
 export async function removeServer({ server, generation, directory }: ServerList, name: string): Promise<void> {
+  // The end of a conversation does not wait for it any longer; what was not removed is tried again with the next one.
+  const signal = AbortSignal.timeout(OPENCODE_REQUEST_TIMEOUT_MS);
   const response = generation === 'v2'
-    ? await requestOpenCode(server, 'DELETE', v2Path(directory, name))
-    : await requestOpenCode(server, 'POST', `/mcp/${encodeSafePathSegment(name, 'MCP server')}/disconnect`);
+    ? await requestOpenCode(server, 'DELETE', v2Path(directory, name), { signal })
+    : await requestOpenCode(server, 'POST', `/mcp/${encodeSafePathSegment(name, 'MCP server')}/disconnect`, { signal });
   // One it does not have, because it was started again since, is gone as well.
   if (!response.ok && response.status !== 404) throw new Error(await refusalOf(response));
   await discardBody(response);

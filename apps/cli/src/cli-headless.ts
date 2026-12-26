@@ -2,9 +2,9 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { ApprovalAnswerSchema, PURCHASE_TOOL, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, PURCHASE_TOOL, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
-import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
+import { runningService } from './cli-daemon-bootstrap.ts';
 import {
   exitCodeForStopReason,
   HEADLESS_SCHEMA_VERSION,
@@ -99,7 +99,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
   const resolveIntakeEndpoint = async (explicitEndpoint?: string): Promise<string> => {
     if (explicitEndpoint) return explicitEndpoint;
     if (!parsed.standalone && parsed.port === undefined && parsed.hostname === undefined) {
-      const disc = await readLiveDiscovery(dataDir);
+      const disc = await runningService(dataDir);
       if (disc) {
         return disc.url ?? disc.wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
       }
@@ -751,9 +751,8 @@ export async function executeHeadlessRun(
             ...(prev.cacheWriteTokens !== undefined || u.cacheWriteTokens !== undefined
               ? { cacheWriteTokens: Math.max(prev.cacheWriteTokens ?? 0, u.cacheWriteTokens ?? 0) }
               : {}),
-            ...(prev.costUsd !== undefined || u.costUsd !== undefined
-              ? { costUsd: Math.max(prev.costUsd ?? 0, u.costUsd ?? 0) }
-              : {}),
+            // What the program says of the cost takes the place of what was worked out until then.
+            ...addCosts(u.costUsd === undefined || (!prev.costIs && (prev.costUsd ?? 0) > u.costUsd) ? prev : u),
           }
         : u;
       usageByTurnKey.set(key, merged);
@@ -768,21 +767,18 @@ export async function executeHeadlessRun(
       let cacheWriteTokens = 0;
       let hasCacheRead = false;
       let hasCacheWrite = false;
-      let costUsd = 0;
-      let hasCost = false;
       for (const u of usageByTurnKey.values()) {
         inputTokens += u.inputTokens;
         outputTokens += u.outputTokens;
         if (u.cacheReadTokens !== undefined) { cacheReadTokens += u.cacheReadTokens; hasCacheRead = true; }
         if (u.cacheWriteTokens !== undefined) { cacheWriteTokens += u.cacheWriteTokens; hasCacheWrite = true; }
-        if (u.costUsd !== undefined) { costUsd += u.costUsd; hasCost = true; }
       }
       return {
         inputTokens,
         outputTokens,
         ...(hasCacheRead ? { cacheReadTokens } : {}),
         ...(hasCacheWrite ? { cacheWriteTokens } : {}),
-        ...(hasCost ? { costUsd } : {}),
+        ...addCosts(...usageByTurnKey.values()),
       };
     };
     const bufferedEnvelopes: EventEnvelope[] = [];

@@ -1219,9 +1219,9 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       ]);
       if (isStaleOpen()) return;
       tui.autonomyFallbackActive = Boolean(autonomyRes?.fallbackActive);
-      const optInMods = (modRes?.modules ?? []).filter((m) => !m.builtIn);
-      const enabledModCount = optInMods.filter((m) => m.enabled).length;
-      const mcpServerCount = mcpRes?.servers?.length ?? 0;
+      const optInMods = modRes?.modules?.filter((m) => !m.builtIn);
+      const enabledModCount = optInMods?.filter((m) => m.enabled).length;
+      const mcpServerCount = mcpRes?.servers?.length;
       const effortVal = typeof effortRes?.value === 'string' && REASONING_EFFORTS.includes(effortRes.value as (typeof REASONING_EFFORTS)[number])
         ? effortRes.value
         : 'medium';
@@ -1457,7 +1457,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           label: 'MCP Servers Workspace',
           description: 'Add, edit, remove, and import (.mcp.json) out-of-process MCP servers gated by PolicyGate.',
           kind: 'action',
-          value: `${mcpServerCount} server${mcpServerCount === 1 ? '' : 's'}`,
+          value: mcpServerCount === undefined ? 'Open' : `${mcpServerCount} server${mcpServerCount === 1 ? '' : 's'}`,
         },
         {
           id: 'open:modules',
@@ -1465,7 +1465,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           label: 'Opt-In Modules',
           description: 'Enable or disable lazy opt-in modules live (zero idle tables, timers, or RPCs while disabled).',
           kind: 'action',
-          value: `${enabledModCount}/${optInMods.length} enabled`,
+          value: optInMods ? `${enabledModCount}/${optInMods.length} enabled` : 'Open',
         },
         // 7. Automation
         {
@@ -1553,7 +1553,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         decisionModelAvailable: autonomyRes?.decisionModelAvailable,
         mcpServerCount,
         modulesEnabled: enabledModCount,
-        modulesTotal: optInMods.length,
+        modulesTotal: optInMods?.length,
       };
       tui.activeWorkspaceModal = settings;
       showVersions(tui, { renderNow }, settings);
@@ -1611,13 +1611,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'mcp') {
-      const servers = await readMcpServers(tui).catch(() => []);
+      const { servers = [], problem } = await readMcpServers(tui);
       if (isStaleOpen()) return;
       const wm: Extract<ActiveWorkspaceModal, { kind: 'mcp' }> = {
         kind: 'mcp',
         mode: 'browse',
         codeDraft: '',
         servers,
+        problem,
         query: '',
         selectedIndex: 0,
         formField: 0,

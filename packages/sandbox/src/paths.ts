@@ -498,6 +498,17 @@ export function macPathVariants(pathStr: string): string[] {
   return [...variants];
 }
 
+/** `resolveRealOrParent` for an entry of a folder that is resolved already. It takes one look, also when the entry is missing. */
+function resolveEntry(realFolder: string, name: string): string {
+  const path = join(realFolder, name);
+  if (isCaseInsensitivePlatform()) return resolveRealOrParent(path);
+  try {
+    return lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ? resolveRealOrParent(path) : path;
+  } catch {
+    return resolveRealOrParent(path);
+  }
+}
+
 /** Return canonical GoodVibes product home roots (`~/.goodvibes`, `~/.goodvibes/v3`, `~/.goodvibes/v4`, `~/.goodvibes/next`, and custom `GOODVIBES_HOME`/`GOODVIBES_DAEMON_HOME`) resolved through symlinks. */
 export function listGoodVibesProductHomes(
   homeDir?: string,
@@ -508,15 +519,18 @@ export function listGoodVibesProductHomes(
   if (effectiveHome) {
     const lexicalHome = resolve(effectiveHome);
     const realHome = resolveRealOrParent(effectiveHome);
+    let realRoot: string | undefined;
+    try { realRoot = resolveEntry(realHome, '.goodvibes'); } catch { /* ignore */ }
+    const realChildren = ['v3', 'v4', 'next'].map((name) => {
+      try { return realRoot === undefined ? undefined : resolveEntry(realRoot, name); } catch { return undefined; }
+    });
     for (const baseHome of new Set([lexicalHome, realHome])) {
       const root = join(baseHome, '.goodvibes');
-      const v3 = join(root, 'v3');
-      const v4 = join(root, 'v4');
-      const next = join(root, 'next');
-      for (const p of [root, v3, v4, next]) {
-        set.add(p);
-        try { set.add(resolveRealOrParent(p)); } catch { /* ignore */ }
-      }
+      const lexical = [root, join(root, 'v3'), join(root, 'v4'), join(root, 'next')];
+      [realRoot, ...realChildren].forEach((real, i) => {
+        set.add(lexical[i]!);
+        if (real !== undefined) set.add(real);
+      });
     }
   }
   for (const envKey of ['GOODVIBES_HOME', 'GOODVIBES_DAEMON_HOME'] as const) {
@@ -646,22 +660,14 @@ export function isV4GoodVibesWorktreePath(
  */
 export function assertNotGoodVibesProductHome(resolvedPath: string, label = 'path'): void {
   const realPath = resolveRealOrParent(resolvedPath);
-  if (isV4GoodVibesWorktreePath(resolvedPath) && isV4GoodVibesWorktreePath(realPath)) {
-    return;
-  }
-  const candidates = [...new Set<string>([
-    stripTrailingSeparators(resolvedPath),
-    stripTrailingSeparators(realPath),
-  ])].filter((candidate) => !isStandInContentPath(candidate));
-  if (candidates.length === 0) return;
-  for (const prodHome of listGoodVibesProductHomes()) {
-    const pNorm = stripTrailingSeparators(prodHome);
-    for (const norm of candidates) {
-      if (isPathAtOrInside(norm, pNorm)) {
-        throw new Error(`Refused access to GoodVibes product home "${pNorm}" via ${label}`);
-      }
-    }
-  }
+  const candidates = [...new Set<string>([stripTrailingSeparators(resolvedPath), stripTrailingSeparators(realPath)])];
+  const homes = listGoodVibesProductHomes().map(stripTrailingSeparators);
+  // Almost every path is somewhere else, and this is asked many times for each reply.
+  const inside = candidates.filter((candidate) => homes.some((home) => isPathAtOrInside(candidate, home)));
+  if (inside.length === 0 || (isV4GoodVibesWorktreePath(resolvedPath) && isV4GoodVibesWorktreePath(realPath))) return;
+  const refused = inside.filter((candidate) => !isStandInContentPath(candidate));
+  const home = homes.find((folder) => refused.some((candidate) => isPathAtOrInside(candidate, folder)));
+  if (home !== undefined) throw new Error(`Refused access to GoodVibes product home "${home}" via ${label}`);
 }
 
 /**
@@ -714,7 +720,7 @@ export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'
   const abs = resolve(rawPath);
   const absNorm = stripTrailingSeparators(abs);
   const realNorm = assertNotForbiddenSystemCwd(rawPath, label);
-  for (const candidate of [absNorm, realNorm]) {
+  for (const candidate of new Set([absNorm, realNorm])) {
     assertNotGoodVibesProductHome(candidate, label);
   }
   return realNorm;

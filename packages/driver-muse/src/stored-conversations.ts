@@ -5,6 +5,7 @@ import {
   AskedProgram,
   CannotListConversationsError,
   describeTaskList,
+  orAborted,
   ProgramRefusalError,
   readTaskList,
   storedAttachment,
@@ -18,10 +19,6 @@ import type { MuseSubprocessLike } from './index.ts';
 
 type Json = Readonly<Record<string, unknown>>;
 
-const START_TIMEOUT_MS = 20_000;
-const LIST_TIMEOUT_MS = 30_000;
-const READ_TIMEOUT_MS = 90_000;
-
 const record = (value: unknown): Json =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : {};
 const records = (value: unknown): readonly Json[] => (Array.isArray(value) ? value.map(record) : []);
@@ -33,37 +30,43 @@ const time = (value: unknown): number | undefined => {
   return Number.isFinite(at) && at > 0 ? at : undefined;
 };
 
-/** Takes over a Muse that was just started, and ends it. */
-export async function openMuseConversations(program: MuseSubprocessLike): Promise<StoredConversations> {
+/** Takes over a Muse that was just started, ready to be asked. It has ended when this throws. */
+export async function openMuse(program: MuseSubprocessLike, signal: AbortSignal | undefined): Promise<AskedProgram> {
   const muse = new AskedProgram(program);
-  // Muse takes a command id on everything but the opening message.
-  const ask = async (method: string, params: Json, timeoutMs: number): Promise<Json> => {
-    try {
-      return record(await muse.request(method, { ...params, commandId: Bun.randomUUIDv7() }, timeoutMs));
-    } catch (err) {
-      if (!(err instanceof ProgramRefusalError) || !err.isUnknownMethod) throw err;
-      throw new CannotListConversationsError('This version of Muse does not list its conversations. A newer one does.');
-    }
-  };
   try {
-    const opened = record(await muse.request('initialize', {
+    const opened = record(await orAborted(muse.request('initialize', {
       clientInfo: { name: 'goodvibes', title: 'GoodVibes', version: GOODVIBES_VERSION },
       capabilities: { requestedCapabilities: [] },
-    }, START_TIMEOUT_MS));
+    }), signal));
     const version = record(opened['schema'])['version'];
     if (version !== undefined && version !== 1) {
       throw new Error(`Muse speaks version ${String(version)} of its protocol; GoodVibes knows version 1.`);
     }
     muse.tell('initialized');
+    return muse;
   } catch (err) {
     await muse.close();
     throw err;
   }
+}
+
+/** Takes over a Muse that was just started, and ends it. */
+export async function openMuseConversations(program: MuseSubprocessLike, signal?: AbortSignal): Promise<StoredConversations> {
+  const muse = await openMuse(program, signal);
+  // Muse takes a command id on everything but the opening message.
+  const ask = async (method: string, params: Json): Promise<Json> => {
+    try {
+      return record(await muse.request(method, { ...params, commandId: Bun.randomUUIDv7() }));
+    } catch (err) {
+      if (!(err instanceof ProgramRefusalError) || !err.isUnknownMethod) throw err;
+      throw new CannotListConversationsError('This version of Muse does not list its conversations. A newer one does.');
+    }
+  };
   return {
     list: async ({ cwd, cursor, limit }): Promise<StoredConversationPage> => {
       const page = await ask('session/list', {
         limit, ...(cwd ? { workspaceRoot: cwd } : {}), ...(cursor ? { cursor } : {}),
-      }, LIST_TIMEOUT_MS);
+      });
       const next = words(page['nextCursor']);
       return {
         conversations: records(page['sessions']).flatMap((session) => {
@@ -74,7 +77,7 @@ export async function openMuseConversations(program: MuseSubprocessLike): Promis
       };
     },
     read: async ({ id, cwd }): Promise<StoredConversation> => {
-      const { session, history } = await ask('session/read', { sessionId: id, excludeItems: false }, READ_TIMEOUT_MS);
+      const { session, history } = await ask('session/read', { sessionId: id, excludeItems: false });
       const about = record(session);
       const said = new StoredMessages();
       let requests = 0;

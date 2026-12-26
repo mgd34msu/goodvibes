@@ -145,6 +145,7 @@ import {
 import { emailStyleProfileBattery, imapRefusalReadingBattery } from './batteries.ts';
 import { findFormerAccounts, otherNames, takeOverMails } from './former-accounts.ts';
 import {
+  deleteGmailDraft,
   fetchGmailMail,
   GMAIL_PROFILE,
   listGmailIds,
@@ -990,10 +991,10 @@ export class EmailService {
   }
 
   /** An attachment with its file; a very large one comes in pieces, each from its `offset` on. */
-  async getAttachment(attachmentId: string, sessionId?: string, offset = 0): Promise<AttachmentPiece> {
+  async getAttachment(attachmentId: string, sessionId?: string, offset = 0, signal?: AbortSignal): Promise<AttachmentPiece> {
     const row = this.attachmentRow(attachmentId);
     const end = offset + FILE_PIECE_BYTES;
-    const bytes = await this.attachmentBytes(row, end);
+    const bytes = await this.attachmentBytes(row, end, signal);
     this.recordOpened(sessionId, row, bytes);
     const { id, emailId, filename, contentType, createdAt } = row;
     return {
@@ -1184,8 +1185,14 @@ export class EmailService {
     readonly accountId?: string | undefined;
     readonly syncRemote?: boolean | undefined;
   }): Promise<EmailMessageRecord & { readonly syncedMailbox?: string | undefined }> {
-    const draft = this.saveDraft(input);
-    const effectiveAccountId = input.accountId ?? draft.accountId;
+    const { id, accountId, repliesTo } = input;
+    // Stores with the answered mail what is still to be known about its conversation
+    if (repliesTo !== undefined) await this.askForThread(this.answeredMail(repliesTo));
+    const before = id === undefined ? null : this.readRawRow(id);
+    if (before && accountId !== undefined && accountId !== (before.accountId ?? 'default')) await this.bringFilesOfDraft(before.id);
+    const address = accountId === undefined && before ? undefined : this.accounts.getAccount(accountId ?? '')?.emailAddress ?? await this.configuredFromAddress();
+    const draft = this.saveDraft({ ...input, fromAddr: input.fromAddr ?? address });
+    const effectiveAccountId = accountId ?? draft.accountId;
     if (input.syncRemote !== false && effectiveAccountId && effectiveAccountId !== 'default') {
       const account = this.accounts.getAccount(effectiveAccountId);
       const creds = account ? await this.accounts.readCredentialsAsync(effectiveAccountId) : null;
@@ -1220,6 +1227,40 @@ export class EmailService {
 
   deleteDraft(id: string): boolean {
     return this.deleteMail(id, 'drafts');
+  }
+
+  /** Deletes a draft that was sent or isn't wanted any more, in Gmail as well when it came from there. `stillIn` says that this failed there. */
+  async discardDraft(id: string): Promise<{ readonly deleted: boolean; readonly stillIn?: 'Gmail' }> {
+    const accountId = this.readRawRow(id)?.accountId ?? 'default';
+    const deleted = this.deleteDraft(id);
+    if (!deleted || !id.startsWith('ext_')) return { deleted };
+    const { signal } = this.disposeController;
+    try {
+      const request = await this.apiRequestOf(accountId, 'gmail-oauth', signal);
+      const names = this.namesOf(accountId);
+      if (request) await deleteGmailDraft(request, (gmailId) => names.some((name) => id === externalMailId(gmailExternalId(name, gmailId))), signal);
+      return { deleted };
+    } catch {
+      return { deleted, stillIn: 'Gmail' };
+    }
+  }
+
+  /** The files of a draft, to go out with it. */
+  private async filesOfDraft(id: string): Promise<MimeAttachmentSpec[]> {
+    const files: MimeAttachmentSpec[] = [];
+    for (const file of attachmentsOfMails(this.db, [id]).get(id) ?? []) {
+      const { filename, contentType, bytes } = await this.openAttachment(file.id);
+      files.push({ filename, contentType, contentBase64: bytes.toString('base64') });
+    }
+    return files;
+  }
+
+  /** Before a draft goes over to another account, the files that are still in the old one are brought here. */
+  private async bringFilesOfDraft(id: string): Promise<void> {
+    for (const file of attachmentsOfMails(this.db, [id]).get(id) ?? []) {
+      const { bytes } = await this.openAttachment(file.id);
+      this.db.query('UPDATE mod_email_attachments SET content_base64 = ?, remote_place = NULL WHERE id = ?').run(bytes.toString('base64'), file.id);
+    }
   }
 
   /** The Gmail labels a stored mail has; undefined when they are not known, or it is a draft changed here. */
@@ -1842,7 +1883,7 @@ export class EmailService {
    * Fetch new mail for every connected account and for the mailbox set up in the settings, if there is one.
    * One that fails does not keep the others from being fetched; it fails as a whole only when nothing could be.
    */
-  async syncAll(limit = 10): Promise<{
+  async syncAll(limit = 10, signal?: AbortSignal): Promise<{
     readonly synced: number;
     readonly provider: string;
     /** How many mailboxes there are. */
@@ -1853,8 +1894,8 @@ export class EmailService {
   }> {
     type Synced = Awaited<ReturnType<EmailService['syncInbound'] | EmailService['syncAccount']>>;
     const jobs: ReadonlyArray<{ readonly id: string; readonly mailbox: string; readonly run: () => Promise<Synced> }> = [
-      { id: 'default', mailbox: SETTINGS_MAILBOX, run: () => this.syncInbound(limit) },
-      ...this.accounts.listAccounts().map((a) => ({ id: a.id, mailbox: describeAccount(a), run: () => this.syncAccount(a.id, limit) })),
+      { id: 'default', mailbox: SETTINGS_MAILBOX, run: () => this.syncInbound(limit, signal) },
+      ...this.accounts.listAccounts().map((a) => ({ id: a.id, mailbox: describeAccount(a), run: () => this.syncAccount(a.id, limit, signal) })),
     ];
     const results = await Promise.allSettled(jobs.map((job) => job.run()));
     const done: Synced[] = [];
@@ -1884,14 +1925,15 @@ export class EmailService {
   private async configuredGmail(): Promise<AccountRequest | undefined> {
     const token = await this.lookupAsync('GMAIL_ACCESS_TOKEN');
     if (!token) return undefined;
-    return (url, within) => pinnedEmailHttpsFetch(url, this.transport?.fetchImpl ?? fetch, this.transport?.dnsLookupFn, {
+    return (url, within, method) => pinnedEmailHttpsFetch(url, this.transport?.fetchImpl ?? fetch, this.transport?.dnsLookupFn, {
+      method,
       headers: { authorization: `Bearer ${token}` },
       signal: within,
     });
   }
 
   /** Fetches what came in for the IMAP or Gmail mailbox set up in the settings. */
-  async syncInbound(limit = 10): Promise<{
+  async syncInbound(limit = 10, signal?: AbortSignal): Promise<{
     readonly synced: number; readonly provider: 'imap' | 'gmail' | 'none'; readonly goesOn?: boolean | undefined;
   }> {
     if (this.disposed) {
@@ -1899,7 +1941,8 @@ export class EmailService {
     }
     const mailbox = await this.defaultMailbox();
     if (this.disposed || !mailbox) return { synced: 0, provider: 'none' };
-    return { provider: mailbox.kind === 'gmail' ? 'gmail' : 'imap', ...(await this.syncMailbox(mailbox, limit, this.disposeController.signal)) };
+    const until = AbortSignal.any([this.disposeController.signal, ...(signal ? [signal] : [])]);
+    return { provider: mailbox.kind === 'gmail' ? 'gmail' : 'imap', ...(await this.syncMailbox(mailbox, limit, until)) };
   }
 
   /**
@@ -2113,8 +2156,14 @@ export class EmailService {
     readonly inReplyTo?: string | undefined;
     readonly references?: readonly string[] | undefined;
     readonly attachments?: readonly MimeAttachmentSpec[] | undefined;
+    /** The stored draft this goes on with. Its files go along, it says which mail this answers, and it is deleted when this was sent. */
+    readonly draftId?: string | undefined;
   }): Promise<EmailMessageRecord> {
     const { mailboxes, header: safeTo } = parseRecipients(assertNoHeaderInjection(input.to, 'to'));
+    const draft = input.draftId === undefined ? undefined : this.readRawRow(input.draftId);
+    if (draft === null || (draft && draft.folder !== 'drafts')) {
+      throw new Error('This draft is not in Drafts any more: it was sent, changed or deleted somewhere else. Save it again before you send it.');
+    }
     let targetAccount = input.accountId ? this.accounts.getAccount(input.accountId) : null;
     if (input.accountId && !targetAccount) {
       throw new Error(`Unknown email account: ${input.accountId}`);
@@ -2125,8 +2174,9 @@ export class EmailService {
     }
     const safeSubject = assertNoHeaderInjection(input.subject, 'subject');
     if (!safeSubject) throw new Error('Email subject cannot be empty');
-    const safeAttachments: MimeAttachmentSpec[] | undefined = input.attachments
-      ? validateAttachmentsBatch(input.attachments).map((v) => ({
+    const attachments = draft ? [...await this.filesOfDraft(draft.id), ...input.attachments ?? []] : input.attachments;
+    const safeAttachments: MimeAttachmentSpec[] | undefined = attachments
+      ? validateAttachmentsBatch(attachments).map((v) => ({
           filename: v.filename,
           contentType: v.contentType,
           contentBase64: v.cleanB64,
@@ -2143,8 +2193,8 @@ export class EmailService {
 
     const answered = input.repliesTo === undefined ? undefined : await this.askForThread(this.answeredMail(input.repliesTo));
     const reference = answered && referenceTo(answered);
-    const inReplyTo = input.inReplyTo ?? reference?.inReplyTo;
-    const references = input.references ?? reference?.references;
+    const inReplyTo = input.inReplyTo ?? reference?.inReplyTo ?? draft?.inReplyTo;
+    const references = input.references ?? reference?.references ?? draft?.references?.split(/\s+/);
     const safeInReplyTo = inReplyTo !== undefined
       ? (assertNoHeaderInjection(inReplyTo, 'inReplyTo') || undefined)
       : undefined;
@@ -2260,6 +2310,7 @@ export class EmailService {
       for (const att of safeAttachments) this.storeAttachment(rowId, att);
     }
     this.mailsChanged();
+    if (draft) await this.discardDraft(draft.id);
     return {
       id: rowId,
       folder: 'sent',

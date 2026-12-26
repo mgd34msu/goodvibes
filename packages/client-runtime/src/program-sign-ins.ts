@@ -12,8 +12,23 @@ import { programParams, type ProgramRpcCall } from './program-models.ts';
 
 const LOOK_EVERY_MS = 1_000;
 
-export async function loadProgramAccount(call: ProgramRpcCall, program: ProgramRef): Promise<ProgramAccountStatus> {
-  return await call('drivers.auth.status', programParams(program)) as ProgramAccountStatus;
+/**
+ * Hands over how an account stands: at first perhaps only that the program is still starting, then what it
+ * says. Gives that last state, and nothing when it is no longer wanted.
+ */
+export async function loadProgramAccount(
+  call: ProgramRpcCall,
+  program: ProgramRef,
+  onStatus: (status: ProgramAccountStatus) => void,
+  isGone: () => boolean = () => false,
+): Promise<ProgramAccountStatus | undefined> {
+  for (;;) {
+    // The service lets each request wait a while for the program.
+    const status = await call('drivers.auth.status', programParams(program)) as ProgramAccountStatus;
+    if (isGone()) return undefined;
+    onStatus(status);
+    if (!status.isStarting) return status;
+  }
 }
 
 /** One that runs already for this program is joined. */
@@ -49,6 +64,7 @@ export async function signOutOfMcpServer(call: ProgramRpcCall, id: string): Prom
   await call('mcp.servers.signOut', { id });
 }
 
+/** The program may look at once whether the answer is right. It takes no longer than the sign-in may take. */
 export async function answerProgramSignIn(call: ProgramRpcCall, id: string, answer: SignInAnswer): Promise<ProgramSignIn> {
   return await call('drivers.auth.answer', { id, answer }) as ProgramSignIn;
 }
@@ -57,6 +73,7 @@ export async function cancelProgramSignIn(call: ProgramRpcCall, id: string): Pro
   await call('drivers.auth.cancel', { id });
 }
 
+/** The service says when a program does not finish. */
 export async function signOutOfProgram(call: ProgramRpcCall, program: ProgramRef): Promise<void> {
   await call('drivers.auth.logout', programParams(program));
 }

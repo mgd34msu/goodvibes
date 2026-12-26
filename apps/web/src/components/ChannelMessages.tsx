@@ -1,4 +1,4 @@
-/** Messages of the channels that wait for the user: those that did not arrive, and what unknown senders wrote to a Telegram bot. */
+/** Messages of the channels that wait for the user: those that did not arrive or came in a backup, and what unknown senders wrote to a Telegram bot. */
 import { useEffect, useState, type ReactNode } from 'react';
 import {
   decideHeldMessage,
@@ -71,18 +71,56 @@ function WaitingList<T extends { readonly id: string }>({ waiting: { list, isRea
   );
 }
 
-/** What unknown senders wrote to a Telegram bot, to approve or reject. `children` stand above the messages. */
-export function UnknownSenderMessages(props: PanelProps & { readonly children?: ReactNode }) {
-  const { client, channelName, onNotify, children } = props;
+type Decision = 'approved' | 'denied';
+
+function useHeldMessages(props: PanelProps, isFromBackup: boolean, doneText: (message: HeldMessage, decision: Decision) => string) {
+  const { client, onNotify } = props;
   const { run, tellError } = useClientCalls(client, onNotify);
-  const waiting = useWaiting<HeldMessage>(props, (call, page) => heldMessages(call, page), tellError);
-  const { list, isRead, refresh } = waiting;
-  const decide = (message: HeldMessage, decision: 'approved' | 'denied'): void => {
+  const waiting = useWaiting<HeldMessage>(props, (call, page) => heldMessages(call, page, { isFromBackup }), tellError);
+  const decide = (message: HeldMessage, decision: Decision): void => {
     void run((c) => decideHeldMessage(callOf(c), message.id, decision), async () => {
-      await list.reload();
-      onNotify(`${decision === 'approved' ? 'Approved' : 'Rejected'} the message from ${message.sender}`, 'success');
+      await waiting.list.reload();
+      onNotify(doneText(message, decision), 'success');
     });
   };
+  return { waiting, decide };
+}
+
+/** What had arrived and had no answer yet when the backup was made that this home comes from. */
+export function MessagesOfBackup(props: PanelProps) {
+  const { channelName } = props;
+  const { waiting, decide } = useHeldMessages(props, true, ({ channelId }, decision) =>
+    decision === 'approved' ? `The agent answers in ${channelName(channelId)}` : 'The message was removed');
+  const { list, isRead } = waiting;
+  if (!isRead || list.total === 0) return null;
+  return (
+    <div className="gv-card" data-testid="unanswered-messages-panel">
+      <strong>Messages Without an Answer ({list.total})</strong>
+      <div className="gv-muted" style={{ fontSize: 12 }}>
+        The agent had not begun with them when the backup was made. They may have been answered since, so it does not begin by itself.
+      </div>
+      <WaitingList waiting={waiting} whenNone="">
+        {(message) => (
+          <div key={message.id} style={{ fontSize: 12 }}>
+            <strong>{channelName(message.channelId)}</strong> · {message.sender} · <span className="gv-muted">{new Date(message.createdAt).toLocaleString()}</span>
+            <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '4px 0' }}><LongText text={message.text} chars={TEXT_CHARS} /></div>
+            <div className="gv-row" style={{ gap: 4 }}>
+              <button type="button" className="gv-btn gv-btn-accent" onClick={() => decide(message, 'approved')}>Answer It</button>
+              <button type="button" className="gv-btn" onClick={() => decide(message, 'denied')}>Remove</button>
+            </div>
+          </div>
+        )}
+      </WaitingList>
+    </div>
+  );
+}
+
+/** What unknown senders wrote to a Telegram bot, to approve or reject. `children` stand above the messages. */
+export function UnknownSenderMessages(props: PanelProps & { readonly children?: ReactNode }) {
+  const { channelName, children } = props;
+  const { waiting, decide } = useHeldMessages(props, false, ({ sender }, decision) =>
+    `${decision === 'approved' ? 'Approved' : 'Rejected'} the message from ${sender}`);
+  const { list, isRead, refresh } = waiting;
   return (
     <div className="gv-card" data-testid="telegram-quarantine-panel">
       <div className="gv-row-between">

@@ -1,6 +1,7 @@
 import type { MessageRecord, SessionNote } from '@goodvibes/contracts';
 import { shownMessage } from '@goodvibes/contracts/message-files';
 import { MISSING_OWN_TURN_NOTE, ownTurnDetail } from '@goodvibes/contracts/own-turn';
+import { wordsOf } from './reply-order.ts';
 
 /** A message of a turn the program began by itself. */
 export interface OwnTurnPlace {
@@ -56,6 +57,7 @@ export function ownTurnPlaces(messages: readonly MessageRecord[], thinking: Read
 
 /** What of a message can be read on the screen, and so be searched. */
 export function shownText(message: MessageRecord): string {
+  if (message.role === 'assistant') return wordsOf(message);
   const detail = message.ownTurn && ownTurnDetail(message.ownTurn);
   return detail === undefined ? shownMessage(message) : `${shownMessage(message)}\n${detail}`;
 }

@@ -301,6 +301,8 @@ export class Ignored {
     private readonly lists: ReadonlyArray<readonly Placed[]>,
     /** Those of the repository it is in and of the person. */
     private readonly ofRepository: readonly Placed[] | undefined,
+    /** Not in that of the home folder, which says nothing about a project. */
+    readonly isInRepository: boolean,
   ) {
     this.inTurn = lists.flatMap((placed, kind) => (kind !== OF_GIT || ofRepository ? placed : [])).concat(ofRepository ?? []);
   }
@@ -310,7 +312,7 @@ export class Ignored {
     const names = this.names ? [...this.names, inBytes(name)] : [];
     const there = new Set<string>();
     for (const entry of entries) if (entry.name === '.git' || entry.name.endsWith('ignore')) there.add(entry.name);
-    if (!held || there.size === 0) return new Ignored(names, this.lists, this.ofRepository);
+    if (!held || there.size === 0) return new Ignored(names, this.lists, this.ofRepository, this.isInRepository);
     const placed = async (text: string | undefined): Promise<readonly Placed[]> => (text ? [{ list: await IgnoreList.of(text, pace), from: names.length }] : []);
     const isTop = there.has('.git');
     const lists: Array<readonly Placed[]> = [];
@@ -319,9 +321,9 @@ export class Ignored {
       // What the repository around another one ignores is not said about the files of that one.
       lists.push([...own, ...(isTop && kind === OF_GIT ? [] : this.lists[kind] ?? [])]);
     }
-    if (!isTop) return new Ignored(names, lists, this.ofRepository);
+    if (!isTop) return new Ignored(names, lists, this.ofRepository, this.isInRepository);
     const everywhere = await listOfPerson(pace);
-    return new Ignored(names, lists, [...await placed(listOfRepository(held)), ...(everywhere ? [{ list: everywhere, from: names.length }] : [])]);
+    return new Ignored(names, lists, [...await placed(listOfRepository(held)), ...(everywhere ? [{ list: everywhere, from: names.length }] : [])], true);
   }
 
   /** Undefined when no list says anything about it. */
@@ -339,7 +341,7 @@ export class Ignored {
   static async above(folder: string, workspace: string, pace: SearchPace): Promise<Ignored> {
     const repository = repositoryAbove(folder);
     const everywhere = repository?.isOfHome ? await listOfPerson(pace) : undefined;
-    let place = new Ignored(null, IGNORE_LISTS.map(() => []), repository?.isOfHome ? (everywhere ? [{ list: everywhere, from: 0 }] : []) : undefined);
+    let place = new Ignored(null, IGNORE_LISTS.map(() => []), repository?.isOfHome ? (everywhere ? [{ list: everywhere, from: 0 }] : []) : undefined, false);
     const tops = [workspace, ...(repository && !repository.isOfHome ? [repository.top] : [])].filter((top) => isPathAtOrInside(folder, top));
     let at = tops.reduce((highest, one) => (one.length < highest.length ? one : highest), folder);
     for (const name of relative(at, folder).split('/').filter(Boolean)) {
@@ -360,13 +362,14 @@ export class Ignored {
   }
 }
 
-/** Whether a file below a folder is left out, or a folder on the way to it. */
-export async function isFileIgnored(folder: string, path: string, pace: SearchPace): Promise<boolean> {
+/** Whether a file below a folder is left out, or a folder on the way to it. `isMade`: as in `WhatIsNamed`. */
+export async function isFileIgnored(folder: string, path: string, pace: SearchPace, isMade: (name: string, isInRepository: boolean) => boolean): Promise<boolean> {
   let place = await Ignored.above(folder, folder, pace);
   const names = path.split('/');
   for (const [i, name] of names.entries()) {
     place = await place.into(join(folder, ...names.slice(0, i)), pace);
-    if (place.leavesOut(name, i < names.length - 1)) return true;
+    const isFolder = i < names.length - 1;
+    if (place.leavesOut(name, isFolder) ?? (isFolder && isMade(name, place.isInRepository))) return true;
   }
   return false;
 }

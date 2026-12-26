@@ -19,6 +19,8 @@ import { StringDecoder } from 'node:string_decoder';
 import { isRefused, isUnknownMethod, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   autonomyLevelToPermissionMode,
+  CALL_TOO_LARGE,
+  MAX_RPC_CALL_BYTES,
   mcpServerAfterCallsLine,
   toolCountText,
   type PermissionMode,
@@ -316,16 +318,13 @@ export function repinMcpServerOffline(dataDir: string, serverName: string): Offl
   }
 }
 
-export const DEFAULT_MAX_STDIO_LINE_CHARS = 2 * 1024 * 1024;
-
 export interface BoundedStdioLineReader {
   readonly close: () => void;
 }
 
 /**
- * Chunked, memory-bounded newline-delimited reader for stdio JSON-RPC transports (`mcp serve`, `acp`).
- * Unlike `readline.createInterface`, enforces `maxLineChars` incrementally on every incoming chunk
- * and discards oversized frames until the next `\n` without unbounded heap buffering.
+ * Reads the lines that another program writes to `mcp serve` and `acp`, one message each. Of a line longer than
+ * `maxLineChars` nothing is kept, and what follows it is read again.
  */
 export function createBoundedStdioLineReader(
   stream: NodeJS.ReadableStream,
@@ -336,11 +335,31 @@ export function createBoundedStdioLineReader(
     readonly onClose: () => void;
   },
 ): BoundedStdioLineReader {
-  const maxLineChars = opts.maxLineChars ?? DEFAULT_MAX_STDIO_LINE_CHARS;
+  const maxLineChars = opts.maxLineChars ?? MAX_RPC_CALL_BYTES;
   const decoder = new StringDecoder('utf8');
-  let buf = '';
-  let discardUntilNewline = false;
+  /** What has come of a line that isn't complete yet. */
+  let parts: string[] = [];
+  let partsChars = 0;
+  /** The rest of a line that is too long is thrown away. */
+  let isTooLong = false;
   let closed = false;
+
+  const add = (text: string): void => {
+    if (isTooLong) return;
+    parts.push(text);
+    partsChars += text.length;
+  };
+  const endLine = (): void => {
+    const rawLine = parts.join('');
+    const wasTooLong = isTooLong;
+    parts = [];
+    partsChars = 0;
+    isTooLong = false;
+    if (wasTooLong) return;
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line.length > maxLineChars) opts.onOversizedLine(maxLineChars);
+    else opts.onLine(line);
+  };
 
   const finish = (flushTrailing: boolean): void => {
     if (closed) return;
@@ -350,65 +369,29 @@ export function createBoundedStdioLineReader(
     stream.off('close', onCloseEvent);
     stream.off('error', onError);
     if (flushTrailing) {
-      const tail = decoder.end();
-      if (tail) {
-        if (discardUntilNewline) {
-          const nl = tail.indexOf('\n');
-          if (nl !== -1) {
-            buf = tail.slice(nl + 1);
-            discardUntilNewline = false;
-          }
-        } else {
-          buf += tail;
-        }
-      }
-      if (!discardUntilNewline && buf.length > 0) {
-        const line = buf.endsWith('\r') ? buf.slice(0, -1) : buf;
-        buf = '';
-        if (line.length > maxLineChars) {
-          opts.onOversizedLine(maxLineChars);
-        } else if (line.length > 0) {
-          opts.onLine(line);
-        }
-      }
+      add(decoder.end());
+      if (partsChars > 0) endLine();
     }
-    buf = '';
+    parts = [];
     opts.onClose();
   };
 
   const onData = (chunk: Buffer | string): void => {
     if (closed) return;
     const text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
-    if (!text) return;
-    buf += text;
-    while (!closed) {
-      if (discardUntilNewline) {
-        const nl = buf.indexOf('\n');
-        if (nl === -1) {
-          buf = '';
-          break;
-        }
-        buf = buf.slice(nl + 1);
-        discardUntilNewline = false;
-      }
-      const nl = buf.indexOf('\n');
-      if (nl === -1) {
-        if (buf.length > maxLineChars) {
-          buf = '';
-          discardUntilNewline = true;
-          opts.onOversizedLine(maxLineChars);
-        }
-        break;
-      }
-      const rawLine = buf.slice(0, nl);
-      buf = buf.slice(nl + 1);
-      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-      if (line.length > maxLineChars) {
-        opts.onOversizedLine(maxLineChars);
-      } else {
-        opts.onLine(line);
-      }
+    let from = 0;
+    for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', from)) {
+      add(text.slice(from, end));
+      from = end + 1;
+      endLine();
+      if (closed) return;
     }
+    add(text.slice(from));
+    if (partsChars <= maxLineChars) return;
+    parts = [];
+    partsChars = 0;
+    isTooLong = true;
+    opts.onOversizedLine(maxLineChars);
   };
 
   const onEnd = (): void => finish(true);
@@ -450,7 +433,7 @@ export async function handleMcpServeCommand(input: {
   readonly out: (s: string) => void;
 }): Promise<number> {
   const { parsed, cwd, dataDir, stdin, stdinText, out } = input;
-  const maxLineChars = input.maxLineChars ?? DEFAULT_MAX_STDIO_LINE_CHARS;
+  const maxLineChars = input.maxLineChars ?? MAX_RPC_CALL_BYTES;
   const shutdownTimeoutMs = input.shutdownTimeoutMs ?? 2_500;
   // Protect MCP JSON-RPC stdout framing by diverting stray console logs to stderr
   const origLog = console.log;
@@ -607,12 +590,12 @@ export async function handleMcpServeCommand(input: {
           });
           inflightLines.add(p);
         },
-        onOversizedLine: (limit) => {
+        onOversizedLine: () => {
           if (shuttingDown) return;
           out(`${JSON.stringify({
             jsonrpc: '2.0',
             id: null,
-            error: { code: -32600, message: `Line exceeds ${limit} character limit` },
+            error: { code: -32600, message: CALL_TOO_LARGE },
           })}\n`);
         },
         onClose: () => {

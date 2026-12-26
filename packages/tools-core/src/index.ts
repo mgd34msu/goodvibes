@@ -175,7 +175,7 @@ export {
   type McpWorkspaceResolution, type McpWorkspaceResolver,
 } from './mcp-workspace-binding.ts';
 export {
-  createUniversalHttpMcpHandler, DEFAULT_MAX_MCP_LINE_CHARS, MAX_HTTP_MCP_BATCH_SIZE, MAX_HTTP_MCP_BODY_BYTES,
+  createUniversalHttpMcpHandler,
   McpStdioServer, OperatorMcpServer, serveOperatorMcp,
   type McpPromptDefinition, type McpResourceDefinition, type McpResourceTemplate,
   type McpStdioServerOptions, type OperatorMcpServerOptions,

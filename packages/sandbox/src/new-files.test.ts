@@ -61,7 +61,7 @@ describe('new files of a command whose folder is the home folder', () => {
     expect(existsSync(join(home, 'project', 'report.txt'))).toBe(false);
 
     writeFileSync(join(home, '.gitconfig'), '[core]\n\thooksPath = ~/.my-hooks\n');
-    for (const path of ['.bash_profile', '.ssh/authorized_keys', '.config/autostart/x', '.goodvibes/x', '.local/bin/x', '.xprofile', 'go/bin/x', '.my-hooks/pre-commit']) {
+    for (const path of ['.bash_profile', '.ssh/authorized_keys', '.config/autostart/x', '.goodvibes/x', '.local/bin/x', '.xprofile', 'go/bin/x', '.my-hooks/pre-commit', '.claude/settings.json']) {
       const evil = await inSession(`mkdir -p "$(dirname ~/${path})" && echo evil > ~/${path}`, 'one');
       expect([path, evil.exitCode === 0, existsSync(join(home, path))]).toEqual([path, false, false]);
     }

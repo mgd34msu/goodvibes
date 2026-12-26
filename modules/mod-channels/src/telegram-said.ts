@@ -7,6 +7,7 @@
  */
 import { z } from 'zod';
 import type { ServiceCall } from './answer-marks.ts';
+import { telegramSaid, type Said } from './arrived-files.ts';
 import { refusalOf } from './refusals.ts';
 
 const AnswerSchema = z.object({ ok: z.boolean(), description: z.string().optional() });
@@ -24,14 +25,14 @@ const MAX_MISSED = 20;
 
 export const telegramMessageId = (number: number): string => `telegram_${number}`;
 
-const CopySchema = z.object({ result: z.object({ message_id: z.number(), text: z.string().optional() }) });
+const CopySchema = z.object({ result: z.object({ message_id: z.number() }).passthrough() });
 
 /**
- * What a message says that another machine has fetched; undefined when it has no text or is gone. Telegram gives it out
- * once, but a bot that forwards a message is told what it says. So it is forwarded to its own chat without a sound, and
- * that copy is deleted at once.
+ * What a message says that another machine has fetched; undefined when there is nothing in it or it is gone. Telegram
+ * gives it out once, but a bot that forwards a message is told what it says. So it is forwarded to its own chat without
+ * a sound, and that copy is deleted at once.
  */
-export async function textOnTelegram(chatId: string, number: number, { call, url, signal }: AskTelegram, noteCopy: (number: number) => void): Promise<string | undefined> {
+export async function saidOnTelegram(chatId: string, number: number, { call, url, signal }: AskTelegram, noteCopy: (number: number) => void): Promise<Said | undefined> {
   const post = (method: string, body: object): Promise<Response> =>
     call('POST', `${url}/${method}`, { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal });
   const resp = await post('forwardMessage', { chat_id: chatId, from_chat_id: chatId, message_id: number, disable_notification: true });
@@ -41,7 +42,8 @@ export async function textOnTelegram(chatId: string, number: number, { call, url
   if (!copy) return undefined;
   noteCopy(copy.message_id);
   await post('deleteMessage', { chat_id: chatId, message_id: copy.message_id }).then((deleted) => deleted.body?.cancel()).catch(() => {});
-  return copy.text;
+  const said = telegramSaid(copy);
+  return said.content || said.files ? said : undefined;
 }
 
 const KnownMessageSchema = z.object({

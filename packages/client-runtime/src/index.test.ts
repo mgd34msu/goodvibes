@@ -201,7 +201,7 @@ describe('client-runtime state reducer', () => {
     expect(state.thinkingByMessage['a1']).toBeUndefined();
   });
 
-  test('#12: applySessionDetail preserves global cursor, gap clears caches, deduplicateDelta handles partial overlap, WS chunking & SSE error/disconnect guards', async () => {
+  test('#12: applySessionDetail preserves global cursor, a gap keeps chats, deduplicateDelta handles partial overlap, WS chunking & SSE error/disconnect guards', async () => {
     // 1. applySessionDetail MUST NOT advance or regress global state.cursor
     let state = createInitialClientState();
     state = applyShellSnapshot(state, {
@@ -372,7 +372,7 @@ describe('client-runtime state reducer', () => {
     expect(client.getState().messagesBySession['s1']?.[0]?.content).toBe('hello world');
     client.disconnect();
 
-    // Gap resets detail cache on the following snapshot
+    // After a gap what is here stays until it is loaded again
     const client2 = new GoodVibesClient({
       wsUrl: 'ws://127.0.0.1:1/ws',
       token: 'tok',
@@ -433,7 +433,8 @@ describe('client-runtime state reducer', () => {
         },
       }),
     });
-    expect(client2.getState().messagesBySession['s1']).toBeUndefined();
+    expect(client2.getState().messagesBySession['s1']).toHaveLength(1);
+    expect(client2.getState().behindSessions).toEqual({ s1: true });
     client2.disconnect();
 
     // 3. SSE transport: non-JSON HTTP RPC error throws clean HTTP error, and disconnect() mid-connectSse does not leave client connected

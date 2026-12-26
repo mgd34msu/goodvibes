@@ -10,6 +10,7 @@ import {
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import type { Sent } from './outgoing.ts';
+import { whatsAppSaid, type Said } from './arrived-files.ts';
 import { lookedUp, movedText, refusalOf } from './refusals.ts';
 
 export const MAX_NTFY_LINE_BUFFER_CHARS = 256 * 1024;
@@ -36,6 +37,7 @@ export interface WhatsAppInboundMessage {
   readonly phoneNumberId?: string | undefined;
   readonly senderName?: string | undefined;
   readonly text: string;
+  readonly files?: Said['files'];
 }
 
 /**
@@ -110,21 +112,17 @@ export function parseWhatsAppWebhookMessages(payload: unknown): WhatsAppInboundM
       }
       for (const mRaw of value.messages) {
         if (!mRaw || typeof mRaw !== 'object' || Array.isArray(mRaw)) continue;
-        const m = mRaw as { id?: unknown; from?: unknown; type?: unknown; text?: { body?: unknown } | null };
-        if (
-          m.type !== 'text'
-          || typeof m.id !== 'string' || !m.id
-          || typeof m.from !== 'string' || !m.from
-          || !m.text || typeof m.text !== 'object'
-          || typeof m.text.body !== 'string' || !m.text.body
-        ) continue;
+        const m = mRaw as { id?: unknown; from?: unknown };
+        const said = whatsAppSaid(mRaw);
+        if (typeof m.id !== 'string' || !m.id || typeof m.from !== 'string' || !m.from || !said) continue;
         const name = contactMap.get(m.from);
         out.push({
           id: m.id,
           from: m.from,
           ...(phoneNumberId ? { phoneNumberId } : {}),
           ...(name ? { senderName: name } : {}),
-          text: m.text.body,
+          text: said.content,
+          ...(said.files ? { files: said.files } : {}),
         });
       }
     }
@@ -202,6 +200,8 @@ export interface NtfyInboundEvent {
   readonly topic: string;
   readonly title?: string | undefined;
   readonly message: string;
+  /** A file, as ntfy describes it. */
+  readonly attachment?: unknown;
   readonly tags: readonly string[];
   readonly timeMs: number;
 }
@@ -265,7 +265,7 @@ export function parseNtfyNdjsonLine(line: string): NtfyInboundEvent | null {
     return null;
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  const obj = parsed as { id?: unknown; event?: unknown; topic?: unknown; title?: unknown; message?: unknown; tags?: unknown; time?: unknown };
+  const obj = parsed as { id?: unknown; event?: unknown; topic?: unknown; title?: unknown; message?: unknown; attachment?: unknown; tags?: unknown; time?: unknown };
   if (
     obj.event !== 'message'
     || typeof obj.id !== 'string' || !obj.id
@@ -280,6 +280,7 @@ export function parseNtfyNdjsonLine(line: string): NtfyInboundEvent | null {
     topic: obj.topic,
     ...(typeof obj.title === 'string' && obj.title ? { title: obj.title } : {}),
     message: obj.message,
+    ...(obj.attachment ? { attachment: obj.attachment } : {}),
     tags,
     timeMs: typeof obj.time === 'number' && Number.isFinite(obj.time) ? obj.time * 1000 : Date.now(),
   };

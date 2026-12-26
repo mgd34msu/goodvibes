@@ -111,7 +111,9 @@ sub is_same_place {
 # Whether its files are where it says, and the command can't change them.
 sub is_of_another {
   my ($t) = @_;
-  return 0 if $t->{made};
+  # What it says could be in its own folder.
+  return 0 if $t->{made} || $t->{is_asked};
+  local $t->{is_asked} = 1;
   my $path = place_in_text($t) // return 0;
   return leads_to($path) eq $t->{number} && !may_change($path);
 }
@@ -417,9 +419,15 @@ const isSamePlace = (path, other) => {
   return Boolean(s && o && isSame(s, o));
 };
 const isOfAnother = (t) => {
-  if (t.made) return false;
-  const path = placeInText(t);
-  return path !== null && leadsTo(path) === t.key && !mayChange(path);
+  // What it says could be in its own folder.
+  if (t.made || t.isAsked) return false;
+  t.isAsked = true;
+  try {
+    const path = placeInText(t);
+    return path !== null && leadsTo(path) === t.key && !mayChange(path);
+  } finally {
+    t.isAsked = false;
+  }
 };
 const isKept = (t) => {
   if (!isOfAnother(t)) return false;

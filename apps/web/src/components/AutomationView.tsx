@@ -17,8 +17,17 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
-import { CI_WATCH_NODE_PREFIX, joinCommandLine, splitCommandLine } from '@goodvibes/contracts';
+import { CI_WATCH_NODE_PREFIX, splitCommandLine } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS } from '@goodvibes/contracts/schedules';
+import {
+  commandOfTrigger,
+  TRIGGER_EVENTS,
+  triggerCommandLine,
+  triggerEventText,
+  triggerText,
+  type ListedTrigger,
+  type TriggerCommand,
+} from '@goodvibes/contracts/triggers';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
 import { useOtherMachines } from '../lib/machines.ts';
 import { usePlaceState } from '../lib/page-place.ts';
@@ -43,6 +52,7 @@ import { ReadingLine } from './ReadingLine.tsx';
 import { SchedulesPanel } from './SchedulesPanel.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 import { Tab } from './Tab.tsx';
+import { TriggerRuns } from './TriggerRuns.tsx';
 import { WatchChecksForm } from './WatchChecksForm.tsx';
 import { WatchedFiles, type WatcherExtent } from './WatchedFiles.tsx';
 import { WorkflowRuns } from './WorkflowRuns.tsx';
@@ -91,14 +101,6 @@ const WHEN_OFF: Record<AutomationSubTab, string> = {
   jira: 'Jira is switched off.',
 };
 
-/** What a trigger can wait for. */
-const TRIGGER_EVENTS: Readonly<Record<string, string>> = {
-  'turn.completed': 'When an answer is finished',
-  'turn.failed': 'When an answer fails',
-  'approval.requested': 'When GoodVibes needs a decision from you',
-  'checkpoint.created': 'When a checkpoint is made',
-};
-
 interface WorkflowDraftStep {
   readonly id: string;
   readonly name: string;
@@ -143,7 +145,6 @@ interface CiCheckView {
 
 /** Not a possible grant id: stands for a trigger whose command was changed or revoked. */
 const STALE_GRANT = '(none)';
-const commandLine = (grant: { readonly command: string; readonly args?: readonly string[] }): string => joinCommandLine([grant.command, ...(grant.args ?? [])]);
 
 const SCHEDULE_SWITCHES = [SCHEDULES_AND_WATCHERS];
 
@@ -232,8 +233,9 @@ export function AutomationView(props: {
   const otherMachines = useOtherMachines(client, state.connection === 'connected', state.listChanges?.machines, tab === 'workflows');
 
   // Triggers & Action Grants
-  const [triggers, setTriggers] = useState<Array<{ id: string; name: string; projectId?: string; eventType: string; contains?: string; actionPrompt: string; grantId?: string; grantDigest?: string }>>([]);
-  const [triggerGrants, setTriggerGrants] = useState<Array<{ id: string; description: string; command: string; args?: readonly string[]; cwd?: string; digest: string; revokedAt?: number }>>([]);
+  const [triggers, setTriggers] = useState<readonly ListedTrigger[]>([]);
+  const [openTrigger, setOpenTrigger] = usePlaceState<string | undefined>('triggers.open', undefined);
+  const [triggerGrants, setTriggerGrants] = useState<ReadonlyArray<TriggerCommand & { readonly revokedAt?: number }>>([]);
   const [trGrantId, setTrGrantId] = useState('');
   const trGrant = triggerGrants.find((g) => g.id === trGrantId);
   const [trName, setTrName] = useState('');
@@ -750,7 +752,7 @@ export function AutomationView(props: {
                 {triggerGrants.length > 0 && (
                   <select className="gv-select" aria-label="What the trigger does" value={trGrant?.id ?? ''} onChange={(e) => setTrGrantId(e.target.value)}>
                     <option value="">Send a prompt</option>
-                    {triggerGrants.map((g) => <option key={g.id} value={g.id}>Run {g.id}: {commandLine(g)}</option>)}
+                    {triggerGrants.map((g) => <option key={g.id} value={g.id}>Run {g.id}: {triggerCommandLine(g)}</option>)}
                   </select>
                 )}
                 {!trGrant && <textarea className="gv-input" rows={2} aria-label="What the agent should do then" placeholder="What the agent should do then" value={trPrompt} onChange={(e) => setTrPrompt(e.target.value)} />}
@@ -786,26 +788,23 @@ export function AutomationView(props: {
                 <ReadingLine reading={readings['triggers']} what="The triggers" onLoad={() => void loadTab({ isByPerson: true })} />
                 {isRead(readings['triggers']) && triggers.length === 0 && <div className="gv-muted">There are no triggers yet.</div>}
                 {triggers.map((t) => {
-                  const grant = t.grantId ? triggerGrants.find((g) => g.id === t.grantId) : undefined;
                   const areCommandsKnown = readings['grants']?.isShown === true;
-                  const isRunnable = grant !== undefined && grant.digest === t.grantDigest;
+                  const command = commandOfTrigger(t, triggerGrants);
                   return (
-                  <div key={t.id} className="gv-row-between">
-                    <div style={{ minWidth: 0 }}>
-                      <strong>{t.name}</strong> · {TRIGGER_EVENTS[t.eventType] ?? t.eventType}
+                  <div key={t.id} className="gv-card" data-row={t.id}>
+                  <div className="gv-row-between">
+                    <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                      <strong>{t.name}</strong> · {triggerEventText(t.eventType)}
                       <ProjectTag projects={state.projects} projectId={t.projectId} otherwise="runs in the project of the event" />
                       <div className="gv-muted" style={{ fontSize: 12 }}>
-                        {!t.grantId ? t.actionPrompt
-                          : isRunnable ? <>Runs <code>{commandLine(grant)}</code></>
-                          : areCommandsKnown ? `Runs nothing: the command ${t.grantId} was ${grant ? 'changed' : 'taken back'}.`
-                          : `Runs the command ${t.grantId}`}
+                        {command ? <>Runs <code>{triggerCommandLine(command)}</code></> : triggerText(t, areCommandsKnown ? triggerGrants : undefined)}
                       </div>
                       {areCommandsKnown && (triggerGrants.length > 0 || t.grantId) && (
                         <select
                           className="gv-select"
                           aria-label={`What trigger ${t.name} does`}
                           disabled={busyAction !== null}
-                          value={!t.grantId ? '' : isRunnable ? t.grantId : STALE_GRANT}
+                          value={!t.grantId ? '' : command ? t.grantId : STALE_GRANT}
                           onChange={(e) => {
                             const next = e.target.value;
                             void runGuardedMutation(
@@ -818,7 +817,7 @@ export function AutomationView(props: {
                             );
                           }}
                         >
-                          {t.grantId && !isRunnable && <option value={STALE_GRANT} disabled>Nothing</option>}
+                          {t.grantId && !command && <option value={STALE_GRANT} disabled>Nothing</option>}
                           <option value="">Send its prompt</option>
                           {triggerGrants.map((g) => <option key={g.id} value={g.id}>Run {g.id}</option>)}
                         </select>
@@ -830,7 +829,7 @@ export function AutomationView(props: {
                       aria-label={`Delete trigger ${t.name}`}
                       onClick={() => setConfirmAction({
                         title: 'Delete Trigger?',
-                        message: `Permanently delete the trigger "${t.name}"?`,
+                        message: `Permanently delete the trigger "${t.name}"? What runs or waits for it now is stopped.`,
                         confirmLabel: 'Delete Trigger',
                         danger: true,
                         run: () => runGuardedMutation((c) => c.call('triggers.delete', { id: t.id }), () => loadTab()),
@@ -838,6 +837,16 @@ export function AutomationView(props: {
                     >
                       <Trash2 size={13} />
                     </button>
+                  </div>
+                  <TriggerRuns
+                    client={client}
+                    isConnected={state.connection === 'connected'}
+                    trigger={t}
+                    changes={state.listChanges?.triggers}
+                    isOpen={openTrigger === t.id}
+                    onOpen={(isOpen) => setOpenTrigger(isOpen ? t.id : undefined)}
+                    onNotify={onNotify}
+                  />
                   </div>
                   );
                 })}
@@ -895,7 +904,7 @@ export function AutomationView(props: {
                   triggerGrants.map((g) => (
                     <div key={g.id} className="gv-row-between" style={{ fontSize: 12, gap: 8 }}>
                       <div style={{ minWidth: 0 }}>
-                        <strong><code>{g.id}</code></strong> · <code>{commandLine(g)}</code>
+                        <strong><code>{g.id}</code></strong> · <code>{triggerCommandLine(g)}</code>
                         <div className="gv-muted">{g.description}</div>
                       </div>
                       {g.revokedAt ? (
@@ -906,7 +915,7 @@ export function AutomationView(props: {
                           className="gv-btn gv-btn-danger"
                           onClick={() => setConfirmAction({
                             title: 'Take Back the Command?',
-                            message: `Triggers that run "${g.id}" (${commandLine(g)}) will run nothing then.`,
+                            message: `Triggers that run "${g.id}" (${triggerCommandLine(g)}) will run nothing then.`,
                             confirmLabel: 'Take Back',
                             danger: true,
                             run: () => runGuardedMutation(

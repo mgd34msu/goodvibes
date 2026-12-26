@@ -63,6 +63,7 @@ import {
   shortenCrashFile,
   StandInFolders,
   untilSandboxIsKnown,
+  useAgentFolders,
   verifyHomeCustody,
   whyNoRoom,
   writeFileAtomic,
@@ -348,7 +349,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     powerManager: null,
     activeBrowserHandle: null,
     activePaymentsHandle: null,
-    recordings: null,
+    voice: null,
     mailFiles: null,
     areSshCommandsRunning: false,
     optInRuntimes: createEmptyOptInRuntimes(),
@@ -1275,6 +1276,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       },
       stop: (program) => programActivities.closeProgram(program),
     });
+    cleanupRefs.forgetAgentFolders = useAgentFolders(() => programAccounts.agentFolders());
     if (!options.checkStartOnly) {
       noteWhatKeysAreFor(secrets, { ...mcpKeyPlaces(sink.db), ...oidcSecretPlace(sink), ...programAccounts.secretPlaces() });
       programAccounts.noteWhatReferencesAreFor();
@@ -1572,6 +1574,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     let clearCoreToolSessionRef: (sessionId: string) => void = () => {};
 
     const channelBridge = createDaemonChannelBridge({
+      dataDir,
       sink,
       engine,
       channelReplies,

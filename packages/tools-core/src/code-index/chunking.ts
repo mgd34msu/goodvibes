@@ -122,7 +122,7 @@ async function loadAstGrep(): Promise<AstGrepModLike | null> {
 const SYMBOL_LANGUAGES: ReadonlySet<string> = new Set(['typescript', 'tsx', 'javascript', 'python']);
 
 /** Goes up when files are cut into other pieces than before, so that the next build cuts them again. */
-const SYMBOL_CHUNKING = ':2';
+const SYMBOL_CHUNKING = ':3';
 
 /** What the index remembers of a file to see whether it has to be indexed again. */
 export function chunkedRevision(relPath: string, contentRevision: string): string {
@@ -140,8 +140,9 @@ interface TopLevelSymbol extends LineRange {
 }
 
 interface TopLevelCode {
+  /** With the comments above them. */
   readonly symbols: readonly TopLevelSymbol[];
-  /** Code between the symbols, without imports: they would come up instead of what they import. */
+  /** Everything else but the imports in which no comment stands: they would come up instead of what they import. */
   readonly rest: readonly LineRange[];
 }
 
@@ -152,6 +153,18 @@ function extractSymbolNameFromText(text: string): { readonly kind: string; reado
 }
 
 const NO_TOP_LEVEL_CODE: TopLevelCode = { symbols: [], rest: [] };
+
+const linesOf = (node: AstGrepNodeLike): LineRange => ({ startLine: node.range().start.line + 1, endLine: node.range().end.line + 1 });
+
+const holdsComment = (node: AstGrepNodeLike): boolean => node.kind() === 'comment' || node.children().some(holdsComment);
+
+/** Whether there is a comment in an import, or beside it in its first or last line. */
+function isCommented(node: AstGrepNodeLike, before: AstGrepNodeLike | undefined, after: AstGrepNodeLike | undefined): boolean {
+  const { startLine, endLine } = linesOf(node);
+  return (before?.kind() === 'comment' && linesOf(before).endLine === startLine)
+    || (after?.kind() === 'comment' && linesOf(after).startLine === endLine)
+    || (/\/[/*]/.test(node.text()) && holdsComment(node));
+}
 
 async function extractJsTsTopLevelCode(source: string, lang: 'typescript' | 'tsx' | 'javascript'): Promise<TopLevelCode> {
   const astGrep = await loadAstGrep();
@@ -165,17 +178,36 @@ async function extractJsTsTopLevelCode(source: string, lang: 'typescript' | 'tsx
     const rest: LineRange[] = [];
     // Statements that follow each other, with the comments between them, make one piece.
     let piece: LineRange | undefined;
-    let lastSymbolLine = 0;
+    /** Comments that belong to what comes below them. */
+    let above: LineRange | undefined;
+    let [lastSymbolLine, lastImportLine] = [0, 0];
+    const addToPiece = (startLine: number, endLine: number): void => {
+      piece = { startLine: piece?.startLine ?? above?.startLine ?? startLine, endLine };
+      above = undefined;
+    };
     const endPiece = (nextLine: number): void => {
       if (piece && piece.startLine < nextLine) rest.push({ startLine: piece.startLine, endLine: Math.min(piece.endLine, nextLine - 1) });
       piece = undefined;
     };
-    for (const child of root.children()) {
+    const children = root.children();
+    for (const [i, child] of children.entries()) {
       const k = child.kind();
-      if (k === 'comment' || k === ';' || k === 'empty_statement') continue;
-      const lines = { startLine: child.range().start.line + 1, endLine: child.range().end.line + 1 };
-      if (k === 'import_statement' || (k === 'export_statement' && child.field?.('source'))) {
+      if (k === ';' || k === 'empty_statement') continue;
+      const lines = linesOf(child);
+      if (k === 'comment') {
+        // What stands beside a statement or a symbol, or goes on from there, is about that one.
+        if (piece && lines.startLine <= piece.endLine) {
+          piece = { startLine: piece.startLine, endLine: Math.max(piece.endLine, lines.endLine) };
+          continue;
+        }
+        const startLine = Math.max(lines.startLine, lastSymbolLine + 1, lastImportLine + 1);
+        if (startLine <= lines.endLine) above = { startLine: above?.startLine ?? startLine, endLine: lines.endLine };
+        continue;
+      }
+      if ((k === 'import_statement' || (k === 'export_statement' && child.field?.('source'))) && !isCommented(child, children[i - 1], children[i + 1])) {
+        if (above) addToPiece(above.startLine, above.endLine);
         endPiece(lines.startLine);
+        lastImportLine = lines.endLine;
         continue;
       }
       if (
@@ -190,16 +222,19 @@ async function extractJsTsTopLevelCode(source: string, lang: 'typescript' | 'tsx
       ) {
         const info = extractSymbolNameFromText(child.text());
         if (info) {
-          endPiece(lines.startLine);
-          symbols.push({ ...info, ...lines });
+          const startLine = above?.startLine ?? lines.startLine;
+          above = undefined;
+          endPiece(startLine);
+          symbols.push({ ...info, startLine, endLine: lines.endLine });
           lastSymbolLine = lines.endLine;
           continue;
         }
       }
       // What shares its line with a symbol is in the piece of the symbol already.
       const startLine = Math.max(lines.startLine, lastSymbolLine + 1);
-      if (startLine <= lines.endLine) piece = { startLine: piece?.startLine ?? startLine, endLine: lines.endLine };
+      if (startLine <= lines.endLine) addToPiece(startLine, lines.endLine);
     }
+    if (above) addToPiece(above.startLine, above.endLine);
     endPiece(Number.POSITIVE_INFINITY);
     return { symbols, rest };
   } catch {
@@ -207,23 +242,31 @@ async function extractJsTsTopLevelCode(source: string, lang: 'typescript' | 'tsx
   }
 }
 
-/** The lines before the first function or class, from the first one that is neither an import nor a comment. */
+/** The lines before the first function or class, in pieces between the imports. */
 function codeBeforePythonSymbols(lines: readonly string[], firstSymbolIdx: number): readonly LineRange[] {
-  let start = -1;
-  let end = -1;
+  const rest: LineRange[] = [];
+  let piece: LineRange | undefined;
+  /** The quotes of a text that goes on over several lines. */
+  let quotes: string | undefined;
   for (let i = 0; i < firstSymbolIdx; i += 1) {
     const line = lines[i]!;
-    if (/^(?:import|from)\s/.test(line)) {
+    const first = i;
+    if (quotes === undefined && /^(?:import|from)\s/.test(line)) {
+      const withoutComment = (): string => lines[i]!.replace(/#.*/, '').trimEnd();
       // `from x import (` goes on until the bracket closes.
-      if (/\([^)]*$/.test(line)) while (i + 1 < firstSymbolIdx && !lines[i]!.includes(')')) i += 1;
-      else while (i + 1 < firstSymbolIdx && lines[i]!.trimEnd().endsWith('\\')) i += 1;
-      continue;
+      if (/\([^)]*$/.test(withoutComment())) while (i + 1 < firstSymbolIdx && !withoutComment().includes(')')) i += 1;
+      else while (i + 1 < firstSymbolIdx && withoutComment().endsWith('\\')) i += 1;
+      if (!lines.slice(first, i + 1).some((one) => one.includes('#'))) {
+        if (piece) rest.push(piece);
+        piece = undefined;
+        continue;
+      }
+    } else {
+      for (const [mark] of line.matchAll(/"""|'''/g)) quotes = quotes === undefined ? mark : quotes === mark ? undefined : quotes;
     }
-    if (line.trim() === '' || line.startsWith('#')) continue;
-    if (start < 0) start = i;
-    end = i;
+    if (line.trim() !== '') piece = { startLine: piece?.startLine ?? first + 1, endLine: i + 1 };
   }
-  return start < 0 ? [] : [{ startLine: start + 1, endLine: end + 1 }];
+  return piece ? [...rest, piece] : rest;
 }
 
 function extractPythonTopLevelCode(lines: readonly string[]): TopLevelCode {
@@ -233,11 +276,22 @@ function extractPythonTopLevelCode(lines: readonly string[]): TopLevelCode {
 
 function extractPythonTopLevelSymbols(lines: readonly string[]): TopLevelSymbol[] {
   const starts: Array<{ readonly name: string; readonly kind: string; readonly lineIdx: number }> = [];
+  /** Where the comments and decorators above a function or class begin. */
+  let above: number | undefined;
+  let isDecorated = false;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
     const m = /^(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(line);
     if (m) {
-      starts.push({ kind: m[1] === 'def' ? 'function' : 'class', name: m[2]!, lineIdx: i });
+      starts.push({ kind: m[1] === 'def' ? 'function' : 'class', name: m[2]!, lineIdx: above ?? i });
+      [above, isDecorated] = [undefined, false];
+    } else if (/^@[\w.]+(?:\(|\s*(?:#|$))/.test(line)) {
+      above ??= i;
+      isDecorated = true;
+    } else if (line.startsWith('#')) {
+      above ??= i;
+    } else if (line.trim() !== '' && !(isDecorated && /^[\s)\]}]/.test(line))) {
+      [above, isDecorated] = [undefined, false];
     }
   }
   const out: TopLevelSymbol[] = [];

@@ -2,7 +2,7 @@
 import { describeTaskList, readTaskList, type StoredMessages } from '@goodvibes/driver-core';
 import { records, thoughtOf, time, words, type Json } from './fields.ts';
 import type { SentMessages } from './stored-files.ts';
-import { argumentsOf, isPlan, isStep, keptOf, messageIn, readKept, resultOf, stepOf, type KeptRead } from './tool-calls.ts';
+import { argumentsOf, isPlan, isResultReady, isStep, keptOf, messageIn, readKept, resultOf, stepOf, type KeptRead } from './tool-calls.ts';
 
 /** What Muse writes itself when a message has files and no words. */
 const ONLY_LABELS = /^(?:\[(?:Image|Document) #\d+\]\s*)+$/;
@@ -57,6 +57,6 @@ async function putStep(said: StoredMessages, item: Json, planId: string, at: num
   const callId = words(item['itemId'], item['callId']);
   if (!callId) return;
   said.call({ callId, toolName, label }, at);
-  if (item['status'] === 'inProgress') return;
+  if (item['status'] === 'inProgress' && !isResultReady(item)) return;
   said.result(callId, resultOf(item, await readOf(item, sources)), undefined);
 }

@@ -1,13 +1,17 @@
 /**
  * What programs of the person run by themselves later, outside of every sandbox: the start files of shells and of the desktop,
- * services, hooks, the files that Git takes its settings from, and the folders with their programs. A command can read what is
- * closed here, but not change it, also where there is nothing yet. What nobody but their programs may read is in `closedInHome`.
+ * services, hooks, the files that Git takes its settings from, those of coding agents, and the folders with their programs. A
+ * command can read what is closed here, but not change it, also where there is nothing yet. What nobody but their programs may
+ * read is in `closedInHome`.
  */
 import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { agentPlaces } from './agent-settings.ts';
 import { namedByGitSettings } from './git-identity.ts';
-import { CLOSED_HOME_SUBPATHS, collectRelocatedWriteDeniedEnvPaths, isPathAtOrInside, isPathStrictlyInside, isProtectedCoverRoot } from './paths.ts';
+import {
+  CLOSED_HOME_SUBPATHS, collectRelocatedWriteDeniedEnvPaths, isInOneOf, isPathAtOrInside, isPathStrictlyInside, isProtectedCoverRoot,
+} from './paths.ts';
 import { addedFolders } from './project-places.ts';
 
 /** Files that a shell, the desktop or Git reads when it starts. Before the agent changes one, wherever it is, the person is asked. */
@@ -53,6 +57,9 @@ const STARTED_IN_HOME: readonly InHome[] = [
   ['Library/Application Support/nushell', 'dir'], ['go/bin', 'dir'], ['.deno/bin', 'dir'],
 ];
 
+/** Where these folders are, if not at their usual place. */
+const MOVED_BY: readonly (readonly [usual: string, variable: string])[] = [['.config/', 'XDG_CONFIG_HOME'], ['.local/share/', 'XDG_DATA_HOME']];
+
 const isOn = (system: 'macos' | 'linux', path: string): boolean =>
   (system === 'macos' ? !/^\.(?:config\/plasma-workspace|local\/share\/(?:dbus-1|systemd))\b/.test(path) : !path.startsWith('Library/'));
 
@@ -83,22 +90,34 @@ const foldersIn = (folder: string): readonly string[] => {
   }
 };
 
+const foldersAbove = (path: string): readonly string[] => (dirname(path) === path ? [] : [dirname(path), ...foldersAbove(dirname(path))]);
+
 /**
  * Everything that is closed like that, by its full path: the usual places in this home folder, which is given by its real path,
- * and those that the person's own settings name. A place that is a project of theirs, or has one in it, stays open.
+ * and those that the person's own settings name. A place that is a project of theirs, or has one in it, stays open. So do the
+ * settings of a coding agent for that agent itself, which gets its folder in `attached`.
  */
-export function runLaterPlaces(home: string, system: 'macos' | 'linux', env: NodeJS.ProcessEnv = process.env): readonly RunLaterPlace[] {
+export function runLaterPlaces(
+  home: string, system: 'macos' | 'linux', attached: readonly string[] = [], env: NodeJS.ProcessEnv = process.env,
+): readonly RunLaterPlace[] {
   if (home === '') return [];
   const projects = addedFolders();
   const called = resolve(env['HOME']?.trim() || homedir());
   const byRealHome = (path: string): string => (called !== home && isPathAtOrInside(path, called) ? join(home, relative(called, path)) : resolve(path));
   const foldersOf = (paths: readonly (string | undefined)[]): readonly string[] => paths.flatMap((path) => (path && isAbsolute(path) ? [byRealHome(path)] : []));
+  const moved = MOVED_BY.flatMap(([usual, variable]) => foldersOf([env[variable]?.trim()]).map((instead) => [usual, instead] as const));
+  const placesOf = (inHome: string): readonly string[] =>
+    [join(home, inHome), ...moved.flatMap(([usual, instead]) => (inHome.startsWith(usual) ? [join(instead, inHome.slice(usual.length))] : []))];
+  const ownToProgram = [...projects, ...foldersOf(attached)];
 
   const tools = [...TOOLS_IN_HOME.map(([path, kind]) => ({ path: join(home, path), kind })), ...collectRelocatedWriteDeniedEnvPaths(home, env)];
   const started = [
-    ...STARTED_IN_HOME.filter(([path]) => isOn(system, path) && !CLOSED_HOME_SUBPATHS.includes(path)).map(([path, kind]) => ({ path: join(home, path), kind })),
+    ...STARTED_IN_HOME.filter(([path]) => isOn(system, path) && !CLOSED_HOME_SUBPATHS.includes(path))
+      .flatMap(([path, kind]) => placesOf(path).map((place) => ({ path: place, kind }))),
     ...namedByGitSettings(home).map(({ path, kind }) => ({ path: byRealHome(path), kind })),
     ...foldersOf(zshFolders(home, env)).map((path) => ({ path, kind: 'dir' as const })),
+    ...agentPlaces(placesOf, env).filter(({ folder }) => !ownToProgram.includes(byRealHome(folder)))
+      .map(({ path, kind }) => ({ path: byRealHome(path), kind })),
   ];
   // A shell of the person looks there for programs by their names. The projects have folders like that for themselves, as has
   // the environment that the person works in.
@@ -108,16 +127,19 @@ export function runLaterPlaces(home: string, system: 'macos' | 'linux', env: Nod
     // pnpm keeps the packages of all projects beside its programs, and has to be able to make that folder.
     .filter((path) => basename(path) !== 'pnpm' || foldersIn(path).includes(join(path, 'store')));
 
-  const isLeftOpen = (path: string): boolean =>
-    isProtectedCoverRoot(path) || isPathAtOrInside(home, path) || projects.some((folder) => isPathAtOrInside(folder, path));
+  const around = new Set([home, ...projects].flatMap((folder) => [folder, ...foldersAbove(folder)]));
+  const isLeftOpen = (path: string): boolean => isProtectedCoverRoot(path) || around.has(path);
   const all = [
     ...tools.map((place) => ({ ...place, isOfTools: true, isSearched: false })),
     ...started.filter(({ path }) => !isLeftOpen(path)).map((place) => ({ ...place, isOfTools: false, isSearched: false })),
     ...searched.filter((path) => !isLeftOpen(path)).map((path) => ({ path, kind: 'dir' as const, isOfTools: false, isSearched: true })),
   ].sort((a, b) => a.path.length - b.path.length);
   const places: RunLaterPlace[] = [];
+  const folders = new Set<string>();
+  const files = new Set<string>();
   for (const { path, kind, isOfTools, isSearched } of all) {
-    if (places.some((other) => other.path === path || (other.kind === 'dir' && isPathAtOrInside(path, other.path)))) continue;
+    if (files.has(path) || isInOneOf(path, folders)) continue;
+    (kind === 'dir' ? folders : files).add(path);
     // By its name, nothing is found deeper in there. Besides pnpm, flutter has a folder there that it writes to.
     const open = isSearched ? foldersIn(path).filter((folder) => !all.some((other) => isPathAtOrInside(other.path, folder))) : [];
     places.push({ path, kind, isOfTools, open });

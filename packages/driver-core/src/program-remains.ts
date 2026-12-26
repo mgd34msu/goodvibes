@@ -189,6 +189,8 @@ export interface RunningProgram extends ProgramIdentity {
   readonly exited: Promise<unknown>;
   /** Signals it with everything in its group. */
   readonly signal: (signal: 'SIGTERM' | 'SIGKILL') => void;
+  /** `signal` reaches everything it has started, also outside its group: it runs in a sandbox of bubblewrap. */
+  readonly isAllSignalled: boolean;
 }
 
 /** Something of a program that nobody can end any sooner, or of which nobody can say whether it belongs to it. */
@@ -215,7 +217,7 @@ async function untoldOf(program: RunningProgram): Promise<NotEnded | undefined> 
 
 /**
  * Ends a program with everything it started, also what has left its group, and returns when nothing of it is left. That
- * takes a moment longer than the program itself: a sandbox ends at once, and then the system ends what was in it. What
+ * takes a moment longer than the program itself: a sandbox is killed at once, and then the system ends what was in it. What
  * hangs in the system, as with a network folder that doesn't answer, can't be ended before that goes on: it is killed
  * and then returned.
  */
@@ -243,7 +245,7 @@ async function endAllOf(program: RunningProgram, graceMs: number): Promise<NotEn
   const withoutHelper = (): SeenProcess[] => left.filter((one) => !helper || nameOf(one) !== nameOf(helper));
   // Many programs take being told twice as an order to drop everything.
   program.signal('SIGTERM');
-  await signalProcesses(withoutHelper().filter(({ groupId }) => groupId !== program.pid), 'SIGTERM');
+  if (!program.isAllSignalled) await signalProcesses(withoutHelper().filter(({ groupId }) => groupId !== program.pid), 'SIGTERM');
   let killed: ReadonlySet<string> | undefined;
   for (let giveUpAt = Date.now() + graceMs; ; giveUpAt = Date.now() + KILLED_MS) {
     while ((left.length > 0 || !hasExited) && Date.now() < giveUpAt) {

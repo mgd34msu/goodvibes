@@ -82,8 +82,8 @@ function outboxOf(client: Sender, sessionId: string): Outbox {
 
 /** What the person has sent in a conversation, with what waits in its queue, or undefined when it isn't loaded. */
 function sentMessages(client: Sender, sessionId: string): readonly { readonly id: string; readonly content: string }[] | undefined {
-  const { loadedSessions, messagesBySession, queuedBySession } = client.getState();
-  if (!loadedSessions?.[sessionId]) return undefined;
+  const { loadedSessions, behindSessions, messagesBySession, queuedBySession } = client.getState();
+  if (!loadedSessions?.[sessionId] || behindSessions?.[sessionId]) return undefined;
   return [...(messagesBySession[sessionId] ?? []).filter(({ role }) => role === 'user'), ...(queuedBySession[sessionId] ?? [])];
 }
 

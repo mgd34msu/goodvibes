@@ -2,7 +2,7 @@
 import { firstChars } from '@goodvibes/contracts';
 import { NoAnswerError, readBoundedTextStream, wasNeverSent, type ResolvedDestination } from '@goodvibes/sandbox';
 
-type Reason = 'token' | 'address' | 'forbidden' | 'tooMany' | 'tooLong' | 'fault';
+export type Reason = 'token' | 'address' | 'forbidden' | 'tooMany' | 'tooLong' | 'fault';
 
 export interface Refusal {
   readonly text: string;
@@ -42,9 +42,12 @@ const SENTENCES: Readonly<Record<Reason, string>> = {
   fault: 'has a fault',
 };
 
+/** What Slack answers when the same request may work a moment later. */
+export const SLACK_FOR_NOW = /^(?:rate_?limited|internal_error|fatal_error|service_unavailable|request_timeout)$/;
+
 /** What the services call it, for those that answer with one status whatever it was. */
 const SAID: readonly (readonly [RegExp, Reason])[] = [
-  [/too[ _]long|too[ _]large|fewer in length|characters long|longer than/i, 'tooLong'],
+  [/too[ _]long|too[ _]large|too[ _]big|fewer in length|characters long|longer than/i, 'tooLong'],
   [/rate[ _]?limit|too many/i, 'tooMany'],
   [/invalid_auth|not_authed|token_(?:revoked|expired)|account_inactive|access token/i, 'token'],
   [/not_in_channel|missing_scope|restricted_action|is_archived/i, 'forbidden'],
@@ -89,17 +92,22 @@ function secondsToWait(resp: Response, answer: unknown): number | undefined {
   return typeof asked === 'number' && asked > 0 ? asked : undefined;
 }
 
-function sentence(service: string, reason: Reason | undefined, words: string | undefined, status?: number, wait?: number): string {
+type Sentences = Readonly<Record<Reason, string>>;
+
+function sentence(sentences: Sentences, service: string, reason: Reason | undefined, words: string | undefined, status?: number, wait?: number): string {
   const seconds = wait === undefined ? undefined : Math.ceil(wait);
   const next = seconds === undefined ? '' : ` and takes the next one in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}`;
   const said = firstChars(words?.replace(/\s+/g, ' ').trim() ?? '', WORDS_CHARS);
-  return `${service} ${reason ? SENTENCES[reason] : 'refused it'}${next}${status === undefined ? '' : ` (HTTP ${status})`}${said ? `: ${said}` : ''}`;
+  return `${service} ${reason ? sentences[reason] : 'refused it'}${next}${status === undefined ? '' : ` (HTTP ${status})`}${said ? `: ${said}` : ''}`;
 }
 
 const reasonIn = (words: string | undefined): Reason | undefined => (words ? SAID.find(([pattern]) => pattern.test(words))?.[1] : undefined);
 
-/** What the answer of a service that refused something says. `meaning` is for a status that means something else there. */
-export async function refusalOf(service: string, resp: Response, meaning: Readonly<Record<number, Reason>> = {}): Promise<Refusal> {
+/**
+ * What the answer of a service that refused something says. `meaning` is for a status that means something else there,
+ * `sentences` for something else than a message.
+ */
+export async function refusalOf(service: string, resp: Response, meaning: Readonly<Record<number, Reason>> = {}, sentences = SENTENCES): Promise<Refusal> {
   // Without its words the status still says most of it.
   const { text } = await readBoundedTextStream(resp, BODY_BYTES).catch(() => ({ text: '' }));
   let answer: unknown;
@@ -113,7 +121,7 @@ export async function refusalOf(service: string, resp: Response, meaning: Readon
   const reason = meaning[resp.status] ?? reasonIn(words) ?? STATUSES[resp.status] ?? (resp.status >= 500 ? 'fault' : undefined);
   const wait = reason === 'tooMany' ? secondsToWait(resp, answer) : undefined;
   return {
-    text: sentence(service, reason, words, resp.status, wait),
+    text: sentence(sentences, service, reason, words, resp.status, wait),
     reason,
     waitMs: wait === undefined ? undefined : wait * 1000,
     isEndUnknown: GATEWAY_STATUSES.has(resp.status),
@@ -121,9 +129,9 @@ export async function refusalOf(service: string, resp: Response, meaning: Readon
 }
 
 /** What a service said that answers "OK" and then takes nothing. */
-export function refusalSaid(service: string, words: string | undefined): Refusal {
+export function refusalSaid(service: string, words: string | undefined, sentences = SENTENCES): Refusal {
   const reason = reasonIn(words);
-  return { text: sentence(service, reason, words), reason };
+  return { text: sentence(sentences, service, reason, words), reason };
 }
 
 /** A message is not sent on to another address, which could be anyone's. */

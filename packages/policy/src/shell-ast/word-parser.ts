@@ -43,6 +43,7 @@ import {
   extractUnquotedHeredocSubstitutions,
 } from './substitutions.ts';
 import { hasUnquotedBraceExpansionAt } from './braces-and-globs.ts';
+import { remembered } from './remembered.ts';
 
 
 export interface ShellWord {
@@ -76,11 +77,16 @@ export type ShellToken =
   | { readonly kind: 'word'; readonly word: ShellWord }
   | { readonly kind: 'op'; readonly op: string };
 
+/** Characters that mean nothing but themselves within a word, wherever in it they stand. */
+const PLAIN_CHARS_RE = /[\w@%+:.,/=~^#-]+/y;
+const PLAIN_WORD_RE = /^[\w@%+:.,/=~^#-]*$/;
+
 /**
  * Unquote a single raw shell word, preserving whether the shell builds it dynamically
  * (`$VAR`, `${...}`, `$(...)`, backticks) and extracting embedded command substitution bodies.
  */
 export function parseShellWord(raw: string): ShellWord {
+  if (PLAIN_WORD_RE.test(raw)) return { raw, value: raw, built: false, substitutions: [] };
   const rawMemo = pinParenMemo(raw);
   try {
   let value = '';
@@ -890,10 +896,25 @@ function stripLineContinuationsOutsideSingleQuotes(
  * tokens are right all the same: those in the lines before the one that can't be read, or all when only a here-document is open
  * to the end or has a mark at its end that not every shell reads the same way.
  */
-export function tokenizeShell(
-  rawInput: string,
-  maxTokens = 8_192,
-): { readonly tokens: readonly ShellToken[]; readonly truncated: boolean; readonly readable: number; readonly text: string } {
+export function tokenizeShell(rawInput: string, maxTokens = 8_192): ShellTokens {
+  const last = remembered<{ read?: ShellTokens; maxTokens: number }>('tokens', rawInput, () => ({ maxTokens: 0 }));
+  // Where the bound wasn't reached, a wider or narrower one that isn't reached either comes to the same.
+  if (last.read && (last.maxTokens === maxTokens || (last.read.tokens.length < last.maxTokens && last.read.tokens.length <= maxTokens))) {
+    return last.read;
+  }
+  last.read = readTokens(rawInput, maxTokens);
+  last.maxTokens = maxTokens;
+  return last.read;
+}
+
+interface ShellTokens {
+  readonly tokens: readonly ShellToken[];
+  readonly truncated: boolean;
+  readonly readable: number;
+  readonly text: string;
+}
+
+function readTokens(rawInput: string, maxTokens: number): ShellTokens {
   const stripOverflow = { truncated: false };
   const input = stripLineContinuationsOutsideSingleQuotes(rawInput, false, 0, stripOverflow, true);
   const memo = pinParenMemo(input);
@@ -1070,13 +1091,7 @@ export function tokenizeShell(
     }
 
     // Multi-char operators
-    let matchedOp: string | undefined;
-    for (const op of MULTI_CHAR_OPS) {
-      if (input.startsWith(op, i)) {
-        matchedOp = op;
-        break;
-      }
-    }
+    const matchedOp = /[&|;<>]/.test(ch) ? MULTI_CHAR_OPS.find((op) => input.startsWith(op, i)) : undefined;
     if (matchedOp) {
       if (!pushToken({ kind: 'op', op: matchedOp })) break;
       awaitingHeredocOp = arithCloseIndex < 0 && suppressHeredocUntil < 0 && (matchedOp === '<<' || matchedOp === '<<-') ? matchedOp : undefined;
@@ -1120,6 +1135,12 @@ export function tokenizeShell(
     const wordStart = i;
     let lastUnquotedChar = '';
     while (i < input.length) {
+      PLAIN_CHARS_RE.lastIndex = i;
+      if (PLAIN_CHARS_RE.test(input)) {
+        i = PLAIN_CHARS_RE.lastIndex;
+        lastUnquotedChar = input[i - 1]!;
+        if (i >= input.length) break;
+      }
       const cont = lineContinuationLength(input, i);
       if (cont > 0) {
         i += cont;

@@ -182,18 +182,18 @@ export function discoverRecorderBackends(whichFn: (bin: string) => string | null
 export function diagnoseRecorderFailure(stderr: string): RecorderFailureDiagnosis {
   const lower = stderr.toLowerCase();
   if (/enoent|not found|no such file/.test(lower)) {
-    return { cause: 'backend_missing', summary: 'Audio recorder binary was not found on PATH (install pipewire, pulseaudio-utils, alsa-utils, ffmpeg, or sox).' };
+    return { cause: 'backend_missing', summary: 'No program that can record was found. Install one of pipewire, pulseaudio-utils, alsa-utils, ffmpeg and sox.' };
   }
   if (/permission denied|eacces|not authorized|microphone access/.test(lower)) {
-    return { cause: 'permission_denied', summary: 'Microphone capture permission was denied by the OS.' };
+    return { cause: 'permission_denied', summary: 'The system doesn\'t let GoodVibes use the microphone' };
   }
   if (/device or resource busy|ebusy|already in use/.test(lower)) {
-    return { cause: 'device_busy', summary: 'Audio capture device is currently locked by another process.' };
+    return { cause: 'device_busy', summary: 'Another program has the microphone' };
   }
   if (/no such device|no audio|cannot open audio|node not found/.test(lower)) {
-    return { cause: 'device_missing', summary: 'No microphone capture device was detected or the configured device is unplugged.' };
+    return { cause: 'device_missing', summary: 'No microphone was found' };
   }
-  return { cause: 'unknown', summary: 'Audio recorder exited unexpectedly.' };
+  return { cause: 'unknown', summary: 'The microphone could not be recorded' };
 }
 
 export interface PushToTalkResult {

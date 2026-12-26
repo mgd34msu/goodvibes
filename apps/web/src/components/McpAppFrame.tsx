@@ -1,7 +1,7 @@
 /** The page an MCP server has for one of its tools, in a frame kept apart from the web app. */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { AppWindow, Code, RefreshCw } from 'lucide-react';
-import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { CallOfPage, McpCallResult, ToolActivitySummary } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { openExternalUrl } from '../lib/desktop-actions.ts';
@@ -11,7 +11,7 @@ import { highestPage, pageLooks, pageSurroundings } from '../lib/mcp-app-context
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeAtob } from '../lib/safe-browser.ts';
 import { MAX_SANDBOXED_HTML_BYTES, SandboxedHtmlTooLargeError, hardenSandboxedSrcDocHtml } from '../lib/sandbox-html-csp.ts';
-import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
+import { isStepUpCancelledError, isStepUpRequiredError, quietly } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
@@ -93,11 +93,12 @@ function shownJson(value: unknown): string {
   }
 }
 
-/** What the page wants and only the person can say. */
-type Wish = { readonly id: number; readonly answer: (isAllowed: boolean) => void; readonly isRunning?: boolean | undefined } & (
+/** What the page wants and only the person can say; `other` goes on "The page wants to". */
+type Wanted =
   | { readonly tool: string; readonly args: Fields }
   | { readonly url: string }
-);
+  | { readonly other: string };
+type Wish = { readonly id: number; readonly answer: (isAllowed: boolean) => void; readonly isRunning?: boolean | undefined } & Wanted;
 
 interface PageProps {
   readonly client: GoodVibesClient | null;
@@ -110,10 +111,12 @@ interface PageProps {
   readonly isClosing: boolean;
   readonly onClosed: (() => void) | undefined;
   readonly onOpenAgain: () => void;
+  /** The person opened it, so the passkey may be asked for. */
+  readonly isByPerson: boolean;
   readonly callWithStepUp: Call;
 }
 
-function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, onClosed, onOpenAgain, callWithStepUp }: PageProps) {
+function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, onClosed, onOpenAgain, isByPerson, callWithStepUp }: PageProps) {
   const { server, uri } = place;
   const [token] = useState(newPageToken);
   const [address] = useState(() => buildMcpAppFrameUrl(httpBaseUrl, place, sessionId, token));
@@ -123,6 +126,8 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   const room = useRef<HTMLDivElement | null>(null);
   const [html, setHtml] = useState<string>();
   const [problem, setProblem] = useState<string>();
+  /** Why it isn't there until the person opens it again. */
+  const [unopened, setUnopened] = useState<string>();
   const [hasLeft, setLeft] = useState(false);
   const [height, setHeight] = useState(FIRST_HEIGHT);
   const [wishes, setWishes] = useState<readonly Wish[]>([]);
@@ -137,37 +142,55 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   const due = useRef({ isReady: false, input: false, end: false });
   const waitsForCall = useRef<Array<() => void>>([]);
 
-  const wish = (what: { readonly tool: string; readonly args: Fields } | { readonly url: string }): { readonly id: number; readonly isAllowed: Promise<boolean> } => {
+  const wish = (what: Wanted): { readonly id: number; readonly isAllowed: Promise<boolean> } => {
     lastWish.current += 1;
     const id = lastWish.current;
     return { id, isAllowed: new Promise((answer) => { setWishes((all) => [...all, { ...what, id, answer }]); }) };
   };
   const isOver = (id: number): void => setWishes((all) => all.filter((one) => one.id !== id));
 
+  /** Does what the page wants once the person allows it. */
+  const onceAllowed = async <T,>(what: Wanted, work: () => Promise<T>): Promise<T> => {
+    const { id, isAllowed } = wish(what);
+    try {
+      if (!(await isAllowed)) throw new PageRequestError(-32001, 'The user did not allow this.');
+      setWishes((all) => all.map((one) => (one.id === id ? { ...one, isRunning: true } : one)));
+      return await work();
+    } finally {
+      isOver(id);
+    }
+  };
+
+  /** A page asks at any time by itself. Where that needs the passkey, the person first reads what the page wants. */
+  const pass = async <T,>(method: string, params: Record<string, unknown>, what: Wanted): Promise<T> => {
+    try {
+      return await (client ? quietly(client)(method, params) as Promise<T> : callWithStepUp<T>(method, params));
+    } catch (error) {
+      if (!isStepUpRequiredError(error)) throw error;
+    }
+    return onceAllowed(what, () => callWithStepUp<T>(method, params));
+  };
+
   const callTool = async ({ name, arguments: input }: Fields): Promise<Fields> => {
     if (typeof name !== 'string' || !name.trim()) throw new PageRequestError(-32602, 'The name of the tool is missing.');
     const tool = name.trim();
     const args = isFields(input) ? input : {};
     const use = async (approved: boolean): Promise<Fields> => {
-      const { result, output, ok, error } = await callWithStepUp<{ result?: McpCallResult; output?: string; ok: boolean; error?: string }>(
-        'mcp.apps.callTool',
-        { ...at, toolName: tool, args, approved },
-      );
+      const call: ProgramRpcCall = client && !approved ? quietly(client) : callWithStepUp;
+      const { result, output, ok, error } = await call('mcp.apps.callTool', { ...at, toolName: tool, args, approved }) as {
+        result?: McpCallResult;
+        output?: string;
+        ok: boolean;
+        error?: string;
+      };
       return result ?? { content: [{ type: 'text', text: output || error || '' }], ...(ok ? {} : { isError: true }) };
     };
     try {
       return await use(false);
     } catch (error) {
-      if (!errMsg(error).includes('Explicit user approval')) throw error;
+      if (!isStepUpRequiredError(error) && !errMsg(error).includes('Explicit user approval')) throw error;
     }
-    const { id, isAllowed } = wish({ tool, args });
-    try {
-      if (!(await isAllowed)) throw new PageRequestError(-32001, 'The user did not allow this call.');
-      setWishes((all) => all.map((one) => (one.id === id ? { ...one, isRunning: true } : one)));
-      return await use(true);
-    } finally {
-      isOver(id);
-    }
+    return onceAllowed({ tool, args }, () => use(true));
   };
 
   const openLink = async ({ url }: Fields): Promise<Fields> => {
@@ -182,7 +205,7 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   const tellAgent = async ({ content, structuredContent }: Fields): Promise<Fields> => {
     if (!sessionId) throw new PageRequestError(-32000, 'This page was not opened from a chat, so there is no agent to tell.');
     const context = { ...(content === undefined ? {} : { content }), ...(structuredContent === undefined ? {} : { structuredContent }) };
-    const { text } = await callWithStepUp<{ text: string }>('mcp.apps.updateModelContext', { ...at, uri, context });
+    const { text } = await pass<{ text: string }>('mcp.apps.updateModelContext', { ...at, uri, context }, { other: 'tell the agent something for your next message' });
     setForAgent(text);
     return {};
   };
@@ -216,7 +239,11 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
       case 'tools/call': return callTool(params);
       case 'resources/read': {
         if (typeof params['uri'] !== 'string') throw new PageRequestError(-32602, 'The address of the resource is missing.');
-        const { contents } = await callWithStepUp<{ contents: readonly unknown[] }>('mcp.apps.readResource', { ...at, uri: params['uri'] });
+        const { contents } = await pass<{ contents: readonly unknown[] }>(
+          'mcp.apps.readResource',
+          { ...at, uri: params['uri'] },
+          { other: `read ${params['uri']} of ${server}` },
+        );
         return { contents };
       }
       case 'ui/open-link': return openLink(params);
@@ -280,12 +307,16 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   useEffect(() => {
     if (!mustFetch) return undefined;
     let isGone = false;
-    void callWithStepUp('mcp.apps.readResource', { ...at, uri }).then((answer) => {
+    const call: ProgramRpcCall = client && !isByPerson ? quietly(client) : callWithStepUp;
+    void call('mcp.apps.readResource', { ...at, uri }).then((answer) => {
       const found = htmlOf(answer);
       if (found === undefined) throw new Error('The MCP server gave no page that can be shown.');
       if (!isGone) setHtml(hardenSandboxedSrcDocHtml(found, { navigationRevokeToken: token }));
     }).catch((error: unknown) => {
-      if (!isGone) setProblem(isStepUpCancelledError(error) ? 'The page was not opened, because the sign-in was not confirmed.' : errMsg(error));
+      if (isGone) return;
+      if (isStepUpCancelledError(error)) setUnopened('You closed the question for your passkey, so the page was not opened.');
+      else if (isStepUpRequiredError(error)) setUnopened('Over this connection, the page is only opened with your passkey.');
+      else setProblem(errMsg(error));
     });
     return () => { isGone = true; };
     // What a page is made of does not change while it is open.
@@ -338,9 +369,9 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
 
   return (
     <div className="gv-card gv-dest-stack" data-testid="mcp-app-frame" style={{ gap: 8 }}>
-      <div className="gv-row-between">
-        <span className="gv-row" style={{ gap: 6, minWidth: 0 }}>
-          <AppWindow size={13} />
+      <div className="gv-row-wrap" style={{ justifyContent: 'space-between' }}>
+        <span className="gv-row-wrap" style={{ minWidth: 0 }}>
+          <AppWindow size={13} style={{ flex: 'none' }} />
           <strong style={{ overflowWrap: 'anywhere' }}>{title}</strong>
           <span className="gv-muted">{server}</span>
         </span>
@@ -363,7 +394,11 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
                 <pre className="gv-code" style={{ maxHeight: 160, overflow: 'auto', marginTop: 4 }}>{shownJson(asked.args)}</pre>
               )}
             </>
-          ) : <span style={{ overflowWrap: 'anywhere' }}>The page wants to open <strong>{asked.url}</strong></span>}
+          ) : (
+            <span style={{ overflowWrap: 'anywhere' }}>
+              The page wants to {'url' in asked ? <>open <strong>{asked.url}</strong></> : `${asked.other}.`}
+            </span>
+          )}
           <div className="gv-row" style={{ gap: 6, marginTop: 6 }}>
             <button
               type="button"
@@ -390,9 +425,9 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
         </div>
       )}
       {problem && <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>The page could not be loaded: {problem}</div>}
-      {hasLeft ? (
+      {hasLeft || unopened ? (
         <div className="gv-banner-warn" role="alert" style={{ fontSize: 12 }}>
-          <span>The page was closed because it went to another address.</span>
+          <span>{unopened ?? 'The page was closed because it went to another address.'}</span>
           <button type="button" className="gv-btn" onClick={onOpenAgain}><RefreshCw size={12} /> Open it again</button>
         </div>
       ) : (
@@ -472,9 +507,9 @@ export function McpAppFrame({ client, page, sessionId, call, httpBaseUrl, isClos
   const [problem, setProblem] = useState<string>();
   /** Counts up when the page is to begin anew. */
   const [opened, setOpened] = useState(0);
-  /** A page of another computer is another page. */
-  const host = useRef({ client, count: 0 });
-  if (host.current.client !== client) host.current = { client, count: host.current.count + 1 };
+  /** A page of another computer is another page, and nobody opened that one until it is opened again. */
+  const host = useRef({ client, count: 0, openedBefore: -1 });
+  if (host.current.client !== client) host.current = { client, count: host.current.count + 1, openedBefore: opened };
   const { turnId, callId, status } = call ?? {};
 
   useEffect(() => {
@@ -523,6 +558,7 @@ export function McpAppFrame({ client, page, sessionId, call, httpBaseUrl, isClos
             isClosing={isClosing}
             onClosed={onClosed}
             onOpenAgain={openAgain}
+            isByPerson={opened > host.current.openedBefore}
             callWithStepUp={callWithStepUp}
           />
         )}

@@ -71,6 +71,8 @@ import { CodexAccountLimits } from './usage-limits.ts';
 const STOP_LIMIT_MS = 10_000;
 /** How long after a refusal it is asked again to stop: a reply can be too young for it. */
 const STOP_RETRY_MS = 200;
+/** How often it is looked up whether a reply that is being stopped is over. */
+const STOP_LOOK_MS = 1_000;
 /** A forced stop kills the program right after asking it to end. */
 const FORCED_STOP_GRACE_MS = 10;
 const LAST_STOP_TIMEOUT_MS = 2_000;
@@ -363,11 +365,19 @@ export class CodexConversation implements DriverSession {
 
   /** Codex is done with a turn, and word of that never came. How it ended, and what else is missing, is read. */
   private async endUnsaid(turn: CodexTurn): Promise<void> {
+    const stored = await this.storedTurn(turn);
+    if (this.turn === turn && !turn.stopping && !turn.isBetween) this.endAsStored(turn, stored);
+  }
+
+  /** The turn as Codex has stored it, when that is the newest one. */
+  private async storedTurn({ id }: CodexTurn): Promise<Fields | undefined> {
     const page = await this.askAside('thread/turns/list', { threadId: this.threadId, limit: 1, itemsView: 'full' }).catch(() => undefined);
-    if (this.turn !== turn || turn.stopping || turn.isBetween) return;
-    const newest = list(record(page)?.['data']).map(record).find((stored) => stored?.['id'] === turn.id);
-    turn.catchUp(list(newest?.['items']).map(record).filter((item) => item !== undefined));
-    this.onTurnEnd(turn, { turn: newest ?? { status: turn.hasFailed ? 'failed' : 'completed' } });
+    return list(record(page)?.['data']).map(record).find((stored) => stored?.['id'] === id);
+  }
+
+  private endAsStored(turn: CodexTurn, stored: Fields | undefined): void {
+    turn.catchUp(list(stored?.['items']).map(record).filter((item) => item !== undefined));
+    this.onTurnEnd(turn, { turn: stored ?? { status: turn.hasFailed ? 'failed' : 'completed' } });
   }
 
   private async send(turn: CodexTurn, prompt: string, callbacks: DriverTurnCallbacks): Promise<void> {
@@ -533,12 +543,24 @@ export class CodexConversation implements DriverSession {
     const timer = setTimeout(() => { limit.abort(); }, STOP_LIMIT_MS);
     unrefTimer(timer);
     const settled = turn.result.then(() => {}, () => {});
+    const settledWithin = (ms: number): Promise<void> => doneOrAborted(Promise.race([settled, pause(ms)]), limit.signal);
+    // It can have been over before, and word of that never came.
+    const look = async (): Promise<void> => {
+      const stored = await this.storedTurn(turn);
+      if (this.turn === turn && stored && stored['status'] !== 'inProgress') this.endAsStored(turn, stored);
+    };
     await doneOrAborted(turn.named, limit.signal);
-    while (this.turn === turn && !limit.signal.aborted) {
-      let isTaken = false;
-      const asked = this.interruptTurn(turn, STOP_LIMIT_MS).then(() => { isTaken = true; }, () => {});
-      await doneOrAborted(asked, limit.signal);
-      await doneOrAborted(isTaken ? settled : pause(STOP_RETRY_MS), limit.signal);
+    const isGoing = (): boolean => this.turn === turn && !limit.signal.aborted;
+    let isTaken = false;
+    while (isGoing() && !isTaken) {
+      await doneOrAborted(this.interruptTurn(turn, STOP_LIMIT_MS).then(() => { isTaken = true; }, () => {}), limit.signal);
+      if (isTaken || !isGoing()) break;
+      void look();
+      await settledWithin(STOP_RETRY_MS);
+    }
+    while (isGoing()) {
+      await settledWithin(STOP_LOOK_MS);
+      if (isGoing()) void look();
     }
     clearTimeout(timer);
     if (this.turn === turn) await this.endProgram();

@@ -89,7 +89,9 @@ The table above is for GoodVibes' own agent. Another program gets its own mode f
 
 ## System One / Jev Decision Engine (`@goodvibes/judgment` & `@goodvibes/policy`)
 
-GoodVibes does not lock governance to a single vendor. You can point System One at hosted Jev or any self-hosted OpenAI-compatible decision model (`decision.baseUrl`, `decision.model`, `decision.lowStakesBaseUrl`, `decision.fallbacks`).
+GoodVibes does not lock governance to a single vendor. You can point System One at hosted Jev or any self-hosted OpenAI-compatible decision model (`decision.baseUrl`, `decision.model`, `decision.lowStakesBaseUrl`, `decision.fallbacks`). In the web app you set its address, model and key under **Settings → Permissions → Decision model**.
+
+A key belongs to the server it was given for and is sent to no other. With another address you give another key, or none if that server needs none. When you change back, the earlier key is used again.
 
 ### Decision Batteries (22 Core Security / 84 Platform Batteries)
 

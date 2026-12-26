@@ -1059,24 +1059,18 @@ export function registerProviderRpcs(
       const redactionCtx = isRestrictedDevicePrincipal(caller)
         ? getPrincipalRedactionContext(caller, buildDefaultExportRedactionContext({ profileValues: live.ownerProfileStore?.exportMaskValues() ?? [] }))
         : undefined;
-      const rawPanels = pluginHost.getSurfaces().panels;
-      const panels = await Promise.all(
-        rawPanels.map(async (panel) => {
-          const hasUiHtml = panel.hasUiHtml === true || await pluginHost.detectPanelHasUiHtml(panel.pluginId, panel.id);
-          return {
-            pluginId: panel.pluginId,
-            panelId: panel.id,
-            title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
-            hasActions: panel.hasActions,
-            ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
-            ...(panel.description !== undefined
-              ? { description: redactionCtx ? redactExportText(panel.description, redactionCtx) : panel.description }
-              : {}),
-            ...(hasUiHtml ? { hasUiHtml: true } : {}),
-          };
-        }),
-      );
-      return { panels };
+      return {
+        panels: pluginHost.getSurfaces().panels.map((panel) => ({
+          pluginId: panel.pluginId,
+          panelId: panel.id,
+          title: redactionCtx ? redactExportText(panel.title, redactionCtx) : panel.title,
+          hasActions: panel.hasActions,
+          ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
+          ...(panel.description !== undefined
+            ? { description: redactionCtx ? redactExportText(panel.description, redactionCtx) : panel.description }
+            : {}),
+        })),
+      };
     },
   });
 

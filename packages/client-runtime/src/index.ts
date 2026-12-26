@@ -5,6 +5,7 @@ export * from './pool.ts';
 export * from './ranking.ts';
 export * from './model-options.ts';
 export * from './connections.ts';
+export * from './decision-model.ts';
 export * from './channels.ts';
 export * from './purchases.ts';
 export * from './plugin-log.ts';

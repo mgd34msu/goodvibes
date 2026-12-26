@@ -349,6 +349,8 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'daemon.update.status': SCOPED_READ_FORBIDDEN,
   'decision.calibration': ADMIN_FORBIDDEN_RELAY,
   'decision.drift': SCOPED_READ_FORBIDDEN,
+  'decision.model.get': SCOPED_READ_FORBIDDEN,
+  'decision.model.save': ADMIN_FORBIDDEN_RELAY,
   'delegate.spawn': SCOPED_WRITE_PEER_FORBIDDEN,
   'device.commandResult': SCOPED_WRITE_FORBIDDEN,
   'drivers.accounts.change': ADMIN_FORBIDDEN_RELAY,

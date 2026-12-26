@@ -1,0 +1,223 @@
+/** The panels of plugins, for the page of one and for the list beside a conversation. */
+import { useEffect, useRef, useState } from 'react';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { PluginPanelDescriptor, PluginPanelSlot, RenderedPluginPanel } from '../components/PluginPanelRenderer.tsx';
+import { errMsg, isRpcNotFound } from './rpc-helpers.ts';
+
+const SLOTS: ReadonlySet<string> = new Set<PluginPanelSlot>(['inspector', 'page', 'work', 'places']);
+const NONE: readonly PluginPanelDescriptor[] = [];
+
+interface ListedPanel {
+  readonly pluginId: string;
+  readonly panelId?: string | undefined;
+  readonly id?: string | undefined;
+  readonly title: string;
+  readonly slot?: string | undefined;
+  readonly pageSlot?: string | undefined;
+  readonly description?: string | undefined;
+  readonly hasActions?: boolean | undefined;
+}
+
+export const panelKeyOf = ({ pluginId, id }: Pick<PluginPanelDescriptor, 'pluginId' | 'id'>): string => `${pluginId}:${id}`;
+
+const isPage = (panel: PluginPanelDescriptor): boolean => panel.slot === 'page' || panel.pageSlot === 'page';
+
+function slotOf(raw: string | undefined): PluginPanelSlot | undefined {
+  const slot = raw?.trim().toLowerCase();
+  return slot !== undefined && SLOTS.has(slot) ? slot as PluginPanelSlot : undefined;
+}
+
+function panelOf(listed: ListedPanel): PluginPanelDescriptor {
+  const slot = slotOf(listed.slot ?? listed.pageSlot);
+  const pageSlot = slotOf(listed.pageSlot);
+  return {
+    pluginId: listed.pluginId,
+    id: listed.panelId ?? listed.id ?? '',
+    title: listed.title,
+    ...(slot ? { slot } : {}),
+    ...(pageSlot ? { pageSlot } : {}),
+    ...(listed.description ? { description: listed.description } : {}),
+    ...(listed.hasActions !== undefined ? { hasActions: listed.hasActions } : {}),
+  };
+}
+
+async function loadPanels(client: GoodVibesClient): Promise<readonly PluginPanelDescriptor[]> {
+  const list = await client.call<{ readonly panels?: readonly ListedPanel[] }>('plugins.listPanels', {}).then(
+    (answer) => answer?.panels,
+    async (err: unknown) => {
+      if (!isRpcNotFound(err)) throw err;
+      return (await client.call<{ readonly surfaces?: { readonly panels?: readonly ListedPanel[] } }>('plugins.list', {}))?.surfaces?.panels;
+    },
+  );
+  return Array.isArray(list) ? list.map(panelOf) : [];
+}
+
+/** Whether a message of the service says that this plugin is another one now. Without names it may be any. */
+function changes(event: Readonly<Record<string, unknown>>, pluginId: string): boolean {
+  const named = Array.isArray(event['pluginIds']) ? event['pluginIds'] : event['pluginId'] === undefined ? [] : [event['pluginId']];
+  return named.length === 0 || named.includes(pluginId);
+}
+
+export interface PluginPanels {
+  /** `undefined` until they are loaded. */
+  readonly panels: readonly PluginPanelDescriptor[] | undefined;
+  /** The one that is open: the wanted one, or the first when that doesn't exist. */
+  readonly openKey: string;
+  /** As the plugin made it last. Missing until the open one is there. */
+  readonly panel: RenderedPluginPanel | undefined;
+  /** Counts how often the user asked for the panel to be made again. */
+  readonly remade: number;
+  readonly isLoading: boolean;
+  readonly error: string | undefined;
+  /** What of the open panel runs now. */
+  readonly runningActionId: string | null;
+  readonly refresh: () => void;
+  /** Whether it was done. */
+  readonly invoke: (panelKey: string, actionId: string, payload?: unknown) => Promise<boolean>;
+}
+
+/**
+ * A panel is made once when it is opened, and again only when its plugin changed, the connection came back, one of its
+ * own actions ran or the user asks. The one before stays until then. What arrives for a panel that is no longer open is dropped.
+ */
+export function usePluginPanels(input: {
+  readonly client: GoodVibesClient | null;
+  /** They are on the screen and the service is there. */
+  readonly isShown: boolean;
+  readonly wantedKey: string;
+  /** The panels that fill a page come first. */
+  readonly isPageFirst?: boolean | undefined;
+  readonly width: number;
+  readonly height: number;
+  readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}): PluginPanels {
+  const { client, isShown, wantedKey, isPageFirst, width, height, onNotify } = input;
+  const [panels, setPanels] = useState<readonly PluginPanelDescriptor[]>();
+  const [made, setMade] = useState<{ readonly key: string; readonly panel: RenderedPluginPanel }>();
+  const [remade, setRemade] = useState(0);
+  const [isLoading, setLoading] = useState(false);
+  const [listError, setListError] = useState<string>();
+  const [panelError, setPanelError] = useState<string>();
+  const [running, setRunning] = useState<ReadonlyMap<string, string>>(new Map());
+
+  const known = panels ?? NONE;
+  const inOrder = isPageFirst ? [...known.filter(isPage), ...known.filter((panel) => !isPage(panel))] : known;
+  const isThere = known.some((panel) => panelKeyOf(panel) === wantedKey);
+  const first = inOrder[0];
+  const openKey = isThere || !first ? wantedKey : panelKeyOf(first);
+
+  /** What is on the screen now. Every answer is held against it. */
+  const now = useRef({ client, openKey, asked: 0, listed: 0 });
+  now.current.client = client;
+  now.current.openKey = openKey;
+
+  const list = async (): Promise<void> => {
+    if (!client) return;
+    const at = ++now.current.listed;
+    const isCurrent = (): boolean => at === now.current.listed && client === now.current.client;
+    try {
+      const next = await loadPanels(client);
+      if (!isCurrent()) return;
+      setPanels(next);
+      setListError(undefined);
+    } catch (err) {
+      if (isCurrent()) setListError(errMsg(err));
+    }
+  };
+
+  const make = async (key: string, isAskedFor = false): Promise<void> => {
+    if (!client || !key) return;
+    const at = ++now.current.asked;
+    const isCurrent = (): boolean => at === now.current.asked && client === now.current.client && key === now.current.openKey;
+    setLoading(true);
+    try {
+      const panel = await client.call<RenderedPluginPanel>('plugins.renderPanel', { panelId: key, width, height });
+      if (!isCurrent()) return;
+      setMade({ key, panel });
+      setPanelError(undefined);
+      if (isAskedFor) setRemade((count) => count + 1);
+    } catch (err) {
+      if (isCurrent()) setPanelError(errMsg(err));
+    } finally {
+      if (at === now.current.asked) setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setPanels(undefined);
+    setMade(undefined);
+    setLoading(false);
+    setListError(undefined);
+    setPanelError(undefined);
+    setRunning(new Map());
+    return () => {
+      now.current.listed += 1;
+      now.current.asked += 1;
+    };
+  }, [client]);
+
+  const latest = useRef({ list, make });
+  latest.current = { list, make };
+
+  useEffect(() => {
+    if (!client || !isShown) return undefined;
+    void latest.current.list();
+    return client.subscribeEvents?.((envelope) => {
+      const event = envelope?.event as unknown as Readonly<Record<string, unknown>> | undefined;
+      if (event?.['type'] !== 'plugin.changed') return;
+      void latest.current.list();
+      const key = now.current.openKey;
+      if (changes(event, key.slice(0, key.lastIndexOf(':')))) void latest.current.make(key);
+    });
+  }, [client, isShown]);
+
+  useEffect(() => {
+    setPanelError(undefined);
+    if (isShown) void latest.current.make(openKey);
+  }, [client, isShown, openKey]);
+
+  const invoke = async (panelKey: string, actionId: string, payload?: unknown): Promise<boolean> => {
+    if (!client || !panelKey || !actionId || running.has(panelKey)) return false;
+    const isOpen = (): boolean => client === now.current.client && panelKey === now.current.openKey;
+    setRunning((all) => new Map(all).set(panelKey, actionId));
+    setPanelError(undefined);
+    try {
+      const answer = await client.call<{ readonly message?: string | undefined }>('plugins.invokePanelAction', {
+        panelId: panelKey,
+        actionId,
+        ...(payload !== undefined ? { payload } : {}),
+      });
+      if (client !== now.current.client) return false;
+      if (typeof answer?.message === 'string' && answer.message.trim()) onNotify(answer.message.trim(), 'info');
+      if (isOpen()) await latest.current.make(panelKey);
+      return true;
+    } catch (err) {
+      if (client === now.current.client) onNotify(errMsg(err), 'error');
+      if (isOpen()) setPanelError(errMsg(err));
+      return false;
+    } finally {
+      if (client === now.current.client) {
+        setRunning((all) => {
+          const left = new Map(all);
+          left.delete(panelKey);
+          return left;
+        });
+      }
+    }
+  };
+
+  return {
+    panels: panels && inOrder,
+    openKey,
+    panel: made?.key === openKey ? made.panel : undefined,
+    remade,
+    isLoading,
+    error: panelError ?? listError,
+    runningActionId: running.get(openKey) ?? null,
+    refresh: () => {
+      void list();
+      void make(openKey, true);
+    },
+    invoke,
+  };
+}

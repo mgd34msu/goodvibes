@@ -32,6 +32,7 @@ import {
 } from '../lib/voice/wake-settings.ts';
 import { AutonomySlider } from './AutonomySlider.tsx';
 import { Connections } from './Connections.tsx';
+import { DecisionModel, useDecisionModel } from './DecisionModel.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { resolveProviderDisplayName } from './ModelPicker.tsx';
 import { ConfirmDialog, StepUpVerificationModal } from './Overlays.tsx';
@@ -41,7 +42,6 @@ import { HistorySize, ProgramSwitches } from './ProgramSwitches.tsx';
 import {
   SETTINGS_SEARCH_INDEX,
   SETTINGS_SECTION_META,
-  type DecisionFallbackEntry,
   type DriverUsageEntry,
   type ModuleEntry,
   type NeverRunEntry,
@@ -131,7 +131,7 @@ export function SettingsModal(props: {
   const [editingKeyEnv, setEditingKeyEnv] = useState<string | null>(null);
   const [editingKeyValue, setEditingKeyValue] = useState('');
 
-  // Permissions rule + never-run + Jev System One + ordered fallbacks forms
+  // Permissions rule + never-run forms
   const [ruleTool, setRuleTool] = useState('exec');
   const [ruleAction, setRuleAction] = useState<'allow' | 'deny'>('allow');
   const [ruleScope, setRuleScope] = useState<'always' | 'workspace' | 'session'>('workspace');
@@ -139,14 +139,6 @@ export function SettingsModal(props: {
   const [rulePathPrefix, setRulePathPrefix] = useState('');
   const [neverRunInput, setNeverRunInput] = useState('');
   const [neverRunLabel, setNeverRunLabel] = useState('');
-  // `undefined` until loaded (or, for the two fields, typed into): saving writes only what is known.
-  const [jevEndpoint, setJevEndpoint] = useState<string | undefined>(undefined);
-  const [jevModel, setJevModel] = useState<string | undefined>(undefined);
-  const [jevApiKey, setJevApiKey] = useState('');
-  const [jevFallbacks, setJevFallbacks] = useState<DecisionFallbackEntry[] | undefined>(undefined);
-  const [jevFallbacksFailed, setJevFallbacksFailed] = useState(false);
-  const [fbBaseUrl, setFbBaseUrl] = useState('');
-  const [fbModel, setFbModel] = useState('');
 
   // Voice & Remote Pairing state
   const [maxToolRoundsInput, setMaxToolRoundsInput] = useState('200');
@@ -231,6 +223,14 @@ export function SettingsModal(props: {
     onError: notifyRpcErr,
     onChanged: (driverId) => void refreshUsageOf(driverId),
   });
+  const decisionModel = useDecisionModel({
+    client,
+    isShown: open && section === 'permissions',
+    isConnected: state.connection === 'connected',
+    callWithStepUp,
+    onNotify,
+    onError: notifyRpcErr,
+  });
 
   useEffect(() => {
     if (prevClientRef.current !== client) {
@@ -251,13 +251,6 @@ export function SettingsModal(props: {
       setConfirmYoloMode(false);
       setEditingKeyEnv(null);
       setEditingKeyValue('');
-      setJevEndpoint(undefined);
-      setJevModel(undefined);
-      setJevApiKey('');
-      setJevFallbacks(undefined);
-      setJevFallbacksFailed(false);
-      setFbBaseUrl('');
-      setFbModel('');
       setMaxToolRoundsInput('200');
       setSavingMaxToolRounds(false);
       setVoiceProviders([]);
@@ -295,7 +288,6 @@ export function SettingsModal(props: {
       setConfirmSecurityAction(null);
       setEditingKeyEnv(null);
       setEditingKeyValue('');
-      setJevApiKey('');
     }
     return () => {
       stopActiveAudio();
@@ -306,9 +298,6 @@ export function SettingsModal(props: {
     if (section !== 'providers') {
       setEditingKeyEnv(null);
       setEditingKeyValue('');
-    }
-    if (section !== 'permissions') {
-      setJevApiKey('');
     }
   }, [section]);
 
@@ -390,25 +379,6 @@ export function SettingsModal(props: {
           }
         });
     }
-    void client.call<{ value: unknown }>('settings.get', { key: 'decision.baseUrl' }).then((r) => {
-      if (!cancelled) setJevEndpoint(typeof r.value === 'string' ? r.value : '');
-    }).catch(() => {});
-    void client.call<{ value: unknown }>('settings.get', { key: 'decision.model' }).then((r) => {
-      if (!cancelled) setJevModel(typeof r.value === 'string' ? r.value : '');
-    }).catch(() => {});
-    void client.call<{ value: unknown }>('settings.get', { key: 'decision.fallbacks' }).then((r) => {
-      if (cancelled) return;
-      setJevFallbacksFailed(false);
-      if (Array.isArray(r.value)) {
-        setJevFallbacks(
-          r.value.filter((x): x is DecisionFallbackEntry => Boolean(x && typeof x === 'object' && typeof (x as Record<string, unknown>)['baseUrl'] === 'string')),
-        );
-      } else {
-        setJevFallbacks([]);
-      }
-    }).catch(() => {
-      if (!cancelled) setJevFallbacksFailed(true);
-    });
     void client.call<{ providers: Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }> }>('voice.providers', {})
       .then((r) => {
         if (!cancelled) setVoiceProviders(r.providers ?? []);
@@ -1079,108 +1049,7 @@ export function SettingsModal(props: {
                     </select>
                   </div>
                 </div>
-                <div className="gv-card">
-                  <strong>Decisions System (Jev / Local System One Model)</strong>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Configure hosted Jev or any self-hosted System One-compatible endpoint for <code>jev-decides</code> mode.
-                    Local endpoints (e.g. <code>http://127.0.0.1:11434/v1</code>) work without an API key.
-                  </div>
-                  <input className="gv-input" placeholder="Primary Endpoint URL (e.g. http://127.0.0.1:11434/v1)" value={jevEndpoint ?? ''} onChange={(e) => setJevEndpoint(e.target.value)} />
-                  <input className="gv-input" placeholder="Decision model ID (e.g. jev-s1-7b)" value={jevModel ?? ''} onChange={(e) => setJevModel(e.target.value)} />
-                  <input className="gv-input" type="password" placeholder="Optional GOODVIBES_DECISION_API_KEY (not required for local endpoints)" value={jevApiKey} onChange={(e) => setJevApiKey(e.target.value)} />
-
-                  <div className="gv-section-label">Ordered Fallback Endpoints{jevFallbacks ? ` (${jevFallbacks.length})` : ''}</div>
-                  {!jevFallbacks && jevFallbacksFailed && (
-                    <div className="gv-muted" style={{ fontSize: 12 }}>Could not load the fallback endpoints</div>
-                  )}
-                  {jevFallbacks?.map((fb, idx) => (
-                    <div key={`${fb.baseUrl}-${idx}`} className="gv-row-between" style={{ fontSize: 12 }}>
-                      <span className="gv-mono">#{idx + 1} {fb.baseUrl}{fb.model ? ` (${fb.model})` : ''}</span>
-                      <div className="gv-row">
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          aria-label={`Move fallback endpoint ${fb.baseUrl} up`}
-                          disabled={idx === 0}
-                          onClick={() => setJevFallbacks((prev) => {
-                            if (!prev) return prev;
-                            const next = [...prev];
-                            const tmp = next[idx - 1]!;
-                            next[idx - 1] = next[idx]!;
-                            next[idx] = tmp;
-                            return next;
-                          })}
-                        >
-                          ↑
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          aria-label={`Move fallback endpoint ${fb.baseUrl} down`}
-                          disabled={idx === (jevFallbacks?.length ?? 0) - 1}
-                          onClick={() => setJevFallbacks((prev) => {
-                            if (!prev) return prev;
-                            const next = [...prev];
-                            const tmp = next[idx + 1]!;
-                            next[idx + 1] = next[idx]!;
-                            next[idx] = tmp;
-                            return next;
-                          })}
-                        >
-                          ↓
-                        </button>
-                        <button
-                          type="button"
-                          className="gv-icon-btn"
-                          aria-label={`Remove fallback endpoint ${fb.baseUrl}`}
-                          onClick={() => setJevFallbacks((prev) => prev?.filter((_, i) => i !== idx))}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                  <div className="gv-row">
-                    <input className="gv-input" style={{ flex: 1 }} placeholder="Fallback baseUrl (e.g. http://127.0.0.1:8080/v1)" value={fbBaseUrl} onChange={(e) => setFbBaseUrl(e.target.value)} />
-                    <input className="gv-input" style={{ width: 140 }} placeholder="Model (optional)" value={fbModel} onChange={(e) => setFbModel(e.target.value)} />
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      disabled={!jevFallbacks || !fbBaseUrl.trim()}
-                      onClick={() => {
-                        setJevFallbacks((prev) => prev && [...prev, { baseUrl: fbBaseUrl.trim(), ...(fbModel.trim() ? { model: fbModel.trim() } : {}) }]);
-                        setFbBaseUrl('');
-                        setFbModel('');
-                      }}
-                    >
-                      <Plus size={12} /> Add Fallback
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-accent"
-                    onClick={async () => {
-                      const reqClient = client;
-                      if (!reqClient) return;
-                      const reqHostGen = hostGenRef.current;
-                      try {
-                        if (jevApiKey.trim()) {
-                          await callWithStepUp('secrets.set', { key: 'GOODVIBES_DECISION_API_KEY', value: jevApiKey.trim() });
-                          if (!isCurrentHost(reqClient, reqHostGen)) return;
-                          setJevApiKey('');
-                        }
-                        if (jevEndpoint !== undefined) await callWithStepUp('settings.set', { key: 'decision.baseUrl', value: jevEndpoint.trim() });
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        if (jevModel !== undefined) await callWithStepUp('settings.set', { key: 'decision.model', value: jevModel.trim() });
-                        if (!isCurrentHost(reqClient, reqHostGen)) return;
-                        if (jevFallbacks !== undefined) await callWithStepUp('settings.set', { key: 'decision.fallbacks', value: jevFallbacks });
-                        if (isCurrentHost(reqClient, reqHostGen)) onNotify('Saved & reloaded Decisions System + fallbacks', 'success');
-                      } catch (err) { if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err); }
-                    }}
-                  >
-                    Save Decision Model Settings
-                  </button>
-                </div>
+                <DecisionModel {...decisionModel} />
 
                 <div className="gv-card">
                   <strong>Durable Allow / Deny Rules ({rules.length})</strong>

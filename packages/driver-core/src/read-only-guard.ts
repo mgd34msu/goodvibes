@@ -1,13 +1,7 @@
 import { homedir } from 'node:os';
 import { isAbsolute, resolve, sep } from 'node:path';
-import { normalizeCandidatePath } from '@goodvibes/policy';
+import { normalizeCandidatePath, walkInput } from '@goodvibes/policy';
 import { foldCase, isCaseInsensitivePlatform, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
-
-function isPlainObj(val: unknown): val is Readonly<Record<string, unknown>> {
-  if (val === null || typeof val !== 'object' || Array.isArray(val)) return false;
-  const proto: unknown = Object.getPrototypeOf(val);
-  return proto === Object.prototype || proto === null;
-}
 
 function joinRawBindPath(baseDir: string, rawPath: string): string {
   if (!rawPath) return baseDir;
@@ -168,7 +162,7 @@ export function partitionWorkspaceBinds(
 
 /**
  * Collect normalized working directories declared anywhere in `rawInput` (`cwd`, `working_dir`,
- * `workingDirectory`) up to nesting depth 4, always including `workspaceRoot`.
+ * `workingDirectory`), always including `workspaceRoot`.
  */
 export function collectCandidateCwds(
   rawInput: Readonly<Record<string, unknown>> | undefined,
@@ -176,14 +170,7 @@ export function collectCandidateCwds(
   homeDir: string = process.env['HOME']?.trim() || homedir(),
 ): Set<string> {
   const candidateCwds = new Set<string>([workspaceRoot]);
-  if (!rawInput) return candidateCwds;
-  const visitCwd = (node: unknown, depth: number): void => {
-    if (depth > 4 || node === null || node === undefined) return;
-    if (Array.isArray(node)) {
-      for (const item of node) visitCwd(item, depth + 1);
-      return;
-    }
-    if (!isPlainObj(node)) return;
+  walkInput(rawInput, undefined, (node, _known, into) => {
     for (const k of ['cwd', 'working_dir', 'workingDirectory'] as const) {
       const v = node[k];
       if (typeof v === 'string' && v.trim()) {
@@ -191,10 +178,8 @@ export function collectCandidateCwds(
         if (norm) candidateCwds.add(norm);
       }
     }
-    for (const val of Object.values(node)) {
-      if (isPlainObj(val) || Array.isArray(val)) visitCwd(val, depth + 1);
-    }
-  };
-  visitCwd(rawInput, 0);
+    for (const val of Object.values(node)) into(val, undefined);
+    return undefined;
+  });
   return candidateCwds;
 }

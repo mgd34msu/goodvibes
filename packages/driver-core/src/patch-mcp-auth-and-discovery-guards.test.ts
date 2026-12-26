@@ -60,7 +60,7 @@ describe('driver-core patch targets, MCP SSRF, approval escalation and OAuth cac
       expect(legitCtime.targetPaths).toEqual(['src/ok.ts']);
   });
 
-  test('object-wrapped patch payloads and excessive nesting depth fail closed in extractHarnessApprovalTargets', () => {
+  test('object-wrapped patch payloads are read or fail closed in extractHarnessApprovalTargets', () => {
     const base = mkdtempSync(join(tmpdir(), 'gv-d4-02-'));
     try {
       const gvHome = join(base, '.goodvibes', 'v4');
@@ -100,7 +100,7 @@ describe('driver-core patch targets, MCP SSRF, approval escalation and OAuth cac
         extractHarnessApprovalTargets({ toolName: 'edit', riskClass: 'write', rawInput: { patches: [''] } }).unverifiableReason,
       ).toBeDefined();
 
-      // 4. Deeply nested (>4) edits container sets unverifiableReason
+      // 4. A path is found however deep it is nested
       const deepInput = {
         edits: [{ edits: [{ edits: [{ edits: [{ edits: [{ path: join(gvHome, 'config.json') }] }] }] }] }],
       };
@@ -109,7 +109,16 @@ describe('driver-core patch targets, MCP SSRF, approval escalation and OAuth cac
         riskClass: 'write',
         rawInput: deepInput,
       });
-      expect(deepExtracted.unverifiableReason).toBeDefined();
+      expect(deepExtracted.targetPaths).toEqual([join(gvHome, 'config.json')]);
+
+      // 5. What an MCP server's tool calls a patch is its own business, but a path in it is found
+      const ofServer = extractHarnessApprovalTargets({
+        toolName: 'mcp:cluster:apply',
+        riskClass: 'exec',
+        rawInput: { patch: { spec: { replicas: 3 } }, diff: { diff: `*** Update File: ${join(gvHome, 'config.json')}\n@@\n+a` } },
+      });
+      expect(ofServer.unverifiableReason).toBeUndefined();
+      expect(ofServer.targetPaths).toEqual([join(gvHome, 'config.json')]);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

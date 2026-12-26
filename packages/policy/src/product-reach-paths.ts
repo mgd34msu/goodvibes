@@ -18,6 +18,7 @@ import {
 import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { collectProgramSameCommandWrites, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
+import { ownsItsInput, walkInput, type CallOfTool } from './tool-input.ts';
 
 export { matchesBoolLongOpt, matchesLongOpt, matchLongOpt };
 
@@ -88,22 +89,14 @@ export function isModelNeverCapability(
   rawInput?: Readonly<Record<string, unknown>>,
 ): boolean {
   if (matchesModelNeverName(toolName)) return true;
-  if (!rawInput) return false;
-  const inspect = (obj: Readonly<Record<string, unknown>>, depth: number): boolean => {
-    if (depth > 3) return false;
+  return walkInput(rawInput, undefined, (obj, _known, into) => {
     for (const key of MODEL_NEVER_INPUT_KEYS) {
       const val = obj[key];
       if (typeof val === 'string' && matchesModelNeverName(val)) return true;
     }
-    for (const nestedKey of ['metadata', 'subject'] as const) {
-      const nested = obj[nestedKey];
-      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-        if (inspect(nested as Readonly<Record<string, unknown>>, depth + 1)) return true;
-      }
-    }
-    return false;
-  };
-  return inspect(rawInput, 0);
+    for (const inner of [obj['metadata'], obj['subject']]) if (!Array.isArray(inner)) into(inner, undefined);
+    return undefined;
+  }) === true;
 }
 
 export interface ProductReachResult {
@@ -119,8 +112,9 @@ export interface ProductReachInput {
   readonly command?: string | undefined;
   readonly targetPaths?: readonly string[] | undefined;
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+  readonly ownsItsInput?: boolean | undefined;
   readonly goodvibesHomes?: readonly string[] | undefined;
-  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly env?:Readonly<Record<string, string | undefined>> | undefined;
   /** What the scripts of the command find in TMPDIR, TEMP and TMP. */
   readonly knownFolders?: KnownFolders | undefined;
   /** Whether the command runs inside a verified OS sandbox (`bwrap`/`seatbelt`). When not `true`, unsandboxed build/run/binary guards fail closed. */
@@ -662,10 +656,10 @@ export function hasDisallowedNestedContainer(obj: Readonly<Record<string, unknow
 /**
  * Validate whether `rawInput` (or its nested `metadata`/`subject` containers) carries any malformed
  * `commands[]` entry (non-string elements, invalid `cmd_base64`, orphan `args`, nested `commands`/command-bearing `metadata`/`subject`, or unsupported object shapes).
- * The arguments of an MCP server's tool are its own: one that is only called `commands` is no broken command.
  */
-export function hasMalformedRawInputCommands(rawInput: Readonly<Record<string, unknown>> | undefined, toolName: string): boolean {
-  if (!rawInput || toolName.startsWith('mcp:')) return false;
+export function hasMalformedRawInputCommands(call: CallOfTool): boolean {
+  const { rawInput } = call;
+  if (!rawInput || ownsItsInput(call)) return false;
   const checkEntryObj = (entry: Readonly<Record<string, unknown>>): boolean => {
     let hasBase = false;
     let hasAnyCmd = false;
@@ -2107,41 +2101,37 @@ export function extractRawInputPaths(
     }
   }
 
-  const walk = (obj: unknown, depth: number, inFileSystemGrant: boolean, inDirectoryGrant: boolean): void => {
-    if (depth > 6 || !obj || typeof obj !== 'object') return;
-    if (Array.isArray(obj)) {
-      for (const el of obj) walk(el, depth + 1, inFileSystemGrant, inDirectoryGrant);
-      return;
-    }
-    const rec = obj as Record<string, unknown>;
-    for (const [k, v] of Object.entries(rec)) {
+  walkInput(rawInput, { isTop: true, inFileSystemGrant: false, inDirectoryGrant: false }, (obj, known, into) => {
+    const { isTop, inFileSystemGrant, inDirectoryGrant } = known;
+    for (const [k, v] of Object.entries(obj)) {
       if (skipPatternAsPath && (k === 'pattern' || k === 'patterns')) continue;
       const kLower = k.toLowerCase();
       const childInFsGrant = inFileSystemGrant || kLower === 'filesystem';
       const isFsReadWrite = inFileSystemGrant && (k === 'read' || k === 'write');
       const isDirGrantKey = DIRECTORY_GRANT_STRING_KEYS.has(k) || DIRECTORY_GRANT_ARRAY_KEYS.has(k) || isFsReadWrite;
       const childInDirGrant = inDirectoryGrant || isDirGrantKey;
+      const child = { isTop: false, inFileSystemGrant: childInFsGrant, inDirectoryGrant: childInDirGrant };
 
       if (typeof v === 'string' && (PRODUCT_PATH_KEYS.includes(k) || isDirGrantKey)) {
         paths.push(v);
         if (childInDirGrant) directoryGrantPaths.push(v);
-        if (depth === 0 && SEARCH_ROOT_SCALAR_KEYS.has(k) && v.trim().length > 0) hasExplicitSearchRoot = true;
+        if (isTop && SEARCH_ROOT_SCALAR_KEYS.has(k) && v.trim().length > 0) hasExplicitSearchRoot = true;
       } else if (Array.isArray(v) && ARRAY_PATH_KEYS.has(k)) {
         for (const item of v) {
           if (typeof item === 'string') {
             paths.push(item);
             if (childInDirGrant) directoryGrantPaths.push(item);
-            if (depth === 0 && SEARCH_ROOT_ARRAY_KEYS.has(k) && item.trim().length > 0) hasExplicitSearchRoot = true;
-          } else if (item && typeof item === 'object') {
-            walk(item, depth + 1, childInFsGrant, childInDirGrant);
+            if (isTop && SEARCH_ROOT_ARRAY_KEYS.has(k) && item.trim().length > 0) hasExplicitSearchRoot = true;
+          } else {
+            into(item, child);
           }
         }
-      } else if (v && typeof v === 'object') {
-        walk(v, depth + 1, childInFsGrant, childInDirGrant);
+      } else {
+        into(v, child);
       }
     }
-  };
-  walk(rawInput, 0, false, false);
+    return undefined;
+  });
   return {
     paths,
     directoryGrantPaths: [...new Set(directoryGrantPaths)],

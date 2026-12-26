@@ -70,20 +70,28 @@ describe('Driver-core patch and nested command guards', () => {
       expect(targets.targetPaths.some((p) => p.includes(gvHome))).toBe(true);
     }
 
-    // Nesting beyond depth 4 fails closed with unverifiableReason
-    const deepTargets = extractHarnessApprovalTargets({
-      toolName: 'apply_patch',
-      riskClass: 'write',
-      rawInput: { a: { b: { c: { d: { e: { patch: unifiedBody } } } } } },
-    });
-    expect(deepTargets.unverifiableReason).toBeDefined();
+    // However deep it is nested, it is found
+    const deepInput = { a: { b: { c: { d: { e: { f: { g: { patch: unifiedBody } } } } } } } };
+    expect(hasHarnessWritePayload(deepInput)).toBe(true);
+    const deepTargets = extractHarnessApprovalTargets({ toolName: 'apply_patch', riskClass: 'write', rawInput: deepInput });
+    expect(deepTargets.unverifiableReason).toBeUndefined();
+    expect(deepTargets.targetPaths.some((p) => p.includes(gvHome))).toBe(true);
   });
 
   test('detects and fails closed on nested command payloads across arbitrary objects and arrays', async () => {
     expect(hasRawInputCommandPayload({ input: { command: 'rm -rf /' } })).toBe(true);
     expect(hasRawInputCommandPayload({ items: [{ cmd: 'id' }] })).toBe(true);
-    expect(hasRawInputCommandPayload({ a: { b: { c: { d: { e: { safe: true } } } } } })).toBe(true);
+    expect(hasRawInputCommandPayload({ a: { b: { c: { d: { e: { f: [{ command: 'id' }] } } } } } })).toBe(true);
+    expect(hasRawInputCommandPayload({ a: { b: { c: { d: { e: { safe: true } } } } } })).toBe(false);
     expect(hasRawInputCommandPayload({ path: 'src/index.ts', options: { encoding: 'utf8' } })).toBe(false);
+
+    expect(
+      detectUnverifiableCommand({
+        toolName: 'read_file',
+        riskClass: 'read',
+        rawInput: { a: { b: { c: { d: { e: { f: [{ command: 'rm -rf /' }] } } } } } },
+      }),
+    ).toContain('a.b.c.d.e.f.command');
 
     expect(
       detectUnverifiableCommand({

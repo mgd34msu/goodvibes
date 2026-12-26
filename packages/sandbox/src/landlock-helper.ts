@@ -180,11 +180,16 @@ sub become {
     # Run, write, read, and shorten a file. Make anything in a folder, and so on.
     ro => [0b1101, 0b101], rw => [$rights, 1 << 14 | 0b111], read => [0b100, 0b100], list => [0b1000, 0],
   );
+  # What the command can run something from, and the folders that hold a file it can run.
+  my (%has, %holds);
   for (@rules) {
     my ($kind, $path) = @$_;
     lstat $path or next;
     next if -l _;
-    allow($set, $path, $of{$kind}[-d _ ? 0 : 1]);
+    my $is_folder = -d _;
+    allow($set, $path, $of{$kind}[$is_folder ? 0 : 1]) && $kind =~ /\Ar[ow]\z/ or next;
+    $has{$path} = 1;
+    $holds{$1} = 1 if !$is_folder && $path =~ m{\A(.*)/};
   }
   # Another command of the session may just be taking something.
   my @taken;
@@ -192,14 +197,16 @@ sub become {
     for (map { @$_ } @$pool{'f', 'd', 'p', 'r'}) { allow($set, "$pool->{path}/$_", $of{rw}[/\A(?:r\d+-)?d/ ? 0 : 1]) or push @taken, s/\Ar\d+-//r }
   }
   # What other commands have made since the list was. Everything that is closed is there by its name.
-  my %has = map { ($_->[1] => 1) } @rules;
   for my $f ($say >= 0 ? @held : ()) {
     next if $f->{own};
     opendir my $all, $f->{path} or next;
     for (readdir $all) {
       my $path = "$f->{path}/$_";
       next if $f->{never}{$_} || $has{$path} || $_ eq '.' || $_ eq '..' || -l $path;
-      allow($set, $path, $of{rw}[-d _ ? 0 : 1]);
+      my $is_folder = -d _;
+      allow($set, $path, $of{rw}[$is_folder ? 0 : 1]) or next;
+      $has{$path} = 1;
+      $holds{$f->{path}} = 1 if !$is_folder;
     }
   }
   if ($shared) {
@@ -211,10 +218,11 @@ sub become {
       next if $open < 0;
       my ($id, $mode) = id_of($open);
       my $kind = $mode & 0170000;
-      give($set, $open, $of{rw}[$kind == 0040000 ? 0 : 1]) if $id eq $was && $kind != 0120000;
+      $has{$path} = give($set, $open, $of{rw}[$kind == 0040000 ? 0 : 1]) if $id eq $was && $kind != 0120000;
       syscall($n{close}, $open);
     }
   }
+  $ENV{PATH} = join ':', grep { is_of_use($_, \%has, \%holds) } split /:/, $ENV{PATH}, -1 if defined $ENV{PATH};
   syscall($n{prctl}, 38, 1, 0, 0, 0) == 0 or failed('prctl');
   my $listener = -1;
   if ($say >= 0) {
@@ -250,6 +258,19 @@ sub give {
   my ($set, $open, $which) = @_;
   my $rule = pack 'Q l', $which & $rights, $open;
   return syscall($n{landlock_add_rule}, $set, 1, $rule, 0) == 0;
+}
+# Whether a folder on PATH is of use to the command. A shell gives up at a program that it finds in a closed one, and doesn't
+# go on to the next folder.
+sub is_of_use {
+  my ($folder, $has, $holds) = @_;
+  return 1 if ord $folder != 47;
+  my $open = syscall($n{openat}, -100, $folder, 0x280000, 0);
+  return 1 if $open < 0;
+  my $path = readlink("/proc/self/fd/$open") // '';
+  syscall($n{close}, $open);
+  return 1 if $holds->{$path};
+  while ($path ne '') { return 1 if $has->{$path}; $path =~ s{/[^/]*\z}{} }
+  return 0;
 }
 
 # Makes what is missing in a store. Each thing in it has a name that is never used again.

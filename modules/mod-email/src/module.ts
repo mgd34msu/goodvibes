@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { defineModule, fileSizeText, mailTextWithFiles, textPiece, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, fileSizeText, mailTextWithFiles, PDF_QUESTION, textPiece, type GoodVibesModule } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
 import type {
   EmailAccountCredentials,
@@ -45,7 +45,7 @@ export function createEmailModule(
       capabilities: [
         'email.ingest', 'email.sync', 'email.list', 'email.read', 'email.send',
         'email.thread.get', 'email.drafts.save', 'email.drafts.sync', 'email.drafts.delete',
-        'email.attachments.list', 'email.attachments.get',
+        'email.attachments.list', 'email.attachments.get', 'email.attachments.pdf',
         'email.accounts.register', 'email.accounts.list', 'email.accounts.remove', 'email.accounts.sync',
         'email.expectations.add', 'email.expectations.list', 'email.diagnoseRefusal', 'email.styleProfile',
       ],
@@ -375,6 +375,16 @@ export function createEmailModule(
         handler: async (p) => {
           const sessionId = assertOwnerSession('email.attachments.get', p.sessionId);
           return getService().getAttachment(p.attachmentId, sessionId, p.offset);
+        },
+      });
+      ctx.registerRpc({
+        method: 'email.attachments.pdf',
+        riskClass: 'admin',
+        description: 'Say how large the pages of a PDF attached to an email are, or draw one of them, or fetch the words on some with their places',
+        inputSchema: z.object({ attachmentId: z.string().min(1), ...PDF_QUESTION }),
+        handler: async (p) => {
+          assertOwnerSession('email.attachments.pdf');
+          return getService().aboutPdf(p.attachmentId, p);
         },
       });
       ctx.registerRpc({

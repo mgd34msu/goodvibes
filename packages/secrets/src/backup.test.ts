@@ -6,7 +6,9 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -362,6 +364,42 @@ describe('Encrypted Home Backup & Import', () => {
     } finally {
       ddb.close();
     }
+  });
+
+  test('the home folders of plugins go along as they are, without caches, and one that is too large is named', async () => {
+    const root = makePrivateTempDir('gv-bk-plugins-');
+    const from = join(root, 'from');
+    const to = join(root, 'to');
+    const outFile = join(root, 'home.gvbackup');
+    const passphrase = 'plugins-test-phrase';
+    const put = (home: string, path: string, text: string, mode = 0o600): void => {
+      mkdirSync(join(home, path, '..'), { recursive: true });
+      writeFileSync(join(home, path), text, { mode });
+    };
+    const home = 'plugin-homes/plugin-notes%40mine';
+    put(from, `${home}/.local/bin/tool`, '#!/bin/sh\n', 0o755);
+    put(from, `${home}/Notes/Prüfung.txt`, 'mine');
+    put(from, `${home}/.cache/again`, 'again');
+    put(from, `${home}/build/CACHEDIR.TAG`, '');
+    put(from, `${home}/build/out`, 'again');
+    mkdirSync(join(from, home, 'empty'));
+    symlinkSync(join(from, home, '.local/bin/tool'), join(from, home, 'run'));
+    symlinkSync('/nowhere/else', join(from, home, 'away'));
+    for (let i = 0; i <= 5_000; i += 1) put(from, `plugin-homes/hook-pack-large/${i}`, '');
+    put(to, `${home}/Notes/old.txt`, 'old');
+    symlinkSync('/nowhere', join(to, home, 'run'));
+
+    const exported = await exportEncryptedHomeBackup({ dataDir: from, outFile, passphrase, secretsStoreOptions: { keyStorage: 'file' }, kdfN: TEST_KDF_N });
+    const missing = [{ kind: 'hook-pack', id: 'large', reason: 'it is too large' }];
+    expect(exported.missingPluginHomes).toMatchObject(missing);
+    const imported = await importEncryptedHomeBackup({ inFile: outFile, targetDir: to, passphrase, mode: 'migrate', force: true, keyStorage: 'file' });
+    expect(imported.missingPluginHomes).toMatchObject(missing);
+    expect(readdirSync(join(to, home), { recursive: true }).map(String).sort()).toEqual([
+      '.local', '.local/bin', '.local/bin/tool', 'Notes', 'Notes/Prüfung.txt', 'away', 'empty', 'run',
+    ]);
+    expect(readFileSync(join(to, home, 'Notes/Prüfung.txt'), 'utf8')).toBe('mine');
+    expect(statSync(join(to, home, '.local/bin/tool')).mode & 0o777).toBe(0o700);
+    expect([readlinkSync(join(to, home, 'run')), readlinkSync(join(to, home, 'away'))]).toEqual(['.local/bin/tool', '/nowhere/else']);
   });
 
   test('mode="clone" rotates mod_cluster_identity.node_id, clears all 11 host-bound tables, and binds secrets to target OS keychain', async () => {

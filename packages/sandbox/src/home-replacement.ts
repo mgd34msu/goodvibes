@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import {
-  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
-  renameSync, rmSync, statSync,
+  chmodSync, closeSync, copyFileSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync,
+  readFileSync, renameSync, rmSync, statSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { syncDirectoryBestEffort, writeFileAtomic } from './fs-safety.ts';
+import { putAside } from './session-folder.ts';
 
 /*
  * Replaces files of a GoodVibes home folder in one step: after a crash or a power cut the folder holds either all of the
@@ -51,10 +52,11 @@ function refuseWhatIsInTheWay(target: string, isFolderWanted: boolean): void {
   throw new Error(`"${target}" is ${kind} and in the way. Move it somewhere else first. Nothing has been changed.`);
 }
 
-function checkTree(from: string, to: string): void {
+function checkTree(from: string, to: string, whole: ReadonlySet<string>): void {
   for (const entry of readdirSync(from, { withFileTypes: true })) {
+    const source = join(from, entry.name);
     refuseWhatIsInTheWay(join(to, entry.name), entry.isDirectory());
-    if (entry.isDirectory()) checkTree(join(from, entry.name), join(to, entry.name));
+    if (entry.isDirectory() && !whole.has(source)) checkTree(source, join(to, entry.name), whole);
   }
 }
 
@@ -66,17 +68,21 @@ function syncFile(path: string): void {
 function syncTree(dir: string): void {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) syncTree(join(dir, entry.name));
-    else syncFile(join(dir, entry.name));
+    else if (entry.isFile()) syncFile(join(dir, entry.name));
   }
   syncDirectoryBestEffort(dir);
 }
 
-/** Puts the prepared files in their places, and takes away the files named in `remove`. */
-export function commitHomeReplacement(homeDir: string, remove: readonly string[]): void {
+/**
+ * Puts the prepared files in their places, and takes away the files named in `remove`. A folder in `whole`, named with the
+ * one above it, takes the place of the old one with everything in it. Other folders keep what the new files don't have.
+ */
+export function commitHomeReplacement(homeDir: string, remove: readonly string[], whole: readonly string[] = []): void {
   const preparing = join(homeDir, PREPARING);
-  checkTree(join(preparing, FILES), homeDir);
+  const files = join(preparing, FILES);
+  checkTree(files, homeDir, new Set(whole.map((name) => join(files, name))));
   for (const name of remove) refuseWhatIsInTheWay(join(homeDir, name), false);
-  writeFileAtomic(join(preparing, PLAN), JSON.stringify({ version: 1, remove }));
+  writeFileAtomic(join(preparing, PLAN), JSON.stringify({ version: 1, remove, whole }));
   syncTree(preparing);
   renameSync(preparing, join(homeDir, READY));
   syncDirectoryBestEffort(homeDir);
@@ -107,13 +113,45 @@ function moveTree(from: string, to: string): void {
   syncDirectoryBestEffort(to);
 }
 
-function readPlannedRemovals(ready: string): readonly string[] {
-  const plan: unknown = JSON.parse(readFileSync(join(ready, PLAN), 'utf8'));
-  const names: unknown = plan && typeof plan === 'object' ? Reflect.get(plan, 'remove') : undefined;
-  if (!Array.isArray(names) || !names.every((name): name is string => typeof name === 'string' && /^\w[\w.-]*$/.test(name))) {
-    throw new Error(`Malformed ${PLAN} in "${ready}"`);
+/** Puts a new folder in the place of the old one as a whole. Cut off anywhere, the next call goes on with it. */
+function replaceFolder(source: string, target: string, homeDir: string): void {
+  if (!existsSync(source)) return;
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  try {
+    if (existsSync(target)) putAside(target, homeDir);
+    renameSync(source, target);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
+    const copy = join(dirname(target), '.new');
+    const old = join(dirname(target), `.old-${randomUUID()}`);
+    rmSync(copy, { recursive: true, force: true });
+    cpSync(source, copy, { recursive: true, verbatimSymlinks: true });
+    syncTree(copy);
+    if (existsSync(target)) renameSync(target, old);
+    renameSync(copy, target);
+    rmSync(source, { recursive: true, force: true });
+    try {
+      rmSync(old, { recursive: true, force: true });
+    } catch {
+      // A program has taken away the right to delete something in it. It is in nobody's way.
+    }
   }
-  return names;
+  syncDirectoryBestEffort(dirname(target));
+}
+
+interface Plan {
+  readonly remove: readonly string[];
+  readonly whole: readonly string[];
+}
+
+const areNames = (names: unknown, form: RegExp): names is readonly string[] =>
+  Array.isArray(names) && names.every((name) => typeof name === 'string' && form.test(name));
+
+function readPlan(ready: string): Plan {
+  const plan: unknown = JSON.parse(readFileSync(join(ready, PLAN), 'utf8'));
+  const { remove, whole = [] } = plan && typeof plan === 'object' ? plan as Partial<Record<keyof Plan, unknown>> : {};
+  if (!areNames(remove, /^\w[\w.-]*$/) || !areNames(whole, /^\w[\w-]*\/[\w%!~*'()-]+$/)) throw new Error(`Malformed ${PLAN} in "${ready}"`);
+  return { remove, whole };
 }
 
 /**
@@ -125,7 +163,8 @@ export function finishHomeReplacement(homeDir: string): void {
   const ready = join(homeDir, READY);
   if (!existsSync(ready)) return;
   const files = join(ready, FILES);
-  for (const name of readPlannedRemovals(ready)) rmSync(join(homeDir, name), { force: true });
+  const { remove, whole } = readPlan(ready);
+  for (const name of remove) rmSync(join(homeDir, name), { force: true });
   // The log of an old database must be gone before the new one is there. A database that is no longer among the new
   // files is in its place already, and what lies beside it is its own.
   for (const name of readdirSync(files)) {
@@ -133,6 +172,7 @@ export function finishHomeReplacement(homeDir: string): void {
     for (const companion of SQLITE_COMPANIONS) rmSync(join(homeDir, `${name}${companion}`), { force: true });
   }
   syncDirectoryBestEffort(homeDir);
+  for (const name of whole) replaceFolder(join(files, name), join(homeDir, name), homeDir);
   moveTree(files, homeDir);
   // Renamed back first, so that a cut in the middle of the deletion leaves nothing that looks ready.
   renameSync(ready, join(homeDir, PREPARING));

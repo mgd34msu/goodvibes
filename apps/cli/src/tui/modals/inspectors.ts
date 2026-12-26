@@ -1,3 +1,4 @@
+import type { MessagingChannel } from '@goodvibes/client-runtime';
 import type { SurfaceLayer } from '../cell-grid.ts';
 import type { KeybindingsManager } from '../keybindings.ts';
 import { buildTuiShortcutSections, type GeneratedShortcutSection } from '../modal-key-contexts.ts';
@@ -396,8 +397,8 @@ export interface ResourceInspectorItem {
   readonly desc?: string | undefined;
   readonly right?: string | undefined;
   readonly status?: 'ok' | 'off' | 'warn' | undefined;
-  /** A channel's one-time code while it waits to be sent. */
-  readonly accountCode?: string | undefined;
+  /** The messaging channel it stands for. */
+  readonly channel?: MessagingChannel | undefined;
   /** Not an entry, but the way to search for the typed text. */
   readonly isSearch?: boolean | undefined;
   readonly detailLines: readonly string[];

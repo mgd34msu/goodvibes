@@ -251,6 +251,15 @@ export const MODAL_KEY_CONTEXTS: readonly KeyContext[] = [
     ],
   },
   {
+    id: 'modal.channel',
+    title: 'Messaging Channel',
+    actions: [
+      { id: 'channel.choose', label: 'Do what is selected / save what is typed', defaultBindings: ['enter'] },
+      { id: 'channel.clear', label: 'Empty the line that is typed in', defaultBindings: ['ctrl+u'] },
+      { id: 'channel.back', label: 'Back to the channels', defaultBindings: ['escape'] },
+    ],
+  },
+  {
     id: 'modal.contract-change',
     title: 'Work Contract',
     actions: [

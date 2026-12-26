@@ -31,7 +31,7 @@ import type { SharedTmp } from './session-folder.ts';
 const MAX_CONFIG_BYTES = 128 * 1024;
 
 const LANDLOCK_BUN_LAUNCHER = [
-  'import { constants, fstatSync } from "node:fs";',
+  'import { constants, fstatSync, realpathSync, statSync } from "node:fs";',
   'import { dlopen, FFIType, ptr } from "bun:ffi";',
   'const rawCfg = process.argv[1];',
   'const cmd = process.argv.slice(2);',
@@ -128,6 +128,19 @@ const LANDLOCK_BUN_LAUNCHER = [
   '    }',
   '  }',
   '}',
+  '// A shell gives up at a program that it finds in a closed folder on PATH, and does not go on to the next one.',
+  'const has = new Set([...(cfg.ro || []), ...(cfg.rw || [])]);',
+  'const isFile = (path) => { try { return statSync(path).isFile(); } catch { return false; } };',
+  'const holds = new Set([...has].filter(isFile).map((path) => path.slice(0, path.lastIndexOf("/"))));',
+  'const isOfUse = (folder) => {',
+  '  let path = "";',
+  '  try { path = folder.startsWith("/") ? realpathSync(folder) : ""; } catch {}',
+  '  if (!path || holds.has(path)) return true;',
+  '  while (path && !has.has(path)) path = path.slice(0, path.lastIndexOf("/"));',
+  '  return path !== "";',
+  '};',
+  'const ofUse = (process.env.PATH || "").split(":").filter(isOfUse).join(":");',
+  'if (process.env.PATH && ofUse !== process.env.PATH) { process.env.PATH = ofUse; libc.setenv(Buffer.from("PATH\\0"), Buffer.from(ofUse + "\\0"), 1); }',
   'if (cfg.first) libc.setenv(Buffer.from("PATH\\0"), Buffer.from(cfg.first + ":" + (process.env.PATH || "") + "\\0"), 1);',
   'for (const [k, v] of Object.entries(cfg.env || {})) libc.setenv(Buffer.from(k + "\\0"), Buffer.from(v + "\\0"), 1);',
   'libc.unsetenv(Buffer.from("BUN_BE_BUN\\0"));',

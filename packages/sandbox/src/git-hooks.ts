@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  accessSync, closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync,
+  accessSync, closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -8,19 +8,13 @@ import { detectBubblewrapPath, runBackendSyncProbe } from './backends.ts';
 import { readTextFileNoFollowSync } from './fs-safety.ts';
 import { pythonEnvironment, quote } from './git-filters.ts';
 import { explainHookName } from './git-identity.ts';
-import { isPathAtOrInside, listStandInRoots } from './paths.ts';
-import { isProcessRunning, processName } from './process-start.ts';
-import { foldersOfPerson, removeOldSessionFolders, removeWithContents, sessionFolder } from './session-folder.ts';
+import { isPathAtOrInside } from './paths.ts';
+import { PrivateFolder } from './private-folder.ts';
+import { foldersOfPerson } from './session-folder.ts';
 import { runContained, unrefTimer } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
 const homeFolder = (): string => process.env['HOME']?.trim() || homedir();
-
-/** All hooks of a commit see the same `/tmp`. In the private folder of the commit it has this name. */
-const FOR_ONE_COMMIT = 'commit';
-/** In the private folder of a commit: which process Git is, and where the scripts are when they lie in the repository. */
-const GIT_NOTE = 'git';
-const FOLDER_NOTE = 'scripts';
 
 /** The hooks Git runs around a commit, in its order. Every other hook of a repository stays off. */
 export const COMMIT_HOOKS = ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit'] as const;
@@ -196,36 +190,22 @@ export class CommitHookRun {
   readonly sessionFolder: string;
   private readonly programs: readonly CommitHookProgram[];
   private readonly folder: string;
-  /** Closed to everything that runs in a sandbox. */
-  private readonly ownFolder: string;
   private readonly releases: NonNullable<WrappedCommand['release']>[] = [];
   private readonly keepFor: NonNullable<WrappedCommand['keepFor']>[] = [];
   private pid: number | undefined;
   private isOver = false;
 
   static async prepare(input: CommitHookInput): Promise<CommitHookRun> {
-    const root = privateFolders();
-    // Under Landlock the hooks see the real `/tmp`: what the ones of an earlier commit have there goes first.
-    if (!detectBubblewrapPath()) await Promise.all(removals.values());
-    return new CommitHookRun(input, root);
+    return new CommitHookRun(input, await PrivateFolder.make('commit-hooks'));
   }
 
-  private constructor(input: CommitHookInput, root: string) {
+  private constructor(input: CommitHookInput, private readonly ownFolder: PrivateFolder) {
     const { hooks, worktree, gitDir, gitFolder, contained } = input;
     this.programs = hooks.programs;
-    this.ownFolder = mkdtempSync(join(root, `${serviceName()}-`));
-    inUse.add(this.ownFolder);
-    this.folder = this.ownFolder;
+    this.folder = ownFolder.path;
     try {
-      if (contained) {
-        this.folder = join(gitDir, `gv-hooks-${randomUUID()}`);
-        // Noted first, so that it doesn't stay when the service is killed.
-        this.write(FOLDER_NOTE, this.folder, this.ownFolder);
-        mkdirSync(this.folder, { mode: 0o700 });
-      }
-      const forNow = sessionFolder(FOR_ONE_COMMIT, this.ownFolder);
-      if (!forNow) throw new Error('no folder could be made for their temporary files');
-      this.sessionFolder = forNow;
+      if (contained) this.folder = ownFolder.makeElsewhere(join(gitDir, `gv-hooks-${randomUUID()}`));
+      this.sessionFolder = ownFolder.makeSessionFolder();
       const inSight = [worktree, gitFolder, ...foldersOfPerson(realpathSync(homeFolder()))];
       const isShown = (path: string): boolean => inSight.some((folder) => isPathAtOrInside(path, folder));
       const shown = new Set<string>();
@@ -317,14 +297,14 @@ rm -f ${at('running')}
   /** To be told once Git runs. */
   begun(pid: number): void {
     this.pid = pid;
-    this.write(GIT_NOTE, processName(pid) ?? '', this.ownFolder);
+    this.ownFolder.begun(pid);
     for (const keepFor of this.keepFor) keepFor(pid);
   }
 
   /** Never through a link: what runs in the sandbox may be able to put one there. */
-  private write(entry: string, text: string, folder = this.folder): void {
+  private write(entry: string, text: string): void {
     try {
-      writeFileSync(join(folder, entry), text, { flag: 'wx' });
+      writeFileSync(join(this.folder, entry), text, { flag: 'wx' });
     } catch {
       // It is there already.
     }
@@ -410,7 +390,7 @@ rm -f ${at('running')}
   finish(): void {
     this.isOver = true;
     for (const note of this.releases.splice(0).flatMap((release) => release())) console.warn(`[goodvibes:sandbox] ${note}`);
-    removePrivateFolder(this.ownFolder);
+    this.ownFolder.remove();
   }
 }
 
@@ -449,52 +429,4 @@ function signal(processes: readonly SeenProcess[], name: NodeJS.Signals): void {
       // It has just ended.
     }
   }
-}
-
-let ownName: string | undefined;
-const serviceName = (): string => (ownName ??= processName(process.pid) ?? `${process.pid}-0`);
-
-/** The private folders of the commits that run now, and the ones that are being deleted. */
-const inUse = new Set<string>();
-const removals = new Map<string, Promise<void>>();
-
-/**
- * Where every commit gets a private folder. It is covered in every sandbox: the scripts in there run outside, so nothing
- * may write to them. Folders that were left behind are deleted from here on.
- */
-function privateFolders(): string {
-  const place = listStandInRoots(homeFolder())[0];
-  if (!place) throw new Error('the folder of GoodVibes was not found');
-  const root = join(dirname(place), 'commit-hooks');
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  for (const entry of readdirSync(root)) if (isAbandoned(root, entry)) removePrivateFolder(join(root, entry));
-  return root;
-}
-
-const noteIn = (folder: string, name: string): string => {
-  try {
-    return readFileSync(join(folder, name), 'utf8');
-  } catch {
-    return '';
-  }
-};
-
-/** Left behind by a service that was killed, once its commit has ended too, or by one that couldn't delete all of it. */
-function isAbandoned(root: string, entry: string): boolean {
-  const folder = join(root, entry);
-  if (inUse.has(folder) || removals.has(folder)) return false;
-  if (isProcessRunning(entry) && !entry.startsWith(`${serviceName()}-`)) return false;
-  return !isProcessRunning(noteIn(folder, GIT_NOTE));
-}
-
-/** The commit that has ended doesn't wait for that. What can't be deleted now is tried again before a later one. */
-function removePrivateFolder(folder: string): void {
-  const remove = async (): Promise<void> => {
-    const inGit = noteIn(folder, FOLDER_NOTE);
-    if (inGit) await removeWithContents(inGit);
-    // What the hooks have in the real `/tmp` is only known from the list in here.
-    if (await removeOldSessionFolders(() => new Set(), folder)) await removeWithContents(folder);
-  };
-  inUse.delete(folder);
-  removals.set(folder, remove().catch(() => {}).finally(() => removals.delete(folder)));
 }

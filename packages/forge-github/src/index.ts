@@ -13,6 +13,7 @@ import {
   buildSanitizedEnv,
   type FailedJobMeans,
   type GitFilterInput,
+  type GitFilterPlan,
   hasOsContainmentBackend,
   isRestrictedHost,
   isV4GoodVibesWorktreePath,
@@ -828,6 +829,26 @@ export class GitHubForgeService {
       contained: requireContainment || (effectiveUseBubblewrap && hasOsContainmentBackend()),
       ...repository,
     });
+    try {
+      return await this.runPreparedGit(safeCwd, filters, args, gitEnv, { requireContainment, effectiveUseBubblewrap, timeoutMs, maxOutputBytes });
+    } finally {
+      filters.finish();
+    }
+  }
+
+  private async runPreparedGit(
+    safeCwd: string,
+    filters: GitFilterPlan,
+    args: readonly string[],
+    gitEnv: Readonly<Record<string, string>>,
+    options: {
+      readonly requireContainment: boolean;
+      readonly effectiveUseBubblewrap: boolean;
+      readonly timeoutMs: number;
+      readonly maxOutputBytes: number | undefined;
+    },
+  ): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly truncated: boolean }> {
+    const { requireContainment, effectiveUseBubblewrap, timeoutMs, maxOutputBytes } = options;
     const hardenedArgs = [...filters.flags, ...args];
     const hardenedEnv = { ...gitEnv, ...filters.env };
     const maxBytes = maxOutputBytes ?? 256 * 1024;
@@ -861,10 +882,12 @@ export class GitHubForgeService {
         sandboxPolicy: 'contain',
         boundary: requireContainment ? 'required' : 'host-allowed',
         noOtherPrograms: !filters.active,
+        sessionFolder: filters.sessionFolder,
         ...(extraRwBinds.length > 0 ? { extraRwBinds } : {}),
         ...(filters.programs.length > 0 ? { extraRoBinds: filters.programs } : {}),
         ...(filters.closeNetwork ? { isolateNetwork: true } : {}),
       });
+      filters.begun(handle.pid);
 
       const readerKillController = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -908,7 +931,8 @@ export class GitHubForgeService {
       ...(maxOutputBytes !== undefined ? { maxOutputBytes } : {}),
       boundary: 'host-allowed',
       useBubblewrap: false,
-    }).finally(filters.finish);
+      onStart: filters.begun,
+    });
     return res.exitCode === 0 ? res : { ...res, stderr: filters.explain(res.stderr) };
   }
 

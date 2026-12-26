@@ -1,4 +1,5 @@
 import type { TerminalEvent } from './compositor.ts';
+import { handleChannelKey, leaveChannel } from './channel-screen.ts';
 import { handleContractChangeKey, leaveContractChange } from './contract-change.ts';
 import { backInImport, handleImportKey } from './import-screen.ts';
 import type { KeybindingsManager } from './keybindings.ts';
@@ -154,6 +155,10 @@ export function handleWorkspaceModalKey(
       leaveConnection(tui, actions, wm);
       return;
     }
+    if (wm.kind === 'channel' && !(ev.ctrl && ev.name === 'c')) {
+      leaveChannel(tui, actions, wm);
+      return;
+    }
     if (wm.kind === 'contract-change' && !(ev.ctrl && ev.name === 'c')) {
       leaveContractChange(tui, actions, wm);
       return;
@@ -280,6 +285,9 @@ export function handleWorkspaceModalKey(
       return;
     case 'program-server':
       handleProgramServerKey(tui, actions, wm, ev, nav);
+      return;
+    case 'channel':
+      handleChannelKey(tui, actions, wm, ev, nav);
       return;
     case 'contract-change':
       handleContractChangeKey(tui, actions, wm, ev, nav);

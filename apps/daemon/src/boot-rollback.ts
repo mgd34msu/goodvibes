@@ -103,6 +103,8 @@ export interface LifecycleMarker {
   readonly rejectedVersion?: string | undefined;
   /** The opt-in modules that ran in the version before, until this one has shown that it runs. */
   readonly modulesBefore?: readonly string[] | undefined;
+  /** The next start goes back from this version. */
+  readonly undoNext?: UndoReason | undefined;
   readonly receipts: readonly BootReceipt[];
 }
 
@@ -240,14 +242,20 @@ export type BootAttemptResult =
 /** The version before is back. */
 export type Undone = Extract<BootAttemptResult, { rolledBack: true }>;
 
+/** The programs of the version before, when all of them can come back. */
+interface KeptPrograms {
+  readonly restorable: readonly RollbackTargetFile[];
+  readonly previousVersion: string | undefined;
+}
+
 /**
- * Thrown by `startDaemon()` when the version before was put back in place, so that this one
- * ends and the supervisor launches the other one instead.
+ * Thrown by `startDaemon()` when the version before was put back in place, or the next start does that,
+ * so that this one ends and the supervisor launches the other one instead.
  */
 export class BootRollbackTriggeredError extends Error {
   readonly code = 'BOOT_ROLLBACK_TRIGGERED';
-  constructor(readonly result: Undone) {
-    super(result.receipt.message);
+  constructor(message: string) {
+    super(message);
     this.name = 'BootRollbackTriggeredError';
   }
 }
@@ -581,6 +589,7 @@ export class BootRollbackCoordinator {
         ...(typeof raw.autoRollbackAt === 'number' ? { autoRollbackAt: raw.autoRollbackAt } : {}),
         ...(typeof raw.rejectedVersion === 'string' ? { rejectedVersion: raw.rejectedVersion } : {}),
         ...(Array.isArray(raw.modulesBefore) ? { modulesBefore: raw.modulesBefore } : {}),
+        ...(typeof raw.undoNext?.message === 'string' && typeof raw.undoNext.reason === 'string' ? { undoNext: raw.undoNext } : {}),
         receipts: Array.isArray(raw.receipts)
           ? raw.receipts.filter(
               (r): r is BootReceipt =>
@@ -614,7 +623,7 @@ export class BootRollbackCoordinator {
       this.supersededByUpgradeInstall = true;
     }
     const prev = this.readMarker();
-    const { autoRollbackAt: _clearedRollback, modulesBefore: _ofAnEarlierUpdate, ...rest } = prev;
+    const { autoRollbackAt: _clearedRollback, modulesBefore: _ofAnEarlierUpdate, undoNext: _ofIt, ...rest } = prev;
     this.writeMarker({
       ...rest,
       ...(installedVersion !== undefined ? { version: installedVersion } : {}),
@@ -625,13 +634,13 @@ export class BootRollbackCoordinator {
   }
 
   /**
-   * Evaluate whether prior rapid failed starts have already reached the rollback threshold and,
-   * if so, restore `.previous` binaries (plus matching pre-migration DB snapshot) WITHOUT recording
-   * a new failed start attempt yet. Call BEFORE opening SQLite on boot so rollback can safely
-   * swap the DB file before any handle opens it.
+   * Evaluate whether prior rapid failed starts have already reached the rollback threshold, or the
+   * last start wanted this version gone, and if so, restore `.previous` binaries (plus matching
+   * pre-migration DB snapshot) WITHOUT recording a new failed start attempt yet. Call BEFORE opening
+   * SQLite on boot so rollback can safely swap the DB file before any handle opens it.
    */
   checkAndApplyRollbackOnly(): BootAttemptResult {
-    return this.evaluateBootRollback(false);
+    return this.evaluateBootRollback(false, this.notedUndo());
   }
 
   /**
@@ -677,30 +686,56 @@ export class BootRollbackCoordinator {
     return normalizeVersion(version) === normalizeVersion(this.currentVersion) ? modulesBefore : [];
   }
 
-  /** Goes back from this version at once. Nothing may have the database open. */
-  undo(why: UndoReason): BootAttemptResult {
-    const result = this.evaluateBootRollback(false, why);
-    if (!result.rolledBack) {
-      const { modulesBefore: _noMore, ...rest } = this.readMarker();
-      this.writeMarker(rest);
-    }
-    return result;
+  /**
+   * Has the next start go back from this version, before it opens the database. A start that has had it open cannot:
+   * SQLite keeps a connection until every statement made on it is collected.
+   */
+  noteUndo(why: UndoReason): void {
+    this.writeMarker({ ...this.readMarker(), version: this.currentVersion, undoNext: why });
   }
 
-  private evaluateBootRollback(recordAttemptIfNotRolledBack: boolean, why?: UndoReason): BootAttemptResult {
-    const ts = this.now();
-    const prev = this.readMarker();
-    const sameVersion = normalizeVersion(prev.version) === normalizeVersion(this.currentVersion);
-    const isRejectedCurrent =
-      prev.rejectedVersion !== undefined
-      && normalizeVersion(prev.rejectedVersion) === normalizeVersion(this.currentVersion);
-    // Clear stale autoRollbackAt when a distinct (non-rejected) version starts (e.g. external upgrade after an unrecovered rollback)
-    const effectiveAutoRollbackAt = !sameVersion && !isRejectedCurrent ? undefined : prev.autoRollbackAt;
-    // Reject future timestamps (e.g. backwards NTP clock step) so stale failures don't stay pinned forever
-    const recentFailures = sameVersion
-      ? prev.failedStartTimestamps.filter((t) => t <= ts && ts - t <= this.windowMs)
-      : [];
+  /** Why the last start of this version wanted it gone. */
+  notedUndo(): UndoReason | undefined {
+    const { version, undoNext } = this.readMarker();
+    return normalizeVersion(version) === normalizeVersion(this.currentVersion) ? undoNext : undefined;
+  }
 
+  /** For when it could not be done: this version stays, and nothing counts against it any more. */
+  dropNotedUndo(): void {
+    const { undoNext: _notDone, modulesBefore: _noMore, ...rest } = this.readMarker();
+    this.writeMarker(rest);
+  }
+
+  /** The version that can come back in place of this one. */
+  versionToGoBackTo(): string | undefined {
+    const marker = this.readMarker();
+    const kept = this.keptPrograms(marker);
+    return this.decide(marker, kept, this.threshold).rollback ? kept.previousVersion : undefined;
+  }
+
+  private autoRollbackAtOf(marker: LifecycleMarker): number | undefined {
+    const sameVersion = normalizeVersion(marker.version) === normalizeVersion(this.currentVersion);
+    const isRejectedCurrent =
+      marker.rejectedVersion !== undefined
+      && normalizeVersion(marker.rejectedVersion) === normalizeVersion(this.currentVersion);
+    // Clear stale autoRollbackAt when a distinct (non-rejected) version starts (e.g. external upgrade after an unrecovered rollback)
+    return !sameVersion && !isRejectedCurrent ? undefined : marker.autoRollbackAt;
+  }
+
+  private decide(marker: LifecycleMarker, { restorable, previousVersion }: KeptPrograms, failedStarts: number): CrashLoopRollbackVerdict {
+    return decideCrashLoopRollback({
+      currentVersion: this.currentVersion,
+      lastStartedVersion: marker.lastStartedVersion,
+      failedStarts,
+      autoRollbackAt: this.autoRollbackAtOf(marker),
+      hasKeptPrevious: restorable.length > 0,
+      previousVersion,
+      rejectedVersion: marker.rejectedVersion,
+      threshold: this.threshold,
+    });
+  }
+
+  private keptPrograms(prev: LifecycleMarker): KeptPrograms {
     // Canonicalize and deduplicate targets so duplicate paths can never swap `.previous` back into live on pass 2.
     let deduplicatedTargets: readonly RollbackTargetFile[];
     let duplicateTargetConflict = false;
@@ -748,17 +783,21 @@ export class BootRollbackCoordinator {
         }
       }
     }
+    return { restorable, previousVersion };
+  }
 
-    const verdict = decideCrashLoopRollback({
-      currentVersion: this.currentVersion,
-      lastStartedVersion: prev.lastStartedVersion,
-      failedStarts: why ? this.threshold : recentFailures.length,
-      autoRollbackAt: effectiveAutoRollbackAt,
-      hasKeptPrevious: restorable.length > 0,
-      previousVersion,
-      rejectedVersion: prev.rejectedVersion,
-      threshold: this.threshold,
-    });
+  private evaluateBootRollback(recordAttemptIfNotRolledBack: boolean, why?: UndoReason): BootAttemptResult {
+    const ts = this.now();
+    const prev = this.readMarker();
+    const sameVersion = normalizeVersion(prev.version) === normalizeVersion(this.currentVersion);
+    const effectiveAutoRollbackAt = this.autoRollbackAtOf(prev);
+    // Reject future timestamps (e.g. backwards NTP clock step) so stale failures don't stay pinned forever
+    const recentFailures = sameVersion
+      ? prev.failedStartTimestamps.filter((t) => t <= ts && ts - t <= this.windowMs)
+      : [];
+    const kept = this.keptPrograms(prev);
+    const { restorable, previousVersion } = kept;
+    const verdict = this.decide(prev, kept, why ? this.threshold : recentFailures.length);
 
     if (verdict.rollback) {
       const swapped: Array<{ readonly target: RollbackTargetFile; readonly hadLive: boolean }> = [];
@@ -1132,7 +1171,8 @@ export class BootRollbackCoordinator {
 
   /** A Git checkout went back from this version. It is not installed again. */
   rejectCheckout(label: string): void {
-    this.writeMarker({ ...this.readMarker(), failedStartTimestamps: [], rejectedVersion: label });
+    const { undoNext: _done, ...rest } = this.readMarker();
+    this.writeMarker({ ...rest, failedStartTimestamps: [], rejectedVersion: label });
   }
 
   /**

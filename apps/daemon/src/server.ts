@@ -76,7 +76,7 @@ import {
   toPrincipalKey,
   type SessionScopeLookup,
 } from './auth-principals.ts';
-import { BootRollbackCoordinator, BootRollbackTriggeredError, type Undone } from './boot-rollback.ts';
+import { BootRollbackCoordinator, BootRollbackTriggeredError } from './boot-rollback.ts';
 import { createDaemonAuthoritySync } from './daemon-authority-sync.ts';
 import {
   acpAgentsOf,
@@ -304,7 +304,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     return /EADDRINUSE|address already in use|Failed to start server\. Is port \d+ in use/i.test(msg);
   };
 
-  let goBackFrom: ((err: ModuleStartError) => Promise<Undone | undefined>) | undefined;
+  /** Has the next start go back, and says so; not when there is nothing to go back to. */
+  let noteGoingBack: ((err: ModuleStartError) => Promise<string | undefined>) | undefined;
 
   try {
     const bootRollback = new BootRollbackCoordinator({
@@ -315,19 +316,22 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     });
     bootRollbackRef = bootRollback;
     const checkout = options.checkout ? new CheckoutUpdate(options.checkout) : undefined;
-    goBackFrom = async (err) => {
-      if (checkout) return checkout.undo(dataDir, bootRollback, (version) => err.in(version));
-      const result = bootRollback.undo(err.in(DAEMON_VERSION));
-      return result.rolledBack ? result : undefined;
+    noteGoingBack = async (err) => {
+      const versions = checkout ? await checkout.versionsOnTrial(dataDir) : { now: DAEMON_VERSION, before: bootRollback.versionToGoBackTo() };
+      if (versions?.before === undefined) return undefined;
+      const why = err.in(versions.now);
+      bootRollback.noteUndo(why);
+      return `${why.message}. ${versions.before} comes back with the next start.`;
     };
     let keptDatabases: KeptDatabases | undefined;
     if (dbPath !== ':memory:') {
+      const noted = options.checkStartOnly ? undefined : bootRollback.notedUndo();
       if (!options.checkStartOnly) {
-        const undone = await checkout?.goBackFromCrashes(dataDir, bootRollback).catch((err) => {
+        const undone = await checkout?.goBackFromFailure(dataDir, bootRollback).catch((err) => {
           console.warn(`[goodvibes-daemon] Could not look whether the last update has to be undone; continuing startup: ${err instanceof Error ? err.message : String(err)}`);
           return undefined;
         });
-        if (undone) throw new BootRollbackTriggeredError(undone);
+        if (undone) throw new BootRollbackTriggeredError(undone.receipt.message);
       }
       // Check BEFORE opening SQLite whether prior rapid crashes already require rollback (restoring
       // binaries AND matching pre-migration DB snapshot) without yet counting this start attempt.
@@ -342,7 +346,16 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         );
       }
       if (bootAttempt?.rolledBack) {
-        throw new BootRollbackTriggeredError(bootAttempt);
+        throw new BootRollbackTriggeredError(bootAttempt.receipt.message);
+      }
+      if (noted) {
+        console.warn(`[goodvibes-daemon] ${noted.message}. The version before could not be brought back; continuing without the module`);
+        mayGoBack = false;
+        try {
+          bootRollback.dropNotedUndo();
+        } catch {
+          // The next start tries once more
+        }
       }
       // A trial start may be undone, so it leaves them alone.
       if (!options.checkStartOnly) keptDatabases = new KeptDatabases(dbPath);
@@ -1888,9 +1901,13 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       },
     };
   } catch (startupErr) {
-    const { homeLock } = cleanupRefs;
-    // Kept until the version before is back.
-    if (startupErr instanceof ModuleStartError) cleanupRefs.homeLock = null;
+    // While the data folder is still taken.
+    const goesBack = startupErr instanceof ModuleStartError
+      ? await noteGoingBack?.(startupErr).catch((err) => {
+          console.warn(`[goodvibes-daemon] The update cannot be undone: ${err instanceof Error ? err.message : String(err)}`);
+          return undefined;
+        })
+      : undefined;
     await cleanupFailedStartup({
       live,
       daemonShutdownAbort,
@@ -1898,16 +1915,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       subscriptionFlows,
       clockNow,
     });
-    if (startupErr instanceof ModuleStartError) {
-      let undone: Undone | undefined;
-      try {
-        undone = await goBackFrom?.(startupErr);
-      } catch (err) {
-        console.warn(`[goodvibes-daemon] The update could not be undone: ${err instanceof Error ? err.message : String(err)}`);
-      }
-      homeLock?.release();
-      if (undone) throw new BootRollbackTriggeredError(undone);
-    }
+    if (goesBack !== undefined) throw new BootRollbackTriggeredError(goesBack);
     if (dbPath !== ':memory:' && !options.checkStartOnly && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
       try {
         bootRollbackRef.recordBootAttempt();

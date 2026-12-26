@@ -9,7 +9,7 @@ import {
   type DocumentArtifactKind,
   type ParsedDocumentArtifact,
 } from '../lib/document-parsers.ts';
-import type { AttachedPdf } from './PdfViewer.tsx';
+import type { ShownPdf } from '../lib/shown-pdf.ts';
 import { SheetTable } from './SheetTable.tsx';
 
 const PdfViewer = lazy(() => import('./PdfViewer.tsx').then((m) => ({ default: m.PdfViewer })));
@@ -20,8 +20,8 @@ export interface DocumentArtifactViewerProps {
   readonly dataBase64OrUri?: string | undefined;
   /** The file itself, where it is not at hand as base64. */
   readonly file?: Uint8Array | undefined;
-  /** Where the file is attached: the service draws the pages of a PDF. */
-  readonly attached?: AttachedPdf | undefined;
+  /** How to ask for the pages of a PDF, of which nothing else is needed. */
+  readonly pdf?: ShownPdf | undefined;
   readonly preParsed?: ParsedDocumentArtifact | undefined;
   readonly onDownload?: (() => void) | undefined;
 }
@@ -30,7 +30,7 @@ export interface DocumentArtifactViewerProps {
  * Shows an attached PDF, Word, Excel or PowerPoint file. Nothing comes from another server, and nothing of the file is
  * put into the page as HTML.
  */
-export function DocumentArtifactViewer({ kind, title, attached, onDownload, ...content }: DocumentArtifactViewerProps) {
+export function DocumentArtifactViewer({ kind, title, pdf, onDownload, ...content }: DocumentArtifactViewerProps) {
   return (
     <div
       className="gv-card"
@@ -50,9 +50,9 @@ export function DocumentArtifactViewer({ kind, title, attached, onDownload, ...c
           </button>
         )}
       </div>
-      {kind !== 'pdf' ? <OfficeDocument kind={kind} {...content} /> : attached && (
+      {kind !== 'pdf' ? <OfficeDocument kind={kind} {...content} /> : pdf && (
         <Suspense fallback={<div className="gv-muted" style={{ fontSize: 12 }}>Opening…</div>}>
-          <PdfViewer key={`${attached.messageId} ${attached.attachment.id}`} {...attached} />
+          <PdfViewer key={pdf.id} {...pdf} />
         </Suspense>
       )}
     </div>

@@ -20,6 +20,7 @@ import {
 } from '../modals.ts';
 import { doneNotice, failedNotice, failure } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
+import { followAccountCodes, openChannel } from '../channel-screen.ts';
 import { openContractChange } from '../contract-change.ts';
 import { copyToClipboard } from '../selection-clipboard.ts';
 import { deleteLastCodePoint } from '../width.ts';
@@ -49,7 +50,6 @@ import {
   checkOrArmModalConfirm,
   clearModalConfirm,
 } from './loaders.ts';
-import { createAccountCode, followAccountCodes } from './channel-account-code.ts';
 import { foundItems, searchMemories, showItems, shownItems } from './inspector-items.ts';
 import { forgetShownLoss, removeWorktree } from './worktree-removal.ts';
 
@@ -829,8 +829,8 @@ export function handleInspectorModalKey(
             actions.renderNow();
           }
         });
-    } else if (wm.resourceKind === 'channels' && wm.primaryHint) {
-      createAccountCode(tui, actions, wm, focused);
+    } else if (wm.resourceKind === 'channels') {
+      openChannel(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'work') {
       openContractChange(tui, actions, wm, focused.id);
     } else if (wm.resourceKind === 'workflows') {

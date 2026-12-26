@@ -56,7 +56,7 @@ const shownFiles = new Map<string, Promise<string>>();
 /** The file with this name for a viewer that asks for one part of it after the other; it is made when it is not there. */
 async function shown(key: string, make: () => Promise<string>): Promise<string> {
   const known = shownFiles.get(key);
-  if (known && await known.then(stat).then((file) => file.size > 0, () => false)) return known;
+  if (known && await known.then((path) => stat(path)).then((file) => file.size > 0, () => false)) return known;
   // Somebody else can be making it by now.
   if (shownFiles.get(key) !== known) return shown(key, make);
   const made = make();

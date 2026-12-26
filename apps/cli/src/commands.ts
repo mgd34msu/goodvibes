@@ -8,6 +8,7 @@ import {
   commitRunLine,
   lookForUpdate,
   readWholeList,
+  sendToChannel,
   unofferedApprovalText,
   versionLine,
   type GoodVibesClient,
@@ -1878,7 +1879,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', 'send'] : []),
       async run(args, ctx) {
         if (args[0] === 'send' && args[1] && args.length >= 3) {
-          await callWithAutoEnable(ctx, 'mod-channels', 'channels.send', { channelId: args[1], text: args.slice(2).join(' ') });
+          await sendToChannel((method, params) => callWithAutoEnable(ctx, 'mod-channels', method, params), args[1], args.slice(2).join(' '));
           ctx.write(`Sent message to channel ${sanitizeDisplayText(args[1])}.\n`);
           return;
         }

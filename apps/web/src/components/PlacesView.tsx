@@ -14,8 +14,8 @@ import {
 } from '@goodvibes/contracts';
 import { SCHEDULES_AND_WATCHERS, scheduleTimeText, type ListedSchedule } from '@goodvibes/contracts/schedules';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient } from '@goodvibes/client-runtime';
-import { relayBase64UrlDecode, relayBase64UrlEncode } from '@goodvibes/client-runtime';
+import type { ClientRuntimeState, EnvironmentPoolRecord, GoodVibesClient, MessagingChannel } from '@goodvibes/client-runtime';
+import { channelListener, relayBase64UrlDecode, relayBase64UrlEncode, typedAccountIds } from '@goodvibes/client-runtime';
 import { localhostAddress } from '../lib/address-settings.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
@@ -324,19 +324,7 @@ export function PlacesView(props: {
   const [schCron, setSchCron] = useState('0 9 * * *');
   const [schPrompt, setSchPrompt] = useState('');
 
-  const [channels, setChannels] = useState<Array<{
-    id: string;
-    kind: string;
-    label: string;
-    target: string;
-    enabled: boolean;
-    projectId?: string | undefined;
-    listenerActive?: boolean | undefined;
-    allowedSenderIds?: readonly string[] | undefined;
-    quarantineNonOwner?: boolean | undefined;
-    accountRequired?: boolean | undefined;
-    accountCode?: string | undefined;
-  }>>([]);
+  const [channels, setChannels] = useState<MessagingChannel[]>([]);
   const channelsRef = useRef(channels);
   channelsRef.current = channels;
   const [channelDlq, setChannelDlq] = useState<ChannelDlqItemView[]>([]);
@@ -1447,20 +1435,11 @@ export function PlacesView(props: {
               mattermost: 'Format: <serverUrl>|<channelId> (with MATTERMOST_TOKEN in Secrets) or an HTTPS webhook URL.',
               irc: 'TLS-only ircs://<host>[:6697]/#<channel>.',
             };
-            const getListenerMethods = (c: { kind: string; target: string }): { readonly start: string; readonly stop: string; readonly label: string } | null => {
-              const isUrl = /^https?:\/\//i.test(c.target.trim());
-              if (c.kind === 'telegram' && !isUrl) return { start: 'channels.telegram.startPolling', stop: 'channels.telegram.stopPolling', label: 'Polling' };
-              if (c.kind === 'slack' && !isUrl) return { start: 'channels.slack.startSocket', stop: 'channels.slack.stopSocket', label: 'Socket' };
-              if (c.kind === 'discord' && !isUrl) return { start: 'channels.discord.startGateway', stop: 'channels.discord.stopGateway', label: 'Gateway' };
-              if (c.kind === 'ntfy') return { start: 'channels.ntfy.startSubscriber', stop: 'channels.ntfy.stopSubscriber', label: 'Stream' };
-              return null;
-            };
             // The user's account IDs are saved on the channel itself and count from that moment.
             const saveAccountIds = async (c: (typeof channels)[number]): Promise<void> => {
               const draft = channelAllowedSendersById[c.id];
               if (draft === undefined) return;
-              // A phone number may be written with spaces.
-              const ids = draft.split(c.kind === 'whatsapp' ? ',' : /[,\s]+/).map((s) => s.trim()).filter((s) => s.length > 0);
+              const ids = typedAccountIds(c.kind, draft);
               if (ids.join(',') === (c.allowedSenderIds ?? []).join(',')) {
                 dropAccountDraft(c.id);
                 return;
@@ -1544,7 +1523,7 @@ export function PlacesView(props: {
                   {channels.length === 0 ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No channels configured yet.</div>
                   ) : channels.map((c) => {
-                    const listenerMethods = getListenerMethods(c);
+                    const listenerMethods = channelListener(c);
                     const isTelegramListener = Boolean(listenerMethods) && c.kind === 'telegram';
                     const channelAllowedDraft = channelAllowedSendersById[c.id] ?? (c.allowedSenderIds ?? []).join(', ');
                     const senderIdsInput = (
@@ -1576,13 +1555,11 @@ export function PlacesView(props: {
                     <div key={c.id} className="gv-row-between" style={{ gap: 8, alignItems: 'flex-start', flexWrap: 'wrap' }}>
                       <div style={{ minWidth: 0, flex: 1 }}>
                         <strong>{c.label}</strong> ({c.kind})
-                        {c.projectId && <span className="gv-pill" style={{ marginLeft: 6 }}>project: {c.projectId}</span>}
                         {c.listenerActive && <span className="gv-pill gv-pill-ok" style={{ marginLeft: 6 }}>listening</span>}
                         {c.kind === 'telegram' && c.quarantineNonOwner && (
                           <span className="gv-pill gv-pill-warn" style={{ marginLeft: 6 }}>review for accounts you have not added</span>
                         )}
                         <div className="gv-muted gv-truncate" style={{ fontSize: 11 }}>{c.target}</div>
-                        {isTelegramListener && senderIdsInput}
                       </div>
                       <div className="gv-row" style={{ gap: 6, flexShrink: 0 }}>
                         {listenerMethods && c.enabled && (
@@ -1685,25 +1662,40 @@ export function PlacesView(props: {
                           <Trash2 size={13} />
                         </button>
                       </div>
-                      {c.accountRequired && (
-                        <div style={{ flexBasis: '100%' }}>
-                          {senderIdsInput}
-                          {c.enabled && (
-                            <ChannelAccountSetup
-                              kind={c.kind}
-                              label={c.label}
-                              hasAccount={(c.allowedSenderIds?.length ?? 0) > 0}
-                              code={c.accountCode}
-                              startLabel={listenerMethods && !c.listenerActive ? `Start ${listenerMethods.label}` : undefined}
-                              onCreateCode={() => void runStepUpAwareRemoteRpc(
-                                'channels.createAccountCode',
-                                { channelId: c.id },
-                                `Created a code for ${c.label}`,
-                              )}
-                            />
+                      <div style={{ flexBasis: '100%' }}>
+                        <select
+                          aria-label={`Target project of ${c.label}`}
+                          className="gv-select"
+                          style={{ fontSize: 11, width: '100%' }}
+                          value={c.projectId ?? ''}
+                          onChange={(e) => void runStepUpAwareRemoteRpc(
+                            'channels.upsertProfile',
+                            { id: c.id, kind: c.kind, label: c.label, enabled: c.enabled, projectId: e.target.value || null },
+                            `Saved the project of ${c.label}`,
                           )}
-                        </div>
-                      )}
+                        >
+                          <option value="">Target project: Auto (active project)</option>
+                          {c.projectId && !state.projects.some((p) => p.id === c.projectId) && (
+                            <option value={c.projectId}>Project is no longer in GoodVibes</option>
+                          )}
+                          {state.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                        </select>
+                        {(isTelegramListener || c.accountRequired) && senderIdsInput}
+                        {c.accountRequired && c.enabled && (
+                          <ChannelAccountSetup
+                            kind={c.kind}
+                            label={c.label}
+                            hasAccount={(c.allowedSenderIds?.length ?? 0) > 0}
+                            code={c.accountCode}
+                            startLabel={listenerMethods && !c.listenerActive ? `Start ${listenerMethods.label}` : undefined}
+                            onCreateCode={() => void runStepUpAwareRemoteRpc(
+                              'channels.createAccountCode',
+                              { channelId: c.id },
+                              `Created a code for ${c.label}`,
+                            )}
+                          />
+                        )}
+                      </div>
                     </div>
                     );
                   })}

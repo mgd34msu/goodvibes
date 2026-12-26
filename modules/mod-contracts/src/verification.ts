@@ -74,6 +74,8 @@ export interface ContractVerificationHost {
       readonly answer?: string | undefined;
       readonly diffStat?: string | undefined;
       readonly unifiedDiff?: string | undefined;
+      /** The user stopped it, which uses up no fix round. */
+      readonly isStopped?: boolean | undefined;
     },
     guards?: {
       readonly expectedContractSnapshot?: ContractVerificationSnapshot | undefined;
@@ -578,6 +580,7 @@ export async function onPostTurnImpl(
         failureReason: input.status === 'failed' ? 'It ended with an error.' : 'It was stopped before it was done.',
         summary: summaryText,
         answer: input.content,
+        isStopped: input.status === 'cancelled',
       });
     }
 

@@ -1100,7 +1100,7 @@ export function populateOptInCatalog(deps: {
         });
       }
     },
-    onChannelInbound: (msg) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true }),
+    onChannelInbound: (msg, mayGoElsewhere) => channelBridge.handleChannelInbound(msg, { allowAdminImplicitBind: true, mayGoElsewhere }),
     isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
     runsWithoutAsking: (sessionId) => policy.runsLikeMax(engine.permissionModeOf(sessionId))
       && !(sessionId && engine.getSessionOverrides(sessionId)?.turnInputParty?.party === 'other'),

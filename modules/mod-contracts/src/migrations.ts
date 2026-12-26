@@ -109,6 +109,14 @@ const MOD_CONTRACTS_V4_GOES_ON_DDL = 'ALTER TABLE mod_contract_attempts ADD COLU
 /** Before this, the reason stood behind the start of the answer in `summary`, and only when there was room for it. */
 const MOD_CONTRACTS_V5_FAILURE_REASON_DDL = 'ALTER TABLE mod_contract_attempts ADD COLUMN failure_reason TEXT;';
 
+/** Before this, a contract stayed "running" when all of its attempts had stopped or failed. */
+const MOD_CONTRACTS_V6_STOPPED_SQL = `
+  UPDATE mod_contracts SET status = CASE WHEN fix_rounds >= max_fix_rounds AND fix_rounds > 0 THEN 'failed' ELSE 'stopped' END
+  WHERE status IN ('running', 'verifying')
+    AND EXISTS (SELECT 1 FROM mod_contract_attempts a WHERE a.contract_id = mod_contracts.id)
+    AND NOT EXISTS (SELECT 1 FROM mod_contract_attempts a WHERE a.contract_id = mod_contracts.id AND a.verification_status != 'failed');
+`;
+
 export const MOD_CONTRACTS_OWNED_TABLES = [
   'mod_contracts',
   'mod_contract_tasks',
@@ -205,6 +213,14 @@ export const MOD_CONTRACTS_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: MOD_CONTRACTS_V5_FAILURE_REASON_DDL,
     up(db: Database): void {
       db.exec(MOD_CONTRACTS_V5_FAILURE_REASON_DDL);
+    },
+  },
+  {
+    version: 6,
+    name: 'mod_contracts_v6_stopped',
+    checksumSource: MOD_CONTRACTS_V6_STOPPED_SQL,
+    up(db: Database): void {
+      db.exec(MOD_CONTRACTS_V6_STOPPED_SQL);
     },
   },
 ];

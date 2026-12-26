@@ -21,9 +21,13 @@ export const TurnInputPartySchema = z.discriminatedUnion('party', [
 ]);
 export type TurnInputPartyContract = z.infer<typeof TurnInputPartySchema>;
 
+export const MAX_HANDOFF_ORIGIN_CHARS = 2048;
+
 export const HandoffExposureEntrySchema = z.object({
   surface: z.string().min(1).max(128),
-  origin: z.string().min(1).max(2048),
+  origin: z.string().min(1).max(MAX_HANDOFF_ORIGIN_CHARS),
+  /** What the origin is when it is empty or longer, which 4.4.0 and older refuse. */
+  wholeOrigin: z.string().optional(),
   at: z.number().int(),
 });
 export type HandoffExposureEntry = z.infer<typeof HandoffExposureEntrySchema>;

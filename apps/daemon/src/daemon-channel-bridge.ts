@@ -68,7 +68,11 @@ export interface DaemonChannelBridge {
       readonly sessionId?: string | undefined;
       readonly fromReview?: true | undefined;
     },
-    opts?: { readonly allowAdminImplicitBind?: boolean | undefined },
+    opts?: {
+      readonly allowAdminImplicitBind?: boolean | undefined;
+      /** Another machine may answer it when this one can't, so nothing is said in the chat yet. */
+      readonly mayGoElsewhere?: boolean | undefined;
+    },
     /** False when no session here can take it. Rejects when GoodVibes ends before one has. */
   ) => Promise<boolean>;
   readonly handleTriggerBusEvent: (env: EventEnvelope) => void;
@@ -475,10 +479,22 @@ export function createDaemonChannelBridge(deps: {
     }
   };
 
+  const assertNotEnding = (): void => {
+    if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) throw new Error('GoodVibes is ending');
+  };
+
+  /** What the user can do about a chat for which no project was found. */
+  const howToGiveProject = (channelProjectId: string | undefined): string => {
+    if (channelProjectId) return 'The project of this channel is no longer in GoodVibes. Choose another one for it under Channels, in the web app or the terminal app, then write again.';
+    return sink.listProjects().length === 0
+      ? 'There is no project in GoodVibes yet. Add one in the app, then write again.'
+      : 'GoodVibes can\'t tell which of your projects this chat is for. Choose one for the channel under Channels, in the web app or the terminal app, then write again.';
+  };
+
+  /** The messages of one account in one channel arrive one after the other. */
+  const arrivals = new Map<string, Promise<void>>();
+
   const handleChannelInbound: DaemonChannelBridge['handleChannelInbound'] = async (msg, opts) => {
-    const assertNotEnding = (): void => {
-      if (live.daemonStopped || daemonShutdownAbort.signal.aborted || sink.isClosed()) throw new Error('GoodVibes is ending');
-    };
     assertNotEnding();
     // What a channel passes on is the user's own message. It runs as if typed here: at the user's level,
     // unmarked, and without stopping what is running. Two things are text from outside instead: a
@@ -489,6 +505,24 @@ export function createDaemonChannelBridge(deps: {
     assertNotEnding();
     const text = outside?.text ?? msg.content;
     const safeSender = outside?.sender ?? (msg.sender.replace(/[\r\n]+/g, ' ').trim() || 'you');
+    // The second of two quick messages goes into the session that the first one begins.
+    return withKeyedLock(arrivals, `${msg.channelId}\0${safeSender}`, () => {
+      assertNotEnding();
+      return bringIntoSession(msg, { text, safeSender, fromOutside, holdReason: outside?.holdReason }, opts);
+    });
+  };
+
+  const bringIntoSession = async (
+    msg: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
+    { text, safeSender, fromOutside, holdReason }: {
+      readonly text: string;
+      readonly safeSender: string;
+      readonly fromOutside: boolean;
+      readonly holdReason: string | undefined;
+    },
+    opts: Parameters<DaemonChannelBridge['handleChannelInbound']>[1],
+  ): Promise<boolean> => {
+    const chat = { channelId: msg.channelId, sender: safeSender };
     let targetSessionId: string | undefined;
     let isNewlyBoundSession = false;
     let wasAlreadyChannelBound = false;
@@ -530,38 +564,40 @@ export function createDaemonChannelBridge(deps: {
       } catch {
         project = undefined;
       }
-      if (project) {
-        const channelTitle = `Channel: ${safeSender.slice(0, 32)}`;
-        let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
-        try {
-          tellWarnings = await runPreSessionHooks({
-            projectId: project.id,
-            title: channelTitle,
-            cwd: project.path,
-            source: 'channel',
-          });
-        } catch {
-          // The user's hook has turned it down.
-          return true;
-        }
-        assertNotEnding();
-        const created = engine.createSession({ projectId: project.id, title: channelTitle });
-        tellWarnings(created.id);
-        sink.db.query(
-          'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at, sender_key) VALUES (?, ?, ?, ?)',
-        ).run(msg.channelId, created.id, Date.now(), safeSender);
-        targetSessionId = created.id;
-        isNewlyBoundSession = true;
+      if (!project) {
+        if (!opts?.mayGoElsewhere) channelReplies.tellNotTaken(chat, howToGiveProject(channelProjectId));
+        return false;
       }
+      const channelTitle = `Channel: ${safeSender.slice(0, 32)}`;
+      let tellWarnings: Awaited<ReturnType<typeof runPreSessionHooks>>;
+      try {
+        tellWarnings = await runPreSessionHooks({
+          projectId: project.id,
+          title: channelTitle,
+          cwd: project.path,
+          source: 'channel',
+        });
+      } catch (err) {
+        // The user's hook has turned it down.
+        if (!fromOutside) channelReplies.tellNotTaken(chat, err instanceof Error ? err.message : String(err));
+        return true;
+      }
+      assertNotEnding();
+      const created = engine.createSession({ projectId: project.id, title: channelTitle });
+      tellWarnings(created.id);
+      sink.db.query(
+        'INSERT OR IGNORE INTO channel_session_bindings (channel_id, session_id, created_at, sender_key) VALUES (?, ?, ?, ?)',
+      ).run(msg.channelId, created.id, Date.now(), safeSender);
+      targetSessionId = created.id;
+      isNewlyBoundSession = true;
     }
-    if (!targetSessionId) return false;
     const lockedTargetSessionId = targetSessionId;
     return withKeyedLock(sessionMutationLocks, lockedTargetSessionId, async () => {
       assertNotEnding();
       const lockedSess = sink.getSession(lockedTargetSessionId);
       if (!lockedSess || lockedSess.status === 'closed') return false;
-      if (outside?.holdReason !== undefined) {
-        if (isNewlyBoundSession) lockOutsideSession(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender });
+      if (holdReason !== undefined) {
+        if (isNewlyBoundSession) lockOutsideSession(lockedTargetSessionId, chat);
         // Fail closed: quarantine held channel sender/content without killing any active turn or injecting into a model turn
         sink.commit([{
           sessionId: lockedTargetSessionId,
@@ -571,7 +607,7 @@ export function createDaemonChannelBridge(deps: {
               id: `ch_hold_${randomUUID()}`,
               sessionId: lockedTargetSessionId,
               role: 'system',
-              content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${outside.holdReason}]`,
+              content: `[Inbound channel "${msg.channelId}" message from ${safeSender} quarantined by security screening: ${holdReason}]`,
               deliveryState: 'sent',
               createdAt: Date.now(),
               updatedAt: Date.now(),
@@ -581,12 +617,12 @@ export function createDaemonChannelBridge(deps: {
         return true;
       }
       if (fromOutside) {
-        await holdOutsideSession(lockedSess, { channelId: msg.channelId, sender: safeSender, text }, wasAlreadyChannelBound);
+        await holdOutsideSession(lockedSess, { ...chat, text }, wasAlreadyChannelBound);
         assertNotEnding();
         const postStopSess = sink.getSession(lockedTargetSessionId);
         if (!postStopSess || postStopSess.status === 'closed') return false;
       }
-      channelReplies.answerIn(lockedTargetSessionId, { channelId: msg.channelId, sender: safeSender }, () => engine.sendMessage(
+      channelReplies.answerIn(lockedTargetSessionId, chat, () => engine.sendMessage(
         lockedTargetSessionId,
         `[Channel ${msg.channelId} from ${safeSender}]: ${text}`,
         { explicitOwnerTurn: !fromOutside },

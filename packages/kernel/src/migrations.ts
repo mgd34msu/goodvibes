@@ -883,6 +883,14 @@ const CORE_V9_SOURCE_LIMIT_MARK_SQL = `
   DELETE FROM session_exposure WHERE surface = '__overflow__' AND origin = 'truncated';
 `;
 
+/** Which sessions belong to agents. Until now only the events said so, and old ones are deleted. */
+const CORE_V17_AGENT_SESSIONS_SQL = `
+  UPDATE sessions SET is_agent = 1 WHERE id IN (
+    SELECT session_id FROM events WHERE type = 'session.created' AND json_extract(payload_json, '$.agent') = 1
+  );
+  CREATE INDEX IF NOT EXISTS idx_sessions_agents ON sessions(parent_session_id) WHERE is_agent = 1;
+`;
+
 /** What the model of GoodVibes' own agent was given (zstd-compressed JSON), and the messages left out of it. */
 const CORE_V13_MODEL_CONVERSATION_DDL = `
   CREATE TABLE IF NOT EXISTS conversation_parts (
@@ -1042,6 +1050,15 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: '-- dropped:sessions(account_id)',
     up(db) {
       db.exec('ALTER TABLE sessions DROP COLUMN account_id');
+    },
+  },
+  {
+    version: 17,
+    name: 'core_v4_agent_sessions',
+    checksumSource: `-- additive:sessions(is_agent)\n${CORE_V17_AGENT_SESSIONS_SQL}`,
+    up(db) {
+      ensureColumn(db, 'sessions', 'is_agent', 'INTEGER');
+      db.exec(CORE_V17_AGENT_SESSIONS_SQL);
     },
   },
 ];

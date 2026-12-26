@@ -28,6 +28,10 @@ export const CHANGING_LISTS = [
   'devices',
   /** Those of the providers, and why one of these could not be read. */
   'models',
+  /** What someone staged, committed or took back in one of the apps, and the worktrees they made or removed there. */
+  'git',
+  /** The user's shells: one is opened, ends, or is closed. */
+  'terminals',
 ] as const;
 
 export const ChangingListSchema = z.enum(CHANGING_LISTS);

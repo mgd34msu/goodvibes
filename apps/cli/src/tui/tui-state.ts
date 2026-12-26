@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   backgroundWorkLine,
   elsewhereLine,
+  endingLine,
   formatRunning,
   isOfService,
   isStopping,
@@ -15,13 +16,13 @@ import {
   type GoodVibesClient,
   type KeptOfChat,
   type MailOnServer,
+  type ModelLists,
 } from '@goodvibes/client-runtime';
 import type { TypedHost } from '@goodvibes/client-runtime/hosts';
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
   costText,
-  endedForSignIn,
   MAX_SESSION_NOTE_CHARS,
   firstChars,
   partsOf,
@@ -76,7 +77,6 @@ import {
 } from './composer.ts';
 import { DraftImages, withoutImages } from './draft-images.ts';
 import {
-  renderTurnFailureLines,
   TerminalInputDecoder,
   TuiCompositor,
   userMessageRows,
@@ -87,11 +87,14 @@ import {
 } from './compositor.ts';
 import type { ContextUse } from './context-use.ts';
 import { EnteredLines, type EnteredLine } from './entered-lines.ts';
+import type { FileSearch } from './file-search.ts';
+import { failedReplyRows } from './failure-card.ts';
 import type { FoundInMessages } from './found-chats.ts';
 import type { FrameSchedulerOptions, RenderPriority } from './frame-scheduler.ts';
 import { KeybindingsManager } from './keybindings.ts';
 import { LiveDrafts, type EnteredMessage, type UnsentText } from './live-draft.ts';
 import type { McpForm } from './mcp-form.ts';
+import { keyOfAction } from './modal-key-contexts.ts';
 import { JUST_SHOWN_MS, OnePress, RowsOnScreen } from './one-press.ts';
 import type {
   ChangedFileEntry,
@@ -248,7 +251,8 @@ export type ActiveWorkspaceModal =
       selectedIndex: number;
       refreshing: boolean;
       statusNotice?: string | undefined;
-      fetchedAt?: number | null | undefined;
+      /** Where the models are from, and which lists are missing. */
+      lists: ModelLists;
       loadTicket: number;
     }
   | {
@@ -671,9 +675,8 @@ export interface RpcModelCatalogItem {
   } | undefined;
 }
 
-export interface RpcModelCatalogResponse {
+export interface RpcModelCatalogResponse extends ModelLists {
   readonly models: readonly RpcModelCatalogItem[];
-  readonly fetchedAt?: number | null | undefined;
   readonly stale?: boolean | undefined;
   readonly refreshedProviders?: number | undefined;
   readonly modelsDevStatus?: string | undefined;
@@ -780,6 +783,7 @@ export interface TuiSessionState {
   search: CompositorSearchState;
   /** The search over all chats that the service may be at. */
   chatSearch: FoundInMessages | undefined;
+  readonly fileSearch: FileSearch;
   slashCompletionIndex: number;
   slashSelectionMoved: boolean;
   /** As the service last said it; empty until then. */
@@ -828,6 +832,8 @@ export interface TuiSessionState {
   readonly questionProgress: QuestionProgress;
   /** The reply whose suggestion for the next message the user has put aside. */
   dismissedSuggestion: string | undefined;
+  /** The failed reply that is being tried again, until that has begun. */
+  retriedReply: string | undefined;
   readonly pluginStatusItems: Map<string, string>;
   readonly pluginWidgets: Map<string, string>;
   /** The usage history as the machines last gave it, also while its screen is closed. */
@@ -958,6 +964,10 @@ export function readSafeSavedBookmarkFile(savedDir: string, savedPath: string): 
   return readFileSync(targetReal, 'utf8');
 }
 
+/** What an answer says of the lists, without the models themselves. */
+export const modelListsOf = (answer: ModelLists | null): ModelLists =>
+  ({ fetchedAt: answer?.fetchedAt, reports: answer?.reports, modelsDevProblem: answer?.modelsDevProblem });
+
 export function mapRpcModelToEntry(m: RpcModelCatalogItem, curModel: string | undefined): ModelCatalogEntry {
   return {
     id: m.id,
@@ -1005,18 +1015,18 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     title: 'Composer & Navigation',
     global: true,
     actions: [
-      { id: 'composer.line-start', label: 'Move to line start', defaultBindings: ['ctrl+a', 'home'] },
-      { id: 'composer.line-end', label: 'Move to line end', defaultBindings: ['ctrl+e', 'end'] },
-      { id: 'composer.undo', label: 'Undo composer edit', defaultBindings: ['ctrl+z'] },
+      { id: 'composer.line-start', label: 'Go to the start of the line', defaultBindings: ['ctrl+a', 'home'] },
+      { id: 'composer.line-end', label: 'Go to the end of the line', defaultBindings: ['ctrl+e', 'end'] },
+      { id: 'composer.undo', label: 'Take back what you typed last', defaultBindings: ['ctrl+z'] },
       { id: 'composer.paste', label: 'Paste text or an image', defaultBindings: ['ctrl+v', 'ctrl+shift+v', 'shift+insert'] },
       { id: 'secret.field', label: 'Go to the secret the agent asks for, and back', defaultBindings: ['ctrl+s'] },
-      { id: 'composer.word-left', label: 'Move word left', defaultBindings: ['alt+b', 'alt+left', 'ctrl+left'] },
-      { id: 'composer.word-right', label: 'Move word right', defaultBindings: ['alt+f', 'alt+right', 'ctrl+right'] },
-      { id: 'scroll.page-up', label: 'Scroll transcript page up', defaultBindings: ['pageup'] },
-      { id: 'scroll.page-down', label: 'Scroll transcript page down', defaultBindings: ['pagedown', 'alt+down'] },
-      { id: 'scroll.bottom', label: 'Scroll transcript to bottom', defaultBindings: ['ctrl+end'] },
-      { id: 'scroll.top', label: 'Scroll transcript to top', defaultBindings: ['ctrl+home'] },
-      { id: 'blocks.actions', label: 'Open transcript block actions', defaultBindings: ['alt+a'] },
+      { id: 'composer.word-left', label: 'Go one word left', defaultBindings: ['alt+b', 'alt+left', 'ctrl+left'] },
+      { id: 'composer.word-right', label: 'Go one word right', defaultBindings: ['alt+f', 'alt+right', 'ctrl+right'] },
+      { id: 'scroll.page-up', label: 'Scroll the chat up by a page', defaultBindings: ['pageup'] },
+      { id: 'scroll.page-down', label: 'Scroll the chat down by a page', defaultBindings: ['pagedown', 'alt+down'] },
+      { id: 'scroll.bottom', label: 'Go to the end of the chat', defaultBindings: ['ctrl+end'] },
+      { id: 'scroll.top', label: 'Go to the start of the chat', defaultBindings: ['ctrl+home'] },
+      { id: 'blocks.actions', label: 'Copy, save or bookmark a reply or its code', defaultBindings: ['alt+a'] },
     ],
   });
 
@@ -1111,6 +1121,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     modalResolve: null,
     search: { active: false, query: '', matchIndex: 0 },
     chatSearch: undefined,
+    fileSearch: { isAskingForMore: false },
     slashCompletionIndex: 0,
     slashSelectionMoved: false,
     decisionModel: {},
@@ -1144,6 +1155,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     pendingPluginPrompts: [],
     questionProgress: new Map(),
     dismissedSuggestion: undefined,
+    retriedReply: undefined,
     pluginStatusItems: new Map(),
     pluginWidgets: new Map(),
     usage: new UsageHistories(),
@@ -1265,6 +1277,8 @@ function shownCommand(s: TuiSessionState, { command, startedAt, stop }: RunningC
 /** The line about what takes long, with the key that ends it: a command typed with `!`, or what GoodVibes works on. */
 export function shownWaiting(s: TuiSessionState): WaitingLine | undefined {
   const st = s.client.getState();
+  const ending = endingLine(st);
+  if (ending !== undefined) return { text: sanitizeDisplayText(ending) };
   const work = waitingWork(st.waitingCalls);
   const command = s.typedCommands.get(s.activeSessionId);
   if (command) return shownCommand(s, command, work.length);
@@ -1288,7 +1302,7 @@ export function stopActiveSession(s: TuiSessionState, setTransientStatus: (msg: 
     setTransientStatus(sanitizeDisplayText(whyNotDone('The reply could not be stopped', err)));
   });
   // Another program can take some seconds, which the line above the composer shows.
-  if (getActiveSession(s).driverId === 'native') setTransientStatus('Cancelled active turn');
+  if (getActiveSession(s).driverId === 'native') setTransientStatus('You stopped the reply');
 }
 
 /** What the program expects the user to say next, while the message box is empty. */
@@ -1943,9 +1957,18 @@ function showNextLinks(s: TuiSessionState, hiding: readonly HidingGroup[], { foc
   return isAbove || isBelow;
 }
 
+/** The reply that failed, while it is the last of the chat and nothing goes on there since: something can be done about it. */
+function replyToMendNow(s: TuiSessionState): string | undefined {
+  const last = activeMessages(s).at(-1);
+  if (last?.role !== 'assistant' || last.deliveryState !== 'failed' || last.id === s.retriedReply || isTurnRunning(s)) return undefined;
+  return s.entered.some(({ sessionId }) => sessionId === s.activeSessionId) ? undefined : last.id;
+}
+
 function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows: readonly TranscriptRow[]; readonly hiding: readonly HidingGroup[] } {
   const hiding: HidingGroup[] = [];
-  const canSelect = (row: TranscriptRow): row is Line => isLine(row) && (row[0]?.opens ?? row[0]?.folds) !== undefined;
+  const failedReply = replyToMendNow(s);
+  const canSelect = (row: TranscriptRow): row is Line =>
+    isLine(row) && (row[0]?.opens ?? row[0]?.folds ?? row[0]?.offers?.way) !== undefined;
   const mayHaveLinks = (row: TranscriptRow): boolean => (isRowGroup(row) ? row.links().length > 0 || row.hidesLinks() : canSelect(row));
   s.blockStarts = undefined;
   if (!s.transcriptBlocks.some((b) => b.kind === 'tree') && !s.transcriptLines.some(mayHaveLinks)) {
@@ -1974,7 +1997,8 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
     group.select(selected, selectedLook);
   };
   const pushSelectable = (line: Line): void => {
-    const source = (line[0]!.opens ?? line[0]!.folds)!.id;
+    const { opens, folds, offers } = line[0]!;
+    const source = (opens ?? folds)?.id ?? `${offers?.replyId}:${offers?.way}`;
     const nth = (timesSeen.get(source) ?? 0) + 1;
     timesSeen.set(source, nth);
     const block = textRowBlock(line, `${source}:${nth}`, treeLines.length)!;
@@ -1991,6 +2015,8 @@ function layOut(s: TuiSessionState, ctx: TurnTreePaintContext): { readonly rows:
   const pushText = (count: number): void => {
     for (const end = Math.min(s.transcriptLines.length, textRow + count); textRow < end; textRow += 1) {
       const row = s.transcriptLines[textRow]!;
+      const offers = isLine(row) ? row[0]?.offers : undefined;
+      if (offers && offers.replyId !== failedReply) continue;
       if (canSelect(row)) {
         pushSelectable(row);
         continue;
@@ -2216,7 +2242,7 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
       case 'lines': return block.lines;
       case 'markdown': return renderMarkdownBlock(s, block);
       case 'card': return cardRows(s, block);
-      case 'end': return drawReplyEnd(s, block.end);
+      case 'end': return drawReplyEnd(s, block);
       case 'tree': return [];
     }
   })();
@@ -2224,19 +2250,24 @@ function drawBlock(s: TuiSessionState, block: TranscriptBlock): readonly Transcr
   return rows;
 }
 
-function drawReplyEnd(s: TuiSessionState, { usage, state, error }: ReplyEnd): readonly string[] {
+function drawReplyEnd(s: TuiSessionState, { endOf, end: { usage, state, error } }: Extract<TranscriptBlock, { kind: 'end' }>): readonly TranscriptRow[] {
   const theme = getTuiTheme(s);
+  const failedRows = (reason: string): readonly TranscriptRow[] => {
+    const asked = activeMessages(s).findLast((m) => m.role === 'user');
+    return failedReplyRows({
+      id: endOf,
+      reason,
+      isOfProgram: programOf(getActiveSession(s)) !== undefined,
+      canRetry: asked !== undefined && !asked.ownTurn,
+      key: keyOfAction(s.keybindings, 'work-tree.focus', 'Alt+Up'),
+    }, theme, s.deps.noColor, s.getSize().cols);
+  };
   const cost = usage && costText(usage);
   return [
     ...(usage && s.showUsage ? [ansiWrap(theme.muted, `[usage: ${usage.inputTokens} in / ${usage.outputTokens} out${cost ? ` · ${cost}` : ''}]`)] : []),
-    ...(state === 'cancelled' ? [ansiWrap(theme.warning, '[Turn cancelled]')] : []),
-    ...(state === 'failed' && error ? renderTurnFailureLines(error, theme, s.deps.noColor, endedForSignIn(error) ? programToSignInTo(s) : undefined) : ['']),
+    ...(state === 'cancelled' ? [ansiWrap(theme.warning, '[Stopped]')] : []),
+    ...(state === 'failed' && error ? failedRows(error) : ['']),
   ];
-}
-
-function programToSignInTo(s: TuiSessionState): string | undefined {
-  const program = programOf(getActiveSession(s));
-  return program?.acpAgentId ?? program?.driverId;
 }
 
 export function pruneTranscriptOverflow(s: TuiSessionState): void {

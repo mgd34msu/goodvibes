@@ -1,7 +1,4 @@
-/** Reads pictures, PDFs and Office files, in the process that `media-worker.ts` starts for it. */
-import { NoRoomError } from './archive.ts';
-import { officeText } from './office-text.ts';
-import type { OfficeKind } from './office.ts';
+/** Reads pictures and PDFs, in the process that `media-worker.ts` starts for it. */
 import { takePart } from './packed-files.ts';
 import type { PagePictures, PdfPage, PdfPagePart, PdfWords } from './pdf.ts';
 import { pagesOfPdf, partOfPdf, picturesOfPdf } from './pdf-reader.ts';
@@ -18,16 +15,6 @@ export interface MediaTasks {
   readonly pdfSizes: { readonly given: { readonly path: string } | { readonly bytes: Uint8Array }; readonly result: ReadonlyArray<readonly [number, number]> };
   readonly pdfPart: { readonly given: PdfPagePart & { readonly path: string }; readonly result: Picture };
   readonly pdfWords: { readonly given: { readonly path: string; readonly first: number; readonly last: number }; readonly result: ReadonlyArray<readonly PdfWords[]> };
-  readonly officeText: {
-    readonly given: {
-      readonly kind: OfficeKind;
-      /** Where the file is, or the file itself. */
-      readonly file: string | Uint8Array;
-      readonly maxUnpackedBytes: number;
-    };
-    /** `problem`: the file itself is at fault, so another try gives the same. */
-    readonly result: { readonly text: string } | { readonly problem: string };
-  };
 }
 
 export type MediaTask = keyof MediaTasks;
@@ -51,14 +38,6 @@ async function done(request: MediaRequest): Promise<MediaTasks[MediaTask]['resul
     case 'pdfSizes': return pageSizesOfPdf('bytes' in request.given ? request.given.bytes : await fileAt(request.given.path));
     case 'pdfPart': return pictureOfPart(await fileAt(request.given.path), request.given);
     case 'pdfWords': return wordsOfPdf(await fileAt(request.given.path), request.given.first, request.given.last);
-    case 'officeText': {
-      const { kind, file, maxUnpackedBytes } = request.given;
-      return officeText(kind, typeof file === 'string' ? await fileAt(file) : file, maxUnpackedBytes)
-        .then((text) => ({ text }), (err: unknown) => {
-          if (err instanceof NoRoomError) throw err;
-          return { problem: err instanceof Error ? err.message : String(err) };
-        });
-    }
   }
 }
 

@@ -1,6 +1,6 @@
 /** What Muse keeps of a conversation, one item for each message, thought and step, put together to messages. */
-import type { AttachmentRecord } from '@goodvibes/contracts';
-import { describeTaskList, readTaskList, storedAttachment, type StoredMessages } from '@goodvibes/driver-core';
+import { describeTaskList, readTaskList, type StoredMessages } from '@goodvibes/driver-core';
+import type { FilesOf } from './stored-files.ts';
 
 export type Json = Readonly<Record<string, unknown>>;
 
@@ -15,13 +15,13 @@ export const time = (value: unknown): number | undefined => {
   return Number.isFinite(at) && at > 0 ? at : undefined;
 };
 
-export function putItem(said: StoredMessages, item: Json, planId: string): void {
+export async function putItem(said: StoredMessages, item: Json, planId: string, filesOf: FilesOf): Promise<void> {
   const { kind, status } = item;
   if (item['retracted'] === true) return;
   const at = time(item['recordedAt']);
   if (kind === 'userMessage') {
     const sent = words(item['displayText'], item['text'], textIn(item['content'])) ?? '';
-    said.user(sent, at, picturesIn(item), words(item['commandId'], item['itemId']));
+    said.user(sent, at, await filesOf(item), words(item['commandId'], item['itemId']));
   } else if (kind === 'agentMessage' || kind === 'message') {
     said.text(words(item['text'], textIn(item['content'])) ?? '', at);
   } else if (kind === 'reasoning' || kind === 'thinking') {
@@ -35,12 +35,6 @@ export function putItem(said: StoredMessages, item: Json, planId: string): void 
 }
 
 const textIn = (content: unknown): string => records(content).flatMap((part) => words(part['text']) ?? []).join('\n');
-
-function picturesIn(item: Json): readonly AttachmentRecord[] {
-  return records(item['content']).flatMap((part, i) => (part['type'] === 'image'
-    ? storedAttachment(`${String(item['itemId'])}-${i}`, 'picture', String(part['mediaType'] ?? ''), String(part['base64Data'] ?? '')) ?? []
-    : []));
-}
 
 function putCall(said: StoredMessages, item: Json, planId: string, at: number | undefined): void {
   const { status } = item;

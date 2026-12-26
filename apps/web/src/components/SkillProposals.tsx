@@ -8,7 +8,9 @@ import {
 import { proposalSourceLine, type SkillProposal } from '@goodvibes/contracts/board';
 import { isRead, useListReading } from '../lib/readings.ts';
 import { emptiedSince } from '../lib/typed-text.ts';
+import { Field } from './FormField.tsx';
 import { ListEnd } from './ListEnd.tsx';
+import { MarkdownMessage } from './MarkdownMessage.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { SwitchedOff } from './SwitchedOff.tsx';
 
@@ -61,20 +63,16 @@ export function SkillProposals({ client, call, state, onNotify, onError }: {
 
   return (
     <div className="gv-card gv-dest-stack" style={{ gap: 8 }}>
-      <strong>Proposed skills{reading?.isShown ? ` (${total})` : ''}</strong>
+      <strong>Proposed Skills{reading?.isShown ? ` (${total})` : ''}</strong>
       <span className="gv-muted" style={{ fontSize: 12 }}>
         GoodVibes writes them down from your conversations. An agent uses one only after you take it.
       </span>
       <ReadingLine reading={reading} what="The proposals" onLoad={load} />
       {isRead(reading) && total === 0 && <div className="gv-muted">No proposals at the moment.</div>}
       {proposals.length > 0 && (
-        <input
-          className="gv-input"
-          aria-label="Why you turn a proposal down"
-          placeholder="Why you turn one down (if you like)"
-          value={reason}
-          onChange={(event) => setReason(event.target.value)}
-        />
+        <Field label="Why you turn one down (if you like)">
+          <input className="gv-input" value={reason} onChange={(event) => setReason(event.target.value)} />
+        </Field>
       )}
       <div className="gv-long-list">
         {proposals.map((proposal) => {
@@ -85,7 +83,7 @@ export function SkillProposals({ client, call, state, onNotify, onError }: {
               <strong>{proposal.name}</strong>
               <div style={{ fontSize: 12, marginTop: 2 }}>{proposal.description}</div>
               {source && <div style={{ color: 'var(--warn)', fontSize: 12, marginTop: 4 }}>{source}</div>}
-              {isOpen && <pre className="gv-code" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>{proposal.body}</pre>}
+              {isOpen && <div className="gv-markdown" style={{ marginTop: 6, fontSize: 13 }}><MarkdownMessage content={proposal.body} /></div>}
               <div className="gv-row-wrap" style={{ marginTop: 6 }}>
                 <button type="button" className="gv-btn" aria-expanded={isOpen} onClick={() => setOpenId(isOpen ? undefined : proposal.id)}>
                   {isOpen ? 'Hide the skill' : 'Read the skill'}

@@ -82,6 +82,8 @@ export interface ClientRuntimeState {
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
   readonly failedModules?: readonly FailedModule[] | undefined;
+  /** This service was told to end, and still works until something is over: for what it waits, as a sentence. */
+  readonly endsAfter?: string | undefined;
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
@@ -192,7 +194,7 @@ export function setOwnRecordEntry<V>(
   return next;
 }
 
-function deleteOwnRecordEntry<V>(
+export function deleteOwnRecordEntry<V>(
   record: Readonly<Record<string, V>>,
   key: string,
 ): Record<string, V> {
@@ -221,7 +223,7 @@ function recordDeletedSessionCursor(
   return next;
 }
 
-function recordMessageCursors(
+export function recordMessageCursors(
   prev: Readonly<Record<string, number>> | undefined,
   messageIds: readonly string[],
   eventSeq: number | undefined,
@@ -449,6 +451,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     approvals: snap.approvals,
     pendingSecretPrompts,
     failedModules: snap.failedModules,
+    endsAfter: snap.endsAfter,
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
@@ -887,6 +890,13 @@ function upsertMessage(list: readonly MessageRecord[], item: MessageRecord): Mes
   return copy;
 }
 
+/** A piece of a running reply came that goes on after something that is missing here. */
+const withTextToLoad = (state: ClientRuntimeState, sessionId: string): ClientRuntimeState => ({
+  ...state,
+  needsResync: true,
+  resyncSessionIds: addResyncSessionId(state.resyncSessionIds, sessionId),
+});
+
 function mergeDeltaText(existing: string, delta: string, offset?: number, isEphemeral = false): string {
   if (offset === undefined || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
     return existing + delta;
@@ -1290,22 +1300,18 @@ export function applySessionEvent(
     }
     case 'turn.delta': {
       const prev = getOwn(state.messagesBySession, ev.sessionId);
-      if (!prev) return state;
-      let changed = false;
-      const updated = prev.map((m) => {
-        if (m.id === ev.assistantMessageId && m.deliveryState === 'streaming') {
-          changed = true;
-          const content = mergeDeltaText(m.content, ev.delta, ev.offset, isEphemeral);
-          return {
+      const reply = prev?.find((m) => m.id === ev.assistantMessageId && m.deliveryState === 'streaming');
+      if (!prev || !reply) return state;
+      if (!isEphemeral && (ev.offset ?? 0) > reply.content.length) return withTextToLoad(state, ev.sessionId);
+      const content = mergeDeltaText(reply.content, ev.delta, ev.offset, isEphemeral);
+      const updated = prev.map((m) => (m === reply
+        ? {
             ...withParts(m, (parts) => addTextPart(parts, m.content.length, content.slice(m.content.length), effectiveTs)),
             content,
             deliveryState: 'streaming' as const,
             updatedAt: Math.max(m.updatedAt, effectiveTs),
-          };
-        }
-        return m;
-      });
-      if (!changed) return state;
+          }
+        : m));
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
       return {
         ...state,
@@ -1325,6 +1331,7 @@ export function applySessionEvent(
         return state;
       }
       const prev = getOwn(state.thinkingByMessage, ev.assistantMessageId) ?? existingMsg?.thinking ?? '';
+      if (existingMsg && !isEphemeral && (ev.offset ?? 0) > prev.length) return withTextToLoad(state, ev.sessionId);
       const thinking = mergeDeltaText(prev, ev.delta, ev.offset, isEphemeral);
       const nextMsg = existingMsg && withParts(existingMsg, (parts) => addThinkingPart(parts, prev.length, thinking.slice(prev.length), effectiveTs));
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
@@ -1345,13 +1352,7 @@ export function applySessionEvent(
         if (prev === undefined) return state;
         const msg = prev.find((m) => m.id === ev.assistantMessageId);
         if (msg && msg.deliveryState !== 'streaming') return state;
-        if (!msg || msg.content.length < expectedEnd) {
-          return {
-            ...state,
-            needsResync: true,
-            resyncSessionIds: addResyncSessionId(state.resyncSessionIds, ev.sessionId),
-          };
-        }
+        if (!msg || msg.content.length < expectedEnd) return withTextToLoad(state, ev.sessionId);
         const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
         return nextMsgCursors
           ? { ...state, messageCursorById: nextMsgCursors }
@@ -1362,13 +1363,7 @@ export function applySessionEvent(
       const hasThinkingTracking = prev !== undefined || hasOwn(state.thinkingByMessage, ev.assistantMessageId);
       if (!hasThinkingTracking) return state;
       const currentThinking = getOwn(state.thinkingByMessage, ev.assistantMessageId) ?? existingMsg?.thinking ?? '';
-      if (currentThinking.length < expectedEnd) {
-        return {
-          ...state,
-          needsResync: true,
-          resyncSessionIds: addResyncSessionId(state.resyncSessionIds, ev.sessionId),
-        };
-      }
+      if (currentThinking.length < expectedEnd) return withTextToLoad(state, ev.sessionId);
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
       return nextMsgCursors
         ? { ...state, messageCursorById: nextMsgCursors }
@@ -1381,14 +1376,15 @@ export function applySessionEvent(
         return state;
       }
       const messages = getOwn(state.messagesBySession, ev.sessionId);
+      const isOfTurn = (m: MessageRecord): boolean => m.role === 'assistant' && m.turnId === ev.turnId;
+      const cursors = recordMessageCursors(state.messageCursorById, messages?.filter(isOfTurn).map(({ id }) => id) ?? [], eventSeq);
       return {
         ...state,
         ...(messages ? {
           messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, messages.map((m) => (
-            m.role === 'assistant' && m.turnId === ev.turnId
-              ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) }
-              : m))),
+            isOfTurn(m) ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) } : m))),
         } : {}),
+        ...(cursors ? { messageCursorById: cursors } : {}),
         ...(ev.isOfEarlierTurn ? {} : {
           sessions: changeSession(state.sessions, ev.sessionId, (s) => ({ ...s, lastUsage: ev.usage, updatedAt: effectiveTs })),
           lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage),
@@ -1712,6 +1708,8 @@ export function applySessionEvent(
       return { ...state, programAccounts: ev.programAccounts };
     case 'settings.failed_modules':
       return { ...state, failedModules: ev.failedModules };
+    case 'service.ending':
+      return { ...state, endsAfter: ev.waitsFor };
     default:
       // Custom broadcast events (e.g. phone.command, plugin.notify, plugin.prompt, plugin.event)
       // or unknown future event variants leave core ClientRuntimeState intact.

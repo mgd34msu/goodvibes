@@ -6,13 +6,14 @@ import {
   firstChars,
   foldSearchText,
   type GoodVibesModule,
+  ledSoOnly,
   shortTitle,
   textPiece,
   unrefTimer,
 } from '@goodvibes/contracts';
 import { matchOfWord, rowsWithWord, runSchemaMigrations, searchedWords, wordsOf, type IndexedTexts } from '@goodvibes/kernel';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
-import { connectionsOf, type KnowledgeConnections } from './connections.ts';
+import { connectionsOf, edgesOf, relationOf, type KnowledgeConnections, type KnowledgeEdgeRow } from './connections.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
 import {
@@ -582,7 +583,7 @@ export class KnowledgeGraphStore {
             fromNodeId: edge.from_id,
             toNodeId: edge.to_id,
             seedNodeId: seed.node.id,
-            relation: edge.relation,
+            relation: relationOf(edge.relation),
             direction,
           },
         });
@@ -1118,25 +1119,28 @@ export class KnowledgeGraphStore {
     if (!fromExists || !toExists) {
       throw new Error(`Cannot link unknown knowledge node(s): ${fromId} -> ${toId}`);
     }
+    const rel = relationOf(relation);
+    if (!/[^\s_\p{Pd}]/u.test(rel)) {
+      throw new Error('Say how the two entries belong together, such as "depends on".');
+    }
+    const same = edgesOf(this.db.query<KnowledgeEdgeRow, [string, string]>(
+      'SELECT * FROM mod_knowledge_edges WHERE from_id = ? AND to_id = ? ORDER BY created_at DESC, rowid DESC',
+    ).all(fromId, toId)).find((edge) => edge.relation === rel);
+    if (same) return same;
     const id = `ke_${randomUUID().slice(0, 10)}`;
     const createdAt = Date.now();
-    const rel = relation.trim();
-    if (!rel) {
-      throw new Error('Knowledge edge relation is required');
-    }
     this.db.query('INSERT INTO mod_knowledge_edges (id, from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?, ?)')
       .run(id, fromId, toId, rel, createdAt);
     this.onListChanged?.();
     return { id, fromId, toId, relation: rel, createdAt };
   }
 
-  /** The first nodes that `listNodes` finds with the links between them, and how many it finds in all. */
+  /** The first nodes that `listNodes` finds with the links between them, and how many nodes it finds in all. */
   getGraph(opts?: Parameters<KnowledgeGraphStore['listNodes']>[0]): {
     readonly nodes: readonly KnowledgeNode[];
     /** With an offset also those that lead to the nodes before it, so that all parts together have every link. */
     readonly edges: readonly KnowledgeEdge[];
     readonly totalNodeCount: number;
-    readonly totalEdgeCount: number;
   } {
     const { nodes, total: totalNodeCount } = this.listNodes({ ...opts, limit: opts?.limit ?? 80 });
     let edges: KnowledgeEdge[] = [];
@@ -1147,10 +1151,7 @@ export class KnowledgeGraphStore {
         before.push(...this.listNodes({ ...opts, limit, offset, bodyChars: 0 }).nodes.map(({ id }) => id));
       }
       const here = nodes.map(({ id }) => id);
-      const edgeRows = this.db.query<
-        { id: string; from_id: string; to_id: string; relation: string; created_at: number },
-        string[]
-      >(
+      edges = edgesOf(this.db.query<KnowledgeEdgeRow, string[]>(
         `SELECT id, from_id, to_id, relation, created_at FROM (
            SELECT rowid AS place, * FROM mod_knowledge_edges
            WHERE from_id IN (SELECT value FROM json_each(?)) AND to_id IN (SELECT value FROM json_each(?))
@@ -1158,30 +1159,9 @@ export class KnowledgeGraphStore {
            SELECT rowid AS place, * FROM mod_knowledge_edges
            WHERE to_id IN (SELECT value FROM json_each(?)) AND from_id IN (SELECT value FROM json_each(?))
          ) ORDER BY created_at DESC, place DESC`,
-      ).all(JSON.stringify(here), JSON.stringify([...here, ...before]), JSON.stringify(here), JSON.stringify(before));
-      edges = edgeRows.map((e) => ({
-        id: e.id,
-        fromId: e.from_id,
-        toId: e.to_id,
-        relation: e.relation,
-        createdAt: e.created_at,
-      }));
+      ).all(JSON.stringify(here), JSON.stringify([...here, ...before]), JSON.stringify(here), JSON.stringify(before)));
     }
-    if (opts?.excludeBrowserHistory) {
-      const filter = { excludeBrowserHistory: true };
-      const { clauses: fClauses, params: fParams } = buildNodeFilterWhere('nf', filter);
-      const { clauses: tClauses, params: tParams } = buildNodeFilterWhere('nt', filter);
-      const eWhere = [...fClauses, ...tClauses].join(' AND ');
-      const totalEdgeCount = this.db.query<{ c: number }, string[]>(
-        `SELECT COUNT(*) AS c FROM mod_knowledge_edges e
-         JOIN mod_knowledge_nodes nf ON nf.id = e.from_id
-         JOIN mod_knowledge_nodes nt ON nt.id = e.to_id
-         ${eWhere ? `WHERE ${eWhere}` : ''}`,
-      ).get(...fParams, ...tParams)?.c ?? edges.length;
-      return { nodes, edges, totalNodeCount, totalEdgeCount };
-    }
-    const totalEdgeCount = this.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_knowledge_edges').get()?.c ?? edges.length;
-    return { nodes, edges, totalNodeCount, totalEdgeCount };
+    return { nodes, edges, totalNodeCount };
   }
 
   buildPacket(opts: {
@@ -1266,16 +1246,13 @@ export class KnowledgeGraphStore {
     const r = this.db.query<RawKnowledgeNodeRow, [string]>('SELECT * FROM mod_knowledge_nodes WHERE id = ?').get(id);
     if (!r) return undefined;
     const edgeLimit = clampKnowledgeInt(opts?.maxEdges, 500, 1, 2_000);
-    let edgeRows: Array<{ id: string; from_id: string; to_id: string; relation: string; created_at: number }>;
+    let edgeRows: KnowledgeEdgeRow[];
     if (opts?.excludeBrowserHistory) {
       const filter = { excludeBrowserHistory: true } as const;
       const { clauses: fClauses, params: fParams } = buildNodeFilterWhere('nf', filter);
       const { clauses: tClauses, params: tParams } = buildNodeFilterWhere('nt', filter);
       const eWhere = [...fClauses, ...tClauses].join(' AND ');
-      edgeRows = this.db.query<
-        { id: string; from_id: string; to_id: string; relation: string; created_at: number },
-        (string | number)[]
-      >(
+      edgeRows = this.db.query<KnowledgeEdgeRow, (string | number)[]>(
         `SELECT e.id, e.from_id, e.to_id, e.relation, e.created_at
          FROM mod_knowledge_edges e
          JOIN mod_knowledge_nodes nf ON nf.id = e.from_id
@@ -1285,23 +1262,13 @@ export class KnowledgeGraphStore {
          LIMIT ?`,
       ).all(id, id, ...fParams, ...tParams, edgeLimit);
     } else {
-      edgeRows = this.db.query<
-        { id: string; from_id: string; to_id: string; relation: string; created_at: number },
-        [string, string, number]
-      >(
+      edgeRows = this.db.query<KnowledgeEdgeRow, [string, string, number]>(
         'SELECT * FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
       ).all(id, id, edgeLimit);
     }
-    const edges = edgeRows.map((e) => ({
-      id: e.id,
-      fromId: e.from_id,
-      toId: e.to_id,
-      relation: e.relation,
-      createdAt: e.created_at,
-    }));
     return {
       node: rowToKnowledgeNode(r),
-      edges,
+      edges: edgesOf(edgeRows),
     };
   }
 
@@ -1719,7 +1686,7 @@ export function createKnowledgeModule(
       ctx.registerRpc({
         method: 'knowledge.graph',
         riskClass: 'read',
-        description: 'Return knowledge graph nodes, without their texts, and the edges between them for visual map rendering, page by page, and how many there are in all',
+        description: 'Return knowledge graph nodes, without their texts, and the edges between them for visual map rendering, page by page, and how many nodes there are in all',
         inputSchema: z.object({
           space: z.string().max(MAX_KNOWLEDGE_SPACE_CHARS).optional(),
           query: z.string().max(MAX_KNOWLEDGE_SEARCH_QUERY_CHARS).optional(),
@@ -2090,18 +2057,12 @@ export function createKnowledgeModule(
             const projectId = (trimmedSessionId ? options?.getSessionProjectId?.(trimmedSessionId)?.trim() : undefined)
               || (rawSessionId && rawSessionId !== trimmedSessionId ? options?.getSessionProjectId?.(rawSessionId)?.trim() : undefined);
             if (!projectId) {
-              return {
-                output: 'Non-owner session cannot search owner knowledge without a scoped project.',
-                isError: true,
-              };
+              return { output: ledSoOnly('search the knowledge of its project, and it has no project'), isError: true };
             }
             allowedSpace = `project:${projectId}`;
             const requestedSpace = parsed.space?.trim();
             if (requestedSpace && requestedSpace !== allowedSpace) {
-              return {
-                output: `Non-owner session cannot search knowledge space "${requestedSpace}"; only "${allowedSpace}" is permitted.`,
-                isError: true,
-              };
+              return { output: ledSoOnly(`search the knowledge of its project ("${allowedSpace}"), not "${requestedSpace}"`), isError: true };
             }
             effectiveSpace = allowedSpace;
           }
@@ -2209,18 +2170,12 @@ export function createKnowledgeModule(
             const projectId = (trimmedSessionId ? options?.getSessionProjectId?.(trimmedSessionId)?.trim() : undefined)
               || (rawSessionId && rawSessionId !== trimmedSessionId ? options?.getSessionProjectId?.(rawSessionId)?.trim() : undefined);
             if (!projectId) {
-              return {
-                output: 'Non-owner session cannot resolve knowledge aliases without a scoped project.',
-                isError: true,
-              };
+              return { output: ledSoOnly('look up names in the knowledge of its project, and it has no project'), isError: true };
             }
             allowedSpace = `project:${projectId}`;
             const requestedSpace = parsed.space?.trim();
             if (requestedSpace && requestedSpace !== allowedSpace) {
-              return {
-                output: `Non-owner session cannot resolve knowledge aliases in space "${requestedSpace}"; only "${allowedSpace}" is permitted.`,
-                isError: true,
-              };
+              return { output: ledSoOnly(`look up names in the knowledge of its project ("${allowedSpace}"), not in "${requestedSpace}"`), isError: true };
             }
             effectiveSpace = allowedSpace;
           }
@@ -2233,10 +2188,7 @@ export function createKnowledgeModule(
           });
           if (res.resolved && res.node) {
             if (allowedSpace && res.node.space !== allowedSpace) {
-              return {
-                output: `Non-owner session cannot resolve alias "${parsed.name}" outside "${allowedSpace}".`,
-                isError: true,
-              };
+              return { output: ledSoOnly(`look up names in the knowledge of its project ("${allowedSpace}"), and "${parsed.name}" is not in it`), isError: true };
             }
             const nonOwnerWriter = res.node.writtenBy && res.node.writtenBy !== 'owner' ? res.node.writtenBy : undefined;
             const isUntrusted = isUntrustedKnowledgeSpace(res.node.space) || Boolean(nonOwnerWriter);
@@ -2309,17 +2261,11 @@ export function createKnowledgeModule(
             const projectId = (trimmedSessionId ? options?.getSessionProjectId?.(trimmedSessionId)?.trim() : undefined)
               || (rawSessionId && rawSessionId !== trimmedSessionId ? options?.getSessionProjectId?.(rawSessionId)?.trim() : undefined);
             if (!projectId) {
-              return {
-                output: 'Non-owner session cannot commit work plan updates without a scoped project.',
-                isError: true,
-              };
+              return { output: ledSoOnly('change the work plans of its project, and it has no project'), isError: true };
             }
             const allowedSpace = `project:${projectId}`;
             if (normalizedSpaceId !== allowedSpace) {
-              return {
-                output: `Non-owner session cannot commit work plan updates in space "${normalizedSpaceId}"; only "${allowedSpace}" is permitted.`,
-                isError: true,
-              };
+              return { output: ledSoOnly(`change the work plans of its project ("${allowedSpace}"), not those of "${normalizedSpaceId}"`), isError: true };
             }
           }
           const writtenBy = nonOwner

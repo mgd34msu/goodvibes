@@ -1,0 +1,106 @@
+/** The pages that are open in the browser GoodVibes uses, and opening another one. */
+import { useState } from 'react';
+import { Trash2 } from 'lucide-react';
+import { firstChars } from '@goodvibes/contracts';
+import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
+import { useAct } from '../lib/use-act.ts';
+import { useClientCalls, type ScreenPart } from '../lib/use-client-calls.ts';
+import { AS_TYPED, Field } from './FormField.tsx';
+import { ConfirmDialog } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
+import { SwitchedOff } from './SwitchedOff.tsx';
+
+const EXCERPT_CHARS = 220;
+
+interface OpenPage {
+  readonly pageId: string;
+  readonly url: string;
+  readonly title: string;
+  readonly textExcerpt: string;
+}
+
+export function BrowserPages({ client, call, isConnected, onNotify }: ScreenPart) {
+  const [pages, setPages] = useState<readonly OpenPage[]>([]);
+  const [address, setAddress] = useState('');
+  const [closing, setClosing] = useState<OpenPage>();
+  const { readings, read } = useReadings(client);
+  const { tellError } = useClientCalls(client, onNotify);
+  const { act, isBusy } = useAct(client, onNotify, () => {
+    setPages([]);
+    setClosing(undefined);
+  });
+  const reading = readings['pages'];
+  const isOff = isBusy || !isConnected;
+  const load = (why: WhyRead): void => void read<{ readonly pages: readonly OpenPage[] }>('pages', 'browser.list', {}, (answer) => setPages(answer.pages), why);
+  useReadingByItself(client, isConnected, undefined, load);
+
+  const open = (): Promise<boolean> => act(async () => {
+    const emptied = emptiedSince();
+    await call('browser.open', { url: address.trim() });
+    setAddress(emptied(address));
+    load({ isChanged: true });
+    return 'The page is open.';
+  });
+  const close = ({ pageId }: OpenPage): Promise<boolean> => act(async () => {
+    await call('browser.close', { pageId });
+    load({ isChanged: true });
+    return 'The page is closed.';
+  });
+
+  if (reading?.isOff) {
+    return (
+      <SwitchedOff client={client} call={call} moduleId="mod-browser" onOn={() => load({ isByPerson: true })} onError={tellError}>
+        The browser that GoodVibes opens pages in is switched off.
+      </SwitchedOff>
+    );
+  }
+  return (
+    <div className="gv-dest-grid">
+      <form
+        className="gv-card"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (address.trim() && !isOff) void open();
+        }}
+      >
+        <strong>Open a Page</strong>
+        <Field label="Address" help="It opens in the browser on the computer GoodVibes runs on, where the agent can use it.">
+          <span className="gv-row">
+            <input {...AS_TYPED} className="gv-input" style={{ flex: 1, minWidth: 0 }} placeholder="https://example.com" value={address} onChange={(event) => setAddress(event.target.value)} />
+            <button type="submit" className="gv-btn gv-btn-accent" disabled={isOff || !address.trim()}>Open</button>
+          </span>
+        </Field>
+      </form>
+      <div className="gv-card">
+        <strong>Open Pages{countOf(pages.length)}</strong>
+        <ReadingLine reading={reading} what="The open pages" onLoad={() => load({ isByPerson: true })} />
+        {isRead(reading) && pages.length === 0 && <div className="gv-muted" style={{ fontSize: 12 }}>No page is open.</div>}
+        {pages.map((page) => (
+          <div key={page.pageId} className="gv-card">
+            <div className="gv-row-between">
+              <strong style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{page.title || page.url}</strong>
+              <button type="button" className="gv-icon-btn" aria-label={`Close ${page.title || page.url}`} disabled={isOff} onClick={() => setClosing(page)}>
+                <Trash2 size={13} />
+              </button>
+            </div>
+            <div className="gv-muted" style={{ fontSize: 11, overflowWrap: 'anywhere' }}>{page.url}</div>
+            <div style={{ fontSize: 12 }}>{firstChars(page.textExcerpt, EXCERPT_CHARS)}</div>
+          </div>
+        ))}
+      </div>
+      <ConfirmDialog
+        open={closing !== undefined}
+        title="Close This Page?"
+        message={`What was typed in "${closing?.title || closing?.url || ''}" and not sent is lost.`}
+        confirmLabel="Close It"
+        danger
+        onCancel={() => setClosing(undefined)}
+        onConfirm={() => {
+          setClosing(undefined);
+          if (closing) void close(closing);
+        }}
+      />
+    </div>
+  );
+}

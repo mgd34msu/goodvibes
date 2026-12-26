@@ -2399,7 +2399,7 @@ export function createFleetModule(
           if (isNonOwnerUserPrincipalFilter(readFilter)) {
             const hasScope = readFilter?.sessionId !== undefined || readFilter?.allowedSessionIds !== undefined;
             if (!hasScope || !p.sessionId) {
-              throw new Error('Forbidden: non-owner user principal must bind registered fleet nodes to an allowed session');
+              throw new Error('Forbidden: this sign-in can only add what runs in one of its chats');
             }
           }
           const parentNode = p.parentId !== undefined ? fleet.getProcessNode(p.parentId) : undefined;

@@ -2,7 +2,7 @@ import { dirname } from 'node:path';
 import type { KeptOfChat } from '@goodvibes/client-runtime';
 import { costText, type Cost, type ProgramServerRef, type ToolOutputInfo } from '@goodvibes/contracts';
 import { inTurn, NOTHING_TO_DO, privateFile, type Steps } from '../files-beside.ts';
-import { readRegularPrivateFile } from '../private-state-file.ts';
+import { readPrivateJson, whyNotReadable, type PrivateJson } from '../private-state-file.ts';
 import type { UnansweredMessage } from '../send-message.ts';
 import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import {
@@ -14,6 +14,7 @@ import {
   type FoldedCode,
   type FullTable,
   type Line,
+  type OfferedWay,
 } from './cell-grid.ts';
 import { paintToolBody, type PaintedBody, type ToolBody } from './code-rows.ts';
 import { isRowGroup, type RowGroup } from './row-group.ts';
@@ -397,7 +398,7 @@ export const GUTTER_X = 3;
 
 export interface PaintedWorkTreeBlock {
   readonly id: string;
-  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code';
+  readonly kind: 'turn' | 'lane' | 'bead' | 'table' | 'code' | 'way';
   readonly startRow: number;
   readonly endRow: number;
   /** What copying it gives. A tool call only has its name here; what it gave back may have to be fetched. */
@@ -417,6 +418,8 @@ export interface PaintedWorkTreeBlock {
   readonly table?: FullTable | undefined;
   /** The long code in a reply that this row ends. */
   readonly code?: FoldedCode | undefined;
+  /** What this row under a failed reply does about it. */
+  readonly offers?: OfferedWay | undefined;
   readonly opensItself?: boolean | undefined;
   /** The row that says how much of an opened call is not shown. */
   readonly moreRow?: number | undefined;
@@ -893,6 +896,7 @@ export interface WorkTreeKeyAction {
   readonly openProcessId?: string | undefined;
   readonly openServer?: ProgramServerRef | undefined;
   readonly openTable?: FullTable | undefined;
+  readonly takeWay?: OfferedWay | undefined;
   /** Code in a reply was folded or unfolded, so replies outside a turn's tree have to be drawn again. */
   readonly redrawReplies?: boolean | undefined;
   readonly scrollToRow?: number | undefined;
@@ -961,12 +965,9 @@ export class WorkTreeFocusController {
 
   enterFocus(blocks: readonly PaintedWorkTreeBlock[], anchorRow?: number): boolean {
     if (blocks.length === 0) return false;
-    if (anchorRow !== undefined) {
-      const candidate = [...blocks].reverse().find((b) => b.startRow <= anchorRow);
-      this.focusedId = (candidate ?? blocks[blocks.length - 1]!).id;
-    } else {
-      this.focusedId = blocks[blocks.length - 1]!.id;
-    }
+    const last = (anchorRow === undefined ? undefined : blocks.findLast((b) => b.startRow <= anchorRow)) ?? blocks.at(-1)!;
+    // Of what can be done about a failed reply, the first thing is the likeliest.
+    this.focusedId = ((last.offers && blocks.find((b) => b.offers)) ?? last).id;
     this.revision += 1;
     return true;
   }
@@ -1053,12 +1054,17 @@ export class WorkTreeFocusController {
       return { handled: false };
     }
 
+    const current = this.findFocused(blocks);
+    if (key.name === 'return' && !current) {
+      // It was meant for the row, not for what is in the message box.
+      this.leaveFocus();
+      return { handled: true, statusNotice: 'This is no longer in the chat' };
+    }
     if (blocks.length === 0) {
       this.leaveFocus();
       return key.name === 'escape' ? { handled: true } : { handled: false, passThrough: true };
     }
 
-    const current = this.findFocused(blocks);
     const idx = current ? blocks.indexOf(current) : -1;
 
     if (key.name === 'escape') {
@@ -1102,6 +1108,9 @@ export class WorkTreeFocusController {
       if (!next) return { handled: true, statusNotice: 'Nothing failed here' };
       this.select(next.id);
       return { handled: true, scrollToRow: next.startRow };
+    }
+    if (current?.offers && (key.name === 'return' || key.name === 'right')) {
+      return key.name === 'return' ? { handled: true, takeWay: current.offers } : { handled: true };
     }
     if (current?.table && (key.name === 'return' || key.name === 'right')) {
       return key.name === 'return' ? { handled: true, openTable: current.table } : { handled: true };
@@ -1189,6 +1198,11 @@ export function readUnanswered(value: unknown): readonly UnansweredMessage[] {
 const MAX_VIEWS = 50;
 const FOLD_STATE = 'fold state';
 
+function foldsIn(value: unknown): FoldStoreSnapshot | undefined {
+  const file = value as FoldStoreSnapshot | null;
+  return file?.version === 1 && file.folds && typeof file.folds === 'object' ? file : undefined;
+}
+
 /** Gives back the same object when it changes nothing. */
 type FoldStoreChange = (left: FoldStoreSnapshot) => FoldStoreSnapshot;
 
@@ -1204,17 +1218,17 @@ export class WorkTreeFoldStore {
 
   constructor(readonly filePath: string) {}
 
-  private readFile(): FoldStoreSnapshot {
-    const raw = readRegularPrivateFile(this.filePath);
-    try {
-      const parsed = raw === null ? null : JSON.parse(raw) as FoldStoreSnapshot | null;
-      if (parsed?.version === 1 && parsed.folds && typeof parsed.folds === 'object') return parsed;
-    } catch { /* ignore corrupt sidecar */ }
-    return { version: 1, folds: {} };
+  private readFile(): PrivateJson<FoldStoreSnapshot> {
+    return readPrivateJson(this.filePath, foldsIn);
   }
 
-  private read(): FoldStoreSnapshot {
-    return this.pending.reduce((left, change) => change(left), this.readFile());
+  /** What is said when it can't be read. */
+  problem(): string | undefined {
+    return whyNotReadable(this.filePath, foldsIn);
+  }
+
+  private read({ value = { version: 1, folds: {} } } = this.readFile(), changes: readonly FoldStoreChange[] = this.pending): FoldStoreSnapshot {
+    return changes.reduce((left, change) => change(left), value);
   }
 
   private change(change: FoldStoreChange): () => Steps {
@@ -1228,7 +1242,8 @@ export class WorkTreeFoldStore {
   private *write(change: FoldStoreChange): Steps {
     const due = this.pending.slice(0, this.pending.indexOf(change) + 1);
     if (due.length === 0) return;
-    const { folds, views = {} } = due.reduce((left, one) => one(left), this.readFile());
+    const before = this.readFile();
+    const { folds, views = {} } = this.read(before, due);
     const bounded = Object.fromEntries(Object.entries(folds).slice(-MAX_FOLD_KEYS).map(([k, v]) => [k, Boolean(v)]));
     const all = Object.entries(views);
     const kept = Object.fromEntries(all.filter(([, view], at) => view.draft || at >= all.length - MAX_VIEWS));
@@ -1236,7 +1251,7 @@ export class WorkTreeFoldStore {
       version: 1,
       folds: bounded,
       ...(Object.keys(kept).length > 0 ? { views: kept } : {}),
-    }, null, 2)}\n`, FOLD_STATE);
+    }, null, 2)}\n`, FOLD_STATE, before);
     this.pending.splice(0, due.length);
   }
 

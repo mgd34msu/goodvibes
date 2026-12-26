@@ -10,6 +10,13 @@ export type StreamingDeltaEvent = Extract<SessionEvent, { type: 'turn.delta' | '
 export type StreamingDeltaKind = StreamingDeltaEvent['type'];
 export type DeltaAckKind = 'text' | 'thinking';
 
+/** What an event says of the reply it is about. */
+interface Reply {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly assistantMessageId: string;
+}
+
 export interface PendingStreamingDelta {
   readonly kind: StreamingDeltaKind;
   readonly sessionId: string;
@@ -338,10 +345,10 @@ export class StreamingDeltaCoalescer {
   }
 
   /** What a very long reply has more than is stored of it, when that is only text. */
-  unstoredText(sessionId: string, turnId: string, assistantMessageId: string): string | undefined {
+  unstoredText({ sessionId, turnId, assistantMessageId }: Reply): PendingStreamingDelta | undefined {
     if (!this.longFlushTimers.has(sessionId)) return undefined;
     if (this.pendingDurable.has(makeSinkStreamKey(sessionId, turnId, assistantMessageId, 'turn.thinking_delta'))) return undefined;
-    return this.pendingDurable.get(makeSinkStreamKey(sessionId, turnId, assistantMessageId, 'turn.delta'))?.delta;
+    return this.pendingDurable.get(makeSinkStreamKey(sessionId, turnId, assistantMessageId, 'turn.delta'));
   }
 
   /** These are stored, except for half a character at the end of one, which waits for its other half. */
@@ -422,14 +429,61 @@ interface DeliveredRange {
   end: number;
 }
 
-/**
- * Per-WebSocket-client tracker of contiguous streaming delta character ranges
- * delivered over the wire, allowing `KernelWsHub` to replace redundant durable
- * `turn.delta` / `turn.thinking_delta` payloads with compact `turn.delta_ack`
- * frames ONLY for clients confirmed to have already received that exact range.
- */
+/** One for all clients, so that it is made into a text only once. */
+const acks = new WeakMap<EventEnvelope, EventEnvelope>();
+
+function ackOf(envelope: EventEnvelope): EventEnvelope {
+  const ack = acks.get(envelope) ?? buildDeltaAckEnvelope(envelope) ?? envelope;
+  acks.set(envelope, ack);
+  return ack;
+}
+
+type Piece = readonly [sessionId: string, turnId: string, assistantMessageId: string, deltaKind: DeltaAckKind, offset: number, length: number];
+
+function pieceIn({ event }: EventEnvelope): Piece | undefined {
+  if ((event.type !== 'turn.delta' && event.type !== 'turn.thinking_delta') || event.offset === undefined) return undefined;
+  return [event.sessionId, event.turnId, event.assistantMessageId, deltaKindFromEventType(event.type), event.offset, event.delta.length];
+}
+
+/** What one client was given of the replies that are being written, piece by piece. */
 export class ClientLiveDeltaTracker {
   private readonly ranges = new Map<string, DeliveredRange>();
+
+  /**
+   * What goes to the client for this event. Of a piece it has already, it only hears that it is stored now. Of one it has
+   * the beginning of, a client that `takesRest` gets the rest: it has to notice when something in front of it is missing.
+   * Nothing for one that is not stored yet and goes on after something the client has missed: that comes with the stored one.
+   */
+  inPlaceOf(envelope: EventEnvelope, takesRest = false): EventEnvelope | undefined {
+    const piece = pieceIn(envelope);
+    const { event } = envelope;
+    if (!piece || (event.type !== 'turn.delta' && event.type !== 'turn.thinking_delta')) return envelope;
+    const [sessionId, turnId, messageId, kind, offset] = piece;
+    const has = this.ranges.get(makeClientRangeKey(sessionId, turnId, messageId, kind));
+    if (envelope.seq === 0) return has && offset > has.end ? undefined : envelope;
+    if (this.coversRange(...piece)) return ackOf(envelope);
+    if (!takesRest || !has || offset < has.start || offset >= has.end) return envelope;
+    return { ...envelope, event: { ...event, offset: has.end, delta: event.delta.slice(has.end - offset) } };
+  }
+
+  /** After the event went to the client. */
+  given(envelope: EventEnvelope): void {
+    const piece = pieceIn(envelope);
+    if (piece) this.recordRange(...piece);
+    const { event } = envelope;
+    switch (event.type) {
+      case 'turn.started':
+      case 'turn.completed':
+      case 'turn.cancelled':
+      case 'turn.failed':
+        this.clearTurn(event.sessionId, event.turnId, event.assistantMessageId);
+        break;
+      case 'session.deleted':
+      case 'session.rewound':
+        this.clearSession(event.sessionId);
+        break;
+    }
+  }
 
   recordRange(
     sessionId: string,

@@ -9,8 +9,8 @@ export function completeMention(text: string, name: string): string {
   return begun === undefined ? text : `${text.slice(0, text.length - begun.length)}${name}${name.endsWith('/') ? '' : ' '}`;
 }
 
-/** How a file stands after the `@`. */
-export const mentionOf = (path: string): string => (/^"|\s/.test(path) ? `"${path}"` : path);
+/** How a file stands after the `@`. The quote of a folder stays open, for what is in it. */
+export const mentionOf = (path: string): string => (/^"|\s/.test(path) ? `"${path}${path.endsWith('/') ? '' : '"'}` : path);
 
 /** For each file that is named in a text the names it could have, longest first: what stands behind one is often no part of it. */
 export function mentionsIn(text: string): readonly (readonly string[])[] {

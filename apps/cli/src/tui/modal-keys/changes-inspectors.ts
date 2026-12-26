@@ -1,4 +1,4 @@
-import { commitDoneLine, commitRunLine, followCommit, splitCommitError, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
+import { commitDoneLine, commitRunLine, followCommit, splitCommitError, stateWords, whyNotDone, type RestoreAnswer } from '@goodvibes/client-runtime';
 import { splitCommandLine, type CommitOutcome, type CommitRun, type CommitState } from '@goodvibes/contracts';
 import { assertWithinWorkspace, runInteractiveTtyCommand } from '@goodvibes/sandbox';
 import { commitAndKeep } from '../../begun-commits.ts';
@@ -21,7 +21,7 @@ import {
 } from '../modals.ts';
 import { doneNotice, failedNotice, failure, listNotLoaded } from '../modals/notice.ts';
 import { getContextInspectorData } from '../render-frame.ts';
-import { openChannel } from '../channel-screen.ts';
+import { addChannel, openChannel } from '../channel-screen.ts';
 import { openContractChange, showContracts } from '../contract-change.ts';
 import { fillInTemplate, openNewEntry } from '../entry-screen.ts';
 import { openHook } from '../hook-screen.ts';
@@ -660,10 +660,14 @@ export function handleBookmarksModalKey(
         actions.renderNow();
         return;
       }
-      tui.bookmarks.remove(item.key);
+      try {
+        tui.bookmarks.remove(item.key);
+        actions.setTransientStatus(`Removed bookmark "${item.label}"`);
+      } catch (err) {
+        actions.setTransientStatus(`"${item.label}" could not be removed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       const nextFiltered = filterBookmarks(tui.bookmarks.list(), wm.query);
       wm.selectedIndex = Math.max(0, Math.min(wm.selectedIndex, nextFiltered.length - 1));
-      actions.setTransientStatus(`Removed bookmark "${item.label}"`);
       actions.renderNow();
     }
   } else if (ev.name === 'backspace') {
@@ -726,6 +730,7 @@ export function handleInspectorModalKey(
     clearModalConfirm(wm);
     if (wm.resourceKind === 'hooks') openHook(tui, actions, wm, selected.isRunning ? selected.id : undefined);
     else if (wm.resourceKind === 'schedules') openSchedule(tui, actions, wm);
+    else if (wm.resourceKind === 'channels') addChannel(tui, actions, wm);
     else openNewEntry(tui, actions, wm);
     return;
   }
@@ -867,7 +872,7 @@ export function handleInspectorModalKey(
       void callAutoEnableRpc<{ runId: string; status: string }>(tui, 'mod-workflows', 'workflows.start', { workflowId: focused.id, from: { sessionId: tui.activeSessionId } })
         .then((run) => {
           if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm) {
-            wm.statusNotice = doneNotice(`"${focused.label}" ${run.status === 'running' ? 'is running' : `was started and is ${run.status} now`}`);
+            wm.statusNotice = doneNotice(`"${focused.label}" ${run.status === 'running' ? 'is running' : `was started: ${stateWords(run.status)}`}`);
             actions.renderNow();
           }
         })

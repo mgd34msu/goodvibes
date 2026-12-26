@@ -25,7 +25,7 @@ import {
 } from '@goodvibes/client-runtime/hosts';
 import { firstChars, type EventEnvelope, type ShellSnapshot } from '@goodvibes/contracts';
 import { createHostClient, readHostAccess, type OpenHost } from './host-connection.ts';
-import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
+import { readPrivateJson, replacePrivateJson, whyNotReadable } from './private-state-file.ts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
 export const SAFE_HOST_PROFILE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
@@ -253,22 +253,17 @@ export function validateSavedHostProfile(raw: {
   };
 }
 
+function hostsIn(value: unknown): readonly unknown[] | undefined {
+  const hosts = Array.isArray(value) ? value : (value as { readonly hosts?: unknown } | null)?.hosts;
+  return Array.isArray(hosts) ? hosts : undefined;
+}
+
+/** What is said when the saved hosts can't be read. */
+export const savedHostsProblem = (dataDir: string): string | undefined => whyNotReadable(getSavedHostsFilePath(dataDir), hostsIn);
+
 /** Load persisted saved host profiles from `<dataDir>/hosts.json` (never loads raw plaintext secrets). */
 export function loadSavedHostProfiles(dataDir: string): SavedHostProfile[] {
-  const filePath = getSavedHostsFilePath(dataDir);
-  const rawText = readRegularPrivateFile(filePath);
-  if (rawText === null) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    return [];
-  }
-  const entries = Array.isArray(parsed)
-    ? parsed
-    : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { hosts?: unknown }).hosts))
-      ? (parsed as { hosts: unknown[] }).hosts
-      : [];
+  const entries = readPrivateJson(getSavedHostsFilePath(dataDir), hostsIn).value ?? [];
   const out: SavedHostProfile[] = [];
   const seen = new Set<string>();
   for (const item of entries) {
@@ -321,7 +316,7 @@ export function saveHostProfiles(
   }
   const filePath = getSavedHostsFilePath(dataDir);
   const serialized = `${JSON.stringify({ version: 1, hosts: validated }, null, 2)}\n`;
-  writePrivateJsonAtomic(filePath, serialized, 'hosts state');
+  replacePrivateJson(filePath, serialized, 'hosts state', hostsIn);
   return validated;
 }
 

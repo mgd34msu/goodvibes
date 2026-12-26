@@ -69,6 +69,7 @@ import {
   CliMultiHostController,
   formatCliHostList,
   loadSavedHostProfiles,
+  savedHostsProblem,
   type CliHostsListResult,
   type CliHostSwitchResult,
   type SavedHostProfile,
@@ -195,6 +196,7 @@ export type WorkspaceModalKind =
   | 'permissions'
   | 'effort'
   | 'speech-language'
+  | 'speech'
   | 'setup'
   | 'settings'
   | 'autonomy'
@@ -212,6 +214,11 @@ export type WorkspaceModalKind =
   | 'purchases'
   | 'ssh'
   | 'cluster'
+  | 'forges'
+  | 'board'
+  | 'proposals'
+  | 'remote'
+  | 'linked'
   | 'usage'
   | 'help'
   | ResourceInspectorModalKind;
@@ -220,6 +227,8 @@ export interface WorkspaceModalOptions {
   readonly initialQuery?: string | undefined;
   readonly initialTab?: string | undefined;
   readonly autoConfigure?: boolean | undefined;
+  /** The provider that is looked for is opened when it is a connection of one's own; the others are only shown. */
+  readonly opensConnection?: boolean | undefined;
   /** A program whose sign-in starts with the screen. */
   readonly signInTo?: ProgramRef | undefined;
 }
@@ -1807,7 +1816,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         const res = await callWithAutoEnable<{
-          skills: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean }>;
+          skills: Array<{ id: string; project?: string; name: string; description: string; reviewState?: string; enabled?: boolean; problem?: string }>;
         }>(ctx, 'mod-skills', 'skills.list', { project });
         if (res.skills.length === 0) { ctx.write('There are no skills yet. `/skills discover` looks for them.\n'); return; }
         for (const s of res.skills) {
@@ -1815,6 +1824,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           const en = s.enabled === false ? 'off' : 'on';
           const where = s.project ? 'this project' : 'all projects';
           ctx.write(`  ${sanitizeDisplayText(s.id)} [${rev}, ${en}]  ${sanitizeDisplayText(s.name)} — ${sanitizeDisplayText(s.description)} (${where})\n`);
+          if (s.problem) ctx.write(`    ${sanitizeDisplayText(s.problem)}\n`);
         }
       },
     }),
@@ -2363,6 +2373,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             await ctx.openWorkspaceModal('hosts');
             return;
           }
+          const problem = ctx.dataDir === undefined ? undefined : savedHostsProblem(ctx.dataDir);
+          if (problem !== undefined) ctx.write(`${sanitizeDisplayText(problem)}\n`);
           if (ctx.listHosts) {
             const listRes = await ctx.listHosts();
             ctx.write(formatCliHostList(listRes));

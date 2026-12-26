@@ -90,6 +90,11 @@ fn resolves_daemon_discovery_with_env_override_and_fallback() {
     let from_file = resolve_daemon_discovery_with_env(&dir, None, None).expect("file");
     assert_eq!(from_file, payload);
 
+    // One that was told to end may still answer, and is gone a moment later
+    let ending = format!(r#"{{"pid":{},"service":"ending"}}"#, payload.pid);
+    fs::write(dir.join("owner.json"), ending).expect("write");
+    assert!(resolve_daemon_discovery_with_env(&dir, None, None).is_err());
+
     // HTTPS override upgrades to wss:// and strips trailing slash
     let from_https = resolve_daemon_discovery_with_env(
         &dir,
@@ -1408,8 +1413,12 @@ fn ends_a_starting_daemon_and_waits_until_it_has_stored_everything() {
         const { Database } = require("bun:sqlite");
         const lock = new Database("owner.writer.sqlite");
         lock.exec("BEGIN IMMEDIATE");
-        require("fs").writeFileSync("owner.json", JSON.stringify({ pid: process.pid, service: "starting" }));
-        process.on("SIGTERM", () => setTimeout(() => process.exit(0), 300));
+        const note = (state) => require("fs").writeFileSync("owner.json", JSON.stringify({ pid: process.pid, ...state }));
+        note({ service: "starting" });
+        process.on("SIGTERM", () => {
+            note({ service: "ending", why: "Waiting until Laptop answers your chats…" });
+            setTimeout(() => process.exit(0), 300);
+        });
         setInterval(() => {}, 10000);
         console.log("ready");
     "#;
@@ -1441,7 +1450,8 @@ fn ends_a_starting_daemon_and_waits_until_it_has_stored_everything() {
         .expect("end the live daemon");
     assert_eq!(stopped, Some(pid));
     assert_eq!(reaper.join().expect("reaper").code(), Some(0), "it must end by itself");
-    assert!(said.iter().all(|why| why.contains("is ending")) && !said.is_empty());
+    assert!(said.iter().all(|why| why.contains("is ending")));
+    assert!(said.iter().any(|why| why.ends_with("Waiting until Laptop answers your chats…")));
     assert_eq!(home_holder(&dir), None);
 
     let _ = fs::remove_dir_all(&dir);

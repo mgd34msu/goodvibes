@@ -1,24 +1,14 @@
 import {
-  MAX_DOCUMENT_BYTES,
-  OFFICE_ARCHIVE,
   parseDocxDocument,
   parsePptxDocument,
-  parseXlsxDocument,
+  readXlsx,
+  type Keeps,
   type OfficeKind,
   type ParsedDocxDocument,
   type ParsedPptxDocument,
   type ParsedXlsxDocument,
 } from '@goodvibes/documents';
 import { safeAtob } from './safe-browser.ts';
-
-export {
-  DocumentSafetyLimitError,
-  MAX_DOCUMENT_BYTES,
-  parseDocxDocument,
-  parsePptxDocument,
-  parseSafeZipArchive,
-  parseXlsxDocument,
-} from '@goodvibes/documents';
 
 export type DocumentArtifactKind = 'pdf' | OfficeKind;
 
@@ -47,19 +37,12 @@ export function getDocumentMimeType(kind: DocumentArtifactKind): string {
   return kind === 'pdf' ? 'application/pdf' : OFFICE_MIME_TYPES[kind];
 }
 
-const MAX_BASE64_CHARS = Math.ceil((MAX_DOCUMENT_BYTES * 4) / 3) + 128;
-
 export function decodeBase64Bytes(raw: string): Uint8Array | null {
   const trimmed = raw.trim();
   const dataUriMatch = /^data:[^;,]*;base64,([\s\S]+)$/i.exec(trimmed);
-  const candidate = dataUriMatch ? (dataUriMatch[1] ?? '') : trimmed;
-  if (!candidate) return null;
-  // Reject wildly oversized inputs before whitespace stripping or base64 decoding
-  if (candidate.length > MAX_BASE64_CHARS * 2) return null;
-  const b64 = candidate.replace(/\s+/g, '');
-  if (!b64 || b64.length > MAX_BASE64_CHARS) return null;
-  const decoded = safeAtob(b64);
-  if (decoded === null || decoded.length > MAX_DOCUMENT_BYTES) return null;
+  const b64 = (dataUriMatch ? (dataUriMatch[1] ?? '') : trimmed).replace(/\s+/g, '');
+  const decoded = b64 ? safeAtob(b64) : null;
+  if (decoded === null) return null;
   const bytes = new Uint8Array(decoded.length);
   for (let i = 0; i < decoded.length; i += 1) {
     bytes[i] = decoded.charCodeAt(i);
@@ -67,14 +50,43 @@ export function decodeBase64Bytes(raw: string): Uint8Array | null {
   return bytes;
 }
 
-/** A sheet with more of them is too wide for the page. */
-export const MAX_SHEET_COLUMNS = 1024;
+/** While a large sheet is being read, the page gets the new rows about this often. */
+const SHOWN_EVERY_MS = 250;
+/** After so long the page gets a turn, so that it stays usable meanwhile. */
+const TURN_MS = 12;
 
-export async function parseDocumentArtifact(
+/** A small file can unpack to more than any computer can hold. One may take a quarter of the memory, as far as the browser says how much there is. */
+function withinMemory(): Keeps {
+  const gigabytes = 'deviceMemory' in navigator && typeof navigator.deviceMemory === 'number' ? navigator.deviceMemory : 4;
+  // A character takes up to two bytes.
+  let left = gigabytes * 2 ** 30 / 4 / 2;
+  return (chars) => {
+    left -= chars;
+    if (left < 0) throw new Error('It takes more memory than this browser has for it.');
+  };
+}
+
+/** Reads a file to show it. Of an Excel file `show` gets what there is so far, again and again. */
+export async function readDocument(
   kind: OfficeKind,
   bytes: Uint8Array,
-): Promise<ParsedDocumentArtifact> {
-  if (kind === 'docx') return parseDocxDocument(bytes, { archive: OFFICE_ARCHIVE });
-  if (kind === 'xlsx') return parseXlsxDocument(bytes, { archive: OFFICE_ARCHIVE, maxColumns: MAX_SHEET_COLUMNS, keepsEmptyRows: true });
-  return parsePptxDocument(bytes, { archive: OFFICE_ARCHIVE });
+  show: (document: ParsedDocumentArtifact) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  if (kind !== 'xlsx') {
+    show(await (kind === 'docx' ? parseDocxDocument : parsePptxDocument)(bytes, withinMemory()));
+    return;
+  }
+  let shownAt = -SHOWN_EVERY_MS;
+  let turnAt = performance.now();
+  for await (const soFar of readXlsx(bytes, withinMemory())) {
+    if (signal.aborted) return;
+    if (soFar.reading === undefined || performance.now() - shownAt >= SHOWN_EVERY_MS) {
+      show(soFar);
+      shownAt = performance.now();
+    }
+    if (performance.now() - turnAt < TURN_MS) continue;
+    await new Promise((resolve) => { setTimeout(resolve); });
+    turnAt = performance.now();
+  }
 }

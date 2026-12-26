@@ -46,8 +46,11 @@ export interface PageView {
   readonly rows: readonly PageRow[];
   /** How many rows follow that are not read yet. */
   readonly rowsToCome?: number | undefined;
-  /** What was written by someone, whole and with its lines. It scrolls when it is longer than the page. */
-  readonly written?: { readonly text: string } | undefined;
+  /**
+   * What was written by someone, whole and with its lines. It scrolls when it is longer than the page.
+   * `picture` is the same as a code to scan, made of characters; it is drawn instead where there is room for it.
+   */
+  readonly written?: { readonly text: string; readonly picture?: string | undefined } | undefined;
   /** What typing looks for; missing where there is nothing to search. */
   readonly search?: string | undefined;
   readonly keys?: ReadonlyArray<readonly [string, string]> | undefined;
@@ -90,6 +93,8 @@ const LEAST_WRITTEN_ROWS = 3;
 const INSET_ROWS = 2;
 const INSET_COLUMNS = 4;
 const CURSOR = '▌';
+/** Many phones read a code only when it is dark on light, whatever the colors of the terminal are. */
+const CODE_STYLE = { fg: '#000000', bg: '#ffffff' } as const;
 
 const text = (value: string): string => sanitizeDisplayText(value);
 
@@ -121,12 +126,18 @@ function typedLines({ text: typed, cursor = 0 }: PageEditorView, width: number, 
   return { lines: lines.slice(above, above + shown), above, below: Math.max(0, lines.length - above - shown) };
 }
 
-/** What stands above the rows, and where everything of a page goes. */
+/** What stands above the rows, and where everything of a page goes. The window grows for a code to scan that needs more room. */
 function layOut(page: PageToMeasure, tokens: TuiThemeTokens) {
+  const isLong = page.view.written !== undefined || page.editor?.cursor !== undefined;
+  const usual = layOutIn(page, tokens, fitModalPresetHeight(page.rows, isLong ? 'tall' : 'standard'));
+  if (usual.isPicture || usual.pictureRows === 0) return usual;
+  const taller = layOutIn(page, tokens, usual.height + usual.pictureRows - usual.writtenRoom);
+  return taller.isPicture ? taller : layOutIn(page, tokens, usual.height, true);
+}
+
+function layOutIn(page: PageToMeasure, tokens: TuiThemeTokens, height: number, isTooSmall = false) {
   const { view, editor, notice } = page;
   const hints = hintsOf(page);
-  const isLong = view.written !== undefined || editor?.cursor !== undefined;
-  const height = fitModalPresetHeight(page.rows, isLong ? 'tall' : 'standard');
   const frame = computeModalFrameLayout(page.cols, page.rows, { hints, height, center: true });
   const width = Math.max(1, frame.r - frame.l + 1);
   const textWidth = Math.max(1, width - INSET_COLUMNS);
@@ -136,7 +147,11 @@ function layOut(page: PageToMeasure, tokens: TuiThemeTokens) {
   const rowsOf = (lines: readonly InsetLine[]): number => lines.reduce((sum, line) => sum + wrapLines(line.text, textWidth).length, 0);
 
   const told = notice ? whole(notice, noticeLine(notice, tokens).style) : [];
-  let lines: InsetLine[] = [...told, ...view.lines.flatMap((line) => whole(line.text, { fg: line.isWarning ? tokens.warning : tokens.textMuted }))];
+  let lines: InsetLine[] = [
+    ...told,
+    ...view.lines.flatMap((line) => whole(line.text, { fg: line.isWarning ? tokens.warning : tokens.textMuted })),
+    ...(isTooSmall ? whole('The code to scan needs a larger window.', { fg: tokens.warning }) : []),
+  ];
   let above = 0;
   let below = 0;
   if (editor) {
@@ -157,7 +172,6 @@ function layOut(page: PageToMeasure, tokens: TuiThemeTokens) {
     lines.push({ text: view.search ? `Search: ${tailText(text(view.search), textWidth - 9)}${CURSOR}` : 'Type to search.', style: { fg: view.search ? tokens.text : tokens.textFaint } });
   }
 
-  const written = view.written && !editor ? textRows(view.written, view.written.text, width) : [];
   const writtenRows = view.written && !editor ? LEAST_WRITTEN_ROWS + 1 : 0;
   const allRows = view.rows.reduce((sum, { heading }) => sum + (heading === undefined ? 1 : 2), 0);
   const listRows = Math.min(allRows, LEAST_ROWS_SHOWN);
@@ -166,8 +180,11 @@ function layOut(page: PageToMeasure, tokens: TuiThemeTokens) {
   const listBottom = writtenRows > 0 ? Math.min(top + allRows - 1, frame.bottom - writtenRows) : frame.bottom;
   const writtenTop = view.rows.length > 0 ? listBottom + 2 : top;
   const writtenRoom = Math.max(1, frame.bottom - writtenTop + 1);
+  const picture = editor || !view.written?.picture ? [] : stripAllAnsi(view.written.picture).split('\n');
+  const isPicture = picture.length > 0 && picture.length <= writtenRoom && picture.every((line) => line.length <= width);
+  const written = isPicture ? picture : view.written && !editor ? textRows(view.written, view.written.text, width) : [];
   return {
-    hints, height, width, lines, above, below, noteRows, top, listBottom, written, writtenTop, writtenRoom,
+    hints, height, width, lines, above, below, noteRows, top, listBottom, written, isPicture, pictureRows: picture.length, writtenTop, writtenRoom,
     longestScroll: Math.max(0, written.length - writtenRoom),
   };
 }
@@ -178,7 +195,7 @@ export const longestPageScroll = (page: PageToMeasure): number => layOut(page, r
 export function buildPagesModal(input: PageToDraw): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
   const { view, editor } = input;
-  const { hints, height, width, lines, above, below, noteRows, top, listBottom, written, writtenTop, writtenRoom, longestScroll } = layOut(input, tokens);
+  const { hints, height, width, lines, above, below, noteRows, top, listBottom, written, isPicture, writtenTop, writtenRoom, longestScroll } = layOut(input, tokens);
   const frame = beginModal(input.cols, input.rows, {
     title: input.name,
     ...(view.title ? { crumbs: [text(view.title)] } : input.machine ? { sub: `on ${text(input.machine)}` } : {}),
@@ -213,7 +230,8 @@ export function buildPagesModal(input: PageToDraw): SurfaceLayer {
   }
   if (written.length > 0) {
     const from = Math.min(input.scroll ?? 0, longestScroll);
-    written.slice(from, from + writtenRoom).forEach((line, index) => frame.canvas.put(frame.l, writtenTop + index, line, { fg: tokens.text }));
+    const style = isPicture ? CODE_STYLE : { fg: tokens.text };
+    written.slice(from, from + writtenRoom).forEach((line, index) => frame.canvas.put(frame.l, writtenTop + index, line, style));
     frame.hintRight = scrollCountText(from, longestScroll - from);
   }
   return finishModal(frame);

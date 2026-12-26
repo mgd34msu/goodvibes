@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  chatsOf,
   clockTime,
   computerTimeZone,
   defineModule,
@@ -1899,6 +1900,7 @@ export function createSchedulesModule(
   let disposed = false;
   let setupGeneration = 0;
   const currentNow = (): Date => (options?.now ? options.now() : new Date());
+  const chats = chatsOf({ isNonOwnerSession: options?.isNonOwnerSession }, 'your schedules');
   /** What a cron schedule without a time zone of its own goes by. */
   const userZone = (): string => userTimeZone(options?.getTimeZone?.());
   const getStore = (): ScheduleStore => {
@@ -2016,12 +2018,8 @@ export function createSchedulesModule(
         activityLabel: (i) => ((i as { runsOf?: string }).runsOf ? 'Reading the runs of a schedule' : 'Listing schedules'),
         execute: async (i, toolCtx) => {
           const s = assertActive();
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
-            return {
-              output: 'Non-owner session cannot inspect owner schedules.',
-              isError: true,
-            };
-          }
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const list = s.list();
           const zone = userZone();
           const { runsOf, offset = 0 } = i as { runsOf?: string; offset?: number };
@@ -2060,12 +2058,8 @@ export function createSchedulesModule(
         activityLabel: (i) => firstChars(`Creating schedule: ${(i as { name?: string }).name ?? ''}`, 120),
         execute: async (i, toolCtx) => {
           const s = assertActive();
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
-            return {
-              output: 'Non-owner session cannot create owner schedules.',
-              isError: true,
-            };
-          }
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const input = i as CreateScheduleInput;
           const created = s.create({
             ...input,
@@ -2093,9 +2087,8 @@ export function createSchedulesModule(
         },
         execute: async (i, toolCtx) => {
           const s = assertActive();
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
-            return { output: 'Non-owner session cannot change owner schedules.', isError: true };
-          }
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const { schedule, enabled } = i as { schedule: string; enabled: boolean };
           const found = scheduleCalled(s.list(), schedule, userZone());
           s.setEnabled(found.id, enabled, currentNow(), userZone());
@@ -2112,9 +2105,8 @@ export function createSchedulesModule(
         activityLabel: (i) => firstChars(`Deleting schedule: ${(i as { schedule?: string }).schedule ?? ''}`, 120),
         execute: async (i, toolCtx) => {
           const s = assertActive();
-          if (options?.isNonOwnerSession?.(toolCtx?.sessionId?.trim() ?? '')) {
-            return { output: 'Non-owner session cannot delete owner schedules.', isError: true };
-          }
+          const { refusal } = chats.ofTool(toolCtx?.sessionId);
+          if (refusal !== undefined) return { output: refusal, isError: true };
           const found = scheduleCalled(s.list(), (i as { schedule: string }).schedule, userZone());
           s.delete(found.id);
           ticker?.reschedule();

@@ -256,6 +256,8 @@ function validateExplicitWorkingDir(
 const tokenFileSupportCache = new Map<string, boolean>();
 const MAX_PROBE_OUTPUT_BYTES = 64 * 1024;
 
+class TokenInCommandError extends Error {}
+
 function isCustodialDir(dirPath: string, uid: number): boolean {
   try {
     const st = statSync(dirPath);
@@ -383,7 +385,7 @@ async function readStreamCappedText(
 export class CloudflareTunnelConnector {
   private current: CloudflareTunnelConnectorStatus = {
     state: 'not-configured',
-    detail: 'Cloudflare Tunnel connector has not been started.',
+    detail: 'The tunnel was not opened yet.',
     restarts: 0,
     since: Date.now(),
   };
@@ -723,8 +725,8 @@ export class CloudflareTunnelConnector {
       }
       this.setStatus({
         state: 'not-configured',
-        detail: 'Tunnel ID or connector token is missing.',
-        next: ['Provision a Cloudflare Tunnel first.'],
+        detail: 'There is no tunnel yet, or its key is not saved here.',
+        next: ['Set up Cloudflare first.'],
       });
       return this.current;
     }
@@ -749,8 +751,8 @@ export class CloudflareTunnelConnector {
       this.setStatus({
         state: 'not-installed',
         tunnelId,
-        detail: 'cloudflared executable was not found on PATH.',
-        next: [`Install cloudflared (${INSTALL_URL}) and restart the tunnel connector.`],
+        detail: 'Cloudflare\'s program for tunnels, cloudflared, is not installed on this computer.',
+        next: [`Install cloudflared (${INSTALL_URL}) and open the tunnel again.`],
       });
       return this.current;
     }
@@ -767,8 +769,8 @@ export class CloudflareTunnelConnector {
         this.setStatus({
           state: 'failed',
           tunnelId,
-          detail: `cloudflared failed to start: ${safeMsg}`,
-          next: ['Check cloudflared binary, working directory permissions, and tunnel token validity.'],
+          detail: `cloudflared could not be started: ${safeMsg}`,
+          next: ['Check that cloudflared works on this computer and that the tunnel still exists at Cloudflare.'],
         });
       }
       throw new Error(safeMsg);
@@ -826,11 +828,8 @@ export class CloudflareTunnelConnector {
           ? [binary, 'tunnel', '--no-autoupdate', 'run', '--token-file', '/dev/stdin']
           : [binary, 'tunnel', '--no-autoupdate', 'run'];
 
-      // Hard security invariant: the tunnel token MUST NEVER appear in CLI argv!
-      for (const arg of argv) {
-        if (arg.includes(target.token)) {
-          throw new Error('Security invariant violated: tunnel token must never appear in cloudflared argv');
-        }
+      if (argv.some((arg) => arg.includes(target.token))) {
+        throw new TokenInCommandError('The token of the tunnel would stand in the command cloudflared is started with, where every program on this computer can read it.');
       }
 
       const envOverrides: Record<string, string | undefined> = (!tokenFile && !useStdin)
@@ -859,9 +858,7 @@ export class CloudflareTunnelConnector {
     } catch (err) {
       this.removeTokenFile();
       this.removeEphemeralWorkDir();
-      if (err instanceof Error && err.message.startsWith('Security invariant violated:')) {
-        throw err;
-      }
+      if (err instanceof TokenInCommandError) throw err;
       const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), [target.token]);
       this.handleExit(binary, `could not start: ${safeMsg}`, expectedGen);
       return;
@@ -886,9 +883,11 @@ export class CloudflareTunnelConnector {
     });
 
     let lastError = '';
+    let lastLine = '';
     const processLine = (line: string): void => {
       if (proc !== this.child) return;
       const safeLine = redactLocalText(line, [target.token]);
+      lastLine = firstChars(safeLine, 300);
       if (CONNECTED_LINE_RE.test(safeLine)) {
         this.failuresSinceConnected = 0;
         if (this.current.state !== 'connected') {
@@ -959,7 +958,9 @@ export class CloudflareTunnelConnector {
         this.removeTokenFile();
         this.removeEphemeralWorkDir();
         if (this.stopping || this.lifecycleGen !== expectedGen) return;
-        this.handleExit(binary, `exited (code ${exitCode})${lastError ? `: ${lastError}` : ''}`, expectedGen);
+        // What it said last tells why, also where it isn't marked as an error.
+        const why = lastError || lastLine;
+        this.handleExit(binary, `exited (code ${exitCode})${why ? `: ${why}` : ''}`, expectedGen);
       },
       (err) => {
         if (proc !== this.child) return;
@@ -984,10 +985,10 @@ export class CloudflareTunnelConnector {
       state: 'failed',
       tunnelId: target.tunnelId,
       detail: autoRestart
-        ? `cloudflared ${reason}. Restarting in ${Math.round(delayMs / 1000)}s.`
+        ? `cloudflared ${reason}. It is started again in ${Math.round(delayMs / 1000)} ${Math.round(delayMs / 1000) === 1 ? 'second' : 'seconds'}.`
         : `cloudflared ${reason}.`,
       restarts: this.current.restarts + 1,
-      next: ['Check cloudflared logs and tunnel token validity.'],
+      next: ['Check that the tunnel still exists at Cloudflare.'],
     });
 
     if (!autoRestart) return;
@@ -1005,8 +1006,8 @@ export class CloudflareTunnelConnector {
           this.setStatus({
             state: 'failed',
             tunnelId: target.tunnelId,
-            detail: `cloudflared restart failed: ${safeMsg}`,
-            next: ['Check cloudflared binary, working directory permissions, and tunnel token validity.'],
+            detail: `cloudflared could not be started again: ${safeMsg}`,
+            next: ['Check that cloudflared works on this computer and that the tunnel still exists at Cloudflare.'],
           });
         });
       }

@@ -2691,7 +2691,7 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       const store = new KnowledgeGraphStore(db);
       const n1 = store.upsertNode({ space: 'r16', slug: 'from', title: 'From', body: 'Body 1' });
       const n2 = store.upsertNode({ space: 'r16', slug: 'to', title: 'To', body: 'Body 2' });
-      expect(() => store.link(n1.id, n2.id, '   ')).toThrow(/relation is required/i);
+      expect(() => store.link(n1.id, n2.id, ' - ')).toThrow(/how the two entries belong together/i);
     } finally {
       db.close();
     }
@@ -2828,14 +2828,13 @@ describe('mod-knowledge hybrid search, aliases, work-plan, browser history, and 
       );
       db.transaction(() => {
         for (let i = 0; i < 1_050; i += 1) {
-          insertEdge.run(`ke_noisy_${i}`, noisyA.id, noisyB.id, 'noise', newerTs + i);
+          insertEdge.run(`ke_noisy_${i}`, noisyA.id, noisyB.id, `noise_${i}`, newerTs + i);
         }
       })();
 
       const graph = store.getGraph({ space: 'target' });
       expect(graph.nodes.map((n) => n.id).sort()).toEqual([targetA.id, targetB.id].sort());
       expect(graph.edges.map((e) => e.id)).toEqual([targetEdge.id]);
-      expect(graph.totalEdgeCount).toBe(1_051);
 
       const empty = store.getGraph({ space: 'nonexistent-space' });
       expect(empty.nodes).toHaveLength(0);

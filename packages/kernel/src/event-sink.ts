@@ -60,6 +60,7 @@ import { keepTextsWhole } from './whole-texts.ts';
 import { wordsOf, type NextWord } from './word-index.ts';
 import {
   AUTONOMY_LEVELS,
+  CUT_OFF_REPLIES,
   foldedSearchTerms,
   foldSearchText,
   holdsEveryTerm,
@@ -180,18 +181,23 @@ export function readTurnContinuation(value: unknown): TurnContinuation | undefin
   return typeof crashes === 'number' ? { continuesReply: continuesReply === true, crashes } : undefined;
 }
 
+function readRunTurn(value: unknown): Omit<CutOffTurn, 'asked'> | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, isStopped, continuation } = value as Record<string, unknown>;
+  if (typeof sessionId !== 'string' || typeof turnId !== 'string' || typeof assistantMessageId !== 'string') return undefined;
+  return {
+    sessionId,
+    turnId,
+    assistantMessageId,
+    explicitOwnerTurn: explicitOwnerTurn === true,
+    isStopped: isStopped === true,
+    continuation: readTurnContinuation(continuation),
+  };
+}
+
 function parseRunTurn(json: string): Omit<CutOffTurn, 'asked'> | undefined {
   try {
-    const { sessionId, turnId, assistantMessageId, explicitOwnerTurn, isStopped, continuation } = JSON.parse(json) as Record<string, unknown>;
-    if (typeof sessionId !== 'string' || typeof turnId !== 'string' || typeof assistantMessageId !== 'string') return undefined;
-    return {
-      sessionId,
-      turnId,
-      assistantMessageId,
-      explicitOwnerTurn: explicitOwnerTurn === true,
-      isStopped: isStopped === true,
-      continuation: readTurnContinuation(continuation),
-    };
+    return readRunTurn(JSON.parse(json));
   } catch {
     return undefined;
   }
@@ -271,6 +277,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
   private failedModules: FailedModule[] = [];
+  private endsAfter: string | undefined;
   private readonly serviceId: string | undefined;
   /** The secrets agents wait for. The wait doesn't outlive the service, so nothing of it is stored. */
   private readonly openSecretPrompts = new Map<string, OneUseSecretPromptRecord>();
@@ -621,13 +628,20 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       (s) => s.status === 'suspended' && s.activeTurnId !== null && !preservedSessionIds.has(s.id),
     );
     const activeTurnBySession = new Map<string, string | null>(stuckSessions.map((s) => [s.id, s.activeTurnId]));
-    const cutOffTurns = this.db.query<{ payload_json: string }, []>(
+    const cutOffNow = this.db.query<{ payload_json: string }, []>(
       "SELECT payload_json FROM outbox WHERE kind = 'run_turn' AND status = 'running'",
     ).all().flatMap((row): CutOffTurn[] => {
       const payload = parseRunTurn(row.payload_json);
       if (!payload || activeTurnBySession.get(payload.sessionId) !== payload.turnId) return [];
       return [{ ...payload, asked: sessionsWithPendingApproval.get(payload.sessionId) }];
     });
+    // With those of an earlier end, when GoodVibes ended again before they went on. Kept before the turns end below.
+    const cutOffTurns = [
+      ...this.keptCutOffTurns().filter(({ sessionId, assistantMessageId }) =>
+        sessionById.get(sessionId)?.status === 'idle' && this.listMessages(sessionId).at(-1)?.id === assistantMessageId),
+      ...cutOffNow,
+    ];
+    this.keepCutOffTurns(cutOffTurns);
     const streamingMsgs = this.db.query<
       { id: string; session_id: string; turn_id: string | null; content: string },
       []
@@ -725,6 +739,26 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       unknownOutbox: outboxRecovery.unknown,
       cutOffTurns,
     };
+  }
+
+  private keptCutOffTurns(): CutOffTurn[] {
+    const kept = this.getSetting<unknown>(CUT_OFF_REPLIES, []);
+    return (Array.isArray(kept) ? kept as readonly unknown[] : []).flatMap((value) => {
+      const turn = readRunTurn(value);
+      if (!turn) return [];
+      const { asked } = value as { readonly asked?: unknown };
+      return [{ ...turn, asked: typeof asked === 'string' ? asked : undefined }];
+    });
+  }
+
+  private keepCutOffTurns(turns: readonly CutOffTurn[]): void {
+    if (turns.length > 0) this.setSetting(CUT_OFF_REPLIES, turns);
+    else this.deleteSetting(CUT_OFF_REPLIES);
+  }
+
+  /** The turn that was cut off goes on, or whoever waits for it knows that it doesn't: no later start takes it up. */
+  settleCutOffTurn(turnId: string): void {
+    this.keepCutOffTurns(this.keptCutOffTurns().filter((turn) => turn.turnId !== turnId));
   }
 
   listPermissionRules(): Array<{
@@ -1020,6 +1054,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.failedModules = modules;
   }
 
+  /** GoodVibes was told to end, and still works until something is over: for what it waits, as a sentence. */
+  setEndsAfter(waitsFor: string): void {
+    this.endsAfter = waitsFor;
+  }
+
   getCurrentSeq(): number {
     return readCurrentSeqFromDb(this.db);
   }
@@ -1126,8 +1165,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   /** What a very long reply has more than is stored of it need not be stored before this: either it says nothing of the text, or it brings all of it. */
   private isLongTextInTime(event: SessionEvent): boolean {
     if (event.type === 'turn.usage' || event.type === 'fleet.upserted') return true;
-    return (event.type === 'turn.completed' || event.type === 'turn.cancelled')
-      && this.deltaCoalescer.unstoredText(event.sessionId, event.turnId, event.assistantMessageId) !== undefined;
+    return (event.type === 'turn.completed' || event.type === 'turn.cancelled') && this.deltaCoalescer.unstoredText(event) !== undefined;
+  }
+
+  /** The last piece of a very long reply, for those who read the log. The message gets it with the end of the turn. */
+  private lastPieceBefore(event: SessionEvent): SessionEvent | undefined {
+    if (event.type !== 'turn.completed' && event.type !== 'turn.cancelled') return undefined;
+    const piece = this.deltaCoalescer.unstoredText(event);
+    if (!piece) return undefined;
+    const { sessionId, turnId, assistantMessageId, delta, offset } = piece;
+    return { type: 'turn.delta', sessionId, turnId, assistantMessageId, delta, offset };
   }
 
   /**
@@ -1254,31 +1301,23 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       );
       let lastSeq = 0;
 
-      const record = (entry: CommitEntry): void => {
+      const log = (event: SessionEvent, sessionId: string | undefined, at: number): void => {
         const eventId = randomUUID();
+        const seq = Number(insertEvent.run(eventId, at, sessionId ?? null, event.type, eventToStore(event)).lastInsertRowid);
+        lastSeq = seq;
+        committed.push({ seq, eventId, ts: at, ...(sessionId !== undefined ? { sessionId } : {}), event });
+      };
+      const record = (entry: CommitEntry): void => {
         const sessionId = entry.sessionId ?? inferSessionId(entry.event);
         const at = entry.at ?? now;
-        const res = insertEvent.run(
-          eventId,
-          at,
-          sessionId ?? null,
-          entry.event.type,
-          eventToStore(entry.event),
-        );
-        const seq = Number(res.lastInsertRowid);
-        lastSeq = seq;
+        const lastPiece = this.lastPieceBefore(entry.event);
+        if (lastPiece) log(lastPiece, sessionId, at);
+        log(entry.event, sessionId, at);
         this.applyProjection(entry.event, at);
         if (entry.toolOutput !== undefined && entry.event.type === 'turn.tool_result') {
           this.db.query('INSERT OR REPLACE INTO tool_outputs (session_id, turn_id, call_id, body) VALUES (?, ?, ?, ?)')
             .run(entry.event.sessionId, entry.event.turnId, entry.event.callId, Bun.zstdCompressSync(entry.toolOutput));
         }
-        committed.push({
-          seq,
-          eventId,
-          ts: at,
-          ...(sessionId !== undefined ? { sessionId } : {}),
-          event: entry.event,
-        });
         const message = this.transcript.replyToHold(entry.event, at);
         if (!message) return;
         record({ event: { type: 'message.upserted', message }, sessionId: message.sessionId, at });
@@ -1363,8 +1402,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     final: string,
     now: number,
   ): string | null {
-    const unstored = this.deltaCoalescer.unstoredText(event.sessionId, event.turnId, event.assistantMessageId);
-    return this.transcript.settle(event.assistantMessageId, final, now, unstored);
+    return this.transcript.settle(event.assistantMessageId, final, now, this.deltaCoalescer.unstoredText(event)?.delta);
   }
 
   private applyProjection(event: SessionEvent, now: number): void {
@@ -1705,6 +1743,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       case 'settings.program_servers':
       case 'settings.program_accounts':
       case 'settings.failed_modules':
+      case 'service.ending':
         break;
     }
   }
@@ -2694,6 +2733,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       approvals: this.listApprovals(true),
       secretPrompts: [...this.openSecretPrompts.values()],
       failedModules: this.failedModules,
+      endsAfter: this.endsAfter,
       fleet: this.listFleetNodes(),
       previews: this.previewTargets,
     };
@@ -2852,6 +2892,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         previews: this.previewTargets,
         secretPrompts: [...this.openSecretPrompts.values()],
         failedModules: this.failedModules,
+        endsAfter: this.endsAfter,
       };
     } catch (err) {
       if (this.closed) throw err;

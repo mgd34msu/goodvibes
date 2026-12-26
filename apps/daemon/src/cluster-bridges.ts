@@ -194,7 +194,7 @@ export type ClusterBridgeDaemonPort = Pick<
   readonly live: Pick<DaemonContext['live'], 'daemonStopped' | 'optInRuntimes' | 'ownerProfileStore' | 'ciWatchService'>;
   readonly programActivities: Pick<DaemonContext['programActivities'], 'showElsewhere'>;
   readonly pausedFleetSessions: ReadonlySet<string>;
-  readonly cutOffWork: Pick<CutOffWork, 'hasStarted' | 'goOnWithJob'>;
+  readonly cutOffWork: Pick<CutOffWork, 'hasStarted' | 'goOnWithJob' | 'settle'>;
   readonly sharedChats?: ChatSharer | undefined;
 };
 

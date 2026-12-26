@@ -19,6 +19,7 @@ import {
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
   RefusedError,
+  ReplyMarksSchema,
   sameValues,
   STREAM_FILES_CHARS,
   THINKING_OPTION,
@@ -79,6 +80,7 @@ import {
   cleanRpcOutputForPrincipal,
   requestPrincipalStorage,
   sanitizeAgentRunsForPrincipal,
+  sanitizeReplyForPrincipal,
   sanitizeSessionDetailForPrincipal,
   sanitizeSessionRecordForPrincipal,
   shouldStripHostPathsForPrincipal,
@@ -101,6 +103,7 @@ import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts'
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
+import { withoutHeld } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
 /** What GoodVibes sends of a session by `session.receiveHandoff`, in the versions that do so. */
@@ -861,6 +864,29 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         caller,
         buildExportRedactionContext(),
       ));
+    },
+  });
+
+  ctx.registerRpc({
+    method: 'session.reply',
+    riskClass: 'read',
+    description: 'Fetch one reply as it is now, for an app that lacks some of its text',
+    inputSchema: z.object({
+      sessionId: z.string().min(1),
+      messageId: z.string().min(1),
+      /** What the app has of its texts. Of one that begins like that it gets the rest. */
+      held: ReplyMarksSchema.optional(),
+      /** As in `session.detail`. */
+      filesLater: z.boolean().optional(),
+      filesUpTo: z.number().int().nonnegative().optional(),
+    }),
+    handler: async (p) => {
+      assertSessionScope(p.sessionId);
+      const message = sink.getMessage(p.messageId);
+      if (message?.sessionId !== p.sessionId) throw new Error(`This session has no such message: ${p.messageId}`);
+      const reply = { cursor: sink.getCurrentSeq(), message: withFilesUpTo(message, p.filesUpTo ?? (p.filesLater ? STREAM_FILES_CHARS : Infinity)) };
+      const shown = await doInSteps(sanitizeReplyForPrincipal(reply, requestPrincipalStorage.getStore(), buildExportRedactionContext()));
+      return p.held ? withoutHeld(shown, p.held) : shown;
     },
   });
 

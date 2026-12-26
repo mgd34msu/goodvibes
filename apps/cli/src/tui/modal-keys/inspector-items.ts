@@ -1,5 +1,5 @@
 /** What stands in the list of an inspector: all its items, those the typed text filters, or what a search found. */
-import type { HooksThatCannotRun, RunningHook } from '@goodvibes/contracts';
+import { hookStageText, type HooksThatCannotRun, type RunningHook } from '@goodvibes/contracts';
 import { filterInspectorItems, type ResourceInspectorItem } from '../modals.ts';
 import { failure, isListNotLoaded } from '../modals/notice.ts';
 import type { ActiveWorkspaceModal, TuiSessionActions, TuiSessionState } from '../tui-state.ts';
@@ -16,7 +16,7 @@ const NEW_SCHEDULE: ResourceInspectorItem = {
   id: 'new',
   isNew: true,
   label: 'New schedule…',
-  detailLines: ['Runs what you write once at a date and time, every so many minutes, hours or days, or by a cron line.'],
+  detailLines: ['Runs what you write once at a date and time, on days of the week, every so many minutes, hours or days, or by a cron line.'],
 };
 
 const NEW_HOOK: ResourceInspectorItem = {
@@ -26,20 +26,27 @@ const NEW_HOOK: ResourceInspectorItem = {
   detailLines: ['Runs by itself before or after a tool or a reply. It can warn, refuse or ask.'],
 };
 
-/** The last row of the other lists. Skills, workflows, channels and the computers of a cluster are not made here. */
+const NEW_CHANNEL: ResourceInspectorItem = {
+  id: 'new',
+  isNew: true,
+  label: 'New channel…',
+  detailLines: ['Lets you write to GoodVibes from Slack, Discord, Telegram and others, or lets GoodVibes write to you there.'],
+};
+
+/** The last row of the other lists. Skills and workflows are not made here. */
 function newEntryRow(wm: InspectorModal): ResourceInspectorItem[] {
   const entry = NEW_ENTRIES[wm.resourceKind];
   return entry ? [{ id: 'new', isNew: true, label: entry.row, detailLines: [entry.about] }] : [];
 }
 
-const runningHookItem = ({ id, name, stage, target, startedAt }: RunningHook): ResourceInspectorItem => ({
+const runningHookItem = ({ id, name, stage, target, startedAt, isBackground }: RunningHook): ResourceInspectorItem => ({
   id,
   isRunning: true,
   label: name,
-  desc: `runs since ${new Date(startedAt).toLocaleTimeString()}`,
+  desc: `began at ${new Date(startedAt).toLocaleTimeString()}`,
   right: 'running',
   status: 'warn',
-  detailLines: [`Stage: ${stage}`, `For: ${target}`, '', 'Press Enter to stop it.'],
+  detailLines: [`${hookStageText(stage)}: ${target}`, ...(isBackground ? ['It runs in the background.'] : []), '', 'Press Enter to stop it.'],
 });
 
 const hooksOfPlugin = ({ name, why }: HooksThatCannotRun): ResourceInspectorItem => ({
@@ -66,6 +73,7 @@ export function shownItems(wm: InspectorModal): readonly ResourceInspectorItem[]
   if (found) return [...found.items, ...newEntryRow(wm)];
   const filtered = filterInspectorItems(wm.items, wm.query);
   if (wm.resourceKind === 'schedules') return [...filtered, NEW_SCHEDULE];
+  if (wm.resourceKind === 'channels') return [...filtered, NEW_CHANNEL];
   if (wm.resourceKind === 'hooks') {
     const { runningHooks = [], hooksThatCannotRun = [], query } = wm;
     return [

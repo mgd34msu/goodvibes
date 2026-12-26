@@ -60,10 +60,10 @@ import { DECISION_KEYS_SETTING } from './decision-model.ts';
 import { findSameProject, HandoffProjectSchema } from './handoff-folders.ts';
 import { isAllowedDecisionSecretKey, isAllowedEmbeddingsSecretKey } from './judgment-wiring.ts';
 import { lateAnswerLine, NO_PHONE_ANSWER } from './phone-command-store.ts';
+import { ProjectFiles } from './project-files.ts';
 import { PROJECT_PLACES_SETTING } from './project-places.ts';
 import { parseTunnelHostname, TUNNEL_HOSTNAME_SETTING } from './remote-origins.ts';
 import { discoverProjectSkills, isSameFolder, projectFolderFor, projectToStartIn } from './work-project.ts';
-import { findFiles } from './workspace-files.ts';
 
 const ADMIN_ONLY_SETTING_PREFIXES = [
   'owner.',
@@ -252,6 +252,7 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     getEnabledModules,
     createContainedOptInModule,
   } = daemon;
+  const projectFiles = new ProjectFiles({ requireOsContainment: () => policy.requiresOsContainment() });
 
   /** Settings and permission rules as a device with limited rights gets them. */
   const withoutSecretsAndIdentity = <T>(value: T): T =>
@@ -338,16 +339,17 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
   ctx.registerRpc({
     method: 'workspace.files',
     riskClass: 'read',
-    description: 'List non-ignored relative file paths under a workspace directory for @file mentions',
+    description: 'Find the files and folders of a project by a part of their path, page by page, for an @ in a message',
     inputSchema: z.object({
       cwd: z.string().min(1),
       query: z.string().optional(),
       limit: z.number().int().min(1).max(400).optional(),
+      offset: z.number().int().min(0).optional(),
+      /** Answer when the look through the files that is under way has ended. */
+      wait: z.boolean().optional(),
     }),
-    handler: async (p) => {
-      const root = containment.assertContainedInRegisteredProject(p.cwd, 'workspace.files');
-      return { files: await findFiles(root, p.query ?? '', p.limit ?? 120) };
-    },
+    handler: ({ cwd, query = '', limit = 120, offset = 0, wait = false }, call) =>
+      projectFiles.find(containment.assertContainedInRegisteredProject(cwd, 'workspace.files'), { query, limit, offset, wait }, call.signal),
   });
 
   ctx.registerRpc({

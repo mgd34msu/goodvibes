@@ -12,13 +12,13 @@ import { isLost, notesOnLostPages } from '@goodvibes/documents/pages';
 import { pictureFiles, picturePage } from '@goodvibes/documents/picture-files';
 import { picturesWithin, type PictureLimits } from '@goodvibes/documents/pictures';
 import { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from '@goodvibes/documents/picture-types';
-import { officeTextFile, renewOfficeTexts, whyNoOfficeText } from '@goodvibes/documents/text-file';
+import { officeTextFile, renewOfficeTexts } from '@goodvibes/documents/text-file';
 import { removeUnfinished, unfinishedPath, writeWhole } from '@goodvibes/documents/whole-files';
 import { attachedText, newestWithin, whoAttached, withAttachmentPaths, type DriverSessionOptions } from '@goodvibes/driver-core';
 import type { EventSink } from '@goodvibes/kernel';
 import type { LongText } from '@goodvibes/mod-contracts';
 import { freeMemory, removeTree } from '@goodvibes/sandbox';
-import { ATTACHMENT_PATH, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation, type ToolFile } from '@goodvibes/tools-core';
+import { ATTACHMENT_PATH, countLines, readTextPart, tokensOfText, type AttachedFile, type FileOfConversation, type ToolFile } from '@goodvibes/tools-core';
 import { heldFilePath } from './seen-files.ts';
 import { workingCopy } from './working-copies.ts';
 
@@ -205,7 +205,7 @@ async function savedFile(dataDir: string, sessionId: string, attachment: Attachm
   const bytes = attachment.dataBase64 === undefined ? undefined : Buffer.from(attachment.dataBase64, 'base64');
   const path = await keptFile(dataDir, sessionId, attachment);
   if (path === undefined) return { files: [attachment] };
-  const textPath = await officeTextFile(path, signal);
+  const textPath = (await officeTextFile(path, signal))?.path;
   const file = { ...attachment, path, ...(textPath ? { textPath } : {}) };
   if (!bytes && !isPictureOrPdf(attachment)) return { files: [file] };
   if (!bytes && attachment.mimeType === 'application/pdf') {
@@ -291,17 +291,34 @@ function beginningOf({ text, lines }: FileText, maxChars: number): FileText {
   return { text: isLineCut ? firstChars(text, maxChars) : text.slice(0, end), isWhole: false, isLineCut, lines };
 }
 
-/** Or why there is none, as a sentence. */
+/** How many lines the kept texts of Office files have. Those files stay as they are. */
+const lineCounts = new Map<string, Promise<number>>();
+
+function linesOfKept(path: string): Promise<number> {
+  const known = lineCounts.get(path);
+  if (known) return known;
+  const count = countLines(path);
+  count.catch(() => lineCounts.delete(path));
+  lineCounts.set(path, count);
+  return count;
+}
+
+const NO_TEXT = 'It holds no text that can be read.';
+
+/** The text a file begins with, or why there is none, as a sentence. */
 async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord, maxChars: number, signal: AbortSignal | undefined): Promise<FileText | string> {
   const text = file.dataBase64 === undefined ? undefined : attachedText(file.dataBase64);
   if (text !== undefined) return { text, isWhole: true, isLineCut: false, lines: text.split('\n').length };
   const path = await keptFile(dataDir, sessionId, file);
-  const officeText = path && await officeTextFile(path, signal);
-  const place = officeText ?? (file.storedAs === undefined ? undefined : path);
-  const part = place && await readTextPart(await realpath(place), { maxChars });
-  if (part) return { text: part.lines.join('\n'), isWhole: part.last === part.total && !part.isLineCut, isLineCut: part.isLineCut, lines: part.total };
-  const why = path && whyNoOfficeText(path);
-  return why ? `Its text can't be read: ${why.replace(/\.?$/, '.')}` : 'It holds no text that can be read.';
+  if (path === undefined) return NO_TEXT;
+  const office = await officeTextFile(path, signal);
+  if (office?.problem !== undefined) return `Its text can't be read: ${office.problem.replace(/\.?$/, '.')}`;
+  if (!office && file.storedAs === undefined) return NO_TEXT;
+  const place = await realpath(office?.path ?? path);
+  const part = await readTextPart(place, { maxChars });
+  if (!part) return NO_TEXT;
+  const lines = part.total ?? (office && await linesOfKept(place));
+  return { text: part.lines.join('\n'), isWhole: part.last === lines && !part.isLineCut, isLineCut: part.isLineCut, lines };
 }
 
 /** What each gets of `room`: the small ones all they want, the others the same. */
@@ -356,7 +373,7 @@ export async function withAttachedTexts<M extends MessageWithFiles>(
     if (given.isWhole) return block;
     const last = given.text.split('\n').length;
     const of = given.lines === undefined ? '' : ` of ${given.lines}`;
-    const shown = given.isLineCut ? `the first ${given.text.length} characters of line 1${of}` : `lines 1-${last}${of}`;
+    const shown = given.isLineCut ? `the first ${given.text.length} characters of line 1${of}` : `lines 1-${last}${of}${/\.xlsx$/i.test(file.name) ? ', one for each row' : ''}`;
     const next = given.isLineCut ? `startLine 1, startColumn ${given.text.length + 1}` : `startLine ${last + 1}`;
     return `${block}\n\n${await without(file, `These are only ${shown}. \`read\` gives more of it: path "${pathForAgent(file)}", ${next}.`)}`;
   }));
@@ -398,7 +415,11 @@ export async function readAttachment(sink: EventSink, dataDir: string, sessionId
     if (text !== undefined) return { bytes: Buffer.from(file.dataBase64, 'base64'), text };
   }
   const path = await neededFile(dataDir, sessionId, file);
-  return { file: await realpath(await officeTextFile(path, signal) ?? path), forCommands: await workingCopy(dataDir, sessionId, path) };
+  const textPath = (await officeTextFile(path, signal))?.path;
+  const forCommands = await workingCopy(dataDir, sessionId, path);
+  if (textPath === undefined) return { file: await realpath(path), forCommands };
+  const place = await realpath(textPath);
+  return { file: place, forCommands, totalLines: await linesOfKept(place) };
 }
 
 /** A page, or why it can't be shown. */
@@ -427,7 +448,7 @@ export async function withAttachedFiles(
   sessionId: string,
   text: string,
   attachments: readonly AttachmentRecord[],
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
 ): Promise<{ readonly text: string; readonly files: readonly AttachmentRecord[] }> {
   const { files, notes } = await filesForProgram(dataDir, sessionId, attachments, signal);
   // Older messages hold the text of a file in their own, and only its name beside it.

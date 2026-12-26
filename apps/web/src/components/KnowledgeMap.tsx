@@ -6,16 +6,63 @@ import { isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/re
 import { KnowledgeEntry } from './KnowledgeEntry.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 
-/** Entries that are read and drawn at a time, in one ring each. More of them in a ring would stand on each other. */
-const RING_ENTRIES = 60;
+/** Entries that are read at a time. */
+const ENTRIES_AT_A_TIME = 60;
 const MAX_ENTRIES_PER_CALL = 1_000;
-const RING_WIDTH = 680;
-/** How much further out the next ring is. */
-const NEXT_RING = { x: 150, y: 95 };
+/** So many have room for their names below them. More stand in rings, with their names turned outward. */
+const FEW_ENTRIES = 12;
+const FEW_WIDTH = 680;
+const FIRST_RING = 134;
+/** The room a name takes along its ring, and out to the next one. */
+const NAME_ROOM = { along: 14, out: 160 };
 const TYPING_PAUSE_MS = 150;
 
-const ringsOf = (entries: number): number => Math.max(1, Math.ceil(entries / RING_ENTRIES));
-const mapWidth = (entries: number): number => RING_WIDTH + (ringsOf(entries) - 1) * 2 * NEXT_RING.x;
+interface Ring {
+  readonly radius: number;
+  readonly entries: number;
+}
+
+function ringsOf(entries: number): readonly Ring[] {
+  const rings: Ring[] = [];
+  for (let left = entries, radius = FIRST_RING; left > 0; radius += NAME_ROOM.out) {
+    const inRing = Math.min(left, Math.floor((2 * Math.PI * radius) / NAME_ROOM.along));
+    rings.push({ radius, entries: inRing });
+    left -= inRing;
+  }
+  return rings;
+}
+
+interface Place {
+  readonly x: number;
+  readonly y: number;
+  /** Where the name is turned to. Missing where it stands below. */
+  readonly angle?: number;
+}
+
+function layOut(entries: number): { readonly width: number; readonly height: number; readonly places: readonly Place[] } {
+  if (entries <= FEW_ENTRIES) {
+    const height = Math.max(260, 220 + entries * 10);
+    const center = { x: FEW_WIDTH / 2, y: height / 2 };
+    return {
+      width: FEW_WIDTH,
+      height,
+      places: entries === 1 ? [center] : Array.from({ length: entries }, (_, i) => {
+        const angle = (i / entries) * Math.PI * 2 - Math.PI / 2;
+        return { x: center.x + Math.cos(angle) * FEW_WIDTH * 0.36, y: center.y + Math.sin(angle) * height * 0.34 };
+      }),
+    };
+  }
+  const rings = ringsOf(entries);
+  const center = rings.at(-1)!.radius + NAME_ROOM.out;
+  return {
+    width: center * 2,
+    height: center * 2,
+    places: rings.flatMap((ring) => Array.from({ length: ring.entries }, (_, i) => {
+      const angle = (i / ring.entries) * Math.PI * 2 - Math.PI / 2;
+      return { x: center + Math.cos(angle) * ring.radius, y: center + Math.sin(angle) * ring.radius, angle };
+    })),
+  };
+}
 
 export interface GraphNode {
   readonly id: string;
@@ -86,47 +133,42 @@ export function buildKnowledgeSvgDataUri(
   selectedId: string | null,
   palette: KnowledgeSvgPalette = readThemePalette(),
 ): string {
-  const ringHeight = Math.max(260, Math.min(460, 220 + nodes.length * 10));
-  const width = mapWidth(nodes.length);
-  const height = ringHeight + (ringsOf(nodes.length) - 1) * 2 * NEXT_RING.y;
-  const cx = width / 2;
-  const cy = height / 2;
-
-  const positions = new Map<string, { x: number; y: number }>();
-  nodes.forEach((node, idx) => {
-    const ring = Math.floor(idx / RING_ENTRIES);
-    const inRing = Math.min(RING_ENTRIES, nodes.length - ring * RING_ENTRIES);
-    const angle = ((idx % RING_ENTRIES) / inRing) * Math.PI * 2 - Math.PI / 2;
-    const rx = RING_WIDTH * 0.36 + ring * NEXT_RING.x;
-    const ry = ringHeight * 0.34 + ring * NEXT_RING.y;
-    const x = nodes.length === 1 ? cx : cx + Math.cos(angle) * rx;
-    const y = nodes.length === 1 ? cy : cy + Math.sin(angle) * ry;
-    positions.set(node.id, { x, y });
-  });
+  const { width, height, places } = layOut(nodes.length);
+  const isFew = nodes.length <= FEW_ENTRIES;
+  const positions = new Map(nodes.map((node, i) => [node.id, places[i]!]));
 
   const edgeLines = edges
     .map((edge) => {
       const from = positions.get(edge.fromId);
       const to = positions.get(edge.toId);
       if (!from || !to) return '';
+      const isOfSelected = edge.fromId === selectedId || edge.toId === selectedId;
       const mx = (from.x + to.x) / 2;
       const my = (from.y + to.y) / 2;
-      const rel = escapeXml(firstChars(edge.relation, 18));
       return [
-        `<line x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${to.x.toFixed(1)}" y2="${to.y.toFixed(1)}" stroke="${escapeXml(palette.edgeStroke)}" stroke-width="1.5" />`,
-        `<text x="${mx.toFixed(1)}" y="${(my - 4).toFixed(1)}" fill="${escapeXml(palette.muted)}" font-size="9" font-family="sans-serif" text-anchor="middle">${rel}</text>`,
+        `<line x1="${from.x.toFixed(1)}" y1="${from.y.toFixed(1)}" x2="${to.x.toFixed(1)}" y2="${to.y.toFixed(1)}" stroke="${escapeXml(isOfSelected ? palette.nodeStroke : palette.edgeStroke)}" stroke-width="1.5" />`,
+        // The words on many links would cover each other
+        isFew || isOfSelected
+          ? `<text x="${mx.toFixed(1)}" y="${(my - 4).toFixed(1)}" fill="${escapeXml(palette.muted)}" font-size="9" font-family="sans-serif" text-anchor="middle">${escapeXml(firstChars(edge.relation.replaceAll('_', ' '), 18))}</text>`
+          : '',
       ].join('');
     })
     .join('');
 
+  const size = isFew ? 11 : 4;
   const nodeCircles = nodes
     .map((node) => {
-      const pos = positions.get(node.id)!;
+      const { x, y, angle } = positions.get(node.id)!;
       const active = node.id === selectedId;
       const label = escapeXml(node.title.length > 22 ? `${firstChars(node.title, 21)}…` : node.title);
+      // Turned around on the left half, where it would stand on its head
+      const isTurned = angle !== undefined && Math.cos(angle) < -1e-6;
+      const nameAt = angle === undefined
+        ? `x="${x.toFixed(1)}" y="${(y + 24).toFixed(1)}" text-anchor="middle"`
+        : `x="${(x + (isTurned ? -10 : 10)).toFixed(1)}" y="${(y + 4).toFixed(1)}" text-anchor="${isTurned ? 'end' : 'start'}" transform="rotate(${((angle * 180) / Math.PI + (isTurned ? 180 : 0)).toFixed(1)} ${x.toFixed(1)} ${y.toFixed(1)})"`;
       return [
-        `<circle cx="${pos.x.toFixed(1)}" cy="${pos.y.toFixed(1)}" r="${active ? 15 : 11}" fill="${escapeXml(active ? palette.nodeActiveFill : palette.nodeFill)}" stroke="${escapeXml(active ? palette.nodeActiveStroke : palette.nodeStroke)}" stroke-width="2" />`,
-        `<text x="${pos.x.toFixed(1)}" y="${(pos.y + 24).toFixed(1)}" fill="${escapeXml(palette.text)}" font-size="11" font-family="sans-serif" text-anchor="middle">${label}</text>`,
+        `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${active ? size + 4 : size}" fill="${escapeXml(active ? palette.nodeActiveFill : palette.nodeFill)}" stroke="${escapeXml(active ? palette.nodeActiveStroke : palette.nodeStroke)}" stroke-width="2" />`,
+        `<text ${nameAt} fill="${escapeXml(palette.text)}" font-size="11"${active ? ' font-weight="bold"' : ''} font-family="sans-serif">${label}</text>`,
       ].join('');
     })
     .join('');
@@ -197,7 +239,7 @@ export function KnowledgeMap(props: {
     return () => obs.disconnect();
   }, []);
 
-  /** Reads the map as far as it is shown, or one ring further out. */
+  /** Reads the map as far as it is shown, or further. */
   const loadGraph = async (why: WhyRead, isMore = false): Promise<void> => {
     const gen = ++genRef.current;
     setLoading(true);
@@ -207,7 +249,7 @@ export function KnowledgeMap(props: {
       const isSameSearch = before.query === query;
       let next: ShownMap = isMore && isSameSearch ? before : { ...EMPTY_MAP, query };
       let read = next.nodes.length;
-      const wanted = isMore ? read + RING_ENTRIES : Math.max(RING_ENTRIES, isSameSearch ? before.nodes.length : 0);
+      const wanted = isMore ? read + ENTRIES_AT_A_TIME : Math.max(ENTRIES_AT_A_TIME, isSameSearch ? before.nodes.length : 0);
       do {
         const page = await from.call<{ nodes: GraphNode[]; edges: GraphEdge[]; totalNodeCount: number }>(
           'knowledge.graph',
@@ -236,13 +278,14 @@ export function KnowledgeMap(props: {
   }, [searchText, searched]);
 
   // The first ring is in the middle
-  const rings = ringsOf(nodes.length);
+  const { width } = useMemo(() => layOut(nodes.length), [nodes.length]);
+  const hasRings = nodes.length > FEW_ENTRIES;
   useEffect(() => {
     const frame = frameRef.current;
     if (!frame) return;
     frame.scrollLeft = (frame.scrollWidth - frame.clientWidth) / 2;
     frame.scrollTop = (frame.scrollHeight - frame.clientHeight) / 2;
-  }, [rings, showRawJson]);
+  }, [width, showRawJson]);
 
   const svgUri = useMemo(
     () => (nodes.length > 0 ? buildKnowledgeSvgDataUri(nodes, edges, selectedId, palette) : ''),
@@ -254,12 +297,10 @@ export function KnowledgeMap(props: {
   return (
     <div className="gv-card">
       <div className="gv-row-between">
-        <strong><Network size={14} /> Knowledge Map ({inAll} · {edges.length} link{edges.length === 1 ? '' : 's'})</strong>
-        <div className="gv-row">
-          <button type="button" className="gv-btn" onClick={() => setShowRawJson((v) => !v)}>
-            <Code2 size={12} /> {showRawJson ? 'Map' : 'As JSON'}
-          </button>
-        </div>
+        <strong><Network size={14} /> Knowledge Map{isRead(readings['map']) && ` (${inAll} · ${edges.length} link${edges.length === 1 ? '' : 's'})`}</strong>
+        <button type="button" className="gv-btn" style={{ flex: 'none' }} onClick={() => setShowRawJson((v) => !v)}>
+          <Code2 size={12} /> {showRawJson ? 'As a Map' : 'As Text'}
+        </button>
       </div>
 
       <ReadingLine reading={readings['map']} what="The entries of the map" onLoad={() => void loadGraph({ isByPerson: true })} />
@@ -284,18 +325,18 @@ export function KnowledgeMap(props: {
           ) : (
             <>
               {svgUri && (
-                <div ref={frameRef} className="gv-knowledge-svg-frame" style={rings > 1 ? { maxHeight: '70vh' } : undefined}>
+                <div ref={frameRef} className="gv-knowledge-svg-frame" style={hasRings ? { maxHeight: '70vh' } : undefined}>
                   <img
                     src={svgUri}
                     alt={`Map of ${inAll} and ${edges.length} link${edges.length === 1 ? '' : 's'}`}
                     className="gv-knowledge-svg-img"
-                    style={rings > 1 ? { width: `max(100%, ${mapWidth(nodes.length)}px)`, maxWidth: 'none' } : undefined}
+                    style={hasRings ? { width, maxWidth: 'none', margin: '0 auto' } : undefined}
                   />
                 </div>
               )}
               {nodes.length < found.total && (
                 <button type="button" className="gv-btn" disabled={loading} onClick={() => void loadGraph({ isByPerson: true }, true)}>
-                  {loading ? 'Loading…' : `Show ${Math.min(RING_ENTRIES, found.total - nodes.length)} more`}
+                  {loading ? 'Loading…' : `Show ${Math.min(ENTRIES_AT_A_TIME, found.total - nodes.length)} More`}
                 </button>
               )}
               <div className="gv-row-wrap" style={{ maxHeight: 140, overflowY: 'auto' }}>

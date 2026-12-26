@@ -1,4 +1,4 @@
-import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type MouseEvent } from 'react';
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -99,6 +99,7 @@ import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, no
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { hasSignedOutSince } from '../lib/kept-drafts.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
+import { intoView, keepFocus } from '../lib/list-over-box.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
@@ -126,6 +127,7 @@ import { ApprovalNetwork } from './ApprovalNetwork.tsx';
 import { ApprovalQuestions } from './ApprovalQuestions.tsx';
 import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
 import { ConversationTotal } from './ConversationTotal.tsx';
+import type { ListKeys } from './FileMentionList.tsx';
 import { ImportButton } from './ImportButton.tsx';
 import { ImportNote } from './ImportNote.tsx';
 import type { InspectorTab } from './InspectorPanels.tsx';
@@ -148,6 +150,9 @@ import { useChatVoice } from './useChatVoice.ts';
 
 const BranchCompareDrawer = lazy(() =>
   import('./BranchCompareDrawer.tsx').then((m) => ({ default: m.BranchCompareDrawer })),
+);
+const FileMentionList = lazy(() =>
+  import('./FileMentionList.tsx').then((m) => ({ default: m.FileMentionList })),
 );
 const ModelPicker = lazy(() =>
   import('./ModelPicker.tsx').then((m) => ({ default: m.ModelPicker })),
@@ -177,21 +182,6 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
 };
 
 const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
-
-/** So many files are listed at once while one is named in a message. */
-const FILES_LISTED = 100;
-
-/** A click in the list above the message box leaves the keyboard in the box. */
-const keepFocus = (e: MouseEvent): void => e.preventDefault();
-
-/** Scrolls that list, and nothing else, to the row the arrow keys have got to. */
-function intoView(row: HTMLElement | null): void {
-  const list = row?.parentElement;
-  if (!row || !list) return;
-  const below = row.offsetTop + row.offsetHeight - list.clientHeight;
-  if (row.offsetTop < list.scrollTop) list.scrollTop = row.offsetTop;
-  else if (below > list.scrollTop) list.scrollTop = below;
-}
 
 /** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
 const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
@@ -469,12 +459,10 @@ export function ChatView(props: {
     return () => window.removeEventListener('gv-memory-provenance-changed', onToggle);
   }, []);
 
-  // Slash & @file popup keyboard navigation state
   const [slashIndex, setSlashIndex] = useState(0);
-  const [foundFiles, setFoundFiles] = useState<readonly string[]>([]);
-  const mentionFiles = foundFiles.slice(0, FILES_LISTED);
-  const fileSearchRef = useRef<AbortController | undefined>(undefined);
-  const [mentionIndex, setMentionIndex] = useState(0);
+  const mentionKeys = useRef<ListKeys | null>(null);
+  /** The text at which the person closed the list of files. */
+  const [closedMentionAt, setClosedMentionAt] = useState<string>();
 
   // In-chat search (Ctrl+F)
   const [searchOpen, setSearchOpen] = useState(false);
@@ -965,42 +953,8 @@ export function ChatView(props: {
     setSlashIndex(0);
   }, [slashMatches.length, composer]);
 
-  // Detect trailing @file mention token
-  const mentionQuery = useMemo(() => begunMention(composer), [composer]);
-
-  useEffect(() => {
-    if (mentionQuery === undefined || !client || connection !== 'connected') {
-      setFoundFiles([]);
-      return undefined;
-    }
-    // The service reads the whole folder for it, which it must not go on with for a name nobody looks for any more
-    const search = new AbortController();
-    fileSearchRef.current = search;
-    const params = { cwd: activeCwd || '.', query: mentionQuery.replace(/^"/, ''), limit: FILES_LISTED + 1 };
-    const timer = setTimeout(() => {
-      void client.call<{ files: string[] }>('workspace.files', params, { signal: search.signal }).then(({ files }) => {
-        if (search.signal.aborted) return;
-        setFoundFiles(files);
-        setMentionIndex(0);
-      }, () => {
-        if (!search.signal.aborted) setFoundFiles([]);
-      });
-    }, 100);
-    return () => {
-      search.abort();
-      clearTimeout(timer);
-    };
-  }, [mentionQuery, client, connection, activeCwd, activeSessionId]);
-
-  const closeFileList = (): void => {
-    fileSearchRef.current?.abort();
-    setFoundFiles([]);
-  };
-
-  const applyMention = (filePath: string): void => {
-    setComposer((prev) => completeMention(prev, mentionOf(filePath)));
-    closeFileList();
-  };
+  const mention = useMemo(() => begunMention(composer), [composer]);
+  const applyMention = (path: string): void => setComposer((draft) => completeMention(draft, mentionOf(path)));
 
   const ingestFiles = async (fileList: FileList | readonly File[]): Promise<void> => {
     const next: DraftFile[] = [];
@@ -1849,6 +1803,7 @@ export function ChatView(props: {
               onRetry={messages.findLast((m) => m.role === 'user')?.ownTurn ? undefined : () => void handleRetryFailedTurn()}
               onSwitchModel={() => setModelPickerOpen(true)}
               onSignIn={signInToProgram}
+              onOpenSettings={onOpenSettings}
             />
           );
         })()}
@@ -2153,20 +2108,10 @@ export function ChatView(props: {
             </div>
           )}
 
-          {mentionFiles.length > 0 && slashMatches.length === 0 && (
-            <div className="gv-slash-popup" role="listbox" aria-label="Files of the project" onMouseDown={keepFocus}>
-              {mentionFiles.map((filePath, i) => (
-                <button
-                  key={filePath}
-                  ref={i === mentionIndex ? intoView : undefined}
-                  type="button"
-                  className={`gv-slash-item gv-mention-item ${i === mentionIndex ? 'active' : ''}`}
-                  onClick={() => applyMention(filePath)}
-                >
-                  <code>@{filePath}</code>
-                </button>
-              ))}
-            </div>
+          {mention !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedMentionAt !== composer && (
+            <Suspense fallback={null}>
+              <FileMentionList client={client} folder={activeCwd || '.'} begun={mention} keys={mentionKeys} onPick={applyMention} />
+            </Suspense>
           )}
 
           {attachments.length > 0 && (
@@ -2185,7 +2130,6 @@ export function ChatView(props: {
                   </button>
                 </span>
               ))}
-              {foundFiles.length > FILES_LISTED && <div className="gv-muted" role="status" style={{ fontSize: 12, padding: '7px 10px' }}>More files fit. Type more of the name.</div>}
             </div>
           )}
 
@@ -2229,11 +2173,16 @@ export function ChatView(props: {
                   return;
                 }
               }
-              if (e.key === 'Escape' && (slashMatches.length > 0 || mentionFiles.length > 0)) {
+              if (e.key === 'Escape' && slashMatches.length > 0) {
                 e.preventDefault();
                 e.stopPropagation();
-                closeFileList();
-                if (slashMatches.length > 0) setComposer((c) => (c.startsWith('/') ? '' : c));
+                setComposer((c) => (c.startsWith('/') ? '' : c));
+                return;
+              }
+              if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && mentionKeys.current?.(e.key)) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.key === 'Escape') setClosedMentionAt(composer);
                 return;
               }
               if (slashMatches.length > 0) {
@@ -2269,25 +2218,6 @@ export function ChatView(props: {
                     }
                     return;
                   }
-                }
-              }
-              if (mentionFiles.length > 0 && slashMatches.length === 0) {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  setMentionIndex((i) => (i + 1) % mentionFiles.length);
-                  return;
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setMentionIndex((i) => (i - 1 + mentionFiles.length) % mentionFiles.length);
-                  return;
-                }
-                const chosen = mentionFiles[mentionIndex] ?? mentionFiles[0]!;
-                // Enter sends once the whole name stands there.
-                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && mentionOf(chosen) !== mentionQuery)) {
-                  e.preventDefault();
-                  applyMention(chosen);
-                  return;
                 }
               }
               if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -2382,7 +2312,7 @@ export function ChatView(props: {
               )}
               {lastUsage && (
                 <span className="gv-pill" title={`Tokens and cost of the last reply${lastUsage.costIs ? `. ${COST_NOTES[lastUsage.costIs]}` : ''}`}>
-                  {lastUsage.inputTokens.toLocaleString()}in/{lastUsage.outputTokens.toLocaleString()}out
+                  {lastUsage.inputTokens.toLocaleString()} in, {lastUsage.outputTokens.toLocaleString()} out
                   {lastUsage.costUsd !== undefined ? ` · ${costText(lastUsage)}` : ''}
                 </span>
               )}

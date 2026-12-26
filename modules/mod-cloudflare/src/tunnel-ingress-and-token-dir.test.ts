@@ -268,13 +268,13 @@ describe('mod-cloudflare', () => {
 
     await client.setTunnelIngressRule('acc', 'tun', { hostname: 'gv.example.com', service: 'http://127.0.0.1:4878' });
     await client.setTunnelIngressRule('acc', 'tun', { hostname: 'home.example.com', service: 'http://127.0.0.1:9000' });
-    await new CloudflareAccessManager(client).updatePolicy('acc', 'app', 'pol', { allowedEmail: 'new@example.com' });
+    await new CloudflareAccessManager(client).updatePolicy('acc', 'app', 'pol', { allowedEmails: ['new@example.com', 'me@example.com'] });
 
     const [home, files, wildcard, rest] = config.ingress;
     expect(puts).toEqual([
       { config: { ...config, ingress: [home, files, { hostname: 'gv.example.com', service: 'http://127.0.0.1:4878' }, wildcard, rest] } },
       { config: { ...config, ingress: [{ ...home, service: 'http://127.0.0.1:9000' }, files, wildcard, rest] } },
-      { ...policy, include: [{ email: { email: 'new@example.com' } }, { group: { id: 'grp' } }] },
+      { ...policy, include: [{ email: { email: 'new@example.com' } }, { email: { email: 'me@example.com' } }, { group: { id: 'grp' } }] },
     ]);
   });
 

@@ -10,6 +10,7 @@ import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import type { ArrivedMessage, MessageSharing, MessageTaker, SaidAround } from '@goodvibes/mod-channels';
 import type { ClusterService } from '@goodvibes/mod-cluster';
 import type { DaemonContext } from './daemon-context.ts';
+import type { ChatsHandover } from './daemon-shutdown.ts';
 import { machineName, MeshAsker, type MeshEnvelope } from './mesh-asker.ts';
 import { MeshPaths } from './mesh-paths.ts';
 import type { ChatMachines } from './shared-chats.ts';
@@ -262,22 +263,26 @@ export class SharedMessages implements MessageSharing {
   }
 
   /** Before GoodVibes ends: a machine with an earlier version takes over, while this one still answers. Undefined when there is none. */
-  handOver(): Promise<void> | undefined {
+  handOver(): ChatsHandover | undefined {
     const { svc } = this;
     if (!svc?.group.roles.holds('automation') || this.digestsHere('places').length === 0) return undefined;
     const linked = svc.getMeshStatus().connectedPeers;
-    if (!linked.some((nodeId) => svc.earlier.isEarlier(nodeId))) return undefined;
+    const earlier = linked.filter((nodeId) => svc.earlier.isEarlier(nodeId));
+    if (earlier.length === 0) return undefined;
     this.isHandingOver = true;
-    return (async () => {
+    const handOver = async (): Promise<void> => {
       for (const get of this.takers) get()?.handsOver?.();
       await svc.earlier.handOver(linked);
       // What came while nobody knew who leads is settled first: that machine can't be asked about it.
       await Promise.allSettled(this.takers.map((get) => get()?.whenHandedOver?.()));
       await Promise.allSettled([...this.settling.values()].map(({ done }) => done));
+      // It wasn't waited for any longer, and the next start looks at what is open.
+      if (this.isEnding) return;
       // From here on nobody looks any more whether that machine has answered what it is to answer.
       this.isHandedOver = true;
       for (const { message, digest } of this.leftToEarlier.values()) this.takerOf(digest)?.taker.noteTaken(message, true);
-    })();
+    };
+    return { to: earlier.map((nodeId) => machineName(svc, nodeId)).join(' or '), done: handOver() };
   }
 
   disconnect(): void {
@@ -571,7 +576,7 @@ export class SharedMessages implements MessageSharing {
       const found = await this.answersThere(svc, nodeId, message, digest, taker, isItsOwn).catch(() => undefined);
       if (this.svc !== svc) return false;
       if (found || Date.now() >= until) return !found?.isShown || found.isAnswered;
-      if (this.isEnding) throw new Error(ENDS);
+      if (this.isEnding || this.isHandingOver) throw new Error(ENDS);
       await pause(ANSWER_LOOK_MS);
     }
   }

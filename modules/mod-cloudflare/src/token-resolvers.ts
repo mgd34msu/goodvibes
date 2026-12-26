@@ -438,7 +438,7 @@ export function buildTokenRequirements(
       scope: 'user',
       permission: 'API Tokens Write',
       alternatives: ['API Tokens Edit'],
-      reason: 'Create the narrower GoodVibes operational user token from the temporary bootstrap token.',
+      reason: 'to make the key for GoodVibes',
     });
   }
   if (components.workers) {
@@ -447,7 +447,7 @@ export function buildTokenRequirements(
       scope: 'account',
       permission: 'Workers Scripts Write',
       alternatives: ['Workers Scripts Edit', 'Worker Scripts Write'],
-      reason: 'Deploy the GoodVibes Worker bridge, install bindings, cron triggers, and Worker secrets.',
+      reason: 'to set up a Worker',
     });
   }
   if (components.queues) {
@@ -456,7 +456,7 @@ export function buildTokenRequirements(
       scope: 'account',
       permission: 'Queues Write',
       alternatives: ['Workers Queues Write', 'Cloudflare Queues Write'],
-      reason: 'Create GoodVibes batch queues, dead-letter queues, and Worker consumers.',
+      reason: 'to set up queues',
     });
   }
   if (components.zeroTrustTunnel) {
@@ -465,7 +465,7 @@ export function buildTokenRequirements(
       scope: 'account',
       permission: 'Cloudflare Tunnel Write',
       alternatives: ['Cloudflare Tunnels Write', 'Cloudflare Tunnel Edit'],
-      reason: 'Create and configure a remotely-managed Tunnel for daemon ingress.',
+      reason: 'to set up the tunnel',
     });
   }
   if (components.zeroTrustAccess) {
@@ -475,14 +475,14 @@ export function buildTokenRequirements(
         scope: 'account',
         permission: 'Access: Apps and Policies Write',
         alternatives: ['Access Apps and Policies Write', 'Zero Trust Write'],
-        reason: 'Create/update the Access application and policies protecting the daemon hostname.',
+        reason: 'to set up who gets in',
       },
       {
         component: 'zeroTrustAccess',
         scope: 'account',
         permission: 'Access: Service Tokens Write',
         alternatives: ['Access Service Tokens Write', 'Zero Trust Service Tokens Write'],
-        reason: 'Create a service token for GoodVibes daemon-to-Access authentication.',
+        reason: 'so that GoodVibes itself gets in',
       },
     );
   }
@@ -493,14 +493,14 @@ export function buildTokenRequirements(
         scope: 'zone',
         permission: 'Zone Read',
         alternatives: ['Zone Settings Read'],
-        reason: 'Discover/select the Cloudflare zone for GoodVibes hostnames.',
+        reason: 'to find your domains',
       },
       {
         component: 'dns',
         scope: 'zone',
         permission: 'DNS Write',
         alternatives: ['DNS Edit'],
-        reason: 'Create or update GoodVibes CNAME records.',
+        reason: 'to let a name in your domain lead to GoodVibes',
       },
     );
   }
@@ -510,7 +510,7 @@ export function buildTokenRequirements(
       scope: 'account',
       permission: 'Workers KV Storage Write',
       alternatives: ['Workers KV Storage Edit', 'KV Storage Write'],
-      reason: 'Create and bind the GoodVibes KV namespace.',
+      reason: 'to set up a KV namespace',
     });
   }
   if (components.durableObjects) {
@@ -519,7 +519,7 @@ export function buildTokenRequirements(
       scope: 'account',
       permission: 'Workers Scripts Write',
       alternatives: ['Workers Scripts Edit', 'Worker Scripts Write'],
-      reason: 'Apply the Worker migration and Durable Object binding.',
+      reason: 'to set up a Durable Object',
     });
   }
   if (components.secretsStore) {
@@ -528,7 +528,7 @@ export function buildTokenRequirements(
       scope: 'account',
       permission: 'Account Secrets Store Write',
       alternatives: ['Account Secrets Store Edit', 'Secrets Store Write', 'Secrets Store Edit'],
-      reason: 'Create or reuse a Cloudflare Secrets Store.',
+      reason: 'to set up a Secrets Store',
     });
   }
   if (components.r2) {
@@ -537,7 +537,7 @@ export function buildTokenRequirements(
       scope: 'account',
       permission: 'Workers R2 Storage Write',
       alternatives: ['Workers R2 Storage Edit', 'R2 Storage Write'],
-      reason: 'Create and bind the GoodVibes R2 bucket.',
+      reason: 'to set up an R2 bucket',
     });
   }
 

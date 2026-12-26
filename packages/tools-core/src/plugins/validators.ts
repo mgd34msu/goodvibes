@@ -43,6 +43,11 @@ export {
 };
 
 export const LIMITED_PLUGIN_MEMORY_BYTES = 64 * 1024 * 1024;
+
+/** For a call of a plugin that gives more than the plugin has room for. */
+export const tooLargeForPlugin = (what: string): Error =>
+  new Error(`${what} doesn't fit into the plugin's sandbox, which has ${LIMITED_PLUGIN_MEMORY_BYTES / 1024 / 1024} MB of memory for the script and everything it works with.`);
+
 export const LIMITED_PLUGIN_STACK_BYTES = 256 * 1024;
 export const LIMITED_PLUGIN_TIMEOUT_MS = 10_000;
 export const DEFAULT_UI_PROMPT_TIMEOUT_MS = 60_000;
@@ -62,7 +67,6 @@ export const MAX_PLUGIN_HOST_FS_BYTES = 2 * 1024 * 1024;
 export const MAX_PLUGIN_HOST_FETCH_BYTES = 2 * 1024 * 1024;
 export const MAX_PLUGIN_HOST_FETCH_TIMEOUT_MS = 15_000;
 export const DEFAULT_PLUGIN_HOST_FETCH_TIMEOUT_MS = 10_000;
-export const MAX_PLUGIN_HOST_EXEC_BYTES = 512 * 1024;
 export const MAX_PLUGIN_HOST_EXEC_TIMEOUT_MS = 30_000;
 export const DEFAULT_PLUGIN_HOST_EXEC_TIMEOUT_MS = 10_000;
 export const MAX_PLUGIN_STORAGE_KEY_CHARS = 256;

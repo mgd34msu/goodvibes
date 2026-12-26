@@ -443,7 +443,7 @@ describe('mod-workflows SQLite persistence, parallel DAG, file serialization, co
         { cwd: '.', workspaceRoot: '.', sessionId: 'sess_ext_1' },
       );
       expect(denied.isError).toBe(true);
-      expect(denied.output).toBe('Non-owner session cannot run owner workflows.');
+      expect(denied.output).toBe("This chat is led by messages from a channel, so it can't use your workflows.");
       expect(runnerCalls).toEqual([]);
       expect(engine.listRuns('wf_owner_deploy')).toHaveLength(0);
 

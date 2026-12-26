@@ -449,8 +449,8 @@ export class NativeAgentDriver implements AgentDriver {
   }
 
   /** A model of a provider the user is signed in to, for a session without one; `current` while it still will do. */
-  automaticModel(current?: string): Promise<string | undefined> {
-    return this.modelCatalog.automaticModel(current);
+  automaticModel(current?: string, stop?: AbortSignal): Promise<string | undefined> {
+    return this.modelCatalog.automaticModel(current, stop);
   }
 
   /** How much of its model's window a conversation takes. `stored` is what a session goes on from that is not open. */
@@ -1044,7 +1044,8 @@ export class NativeAgentDriver implements AgentDriver {
           }
         }
         if (!isModelChosen) {
-          automaticModel = await this.automaticModel(automaticModel);
+          automaticModel = await this.automaticModel(automaticModel, localAbort.signal);
+          if (localAbort.signal.aborted) return { content: '', cancelled: true };
           if (!isModelChosen && automaticModel) activeModel = automaticModel;
         }
         const expandedTier = tierPreferredModel ? await expandCandidate(tierPreferredModel) : [];
@@ -1142,6 +1143,8 @@ export class NativeAgentDriver implements AgentDriver {
           resolvedModel = firstUnhealthyReady.model;
         }
         if (!endpoint && firstUnauthenticated) {
+          const why = isModelChosen || automaticModel ? undefined : await this.modelCatalog.whyNoModel();
+          if (why) throw new Error(why);
           throw noKeyError(firstUnauthenticated.ep, firstUnauthenticated.model);
         }
         if (!endpoint) {

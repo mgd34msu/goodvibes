@@ -512,7 +512,7 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
         {
           stateLabel: 'populated+query+notice',
           build: (cols, rows) => buildModulesModal({
-            modules: Array.from({ length: 24 }, (_, i) => ({ id: `mod-${i}`, name: `Module 日本語 🚀 ${i}`, category: i % 3 === 0 ? 'forge' : 'automation', description: 'Opt-in module', enabled: i % 2 === 0 })),
+            modules: Array.from({ length: 24 }, (_, i) => ({ id: `mod-${i}`, name: `Module 日本語 🚀 ${i}`, description: 'Opt-in module', enabled: i % 2 === 0 })),
             query: '日本語',
             selectedIndex: 0,
             statusNotice: 'Enabled mod-0 live ✓',

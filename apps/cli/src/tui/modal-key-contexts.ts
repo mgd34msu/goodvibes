@@ -388,6 +388,10 @@ function formatActionFirst(kb: KeybindingsManager, actionId: string, fallback: s
   return raw ? formatLeaderDisplay(raw, leaderPrefix) : fallback;
 }
 
+/** The key of an action as it is set now. */
+export const keyOfAction = (kb: KeybindingsManager, actionId: string, fallback: string): string =>
+  formatActionFirst(kb, actionId, fallback, getLeaderPrefixLabel(kb));
+
 function extractLeaderSuffix(kb: KeybindingsManager, actionId: string, fallback: string, leaderPrefix: string): string {
   const raw = kb.getBindings(actionId)[0];
   if (!raw) return fallback;

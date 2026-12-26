@@ -5,15 +5,14 @@ import {
   relayBase64UrlEncode,
 } from '@goodvibes/client-runtime';
 import { AutomationView } from './AutomationView.tsx';
-import { OidcAdminPanel } from './OidcSsoControls.tsx';
 import { PersonalView } from './PersonalView.tsx';
-import { PlacesView, registerBrowserPasskey } from './PlacesView.tsx';
+import { registerPasskey } from '../lib/register-passkey.ts';
 import { WorkView } from './WorkView.tsx';
 
 const noop = (): void => {};
 
 describe('WebUI workstream 3 controls & helpers', () => {
-  test('registerBrowserPasskey completes begin -> navigator.credentials.create -> complete with base64url payloads', async () => {
+  test('registerPasskey completes begin -> navigator.credentials.create -> complete with base64url payloads', async () => {
     const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
     const challengeRaw = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
     const challengeB64 = relayBase64UrlEncode(challengeRaw);
@@ -22,11 +21,11 @@ describe('WebUI workstream 3 controls & helpers', () => {
 
     let receivedPublicKey: PublicKeyCredentialCreationOptions | undefined;
 
-    const result = await registerBrowserPasskey({
+    const result = await registerPasskey({
       label: 'Work Laptop Touch ID',
       origin: 'https://gv.example.com',
       hostname: 'gv.example.com',
-      callRpc: async <T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> => {
+      call: async (method, params) => {
         calls.push({ method, params });
         if (method === 'stepup.registration.begin') {
           return {
@@ -36,15 +35,15 @@ describe('WebUI workstream 3 controls & helpers', () => {
             label: 'Work Laptop Touch ID',
             issuedAt: 1000,
             expiresAt: 121_000,
-          } as T;
+          };
         }
         return {
           credentialId: 'cred_abc123',
           label: 'Work Laptop Touch ID',
           algorithm: 'ES256',
-        } as T;
+        };
       },
-      credentialsCreate: async (opts) => {
+      create: async (opts) => {
         receivedPublicKey = opts.publicKey;
         const attResponse: AuthenticatorAttestationResponse = {
           clientDataJSON: clientDataBytes.buffer,
@@ -78,35 +77,6 @@ describe('WebUI workstream 3 controls & helpers', () => {
     expect(calls[1]?.params?.['expectedOrigin']).toBe('https://gv.example.com');
   });
 
-  test('PlacesView renders fixed channel formats, Telegram quarantine queue, schedule run history, companion tokens, and native push creds', () => {
-    const state = createInitialClientState();
-    const channelsHtml = renderToStaticMarkup(
-      <PlacesView client={null} state={state} initialTab="channels" onNotify={noop} />,
-    );
-    expect(channelsHtml).toContain('Target project: Auto');
-    expect(channelsHtml).toContain('Messages That Did Not Arrive');
-    expect(channelsHtml).toContain('Messages Waiting for Your Decision');
-    expect(channelsHtml).toContain('Quarantine unknown senders on Telegram Start Polling');
-    expect(channelsHtml).not.toMatch(/\b\d{18}\b/);
-
-    const schedulesHtml = renderToStaticMarkup(
-      <PlacesView client={null} state={state} initialTab="schedules" onNotify={noop} />,
-    );
-    expect(schedulesHtml).toContain('New Schedule');
-
-    const remoteHtml = renderToStaticMarkup(
-      <PlacesView client={null} state={state} initialTab="remote" onNotify={noop} />,
-    );
-    expect(remoteHtml).toContain('Allow approvals');
-    expect(remoteHtml).toContain('Register Passkey');
-    expect(remoteHtml).toContain('Step-Up Passkeys');
-    expect(remoteHtml).toContain('Companion Operator Tokens');
-    expect(remoteHtml).toContain('Mint Companion Token');
-    expect(remoteHtml).toContain('Native Mobile Push Credentials (APNs / FCM)');
-    expect(remoteHtml).toContain('Save APNs Credentials');
-    expect(remoteHtml).toContain('Save FCM Credentials');
-  });
-
   test('AutomationView renders multi-step DAG workflow builder, hooks runner selector, trigger grants, and schedule run history', () => {
     const state = createInitialClientState();
     const html = renderToStaticMarkup(
@@ -136,18 +106,6 @@ describe('WebUI workstream 3 controls & helpers', () => {
       <AutomationView client={null} state={state} activeCwd="." initialTab="schedules" onNotify={noop} />,
     );
     expect(schedHtml).toContain('New Schedule');
-  });
-
-  test('OidcAdminPanel renders role, roleMapping, workspaceIds, email/domain allowlist fields, and sign-out warning', () => {
-    const html = renderToStaticMarkup(
-      <OidcAdminPanel client={null} connected={false} onNotify={noop} />,
-    );
-    expect(html).toContain('OIDC default role');
-    expect(html).toContain('Allowed workspace IDs');
-    expect(html).toContain('Allowed email domains');
-    expect(html).toContain('Allowed emails');
-    expect(html).toContain('OIDC role mapping');
-    expect(html).toContain('signs out existing OIDC sessions');
   });
 
   test('WorkView approvals tab renders the actions cut off by a restart and PersonalView renders Calendar ICS Subscriptions', () => {

@@ -5,7 +5,7 @@ import { PASTE_START } from './typed-ahead.ts';
 export const hasLinesTogether = (typed: string): boolean => /[\r\n][^\x00-\x08\x0a-\x1f\x7f]/.test(typed);
 
 /** Nobody types as much in one go. Mouse moves can come like that, but as escape sequences. */
-const isMoreThanTyped = (typed: string): boolean => typed.length >= 1_000 && !typed.includes('\x1b');
+export const isMoreThanTyped = (typed: string): boolean => typed.length >= 1_000 && !typed.includes('\x1b');
 
 /**
  * Tells a paste in a terminal that doesn't mark it: lines that come together are one. A long one comes in pieces right after each

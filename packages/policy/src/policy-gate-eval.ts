@@ -28,7 +28,7 @@ import {
   type RememberedRule,
 } from './policy-types.ts';
 import { findDeletions, type Deletions } from './deletion-paths.ts';
-import { plainCommand, plainRequest, withFoldersWrittenOut } from './plain-command.ts';
+import { plainCommand, plainRequest, theOneCommand, withFoldersWrittenOut } from './plain-command.ts';
 import {
   detectUnrecoverableDeletion,
   detectUnrecoverableFileOps,
@@ -625,11 +625,10 @@ async function decide(ctx: PolicyGateEvalContext, rawReq: PolicyRequest, deletio
   // GoodVibes' own rules read the command in plain form; rules from the user and from policy packs, the model and the card have it as written.
   const { req: writtenOut, knownFolders } = withFoldersWrittenOut(req);
   const inPlainForm = plainRequest(writtenOut);
-  const rawCommands = new Set(allRawCommands);
-  const plainOnly = rawCommands.size === 1 || writtenOut !== req
-    ? inPlainForm.command ?? extractCommandCandidatesFromRawInput(inPlainForm.rawInput)[0]
-    : undefined;
-  for (const rawCmd of rawCommands) {
+  const plainOnly = theOneCommand(allRawCommands) === undefined
+    ? undefined
+    : inPlainForm.command ?? extractCommandCandidatesFromRawInput(inPlainForm.rawInput)[0];
+  for (const rawCmd of new Set(allRawCommands)) {
     const neverRunReason = checkNeverRunWithPatterns(ctx.customNeverRun, ctx.policyPackNeverRun, rawCmd, req.workspaceRoot, req.rawInput, plainOnly, knownFolders);
     if (neverRunReason) {
       return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };

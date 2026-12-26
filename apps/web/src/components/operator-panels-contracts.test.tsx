@@ -10,8 +10,8 @@ import {
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
 import { RefusedError, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import { parseDocxDocument } from '@goodvibes/documents';
 import { useDeepLinks, type PendingApprovalActionState } from '../app/useDeepLinks.ts';
-import { decodeBase64Bytes, parseSafeZipArchive } from '../lib/document-parsers.ts';
 import { encodeKeyboardEventToVt, feedGhosttyWasmExports } from '../lib/ghostty-terminal-backend.ts';
 import { OutboxList } from './OutboxList.tsx';
 import { McpAppFrame } from './McpAppFrame.tsx';
@@ -721,7 +721,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
         await flushMicrotasks();
       });
     }
-    const verifyBtn = rootEl.querySelector('[data-plugin-verify="p1"]');
+    const verifyBtn = rootEl.querySelector('[data-plugin-verify="plugin:p1"]');
     expect(verifyBtn).not.toBeNull();
     await act(async () => {
       clickElement(verifyBtn!);
@@ -843,8 +843,9 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     await act(async () => { root.unmount(); });
   });
 
-  test('parseSafeZipArchive rejects forged Central Directory ZIP bombs and decodeBase64Bytes rejects oversized base64 pre-decode', async () => {
-    const payload = new Uint8Array(64 * 1024).fill(65);
+  test('an Office file of a few kilobytes that unpacks to one endless paragraph is refused, whatever it says of its size', async () => {
+    const payload = new Uint8Array(80 * 1024 * 1024).fill(65);
+    payload.set(new TextEncoder().encode('<w:p>'));
     const deflated = new Uint8Array(deflateRawSync(payload));
     const nameBytes = new TextEncoder().encode('word/document.xml');
 
@@ -884,10 +885,7 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     zipBytes.set(cd, local.byteLength);
     zipBytes.set(eocd, local.byteLength + cd.byteLength);
 
-    await expect(parseSafeZipArchive(zipBytes)).rejects.toThrow(/compression ratio|safety/i);
-
-    const hugeBase64 = 'A'.repeat(23 * 1024 * 1024);
-    expect(decodeBase64Bytes(hugeBase64)).toBeNull();
+    await expect(parseDocxDocument(zipBytes)).rejects.toThrow('too long to be real');
   });
 
   test('Host-switch guards drop stale Host A responses, and OidcSsoLoginButton requires enabled=true', async () => {

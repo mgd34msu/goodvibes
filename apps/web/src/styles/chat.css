@@ -346,6 +346,8 @@ pre.gv-reply-note {
   font-weight: var(--weight-semibold);
   letter-spacing: -0.015em;
 }
+.gv-markdown table { display: block; margin: 0 0 12px; overflow-x: auto; border-collapse: collapse; }
+.gv-markdown th, .gv-markdown td { padding: 6px 12px; border: 1px solid var(--line); text-align: left; }
 
 /* Syntax-Highlighted Code Blocks (v3 conversation.png style) */
 .gv-codeblock {
@@ -592,6 +594,7 @@ pre.gv-reply-note {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  margin-left: auto;
   min-width: 0;
   max-width: 100%;
 }
@@ -599,6 +602,7 @@ pre.gv-reply-note {
 .gv-composer-actions {
   display: flex;
   flex: none;
+  margin-left: auto;
   align-items: center;
   gap: 6px;
 }
@@ -635,6 +639,7 @@ pre.gv-reply-note {
 }
 
 .gv-composer-harness-select {
+  field-sizing: content;
   max-width: 100%;
   height: 28px;
   padding: 0 8px;

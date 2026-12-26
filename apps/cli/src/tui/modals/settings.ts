@@ -365,8 +365,8 @@ export function buildSettingsModal(input: {
     title: 'Settings',
     crumbs: searching ? ['Search'] : activeTopic ? [activeTopic] : undefined,
     hints: searching
-      ? [['↑↓', 'move'], ['⏎', 'change'], ['←→', 'cycle'], ['esc', 'clear']]
-      : [['tab', showSidebarHint ? 'pane' : 'topic'], ['↑↓', 'move'], ['⏎/space', 'change'], ['←→', 'cycle'], ['esc', 'close']],
+      ? [['↑↓', 'move'], ['⏎', 'change'], ['←→', 'other value'], ['esc', 'clear']]
+      : [['tab', showSidebarHint ? 'topics' : 'next topic'], ['↑↓', 'move'], ['⏎/space', 'change'], ['←→', 'other value'], ['esc', 'close']],
     height: fitModalPresetHeight(input.rows, 'tall'),
     center: true,
     tokens,

@@ -1,8 +1,7 @@
-import { accountTrouble, begunMention, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
 import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
-import { completeAtFileCandidates } from '../mentioned-files.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './ansi-sanitize.ts';
 import { clampTerminalDimension, MAX_TERMINAL_DIMENSION } from './cell-grid.ts';
 import { closedMatches } from './closed-matches.ts';
@@ -10,6 +9,7 @@ import type { CompositorModalState, SlashCompletionOverlayState } from './compos
 import { shownContextUse } from './context-use.ts';
 import { channelOnScreen } from './channel-screen.ts';
 import { contractChangeOnScreen } from './contract-change.ts';
+import { filesFound } from './file-search.ts';
 import { isSearching, sessionsCount, shownSessions } from './found-chats.ts';
 import { shownConversationTotal } from './conversation-total.ts';
 import { isVersionEntry } from './goodvibes-update.ts';
@@ -67,7 +67,6 @@ import {
   noteWindow,
   offeredNextMessage,
   sessionFolder,
-  sessionFolderHere,
   shownBackgroundWork,
   shownElsewhere,
   shownFilesOnTheWay,
@@ -81,9 +80,9 @@ import {
 export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOverlayState | undefined {
   if (s.modal || s.activeWorkspaceModal || s.search.active) return undefined;
   const raw = s.composer.getDisplayText();
-  if (!raw || raw.includes('\n') || isAnswering(s)) return undefined;
+  if (!raw || isAnswering(s)) return undefined;
   // 1. Slash command autocomplete when composer starts with `/` (no space)
-  if (raw.startsWith('/') && !raw.includes(' ')) {
+  if (raw.startsWith('/') && !/[ \n]/.test(raw)) {
     const partial = raw.slice(1).toLowerCase();
     type SlashCandidate = {
       readonly name: string;
@@ -137,22 +136,8 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
     const selectedIndex = Math.max(0, Math.min(items.length - 1, s.slashCompletionIndex));
     return { items, selectedIndex };
   }
-  // 2. `@file` workspace picker popup (`main:file-picker-overlay.ts`)
-  const partial = begunMention(raw);
-  if (partial !== undefined) {
-    if (s.deps.sshActive) return undefined;
-    const files = completeAtFileCandidates(partial, sessionFolderHere(s));
-    if (files.length === 0) return undefined;
-    if (raw !== s.lastSlashQuery) {
-      s.slashCompletionIndex = 0;
-      s.slashSelectionMoved = false;
-      s.lastSlashQuery = raw;
-    }
-    const items = files.map((f) => ({ command: `@${f}`, summary: 'attach workspace file' }));
-    const selectedIndex = Math.max(0, Math.min(items.length - 1, s.slashCompletionIndex));
-    return { items, selectedIndex };
-  }
-  return undefined;
+  // 2. The files behind an `@`
+  return filesFound(s);
 }
 
 export function getContextInspectorData(s: TuiSessionState): {
@@ -227,12 +212,12 @@ function computeWorkspaceModalCacheKey(
     }
     case 'bookmarks': {
       const list = s.bookmarks.list();
-      return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${list.length}|${list[0]?.key ?? ''}|${list[list.length - 1]?.key ?? ''}|${s.bookmarks.problem() ?? ''}`;
     }
     case 'mcp':
       return `${base}|${wm.mode}|${wm.query}|${wm.selectedIndex}|${wm.servers.length}|${JSON.stringify(wm.servers)}|${wm.confirmRemoveId ?? ''}|${wm.editingId ?? ''}|${wm.formField}|${JSON.stringify(wm.form)}|${JSON.stringify(wm.programSignIn)}|${wm.codeDraft}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}`;
     case 'model':
-      return `${base}|${keyOf(wm.models)}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${wm.fetchedAt ?? ''}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
+      return `${base}|${keyOf(wm.models)}|${wm.selectedProvider ?? ''}|${wm.query}|${wm.categoryFilter}|${wm.availableOnly ? 1 : 0}|${wm.groupBy}|${wm.selectedIndex}|${wm.refreshing ? 1 : 0}|${keyOf(wm.lists)}|${wm.loadTicket}|${wm.statusNotice ?? ''}`;
     case 'providers':
       return `${base}|${keyOf(wm.providers)}|${wm.query}|${wm.filter}|${wm.selectedIndex}|${wm.mode}|${wm.keyDraft}|${wm.codeDraft}|${wm.setKeyTarget?.id ?? ''}|${wm.oauthInfo?.flowId ?? ''}:${wm.oauthInfo?.message ?? ''}:${wm.oauthInfo?.userCode ?? ''}|${wm.refreshing ? 1 : 0}|${wm.loadTicket}|${wm.statusNotice ?? ''}|${wm.problem ?? ''}|${wm.showsEmail ? 1 : 0}|${JSON.stringify([wm.programSignIn, wm.providers.map((p) => p.program?.status)])}`;
     case 'drivers':
@@ -392,6 +377,7 @@ function buildWorkspaceModalLayerUncached(
       cols,
       rows,
       items: s.bookmarks.list(),
+      problem: s.bookmarks.problem(),
       query: wm.query,
       selectedIndex: wm.selectedIndex,
       isLight,
@@ -432,7 +418,7 @@ function buildWorkspaceModalLayerUncached(
       selectedIndex: wm.selectedIndex,
       refreshing: wm.refreshing,
       ...(wm.statusNotice ? { statusNotice: wm.statusNotice } : {}),
-      fetchedAt: wm.fetchedAt,
+      lists: wm.lists,
       isLight,
       tokens,
     });

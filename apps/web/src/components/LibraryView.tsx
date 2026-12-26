@@ -45,6 +45,8 @@ interface SkillItem {
   readonly enabled?: boolean | undefined;
   readonly reviewState?: 'draft' | 'approved' | 'rejected' | undefined;
   readonly sourceTier?: string | undefined;
+  /** Why some of its triggers don't bring it up. */
+  readonly problem?: string | undefined;
 }
 /** A project can have a skill with the id of one for all projects. */
 const skillKey = (skill: SkillItem): string => `${skill.project ?? ''}:${skill.id}`;
@@ -108,7 +110,7 @@ export function LibraryView(props: {
   });
   const [linkFromId, setLinkFromId] = useState('');
   const [linkToId, setLinkToId] = useState('');
-  const [linkRelation, setLinkRelation] = useState('relates_to');
+  const [linkRelation, setLinkRelation] = useState('relates to');
 
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [skillPreview, setSkillPreview] = useState<{ id: string; name: string; content: string } | null>(null);
@@ -459,7 +461,7 @@ export function LibraryView(props: {
                       <option value="">From…</option>
                       <KnowledgeNodeOptions titles={nodeTitles} />
                     </select>
-                    <input className="gv-input" placeholder="How, such as depends_on" aria-label="How they belong together" value={linkRelation} onChange={(e) => setLinkRelation(e.target.value)} />
+                    <input className="gv-input" placeholder="How, such as depends on" aria-label="How they belong together" value={linkRelation} onChange={(e) => setLinkRelation(e.target.value)} />
                     <select className="gv-select" aria-label="Link to" value={linkToId} onChange={(e) => setLinkToId(e.target.value)}>
                       <option value="">To…</option>
                       <KnowledgeNodeOptions titles={nodeTitles} />
@@ -569,19 +571,19 @@ export function LibraryView(props: {
                         : 'Draft';
                     return (
                       <div key={key} className="gv-card">
-                        <div className="gv-row-between">
-                          <div>
+                        <div className="gv-row-between" style={{ flexWrap: 'wrap' }}>
+                          <div style={{ flex: '1 1 260px', minWidth: 0, overflowWrap: 'anywhere' }}>
                             <div className="gv-row-wrap" style={{ gap: 6, alignItems: 'center' }}>
                               <strong>{s.name}</strong>
                               <span className={`gv-pill ${reviewTone}`}>{reviewLabel}</span>
                               {!isEnabled && <span className="gv-pill gv-pill-warn">Disabled</span>}
-                              {s.sourceTier && <span className="gv-pill">{s.sourceTier}</span>}
                               <span className="gv-pill" title={s.project}>
                                 {project ? `Only ${state.projects.find((p) => p.path === project)?.name ?? project}` : 'All projects'}
                               </span>
                             </div>
                             <div className="gv-muted" style={{ fontSize: 12 }}>{s.description}</div>
-                            <code style={{ fontSize: 11 }}>{s.path}</code>
+                            {s.problem && <div style={{ fontSize: 12, overflowWrap: 'anywhere' }}>{s.problem}</div>}
+                            {isDbBacked ? <div className="gv-muted" style={{ fontSize: 12 }}>Kept in GoodVibes</div> : <code style={{ fontSize: 11 }}>{s.path}</code>}
                           </div>
                           <div className="gv-row-wrap" style={{ gap: 6 }}>
                             <button
@@ -719,7 +721,7 @@ export function LibraryView(props: {
                 </div>
               )}
               <Suspense fallback={<div className="gv-card gv-muted">Loading…</div>}>
-                <EcosystemOpsPanel client={client} state={state} initialSection="proposals" onNotify={onNotify} />
+                <EcosystemOpsPanel client={client} state={state} isOnlySkills onNotify={onNotify} />
               </Suspense>
             </div>
           )}
@@ -756,7 +758,7 @@ export function LibraryView(props: {
                     <div className="gv-row-between">
                       <div className="gv-row" style={{ gap: 6, minWidth: 0 }}>
                         <strong className="gv-truncate">{t.name}</strong>
-                        {t.scope === 'project' && <span className="gv-pill">project</span>}
+                        {t.scope === 'project' && <span className="gv-pill">This Project</span>}
                       </div>
                       <div className="gv-row">
                         <button

@@ -15,7 +15,6 @@ import {
   CLOUDFLARE_API_BASE_URL,
   CLOUDFLARE_API_HOST,
   MAX_CLOUDFLARE_RESPONSE_BYTES,
-  MAX_DISCOVERY_ITEMS,
 } from './constants.ts';
 import { type CloudflareDnsRecordInput, dnsRecordBody, dnsRecordOf, isProxiable, type RawDnsRecord } from './dns-content.ts';
 import {
@@ -54,8 +53,6 @@ import {
 } from './types.ts';
 
 const DEFAULT_TIMEOUT_MS = 15_000;
-const DEFAULT_PAGINATED_MAX_ITEMS = MAX_DISCOVERY_ITEMS + 1;
-const PERMISSION_GROUPS_MAX_ITEMS = 2_000;
 const HTTP_STATUS_SERVICE_RE = /^http_status:[1-5]\d\d$/;
 const ALLOWED_NON_HTTP_INGRESS_PROTOCOLS: ReadonlySet<string> = new Set(['tcp:', 'ssh:', 'rdp:', 'ws:', 'wss:']);
 const ACCESS_POLICY_PRESERVED_KEYS: ReadonlySet<string> = new Set([
@@ -644,9 +641,8 @@ export class CloudflareApiClient {
   }
 
   /**
-   * Bounded page-based Cloudflare API v4 list paginator:
-   * loops `page = 1..total_pages` (or stops on short/empty pages / absent `result_info`)
-   * up to `maxItems` (default `MAX_DISCOVERY_ITEMS + 1` so discovery truncation detection is exact).
+   * A whole list of Cloudflare API v4, page after page: `page = 1..total_pages`, or up to a short or empty page where
+   * Cloudflare doesn't say how many there are.
    */
   async requestPaginated<T>(
     path: string,
@@ -654,23 +650,12 @@ export class CloudflareApiClient {
       readonly query?: Readonly<Record<string, string | number | boolean | undefined>> | undefined;
       readonly preserveSecretsInResult?: boolean | undefined;
     },
-    options?: {
-      readonly maxItems?: number | undefined;
-      readonly perPage?: number | undefined;
-    },
+    perPage = 100,
   ): Promise<T[]> {
-    const maxItems =
-      options?.maxItems !== undefined && Number.isFinite(options.maxItems) && options.maxItems >= 1
-        ? Math.floor(options.maxItems)
-        : DEFAULT_PAGINATED_MAX_ITEMS;
-    const perPage =
-      options?.perPage !== undefined && Number.isFinite(options.perPage) && options.perPage >= 1
-        ? Math.min(Math.floor(options.perPage), 100)
-        : 100;
     const collected: T[] = [];
     let page = 1;
 
-    while (collected.length < maxItems && page <= maxItems) {
+    while (true) {
       const { result, resultInfo } = await this.requestRaw<T[]>(path, {
         method: 'GET',
         query: {
@@ -682,12 +667,6 @@ export class CloudflareApiClient {
       });
       const rows = Array.isArray(result) ? result : [];
       if (rows.length === 0) break;
-
-      const remaining = maxItems - collected.length;
-      if (rows.length >= remaining) {
-        collected.push(...rows.slice(0, remaining));
-        break;
-      }
       collected.push(...rows);
 
       const totalPages = typeof resultInfo?.total_pages === 'number' && Number.isFinite(resultInfo.total_pages)
@@ -726,8 +705,6 @@ export class CloudflareApiClient {
   async listPermissionGroups(): Promise<CloudflarePermissionGroupRecord[]> {
     const rows = await this.requestPaginated<{ id?: string; name?: string; scopes?: string[] }>(
       '/user/tokens/permission_groups',
-      undefined,
-      { maxItems: PERMISSION_GROUPS_MAX_ITEMS, perPage: 100 },
     );
     return rows.map((g) => ({
       id: String(g.id ?? ''),
@@ -782,7 +759,7 @@ export class CloudflareApiClient {
     const rows = await this.requestPaginated<{ id?: string; name?: string; type?: string }>(
       '/accounts',
       undefined,
-      { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 50 },
+      50,
     );
     return rows.map((a) => ({
       id: String(a.id ?? ''),
@@ -804,11 +781,11 @@ export class CloudflareApiClient {
   async listZones(filter?: { readonly accountId?: string | undefined; readonly name?: string | undefined }): Promise<CloudflareZoneRecord[]> {
     const query: Record<string, string> = {};
     if (filter?.accountId) query['account.id'] = assertCloudflareSlug(filter.accountId, 'accountId');
-    if (filter?.name) query['name'] = assertValidHostname(filter.name, 'zoneName');
+    if (filter?.name) query['name'] = assertValidHostname(filter.name);
     const rows = await this.requestPaginated<{ id?: string; name?: string; status?: string; account?: { id?: string } }>(
       '/zones',
       { query },
-      { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 50 },
+      50,
     );
     return rows.map((z) => ({
       id: String(z.id ?? ''),
@@ -841,7 +818,6 @@ export class CloudflareApiClient {
     const rows = await this.requestPaginated<{ id?: string; name?: string; status?: string; created_at?: string; account_tag?: string; deleted_at?: string | null }>(
       `/accounts/${id}/cfd_tunnel`,
       { query },
-      { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 100 },
     );
     return rows.map((r) => ({
       id: String(r.id ?? ''),
@@ -959,7 +935,7 @@ export class CloudflareApiClient {
   ): Promise<CloudflareTunnelConfig> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const tunId = assertCloudflareSlug(tunnelId, 'tunnelId');
-    const hostname = assertValidTunnelIngressHostname(rule.hostname, 'tunnel ingress hostname');
+    const hostname = assertValidTunnelIngressHostname(rule.hostname);
     const path = cleanString(rule.path);
     const service = await validateTunnelIngressServiceResolved(rule.service, {
       dnsLookupFn: this.dnsLookupFn,
@@ -1024,7 +1000,7 @@ export class CloudflareApiClient {
       }
       const normalizedHostname =
         rule.hostname !== undefined && !isCatchAllRule(rule)
-          ? assertValidTunnelIngressHostname(rule.hostname, 'tunnel ingress hostname')
+          ? assertValidTunnelIngressHostname(rule.hostname)
           : undefined;
       const normalizedService = await validateTunnelIngressServiceResolved(rule.service, {
         dnsLookupFn: this.dnsLookupFn,
@@ -1069,7 +1045,6 @@ export class CloudflareApiClient {
     const rows = await this.requestPaginated<RawDnsRecord>(
       `/zones/${id}/dns_records`,
       { query },
-      { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 100 },
     );
     return rows.map((r) => dnsRecordOf(r));
   }
@@ -1139,7 +1114,7 @@ export class CloudflareApiClient {
   async listAccessApplications(accountId: string, filter?: { readonly domain?: string | undefined }): Promise<CloudflareAccessAppRecord[]> {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const query: Record<string, string> = {};
-    if (filter?.domain) query['domain'] = assertValidHostname(filter.domain, 'Access application domain');
+    if (filter?.domain) query['domain'] = assertValidHostname(filter.domain);
     const rows = await this.requestPaginated<{
       id?: string;
       name?: string;
@@ -1152,7 +1127,6 @@ export class CloudflareApiClient {
     }>(
       `/accounts/${id}/access/apps`,
       { query },
-      { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 100 },
     );
     return rows.map((app) => this.parseAccessAppRecord(app));
   }
@@ -1207,7 +1181,7 @@ export class CloudflareApiClient {
     if (name !== undefined && (!name || name.length > 128)) {
       throw new CloudflareControlPlaneError('Invalid Access application name', 'CLOUDFLARE_ACCESS_APP_INVALID', 400);
     }
-    const domain = changes.domain !== undefined ? assertValidHostname(changes.domain, 'Access application domain') : undefined;
+    const domain = changes.domain !== undefined ? assertValidHostname(changes.domain) : undefined;
     const app = await this.readRawAccessApplication(accId, aId);
     const updated = await this.request<RawAccessApp>(`/accounts/${accId}/access/apps/${aId}`, {
       method: 'PUT',
@@ -1230,7 +1204,7 @@ export class CloudflareApiClient {
 
   async createAccessApplication(accountId: string, input: CloudflareAccessAppInput): Promise<CloudflareAccessAppRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
-    const domain = assertValidHostname(input.domain, 'Access application domain');
+    const domain = assertValidHostname(input.domain);
     const name = cleanString(input.name);
     if (!name || name.length > 128) {
       throw new CloudflareControlPlaneError('Invalid Access application name', 'CLOUDFLARE_ACCESS_APP_INVALID', 400);
@@ -1268,7 +1242,7 @@ export class CloudflareApiClient {
   ): Promise<CloudflareAccessAppRecord> {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const aId = assertCloudflareSlug(appId, 'appId');
-    const domain = assertValidHostname(input.domain, 'Access application domain');
+    const domain = assertValidHostname(input.domain);
     const name = cleanString(input.name);
     if (!name || name.length > 128) {
       throw new CloudflareControlPlaneError('Invalid Access application name', 'CLOUDFLARE_ACCESS_APP_INVALID', 400);
@@ -1317,10 +1291,6 @@ export class CloudflareApiClient {
     return this.requestPaginated<RawAccessPolicy>(
       `/accounts/${accId}/access/apps/${aId}/policies`,
       { preserveSecretsInResult: true },
-      {
-        maxItems: DEFAULT_PAGINATED_MAX_ITEMS,
-        perPage: 100,
-      },
     );
   }
 
@@ -1477,8 +1447,6 @@ export class CloudflareApiClient {
     const accId = assertCloudflareSlug(accountId, 'accountId');
     const rows = await this.requestPaginated<{ id?: string; name?: string; client_id?: string; duration?: string; expires_at?: string }>(
       `/accounts/${accId}/access/service_tokens`,
-      undefined,
-      { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 100 },
     );
     return rows.map((st) => ({
       id: String(st.id ?? ''),
@@ -1535,8 +1503,6 @@ export class CloudflareApiClient {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const rows = await this.requestPaginated<{ id?: string; modified_on?: string }>(
       `/accounts/${id}/workers/scripts`,
-      undefined,
-      { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 100 },
     );
     return rows.map((r) => ({
       id: String(r.id ?? ''),
@@ -1579,8 +1545,6 @@ export class CloudflareApiClient {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const rows = await this.requestPaginated<{ queue_id?: string; queue_name?: string }>(
       `/accounts/${id}/queues`,
-      undefined,
-      { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 100 },
     );
     return rows.map((q) => ({
       queueId: String(q.queue_id ?? ''),
@@ -1611,8 +1575,6 @@ export class CloudflareApiClient {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const rows = await this.requestPaginated<{ id?: string; title?: string }>(
       `/accounts/${id}/storage/kv/namespaces`,
-      undefined,
-      { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 100 },
     );
     return rows.map((ns) => ({
       id: String(ns.id ?? ''),
@@ -1641,13 +1603,12 @@ export class CloudflareApiClient {
 
   async listR2Buckets(accountId: string): Promise<CloudflareR2BucketRecord[]> {
     const id = assertCloudflareSlug(accountId, 'accountId');
-    const maxItems = DEFAULT_PAGINATED_MAX_ITEMS;
     const perPage = 100;
     const collected: CloudflareR2BucketRecord[] = [];
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
 
-    while (collected.length < maxItems) {
+    while (true) {
       const { result, resultInfo } = await this.requestRaw<{ buckets?: Array<{ name?: string; creation_date?: string }> }>(
         `/accounts/${id}/r2/buckets`,
         {
@@ -1661,16 +1622,10 @@ export class CloudflareApiClient {
       const rows = Array.isArray(result.buckets) ? result.buckets : [];
       if (rows.length === 0) break;
 
-      const mapped = rows.map((b) => ({
+      collected.push(...rows.map((b) => ({
         name: String(b.name ?? ''),
         ...(typeof b.creation_date === 'string' ? { creationDate: b.creation_date } : {}),
-      }));
-      const remaining = maxItems - collected.length;
-      if (mapped.length >= remaining) {
-        collected.push(...mapped.slice(0, remaining));
-        break;
-      }
-      collected.push(...mapped);
+      })));
 
       const nextCursor = typeof resultInfo?.cursor === 'string' ? resultInfo.cursor.trim() : '';
       if (!nextCursor || seenCursors.has(nextCursor)) break;
@@ -1704,8 +1659,6 @@ export class CloudflareApiClient {
     const id = assertCloudflareSlug(accountId, 'accountId');
     const rows = await this.requestPaginated<{ id?: string; name?: string }>(
       `/accounts/${id}/secrets_store/stores`,
-      undefined,
-      { maxItems: DEFAULT_PAGINATED_MAX_ITEMS, perPage: 100 },
     );
     return rows.map((s) => ({
       id: String(s.id ?? ''),

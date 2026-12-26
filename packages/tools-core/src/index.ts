@@ -88,9 +88,10 @@ export {
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
 export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
+export { allFilesIn } from './all-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
-export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
+export { beginningOfFile, countLines, readTextPart, type TextPart } from './large-files.ts';
 export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
 export { ChangedMeanwhile, changeFile, NotChanged, whyTooLarge, type FileToChange, type HowToChange } from './change-files.ts';
 export type { EditInput, FileChange, MultiEditInput, WriteInput } from './changed-bytes.ts';

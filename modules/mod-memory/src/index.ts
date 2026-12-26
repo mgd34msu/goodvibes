@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, firstChars, type GoodVibesModule, type RpcCall, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule, ledSoOnly, type RpcCall, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
 import { matchOfWord, runSchemaMigrations, wordsOf } from '@goodvibes/kernel';
 import { MOD_MEMORY_MIGRATIONS } from './migrations.ts';
 import type { JudgmentPort } from '@goodvibes/judgment';
@@ -1275,8 +1275,8 @@ export class MemoryStore {
         seenPairs.add(pairKey(primary.id, secondary.id));
         const isExact = primary.content.trim().toLowerCase() === secondary.content.trim().toLowerCase();
         const summary = isExact
-          ? `Exact duplicate of "${primary.title}" (${primary.id} vs ${secondary.id})`
-          : `Divergent entries sharing title "${primary.title}" (${primary.id} vs ${secondary.id})`;
+          ? `"${primary.title}" is there twice, word for word`
+          : `Two memories are called "${primary.title}" and say different things`;
         proposals.push({
           id: `prop_${randomUUID().slice(0, 10)}`,
           kind: isExact ? 'duplicate' : 'contradiction',
@@ -1306,7 +1306,7 @@ export class MemoryStore {
           status: 'pending',
           primaryId: primary.id,
           secondaryId: secondary.id,
-          summary: `Exact duplicate content across "${primary.title}" and "${secondary.title}" (${primary.id} vs ${secondary.id})`,
+          summary: `"${primary.title}" and "${secondary.title}" say the same, word for word`,
           createdAt: now,
         });
       }
@@ -1320,8 +1320,8 @@ export class MemoryStore {
         status: 'pending',
         primaryId: item.id,
         summary: item.isUnused
-          ? `Unreferenced memory "${item.title}" (0/${item.assessedCount} assessed turns)`
-          : `Stale memory "${item.title}" (>90 days since last update)`,
+          ? `"${item.title}" was given to the model in ${item.assessedCount} replies and used in none`
+          : `"${item.title}" has not changed for more than 90 days`,
         createdAt: now,
       });
     }
@@ -1417,7 +1417,7 @@ export class MemoryStore {
           status: 'pending',
           primaryId: primary.id,
           secondaryId: secondary.id,
-          summary: `Semantic overlap (${keep}): "${item.title}" vs "${other.title}"`,
+          summary: `"${item.title}" and "${other.title}" mean the same`,
           createdAt: now,
         });
       }
@@ -2105,16 +2105,10 @@ export function createMemoryModule(
           if (nonOwner) {
             const projectId = resolveSessionProjectId();
             if (!projectId) {
-              return {
-                output: 'Non-owner session cannot save memories without a scoped project.',
-                isError: true,
-              };
+              return { output: ledSoOnly('save memories for its project, and it has no project'), isError: true };
             }
             if (parsed.scope === 'global' || parsed.scope === 'session') {
-              return {
-                output: `Non-owner session cannot save memories with scope "${parsed.scope}"; only project scope is permitted.`,
-                isError: true,
-              };
+              return { output: ledSoOnly(`save memories for its project (scope "project"), not with the scope "${parsed.scope}"`), isError: true };
             }
             effectiveScope = 'project';
             scopeId = projectId;
@@ -2190,10 +2184,7 @@ export function createMemoryModule(
             const projectId = (trimmedSessionId ? options?.getSessionProjectId?.(trimmedSessionId)?.trim() : undefined)
               || (rawSessionId && rawSessionId !== trimmedSessionId ? options?.getSessionProjectId?.(rawSessionId)?.trim() : undefined);
             if (!projectId) {
-              return {
-                output: 'Non-owner session cannot search owner memories without a scoped project.',
-                isError: true,
-              };
+              return { output: ledSoOnly('search the memories of its project, and it has no project'), isError: true };
             }
             scopeFilter = { scope: 'project', scopeId: projectId };
           }

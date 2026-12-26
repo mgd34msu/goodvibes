@@ -115,18 +115,38 @@ export function beginningOfFile(path: string): { readonly head: Buffer; readonly
   }
 }
 
+/** How many lines the text in the file at this real path has. */
+export async function countLines(path: string): Promise<number> {
+  const fd = openInPlace(path);
+  try {
+    let [lines, endsWithBreak] = [1, false];
+    for await (const { bytes, newLines } of textPieces(fd)) {
+      lines += newLines;
+      endsWithBreak = bytes.at(-1) === LINE_FEED;
+    }
+    return lines - (endsWithBreak && lines > 1 ? 1 : 0);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export interface LargeFilePlace {
   /** Its real path. */
   readonly file: string;
+  /** How many lines it has, when that is known without reading all of it. */
+  readonly totalLines?: number | undefined;
   /** Where a command finds it, when that is not the path the agent gave. */
   readonly forCommands?: string | undefined;
 }
 
 /** A file of any size on this computer. */
-export const largeFile = ({ file, forCommands }: LargeFilePlace, { start, column, end }: LineRange, signal?: AbortSignal): FileToShow => ({
+export const largeFile = ({ file, totalLines, forCommands }: LargeFilePlace, { start, column, end }: LineRange, signal?: AbortSignal): FileToShow => ({
   ...beginningOfFile(file),
   fitsWhole: false,
   whole: () => wholeOf(file),
-  lines: () => readTextPart(file, { first: start, column, last: end, maxChars: MAX_READ_OUTPUT_CHARS }, signal),
+  lines: async () => {
+    const part = await readTextPart(file, { first: start, column, last: end, maxChars: MAX_READ_OUTPUT_CHARS }, signal);
+    return part && { ...part, total: part.total ?? totalLines };
+  },
   forCommands,
 });

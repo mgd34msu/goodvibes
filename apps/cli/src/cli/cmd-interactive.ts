@@ -670,6 +670,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
                 noteAfterExit = note;
                 io.exitTui();
               },
+              untilClosed: io.untilClosed,
             }),
           });
         } catch (err) {

@@ -530,6 +530,8 @@ export interface FullScreenTuiDeps {
       readonly refreshTools?: (() => Promise<void>) | undefined;
       readonly resetHostState?: (() => void) | undefined;
       readonly exitTui: () => void;
+      /** Ends when the app is closed, whatever runs. */
+      readonly untilClosed: Promise<void>;
     },
     attachments?: readonly AttachmentRecord[],
   ) => Promise<void>;
@@ -759,6 +761,7 @@ export interface TuiSessionActions {
   /** Leaves the screen to somebody else, with what the user types, until the returned function is called. */
   readonly lendTerminal: (onInput: (typed: string) => void, onResize: () => void) => () => void;
   readonly refreshGitDirty: () => void;
+  readonly followCommits: () => void;
   readonly refreshAutonomyFallback: () => void;
   readonly resyncActiveSession: (notice?: string) => void;
   readonly setThemeId: (id: string) => void;

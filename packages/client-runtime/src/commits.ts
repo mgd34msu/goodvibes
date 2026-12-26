@@ -1,5 +1,5 @@
 import type { CommitOutcome, CommitResult, CommitRun, CommitState } from '@goodvibes/contracts';
-import { newIdempotencyKey, type GoodVibesRpcCallOptions } from './rpc-error.ts';
+import { GoodVibesRpcError, newIdempotencyKey, type GoodVibesRpcCallOptions } from './rpc-error.ts';
 
 /** The part of `GoodVibesClient` that is needed here. */
 export interface CommitClient {
@@ -12,18 +12,43 @@ const NEXT_LOOK_MS = 1_000;
 
 const pause = (ms: number): Promise<void> => new Promise((go) => { setTimeout(go, ms); });
 
+/** A commit that was begun in an app. The app keeps it until it is known how it ended, also when it is closed meanwhile. */
+export interface BegunCommit {
+  readonly id: string;
+  readonly message: string;
+}
+
+/** What an app has kept of a commit, or null when it isn't one. */
+export function parseBegunCommit(raw: string | null | undefined): BegunCommit | null {
+  try {
+    const kept: unknown = JSON.parse(raw ?? 'null');
+    if (typeof kept !== 'object' || kept === null || !('id' in kept) || !('message' in kept)) return null;
+    const { id, message } = kept;
+    return typeof id === 'string' && typeof message === 'string' ? { id, message } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the service has said how it ended. Otherwise the app was closed, or the connection never came back. */
+const isAnswer = (err: unknown): boolean => err instanceof GoodVibesRpcError && err.code !== undefined;
+
 /**
  * Commits what is staged in `cwd` and tells meanwhile how it goes on. The hooks of the repository may take as long as they
- * like. When the connection breaks, the answer comes over the next one.
+ * like. When the connection breaks, the answer comes over the next one. `keep` gets the commit when it begins, and null
+ * once its end is known.
  */
 export async function commitAndWatch(
   client: CommitClient,
   cwd: string,
   message: string,
   onRun: (run: CommitRun | null) => void,
+  keep: (commit: BegunCommit | null) => void = () => {},
 ): Promise<CommitResult> {
   const commitId = newIdempotencyKey();
+  keep({ id: commitId, message });
   const answer = client.call<CommitResult>('git.commit', { cwd, message, commitId }, { idempotencyKey: commitId, isShown: true });
+  answer.then(() => keep(null), (err: unknown) => { if (isAnswer(err)) keep(null); });
   let isOver = false;
   const over = answer.catch(() => {}).then(() => { isOver = true; });
   void (async () => {
@@ -37,7 +62,10 @@ export async function commitAndWatch(
   return answer;
 }
 
-/** Follows a commit that was started elsewhere, or before the screen was closed, and gives how it ended. */
+/**
+ * Follows a commit that was started elsewhere, or before the screen or the app was closed, and gives how it ended, also
+ * when the service was started again meanwhile. Null only when `signal` ends it.
+ */
 export async function followCommit(
   client: CommitClient,
   cwd: string,
@@ -45,13 +73,25 @@ export async function followCommit(
   onRun: (run: CommitRun) => void,
   signal: AbortSignal,
 ): Promise<CommitOutcome | null> {
-  for (;;) {
-    await pause(NEXT_LOOK_MS);
+  let misses = 0;
+  for (let ms = FIRST_LOOK_MS; ; ms = NEXT_LOOK_MS) {
+    await pause(ms);
     if (signal.aborted) return null;
-    const state = await client.call<CommitState>('git.commit.state', { cwd, commitId }, { signal }).catch(() => null);
+    let state: CommitState | null = null;
+    let reason = '';
+    try {
+      state = await client.call<CommitState>('git.commit.state', { cwd, commitId }, { signal });
+    } catch (err) {
+      // Without a connection, it goes on with the next one.
+      if (!isAnswer(err)) continue;
+      reason = `: ${err instanceof Error ? err.message : String(err)}`;
+    }
     if (signal.aborted) return null;
-    if (state && state.run?.id !== commitId) return state.outcome;
-    if (state?.run) onRun(state.run);
+    if (state?.run?.id === commitId) onRun(state.run);
+    else if (state?.outcome) return state.outcome;
+    // One that waits for another commit is nowhere to be seen for a moment before it begins.
+    misses = state?.run ? 0 : misses + 1;
+    if (misses === 3) return { id: commitId, error: `GoodVibes can't tell how this commit ended${reason || '.'}` };
   }
 }
 
@@ -83,7 +123,7 @@ export function splitCommitError(error: string): { readonly head: string; readon
 }
 
 /** What there is to say about a commit that was made. */
-export function commitDoneLine(done: string, { afterwards, hooksLeftOut }: CommitResult): string {
+export function commitDoneLine({ summary, afterwards, hooksLeftOut }: CommitResult, done = `Committed ${summary}`): string {
   const leftOut = hooksLeftOut?.length
     ? `This folder isn't trusted, so the ${hooksLeftOut.length === 1 ? 'hook' : 'hooks'} ${hooksLeftOut.join(', ')} did not run.`
     : undefined;

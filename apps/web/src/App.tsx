@@ -15,6 +15,7 @@ import {
 import {
   consumePairingFragment, defaultSameOriginWsUrl, sendDesktopNotification, subscribeDesktopMenuEvents, type ResolvedDaemonConnection,
 } from './lib/desktop-bridge.ts';
+import { useBegunCommits } from './lib/folder-commits.ts';
 import { evaluateAppGlobalShortcut, isEditableKeyTarget } from './lib/keyboard-shortcut-guards.ts';
 import { hasOpenModal } from './lib/modal-stack-state.ts';
 import { dispatchPermissionModeChange } from './lib/permission-mode-guard.ts';
@@ -546,6 +547,7 @@ export function App() {
   });
 
   useBegunUpdate(activeClientState, notify);
+  useBegunCommits(activeClientState, activeEnvId, notify);
   usePersistPluginUiState(activeEnvId, signedOut, {
     inspectorTab,
     selectedPluginPanelKey,

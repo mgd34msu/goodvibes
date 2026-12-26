@@ -151,6 +151,7 @@ function channelView(channel: MessagingChannel, tui: TuiSessionState): View {
     title: label,
     lines: [
       ...(missing ? [{ text: `${missing}.`, isWarning: true }] : []),
+      ...(channel.missedProblem ? [{ text: channel.missedProblem, isWarning: true }] : []),
       ...channelAccountLines(channel).map((text, idx, all) => ({ text, isWarning: isWarning && idx === all.length - 1 })),
       ...(enabled ? [] : [{ text: 'It is turned off.', isWarning: true }]),
       { text: `${kind} · ${target}` },

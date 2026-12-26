@@ -101,4 +101,20 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
       db.exec(MOD_CHANNEL_FETCHED_UPDATES_DDL);
     },
   },
+  {
+    version: 8,
+    name: 'mod_channels_profiles_v8_missed_messages',
+    checksumSource: '-- data-v8:heard_json of slack and discord,from_last_message',
+    up(db: Database): void {
+      // What was written since the last message that is kept here, also during the update, arrives at the first start already.
+      const last = 'SELECT MAX(received_at) AS at, MAX(instr(content, \'<@\') = 0) AS isOpen FROM mod_channel_messages WHERE channel_id = p.id HAVING COUNT(*) > 0';
+      db.exec(`
+        UPDATE mod_channel_profiles AS p SET heard_json = (SELECT json_object(
+          'position', CASE p.kind WHEN 'slack' THEN printf('%d.%03d000', at / 1000, at % 1000) ELSE CAST((at - 1420070400000) << 22 AS TEXT) END,
+          'hearsAll', json(iif(p.kind = 'slack' AND isOpen, 'true', 'false'))
+        ) FROM (${last})) WHERE kind IN ('slack', 'discord') AND enabled = 1 AND listener_enabled IS NOT 0
+      `);
+      db.exec('DROP INDEX IF EXISTS idx_channel_dedup_seen_at');
+    },
+  },
 ];

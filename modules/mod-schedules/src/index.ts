@@ -467,6 +467,40 @@ function cronMatchesParsed(parsed: CronExpression, date: Date, timeZone?: string
   );
 }
 
+/** Closer together than any two changes of a clock that both count. */
+const CLOCK_CHANGE_STEP_MS = 20 * DAY_MS;
+
+/**
+ * The first minute after the clock went forward over a time of the schedule, later than `fromMs` and up to `untilMs`.
+ * The schedule runs then, as cron does it. One that runs at least once an hour has its next time soon enough.
+ */
+function runAfterSkippedTime(cron: CronExpression, fromMs: number, untilMs: number, timeZone: string): number | undefined {
+  if (longestPauseMs(cron) <= HOUR_MS) return undefined;
+  const aheadOfUtc = (at: number): number => clockTime(at, timeZone) - at;
+  let start = Math.floor(fromMs / MINUTE_MS) * MINUTE_MS;
+  let aheadAtStart = aheadOfUtc(start);
+  while (start < untilMs) {
+    const end = Math.min(start + CLOCK_CHANGE_STEP_MS, untilMs);
+    const aheadAtEnd = aheadOfUtc(end);
+    if (aheadAtEnd > aheadAtStart) {
+      let before = start;
+      let after = end;
+      while (after - before > MINUTE_MS) {
+        const middle = Math.floor((before + after) / 2 / MINUTE_MS) * MINUTE_MS;
+        if (aheadOfUtc(middle) === aheadAtStart) before = middle;
+        else after = middle;
+      }
+      const shownAfter = clockTime(after, timeZone);
+      for (let skipped = clockTime(before, timeZone) + MINUTE_MS; skipped < shownAfter; skipped += MINUTE_MS) {
+        if (cronMatchesParsed(cron, new Date(skipped))) return after;
+      }
+    }
+    start = end;
+    aheadAtStart = aheadAtEnd;
+  }
+  return undefined;
+}
+
 export function cronMatchesDate(expr: string, date: Date, timeZone?: string): boolean {
   if (Number.isNaN(date.getTime())) return false;
   let parsed: CronExpression;
@@ -475,10 +509,15 @@ export function cronMatchesDate(expr: string, date: Date, timeZone?: string): bo
   } catch {
     return false;
   }
-  return cronMatchesParsed(parsed, date, timeZone);
+  if (cronMatchesParsed(parsed, date, timeZone)) return true;
+  const minute = Math.floor(date.getTime() / MINUTE_MS) * MINUTE_MS;
+  return timeZone !== undefined && runAfterSkippedTime(parsed, minute - MINUTE_MS, minute, timeZone) !== undefined;
 }
 
-/** First minute strictly after `fromMs` that matches `expression`, in `timeZone` (default UTC). */
+/**
+ * First minute strictly after `fromMs` that matches `expression`, in `timeZone` (default UTC). A time that the clock
+ * skips when it goes forward comes right after the change.
+ */
 export function computeNextCronRun(expression: string | CronExpression, fromMs: number, timeZone?: string): number {
   const cron = typeof expression === 'string' ? parseCronCached(expression) : expression;
   const normalizedTz = timeZone !== undefined && timeZone.trim().toUpperCase() !== 'UTC'
@@ -510,7 +549,7 @@ export function computeNextCronRun(expression: string | CronExpression, fromMs: 
       cur += (next - p.min) * MINUTE_MS;
       continue;
     }
-    return cur;
+    return (normalizedTz !== undefined ? runAfterSkippedTime(cron, fromMs, cur, normalizedTz) : undefined) ?? cur;
   }
   throw new Error(`Cron expression "${cron.source}" has no matching time in the next eight years.`);
 }

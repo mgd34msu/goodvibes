@@ -494,6 +494,8 @@ export class WorkflowEngine {
   onRunChanged: ((callerSessionId: string, run: WorkflowRunView) => void) | undefined;
   /** Called with every run when it starts, waits, goes on or ends. */
   onRunStatus: ((run: Pick<WorkflowRunRecord, 'runId' | 'workflowId' | 'status'>) => void) | undefined;
+  /** Called when a workflow was added or changed. */
+  onListChanged: (() => void) | undefined;
   /** What was last told of each run that is not over. */
   private readonly toldStatus = new Map<string, string>();
 
@@ -678,6 +680,7 @@ export class WorkflowEngine {
       JSON.stringify(normalized.steps),
       Date.now(),
     );
+    this.onListChanged?.();
     return normalized;
   }
 
@@ -2591,6 +2594,7 @@ export function createWorkflowsModule(
         projectAskedOrFrom(options?.resolveProject, asked ?? eng.projectOf(workflowId), from);
       eng.onRunChanged = (sessionId, run) => ctx.publishEvent?.({ type: 'workflow.updated', sessionId, run }, sessionId);
       eng.onRunStatus = (run) => publishWorkflowRunEvent(ctx, run);
+      eng.onListChanged = () => ctx.listChanged?.('workflows');
       options?.onReady?.(eng);
       if (options?.autoResumeInterrupted) {
         void eng.resumeInterruptedRuns(defaultRunner, { toolRunner: options.toolRunner }, options.whenToolsReady).catch(() => {});

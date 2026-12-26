@@ -407,10 +407,11 @@ export function AutomationView(props: {
     setConfirmAction(null);
     if (state.connection === 'connected') setOffTab(undefined);
   }, [tab, state.connection, client]);
-  const ciNews = tab === 'ci'
+  /** Another value whenever the agent, another app or the service changed something in what this tab shows. */
+  const news = tab === 'ci'
     ? state.fleet.filter(({ id }) => id.startsWith(CI_WATCH_NODE_PREFIX)).map(({ id, updatedAt }) => `${id} ${updatedAt}`).join()
-    : undefined;
-  useReadingByItself(client, state.connection === 'connected', ciNews, (why) => void loadTab(why), tab);
+    : tab === 'workflows' || tab === 'triggers' || tab === 'watchers' ? state.listChanges?.[tab] : undefined;
+  useReadingByItself(client, state.connection === 'connected', news, (why) => void loadTab(why), tab);
 
   const loadForgejoPrs = (): Promise<void> => showForgeList('forgejo', fjPrs, async (from, cursor) => {
     const res = await from.call<{ pullRequests?: readonly PullRequestRow[]; nextCursor?: string }>('forgejo.prs.list', { owner: fjOwner.trim(), repo: fjRepo.trim(), cursor });
@@ -1242,6 +1243,7 @@ export function AutomationView(props: {
             <HooksPanel
               client={client}
               isConnected={state.connection === 'connected'}
+              changes={state.listChanges?.hooks}
               onNotify={onNotify}
               onModuleOff={() => setOffTab('hooks')}
             />

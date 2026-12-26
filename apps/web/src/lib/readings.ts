@@ -115,7 +115,7 @@ export function useReadings(client: GoodVibesClient | null): {
     const turn = now.begun;
     const isNewest = (): boolean => host.current === at && turn >= now.taken;
     try {
-      const isTaken = await work(isByPerson ? askingInTurn(client) : unwrapStepUpRawClient(client), isNewest);
+      const isTaken = await work(isByPerson ? askingInTurn(client, () => { now.isDue = false; }) : unwrapStepUpRawClient(client), isNewest);
       if (isTaken !== false && isNewest() && (isTaken === true || now.begun === turn)) {
         now.taken = turn;
         end(part, undefined, false);
@@ -192,7 +192,8 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     isOpening: isOpenedByPress && isConnected,
     /** The person asked, and the answer or the passkey is still to come. */
     isAsked: false,
-    mayAsk: false,
+    /** Asks for the passkey where it is needed. */
+    asker: undefined as Asker | undefined,
     /** Something changed since the person asked. */
     isDue: false,
     byItself: undefined as Promise<unknown> | undefined,
@@ -201,7 +202,8 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
   const list = usePagedList<T, A>(
     client,
     async (from, page) => {
-      const answer = await readPage(now.mayAsk ? (method, params, options) => from.call(method, params, options) : quietly(from), page);
+      const { asker } = now;
+      const answer = await readPage(asker ? (method, params, options) => asker.call(method, params, options) : quietly(from), page);
       if (now.client === from) setReading(READ);
       return answer;
     },
@@ -223,7 +225,7 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     // The list is read once at a time, and the refusal of the one before must not become the answer to the press.
     if (isByPerson && !start) await byItself?.catch(() => {});
     if (turn !== now.turn) return false;
-    now.mayAsk = isByPerson;
+    now.asker = isByPerson && client ? askingInTurn(client, () => { now.isDue = false; }) : undefined;
     const reload = (start ?? list.reload)();
     if (!isByPerson) now.byItself = reload;
     let hasWorked = true;
@@ -235,7 +237,7 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
     }
     if (!isByPerson || turn !== now.turn) return hasWorked;
     now.isAsked = false;
-    now.mayAsk = false;
+    now.asker = undefined;
     if (!now.isDue) return hasWorked;
     now.isDue = false;
     void read({});
@@ -251,7 +253,7 @@ export function useListReading<T extends { readonly id: string }, A = undefined>
       now.turn += 1;
       now.isOpening = false;
       now.isAsked = false;
-      now.mayAsk = false;
+      now.asker = undefined;
       now.isDue = false;
       now.byItself = undefined;
       setReading(undefined);

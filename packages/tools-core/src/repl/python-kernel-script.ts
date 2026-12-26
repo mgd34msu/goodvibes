@@ -1,3 +1,5 @@
+import { PYTHON_PRINTING } from './python-printing.ts';
+
 export const PTC_FRAME_PREFIX = '__GV_PTC_JSONRPC__:';
 
 /** What is longer isn't sent with the answer but printed. */
@@ -11,7 +13,7 @@ const MOST_IN_ANSWER_CHARS = 64 * 1024;
  * What a script prints goes to the pipe for errors as it is, without a limit and at once, so that it is there also when the
  * script has to be stopped. After each script a mark is written there.
  */
-export const PYTHON_PTC_KERNEL_BOOTSTRAP = `
+export const PYTHON_PTC_KERNEL_BOOTSTRAP = `${PYTHON_PRINTING}
 def _gv_boot():
     import _thread
     import ast
@@ -31,18 +33,22 @@ def _gv_boot():
     nothing = os.open(os.devnull, os.O_RDONLY)
     os.dup2(nothing, 0)
     os.close(nothing)
+    printed = _gv_printing()
+    # What the kernel itself prints. No script gets it, and none can close it.
+    own = printed(printed_fd)
     out = None
 
     def _take_over():
         # Whatever a script did to the places it prints to ends with it. The programs it starts print there too.
+        # Each script has a stream of its own: something that an earlier one has put around its stream closes it when it goes.
         nonlocal out
         os.dup2(printed_fd, 1)
         os.dup2(printed_fd, 2)
-        if out is None or out.closed:
-            out = open(1, "w", buffering=1, encoding="utf-8", errors="backslashreplace", closefd=False)
+        out = printed(1)
         sys.stdout = sys.__stdout__ = sys.stderr = sys.__stderr__ = out
 
     def _flush():
+        # What the script itself has put before them, and what holds something back.
         for stream in (sys.stdout, sys.stderr, out):
             try:
                 stream.flush()
@@ -250,9 +256,8 @@ def _gv_boot():
         _flush()
         _take_over()
         if too_long is not None:
-            out.write("\\n" + too_long)
-            out.flush()
-        os.write(printed_fd, printed_mark)
+            own.write("\\n" + too_long)
+        own.buffer.write(printed_mark)
         _send_eval({"jsonrpc": "2.0", "id": req_id, "result": answer})
         is_running = False
 

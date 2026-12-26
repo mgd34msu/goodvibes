@@ -577,9 +577,10 @@ describe('Subscription OAuth hygiene and createSecretBackedEnv Proxy traps', () 
         registration: { clientId: 'cid-2', tokenEndpointAuthMethod: 'none', redirectUris: ['http://127.0.0.1:4878/cb'] },
         createdAt: Date.now(),
       });
-      (daemonStub.sink as unknown as { db: { query: (sql: string) => { run: () => { changes: number }; all: () => unknown[] } } }).db = {
-        query: () => ({ run: () => ({ changes: 0 }), all: () => [] }),
-      };
+      Object.assign(daemonStub.sink, {
+        db: { query: () => ({ run: () => ({ changes: 0 }) }), transaction: (work: () => void) => work },
+      });
+      daemonStub.removedMcpServersWithCalls = () => [];
       await invoke('mcp.servers.remove', { id: 'srv1' });
       expect(pendingFlows.has('state-for-srv1')).toBe(false);
       expect(pendingFlows.has('state-for-srv2')).toBe(true);

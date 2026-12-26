@@ -450,26 +450,29 @@ export async function performPluginReload(
     }
   };
 
+  const isStopped = (receipt: InstalledBundleReceipt): boolean => {
+    if (!ctx.unwanted.has(`plugin:${receipt.id}`)) return false;
+    // One that still runs is ended by the unload itself.
+    if (ctx.activePlugins.has(receipt.id)) return true;
+    const known = ctx.statuses.get(receipt.id);
+    ctx.statuses.set(
+      receipt.id,
+      buildInactivePluginStatus({
+        id: receipt.id,
+        displayName: known?.displayName ?? receipt.name,
+        version: known?.version ?? receipt.version,
+        trustTier: trustStore.getTrust(receipt.id, 'plugin')?.tier ?? 'untrusted',
+        state: 'disabled',
+        reason: UNLOADED,
+      }),
+    );
+    return true;
+  };
+
   for (const receipt of oneAfterTheOther()) {
     if (ctx.isDisposed()) break;
     if (!isMeant(`plugin:${receipt.id}`)) continue;
-    if (ctx.unwanted.has(`plugin:${receipt.id}`)) {
-      // One that still runs is ended by the unload itself.
-      if (ctx.activePlugins.has(receipt.id)) continue;
-      const known = ctx.statuses.get(receipt.id);
-      ctx.statuses.set(
-        receipt.id,
-        buildInactivePluginStatus({
-          id: receipt.id,
-          displayName: known?.displayName ?? receipt.name,
-          version: known?.version ?? receipt.version,
-          trustTier: known?.trustTier ?? 'untrusted',
-          state: 'disabled',
-          reason: UNLOADED,
-        }),
-      );
-      continue;
-    }
+    if (isStopped(receipt)) continue;
 
     if (!isBundleAllowedByPolicy(receipt.id, 'plugin', ctx.allowedPluginsSet)) {
       await deactivateAndUnloadPlugin(ctx, receipt.id);
@@ -610,6 +613,10 @@ export async function performPluginReload(
       await deactivateAndUnloadPlugin(ctx, manifest.id);
       if (ctx.isDisposed()) break;
     }
+    // While the one before it ended, a stop found nothing to end. Nothing waits from here until it can be ended.
+    if (isStopped(receipt)) continue;
+    const end = new AbortController();
+    ctx.beingLoaded.set(manifest.id, end);
 
     // Stage new sandboxed instance BEFORE touching any prior working instance (unless downgraded)
     const guard = createBundleCapabilityGuard(manifest.id, plan.activeCapabilities);
@@ -647,8 +654,6 @@ export async function performPluginReload(
         }),
       );
     }
-    const end = new AbortController();
-    ctx.beingLoaded.set(manifest.id, end);
     let newInstance: SandboxedPluginInstance | undefined;
     let endedBecause: string | undefined;
     const endedMeanwhile = (): Error => new Error(endedBecause ?? 'It ended while it was starting.');

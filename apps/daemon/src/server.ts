@@ -1725,8 +1725,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       reconnectMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       signOutOfMcpServer: async () => { throw new Error('MCP manager not initialized'); },
       useMcpServer: async (id, work, options) => mcpManager.useMcpServer(id, work, options),
-      hasCallsAt: (client) => mcpManager.hasCallsAt(client),
-      stopMcpClient: async (client, then) => mcpManager.stopMcpClient(client, then),
+      stopMcpClient: async (client, removed) => mcpManager.stopMcpClient(client, removed),
+      removedMcpServersWithCalls: () => mcpManager.removedMcpServersWithCalls(),
       whyMcpProgramIsLeft: (id) => mcpManager.whyMcpProgramIsLeft(id),
       cancelMcpReconnect: () => {},
       whenToolsReady: async (toolNames, limit) => {

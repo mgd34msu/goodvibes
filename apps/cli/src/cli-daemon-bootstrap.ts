@@ -17,6 +17,7 @@ import {
   isDaemonSupervised,
   isStartCheck,
   KEEPS_COPY,
+  NewerDataError,
   ownCheckout,
   relaunchDaemonDetached,
   relaunchWhenUnwatched,
@@ -24,6 +25,7 @@ import {
   startArgs,
   startDaemon,
   stripInheritedSupervisorEnv,
+  untilDataMayBeReadable,
   type DaemonOptions,
   type RunningDaemon,
   type ServiceStart,
@@ -900,6 +902,11 @@ export async function handleDaemonOrWebCommand(input: {
       }
       // Another one was faster. The next start waits for it.
       if (isHomeLockBusyError(startErr) && isSupervisedFn()) return START_AGAIN;
+      if (startErr instanceof NewerDataError && isSupervisedFn()) {
+        console.error(`[goodvibes-daemon] ${startErr.message}`);
+        await untilDataMayBeReadable(effectiveDataDir);
+        return START_AGAIN;
+      }
       throw startErr;
     }
     const activeRunning = running;

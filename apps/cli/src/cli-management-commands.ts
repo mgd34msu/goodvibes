@@ -54,6 +54,7 @@ import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { homeHolder, quickCheck } from '@goodvibes/kernel';
 import { loadManagedPolicy, PolicyGate, type ManagedPolicy } from '@goodvibes/policy';
 import { detectWhatConfines, stripDynamicLinkerEnv } from '@goodvibes/sandbox';
+import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
 import { CLI_VERSION, emitUsageError, type ParsedCliArgs } from './cli-args.ts';
 import { runImportConversations } from './cli-import-conversations.ts';
 import {
@@ -372,6 +373,8 @@ export async function handleDoctorCommand(input: {
   const dbDiagnostics = shouldCollectDbDiagnostics
     ? await collectDoctorDbDiagnostics(dataDir, discovery, process.stderr.isTTY ? (line) => errOut(`\r\x1b[K${line}`) : undefined)
     : undefined;
+  const usedBy = discovery ? undefined : newerVersionIn(dataDir);
+  const newerData = usedBy === undefined ? [] : newerDataText(usedBy);
   const acpPresets = discoverAcpPresets();
   const agyInstalled = Boolean(resolveHarnessBinary('agy'));
   const report = {
@@ -411,6 +414,7 @@ export async function handleDoctorCommand(input: {
       ...(containmentCaps.problem === undefined ? {} : { problem: containmentCaps.problem }),
     },
     ...(dbDiagnostics ? { dbDiagnostics } : {}),
+    ...(usedBy === undefined ? {} : { dataUsedBy: usedBy, problem: newerData.join(' ') }),
     ...(subView ? { view: subView } : {}),
   };
   if (parsed.output === 'json') {
@@ -494,6 +498,7 @@ export async function handleDoctorCommand(input: {
       `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}, landlock=${report.sandbox.landlock}, linuxCgroup=${report.sandbox.linuxCgroup} (preferred=${report.sandbox.preferredBackend})`,
       ...(report.sandbox.problem === undefined ? [] : [`             ${sanitizeDisplayText(report.sandbox.problem)}`]),
       dbLine,
+      ...newerData.map((line, i) => `  ${i === 0 ? 'WARNING:  ' : '          '} ${sanitizeDisplayText(line)}`),
     ];
     if (dbDiagnostics && (!dbDiagnostics.healthy || dbDiagnostics.integrityWarning !== null)) {
       lines.push(
@@ -503,7 +508,7 @@ export async function handleDoctorCommand(input: {
     lines.push('');
     out(lines.join('\n'));
   }
-  if (parsed.strict && (!report.daemonRunning || !report.sandbox.available || (dbDiagnostics !== undefined && !dbDiagnostics.healthy))) return 1;
+  if (parsed.strict && (!report.daemonRunning || !report.sandbox.available || usedBy !== undefined || (dbDiagnostics !== undefined && !dbDiagnostics.healthy))) return 1;
   return 0;
 }
 

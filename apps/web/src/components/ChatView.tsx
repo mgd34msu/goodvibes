@@ -90,7 +90,7 @@ import {
 import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
-import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, settleSending, useDraft, type DraftFile, type Sending } from '../lib/drafts.ts';
+import { dropArrived, endSending, forgetUnanswered, isUnderWay, keyOfSending, noteAnswered, putInBox, settleSending, useDraft, type DraftFile, type Sending } from '../lib/drafts.ts';
 import { droppedFiles, pastedFiles } from '../lib/given-files.ts';
 import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
@@ -169,6 +169,8 @@ const COST_NOTES: Readonly<Record<NonNullable<Cost['costIs']>, string>> = {
   incomplete: 'Some of its tokens have no known price, so they are missing in the cost.',
 };
 
+const PASSKEY_WANTED = 'Your confirmation with the passkey is still needed. Send the message again.';
+
 /** A message that is sent again needs all of its files. Over a relay the large ones come after it. */
 const withItsFiles = async (client: GoodVibesClient, message: MessageRecord): Promise<MessageRecord> =>
   message.attachments?.some((file) => file.dataLeftOut) ? client.wholeMessage(message) : message;
@@ -186,8 +188,10 @@ export async function retryFailedTurn(params: {
   readonly messages: readonly MessageRecord[];
   readonly shouldContinue?: (() => boolean) | undefined;
   readonly shouldContinueAfterRewind?: (() => boolean) | undefined;
+  /** The message is out of the conversation by then, and isn't in it again. */
+  readonly onRefused?: ((message: MessageRecord, err: unknown) => void) | undefined;
 }): Promise<boolean> {
-  const { client, sessionId, messages, shouldContinue, shouldContinueAfterRewind } = params;
+  const { client, sessionId, messages, shouldContinue, shouldContinueAfterRewind, onRefused } = params;
   let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i]?.role === 'user') {
@@ -208,13 +212,19 @@ export async function retryFailedTurn(params: {
   if (postRewindGuard && !postRewindGuard()) return false;
   await client.loadSessionDetail(sessionId);
   if (postRewindGuard && !postRewindGuard()) return false;
-  await client.call('turn.send', {
-    sessionId,
-    content: targetUser.content,
-    ...(targetUser.attachments && targetUser.attachments.length > 0
-      ? { attachments: targetUser.attachments }
-      : {}),
-  }, { idempotencyKey: newIdempotencyKey() });
+  try {
+    await client.call('turn.send', {
+      sessionId,
+      content: targetUser.content,
+      ...(targetUser.attachments && targetUser.attachments.length > 0
+        ? { attachments: targetUser.attachments }
+        : {}),
+    }, { idempotencyKey: newIdempotencyKey() });
+  } catch (err) {
+    if (!onRefused) throw err;
+    onRefused(targetUser, err);
+    return false;
+  }
   return true;
 }
 
@@ -367,6 +377,8 @@ export function ChatView(props: {
   const [dragging, setDragging] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState('');
+  const editingQueueTextRef = useRef(editingQueueText);
+  editingQueueTextRef.current = editingQueueText;
   const [sentWhileEditingDraft, setSentWhileEditingDraft] = useState<string | null>(null);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingMsgText, setEditingMsgText] = useState('');
@@ -1120,7 +1132,7 @@ export function ChatView(props: {
         const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
         const isAnswered = reason === undefined || isPasskeyMissing(reason) || (reason instanceof GoodVibesRpcError && reason.code !== undefined);
         if (isAnswered) forgetUnanswered(sid);
-        if (reason === undefined ? unmountedRef.current : isPasskeyMissing(reason)) failure = 'Your confirmation with the passkey is still needed. Send the message again.';
+        if (reason === undefined ? unmountedRef.current : isPasskeyMissing(reason)) failure = PASSKEY_WANTED;
         else if (reason !== undefined) throw reason;
         return sid;
       }
@@ -1224,6 +1236,17 @@ export function ChatView(props: {
     }
   };
 
+  /** A message that was to go out again and was refused stands in the box of its chat, where the reason is told too. */
+  const putBack = (sessionId: string, { content, attachments }: Pick<MessageRecord, 'content' | 'attachments'>, err: unknown): void => {
+    // Once this page was left, the reason is inside
+    const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
+    putInBox(sessionId, hostId, stateProp ? stateProp.serviceId : storeServiceId, {
+      text: content,
+      files: attachments,
+      failure: reason === undefined ? undefined : isPasskeyMissing(reason) ? PASSKEY_WANTED : errMsg(reason),
+    });
+  };
+
   const handleEditAndResend = async (msgIndex: number, newText: string, list = messages): Promise<void> => {
     const reqClient = client;
     const reqSessionId = activeSessionId;
@@ -1258,21 +1281,26 @@ export function ChatView(props: {
           ...(activeSession?.model ? { model: activeSession.model } : {}),
         }, { idempotencyKey: newIdempotencyKey() });
       }
+      // Another chat that was opened meanwhile stays open. The message goes out in its own.
       if (
-        unmountedRef.current
-        || activeClientRef.current !== reqClient
-        || hostGenRef.current !== reqHostGen
-        || activeSessionIdRef.current !== reqSessionId
+        !unmountedRef.current
+        && activeClientRef.current === reqClient
+        && hostGenRef.current === reqHostGen
+        && activeSessionIdRef.current === reqSessionId
       ) {
+        setEditingMsgId(null);
+        onSelectSession(targetBranch.id, { freshlyCreated: true });
+      }
+      try {
+        await callWithStepUp('turn.send', {
+          sessionId: targetBranch.id,
+          content: newText.trim(),
+          ...(attachments?.length ? { attachments } : {}),
+        }, { idempotencyKey: newIdempotencyKey() });
+      } catch (err) {
+        putBack(targetBranch.id, { content: newText.trim(), attachments }, err);
         return;
       }
-      setEditingMsgId(null);
-      onSelectSession(targetBranch.id, { freshlyCreated: true });
-      await callWithStepUp('turn.send', {
-        sessionId: targetBranch.id,
-        content: newText.trim(),
-        ...(attachments?.length ? { attachments } : {}),
-      }, { idempotencyKey: newIdempotencyKey() });
       if (unmountedRef.current || activeClientRef.current !== reqClient || hostGenRef.current !== reqHostGen) return;
       onNotify('Branched & re-sent non-destructively (original thread preserved)', 'success');
     } catch (err) {
@@ -1334,6 +1362,7 @@ export function ChatView(props: {
         messages: known.map((m) => (whole && m === prompt ? whole : m)),
         shouldContinue: isStillActiveSession,
         shouldContinueAfterRewind: isSameHost,
+        onRefused: (message, err) => putBack(reqSessionId, message, err),
       });
       if (retried && isStillActiveSession()) {
         onNotify('Retrying turn…', 'info');
@@ -1986,7 +2015,8 @@ export function ChatView(props: {
                   itemId: item.id,
                   content: editingQueueText.trim(),
                 });
-                setEditingQueueId(null);
+                // What was typed since is not saved yet
+                if (editingQueueTextRef.current === editingQueueText) setEditingQueueId((now) => (now === item.id ? null : now));
               } catch (err) {
                 notifyRpcErr(err);
               }

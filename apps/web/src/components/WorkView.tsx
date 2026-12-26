@@ -7,6 +7,7 @@ import {
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import type { ApprovalAnswer, ApprovalScope, DriverId } from '@goodvibes/contracts';
 import { refreshList, type ListPage } from '@goodvibes/contracts/paged-list';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { saveFile } from '../lib/save-file.ts';
@@ -412,6 +413,7 @@ export function WorkView(props: {
                   const reqHostGen = hostGenRef.current;
                   creatingContractRef.current = true;
                   setCreatingContract(true);
+                  const emptied = emptiedSince();
                   try {
                     const criteria = parseContractCriteria(newGoal, newCriteria);
                     const created = await callWithStepUp<ContractRow>('contracts.create', {
@@ -421,9 +423,9 @@ export function WorkView(props: {
                       criteria: criteria.length > 0 ? criteria : [newGoal.trim()],
                     });
                     if (!isCurrentHost(reqClient, reqHostGen)) return;
-                    setNewTitle('');
-                    setNewGoal('');
-                    setNewCriteria('');
+                    setNewTitle(emptied(newTitle));
+                    setNewGoal(emptied(newGoal));
+                    setNewCriteria(emptied(newCriteria));
                     setSelectedContractId(created.id);
                     await loadContracts();
                     if (isCurrentHost(reqClient, reqHostGen)) onNotify('Created work contract', 'success');
@@ -561,6 +563,7 @@ export function WorkView(props: {
                           : '';
                         addingTaskRef.current = true;
                         setAddingTask(true);
+                        const emptied = emptiedSince();
                         try {
                           await callWithStepUp('contracts.tasks.add', {
                             contractId: reqContractId,
@@ -569,8 +572,8 @@ export function WorkView(props: {
                           });
                           if (!isCurrentHost(reqClient, reqHostGen)) return;
                           if (selectedContractIdRef.current === reqContractId) {
-                            setNewTaskTitle('');
-                            setNewTaskDep('');
+                            setNewTaskTitle(emptied(newTaskTitle));
+                            setNewTaskDep(emptied(newTaskDep));
                             await loadContractDetail(reqContractId);
                           }
                         } catch (err) {

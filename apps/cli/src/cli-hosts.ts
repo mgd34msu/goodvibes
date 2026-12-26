@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import {
   GoodVibesClient,
   inferRouteKindFromUrl,
+  isUnknownMethod,
   MultiEnvironmentConnectionPool,
   type ClientAccess,
   type ClientRoute,
@@ -359,10 +360,6 @@ function deriveDirectHostEnvironmentId(httpBaseUrl: string): string {
   const parsed = new URL(httpBaseUrl);
   const cleanPath = parsed.pathname.replace(/\/+$/, '');
   return cleanPath ? `${parsed.host}${cleanPath}` : parsed.host;
-}
-function isUnknownRpcError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found');
 }
 
 function resolveRouteTier(rawKind: string | undefined, wsUrl: string): RouteKind {
@@ -859,7 +856,7 @@ export class CliMultiHostController {
         ...(powerSummary ? { powerSummary } : {}),
       };
     } catch (err) {
-      if (!isUnknownRpcError(err)) {
+      if (!isUnknownMethod(err)) {
         throw err;
       }
     }
@@ -887,7 +884,7 @@ export class CliMultiHostController {
         hosts: this.listHosts(),
       };
     } catch (err) {
-      if (!isUnknownRpcError(err)) {
+      if (!isUnknownMethod(err)) {
         throw err;
       }
     }

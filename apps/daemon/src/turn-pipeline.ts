@@ -2707,7 +2707,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             if (driver.id !== 'native') {
               fleet.finishNode(fleetNodeId);
             }
-            if (result.cancelled || ctx.signal.aborted) {
+            // A pause that came after the end of the reply cut nothing off, so nothing goes on later.
+            const isWhole = (result.isComplete ?? !result.cancelled) && engine.isCutOffByPause(ctx.session.id, ctx.turnId);
+            if ((result.cancelled || ctx.signal.aborted) && !isWhole) {
               engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
             } else {
               engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
@@ -2769,7 +2771,9 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             id: ctx.turnId,
           }).catch(() => {});
         }
-        if (delegatedChildSessions.has(ctx.session.id) && !pausedFleetSessions.has(ctx.session.id)) {
+        // One that was paused after its reply had ended has nothing to go on with either.
+        const goesOnLater = pausedFleetSessions.has(ctx.session.id) && (sink.isClosed() || engine.isCutOffByPause(ctx.session.id));
+        if (delegatedChildSessions.has(ctx.session.id) && !goesOnLater) {
           const liveSess = !live.daemonStopped && !sink.isClosed() ? sink.getSession(ctx.session.id) : undefined;
           const hasNextTurnOrQueued = Boolean(
             liveSess

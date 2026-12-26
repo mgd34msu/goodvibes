@@ -440,11 +440,11 @@ describe('mod-power', () => {
     expect(disposeCalls).toBe(1);
   });
 
-  test('concurrent setup(ctx1) suspended in isAvailable() + setup(ctx2) without intervening dispose() cleans up mgr1 with zero leaked resources', async () => {
-    const firstIsAvailableGate = createDeferred();
+  test('concurrent setup(ctx1) suspended in readPowerSource() + setup(ctx2) without intervening dispose() cleans up mgr1 with zero leaked resources', async () => {
+    const firstPowerSourceGate = createDeferred();
     const timerHarness = createManualTimers();
 
-    let isAvailableCalls = 0;
+    let powerSourceCalls = 0;
     let activeInhibitors = 0;
     let totalInhibits = 0;
     let totalReleases = 0;
@@ -454,14 +454,14 @@ describe('mod-power', () => {
 
     const seam: PowerPlatformSeam = {
       platform: 'linux-logind',
-      isAvailable: async () => {
-        isAvailableCalls += 1;
-        if (isAvailableCalls === 1) {
-          await firstIsAvailableGate.promise;
+      isAvailable: async () => true,
+      readPowerSource: async () => {
+        powerSourceCalls += 1;
+        if (powerSourceCalls === 1) {
+          await firstPowerSourceGate.promise;
         }
-        return true;
+        return 'ac';
       },
-      readPowerSource: async () => 'ac',
       inhibit: async (options) => {
         totalInhibits += 1;
         activeInhibitors += 1;
@@ -538,7 +538,7 @@ describe('mod-power', () => {
     } as unknown as Parameters<typeof mod.setup>[0]);
     await flushMicrotasks();
 
-    // Start setup2 WITHOUT calling dispose() while setup1 is still suspended in isAvailable()
+    // Start setup2 WITHOUT calling dispose() while setup1 is still suspended in readPowerSource()
     const setup2 = mod.setup({
       registerRpc: (def: { method: string }) => {
         ctx2Methods.push(def.method);
@@ -546,8 +546,8 @@ describe('mod-power', () => {
     } as unknown as Parameters<typeof mod.setup>[0]);
     await setup2;
 
-    // Now unblock setup1's isAvailable() gate
-    firstIsAvailableGate.resolve();
+    // Now unblock setup1's readPowerSource() gate
+    firstPowerSourceGate.resolve();
     await setup1;
 
     // Only mgr2 is live; mgr1 must have leaked zero inhibitors, watchers, exit hooks, timers, or RPCs:

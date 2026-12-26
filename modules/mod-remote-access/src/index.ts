@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { hostname } from 'node:os';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, RefusedError, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { pinnedHttpRequestAnyAddress, resolveSafePublicDestination, runStatements, type DnsLookupFn } from '@goodvibes/sandbox';
 import {
@@ -1691,20 +1691,20 @@ export function createRemoteAccessModule(
   const assertOwnerOnly = (action: string): void => {
     const caller = getCallerPrincipal?.();
     if (caller && caller.kind !== 'owner') {
-      throw new Error(`Forbidden: only the local owner may ${action}`);
+      throw new RefusedError('FORBIDDEN', `Forbidden: only the local owner may ${action}`);
     }
   };
   const requireCallerDeviceId = (caller: RemoteAccessCallerPrincipal): string => {
     const callerDeviceId = caller.deviceId?.trim();
     if (!callerDeviceId || callerDeviceId === 'owner') {
-      throw new Error('Forbidden: paired device caller lacks a valid deviceId');
+      throw new RefusedError('FORBIDDEN', 'Forbidden: paired device caller lacks a valid deviceId');
     }
     return callerDeviceId;
   };
   const assertNonContinuationCaller = (action: string): RemoteAccessCallerPrincipal | undefined => {
     const caller = getCallerPrincipal?.();
     if (caller && (caller.authSource === 'continuation' || caller.credentialExpiresAt !== undefined)) {
-      throw new Error(`Forbidden: short-lived or continuation credentials cannot ${action}`);
+      throw new RefusedError('FORBIDDEN', `Forbidden: short-lived or continuation credentials cannot ${action}`);
     }
     return caller;
   };
@@ -1716,7 +1716,7 @@ export function createRemoteAccessModule(
     if (caller && caller.kind !== 'owner') {
       const callerDeviceId = requireCallerDeviceId(caller);
       if (callerDeviceId !== targetDeviceId.trim()) {
-        throw new Error(`Forbidden: paired devices may only manage ${resourceLabel} for their own deviceId`);
+        throw new RefusedError('FORBIDDEN', `Forbidden: paired devices may only manage ${resourceLabel} for their own deviceId`);
       }
     }
     return caller;

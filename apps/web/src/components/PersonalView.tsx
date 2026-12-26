@@ -18,6 +18,7 @@ import { isPurchaseWait, PURCHASE_WAIT } from '@goodvibes/contracts';
 import { countOf, insteadOf, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError, type Asker } from '../lib/step-up-rpc.ts';
+import { emptiedSince, type Emptied } from '../lib/typed-text.ts';
 import { CalendarEvents } from './CalendarEvents.tsx';
 import { CalendarSources, withoutSecrets, type TypedCalendarSource } from './CalendarSources.tsx';
 import { CardBudget } from './CardBudget.tsx';
@@ -179,15 +180,16 @@ export function PersonalView(props: {
 
   const runGuardedMutation = async <T = unknown>(
     fn: (reqClient: GoodVibesClient) => Promise<T>,
-    onSuccess?: (result: T) => void | Promise<void>,
+    onSuccess?: (result: T, emptied: Emptied) => void | Promise<void>,
   ): Promise<void> => {
     const reqClient = client;
     if (!reqClient) return;
     const reqHostGen = hostGenRef.current;
+    const emptied = emptiedSince();
     try {
       const res = await fn(reqClient);
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      if (onSuccess) await onSuccess(res);
+      if (onSuccess) await onSuccess(res, emptied);
     } catch (err) {
       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
     }
@@ -430,8 +432,8 @@ export function PersonalView(props: {
                       ...(ciMood.trim() ? { mood: ciMood.trim() } : {}),
                       note: ciNote.trim(),
                     }),
-                    async () => {
-                      setCiNote('');
+                    async (_, emptied) => {
+                      setCiNote(emptied(ciNote));
                       await loadTab();
                       onNotify('Saved the check-in', 'success');
                     },
@@ -500,8 +502,10 @@ export function PersonalView(props: {
                         ...payExpiry,
                         spendLimitUsd: parsedPayLimit,
                       }),
-                      async () => {
-                        setPayLabel(''); setPayLast4(''); setPayExpiry(NO_EXPIRY);
+                      async (_, emptied) => {
+                        setPayLabel(emptied(payLabel));
+                        setPayLast4(emptied(payLast4));
+                        setPayExpiry((now) => (now === payExpiry ? NO_EXPIRY : now));
                         await loadTab();
                         onNotify('Registered the card. Now store its number and CVV.', 'success');
                       },
@@ -556,9 +560,11 @@ export function PersonalView(props: {
                               ...(cardVaultPostal.trim() ? { postalCode: cardVaultPostal.trim() } : {}),
                               ...(cvv.trim() ? { securityCode: cvv.trim() } : {}),
                             }),
-                            async () => {
-                              setCardVaultNumber(''); setCardVaultCvv('');
-                              setCardVaultHolder(''); setCardVaultPostal('');
+                            async (_, emptied) => {
+                              setCardVaultNumber(emptied(num));
+                              setCardVaultCvv(emptied(cvv));
+                              setCardVaultHolder(emptied(cardVaultHolder));
+                              setCardVaultPostal(emptied(cardVaultPostal));
                               setCardVaultStatus(`The number of ${targetCard.label} is stored`);
                               await loadTab('payments');
                               onNotify(`Stored the number of ${targetCard.label}`, 'success');
@@ -759,7 +765,7 @@ export function PersonalView(props: {
                       (c) => c.call('settings.set', { key: PURCHASE_WAIT.key, value: minutes }),
                       async () => {
                         setStoredPurchaseWait(String(minutes));
-                        setTypedPurchaseWait(null);
+                        setTypedPurchaseWait((now) => (now === typedPurchaseWait ? null : now));
                         onNotify(`At Max and YOLO the agent now waits ${minutes} min for your answer`, 'success');
                       },
                     );
@@ -804,8 +810,13 @@ export function PersonalView(props: {
                       postalCode: addrPostal.trim(),
                       country: addrCountry.trim(),
                     }),
-                    async () => {
-                      setAddrLabel(''); setAddrRecipient(''); setAddrStreet(''); setAddrCity(''); setAddrRegion(''); setAddrPostal('');
+                    async (_, emptied) => {
+                      setAddrLabel(emptied(addrLabel));
+                      setAddrRecipient(emptied(addrRecipient));
+                      setAddrStreet(emptied(addrStreet));
+                      setAddrCity(emptied(addrCity));
+                      setAddrRegion(emptied(addrRegion));
+                      setAddrPostal(emptied(addrPostal));
                       await loadTab();
                       onNotify('Saved shipping address', 'success');
                     },
@@ -844,8 +855,8 @@ export function PersonalView(props: {
                           maxAmountUsd,
                           profileId: ruleProfileId,
                         }),
-                        async () => {
-                          setRuleMerchant('');
+                        async (_, emptied) => {
+                          setRuleMerchant(emptied(ruleMerchant));
                           await loadTab();
                           onNotify('Added the limit', 'success');
                         },
@@ -958,8 +969,8 @@ export function PersonalView(props: {
                         text: ownerNoteText.trim(),
                         ...(ownerNoteDisclosure !== 'auto' ? { disclosure: ownerNoteDisclosure } : {}),
                       }),
-                      async () => {
-                        setOwnerNoteText((typed) => (typed === ownerNoteText ? '' : typed));
+                      async (_, emptied) => {
+                        setOwnerNoteText(emptied(ownerNoteText));
                         await reloadOwnerNotes();
                         onNotify('Added the note', 'success');
                       },

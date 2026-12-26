@@ -145,6 +145,28 @@ function moveDraft(from: string, to: string, service: string | undefined): void 
   }));
 }
 
+/**
+ * A message that was sent from another place than the message box, and that the service refused. It stands in the box, so
+ * that nothing of it is lost, before what was written there.
+ * @param sessionId none when no session could be made for it
+ */
+export function putInBox(sessionId: string | undefined, hostId: string, service: string | undefined, { text, files = [], failure }: {
+  readonly text: string;
+  readonly files?: readonly DraftFile[] | undefined;
+  readonly failure: string | undefined;
+}): void {
+  const key = sessionId ?? `${BEFORE_SESSION}${hostId}`;
+  if (sessionId !== undefined) noteService(sessionId, service);
+  // What got no answer stays the first, so that it is still known as the message it was
+  const isBehind = sessionId !== undefined && unansweredIn(sessionId) !== undefined;
+  change(key, (now) => ({
+    ...now,
+    text: joined(isBehind ? [now.text, text] : [text, now.text]),
+    files: isBehind ? [...now.files, ...files] : [...files, ...now.files],
+    failure: failure ?? now.failure,
+  }));
+}
+
 /** Whose draft this message is in. That was none yet when it is the first of a new session. */
 const keyOfDraft = (sending: Sending): string | undefined => [...drafts.keys()].find((known) => drafts.get(known)?.sending.includes(sending));
 function changeSent(sending: Sending, next: (now: Draft) => Draft): void {

@@ -38,6 +38,10 @@ function changesAt(target: EventTarget | null): { pressed?: Element; count: numb
 /** Goes up whenever something is typed or chosen in the window of `target`, or another button is pressed there. */
 export const changeNumber = (target: EventTarget | null): number => changesAt(target).count;
 
+const typedAt = new WeakMap<EventTarget, number>();
+/** When somebody last typed or chose something in a field. */
+export const lastTypedAt = (field: EventTarget): number => typedAt.get(field) ?? -Infinity;
+
 function noteChoice(control: Element | null): void {
   if (!control || control.matches(FIELD)) return;
   const at = changesAt(control);
@@ -96,7 +100,10 @@ export function onePress(): void {
   watchPlaces();
   window.addEventListener('keydown', onKeyDown, true);
   window.addEventListener('click', onClick, true);
-  window.addEventListener('input', ({ target }) => { changesAt(target).count += 1; }, true);
+  window.addEventListener('input', ({ target }) => {
+    changesAt(target).count += 1;
+    if (target) typedAt.set(target, performance.now());
+  }, true);
   // The space bar presses a button when it is let go.
   window.addEventListener('keyup', (event) => {
     if (event.key === ' ' && isTaken) event.preventDefault();

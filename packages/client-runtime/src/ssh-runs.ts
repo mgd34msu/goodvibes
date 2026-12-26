@@ -4,7 +4,7 @@ import { SSH_RUNS_CHANGED, sshHostKeyText, type SshHostKey, type SshRun, type Ss
 import { formatRunning } from './call-times.ts';
 import type { GoodVibesClient } from './client.ts';
 import { linesAsDrawn } from './drawn-lines.ts';
-import { isUnknownMethod } from './usage-machines.ts';
+import { isUnknownMethod } from './rpc-error.ts';
 
 type Caller = Pick<GoodVibesClient, 'call'>;
 

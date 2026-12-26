@@ -31,6 +31,7 @@ import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type
 import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
 import { isDesktopShell, isLoopbackHostName, parseSafeDaemonUrl } from '../lib/desktop-bridge.ts';
 import type { ParsedDiffHunk } from '../lib/diff-parser.ts';
+import { emptiedSince } from '../lib/typed-text.ts';
 import { folderCommits } from '../lib/folder-commits.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import {
@@ -44,8 +45,8 @@ import {
   type PreviewTunnelState,
 } from '../lib/preview-tunnel-client.ts';
 import type { WhyRead } from '../lib/readings.ts';
-import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError, resolveClientAuthToken } from '../lib/step-up-rpc.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+import { isStepUpCancelledError, resolveClientAuthToken, unwrapStepUpRawClient } from '../lib/step-up-rpc.ts';
 import { useForgeList } from '../lib/use-forge-list.ts';
 import { LIST_PAGE_ROWS } from '../lib/use-paged-list.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
@@ -217,6 +218,8 @@ export function InspectorPanels(props: {
   const [confirmKillPty, setConfirmKillPty] = useState<{ readonly ptyId: string; readonly label: string } | null>(null);
 
   // Live Preview state
+  const [isLooking, setIsLooking] = useState(true);
+  const lookRef = useRef(0);
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
   const [previewNonce, setPreviewNonce] = useState(0);
   const [previewWindowOpen, setPreviewWindowOpen] = useState(false);
@@ -442,6 +445,21 @@ export function InspectorPanels(props: {
     };
   }, [activeTab, activeCwd, state.connection, client]);
 
+  /** Looks for dev servers. Those found come with the state. */
+  const lookForServers = useCallback(async (from: Pick<GoodVibesClient, 'call'>): Promise<void> => {
+    const isLast = ++lookRef.current;
+    setIsLooking(true);
+    try {
+      await from.call('preview.scan', {});
+    } finally {
+      if (isLast === lookRef.current) setIsLooking(false);
+    }
+  }, []);
+  useEffect(() => {
+    // Opening the page doesn't ask for a passkey. "Look Again" does, and says why nothing was found.
+    if (activeTab === 'preview' && state.connection === 'connected') void lookForServers(unwrapStepUpRawClient(client)).catch(() => {});
+  }, [activeTab, client, lookForServers, state.connection]);
+
   const pluginPanels = usePluginPanels({
     client,
     isShown: activeTab === 'plugins' && state.connection === 'connected' && !hostChangedSinceEffect,
@@ -603,7 +621,6 @@ export function InspectorPanels(props: {
     onSendToChatRef.current?.(
       `Review comment on \`${filePath}:${hunk.newStart}\` (${hunk.header}):\n\`\`\`diff\n${excerpt}\n\`\`\`\n${comment}`,
     );
-    onNotifyRef.current(`Sent review comment for ${filePath}:${hunk.newStart}`, 'success');
   }, []);
   const visibleFleet = showBgServices ? state.fleet : state.fleet.filter((n) => !n.isBackgroundService);
   const checkpoints = activeSessionId ? (state.checkpointsBySession[activeSessionId] ?? []) : [];
@@ -735,17 +752,6 @@ export function InspectorPanels(props: {
     }
   };
 
-  const isPtyAlreadyGoneError = (err: unknown): boolean => {
-    if (isRpcNotFound(err)) return false;
-    const rec = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
-    const code = typeof rec?.['code'] === 'string' ? rec['code'].toUpperCase() : '';
-    if (code === 'PTY_NOT_FOUND' || code === 'NOT_FOUND') return true;
-    const status = typeof rec?.['status'] === 'number' ? rec['status'] : undefined;
-    const msg = errMsg(err).toLowerCase();
-    if (status === 404 && !msg.includes('method not found') && !msg.includes('unknown rpc')) return true;
-    return /\b(?:pty|terminal)\b.*\b(?:not found|does not exist|already exited|already closed)\b|\bno such pty\b/.test(msg);
-  };
-
   const killPtyTab = async (id: string): Promise<void> => {
     const reqClient = client;
     const reqHostGen = panelHostGenRef.current;
@@ -753,12 +759,8 @@ export function InspectorPanels(props: {
       await reqClient.call('pty.kill', { ptyId: id });
     } catch (err) {
       if (!isCurrentHost(reqClient, reqHostGen)) return;
-      if (!isPtyAlreadyGoneError(err)) {
-        if (!isStepUpCancelledError(err)) {
-          notifyRpcErr(err);
-        }
-        return;
-      }
+      if (!isStepUpCancelledError(err)) notifyRpcErr(err);
+      return;
     }
     if (!isCurrentHost(reqClient, reqHostGen)) return;
     const fallbackId = ptyTabsRef.current.find((t) => t.ptyId !== id)?.ptyId ?? null;
@@ -961,8 +963,10 @@ export function InspectorPanels(props: {
                         className="gv-row"
                         onSubmit={(e) => {
                           e.preventDefault();
-                          const steerText = (fleetSteerById[node.id] ?? '').trim();
+                          const written = fleetSteerById[node.id] ?? '';
+                          const steerText = written.trim();
                           if (!steerText || steeringNodeIdsRef.current.has(node.id)) return;
+                          const emptied = emptiedSince();
                           const reqClient = client;
                           const reqHostGen = panelHostGenRef.current;
                           const targetNodeId = node.id;
@@ -975,7 +979,7 @@ export function InspectorPanels(props: {
                             : reqClient.call('turn.steer', { sessionId: node.sessionId!, content: steerText }, sendKey)
                           ).then(() => {
                               if (isCurrentHost(reqClient, reqHostGen)) {
-                                setFleetSteerById((p) => ({ ...p, [targetNodeId]: '' }));
+                                setFleetSteerById((p) => ({ ...p, [targetNodeId]: emptied(written)(p[targetNodeId] ?? '') }));
                                 onNotify(`Steered ${targetLabel}`, 'info');
                               }
                             })
@@ -1084,6 +1088,7 @@ export function InspectorPanels(props: {
                       : undefined;
                     spawningDelegateRef.current = true;
                     setSpawningDelegate(true);
+                    const emptied = emptiedSince();
                     try {
                       await reqClient.call('delegate.spawn', {
                         projectId: activeProjectId,
@@ -1095,11 +1100,11 @@ export function InspectorPanels(props: {
                         ...(placement ? { placement } : {}),
                       });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setDelegateTitle('');
-                      setDelegatePrompt('');
-                      setDelegateTargetNodeId('');
-                      setDelegateRequiredCaps('');
-                      setDelegateFallbackLocal(true);
+                      setDelegateTitle(emptied(delegateTitle));
+                      setDelegatePrompt(emptied(delegatePrompt));
+                      setDelegateTargetNodeId(emptied(delegateTargetNodeId));
+                      setDelegateRequiredCaps(emptied(delegateRequiredCaps));
+                      setDelegateFallbackLocal((now) => now || now === delegateFallbackLocal);
                       onNotify('Subagent spawned in Fleet', 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
@@ -1250,15 +1255,15 @@ export function InspectorPanels(props: {
                     <strong>{wt.branch}</strong> {wt.isMain ? '(main)' : ''} · <code>{wt.path}</code>
                   </span>
                   <div className="gv-row" style={{ gap: 4 }}>
-                    {isDesktopShell() && activeCwd && (
+                    {isDesktopShell() && (
                       <button
                         type="button"
                         className="gv-icon-btn"
-                        title="Reveal in folder"
-                        aria-label={`Reveal worktree ${wt.branch} in folder`}
+                        title="Show in the file manager"
+                        aria-label={`Show the worktree ${wt.branch} in the file manager`}
                         onClick={() => {
-                          void revealInFileManager(wt.path, activeCwd).then((ok) => {
-                            if (!ok) onNotify('Path is outside the active workspace root', 'error');
+                          void revealInFileManager(wt.path, wt.path).then((ok) => {
+                            if (!ok) onNotify('This folder is not on this computer', 'error');
                           });
                         }}
                       >
@@ -1299,10 +1304,11 @@ export function InspectorPanels(props: {
                     const reqCwd = activeCwd;
                     creatingWorktreeRef.current = true;
                     setCreatingWorktree(true);
+                    const emptied = emptiedSince();
                     try {
                       await reqClient.call('git.worktree.create', { repoRoot: reqCwd, branchName: safe });
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
-                      setNewBranch('');
+                      setNewBranch(emptied(newBranch));
                       await refreshGit();
                       if (!isCurrentHost(reqClient, reqHostGen)) return;
                       onNotify(`Created worktree ${safe}`, 'success');
@@ -1420,6 +1426,7 @@ export function InspectorPanels(props: {
                     const reqCreateGen = ++createPrGenRef.current;
                     creatingPrRef.current = true;
                     setCreatingPr(true);
+                    const emptied = emptiedSince();
                     try {
                       await reqClient.call('github.pr.create', {
                         owner,
@@ -1429,7 +1436,7 @@ export function InspectorPanels(props: {
                         base: prBase.trim() || 'main',
                       });
                       if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen) return;
-                      setPrTitle('');
+                      setPrTitle(emptied(prTitle));
                       onNotify('Created GitHub pull request', 'success');
                       // The pull request is there: its notice stays, also when the list does not load.
                       await loadPullRequests(owner, repo, () => undefined, { isChanged: true });
@@ -1534,6 +1541,7 @@ export function InspectorPanels(props: {
                     const reqCwd = activeCwd;
                     submittingPrReviewRef.current = true;
                     setSubmittingPrReview(true);
+                    const emptied = emptiedSince();
                     try {
                       await reqClient.call('github.pr.review', {
                         owner,
@@ -1543,7 +1551,7 @@ export function InspectorPanels(props: {
                         body: prReviewBody,
                       });
                       if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd) return;
-                      setPrReviewBody('');
+                      setPrReviewBody(emptied(prReviewBody));
                       onNotify(`Submitted ${prReviewEvent} review on PR #${prNum}`, 'success');
                     } catch (err) {
                       if (!isCurrentHost(reqClient, reqHostGen) || activeCwdRef.current !== reqCwd) return;
@@ -1624,19 +1632,20 @@ export function InspectorPanels(props: {
                   onClick={() => {
                     const reqClient = client;
                     const reqHostGen = panelHostGenRef.current;
-                    void reqClient.call('preview.scan', {}).catch((e) => {
+                    void lookForServers(reqClient).catch((e: unknown) => {
                       if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(e);
                     });
                   }}
                 >
-                  Scan Ports
+                  Look Again
                 </button>
               </div>
             </div>
 
             {safePreviews.length === 0 ? (
               <div className="gv-card gv-muted">
-                No local dev servers detected yet. Start Vite/Next/Bun dev server and click Scan Ports.
+                {state.connection !== 'connected' ? 'Not connected. Dev servers are shown as soon as the connection is there.'
+                  : isLooking ? 'Looking for dev servers…' : 'No dev server runs at the moment. Start one, then press “Look Again”.'}
               </div>
             ) : (
               <>

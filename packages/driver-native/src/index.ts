@@ -1178,6 +1178,7 @@ export class NativeAgentDriver implements AgentDriver {
         let needsSemanticRepairSeparator = false;
         let toolsExecutedThisTurn = false;
         let toolRoundsExecuted = 0;
+        let isComplete = false;
         let hitToolRoundLimit = false;
         const rawMaxRounds = typeof this.options.maxToolRounds === 'function'
           ? this.options.maxToolRounds()
@@ -2311,6 +2312,7 @@ export class NativeAgentDriver implements AgentDriver {
               if (!localAbort.signal.aborted) {
                 cacheWarmer?.touch();
               }
+              isComplete = true;
               break;
             }
 
@@ -2382,6 +2384,7 @@ export class NativeAgentDriver implements AgentDriver {
           return {
             content: fullText,
             cancelled: localAbort.signal.aborted,
+            isComplete,
             usage: turnUsage,
             hitToolRoundLimit,
             toolRoundsExecuted,

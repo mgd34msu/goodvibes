@@ -489,7 +489,7 @@ export async function callOpenAiResponses(
               }
             }
           }
-        });
+        }, { isWhole: () => sawTerminalResponse && fnAccum.size === 0 });
         if (!sawTerminalResponse) {
           throw new ProviderHttpError('OpenAI Responses stream ended without a terminal response', { statusCode: 502 });
         }

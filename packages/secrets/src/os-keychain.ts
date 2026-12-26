@@ -23,7 +23,8 @@ const SAFE_KEYCHAIN_IDENTIFIER_RE = /^[A-Za-z0-9_][A-Za-z0-9._:-]{0,127}$/;
 const MASTER_KEY_FINGERPRINT_PREFIX = 'goodvibes.master-key.fingerprint.v1:';
 const VAULT_KEYCHAIN_SLOT_PREFIX = 'goodvibes.vault.keychain-slot.v1:';
 
-export type OsKeychainErrorCode = 'unavailable' | 'locked' | 'corrupt' | 'error';
+/** `dismissed`: it is locked, and the window that asks for its password was closed. `silent`: it did not answer in time. */
+export type OsKeychainErrorCode = 'unavailable' | 'locked' | 'dismissed' | 'silent' | 'corrupt' | 'error';
 
 export class OsKeychainError extends Error {
   readonly code: OsKeychainErrorCode;
@@ -40,7 +41,10 @@ export class OsKeychainError extends Error {
 export interface KeychainCommandOptions {
   readonly stdin?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** `Infinity`: as long as it takes, for one that waits for a person. */
   readonly timeoutMs?: number | undefined;
+  /** Ends the command. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface KeychainCommandResult {
@@ -78,13 +82,29 @@ export interface OsKeychainBackend {
   deleteMasterKey(): boolean;
 }
 
+/** A look for the key that may take any time. */
+export interface PatientLook {
+  /** Whether the keychain may ask the person for its password. */
+  readonly mayAsk: boolean;
+  /** Ends the look. */
+  readonly signal: AbortSignal;
+}
+
 export interface AsyncOsKeychainBackend {
   readonly name: string;
   isAvailable(): Promise<boolean> | boolean;
-  getMasterKey(): Promise<Buffer | null>;
+  /** Without a `PatientLook` it gives up after a while. */
+  getMasterKey(look?: PatientLook): Promise<Buffer | null>;
   setMasterKey(key: Buffer): Promise<void>;
   deleteMasterKey(): Promise<boolean>;
 }
+
+const limitsOf = (look: PatientLook | undefined): Pick<KeychainCommandOptions, 'timeoutMs' | 'signal'> => (
+  look ? { timeoutMs: Infinity, signal: look.signal } : { timeoutMs: 10_000 }
+);
+
+/** What the runner answers for a command that it had to end. */
+const TIMED_OUT = 124;
 
 export function zeroBuffer(buf: Buffer | null | undefined): void {
   if (buf && buf.byteLength > 0) {
@@ -345,6 +365,13 @@ function classifyMacOsKeychainFailure(res: KeychainCommandResult, backendName: s
   if (isMacOsLockedOrDenied(res)) {
     return new OsKeychainError('locked', backendName, `macOS Keychain is locked or requires user unlock during ${action}: ${stderr}`);
   }
+  // `errSecUserCanceled` is -128, of which an exit code keeps 128. After three wrong passwords the window closes, too.
+  if (res.exitCode === 128 || lower.includes('user canceled') || lower.includes('passphrase you entered is not correct')) {
+    return new OsKeychainError('dismissed', backendName, `macOS Keychain stayed locked during ${action}: ${stderr}`);
+  }
+  if (res.exitCode === TIMED_OUT) {
+    return new OsKeychainError('silent', backendName, `macOS Keychain did not answer during ${action}: ${stderr}`);
+  }
   if (
     res.exitCode === 127
     || lower.includes('enoent')
@@ -494,10 +521,13 @@ export class AsyncMacOsKeychainBackend implements AsyncOsKeychainBackend {
     return true;
   }
 
-  private async lookupSlot(service: string, account: string): Promise<Buffer | null> {
+  private async lookupSlot(service: string, account: string, look: PatientLook | undefined): Promise<Buffer | null> {
+    if (look?.mayAsk === false) {
+      throw new OsKeychainError('dismissed', this.name, 'macOS Keychain can only be read by asking for its password when it is locked');
+    }
     const res = await this.runner(
       ['security', 'find-generic-password', '-s', service, '-a', account, '-w'],
-      { env: this.env, timeoutMs: 10_000 },
+      { env: this.env, ...limitsOf(look) },
     );
     if (res.exitCode === 0) {
       if (!res.stdout.trim()) return null;
@@ -507,15 +537,15 @@ export class AsyncMacOsKeychainBackend implements AsyncOsKeychainBackend {
     throw classifyMacOsKeychainFailure(res, this.name, 'find-generic-password');
   }
 
-  async getMasterKey(): Promise<Buffer | null> {
-    const primary = await this.lookupSlot(this.service, this.account);
+  async getMasterKey(look?: PatientLook): Promise<Buffer | null> {
+    const primary = await this.lookupSlot(this.service, this.account, look);
     if (primary !== null) return primary;
     if (
       this.fallbackService !== undefined
       && this.fallbackAccount !== undefined
       && (this.fallbackService !== this.service || this.fallbackAccount !== this.account)
     ) {
-      return this.lookupSlot(this.fallbackService, this.fallbackAccount);
+      return this.lookupSlot(this.fallbackService, this.fallbackAccount, look);
     }
     return null;
   }
@@ -571,13 +601,22 @@ export interface AsyncLinuxSecretServiceOptions {
 function classifyLinuxSecretServiceFailure(res: KeychainCommandResult, backendName: string, action: string): OsKeychainError {
   const stderr = res.stderr.trim();
   const lower = stderr.toLowerCase();
+  if (lower.includes('prompt dismissed')) {
+    return new OsKeychainError('dismissed', backendName, `Linux Secret Service keyring stayed locked during ${action}: ${stderr}`);
+  }
   if (
     lower.includes('locked')
     || lower.includes('failed to unlock')
-    || lower.includes('prompt dismissed')
     || lower.includes('cannot unlock')
   ) {
     return new OsKeychainError('locked', backendName, `Linux Secret Service keyring is locked during ${action}: ${stderr}`);
+  }
+  if (
+    res.exitCode === TIMED_OUT
+    || lower.includes('timeout was reached')
+    || lower.includes('did not receive a reply')
+  ) {
+    return new OsKeychainError('silent', backendName, `Linux Secret Service did not answer during ${action}: ${stderr}`);
   }
   if (
     res.exitCode === 127
@@ -713,30 +752,41 @@ export class AsyncLinuxSecretServiceBackend implements AsyncOsKeychainBackend {
     return true;
   }
 
-  private async lookupSlot(application: string, kind: string): Promise<Buffer | null> {
-    const res = await this.runner(
-      ['secret-tool', 'lookup', '--', 'application', application, 'kind', kind],
-      { env: this.env, timeoutMs: 10_000 },
-    );
-    if (res.exitCode === 0) {
-      if (!res.stdout.trim()) return null;
-      return parseMasterKeyHex(res.stdout, this.name);
+  private async lookupSlot(application: string, kind: string, look: PatientLook | undefined): Promise<Buffer | null> {
+    const names = ['--', 'application', application, 'kind', kind];
+    if (look?.mayAsk !== false) {
+      const res = await this.runner(['secret-tool', 'lookup', ...names], { env: this.env, ...limitsOf(look) });
+      if (res.exitCode === 0) {
+        if (!res.stdout.trim()) return null;
+        return parseMasterKeyHex(res.stdout, this.name);
+      }
+      if (res.exitCode !== 1 || res.stderr.trim()) throw classifyLinuxSecretServiceFailure(res, this.name, 'lookup');
     }
-    if (res.exitCode === 1 && !res.stderr.trim()) {
-      return null;
-    }
-    throw classifyLinuxSecretServiceFailure(res, this.name, 'lookup');
+    return this.searchSlot(names, look);
   }
 
-  async getMasterKey(): Promise<Buffer | null> {
-    const primary = await this.lookupSlot(this.application, this.kind);
+  /**
+   * Opens no window, and tells an entry that isn't there from one that is locked: `lookup` says nothing either way once the
+   * person has closed the window that asks for the password.
+   */
+  private async searchSlot(names: readonly string[], look: PatientLook | undefined): Promise<Buffer | null> {
+    const res = await this.runner(['secret-tool', 'search', ...names], { env: this.env, timeoutMs: 10_000, signal: look?.signal });
+    if (res.exitCode !== 0) throw classifyLinuxSecretServiceFailure(res, this.name, 'search');
+    const secret = /^secret = (.+)$/m.exec(res.stdout)?.[1];
+    if (secret) return parseMasterKeyHex(secret, this.name);
+    if (!res.stdout.trim()) return null;
+    throw new OsKeychainError('dismissed', this.name, 'Linux Secret Service keyring is locked');
+  }
+
+  async getMasterKey(look?: PatientLook): Promise<Buffer | null> {
+    const primary = await this.lookupSlot(this.application, this.kind, look);
     if (primary !== null) return primary;
     if (
       this.fallbackApplication !== undefined
       && this.fallbackKind !== undefined
       && (this.fallbackApplication !== this.application || this.fallbackKind !== this.kind)
     ) {
-      return this.lookupSlot(this.fallbackApplication, this.fallbackKind);
+      return this.lookupSlot(this.fallbackApplication, this.fallbackKind, look);
     }
     return null;
   }

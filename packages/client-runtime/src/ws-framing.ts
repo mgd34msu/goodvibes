@@ -5,6 +5,15 @@ import type {
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
+import { inEqualParts, jsonOf, JsonReader } from '@goodvibes/contracts/long-json';
+import { inSteps } from './in-steps.ts';
+import { WS_READY_STATE_OPEN } from './mobile-adapter.ts';
+import { NotReachedError } from './not-reached.ts';
+import type { ClientRelayOptions, RelayTunnelConnection } from './relay-client.ts';
+import type { ClientRoute, MultiRouteSelector, ResumeRaceTimer } from './routes.ts';
+import type { ShareSignInOptions } from './share-sign-in.ts';
+import type { ClientRuntimeState } from './state-reducer.ts';
+import { expandWireIds } from './wire-compact.ts';
 
 const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
 const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
@@ -26,11 +35,6 @@ function parseWsChunkFrame(value: unknown): WsChunkFrame | null {
   if (typeof data !== 'string' || data.length > WEBSOCKET_CHUNK_CHARS) return null;
   return { type: 'chunk', id, index, final, data };
 }
-import type { ClientRelayOptions, RelayTunnelConnection } from './relay-client.ts';
-import type { ClientRoute, MultiRouteSelector, ResumeRaceTimer } from './routes.ts';
-import type { ShareSignInOptions } from './share-sign-in.ts';
-import type { ClientRuntimeState } from './state-reducer.ts';
-import { expandWireIds } from './wire-compact.ts';
 
 export type ClientTransportMode = 'ws' | 'sse' | 'auto';
 export type ActiveClientTransport = 'ws' | 'sse' | 'relay';
@@ -104,10 +108,12 @@ export interface PendingRpc {
   readonly reject: (err: Error) => void;
 }
 
-export interface PendingChunkStream {
+/** A message that comes in chunks. */
+export class PendingChunkStream {
   id: string | undefined;
-  parts: string[];
-  chars: number;
+  message = new JsonReader();
+  chunks = 0;
+  chars = 0;
 }
 
 function arePubKeysEqual(a: Uint8Array | string | undefined, b: Uint8Array | string | undefined): boolean {
@@ -140,29 +146,68 @@ export function areRoutesEquivalent(a: ClientRoute | null, b: ClientRoute | null
     && ar.handshakeTimeoutMs === br.handshakeTimeoutMs;
 }
 
-export function encodeOutboundWsFrames(serialized: string): string[] {
-  if (serialized.length > WEBSOCKET_MAX_MESSAGE_CHARS) {
-    throw new Error(`WebSocket message of ${serialized.length} characters exceeds the ${WEBSOCKET_MAX_MESSAGE_CHARS} character limit`);
-  }
-  if (serialized.length <= WEBSOCKET_CHUNK_CHARS) return [serialized];
+/** A message whose JSON comes in `pieces`, as chunks. */
+function* chunksOf(pieces: Iterable<string>): Generator<string> {
   const id = `c_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-  const out: string[] = [];
-  for (let offset = 0, index = 0; offset < serialized.length; offset += WEBSOCKET_CHUNK_CHARS, index += 1) {
-    out.push(JSON.stringify({
-      type: 'chunk',
-      id,
-      index,
-      final: offset + WEBSOCKET_CHUNK_CHARS >= serialized.length,
-      data: serialized.slice(offset, offset + WEBSOCKET_CHUNK_CHARS),
-    }));
+  let index = 0;
+  let chars = 0;
+  for (const { data, final } of inEqualParts(pieces, WEBSOCKET_CHUNK_CHARS)) {
+    chars += data.length;
+    if (chars > WEBSOCKET_MAX_MESSAGE_CHARS) {
+      throw new Error(`This is too long to be sent: a message to the service can have ${WEBSOCKET_MAX_MESSAGE_CHARS.toLocaleString('en-US')} characters at most.`);
+    }
+    yield JSON.stringify({ type: 'chunk', id, index, final, data });
+    index += 1;
   }
-  return out;
 }
 
+/**
+ * Sends what goes to the service over one socket. A message with a very long text goes in steps, beside the other work of
+ * the program, and what is sent after it waits for it: nothing may come between its chunks.
+ */
+export class SocketSender {
+  private readonly waiting: { readonly frame: WsClientFrame; readonly parts: Iterable<string> }[] = [];
+  private isSending = false;
+
+  /** `onFailed` is told of a frame that could not be sent, unless that is thrown here. */
+  constructor(readonly ws: WebSocket, private readonly onFailed: (frame: WsClientFrame, err: unknown) => void) {}
+
+  send(frame: WsClientFrame): void {
+    const json = jsonOf(frame);
+    const isLong = typeof json !== 'string';
+    const parts = isLong ? chunksOf(json) : partsOf(json);
+    if (isLong || this.isSending) {
+      this.waiting.push({ frame, parts });
+      if (!this.isSending) void this.sendInSteps();
+      return;
+    }
+    for (const part of parts) this.ws.send(part);
+  }
+
+  private async sendInSteps(): Promise<void> {
+    this.isSending = true;
+    for (let next = this.waiting.shift(); next; next = this.waiting.shift()) {
+      try {
+        // One that is too long is known before any of it is sent.
+        const made: string[] = [];
+        await inSteps(next.parts, (part) => { made.push(part); });
+        await inSteps(made, (part) => {
+          if (this.ws.readyState !== WS_READY_STATE_OPEN) throw new NotReachedError();
+          this.ws.send(part);
+        });
+      } catch (err) {
+        this.onFailed(next.frame, err);
+      }
+    }
+    this.isSending = false;
+  }
+}
+
+/** A message that isn't long, whole or in chunks. */
+const partsOf = (json: string): readonly string[] => (json.length <= WEBSOCKET_CHUNK_CHARS ? [json] : [...chunksOf([json])]);
+
 export function resetChunkState(chunkState: PendingChunkStream): void {
-  chunkState.id = undefined;
-  chunkState.parts = [];
-  chunkState.chars = 0;
+  Object.assign(chunkState, new PendingChunkStream());
 }
 
 /** The message that `raw` is, or the one that it completes. */
@@ -189,24 +234,26 @@ export function reassembleIncomingWsMessage(chunkState: PendingChunkStream, raw:
   const maxChunkParts = WEBSOCKET_MAX_CHUNKS + 16;
   if (
     data.length > WEBSOCKET_CHUNK_CHARS
-    || index !== chunkState.parts.length
+    || index !== chunkState.chunks
     || (chunkState.id !== undefined && id !== chunkState.id)
     || chunkState.chars + data.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS
     || (!final && data.length === 0)
-    || chunkState.parts.length >= maxChunkParts
+    || chunkState.chunks >= maxChunkParts
   ) {
     resetChunkState(chunkState);
     return undefined;
   }
-  chunkState.id = id;
-  chunkState.parts.push(data);
-  chunkState.chars += data.length;
-  if (!final) return undefined;
-  const joined = chunkState.parts.join('');
-  resetChunkState(chunkState);
+  const { message } = chunkState;
   try {
-    return JSON.parse(joined) as unknown;
+    message.add(data);
+    chunkState.id = id;
+    chunkState.chunks += 1;
+    chunkState.chars += data.length;
+    if (!final) return undefined;
+    resetChunkState(chunkState);
+    return message.end();
   } catch {
+    resetChunkState(chunkState);
     return undefined;
   }
 }

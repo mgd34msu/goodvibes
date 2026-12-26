@@ -69,6 +69,8 @@ export {
 
 export {
   GoodVibesRpcError,
+  isRefused,
+  isUnknownMethod,
   newIdempotencyKey,
   parseStructuredRpcError,
   type GoodVibesRpcCallOptions,

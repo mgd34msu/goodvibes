@@ -9,6 +9,7 @@ import {
   listGoodVibesProductHomes,
   resolvePathThroughSymlinks,
   stripDynamicLinkerEnv,
+  tooManyLinks,
 } from '@goodvibes/sandbox';
 import { harnessSearchPath } from './discovery.ts';
 
@@ -217,7 +218,7 @@ export function resolvePathPreservingSymlinksBeforeDotDot(p: string): string {
     if (st && st.isSymbolicLink()) {
       hopCount += 1;
       if (hopCount > 32) {
-        throw new Error(`Too many symlink hops while resolving "${p}"`);
+        throw tooManyLinks(p);
       }
       const linkTarget = readlinkSync(nextCandidate);
       const tail = remaining.slice(head);

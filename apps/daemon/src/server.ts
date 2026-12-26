@@ -295,14 +295,21 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
     options.start?.handOver();
-    if (!options.checkStartOnly) {
-      clearBackupLeftovers(dataDir);
-      // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
-      removeUnfinishedFiles(dataDir);
-      clearWaiting(dataDir);
-      rmSync(discoveryPath, { force: true });
-      cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
-      serviceId = readServiceId(dataDir);
+    try {
+      if (!options.checkStartOnly) {
+        clearBackupLeftovers(dataDir);
+        // What a service has left that was ended by force. Another process can have its number by now, and this one its port.
+        removeUnfinishedFiles(dataDir);
+        clearWaiting(dataDir);
+        rmSync(discoveryPath, { force: true });
+        cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
+        serviceId = readServiceId(dataDir);
+      }
+    } catch (err) {
+      // For the next try, when there is room on the disk again.
+      cleanupRefs.writtenFolders?.close();
+      cleanupRefs.homeLock.release();
+      throw err;
     }
   }
   bootTimer.endPhase('lockMs');

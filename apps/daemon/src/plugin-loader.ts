@@ -25,6 +25,7 @@ import {
   MAX_UI_PROMPT_WAIT_MS,
   normalizePluginCommandName,
   normalizePluginWorkspaceRoot,
+  panelNamed,
   PLUGIN_CHANNEL_WEBHOOK_PREFIX,
   PLUGIN_PROVIDER_NAME_RE,
   PluginRuntimeHost,
@@ -906,19 +907,6 @@ export class DaemonPluginHost {
         },
         registerPanel: (panel) => {
           const lowerPanelId = panel.id.trim().toLowerCase();
-          for (const existing of this.panels.values()) {
-            if (existing.id.trim().toLowerCase() !== lowerPanelId) continue;
-            if (existing.pluginId !== panel.pluginId) {
-              throw new Error(
-                `Plugin "${panel.pluginId}" cannot register panel "${panel.id}": already registered by plugin "${existing.pluginId}".`,
-              );
-            }
-            if (existing.id !== panel.id) {
-              throw new Error(
-                `Plugin "${panel.pluginId}" cannot register duplicate panel "${panel.id}" (conflicts with "${existing.id}").`,
-              );
-            }
-          }
           this.panels.set(`${panel.pluginId}:${lowerPanelId}`, panel);
           this.madePages.delete(`${panel.pluginId}:${lowerPanelId}`);
         },
@@ -2211,40 +2199,8 @@ export class DaemonPluginHost {
     };
   }
 
-  /**
-   * Resolve a registered panel matching `PluginRuntimeHost.findRegisteredPanel`:
-   * - Qualified selectors (`pluginId:panelId` containing `:`): match ONLY qualified `pluginId:panelId`
-   *   (exact, then case-insensitive) — NEVER fall back to bare `panelId`.
-   * - Bare selectors (no `:`): match bare `panelId` (exact, then case-insensitive).
-   */
-  private findRegisteredPanel(panelId: string): PluginRuntimePanelRegistration | undefined {
-    const trimmed = panelId.trim();
-    if (!trimmed) return undefined;
-    const lower = trimmed.toLowerCase();
-    if (trimmed.includes(':')) {
-      for (const panel of this.panels.values()) {
-        if (`${panel.pluginId}:${panel.id}` === trimmed) {
-          return panel;
-        }
-      }
-      for (const panel of this.panels.values()) {
-        if (`${panel.pluginId}:${panel.id}`.toLowerCase() === lower) {
-          return panel;
-        }
-      }
-      return undefined;
-    }
-    for (const panel of this.panels.values()) {
-      if (panel.id === trimmed) {
-        return panel;
-      }
-    }
-    for (const panel of this.panels.values()) {
-      if (panel.id.toLowerCase() === lower) {
-        return panel;
-      }
-    }
-    return undefined;
+  private findRegisteredPanel(name: string): PluginRuntimePanelRegistration | undefined {
+    return panelNamed(this.panels.values(), name);
   }
 
   /** Render a plugin-registered panel by panel id (or `pluginId:panelId`), returning text and all structured widget content. */
@@ -2299,7 +2255,7 @@ export class DaemonPluginHost {
     return this.styleSheets.get(pluginId);
   }
 
-  /** Invoke an interactive action on a plugin-registered panel using 3-tier selector precedence. */
+  /** Invoke an interactive action on a plugin-registered panel, named as `panelNamed` says. */
   async invokePanelAction(
     panelId: string,
     actionId: string,

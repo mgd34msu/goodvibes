@@ -352,19 +352,6 @@ function findChannelOwner(
   return undefined;
 }
 
-function findPanelOwner(
-  activePlugins: ReadonlyMap<string, ActivePluginRecord>,
-  panelId: string,
-  excludePluginId: string,
-): string | undefined {
-  const lowerPanelId = panelId.toLowerCase();
-  for (const [id, active] of activePlugins.entries()) {
-    if (id === excludePluginId || !isLiveActive(active)) continue;
-    if (active.panels.some((p) => p.id.toLowerCase() === lowerPanelId)) return id;
-  }
-  return undefined;
-}
-
 /** `isMeant` gets `kind:id`: of the installed ones, only these are loaded. */
 export async function performPluginReload(
   ctx: PluginHostLifecycleContext,
@@ -1425,10 +1412,6 @@ export async function performPluginReload(
             if (seenPanelIds.has(lowerPanelKey)) {
               throw new Error(`Plugin "${manifest.id}" registered duplicate panel "${panel.id}".`);
             }
-            const panelOwner = findPanelOwner(ctx.activePlugins, panel.id, manifest.id);
-            if (panelOwner) {
-              throw new Error(`Panel "${panel.id}" is already registered by plugin "${panelOwner}".`);
-            }
             seenPanelIds.add(lowerPanelKey);
             const reg: PluginRuntimePanelRegistration = {
               pluginId: manifest.id,
@@ -1645,10 +1628,6 @@ export async function performPluginReload(
         for (const ch of stagedChannels) {
           const owner = findChannelOwner(ctx.activePlugins, ch.id, ch.webhookPath, manifest.id);
           if (owner) throw new Error(`Channel "${ch.id}" (path "${ch.webhookPath}") is already registered by plugin "${owner}".`);
-        }
-        for (const panel of stagedPanels) {
-          const owner = findPanelOwner(ctx.activePlugins, panel.id, manifest.id);
-          if (owner) throw new Error(`Panel "${panel.id}" is already registered by plugin "${owner}".`);
         }
       };
 

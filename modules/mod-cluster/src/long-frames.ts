@@ -202,7 +202,8 @@ export class LongFrames {
       this.answer(group, senderId, { kind: 'mesh.frame.next', id, at, isTooMuch: true });
       return;
     }
-    let text = this.incoming.get(key)?.text ?? '';    if (at === text.length) text += part.text;
+    let text = this.incoming.get(key)?.text ?? '';
+    if (at === text.length) text += part.text;
     // It came twice, and what follows it is asked for already. The first part begins the asking again.
     else if (at !== 0) return;
     if (text.length < length) {
@@ -261,7 +262,8 @@ export class LongFrames {
 
   private sendPart(group: FrameSender, id: string, long: OnTheWay, at: number, chars: number): void {
     long.sentAt = this.nowFn();
-    long.sentChars = chars;    this.sendWhole(group, {
+    long.sentChars = chars;
+    this.sendWhole(group, {
       kind: 'mesh.frame.part',
       id,
       frameKind: long.frameKind,

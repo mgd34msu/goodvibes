@@ -7,6 +7,7 @@ import {
   type EnteredKeys,
   type GoodVibesModule,
   hasLineBreak,
+  hasToLookLike,
   KEEPS_NO_KEYS,
   type ListPage,
   nameRepository,
@@ -101,6 +102,7 @@ function validateAzureDevOpsBaseUrl(raw: string): string {
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
     throw new SignInNeededError(cantBeRead('AZURE_DEVOPS_API_BASE'));
   }
+  if (!URL.canParse(raw.trim())) throw new SignInNeededError(hasToLookLike('AZURE_DEVOPS_API_BASE'));
   const safe = assertSafeServiceBaseUrl(raw, 'Azure DevOps API base');
   const parsed = new URL(safe);
   if (parsed.protocol === 'http:') {
@@ -564,7 +566,7 @@ export function createAzureDevOpsForgeModule(
         inputSchema: z.object({
           pat: z.string().min(1).max(4_096).optional(),
           webhookSecret: z.string().min(1).max(4_096).optional(),
-          apiBase: z.string().url().optional(),
+          apiBase: z.string().min(1).max(2_048).optional(),
           sessionId: z.string().trim().min(1).max(256).optional(),
         }),
         handler: async (p) => {

@@ -83,6 +83,7 @@ export * from './file-text.ts';
 export * from './mail-pieces.ts';
 export * from './saved-keys.ts';
 export {
+  assertAddresses,
   KEYS_FOR_SERVERS,
   noteAfter,
   placesOfOlderKeys,

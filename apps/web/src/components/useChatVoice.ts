@@ -1,18 +1,19 @@
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import type { ConnectionState, GoodVibesClient } from '@goodvibes/client-runtime';
+import { RECORDINGS_CHANGED, joinSpoken, type KeptRecording } from '@goodvibes/contracts/recordings';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/speech-language';
 import { splitForSpeech } from '@goodvibes/contracts/speech-parts';
-import { endDesktopSpeech, transcribeDesktopSpeech } from '../lib/desktop-actions.ts';
+import { keptDesktopDictations } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
-import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
+import type { DictationTask } from '../lib/voice/dictation.ts';
 import { askForVoices, PIECE_CHARS, speakWithBrowserVoices } from '../lib/voice/browser-voice.ts';
+import { endAbandonedRecordings, holdRecording } from '../lib/voice/recording-pages.ts';
 import {
   DEFAULT_WAKE_PHRASES,
   getStoredWakePhrase,
   isWakeEnabledInStorage,
-  selectSupportedAudioMimeType,
   type WakeRuntimeState,
 } from '../lib/voice/wake-settings.ts';
 
@@ -23,10 +24,17 @@ interface Reading {
   readonly say: (notice: string, kind: 'info' | 'error') => void;
 }
 
-/** The desktop app ends a recording by itself after this long. */
-const DESKTOP_RECORDING_SECS = 60;
-
 const noVoiceNotice = (language: string): string => `No voice for ${language} was found, so text in it is not read aloud`;
+
+/** Behind what stands in the message box already. */
+const withSpoken = (before: string, spoken: string): string =>
+  before === '' || /\s$/.test(before) ? before + spoken : joinSpoken([before, spoken]);
+
+/** A dictation that was not written down, or whose text nobody has taken. */
+export interface KeptDictation extends KeptRecording {
+  /** The desktop app keeps it, not the service. */
+  readonly isInDesktop?: boolean | undefined;
+}
 
 export interface UseChatVoiceParams {
   readonly client: GoodVibesClient | null;
@@ -42,6 +50,10 @@ export interface UseChatVoiceResult {
   readonly wakePhrase: string;
   readonly wakeState: WakeRuntimeState;
   readonly wakeDetail: string | undefined;
+  readonly language: string;
+  readonly keptDictations: readonly KeptDictation[];
+  readonly readDesktopDictations: () => void;
+  readonly addSpoken: (text: string) => void;
   readonly toggleVoiceInput: () => void;
   readonly bargeInSpeech: () => Promise<void>;
   readonly speakMessage: (text: string) => Promise<void>;
@@ -49,8 +61,10 @@ export interface UseChatVoiceResult {
 
 export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   const { client, connection, setComposer, onNotify } = params;
-  const [recording, setRecording] = useState(false);
-  const [voiceCaptureMode, setVoiceCaptureMode] = useState<'idle' | 'daemon' | 'browser' | 'desktop'>('idle');
+  /** What the microphone is open for: a dictation, or a command after the wake phrase. */
+  const [recording, setRecording] = useState<'dictation' | 'command' | undefined>(undefined);
+  const [recordings, setRecordings] = useState<readonly KeptRecording[]>([]);
+  const [desktopRecordings, setDesktopRecordings] = useState<readonly KeptRecording[]>([]);
   const [speakingActive, setSpeakingActive] = useState(false);
   const [wakeEnabled, setWakeEnabled] = useState<boolean>(isWakeEnabledInStorage);
   const [wakePhrase, setWakePhrase] = useState<string>(getStoredWakePhrase);
@@ -62,22 +76,16 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   const languageRef = useRef(language);
   languageRef.current = language;
 
-  const recognitionRef = useRef<{
-    onresult: unknown;
-    onerror: unknown;
-    onend: unknown;
-    stop(): void;
-  } | null>(null);
-  const mediaRecorderRef = useRef<{ recorder: MediaRecorder; stream: MediaStream } | null>(null);
+  /** Ends what is being recorded. What was said still gets into the box it was meant for. */
+  const recordingRef = useRef<AbortController | null>(null);
+  /** The recordings this page looks after itself. */
+  const ownRecordingsRef = useRef(new Set<string>());
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   /** Chrome forgets a text nothing refers to before it is spoken. */
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   /** Counts up with each message to speak and each stop. */
   const speechRef = useRef(0);
   const voiceStreamRef = useRef<VoiceStreamClient | null>(null);
-  const recordingPendingRef = useRef(false);
-  /** The dictation the desktop app records. */
-  const dictationRef = useRef<object | null>(null);
   const unmountedRef = useRef(false);
   const activeClientRef = useRef<GoodVibesClient | null>(client);
   activeClientRef.current = client;
@@ -85,9 +93,46 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   const setComposerRef = useRef(setComposer);
   setComposerRef.current = setComposer;
   const voiceClientGenRef = useRef(0);
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
 
-  const notifyRpcErr = (err: unknown): void => {
-    if (!isStepUpCancelledError(err)) onNotify(errMsg(err), 'error');
+  const readDesktopDictations = (): void => {
+    if (isDesktopShell()) void keptDesktopDictations().then(setDesktopRecordings);
+  };
+
+  /** Something is recorded from now on, for the box that is open now. */
+  const beginRecording = (kind: 'dictation' | 'command'): Omit<DictationTask, 'client'> => {
+    const stopper = new AbortController();
+    recordingRef.current = stopper;
+    const setText = setComposerRef.current;
+    let hasEnded = (): void => {};
+    const untilItEnds = new Promise<void>((resolve) => { hasEnded = resolve; });
+    const onEnd = (): void => {
+      hasEnded();
+      if (recordingRef.current !== stopper) return;
+      recordingRef.current = null;
+      setRecording(undefined);
+    };
+    stopper.signal.addEventListener('abort', onEnd, { once: true });
+    return {
+      language: languageRef.current,
+      stop: stopper.signal,
+      onStart: () => { if (recordingRef.current === stopper) setRecording(kind); },
+      onEnd,
+      onText: (text) => setText((before) => withSpoken(before, text)),
+      onNotice: (notice, tone) => onNotifyRef.current(notice, tone),
+      onKept: (id) => {
+        ownRecordingsRef.current.add(id);
+        holdRecording(id, untilItEnds);
+      },
+    };
+  };
+
+  /** @param why what the person has done instead */
+  const leaveRecording = (why: string): void => {
+    if (!recordingRef.current) return;
+    recordingRef.current.abort();
+    onNotifyRef.current(`The dictation has ended: ${why}. What was said goes into the message it was meant for.`, 'info');
   };
 
   const stopLocalAudioPlayback = (): void => {
@@ -105,27 +150,6 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
 
   const stopBrowserVoiceResources = (): void => {
     voiceClientGenRef.current += 1;
-    recordingPendingRef.current = false;
-    if (dictationRef.current) {
-      dictationRef.current = null;
-      void endDesktopSpeech().catch(() => {});
-    }
-    if (recognitionRef.current) {
-      recognitionRef.current.onresult = null;
-      recognitionRef.current.onerror = null;
-      recognitionRef.current.onend = null;
-      try { recognitionRef.current.stop(); } catch { /* ignore */ }
-      recognitionRef.current = null;
-    }
-    if (mediaRecorderRef.current) {
-      const { recorder, stream } = mediaRecorderRef.current;
-      recorder.ondataavailable = null;
-      recorder.onstop = null;
-      recorder.onerror = null;
-      try { if (recorder.state !== 'inactive') recorder.stop(); } catch { /* ignore */ }
-      for (const t of stream.getTracks()) t.stop();
-      mediaRecorderRef.current = null;
-    }
     stopLocalAudioPlayback();
   };
 
@@ -164,8 +188,18 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       }).catch(() => {});
     };
     read();
+    let isTold = false;
+    // Nothing to show when voice is off, or the service doesn't keep any yet
+    void client.call<{ readonly recordings: readonly KeptRecording[] }>('voice.recordings.list', {}).then((answer) => {
+      if (isCurrent && !isTold) setRecordings(answer.recordings);
+      return endAbandonedRecordings(client, answer.recordings);
+    }).catch(() => {});
     const unsubscribe = client.subscribeEvents((env) => {
       if (env.event.type === 'settings.updated') read();
+      const { type, recordings: changed } = env.event as { readonly type: string; readonly recordings?: readonly KeptRecording[] };
+      if (type !== RECORDINGS_CHANGED || !changed) return;
+      isTold = true;
+      setRecordings(changed);
     });
     return () => {
       isCurrent = false;
@@ -173,8 +207,19 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     };
   }, [client, connection]);
 
+  useEffect(readDesktopDictations, [recording]);
+  const hasDesktopDictations = desktopRecordings.length > 0;
   useEffect(() => {
-    if (!wakeEnabled || !client || connection !== 'connected') {
+    if (!hasDesktopDictations) return;
+    // Another window may be at work with them
+    const timer = setInterval(readDesktopDictations, 2_000);
+    return () => clearInterval(timer);
+  }, [hasDesktopDictations]);
+
+  const isDictating = recording === 'dictation';
+  useEffect(() => {
+    // The dictation has the microphone
+    if (!wakeEnabled || !client || connection !== 'connected' || isDictating) {
       setWakeState('off');
       setWakeDetail(undefined);
       return;
@@ -199,10 +244,21 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
           setComposerRef.current((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
           onNotify(`Wake voice captured: "${text.slice(0, 60)}"`, 'info');
         },
-        transcribeAudio: async (audioBase64, mimeType) => {
-          const res = await client.call<{ text?: string }>('voice.transcribe', { audioBase64, mimeType, language });
-          return res.text ?? '';
+        takeCommand: async (stream, onRecorded) => {
+          const { dictateFrom } = await import('../lib/voice/dictation.ts');
+          if (disposed || recordingRef.current) {
+            for (const track of stream.getTracks()) track.stop();
+            return;
+          }
+          const task = beginRecording('command');
+          task.onStart();
+          const onEnd = (): void => {
+            task.onEnd();
+            onRecorded();
+          };
+          await dictateFrom(stream, client, { ...task, client, onEnd }, true);
         },
+        stopCommand: () => leaveRecording('the page no longer listens for the wake phrase'),
       });
       activeCtrl = ctrl;
       void ctrl.start();
@@ -211,31 +267,29 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       disposed = true;
       activeCtrl?.stop();
     };
-  }, [wakeEnabled, wakePhrase, language, client, connection, onNotify]);
+  }, [wakeEnabled, wakePhrase, language, client, connection, onNotify, isDictating]);
 
   useEffect(() => {
     stopBrowserVoiceResources();
-    setRecording(false);
-    setVoiceCaptureMode('idle');
     setSpeakingActive(false);
     voiceStreamRef.current?.dispose();
     voiceStreamRef.current = null;
     return () => {
+      leaveRecording('GoodVibes on another computer was opened');
+      setRecordings([]);
       stopBrowserVoiceResources();
       voiceStreamRef.current?.dispose();
       voiceStreamRef.current = null;
-      if (!unmountedRef.current) {
-        setRecording(false);
-        setVoiceCaptureMode('idle');
-        setSpeakingActive(false);
-      }
+      if (!unmountedRef.current) setSpeakingActive(false);
     };
   }, [client]);
 
-  useEffect(() => {
+  // Before the one above when the page is left
+  useLayoutEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      leaveRecording('its page was left');
       stopBrowserVoiceResources();
       voiceStreamRef.current?.dispose();
     };
@@ -250,299 +304,20 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     }
   };
 
-  const startBrowserVoiceInput = (): void => {
-    const reqClient = client;
-    const voiceGen = voiceClientGenRef.current;
-    const isVoiceCurrent = (): boolean =>
-      !unmountedRef.current && activeClientRef.current === reqClient && voiceClientGenRef.current === voiceGen;
-
-    type SpeechRecCtor = new () => {
-      lang: string;
-      interimResults: boolean;
-      onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-      onerror: ((ev: { readonly error?: string }) => void) | null;
-      onend: (() => void) | null;
-      start(): void;
-      stop(): void;
-    };
-    if (window.isSecureContext === false) {
-      onNotify('This browser gives GoodVibes the microphone only when you open it over https', 'error');
-      return;
-    }
-
-    const recordForTranscription = (): void => {
-      if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia || !reqClient) {
-        onNotify('Microphone STT unavailable in this browser; configure mod-voice in Settings → Voice', 'info');
-        return;
-      }
-      recordingPendingRef.current = true;
-      void navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
-        if (!isVoiceCurrent() || !recordingPendingRef.current) {
-          for (const t of stream.getTracks()) t.stop();
-          return;
-        }
-        recordingPendingRef.current = false;
-        try {
-          const mimeType = selectSupportedAudioMimeType();
-          const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-          const chunks: Blob[] = [];
-          recorder.ondataavailable = (ev) => {
-            if (ev.data.size > 0) chunks.push(ev.data);
-          };
-          recorder.onerror = () => {
-            for (const t of stream.getTracks()) t.stop();
-            mediaRecorderRef.current = null;
-            if (isVoiceCurrent()) {
-              setRecording(false);
-              setVoiceCaptureMode('idle');
-              onNotify('Microphone recording failed', 'error');
-            }
-          };
-          recorder.onstop = () => {
-            for (const t of stream.getTracks()) t.stop();
-            mediaRecorderRef.current = null;
-            if (!isVoiceCurrent()) return;
-            setRecording(false);
-            setVoiceCaptureMode('idle');
-            const effectiveMime = mimeType || recorder.mimeType || 'audio/webm';
-            const blob = new Blob(chunks, { type: effectiveMime });
-            if (blob.size === 0) return;
-            const reader = new FileReader();
-            reader.onload = () => {
-              if (!isVoiceCurrent()) return;
-              const raw = typeof reader.result === 'string' ? reader.result : '';
-              const base64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
-              if (!base64) return;
-              void reqClient.call<{ text: string }>('voice.transcribe', {
-                audioBase64: base64,
-                mimeType: blob.type || effectiveMime,
-                language: languageRef.current,
-              }).then((res) => {
-                if (isVoiceCurrent() && res.text?.trim()) {
-                  setComposer((prev) => (prev ? `${prev} ${res.text.trim()}` : res.text.trim()));
-                  onNotify('Transcribed microphone audio via mod-voice', 'success');
-                }
-              }).catch((err) => {
-                if (isVoiceCurrent()) notifyRpcErr(err);
-              });
-            };
-            reader.readAsDataURL(blob);
-          };
-          recorder.start();
-          mediaRecorderRef.current = { recorder, stream };
-          setVoiceCaptureMode('browser');
-          setRecording(true);
-          onNotify('Recording microphone (click Mic again to transcribe via mod-voice)...', 'info');
-        } catch (err) {
-          for (const t of stream.getTracks()) t.stop();
-          mediaRecorderRef.current = null;
-          if (isVoiceCurrent()) {
-            setRecording(false);
-            setVoiceCaptureMode('idle');
-          }
-          throw err;
-        }
-      }).catch((err) => {
-        recordingPendingRef.current = false;
-        if (isVoiceCurrent()) onNotify(`Microphone access denied: ${errMsg(err)}`, 'error');
-      });
-    };
-
-    const rawSpeechCtor: unknown = Reflect.get(window, 'SpeechRecognition') ?? Reflect.get(window, 'webkitSpeechRecognition');
-    if (typeof rawSpeechCtor !== 'function') {
-      recordForTranscription();
-      return;
-    }
-    const rec = new (rawSpeechCtor as SpeechRecCtor)();
-    rec.lang = languageRef.current;
-    rec.interimResults = false;
-    rec.onresult = (ev) => {
-      if (!isVoiceCurrent()) return;
-      const phrase = ev.results[0]?.[0]?.transcript;
-      if (phrase) setComposer((prev) => (prev ? `${prev} ${phrase}` : phrase));
-    };
-    rec.onerror = (ev) => {
-      if (recognitionRef.current !== rec) return;
-      recognitionRef.current = null;
-      if (!isVoiceCurrent()) return;
-      setRecording(false);
-      setVoiceCaptureMode('idle');
-      if (ev.error === 'not-allowed' || ev.error === 'audio-capture') {
-        onNotify('This browser doesn\'t let GoodVibes use the microphone', 'error');
-      } else if (ev.error === 'no-speech') {
-        onNotify('No speech detected', 'info');
-      } else if (ev.error !== 'aborted') {
-        // Not every browser that offers speech recognition has a service behind it.
-        recordForTranscription();
-      }
-    };
-    rec.onend = () => {
-      if (recognitionRef.current !== rec) return;
-      recognitionRef.current = null;
-      if (isVoiceCurrent()) {
-        setRecording(false);
-        setVoiceCaptureMode('idle');
-      }
-    };
-    recognitionRef.current = rec;
-    setVoiceCaptureMode('browser');
-    setRecording(true);
-    try {
-      rec.start();
-    } catch (err) {
-      recognitionRef.current = null;
-      setRecording(false);
-      setVoiceCaptureMode('idle');
-      onNotify(errMsg(err), 'error');
-    }
-  };
-
   const toggleVoiceInput = (): void => {
-    const reqClient = client;
-    const voiceGen = voiceClientGenRef.current;
-    const isVoiceCurrent = (): boolean =>
-      !unmountedRef.current && activeClientRef.current === reqClient && voiceClientGenRef.current === voiceGen;
-
-    if (recording || recordingPendingRef.current) {
-      recordingPendingRef.current = false;
-      if (voiceCaptureMode === 'desktop') {
-        dictationRef.current = null;
-        setRecording(false);
-        setVoiceCaptureMode('idle');
-        void endDesktopSpeech().catch((err) => {
-          if (isVoiceCurrent()) notifyRpcErr(err);
-        });
-        return;
-      }
-      if (voiceCaptureMode === 'daemon' && voiceStreamRef.current) {
-        const activeStream = voiceStreamRef.current;
-        setRecording(false);
-        setVoiceCaptureMode('idle');
-        void activeStream
-          .stopCaptureAndTranscribe({ language: languageRef.current })
-          .then(({ text, capture }) => {
-            if (!isVoiceCurrent()) return;
-            if (text) {
-              setComposer((prev) => (prev ? `${prev} ${text}` : text));
-              onNotify(
-                capture?.noiseSuppressed
-                  ? 'Transcribed push-to-talk audio (SpeexDSP noise-suppressed)'
-                  : 'Transcribed push-to-talk audio via mod-voice',
-                'success',
-              );
-            } else if (capture?.diagnosis?.summary) {
-              onNotify(capture.diagnosis.summary, 'error');
-            } else if (capture?.isSilent) {
-              onNotify('No speech detected during push-to-talk capture', 'info');
-            }
-          })
-          .catch((err) => {
-            if (isVoiceCurrent()) notifyRpcErr(err);
-          });
-        return;
-      }
-      if (recognitionRef.current) {
-        try { recognitionRef.current.stop(); } catch { /* ignore */ }
-        recognitionRef.current = null;
-      }
-      const activeRec = mediaRecorderRef.current;
-      if (activeRec) {
-        try {
-          if (activeRec.recorder.state !== 'inactive') {
-            activeRec.recorder.stop();
-          } else {
-            for (const t of activeRec.stream.getTracks()) t.stop();
-            mediaRecorderRef.current = null;
-          }
-        } catch {
-          for (const t of activeRec.stream.getTracks()) t.stop();
-          mediaRecorderRef.current = null;
-        }
-      }
-      setRecording(false);
-      setVoiceCaptureMode('idle');
+    if (recordingRef.current) {
+      recordingRef.current.abort();
       return;
     }
-
-    if (speakingActive) {
-      void bargeInSpeech();
-    }
-
-    const startFallbackVoiceInput = (): void => {
-      // The daemon records with the microphone of its own computer.
-      if (reqClient && connection === 'connected' && reqClient.isDaemonHere()) {
-        recordingPendingRef.current = true;
-        void ensureVoiceStreamClient(reqClient)
-          .then((activeStream) => {
-            if (!activeStream || !isVoiceCurrent() || !recordingPendingRef.current) {
-              return null;
-            }
-            return activeStream.startCapture({ enableNoiseSuppression: true }).then((res) => ({ activeStream, res }));
-          })
-          .then((outcome) => {
-            if (!outcome) {
-              if (recordingPendingRef.current && isVoiceCurrent()) {
-                recordingPendingRef.current = false;
-                startBrowserVoiceInput();
-              }
-              return;
-            }
-            const { activeStream, res } = outcome;
-            if (!isVoiceCurrent() || !recordingPendingRef.current || voiceStreamRef.current !== activeStream) {
-              if (res.mode === 'daemon') {
-                void activeStream.cancelCapture();
-              }
-              return;
-            }
-            recordingPendingRef.current = false;
-            if (res.mode === 'daemon') {
-              setVoiceCaptureMode('daemon');
-              setRecording(true);
-              onNotify(`Recording via ${res.spec.backend} push-to-talk (click Mic again to transcribe)...`, 'info');
-              return;
-            }
-            startBrowserVoiceInput();
-          })
-          .catch(() => {
-            const wasPending = recordingPendingRef.current;
-            recordingPendingRef.current = false;
-            if (wasPending && isVoiceCurrent()) {
-              startBrowserVoiceInput();
-            }
-          });
-        return;
-      }
-      startBrowserVoiceInput();
-    };
-
-    if (isDesktopShell()) {
-      const dictation = {};
-      dictationRef.current = dictation;
-      setVoiceCaptureMode('desktop');
-      setRecording(true);
-      void transcribeDesktopSpeech(DESKTOP_RECORDING_SECS, languageRef.current).then((res) => {
-        if (!isVoiceCurrent()) return;
-        const endedByItself = dictationRef.current === dictation;
-        if (endedByItself) {
-          dictationRef.current = null;
-          setRecording(false);
-          setVoiceCaptureMode('idle');
-        }
-        const phrase = res?.text?.trim();
-        if (phrase) {
-          setComposer((prev) => (prev ? `${prev} ${phrase}` : phrase));
-        } else if (res?.available && !res.reason) {
-          onNotify('No speech detected', 'info');
-        } else if (endedByItself && !res?.available) {
-          startFallbackVoiceInput();
-        } else {
-          onNotify(res?.reason ?? 'The microphone could not be recorded', 'error');
-        }
-      });
-      return;
-    }
-
-    startFallbackVoiceInput();
+    if (speakingActive) void bargeInSpeech();
+    const task = beginRecording('dictation');
+    void import('../lib/voice/dictation.ts').then(async ({ dictate }) => {
+      if (!task.stop.aborted) await dictate({ ...task, client });
+      readDesktopDictations();
+    }).catch((err: unknown) => {
+      task.onEnd();
+      task.onNotice(errMsg(err), 'error');
+    });
   };
 
   /** Plays one piece of sound to its end. False when it was stopped or cannot be played. */
@@ -652,13 +427,21 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     if (isCurrent()) setSpeakingActive(false);
   };
 
+  const keptDictations = [...recordings, ...desktopRecordings.map((one) => ({ ...one, isInDesktop: true }))].filter(
+    ({ id, state, problem }) => state === 'writing' || (state === 'kept' && (problem !== undefined || !ownRecordingsRef.current.has(id))),
+  );
+
   return {
-    recording,
+    recording: recording !== undefined,
     speakingActive,
     wakeEnabled,
     wakePhrase,
     wakeState,
     wakeDetail,
+    language,
+    keptDictations,
+    readDesktopDictations,
+    addSpoken: (text) => setComposer((before) => withSpoken(before, text)),
     toggleVoiceInput,
     bargeInSpeech,
     speakMessage,

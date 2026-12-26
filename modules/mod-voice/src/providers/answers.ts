@@ -9,6 +9,8 @@ export interface SpokenSound {
 }
 
 const MAX_REASON_BYTES = 64 * 1024;
+/** What was understood is never as long, with all that is told about each word. It keeps an answer without an end out of the memory. */
+const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 /** What a browser can play. */
 const SOUND_TYPES = new Set([
@@ -91,12 +93,10 @@ export async function readSoundInJson(
 }
 
 /** The answer of a service that writes down what was said. `textIn` finds the text, and gives null where the service says so that it heard nothing. */
-export async function readTranscript(
-  who: string, resp: Response, maxBytes: number, textIn: (answer: object) => unknown,
-): Promise<string> {
+export async function readTranscript(who: string, resp: Response, textIn: (answer: object) => unknown): Promise<string> {
   await assertDone(who, resp);
   const noText = (said?: string): Error => new Error(`${who} answered, but not with a text${said ? `: ${said}` : ''}`);
-  const answer = await readJson(resp, maxBytes, noText);
+  const answer = await readJson(resp, MAX_TRANSCRIPT_BYTES, noText);
   const text = textIn(answer);
   if (typeof text === 'string') return text;
   // Some send an error as if all had gone well

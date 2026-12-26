@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-kept-dictations"
+description = "Enables the kept_dictations command without any pre-configured scope."
+commands.allow = ["kept_dictations"]
+
+[[permission]]
+identifier = "deny-kept-dictations"
+description = "Denies the kept_dictations command without any pre-configured scope."
+commands.deny = ["kept_dictations"]

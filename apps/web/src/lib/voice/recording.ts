@@ -1,0 +1,298 @@
+/**
+ * Recording with the microphone of this browser for as long as it takes. The sound goes to the service while it is
+ * recorded, in parts that each speech service takes, so nothing of it is lost with this page. Loaded with the first
+ * recording.
+ */
+import { LostAnswerError, type GoodVibesClient } from '@goodvibes/client-runtime';
+import { LONGEST_PART_MS, PART_MAY_END_MS, joinSpoken, type RecordingPiece } from '@goodvibes/contracts/recordings';
+import { isRpcNotFound } from '../rpc-helpers.ts';
+import { blobAsBase64 } from '../safe-browser.ts';
+import { selectSupportedAudioMimeType } from './wake-settings.ts';
+
+/** So often the browser hands over what it has recorded. */
+const PIECE_MS = 250;
+/** Of the sound goes into one call at most. */
+const PIECE_BYTES = 1_000_000;
+/** Enough for speech, and small on the line. */
+const BITS_PER_SECOND = 64_000;
+/** Quieter than this is no speech, in a sound from 0 to 1. */
+const SILENCE = 0.015;
+/** After this much quiet a spoken command is over. */
+const QUIET_MS = 1_300;
+/** So long the loudest moment counts for what is quiet. */
+const REMEMBERED_MS = 10_000;
+/** Speech has pauses in this time. What sounds the same all through it is a fan or an engine. */
+const STEADY_MS = 3_000;
+
+/** Makes a call until it is answered, however long the connection is gone. Who calls shows that it goes on. */
+export async function callUntilAnswered<T>(client: GoodVibesClient, method: string, params: object): Promise<T> {
+  for (;;) {
+    try {
+      return await client.call<T>(method, params, { isRepeatable: true, isShown: true });
+    } catch (err) {
+      if (!(err instanceof LostAnswerError)) throw err;
+      await new Promise<void>((resolve) => {
+        const look = (): void => {
+          if (client.getState().connection !== 'connected') return;
+          drop();
+          resolve();
+        };
+        const drop = client.subscribeState(look);
+        look();
+      });
+    }
+  }
+}
+
+/** Whether somebody has stopped speaking, by how loud it is and was. */
+export class Quiet {
+  private heard: { readonly level: number; readonly at: number }[] = [];
+  private now = 0;
+  private quietMs = 0;
+
+  /** @param level of the last `ms`, undefined when the browser doesn't tell */
+  isOver(level: number | undefined, ms: number): boolean {
+    this.now += ms;
+    if (level === undefined) {
+      this.heard = [];
+      this.quietMs = 0;
+      return false;
+    }
+    this.heard = [...this.heard.filter(({ at }) => at > this.now - REMEMBERED_MS), { level, at: this.now }];
+    const loudest = Math.max(...this.heard.map((one) => one.level));
+    this.quietMs = level < Math.max(SILENCE, loudest * 0.2) ? this.quietMs + ms : 0;
+    if (this.quietMs >= QUIET_MS) return true;
+    if (this.heard[0]!.at > this.now - STEADY_MS) return false;
+    const lately = this.heard.filter(({ at }) => at >= this.now - STEADY_MS).map((one) => one.level);
+    return Math.max(...lately) <= Math.min(...lately) * 1.5;
+  }
+}
+
+/** How loud it is right now. Undefined where the browser doesn't tell, or not yet. */
+function levelOf(stream: MediaStream): { readonly now: () => number | undefined; readonly close: () => void } {
+  try {
+    const context = new AudioContext();
+    if (context.state !== 'running') void context.resume().catch(() => {});
+    const analyser = context.createAnalyser();
+    // A third of a second: all that came since the last piece
+    analyser.fftSize = 16_384;
+    context.createMediaStreamSource(stream).connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    return {
+      now: () => {
+        if (context.state !== 'running') return undefined;
+        analyser.getFloatTimeDomainData(samples);
+        return Math.sqrt(samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length);
+      },
+      close: () => { void context.close().catch(() => {}); },
+    };
+  } catch {
+    return { now: () => undefined, close: () => {} };
+  }
+}
+
+/** Whether a part may end now. The longer it is, the less quiet it has to be. */
+function mayEnd(ms: number, level: number | undefined, levels: readonly number[]): boolean {
+  if (ms >= LONGEST_PART_MS - PIECE_MS) return true;
+  if (ms < PART_MAY_END_MS || level === undefined) return false;
+  const rank = 0.1 + 0.9 * ((ms - PART_MAY_END_MS) / (LONGEST_PART_MS - PART_MAY_END_MS));
+  return level <= [...levels].sort((a, b) => a - b)[Math.min(levels.length - 1, Math.floor(rank * levels.length))]!;
+}
+
+interface SoundPart {
+  pieces: Blob[];
+  durationMs: number;
+  mimeType: string;
+  isOver: boolean;
+}
+
+/** A recording on its way to the service. */
+export class SentRecording {
+  readonly id = `dict_${crypto.randomUUID()}`;
+  private readonly parts: SoundPart[] = [];
+  private isOver = false;
+  private wake: () => void = () => {};
+  /** A service up to 4.4.0 keeps no recordings: it gets the parts when somebody wants the text. */
+  private isKept = true;
+  private isOff = false;
+  private isAnythingSent = false;
+  private readonly sent: Promise<void>;
+
+  /** @param onProblem the service takes no more, and why */
+  constructor(private readonly client: GoodVibesClient, private readonly language: string, onProblem: (err: unknown) => void) {
+    this.sent = this.send().catch(async (err: unknown) => {
+      if (!isRpcNotFound(err)) {
+        onProblem(err);
+        return;
+      }
+      this.isKept = false;
+      await callUntilAnswered(client, 'voice.providers', {}).catch((none: unknown) => {
+        if (!isRpcNotFound(none)) return;
+        this.isOff = true;
+        onProblem(new Error('Voice is not switched on in GoodVibes\' settings'));
+      });
+    });
+  }
+
+  begin(): SoundPart {
+    const part: SoundPart = { pieces: [], durationMs: 0, mimeType: '', isOver: false };
+    this.parts.push(part);
+    return part;
+  }
+
+  /** Something has changed: there is more, or a part is over. */
+  more(): void {
+    this.wake();
+  }
+
+  end(): void {
+    this.isOver = true;
+    this.wake();
+  }
+
+  private async send(): Promise<void> {
+    for (let index = 0; ; index += 1) {
+      for (let offset = 0; ;) {
+        const part = this.parts[index];
+        const sound = new Blob(part?.pieces);
+        if (part && sound.size > offset) {
+          const piece: RecordingPiece = {
+            recordingId: this.id,
+            part: index,
+            offset,
+            mimeType: part.mimeType,
+            dataBase64: await blobAsBase64(sound.slice(offset, offset + PIECE_BYTES), 'The recording'),
+            durationMs: Math.round(part.durationMs),
+            language: this.language,
+          };
+          ({ received: offset } = await callUntilAnswered<{ readonly received: number }>(this.client, 'voice.recordings.add', piece));
+          this.isAnythingSent = true;
+        } else if (part?.isOver) {
+          part.pieces = [];
+          break;
+        } else if (this.isOver) {
+          return;
+        } else {
+          await new Promise<void>((resolve) => { this.wake = resolve; });
+        }
+      }
+    }
+  }
+
+  /** What was said, once the recording is over. The service keeps the sound until `drop`. */
+  async text(): Promise<string> {
+    await this.sent;
+    if (this.isKept) {
+      if (!this.isAnythingSent) return '';
+      const { text } = await callUntilAnswered<{ readonly text: string }>(this.client, 'voice.transcribe', { recordingId: this.id, language: this.language });
+      return text.trim();
+    }
+    if (this.isOff) return '';
+    const texts: string[] = [];
+    for (const { pieces, mimeType } of this.parts) {
+      if (pieces.length === 0) continue;
+      const audioBase64 = await blobAsBase64(new Blob(pieces), 'The recording');
+      texts.push((await callUntilAnswered<{ readonly text?: string }>(this.client, 'voice.transcribe', { audioBase64, mimeType, language: this.language })).text ?? '');
+    }
+    return joinSpoken(texts);
+  }
+
+  /** The text has got where it belongs. */
+  drop(): void {
+    if (this.isKept && this.isAnythingSent) void callUntilAnswered(this.client, 'voice.recordings.discard', { recordingId: this.id }).catch(() => {});
+  }
+
+  /** The page closes. Without this the service waits a while for it to come back. */
+  leave(): void {
+    if (this.isKept && this.isAnythingSent) void this.client.call('voice.recordings.stop', { recordingId: this.id }).catch(() => {});
+  }
+}
+
+/**
+ * Records until `stop`, or with `untilQuiet` until nothing more is said. Gives back why it ended before that, if it did.
+ * Throws when it can't begin.
+ */
+export function recordInto(sent: SentRecording, stream: MediaStream, stop: AbortSignal, untilQuiet = false): Promise<string | undefined> {
+  const meter = levelOf(stream);
+  const wanted = selectSupportedAudioMimeType();
+  return new Promise<string | undefined>((resolve, reject) => {
+    let current: MediaRecorder | undefined;
+    let isEnding = false;
+    let why: string | undefined;
+    const quiet = untilQuiet ? new Quiet() : undefined;
+
+    const letGo = (): void => {
+      window.removeEventListener('pagehide', leave);
+      for (const track of stream.getTracks()) track.stop();
+      meter.close();
+      sent.end();
+    };
+    const end = (reason?: string): void => {
+      if (isEnding) return;
+      isEnding = true;
+      why = reason;
+      if (current && current.state !== 'inactive') current.stop();
+    };
+    const leave = (): void => {
+      end('The page was closed');
+      sent.leave();
+    };
+    const next = (): void => {
+      const recorder = new MediaRecorder(stream, { ...(wanted ? { mimeType: wanted } : {}), audioBitsPerSecond: BITS_PER_SECOND });
+      const before = current;
+      const part = sent.begin();
+      const levels: number[] = [];
+      const begunAt = performance.now();
+      let lastAt = begunAt;
+      recorder.ondataavailable = ({ data }) => {
+        const now = performance.now();
+        if (data.size > 0) {
+          part.pieces.push(data);
+          part.durationMs = now - begunAt;
+          part.mimeType = wanted || recorder.mimeType || 'audio/webm';
+          sent.more();
+        }
+        const level = meter.now();
+        const ms = now - lastAt;
+        lastAt = now;
+        if (level !== undefined) levels.push(level);
+        if (recorder !== current || isEnding) return;
+        if (quiet?.isOver(level, ms)) end();
+        else if (mayEnd(now - begunAt, level, levels)) goOn();
+      };
+      // It ends by itself after this, with what it has
+      recorder.onerror = () => { why ??= 'The browser could not go on recording'; };
+      recorder.onstop = () => {
+        part.isOver = true;
+        sent.more();
+        if (recorder !== current) return;
+        if (!isEnding) why ??= stream.active ? 'The browser has ended the recording' : 'The microphone is not there any more';
+        isEnding = true;
+        letGo();
+        resolve(why);
+      };
+      // For a moment both of them record, so that nothing is lost between two parts
+      recorder.onstart = () => { if (before && before.state !== 'inactive') before.stop(); };
+      recorder.start(PIECE_MS);
+      current = recorder;
+    };
+    const goOn = (): void => {
+      try {
+        next();
+      } catch {
+        end('The browser could not go on recording');
+      }
+    };
+
+    try {
+      next();
+    } catch (err) {
+      letGo();
+      reject(err);
+      return;
+    }
+    window.addEventListener('pagehide', leave);
+    if (stop.aborted) end();
+    else stop.addEventListener('abort', () => end(), { once: true });
+  });
+}

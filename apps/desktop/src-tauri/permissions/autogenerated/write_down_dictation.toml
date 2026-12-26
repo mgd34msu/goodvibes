@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-write-down-dictation"
+description = "Enables the write_down_dictation command without any pre-configured scope."
+commands.allow = ["write_down_dictation"]
+
+[[permission]]
+identifier = "deny-write-down-dictation"
+description = "Denies the write_down_dictation command without any pre-configured scope."
+commands.deny = ["write_down_dictation"]

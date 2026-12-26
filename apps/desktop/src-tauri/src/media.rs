@@ -10,9 +10,6 @@ use std::sync::atomic::Ordering;
 use crate::{sanitize_notification_text, NEXT_WINDOW_SEQ};
 
 pub const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
-pub const DEFAULT_SPEECH_TIMEOUT_SECS: u32 = 15;
-pub const MIN_SPEECH_TIMEOUT_SECS: u32 = 3;
-pub const MAX_SPEECH_TIMEOUT_SECS: u32 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenshotMode {
@@ -51,6 +48,12 @@ pub struct DesktopSpeechResult {
     pub backend: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Why the recording ended before anybody stopped it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_because: Option<String>,
+    /// The dictation is kept under this name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,10 +99,6 @@ impl PrivateTempDir {
             })?;
         }
         Ok(Self { dir })
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.dir
     }
 
     fn create_private_file(&self, name: &str) -> Result<PathBuf, String> {
@@ -474,12 +473,6 @@ pub(crate) fn capture_desktop_screenshot_blocking(
 
     let bytes = read_bounded_png_file(&out_path, MAX_SCREENSHOT_BYTES)?;
     build_screenshot_result_from_bytes(&bytes)
-}
-
-pub fn clamp_speech_timeout_secs(timeout_secs: Option<u32>) -> u32 {
-    timeout_secs
-        .unwrap_or(DEFAULT_SPEECH_TIMEOUT_SECS)
-        .clamp(MIN_SPEECH_TIMEOUT_SECS, MAX_SPEECH_TIMEOUT_SECS)
 }
 
 /// The language somebody speaks, such as "de-DE", or English for anything that is not one.

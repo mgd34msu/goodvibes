@@ -264,17 +264,18 @@ export function MailPage(props: {
   };
   const sync = async (): Promise<void> => {
     setIsSyncing(true);
-    await run((c) => c.call<{ synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }> }>(
+    await run((c) => c.call<{ synced: number; mailboxes: number; failed: ReadonlyArray<{ mailbox: string; error: string }>; goesOn: boolean }>(
       'email.sync',
       { limit: 15 },
-      { timeoutMs: 120_000 },
-    ), async ({ synced, mailboxes, failed }) => {
+      { timeoutMs: 0 },
+    ), async ({ synced, mailboxes, failed, goesOn }) => {
       await loadMails();
       if (mailboxes === 0) {
         onNotify('No email account is connected. Connect one on this page.', 'info');
         return;
       }
-      const news = synced === 0 ? 'No new mail' : `Fetched ${synced} new mail${synced === 1 ? '' : 's'}`;
+      const news = goesOn ? `Fetched ${synced} new mail${synced === 1 ? '' : 's'}, and more are on their way`
+        : synced === 0 ? 'No new mail' : `Fetched ${synced} new mail${synced === 1 ? '' : 's'}`;
       if (failed.length === 0) onNotify(news, 'success');
       else onNotify(`${news}. ${failed.map((f) => `Could not fetch mail for ${f.mailbox}: ${f.error}`).join('; ')}`, 'error');
     });

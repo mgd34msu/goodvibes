@@ -33,7 +33,7 @@ import { errorText, movedText, noneSaved, refusalOf, refusalSaid, serviceName } 
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
-import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature } from './whatsapp-ntfy.ts';
+import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, whatsAppNumberId } from './whatsapp-ntfy.ts';
 
 import {
   extendedRoute, isExtendedChannelKind, noTokenSaved, ownToken, registerExtendedChannelRpcs, validateExtendedChannelTarget,
@@ -393,6 +393,26 @@ function requiresHttpsUrlTarget(kind: ChannelKind): boolean {
   return kind === 'slack' || kind === 'discord' || kind === 'telegram' || kind === 'teams';
 }
 
+/** The ID of a Discord channel, which becomes a part of the address messages are sent to. */
+function discordChannelId(target: string): string {
+  const id = target.trim();
+  if (!/^\d{1,32}$/.test(id)) {
+    throw new Error('The ID of a Discord channel is a long number. A right click on the channel copies it, once Developer Mode is on in the settings of Discord.');
+  }
+  return id;
+}
+
+/** The service of Home Assistant that shows a notification, as a part of its address. */
+function homeNotificationPath(target: string): string {
+  const name = target.trim();
+  if (name === 'persistent_notification' || name === 'persistent_notification.create') return 'persistent_notification/create';
+  const service = name.replace(/^notify\./, '');
+  if (!/^[a-z0-9_]+$/.test(service)) {
+    throw new Error('The name of a notification in Home Assistant has only small letters, digits and underscores, such as notify.mobile_app_my_phone.');
+  }
+  return `notify/${service}`;
+}
+
 function validateChannelTarget(kind: ChannelKind, raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error('Say which channel it is.');
@@ -405,12 +425,13 @@ function validateChannelTarget(kind: ChannelKind, raw: string): string {
     if (parts.length !== 2 || !phoneId || !sender) {
       throw new Error('Write the ID of your WhatsApp number, a colon and the phone number that may write to it, or * for any number.');
     }
-    return `${phoneId}:${sender}`;
+    return `${whatsAppNumberId(phoneId)}:${sender}`;
   }
   if (kind === 'homeassistant') {
     if (hasScheme) {
       throw new Error('Write the name of the notification in Home Assistant, such as persistent_notification or notify.mobile_app_my_phone, not an address.');
     }
+    homeNotificationPath(trimmed);
     return trimmed;
   }
   const looksLikeUrl = kind === 'webhook' || kind === 'ntfy' || hasScheme;
@@ -436,7 +457,7 @@ function validateChannelTarget(kind: ChannelKind, raw: string): string {
     }
     return parsed.toString();
   }
-  return trimmed;
+  return kind === 'discord' ? discordChannelId(trimmed) : trimmed;
 }
 
 export class ChannelManager implements MessageTaker {
@@ -3131,10 +3152,7 @@ export class ChannelManager implements MessageTaker {
         const token = await this.lookupSecretAsync('DISCORD_BOT_TOKEN');
         addErrorSecret(token);
         if (!token) throw noTokenSaved('Discord', 'DISCORD_BOT_TOKEN');
-        const safeChan = profile.target.trim();
-        if (!/^\d{1,32}$/.test(safeChan)) {
-          throw new Error('The ID of a Discord channel is a long number. Copy it in Discord with a right click on the channel.');
-        }
+        const safeChan = discordChannelId(profile.target);
         route = {
           service,
           limit: DISCORD_CHARS,
@@ -3286,19 +3304,10 @@ export class ChannelManager implements MessageTaker {
           }
         }
         const safeHaBase = `${haDest.url.origin}${haDest.url.pathname.replace(/\/$/, '')}`;
-        const target = profile.target.trim();
-        const isPersistent = target === 'persistent_notification' || target === 'persistent_notification.create';
-        const isPhone = target.replace(/^notify\./, '').startsWith('mobile_app_');
-        let endpoint: string;
-        if (isPersistent) {
-          endpoint = `${safeHaBase}/api/services/persistent_notification/create`;
-        } else {
-          const serviceName = target.replace(/^notify\./, '');
-          if (!/^[a-z0-9_]+$/.test(serviceName)) {
-            throw new Error('The name of a notification in Home Assistant has only small letters, digits and underscores, such as notify.mobile_app_my_phone.');
-          }
-          endpoint = `${safeHaBase}/api/services/notify/${serviceName}`;
-        }
+        const path = homeNotificationPath(profile.target);
+        const isPersistent = path.startsWith('persistent_notification/');
+        const isPhone = path.startsWith('notify/mobile_app_');
+        const endpoint = `${safeHaBase}/api/services/${path}`;
         const headers = { authorization: `Bearer ${haToken}`, 'content-type': 'application/json' };
         const isPinned = fetchImpl === fetch && haDest.addresses.length > 0;
         route = {

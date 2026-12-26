@@ -1,14 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT, type ApprovalRecord } from '@goodvibes/contracts';
+import { isPurchaseWait, PURCHASE_TOOL, PURCHASE_WAIT, type ApprovalRecord, type ToolActivitySummary } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { PurchaseHost } from '@goodvibes/mod-payments';
 import type { ChannelReplies } from './channel-replies.ts';
+import type { CutOffWork } from './cut-off-work.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
+import { changeFailedResult } from './model-conversation.ts';
 
 /** The question about each purchase as the chat was told it last. */
 const ASKED_IN_CHAT = 'payments.askedInChat';
 const MAX_ASKED = 20;
+
+/** A call that sent an order and has no result, because GoodVibes ended. A program names the tool with its server in front. */
+const isCutOffOrder = ({ toolName, output }: ToolActivitySummary): boolean => output === undefined && toolName.endsWith('payments_window_submit_order');
 
 /** What the payments module needs of the service: who decides at which level, the question to the user, and how the agent goes on. */
 export function createPurchaseHost(deps: {
@@ -16,11 +21,13 @@ export function createPurchaseHost(deps: {
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
   readonly channelReplies: ChannelReplies;
+  readonly cutOffWork: Pick<CutOffWork, 'addResult' | 'sayFirst'>;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
   readonly subscribeSetting: (key: string, listener: () => void) => () => void;
   readonly started: () => Promise<void>;
   /** Whether a purchase on another machine waits for an answer from the same chat. */
   readonly isOtherMachineWaiting: () => Promise<boolean>;
+  readonly changed: () => void;
 }): PurchaseHost {
   const { engine, sink, live } = deps;
   const isStopped = (): boolean => live.daemonStopped || sink.isClosed();
@@ -101,6 +108,35 @@ export function createPurchaseHost(deps: {
     tellUser: (sessionId, text) => {
       if (!isStopped()) engine.addLateReply(sessionId, sink.getSession(sessionId)?.activeTurnId ?? randomUUID(), text);
     },
+    tellCutOffOrders: (orders) => {
+      const askedInChats = asked();
+      for (const sessionId of new Set(orders.map((order) => order.sessionId))) {
+        // Which call sent which of several orders can't be told any more.
+        const text = orders.filter((order) => order.sessionId === sessionId).map(({ forAgent }) => forAgent).join('\n');
+        const { turnId, tools = [] } = sink.listMessages(sessionId).findLast(({ role }) => role === 'assistant') ?? {};
+        for (const { callId } of turnId === undefined ? [] : tools.filter(isCutOffOrder)) {
+          sink.commit([{
+            sessionId,
+            event: { type: 'turn.tool_result', sessionId, turnId, callId, status: 'error', error: text, finishedAt: Date.now() },
+          }]);
+          changeFailedResult(sink, { sessionId, turnId }, callId, text);
+        }
+        deps.cutOffWork.addResult(sessionId, text);
+      }
+      for (const { sessionId, windowId, forUser } of orders) {
+        const readIn = engine.userSessionOf(sessionId);
+        deps.cutOffWork.sayFirst(readIn, () => {
+          if (deps.channelReplies.isInChat(readIn)) {
+            engine.addLateReply(readIn, randomUUID(), forUser);
+          } else {
+            engine.addNote({ sessionId: readIn, id: `order_${windowId}`, text: forUser, tone: 'plain' });
+            if (askedInChats[windowId] !== undefined) live.channelManager?.tellOwner(forUser, deps.channelReplies.channelOf(sessionId));
+          }
+        });
+      }
+    },
+    changed: () => { if (!isStopped()) deps.changed(); },
     started: deps.started,
+    isEnding: isStopped,
   };
 }

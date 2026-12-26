@@ -1,6 +1,6 @@
 import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactPaymentCards } from '@goodvibes/redaction';
-import { confirmationBattery } from './batteries.ts';
+import { confirmationBattery, orderListBattery } from './batteries.ts';
 import type { CardMaterialStore } from './card-material.ts';
 import type { CardFieldGuard } from './card-redaction.ts';
 import {
@@ -21,8 +21,21 @@ import {
   MAX_PARSEABLE_MINOR_UNITS,
   stripInvisibleFormatChars,
 } from './money.ts';
-import { readOrderAnswer, waitForOrderAnswer, type OrderAnswer, type OrderAnswerTiming } from './order-answer.ts';
+import {
+  ORDER_IS_MISSING,
+  ORDER_OUTCOMES,
+  readOrderAnswer,
+  readOrderList,
+  showsAmount,
+  waitForOrderAnswer,
+  type OrderAnswer,
+  type OrderAnswerTiming,
+  type OrderListReading,
+} from './order-answer.ts';
 import { unrefTimer } from '@goodvibes/contracts';
+import type { PurchaseWindowRecord } from './checkout-flow.ts';
+
+type SentPurchase = Pick<PurchaseWindowRecord, 'merchantDomain' | 'summary' | 'totalMinor' | 'currency' | 'createdAt'>;
 
 export interface SubmitOrderResult {
   readonly status: 'confirmed' | 'failed' | 'verification_required' | 'unclear' | 'refused';
@@ -603,7 +616,7 @@ export class BrowserCheckoutDriver {
         evaluatedBy: 'deterministic',
         ...(safeUrl ? { url: safeUrl } : {}),
         ...(safeTitle ? { title: safeTitle } : {}),
-        reason: act.detail ? scrub(act.detail) : 'Submit click action failed',
+        reason: `The order button could not be pressed, so nothing was ordered.${act.detail ? ` ${scrub(act.detail)}` : ''}`,
       };
     }
     const answer = await waitForOrderAnswer({
@@ -633,53 +646,80 @@ export class BrowserCheckoutDriver {
     return this.judgeAnswer({ ...answer, title, url });
   }
 
-  /** Whether the order of a purchase that waits for the bank has gone through by now, by what the shop's page shows. */
-  async readOrderPage(pageId: string, purchase: { readonly sessionId: string; readonly merchantDomain: string }): Promise<SubmitOrderResult> {
-    this.engine.assertPageOwnedBySession?.(pageId, purchase.sessionId);
-    const snap = this.engine.observeCheckoutSnapshot
-      ? await this.engine.observeCheckoutSnapshot(pageId, purchase.sessionId)
-      : await this.engine.snapshotControls?.(pageId);
-    if (!snap) return { status: 'unclear', evaluatedBy: 'deterministic', reason: 'The page can\'t be read.' };
-    const scrub = (raw: string): string => this.redactor.redact(redactPaymentCards(raw), purchase.sessionId, pageId);
-    const url = scrub(snap.url);
-    const domain = registrableDomain(snap.url);
-    if (!domain || domain !== registrableDomain(purchase.merchantDomain)) {
-      return {
-        status: 'verification_required',
-        evaluatedBy: 'deterministic',
-        url,
-        reason: `The page is at ${domain || 'an unknown address'}, not at the shop.`,
-      };
-    }
-    const title = scrub(snap.title);
-    const text = scrub(snap.textExcerpt);
-    return this.judgeAnswer({ url, title, text, reading: readOrderAnswer(title, text) ?? undefined });
+  /**
+   * Whether an order that was sent has gone through by now, by what a page of the shop shows. `isAnswer` when it is the
+   * page the shop answers the order on. Any other one, such as the list of orders, may speak of another order.
+   */
+  async readOrderPage(pageId: string, sessionId: string, purchase: SentPurchase, isAnswer: boolean): Promise<SubmitOrderResult> {
+    const page = await this.readShopPage(pageId, sessionId, purchase.merchantDomain);
+    if ('problem' in page) return { status: 'unclear', evaluatedBy: 'deterministic', reason: page.problem };
+    const { url, title, text } = page;
+    const res = await this.judgeAnswer({ url, title, text, reading: readOrderAnswer(title, text) ?? undefined });
+    const isAboutThisOrder = isAnswer || (res.status !== 'failed' && showsAmount(`${title}\n${text}`, purchase.totalMinor, purchase.currency));
+    return isAboutThisOrder ? res : { ...res, status: 'unclear', reason: 'The page does not show for certain what became of this order.' };
   }
 
-  private async judgeAnswer(answer: OrderAnswer): Promise<SubmitOrderResult> {
-    const { url, title, text, reading } = answer;
+  /** Whether the shop's list of orders lacks an order that was sent, so that the shop did not take it. */
+  async readOrderList(pageId: string, sessionId: string, purchase: SentPurchase): Promise<OrderListReading> {
+    const page = await this.readShopPage(pageId, sessionId, purchase.merchantDomain);
+    if ('problem' in page) return { isMissing: false, reason: page.problem };
+    const { summary, totalMinor, currency, createdAt } = purchase;
+    const choice = await this.decide(async (port, signal) => {
+      const run = await orderListBattery.run(
+        port,
+        {
+          order: `${summary}, ${formatMinorUnits(totalMinor, currency)}, sent ${new Date(createdAt).toISOString().slice(0, 10)}`,
+          title: page.title,
+          text: page.text.slice(0, 6_000),
+        },
+        { site: 'mod-payments.orderList', signal },
+      );
+      if (run.readings.order.outcome !== 'act') return undefined;
+      run.recordAction(`order:${run.readings.order.choice}`);
+      return run.readings.order.choice;
+    });
+    if (choice === 'not_listed') return ORDER_IS_MISSING;
+    if (choice === 'listed') return { isMissing: false, reason: 'The shop\'s list of orders has it.' };
+    return readOrderList(page, totalMinor, currency);
+  }
+
+  private async readShopPage(pageId: string, sessionId: string, merchantDomain: string): Promise<{ readonly url: string; readonly title: string; readonly text: string } | { readonly problem: string }> {
+    this.engine.assertPageOwnedBySession?.(pageId, sessionId);
+    const snap = this.engine.observeCheckoutSnapshot
+      ? await this.engine.observeCheckoutSnapshot(pageId, sessionId)
+      : await this.engine.snapshotControls?.(pageId);
+    if (!snap) return { problem: 'The page can\'t be read.' };
+    const scrub = (raw: string): string => this.redactor.redact(redactPaymentCards(raw), sessionId, pageId);
+    const domain = registrableDomain(snap.url);
+    if (!domain || domain !== registrableDomain(merchantDomain)) return { problem: `The page is at ${domain || 'an unknown address'}, not at the shop.` };
+    return { url: scrub(snap.url), title: scrub(snap.title), text: scrub(snap.textExcerpt) };
+  }
+
+  /** Asks the decision model, if one is set. When it doesn't answer, the wording decides. */
+  private async decide<T>(ask: (port: JudgmentPort, signal: AbortSignal) => Promise<T | undefined>): Promise<T | undefined> {
     const port = this.judgmentPort?.();
-    // A page that shows nothing new has no answer to read; what it said before is about the time before the order.
-    if (port && text) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new DOMException('Order confirmation classification timed out', 'TimeoutError')), 15_000);
-      unrefTimer(timer);
-      try {
-        const run = await confirmationBattery.run(
-          port,
-          { title, text: text.slice(0, 2_000) },
-          { site: 'mod-payments.confirmation', signal: controller.signal },
-        );
-        if (run.readings.outcome.outcome === 'act') {
-          const choice = run.readings.outcome.choice;
-          run.recordAction(`order:${choice}`);
-          return { status: choice, evaluatedBy: 'system-one', url, title, reason: `Post-submit page classified as "${choice}".` };
-        }
-      } catch { /* fall through to deterministic classification */ } finally {
-        clearTimeout(timer);
-      }
+    if (!port) return undefined;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new DOMException('The decision model did not answer in time', 'TimeoutError')), 15_000);
+    unrefTimer(timer);
+    try {
+      return await ask(port, controller.signal);
+    } catch {
+      return undefined;
+    } finally {
+      clearTimeout(timer);
     }
-    if (reading) return { status: reading.status, evaluatedBy: 'deterministic', url, title, reason: reading.reason };
-    return { status: 'unclear', evaluatedBy: 'deterministic', url, title, reason: 'Post-submit outcome could not be confirmed automatically.' };
+  }
+
+  private async judgeAnswer({ url, title, text, reading }: OrderAnswer): Promise<SubmitOrderResult> {
+    // A page that shows nothing new has no answer to read; what it said before is about the time before the order.
+    const choice = !text ? undefined : await this.decide(async (port, signal) => {
+      const run = await confirmationBattery.run(port, { title, text: text.slice(0, 2_000) }, { site: 'mod-payments.confirmation', signal });
+      if (run.readings.outcome.outcome !== 'act') return undefined;
+      run.recordAction(`order:${run.readings.outcome.choice}`);
+      return run.readings.outcome.choice;
+    });
+    const status = choice ?? reading?.status ?? 'unclear';
+    return { status, evaluatedBy: choice ? 'system-one' : 'deterministic', url, title, reason: ORDER_OUTCOMES[status] };
   }
 }

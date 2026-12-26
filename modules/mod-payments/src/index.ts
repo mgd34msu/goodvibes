@@ -15,6 +15,11 @@ import {
   assertAllowedApprovalTransport,
   assertAllowedCardEntryTransport,
   assertNoRawCardOrCvv,
+  FILLING_IN,
+  forTheUser,
+  NOT_FILLED_IN,
+  ORDER_CUT_OFF,
+  ORDER_SENT,
   PurchaseWindowManager,
   sanitizePaymentLedgerText,
   type PaymentEntryTransport,
@@ -214,7 +219,7 @@ export class PaymentVaultStore {
     if (!profile) return { allowed: false, reason: `Unknown payment profile: ${redactPaymentCards(profileId)}` };
     const today = calendarDayIn(this.timeZone(), now);
     if (profile.expYear < today.year || (profile.expYear === today.year && profile.expMonth < today.month)) {
-      return { allowed: false, reason: `Card ending in ${profile.last4} is expired (${profile.expMonth}/${profile.expYear})` };
+      return { allowed: false, reason: `The card ending in ${profile.last4} has expired (${profile.expMonth}/${profile.expYear})` };
     }
     let currency: string;
     try {
@@ -240,25 +245,25 @@ export class PaymentVaultStore {
     if (effectiveUsd <= 0 || !Number.isFinite(effectiveUsd)) {
       return { allowed: false, reason: 'Invalid transaction amount' };
     }
+    const dollars = (amount: number): string => `$${PaymentVaultStore.ceilUsdCents(amount).toFixed(2)}`;
+    const limit = `the limit of $${profile.spendLimitUsd.toFixed(2)} a day for the card ending in ${profile.last4}`;
     if (effectiveUsd > profile.spendLimitUsd + 1e-9) {
-      return { allowed: false, reason: `Amount $${PaymentVaultStore.ceilUsdCents(effectiveUsd).toFixed(2)} exceeds profile spend cap $${profile.spendLimitUsd.toFixed(2)}`, resolvedAmountUsd: effectiveUsd };
+      return { allowed: false, reason: `${dollars(effectiveUsd)} is more than ${limit}`, resolvedAmountUsd: effectiveUsd };
     }
     const rawDaily = this.spentUsdSince(profileId, 'day', now);
     const reserved = Math.max(0, options?.reservedUsd ?? 0);
-    const projectedRaw = rawDaily + reserved + effectiveUsd;
-    const projectedDaily = PaymentVaultStore.ceilUsdCents(projectedRaw);
-    if (projectedRaw > profile.spendLimitUsd + 1e-9) {
+    if (rawDaily + reserved + effectiveUsd > profile.spendLimitUsd + 1e-9) {
+      const already = [
+        ...(rawDaily > 0 ? [`${dollars(rawDaily)} bought today`] : []),
+        ...(reserved > 0 ? [`${dollars(reserved)} for open purchases`] : []),
+      ];
       return {
         allowed: false,
-        reason: `Cumulative daily spend ($${projectedDaily.toFixed(2)}, including $${PaymentVaultStore.ceilUsdCents(reserved).toFixed(2)} reserved by open windows) exceeds profile cap $${profile.spendLimitUsd.toFixed(2)}`,
+        reason: `With ${already.join(' and ')}, another ${dollars(effectiveUsd)} would go over ${limit}`,
         resolvedAmountUsd: effectiveUsd,
       };
     }
-    return {
-      allowed: true,
-      reason: `Within spend cap ($${profile.spendLimitUsd.toFixed(2)}) for card ending in ${profile.last4}`,
-      resolvedAmountUsd: effectiveUsd,
-    };
+    return { allowed: true, reason: `Within ${limit}`, resolvedAmountUsd: effectiveUsd };
   }
 
   recordPurchase(input: {
@@ -353,6 +358,10 @@ export class PaymentVaultStore {
 
   countsWindowOrder(windowId: string): boolean {
     return this.db.query('SELECT 1 FROM mod_payment_ledger WHERE window_id = ?').get(windowId) !== null;
+  }
+
+  isUnconfirmedOrder(windowId: string): boolean {
+    return this.db.query('SELECT 1 FROM mod_payment_ledger WHERE window_id = ? AND unconfirmed = 1').get(windowId) !== null;
   }
 
   getPurchase(id: string): Pick<PurchaseLedgerEntry, 'id' | 'windowId' | 'unconfirmed'> | null {
@@ -510,8 +519,16 @@ export class PaymentVaultStore {
   }
 }
 
-const UNCONFIRMED_ORDER_NOTE =
-  'The order counts toward the limit as not confirmed. Don\'t send it again. Find out whether it went through, for example from the shop\'s mail; if it didn\'t, the user can remove it under Personal, Payments.';
+const ANSWER_NOT_READ = 'The order was sent, but the shop\'s answer could not be read.';
+
+const nameOrder = (win: PurchaseWindowRecord): string => `${formatMinorUnits(win.totalMinor, win.currency)} at ${win.merchantName}`;
+
+/** What the agent does about an order that was sent, as long as it is not known whether the shop took it. */
+const openOrderSteps = (win: PurchaseWindowRecord): string =>
+  `Don't buy this again before you know whether the shop took the order. Until then it counts toward the card's limit. Look in the shop first: in its list of orders, on the page the order was sent from, or in its mail. If the shop has the order, call payments_window_status with windowId "${win.id}" and orderPlaced true. If it does not, call it with orderPlaced false and the pageId of the shop's list of orders. If you can't find out, tell the user, who can settle it in the web app under Personal, Payments or in the terminal app under Purchases in the menu.`;
+
+const sayOpenOrder = (win: PurchaseWindowRecord): string =>
+  `The order for ${nameOrder(win)} (${win.summary}) was sent already. ${win.state === 'awaiting_security_code' ? BANK_CHECK_STEPS.replace('this windowId', `windowId "${win.id}"`) : openOrderSteps(win)}`;
 
 const CHANGED_TOTAL_STEPS =
   'If the shop\'s total is another one now, run payments_checkout_verify with it, open the purchase again with payments_window_open and this window in replacesWindowId, then fill in the card and send the order.';
@@ -564,6 +581,7 @@ export function createPaymentsModule(
     if (!windows) {
       windows = new PurchaseWindowManager(db, cardStore, options?.judgmentPort, redactor, {
         onTransition: (win) => waits?.settle(win),
+        onChanged: () => options?.purchaseHost?.changed(),
         onUnclearAnswer: (windowId) => waits?.leaveUnclear(windowId),
       });
     }
@@ -592,6 +610,8 @@ export function createPaymentsModule(
   const partialFillFailedWindows = new Set<string>();
   const partialFillFailedPages = new Set<string>();
   const partialFillPagesByWindow = new Map<string, Set<string>>();
+  /** The page each open order was sent from, and the address of the shop's answer when that left the outcome open. */
+  const answerPages = new Map<string, { readonly page: string; readonly url?: string | undefined }>();
   const checkoutPageKey = (sessionId: string, pageId: string): string => `${sessionId}\0${pageId}`;
   const isTerminalWindowState = (state: string): boolean =>
     state === 'confirmed'
@@ -649,6 +669,7 @@ export function createPaymentsModule(
   };
 
   const clearPartialFillLocksForWindow = (windowId: string): void => {
+    answerPages.delete(windowId);
     partialFillFailedWindows.delete(windowId);
     const linkedPages = partialFillPagesByWindow.get(windowId);
     partialFillPagesByWindow.delete(windowId);
@@ -693,6 +714,7 @@ export function createPaymentsModule(
         'payments.recordPurchase',
         'payments.budgetStatus',
         'payments.removePurchase',
+        'payments.confirmPurchase',
         'payments.addresses.add',
         'payments.addresses.list',
         'payments.standing.add',
@@ -776,7 +798,32 @@ export function createPaymentsModule(
       });
       const s = getStore();
       const w = getWindows();
-      w.runRecoverySweep();
+      /** Records what became of an order that was sent. One the shop does not have no longer counts. */
+      const settleOrder = (windowId: string, state: 'confirmed' | 'cancelled' | 'approved', note: string): void => {
+        db.transaction(() => {
+          const win = w.getWindow(windowId);
+          if (state !== 'confirmed') w.dropUnconfirmedOrder(windowId);
+          else if (win) s.countWindowOrder(win, false);
+          if (win?.state === 'submitted' || win?.state === 'awaiting_security_code') w.claimTransition(windowId, [win.state], state, note);
+        })();
+        if (state !== 'approved') clearPartialFillLocksForWindow(windowId);
+      };
+      /** The window of an order the user settles, since nobody knows yet whether the shop took it. */
+      const windowOfOpenOrder = (method: string, purchaseId: string): string => {
+        assertAllowedApprovalTransport(options?.resolveEntryTransport?.(method) ?? 'remote-unpaired');
+        const purchase = s.getPurchase(purchaseId);
+        if (!purchase) throw new Error('This purchase no longer exists.');
+        if (!purchase.unconfirmed || !purchase.windowId) throw new Error('This purchase is confirmed, so it stays in the count.');
+        if (inFlightSubmitWindows.has(purchase.windowId)) throw new Error('The order is being sent right now. Try again in a moment.');
+        return purchase.windowId;
+      };
+      const { cutOffOrders } = w.runRecoverySweep();
+      if (cutOffOrders.length > 0) options?.purchaseHost?.tellCutOffOrders(cutOffOrders.map((win) => ({
+        sessionId: win.sessionId,
+        windowId: win.id,
+        forAgent: `The order for ${nameOrder(win)} (${win.summary}) was sent, but GoodVibes ended before the shop answered. ${openOrderSteps(win)}`,
+        forUser: `GoodVibes ended after the order for ${nameOrder(win)} was sent and before the shop answered, so it isn't known yet whether the shop took it.`,
+      })));
       unregisterStoredSecrets = redactor.registerStoredSecretProvider(() =>
         cardStore.collectRedactionValues(s.listProfiles().map((p) => p.id)),
       );
@@ -864,19 +911,18 @@ export function createPaymentsModule(
         description: 'Remove a purchase that was not confirmed and turned out not to have been placed, so it no longer counts toward the limit',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => {
-          assertAllowedApprovalTransport(options?.resolveEntryTransport?.('payments.removePurchase') ?? 'remote-unpaired');
-          const purchase = getStore().getPurchase(p.id);
-          if (!purchase) throw new Error('This purchase no longer exists.');
-          if (!purchase.unconfirmed || !purchase.windowId) throw new Error('This purchase is confirmed, so it stays in the count.');
-          if (inFlightSubmitWindows.has(purchase.windowId)) throw new Error('The order is being sent right now. Try again in a moment.');
-          const { windowId } = purchase;
-          db.transaction(() => {
-            getWindows().dropUnconfirmedOrder(windowId);
-            if (getWindows().getWindow(windowId)?.state === 'submitted') {
-              getWindows().claimTransition(windowId, ['submitted'], 'cancelled', 'Removed: the order was not placed');
-            }
-          })();
+          settleOrder(windowOfOpenOrder('payments.removePurchase', p.id), 'cancelled', 'The order was not placed.');
           return { removed: true };
+        },
+      });
+      ctx.registerRpc({
+        method: 'payments.confirmPurchase',
+        riskClass: 'admin',
+        description: 'Say that a purchase that was not confirmed was placed after all, so it is recorded as bought',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          settleOrder(windowOfOpenOrder('payments.confirmPurchase', p.id), 'confirmed', 'The user recorded it as placed.');
+          return { confirmed: true };
         },
       });
       ctx.registerRpc({
@@ -1128,6 +1174,8 @@ export function createPaymentsModule(
           throw new Error(`Unknown shipping address: ${p.shippingAddressId}`);
         }
 
+        const open = agent && getWindows().findOpenOrder({ merchantDomain: normalizedMerchantDomain, totalMinor: p.totalMinor, currency, summary: p.summary });
+        if (open) throw new Error(`Not bought. ${sayOpenOrder(open)}`);
         const replaced = p.replacesWindowId ? replaceableWindow(p.replacesWindowId, sessionId) : undefined;
         const host = agent ? options?.purchaseHost : undefined;
         const level = host?.levelOf(sessionId);
@@ -1229,7 +1277,11 @@ export function createPaymentsModule(
           return {
             windows: getWindows().listWindows(sessionId).map((win) => {
               const purchaseId = inFlightSubmitWindows.has(win.id) ? undefined : unconfirmed.get(win.id);
-              return { ...asShown(win), ...(purchaseId ? { unconfirmedPurchaseId: purchaseId } : {}) };
+              return {
+                ...asShown(win),
+                ...(win.resolutionNote ? { resolutionNote: forTheUser(win.resolutionNote) } : {}),
+                ...(purchaseId ? { unconfirmedPurchaseId: purchaseId } : {}),
+              };
             }),
           };
         },
@@ -1345,6 +1397,11 @@ export function createPaymentsModule(
         }),
       });
 
+      const notApproved = (win: PurchaseWindowRecord | null, p: { readonly windowId: string; readonly sessionId: string }): Error =>
+        new Error(win?.sessionId === p.sessionId && getStore().isUnconfirmedOrder(win.id)
+          ? sayOpenOrder(win)
+          : `Purchase window "${p.windowId}" is not actively approved for session "${p.sessionId}".`);
+
       const handleCheckoutFillCard = async (
         p: z.infer<typeof checkoutFillCardSchema>,
         methodName = 'payments.checkout.fillCard',
@@ -1355,9 +1412,7 @@ export function createPaymentsModule(
         if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to run browser checkout autofill.');
         const win = getWindows().getWindow(p.windowId);
         const decision = getWindows().toApprovedDecision(p.windowId);
-        if (!win || !decision || !decision.active || decision.sessionId !== p.sessionId) {
-          throw new Error(`Purchase window "${p.windowId}" is not actively approved for session "${p.sessionId}".`);
-        }
+        if (!win || !decision || !decision.active || decision.sessionId !== p.sessionId) throw notApproved(win, p);
         assertLevelStillBuys(win);
         const card = getStore().getProfile(win.profileId);
         if (!card) {
@@ -1379,7 +1434,8 @@ export function createPaymentsModule(
         }
         pruneStalePartialFillLocks();
         // M-5: Allow re-fill from `'filled'` (multi-step checkouts / retries) while still serializing concurrent fills
-        getWindows().claimTransition(p.windowId, ['approved', 'filled'], 'filling', `Filling payment fields on page ${p.pageId}`);
+        getWindows().claimTransition(p.windowId, ['approved', 'filled'], 'filling', FILLING_IN);
+        getWindows().recordJournal(p.windowId, p.sessionId, 'fill', `Filling payment fields on page ${p.pageId}`);
         inFlightFillWindows.add(p.windowId);
         inFlightFillPages.add(pageKey);
         const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort);
@@ -1410,9 +1466,9 @@ export function createPaymentsModule(
             redactor.clearFilledCardBinding(p.sessionId, p.pageId);
             markPartialFillFailed(p.windowId, pageKey);
             const msg = err instanceof Error ? err.message : 'Card fill threw unexpectedly';
-            const safeMsg = withoutCards(msg, p.sessionId, p.pageId);
+            getWindows().recordJournal(p.windowId, p.sessionId, 'fill:error', withoutCards(msg, p.sessionId, p.pageId));
             try {
-              getWindows().claimTransition(p.windowId, ['filling'], 'approved', `Card fill error; reverted to approved: ${safeMsg}`);
+              getWindows().claimTransition(p.windowId, ['filling'], 'approved', NOT_FILLED_IN);
             } catch {
               // Window was concurrently transitioned (e.g. cancelled/denied) while fillCard was in flight
             }
@@ -1424,21 +1480,19 @@ export function createPaymentsModule(
               markPartialFillFailed(p.windowId, pageKey);
             }
             // Revert window back to approved so operator/retry isn't stuck in `filling`
-            const safeReason = withoutCards(res.reason ?? 'Card fill failed; reverted to approved', p.sessionId, p.pageId);
+            getWindows().recordJournal(p.windowId, p.sessionId, 'fill:refused', withoutCards(res.reason ?? NOT_FILLED_IN, p.sessionId, p.pageId));
             try {
-              getWindows().claimTransition(p.windowId, ['filling'], 'approved', safeReason);
+              getWindows().claimTransition(p.windowId, ['filling'], 'approved', NOT_FILLED_IN);
             } catch {
               // Window was concurrently transitioned (e.g. cancelled/denied) while fillCard was in flight
             }
           } else {
             clearPartialFillLocksOnCleanFill(p.windowId, pageKey);
-            // M-5: Transition cleanly out of `'filling'` to `'filled'` so boot recovery never falsely
-            // marks completed fills `aborted_on_boot`, re-fills do not deadlock, and reservations can be cancelled.
+            getWindows().recordJournal(p.windowId, p.sessionId, 'filled', `Filled: ${res.filled.join(', ')}`);
             try {
-              getWindows().claimTransition(p.windowId, ['filling'], 'filled', `Filled: ${res.filled.join(', ')}`);
+              getWindows().claimTransition(p.windowId, ['filling'], 'filled', 'The card is filled in. The order was not sent yet.');
             } catch {
               // Window was concurrently transitioned out of filling
-              getWindows().recordJournal(p.windowId, p.sessionId, 'filled', `Filled: ${res.filled.join(', ')}`);
             }
           }
           return res;
@@ -1467,9 +1521,7 @@ export function createPaymentsModule(
         if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to submit browser checkouts.');
         const win = getWindows().getWindow(p.windowId);
         const decision = getWindows().toApprovedDecision(p.windowId);
-        if (!win || !decision || !decision.active || decision.sessionId !== p.sessionId) {
-          throw new Error(`Purchase window "${p.windowId}" is not actively approved for session "${p.sessionId}".`);
-        }
+        if (!win || !decision || !decision.active || decision.sessionId !== p.sessionId) throw notApproved(win, p);
         assertLevelStillBuys(win);
         if (!getStore().getProfile(win.profileId)) {
           const reason = `Payment profile "${win.profileId}" no longer exists.`;
@@ -1580,9 +1632,15 @@ export function createPaymentsModule(
           // The order counts from here on, whatever the shop answers and whether or not this process lives to read it.
           const sentBefore = getStore().countsWindowOrder(p.windowId);
           db.transaction(() => {
-            getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', `Submitting order via ref ${p.submitRef}`);
+            getWindows().recordJournal(p.windowId, p.sessionId, 'submit', `Submitting order via ref ${p.submitRef}`);
+            getWindows().claimTransition(p.windowId, ['approved', 'filling', 'filled'], 'submitted', ORDER_SENT);
             getStore().countWindowOrder(win, true);
           })();
+          answerPages.set(p.windowId, { page: pageKey });
+          // An answer that comes while GoodVibes ends is no answer: the page goes with it.
+          const assertNotEnding = (): void => {
+            if (options?.purchaseHost?.isEnding()) throw new Error(ORDER_CUT_OFF);
+          };
           let res;
           try {
             res = await driver.submitOrder({
@@ -1604,19 +1662,22 @@ export function createPaymentsModule(
               },
             });
           } catch (err) {
+            assertNotEnding();
             const safeErr = withoutCards(err instanceof Error ? err.message : 'Unexpected submit error', p.sessionId, p.pageId);
             getWindows().recordJournal(p.windowId, p.sessionId, 'submit:error', safeErr);
+            getWindows().noteOutcome(p.windowId, ANSWER_NOT_READ);
             return {
               status: 'unclear' as const,
               evaluatedBy: 'deterministic' as const,
-              reason: `Order submit threw an unexpected error (${safeErr}); verify merchant receipt before retrying to avoid duplicate charge. ${UNCONFIRMED_ORDER_NOTE}`,
+              reason: `${ANSWER_NOT_READ} (${safeErr}) ${openOrderSteps(win)}`,
             };
           }
           if (res.status === 'refused') {
             // This time the order was not sent. One that was sent before, up to a check by the bank, still counts.
             if (!sentBefore) getWindows().dropUnconfirmedOrder(p.windowId);
+            getWindows().recordJournal(p.windowId, p.sessionId, 'submit:refused', res.reason);
             try {
-              getWindows().claimTransition(p.windowId, ['submitted'], 'approved', `Submit refused; reverted to approved: ${res.reason}`);
+              getWindows().claimTransition(p.windowId, ['submitted'], 'approved', 'The order was not sent. The agent can try again.');
             } catch {
               // Window was concurrently transitioned out of submitted
             }
@@ -1644,13 +1705,16 @@ export function createPaymentsModule(
           } else if (res.status === 'failed') {
             // Card/CVV redaction stays armed on the still-open checkout page until browser.close(pageId) disarms it.
             db.transaction(() => {
-              getWindows().claimTransition(p.windowId, ['submitted'], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
+              getWindows().claimTransition(p.windowId, ['submitted'], 'cancelled', res.reason);
               getWindows().dropUnconfirmedOrder(p.windowId);
             })();
             clearPartialFillLocksForWindow(p.windowId);
           } else {
+            assertNotEnding();
             getWindows().recordJournal(p.windowId, p.sessionId, `submit:${res.status}`, res.reason);
-            return { ...res, reason: `${res.reason} ${UNCONFIRMED_ORDER_NOTE}` };
+            getWindows().noteOutcome(p.windowId, res.reason);
+            answerPages.set(p.windowId, { page: pageKey, url: engine.getPageUrl(p.pageId) });
+            return { ...res, reason: `${res.reason} ${openOrderSteps(win)}` };
           }
           return res;
         } finally {
@@ -1776,6 +1840,7 @@ export function createPaymentsModule(
             const receipt = extractAndVerifyCheckout(parsed);
             if (!receipt.ok || !sid) return { data: receipt };
             const merchantDomain = extractCanonicalHostname(parsed.merchantDomain) ?? parsed.merchantDomain;
+            const [open] = getWindows().openOrdersAt(merchantDomain);
 
             const cards = getStore().listProfiles();
             const profileId = parsed.profileId ?? (cards.length === 1 ? cards[0]!.id : undefined);
@@ -1791,7 +1856,9 @@ export function createPaymentsModule(
                   currency: receipt.currency,
                   ...(parsed.shippingAddressId ? { shippingAddressId: parsed.shippingAddressId } : {}),
                 },
-                next: 'Go on with payments_window_open and these values.',
+                next: open
+                  ? `${sayOpenOrder(open)} If this is another purchase, go on with payments_window_open and these values.`
+                  : 'Go on with payments_window_open and these values.',
               },
             };
           }),
@@ -1829,45 +1896,67 @@ export function createPaymentsModule(
                 ...win,
                 next: win.state === 'approved'
                   ? 'Approved. Fill the card in with payments_window_fill_card, then send the order with payments_window_submit_order. Nothing more is asked.'
-                  : 'It waits for the user\'s confirmation under Personal, Payments.',
+                  : 'It waits for the user\'s confirmation, in the web app under Personal, Payments or in the terminal app under Purchases in the menu.',
               },
             };
           }),
       });
 
-      /** After the bank's check: whether the shop's page shows by now that the order went through. */
-      const readSentOrder = async (win: PurchaseWindowRecord, pageId: string): Promise<void> => {
+      const isOpenOrder = (windowId: string): boolean => !inFlightSubmitWindows.has(windowId) && getStore().isUnconfirmedOrder(windowId);
+
+      /** What a page of the shop shows about an order that was sent. Gives the reason when it leaves that open. */
+      const readSentOrder = async (win: PurchaseWindowRecord, sessionId: string, pageId: string): Promise<string | undefined> => {
+        const { engine, driver } = shopReader();
+        const answered = answerPages.get(win.id);
+        // An answer without a clear outcome stands at its address. After the bank's check the shop goes on to another one.
+        const isAnswer = answered?.page === checkoutPageKey(sessionId, pageId)
+          && (win.state === 'awaiting_security_code' || (answered.url !== undefined && answered.url === engine.getPageUrl(pageId)));
+        const res = await driver.readOrderPage(pageId, sessionId, win, isAnswer);
+        if (!isOpenOrder(win.id)) return undefined;
+        if (res.status !== 'confirmed' && res.status !== 'failed') {
+          getWindows().recordJournal(win.id, win.sessionId, 'order:read', res.reason);
+          return res.reason;
+        }
+        settleOrder(win.id, res.status === 'confirmed' ? 'confirmed' : 'cancelled', res.reason);
+        redactor.clearFilledCardBinding(sessionId, pageId);
+        return undefined;
+      };
+
+      /** The agent has looked in the shop whether it has an order that was sent. Gives how the agent goes on. */
+      const settleByAgent = async (win: PurchaseWindowRecord, sessionId: string, isPlaced: boolean, pageId: string | undefined): Promise<string> => {
+        if (!isOpenOrder(win.id)) throw new Error('This order is settled already, or it is being sent right now.');
+        if (isPlaced) {
+          settleOrder(win.id, 'confirmed', 'The agent found the order in the shop.');
+          return 'It is recorded as bought. Don\'t order it again.';
+        }
+        if (!pageId) throw new Error('Give the pageId of the shop\'s list of orders as well. The list is read before the order stops counting.');
+        const list = await shopReader().driver.readOrderList(pageId, sessionId, win);
+        if (!isOpenOrder(win.id)) throw new Error('This order was settled in the meantime.');
+        if (!list.isMissing) {
+          getWindows().recordJournal(win.id, win.sessionId, 'order:list', list.reason);
+          return `The order still counts. ${list.reason} ${openOrderSteps(win)}`;
+        }
+        const isStillApproved = win.sessionId === sessionId && win.expiresAt > Date.now();
+        settleOrder(win.id, isStillApproved ? 'approved' : 'cancelled', 'The shop did not have the order, so it was not placed.');
+        return isStillApproved
+          ? 'The shop does not have the order, so it no longer counts. The purchase is still approved: open the shop\'s checkout again, fill in the card with payments_window_fill_card and send the order with payments_window_submit_order, both with this windowId.'
+          : 'The shop does not have the order, so it no longer counts. If it is still to be bought, open the purchase again with payments_window_open.';
+      };
+
+      const shopReader = (): { readonly engine: CheckoutBrowserEngine; readonly driver: BrowserCheckoutDriver } => {
         const engine = options?.browserEngine?.();
         if (!engine) throw new Error('Browser module is not enabled; enable mod-browser to read the shop\'s page.');
-        const driver = new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort);
-        const res = await driver.readOrderPage(pageId, { sessionId: win.sessionId, merchantDomain: win.merchantDomain });
-        const state = getWindows().getWindow(win.id)?.state;
-        if (state !== 'awaiting_security_code' && state !== 'submitted') return;
-        if (res.status === 'confirmed') {
-          db.transaction(() => {
-            getWindows().claimTransition(win.id, [state], 'confirmed', res.reason);
-            getStore().countWindowOrder(win, false);
-          })();
-        } else if (res.status === 'failed') {
-          db.transaction(() => {
-            getWindows().claimTransition(win.id, [state], 'cancelled', `Merchant reported payment failure: ${res.reason}`);
-            getWindows().dropUnconfirmedOrder(win.id);
-          })();
-        } else {
-          getWindows().recordJournal(win.id, win.sessionId, 'order:read', res.reason);
-          return;
-        }
-        clearPartialFillLocksForWindow(win.id);
-        redactor.clearFilledCardBinding(win.sessionId, pageId);
+        return { engine, driver: new BrowserCheckoutDriver(engine, redactor, cardStore, options?.judgmentPort) };
       };
 
       const toolWindowStatusSchema = z.object({
         windowId: z.string().trim().min(1).optional(),
         pageId: z.string().trim().min(1).optional(),
+        orderPlaced: z.boolean().optional(),
       });
       ctx.registerTool?.({
         name: 'payments_window_status',
-        description: 'See where a purchase stands, by its windowId, or list the recent purchases of this session. When an order was sent and its outcome is still open, for example after the user confirmed the payment with their bank, give the pageId of the shop\'s page as well: the page is read, and the purchase is recorded if the order went through.',
+        description: 'See where a purchase stands, by its windowId, or list the recent purchases of this session. When an order was sent and its outcome is still open, for example after the user confirmed the payment with their bank, give the pageId of the shop\'s page as well: the page is read, and the purchase is recorded if the order went through. When you have looked in the shop whether it has the order, say so with orderPlaced: true records it as bought, and false needs the pageId of the shop\'s list of orders.',
         riskClass: 'read',
         inputSchema: toolWindowStatusSchema,
         activityLabel: (input) => {
@@ -1881,13 +1970,16 @@ export function createPaymentsModule(
             const parsed = toolWindowStatusSchema.parse(input ?? {});
             if (parsed.windowId) {
               const win = getWindows().getWindow(parsed.windowId);
-              if (!win || (sid && win.sessionId !== sid)) {
+              // Any session can look for an open order, since none buys the same again before it is settled.
+              if (!win || (sid && win.sessionId !== sid && !isOpenOrder(win.id))) {
                 throw new Error(`Purchase window "${parsed.windowId}" not found for this session.`);
               }
-              if (sid && parsed.pageId && !inFlightSubmitWindows.has(win.id) && getStore().countsWindowOrder(win.id)) {
-                await readSentOrder(win, parsed.pageId);
-              }
-              return { data: { window: asShown(getWindows().getWindow(win.id) ?? win), journal: getWindows().listJournal(win.id) } };
+              let next: string | undefined;
+              if (sid && parsed.orderPlaced !== undefined) next = await settleByAgent(win, sid, parsed.orderPlaced, parsed.pageId);
+              else if (sid && parsed.pageId && isOpenOrder(win.id)) next = await readSentOrder(win, sid, parsed.pageId);
+              return {
+                data: { window: asShown(getWindows().getWindow(win.id) ?? win), ...(next ? { next } : {}), journal: getWindows().listJournal(win.id) },
+              };
             }
             return { data: { windows: getWindows().listWindows(sid).map(asShown) } };
           }),
@@ -1939,6 +2031,7 @@ export function createPaymentsModule(
       partialFillFailedWindows.clear();
       partialFillFailedPages.clear();
       partialFillPagesByWindow.clear();
+      answerPages.clear();
       waits?.dispose();
       waits = null;
       unregisterStoredSecrets?.();

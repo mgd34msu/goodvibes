@@ -16,6 +16,7 @@ import type { StoredConversations } from './stored-conversations.ts';
 export { ProgramChecks, programIdentity, versionIn, type ProgramCheck } from './program-check.ts';
 export {
   ProgramSetups,
+  SERVICE_ENDS,
   type FetchOptions,
   type FoundProgram,
   type ProgramInstaller,

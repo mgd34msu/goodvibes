@@ -4,10 +4,11 @@ import type { AgentDriver } from './index.ts';
 import { programIdentity } from './program-check.ts';
 import { runCommand, type CommandRunner } from './run-command.ts';
 
-const INSTALL_LIMIT_MS = 15 * 60_000;
 /** How long the newest version and the way to it hold, and a question that got no answer. */
 const KNOWN_FOR_MS = 60 * 60_000;
 const UNKNOWN_FOR_MS = 60_000;
+/** Who reads what is installed gets the rest after so long, and asks again for the newest version. */
+const LOOK_AGAIN_MS = 1_000;
 /** How long the end of an installation or update stays on the settings page. */
 const RESULT_SHOWN_MS = 5 * 60_000;
 const MAX_LINE_CHARS = 200;
@@ -30,8 +31,12 @@ export interface UpdateWay {
   readonly runsHere: boolean;
   /** Who runs it. Two updates by one of them would get in each other's way. */
   readonly updater: string;
+  /** Fails with a sentence for the user. */
   newest?(): Promise<string | undefined>;
 }
+
+/** Why a job is stopped that nobody stopped: what it has fetched so far is there for the next one. */
+export const SERVICE_ENDS = new Error('GoodVibes ends.');
 
 export interface FetchOptions {
   readonly signal: AbortSignal;
@@ -81,7 +86,8 @@ interface Job {
 }
 
 interface Kept<T> {
-  readonly until: number;
+  /** Missing while the answer is still awaited. */
+  readonly until?: number | undefined;
   readonly value: Promise<T>;
 }
 
@@ -122,36 +128,39 @@ export class ProgramSetups {
     if (job?.state.status === 'running' && job.before) return { ...job.before, job: job.state };
     const found = await installer.find();
     const works = found !== undefined && found.problem === undefined;
-    const way = found && !found.isOwnCopy ? await this.wayOf(installer, found) : undefined;
-    const newest = found && this.host.mayLookForUpdates() ? await this.newestOf(installer, found, way) : undefined;
+    const way = found && !found.isOwnCopy ? await soon(this.wayOf(installer, found)) : undefined;
+    const newest = found && way !== LATER && this.host.mayLookForUpdates()
+      ? await soon(this.newestOf(installer, found, way))
+      : undefined;
     return {
       driverId,
       name: installer.name,
       installed: found !== undefined,
       ...(found?.version ? { version: found.version } : {}),
-      ...(newest ? { newestVersion: newest } : {}),
+      ...(newest === LATER || way === LATER ? { isLooking: true } : {}),
+      ...(typeof newest === 'string' ? { newestVersion: newest } : {}),
       ...(found?.problem ? { problem: found.problem } : {}),
-      isBehind: isBehind(found, newest),
+      isBehind: typeof newest === 'string' && isBehind(found, newest),
       isOwnCopy: found?.isOwnCopy === true,
       ...(works ? {} : { installCommand: installer.command }),
-      ...(way ? { update: { command: way.argv.join(' '), runsHere: way.runsHere } } : {}),
+      ...(way && way !== LATER ? { update: { command: way.argv.join(' '), runsHere: way.runsHere } } : {}),
       ...(job ? { job: job.state } : {}),
     };
   }
 
   install(driverId: DriverId): Promise<ProgramSetup> {
-    return this.begin(driverId, 'install', true, (installer, job) => this.runInstall(installer, job));
+    return this.begin(driverId, 'install', (installer, job) => this.runInstall(installer, job));
   }
 
   update(driverId: DriverId): Promise<ProgramSetup> {
-    return this.begin(driverId, 'update', false, (installer, job) => this.runUpdate(driverId, installer, job));
+    return this.begin(driverId, 'update', (installer, job) => this.runUpdate(driverId, installer, job));
   }
 
-  /** Stops what can be stopped. An update of an installed program goes on to its end. */
-  cancel(driverId: DriverId): boolean {
+  /** Stops what can be stopped. An updater that runs goes on to its end. */
+  cancel(driverId: DriverId, reason?: Error): boolean {
     const job = this.jobs.get(driverId);
     if (job?.state.status !== 'running' || !job.state.canCancel) return false;
-    job.abort.abort();
+    job.abort.abort(reason);
     return true;
   }
 
@@ -165,13 +174,12 @@ export class ProgramSetups {
   }
 
   dispose(): void {
-    for (const driverId of this.jobs.keys()) this.cancel(driverId);
+    for (const driverId of this.jobs.keys()) this.cancel(driverId, SERVICE_ENDS);
   }
 
   private async begin(
     driverId: DriverId,
     kind: ProgramSetupJob['kind'],
-    canCancel: boolean,
     work: (installer: ProgramInstaller, job: Job) => Promise<string>,
   ): Promise<ProgramSetup> {
     const installer = this.getDriver(driverId)?.installer;
@@ -183,9 +191,9 @@ export class ProgramSetups {
       // Another client can have begun the same meanwhile.
       if (this.jobs.get(driverId)?.state.status !== 'running') {
         const job: Job = {
-          state: { kind, status: 'running', message: 'Looking at what is installed.', canCancel },
+          state: { kind, status: 'running', message: 'Looking at what is installed.', canCancel: true },
           abort: new AbortController(),
-          before: before ? { ...before, job: undefined } : undefined,
+          before: before ? { ...before, job: undefined, isLooking: undefined } : undefined,
           hasRun: false,
         };
         this.jobs.set(driverId, job);
@@ -261,11 +269,12 @@ export class ProgramSetups {
     try {
       const result = await (this.host.run ?? runCommand)(argv, {
         env: installer.env(),
-        timeoutMs: INSTALL_LIMIT_MS,
         signal: job.abort.signal,
+        onLine: this.linesOf(job),
       });
-      if (result.stopped === 'timeout') return `The installer was not done after ${INSTALL_LIMIT_MS / 60_000} minutes.`;
-      return result.exitCode === 0 ? undefined : `The installer ended with exit code ${result.exitCode}.`;
+      if (result.exitCode === 0) return undefined;
+      const reason = reasonIn(result.stderr) ?? reasonIn(result.stdout);
+      return `The installer ended with exit code ${result.exitCode}${reason ? `: ${reason.replace(/\.$/, '')}` : ''}.`;
     } catch (err) {
       return `The installer could not be started: ${err instanceof Error ? err.message : String(err)}.`;
     }
@@ -273,22 +282,22 @@ export class ProgramSetups {
 
   private async runUpdate(driverId: DriverId, installer: ProgramInstaller, job: Job): Promise<string> {
     const { name } = installer;
+    const { signal } = job.abort;
     const found = await installer.find();
     if (!found) throw new SetupError(`${name} is not installed.`);
-    const way = found.isOwnCopy ? undefined : await this.wayOf(installer, found);
+    const way = found.isOwnCopy ? undefined : await unlessStopped(this.wayOf(installer, found), signal);
     if (!found.isOwnCopy && !way?.runsHere) {
       throw new SetupError(way
         ? `Update ${name} in a terminal: ${way.argv.join(' ')}`
         : `GoodVibes cannot tell how ${name} was installed. Update it the way you installed it.`);
     }
     this.say(job, 'Looking for the newest version.');
-    const newest = await this.newestOf(installer, found, way, true);
+    const newest = await unlessStopped(this.newestOf(installer, found, way, true), signal);
     if (!newest) throw new SetupError(`The newest version of ${name} could not be found out. Try again later.`);
     if (!isBehind(found, newest)) return `${name} ${found.version ?? newest} is the newest version.`;
     if (!way) {
-      job.state = { ...job.state, canCancel: true };
       job.hasRun = true;
-      await installer.ownCopy?.fetch({ signal: job.abort.signal, onProgress: (message) => this.say(job, message) });
+      await installer.ownCopy?.fetch({ signal, onProgress: (message) => this.say(job, message) });
     } else {
       await this.oneAtATime(way.updater, job, () => this.runUpdater(driverId, installer, way, job));
     }
@@ -301,8 +310,20 @@ export class ProgramSetups {
     return `${name} is version ${now.version ?? newest} now.`;
   }
 
+  /** Shows what a command writes, one line a second at most. */
+  private linesOf(job: Job): (line: string) => void {
+    let saidAt = 0;
+    return (line) => {
+      if (Date.now() - saidAt < 1_000 || !plainLine(line)) return;
+      saidAt = Date.now();
+      this.say(job, plainLine(line));
+    };
+  }
+
   /** The updater is never ended from here, however long it takes: that can leave half a program. */
   private async runUpdater(driverId: DriverId, installer: ProgramInstaller, way: UpdateWay, job: Job): Promise<void> {
+    job.abort.signal.throwIfAborted();
+    job.state = { ...job.state, canCancel: false };
     let isDone = (): void => {};
     this.updating.set(driverId, new Promise((resolve) => { isDone = resolve; }));
     try {
@@ -310,14 +331,9 @@ export class ProgramSetups {
       await this.closeConversations(driverId, installer);
       this.say(job, `Running ${way.argv.join(' ')}`);
       job.hasRun = true;
-      let saidAt = 0;
       const result = await (this.host.run ?? runCommand)(way.argv, {
         env: { ...installer.env(), ...way.env },
-        onLine: (line) => {
-          if (Date.now() - saidAt < 1_000 || !plainLine(line)) return;
-          saidAt = Date.now();
-          this.say(job, plainLine(line));
-        },
+        onLine: this.linesOf(job),
       });
       if (result.exitCode !== 0) {
         const reason = reasonIn(result.stderr) ?? reasonIn(result.stdout);
@@ -338,14 +354,13 @@ export class ProgramSetups {
   private async oneAtATime(updater: string, job: Job, work: () => Promise<void>): Promise<void> {
     const earlier = this.updaters.get(updater);
     if (earlier) this.say(job, 'Waiting for another update to finish.');
-    const mine = (earlier ?? Promise.resolve()).then(work);
-    const settled = mine.catch(() => {});
-    this.updaters.set(updater, settled);
-    try {
-      await mine;
-    } finally {
+    const mine = unlessStopped(earlier ?? Promise.resolve(), job.abort.signal).then(work);
+    // One that is stopped while it waits must not let the next one in beside the earlier
+    const settled = Promise.allSettled([earlier, mine]).then(() => {
       if (this.updaters.get(updater) === settled) this.updaters.delete(updater);
-    }
+    });
+    this.updaters.set(updater, settled);
+    await mine;
   }
 
   private async wayOf(installer: ProgramInstaller, found: FoundProgram): Promise<UpdateWay | undefined> {
@@ -361,8 +376,31 @@ export class ProgramSetups {
   ): Promise<string | undefined> {
     const ask = found.isOwnCopy ? installer.ownCopy?.newest.bind(installer.ownCopy) : way?.newest?.bind(way);
     if (!ask) return undefined;
-    return kept(this.newest, `${installer.name}\0${way?.argv.join(' ') ?? ''}`, isFresh, ask);
+    return kept(this.newest, `${installer.name}\0${way?.updater ?? ''}`, isFresh, ask);
   }
+}
+
+const LATER = Symbol('later');
+
+/** The answer when it comes soon. Otherwise the question goes on, and its answer is there for whoever asks next. */
+async function soon<T>(answer: Promise<T>): Promise<T | undefined | typeof LATER> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const later = new Promise<typeof LATER>((resolve) => { timer = setTimeout(() => resolve(LATER), LOOK_AGAIN_MS); });
+  try {
+    return await Promise.race([answer.catch(() => undefined), later]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Ends the waiting for `work` when `signal` says stop, not the work itself. */
+function unlessStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const stop = (): void => reject(signal.reason);
+    if (signal.aborted) stop();
+    else signal.addEventListener('abort', stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
 }
 
 function isBehind(found: FoundProgram | undefined, newest: string | undefined): boolean {
@@ -376,7 +414,7 @@ function isBehind(found: FoundProgram | undefined, newest: string | undefined): 
   }
 }
 
-/** The answer of the last hour, or a new one. No answer holds for a minute. */
+/** The answer of the last hour, the one that is awaited already, or a new one. No answer holds for a minute. */
 async function kept<T>(
   answers: Map<string, Kept<T | undefined>>,
   key: string,
@@ -384,9 +422,12 @@ async function kept<T>(
   ask: () => Promise<T | undefined>,
 ): Promise<T | undefined> {
   const known = answers.get(key);
-  if (!isFresh && known && Date.now() < known.until) return known.value;
-  const value = ask().catch(() => undefined);
-  answers.set(key, { until: Date.now() + UNKNOWN_FOR_MS, value });
-  if ((await value) !== undefined && answers.get(key)?.value === value) answers.set(key, { until: Date.now() + KNOWN_FOR_MS, value });
+  if (known && (known.until === undefined || (!isFresh && Date.now() < known.until))) return known.value;
+  const value = ask();
+  answers.set(key, { value });
+  const answer = await value.catch(() => undefined);
+  if (answers.get(key)?.value === value) {
+    answers.set(key, { until: Date.now() + (answer === undefined ? UNKNOWN_FOR_MS : KNOWN_FOR_MS), value });
+  }
   return value;
 }

@@ -1672,6 +1672,7 @@ export class SessionEngine {
     readonly command?: string | undefined;
     readonly targetPaths?: readonly string[] | undefined;
     readonly placesThere?: ReadonlyMap<string, string> | undefined;
+    readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
     readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
     readonly rawCommandUnverifiable?: string | undefined;
     readonly turnInputParty?: TurnInputParty | undefined;
@@ -1846,6 +1847,7 @@ export class SessionEngine {
       command: effectiveCommand,
       targetPaths: effectiveTargetPaths,
       placesThere: input.placesThere,
+      temporaryFolders: input.temporaryFolders,
       rawInput: effectiveRawInput,
       rawCommandUnverifiable: input.rawCommandUnverifiable,
       turnInputParty: effectiveParty,

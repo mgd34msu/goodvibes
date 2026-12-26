@@ -47,6 +47,8 @@ export interface McpServerPolicyCheck {
     readonly additionalWorkspaceRoots?: readonly string[] | undefined;
     readonly readOnlyWorkspaceRoots?: readonly string[] | undefined;
     readonly projectId?: string | undefined;
+    /** As in `describeActivity` of the tool. */
+    readonly temporaryFolders?: ((isSandboxed: boolean) => Readonly<Record<string, string>> | undefined) | undefined;
   }): Promise<McpServerPolicyDecision> | McpServerPolicyDecision;
 }
 

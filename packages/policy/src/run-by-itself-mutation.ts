@@ -31,6 +31,7 @@ import {
   walkShellCommand,
   type ShellWord,
 } from './shell-ast/index.ts';
+import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import type { PolicyRequest } from './policy-types.ts';
 import { collectCombinedShellAssignments } from './destructive-ops.ts';
 import { readTextFileBounded } from './command-expansion.ts';
@@ -142,6 +143,7 @@ export function detectRunByItselfMutation(
   allRawCommands: readonly string[],
   candidateCwds: readonly string[],
   allCommandsReadOnly: boolean,
+  knownFolders?: KnownFolders,
 ): string | undefined {
   const homeDir = process.env['HOME']?.trim() || homedir();
   const searchPath = parseSearchPath(process.env['PATH']);
@@ -166,7 +168,7 @@ export function detectRunByItselfMutation(
   if (cmdsToInspect.length > 0) {
     for (const rawCmd of cmdsToInspect) {
       for (const startCwd of candidateCwds) {
-        const walked = walkShellCommand(rawCmd, { cwd: startCwd, readScripts: true });
+        const walked = walkShellCommand(rawCmd, { cwd: startCwd, readScripts: true, knownFolders });
         const assignedMap = buildShellAssignedVarMap(
           collectCombinedShellAssignments(walked.assignments, walked.programs),
           process.env,

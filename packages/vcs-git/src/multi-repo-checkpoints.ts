@@ -30,6 +30,8 @@ export interface CreateMultiRepoCheckpointGroupInput extends VcsContainmentOptio
   readonly label?: string | undefined;
   readonly groupId?: string | undefined;
   readonly repos: readonly MultiRepoCheckpointTarget[];
+  /** Hears of a folder that no checkpoint can be made of. The others get theirs. Without it, that is an error. */
+  readonly onFailed?: ((cwd: string, error: unknown) => void) | undefined;
 }
 
 export interface MultiRepoCheckpointGroupResult {
@@ -170,20 +172,25 @@ export async function createMultiRepoCheckpointGroup(
 
   const checkpoints: CheckpointRecord[] = [];
   for (const repo of uniqueRepos) {
-    const base = await createHiddenCheckpoint({
-      cwd: repo.cwd,
-      sessionId: input.sessionId,
-      turnNumber: input.turnNumber,
-      ...(input.turnId ? { turnId: input.turnId } : {}),
-      ...(input.label ? { label: input.label } : {}),
-      ...containment,
-    });
-    checkpoints.push({
-      ...base,
-      groupId,
-      repoPath: repo.cwd,
-      ...(repo.projectId ? { projectId: repo.projectId } : {}),
-    });
+    try {
+      const base = await createHiddenCheckpoint({
+        cwd: repo.cwd,
+        sessionId: input.sessionId,
+        turnNumber: input.turnNumber,
+        ...(input.turnId ? { turnId: input.turnId } : {}),
+        ...(input.label ? { label: input.label } : {}),
+        ...containment,
+      });
+      checkpoints.push({
+        ...base,
+        groupId,
+        repoPath: repo.cwd,
+        ...(repo.projectId ? { projectId: repo.projectId } : {}),
+      });
+    } catch (err) {
+      if (!input.onFailed || input.signal?.aborted) throw err;
+      input.onFailed(repo.cwd, err);
+    }
   }
 
   return { groupId, checkpoints };

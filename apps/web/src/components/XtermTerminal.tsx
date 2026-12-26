@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { fenced } from '../lib/fenced.ts';
 import { PtyStreamWriter, type PendingPtyChunk } from '../lib/pty-hydration.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
@@ -15,10 +16,14 @@ import {
 import { TerminalInput } from '../lib/terminal-input.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 
+const LINES_TO_SEND = 120;
+
 export function XtermTerminal(props: {
   readonly client: GoodVibesClient;
   readonly ptyId: string;
   readonly isNativePty?: boolean | undefined;
+  /** It had ended before it was opened here. */
+  readonly exitCode?: number | undefined;
   readonly preferredBackend?: TerminalBackendPreference | undefined;
   readonly createBackend?: typeof createTerminalBackend | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
@@ -39,6 +44,7 @@ export function XtermTerminal(props: {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const backendRef = useRef<TerminalBackend | null>(null);
   const inputRef = useRef<TerminalInput | null>(null);
+  const exitCodeRef = useRef(props.exitCode ?? null);
   const exitedRef = useRef(false);
   const [dims, setDims] = useState<{ cols: number; rows: number }>({ cols: 80, rows: 24 });
   const [exitedCode, setExitedCode] = useState<number | null>(null);
@@ -48,8 +54,9 @@ export function XtermTerminal(props: {
     const host = hostRef.current;
     if (!host) return undefined;
 
-    exitedRef.current = false;
-    setExitedCode(null);
+    let exitCode = exitCodeRef.current;
+    exitedRef.current = exitCode !== null;
+    setExitedCode(exitCode);
     let disposed = false;
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     let ro: ResizeObserver | null = null;
@@ -85,7 +92,8 @@ export function XtermTerminal(props: {
       let hydrating = true;
       let suppressingReplayOnData = false;
       const pendingChunks: PendingPtyChunk[] = [];
-      let pendingExitCode: number | null = null;
+      const say = (line: string): void => backend.write(`\r\n\x1b[90m${line}\x1b[0m\r\n`);
+      const sayItEnded = (): void => { if (exitCode !== null) say(exitCode === 0 ? 'The terminal has ended.' : `The terminal has ended with code ${exitCode}.`); };
       let prevConn = client.getState().connection;
 
       const pushResize = (): void => {
@@ -122,24 +130,19 @@ export function XtermTerminal(props: {
               }
             });
             pendingChunks.length = 0;
-            if (pendingExitCode !== null) {
-              backend.write(`\r\n\x1b[90m[process exited with code ${pendingExitCode}]\x1b[0m\r\n`);
-              pendingExitCode = null;
-            }
+            sayItEnded();
             hydrating = false;
             pushResize();
             if (focusAfter) backend.focus();
           })
-          .catch(() => {
+          .catch((err: unknown) => {
             if (disposed || hydrateGen !== gen) return;
             hydrating = false;
             suppressingReplayOnData = false;
+            say(`What this terminal has shown so far could not be loaded: ${errMsg(err)}`);
             for (const item of pendingChunks) writer.writeChunk(item);
             pendingChunks.length = 0;
-            if (pendingExitCode !== null) {
-              backend.write(`\r\n\x1b[90m[process exited with code ${pendingExitCode}]\x1b[0m\r\n`);
-              pendingExitCode = null;
-            }
+            sayItEnded();
             pushResize();
           });
       };
@@ -156,12 +159,10 @@ export function XtermTerminal(props: {
           }
         } else if (ev.type === 'pty.exited' && ev.ptyId === ptyId) {
           exitedRef.current = true;
+          exitCode = ev.exitCode;
+          exitCodeRef.current = exitCode;
           setExitedCode(ev.exitCode);
-          if (hydrating) {
-            pendingExitCode = ev.exitCode;
-          } else {
-            backend.write(`\r\n\x1b[90m[process exited with code ${ev.exitCode}]\x1b[0m\r\n`);
-          }
+          if (!hydrating) sayItEnded();
         }
       });
 
@@ -225,7 +226,13 @@ export function XtermTerminal(props: {
     backendRef.current?.focus();
   };
 
-  const extractRecentText = (): string => backendRef.current?.extractRecentText(120, 2400) ?? '';
+  const sendToChat = (): void => {
+    const { text = '', linesBefore = 0 } = backendRef.current?.extractRecentText(LINES_TO_SEND) ?? {};
+    if (!text) return onNotify('The terminal has shown nothing yet.', 'info');
+    const left = linesBefore > 0 ? `, the last ${LINES_TO_SEND} lines of it. ${linesBefore.toLocaleString('en-US')} more come before them` : '';
+    onSendToChat?.(`Terminal output${left}:\n${fenced(text)}`);
+    if (left) onNotify(`The last ${LINES_TO_SEND} lines are sent. To send others, mark them first.`, 'info');
+  };
 
   return (
     <div className="gv-xterm-shell">
@@ -249,17 +256,10 @@ export function XtermTerminal(props: {
           </button>
         ))}
         <span className="gv-pill gv-mono">
-          {dims.cols}×{dims.rows}{exitedCode !== null ? ` · ended with code ${exitedCode}` : ''}
+          {dims.cols}×{dims.rows}{exitedCode === null ? '' : exitedCode === 0 ? ' · ended' : ` · ended with code ${exitedCode}`}
         </span>
         {onSendToChat && (
-          <button
-            type="button"
-            className="gv-btn"
-            onClick={() => {
-              const out = extractRecentText();
-              if (out) onSendToChat(`Terminal output:\n\`\`\`\n${out}\n\`\`\``);
-            }}
-          >
+          <button type="button" className="gv-btn" title={`Sends what is marked, otherwise the last ${LINES_TO_SEND} lines`} onClick={sendToChat}>
             Send to Chat
           </button>
         )}

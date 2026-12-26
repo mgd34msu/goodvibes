@@ -242,7 +242,7 @@ describe('TerminalBackend (libghostty WASM + xterm fallback) & Tauri CSP', () =>
       expect(selected.fallbackReason).toBeUndefined();
       selected.backend.write('hello ghostty');
       expect(fedChunks).toEqual(['hello ghostty']);
-      expect(selected.backend.extractRecentText()).toContain('ghostty$ echo ok');
+      expect(selected.backend.extractRecentText(120).text).toContain('ghostty$ echo ok');
       selected.backend.dispose();
 
       // Automatic fallback when libghostty WASM is not provisioned

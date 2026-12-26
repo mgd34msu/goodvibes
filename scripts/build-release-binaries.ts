@@ -25,6 +25,7 @@ import { join, resolve } from 'node:path';
 export const COMPILED_WORKER_ENTRYPOINTS = [
   'packages/tools-core/src/plugins/plugin-worker-entry.ts',
   'packages/tools-core/src/codemode/sandbox-worker.ts',
+  'packages/tools-core/src/change-worker-entry.ts',
   'packages/kernel/src/sqlite-read-worker-entry.ts',
   'packages/driver-claude-code/src/history-worker-entry.ts',
   'packages/documents/src/office-text-worker-entry.ts',
@@ -39,6 +40,7 @@ export const COMPILED_WORKER_ENTRYPOINTS = [
 export const EXPECTED_BUNDLED_WORKER_PATHS = [
   'packages/tools-core/src/plugins/plugin-worker-entry.js',
   'packages/tools-core/src/codemode/sandbox-worker.js',
+  'packages/tools-core/src/change-worker-entry.js',
   'packages/kernel/src/sqlite-read-worker-entry.js',
   'packages/driver-claude-code/src/history-worker-entry.js',
   'packages/documents/src/office-text-worker-entry.js',

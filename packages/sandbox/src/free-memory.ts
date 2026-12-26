@@ -1,7 +1,7 @@
 import { freemem, totalmem } from 'node:os';
 
 /** JavaScript has no texts of more than four times this length, and needs twice the length to put one together. */
-const LONGEST_TEXT = 2 ** 29;
+export const LONGEST_TEXT = 2 ** 29;
 /** The pieces, the whole text, what is read out of it, and what is made of that for the chat. */
 const COPIES = 6;
 /** What always has room, and how much more there is before the memory is looked at again. */

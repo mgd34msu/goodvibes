@@ -744,7 +744,8 @@ export function populateOptInCatalog(deps: {
     },
     onHookRun: daemonCtx.runningHooks.watch,
     onRecordings: (recordings) => {
-      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings }, { adminOnly: true });
+      // Also for a device that may only chat: it dictates, and reads this list
+      if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings });
     },
     onRecordingsReady: (recordings) => { live.recordings = recordings; },
     onMemoryReady: (h) => {

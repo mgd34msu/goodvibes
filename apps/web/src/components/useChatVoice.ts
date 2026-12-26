@@ -79,7 +79,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   /** Ends what is being recorded. What was said still gets into the box it was meant for. */
   const recordingRef = useRef<AbortController | null>(null);
   /** The recordings this page looks after itself. */
-  const ownRecordingsRef = useRef(new Set<string>());
+  const [ownRecordings, setOwnRecordings] = useState<readonly string[]>([]);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   /** Chrome forgets a text nothing refers to before it is spoken. */
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
@@ -122,9 +122,10 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
       onText: (text) => setText((before) => withSpoken(before, text)),
       onNotice: (notice, tone) => onNotifyRef.current(notice, tone),
       onKept: (id) => {
-        ownRecordingsRef.current.add(id);
+        setOwnRecordings((before) => [...before, id]);
         holdRecording(id, untilItEnds);
       },
+      onLeft: (id) => setOwnRecordings((before) => before.filter((own) => own !== id)),
     };
   };
 
@@ -428,7 +429,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
   };
 
   const keptDictations = [...recordings, ...desktopRecordings.map((one) => ({ ...one, isInDesktop: true }))].filter(
-    ({ id, state, problem }) => state === 'writing' || (state === 'kept' && (problem !== undefined || !ownRecordingsRef.current.has(id))),
+    ({ id, state, problem }) => state === 'writing' || (state === 'kept' && (problem !== undefined || !ownRecordings.includes(id))),
   );
 
   return {

@@ -26,6 +26,8 @@ export interface DictationTask {
   readonly onNotice: (notice: string, tone: 'info' | 'success' | 'error') => void;
   /** The service keeps a recording of this name, and this page looks after it. */
   readonly onKept: (recordingId: string) => void;
+  /** Its text did not get here. From now on the recording is one of those that wait for somebody. */
+  readonly onLeft: (recordingId: string) => void;
 }
 
 /** False when nothing could be recorded this way, so that the next one takes over. */
@@ -34,7 +36,7 @@ type Way = (task: DictationTask) => Promise<boolean>;
 const isStopped = ({ stop }: DictationTask): boolean => stop.aborted;
 
 function sayWhy({ onNotice }: DictationTask, why: string | undefined): void {
-  if (why !== undefined) onNotice(`The dictation has ended: ${why.replace(/\.$/, '')}. What was said until then is used.`, 'error');
+  if (why !== undefined) onNotice(`The dictation has ended: ${why.replace(/\.$/, '')}. What was said until then is not lost.`, 'error');
 }
 
 function sayError({ onNotice }: DictationTask, err: unknown): void {
@@ -130,6 +132,7 @@ const withService: Way = async (task) => {
     }
     if (capture?.recordingId) void callUntilAnswered(client, 'voice.recordings.discard', { recordingId: capture.recordingId }).catch(() => {});
   } catch (err) {
+    task.onLeft(started.captureId);
     sayError(task, err);
   }
   return true;
@@ -276,7 +279,7 @@ export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, 
     task.onEnd();
     const reason = problem ?? why;
     if (!isStopped(task)) sayWhy(task, reason);
-    const text = await sent.text();
+    const text = await sent.text(isStopped(task) || (untilQuiet && reason === undefined));
     if (text) {
       task.onText(text);
       task.onNotice('Transcribed microphone audio via mod-voice', 'success');
@@ -286,6 +289,7 @@ export async function dictateFrom(stream: MediaStream, client: GoodVibesClient, 
     sent.drop();
   } catch (err) {
     task.onEnd();
+    task.onLeft(sent.id);
     sayError(task, err);
   }
 }

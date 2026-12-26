@@ -26,7 +26,7 @@ A proxy (LiteLLM and others) or a model server of your own is a connection. In t
 - When you save, GoodVibes reads the list of models of the address and says how many there are, or why it could not read them. Type in the names of the models if there is no list. A connection is also saved when its server does not answer.
 - Its models are in the model picker at once, as `<id>/<model>`. The id is made from the name when you add the connection and stays when you change the name.
 - **Test** asks the server whether it answers and takes the key. **Edit** and **Remove** are beside it. Removing one deletes its key. Conversations with its models stay.
-- The key is stored encrypted, not in the file.
+- The key is stored encrypted, not in the file, and belongs to the server it was given for. When you change the address to another server, the key is not sent there, and the form says so. Change it back, and the key is used again.
 
 The agent lists connections with `connections_list`, and adds, changes and removes them with `connections_change`. The second one counts as a network action at your autonomy level.
 

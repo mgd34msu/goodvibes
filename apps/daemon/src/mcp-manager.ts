@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
-import { unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
+import { isAtServerOf, unrefTimer, type DriverId, type PermissionMode } from '@goodvibes/contracts';
 import {
   canShowMcpPrompt,
   mcpPromptAnswer,
@@ -222,18 +222,10 @@ export function normalizeMcpUrlForComparison(rawUrl: string | undefined): string
   }
 }
 
-function isSameMcpHost(a: string | undefined, b: string | undefined): boolean {
-  try {
-    return new URL(a ?? '').origin === new URL(b ?? '').origin;
-  } catch {
-    return false;
-  }
-}
-
 /** Another query is still the same server. */
 function isSameMcpResource(a: string | undefined, b: string | undefined): boolean {
   const withoutQuery = (url: string | undefined): string => normalizeMcpUrlForComparison(url).replace(/\?.*$/, '');
-  return isSameMcpHost(a, b) && withoutQuery(a) === withoutQuery(b);
+  return isAtServerOf(b ?? '', a) && withoutQuery(a) === withoutQuery(b);
 }
 
 export function parseSaved<T = Record<string, string>>(raw: string | undefined): T | undefined {
@@ -909,7 +901,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
     // A server that is changed in place still has its own; see `keepsEnv` and `keepsHeaders`.
     const copied = !change.renames ? {} : {
       env: change.env ?? (isProgram && saved.transport === 'stdio' ? saved.env : undefined),
-      headers: change.headers ?? (isSameMcpHost(saved.url, url) ? saved.headers : undefined),
+      headers: change.headers ?? (isAtServerOf(url ?? '', saved.url) ? saved.headers : undefined),
     };
     return {
       ...change,
@@ -967,7 +959,7 @@ export function createDaemonMcpManager(daemon: DaemonContext): DaemonMcpManager 
       const wasProgram = !prevUrl;
       const isProgram = transport === 'stdio';
       const keepsEnv = hasExistingConfig && wasProgram === isProgram;
-      const keepsHeaders = hasExistingConfig && !wasProgram && !isProgram && isSameMcpHost(prevUrl, cfg.url);
+      const keepsHeaders = hasExistingConfig && !wasProgram && !isProgram && isAtServerOf(cfg.url ?? '', prevUrl);
       const signInIsForAnother = hasExistingConfig && !(wasProgram && isProgram) && !isSameMcpResource(prevUrl, cfg.url);
 
       let effectiveHeaders = cfg.headers;

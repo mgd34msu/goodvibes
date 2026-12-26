@@ -459,7 +459,14 @@ export class EmailService {
     this.disposed = true;
     this.disposeController.abort(new Error('EmailService disposed'));
     this.supervisor.stop();
-    for (const id of this.openedFiles.keys()) this.forgetOpened(id);
+    this.forgetFiles();
+  }
+
+  /** Lets go of what was fetched of these files, or of all. */
+  private forgetFiles(ids?: readonly string[]): void {
+    if (ids?.length === 0) return;
+    for (const id of ids ?? this.openedFiles.keys()) this.forgetOpened(id);
+    this.transport?.onFilesGone?.(ids);
   }
 
   private isUnresolvedSecretRef(value: string | undefined): boolean {
@@ -1160,12 +1167,24 @@ export class EmailService {
   }
 
   private deleteMail(id: string, folder: EmailFolder): boolean {
-    return this.db.transaction(() => {
-      if (this.db.query('DELETE FROM mod_emails WHERE id = ? AND folder = ?').run(id, folder).changes === 0) return false;
-      this.db.query('DELETE FROM mod_email_attachments WHERE email_id = ?').run(id);
-      this.mailsChanged();
-      return true;
+    const files = this.db.transaction(() => {
+      if (this.db.query('DELETE FROM mod_emails WHERE id = ? AND folder = ?').run(id, folder).changes === 0) return undefined;
+      return this.db.query<{ id: string }, [string]>('DELETE FROM mod_email_attachments WHERE email_id = ? RETURNING id').all(id);
     })();
+    if (!files) return false;
+    this.forgetFiles(files.map((file) => file.id));
+    this.mailsChanged();
+    return true;
+  }
+
+  removeAccount(id: string): boolean {
+    // Its mails can go to another account of the same mailbox, so they are looked up before.
+    const files = this.db.query<{ id: string }, [string]>(
+      'SELECT a.id FROM mod_email_attachments a JOIN mod_emails m ON m.id = a.email_id WHERE m.account_id = ?',
+    ).all(id);
+    const removed = this.accounts.removeAccount(id);
+    this.forgetFiles(files.map((file) => file.id));
+    return removed;
   }
 
   deleteDraft(id: string): boolean {

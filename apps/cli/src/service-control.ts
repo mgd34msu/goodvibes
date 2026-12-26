@@ -8,6 +8,7 @@ import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { isDaemonSupervised } from '@goodvibes/daemon';
 import { homeHolder, type HomeOwnerClaim } from '@goodvibes/kernel';
 import { compareVersions } from '../../daemon/src/boot-rollback.ts';
+import { newerDataText, newerVersionIn } from '../../daemon/src/newer-data.ts';
 import {
   serviceOfSystemd,
   SYSTEMD_UNIT,
@@ -156,6 +157,11 @@ async function startKept({ manager, entry, dataDir, sayWaiting, whileWaiting }: 
 /** Has the background service take the place of what runs, which is ended for it. */
 async function takeOver(place: Place, running: Running | undefined): Promise<number> {
   const { manager, entry, say, sayWaiting } = place;
+  const usedBy = running ? undefined : newerVersionIn(place.dataDir);
+  if (usedBy !== undefined) {
+    for (const line of newerDataText(usedBy)) say(line);
+    return 1;
+  }
   const keptPid = await place.keptPid();
   const isOwn = running !== undefined && running.pid === keptPid;
   if (running && !isOwn) {
@@ -250,9 +256,12 @@ async function restart(place: Place): Promise<number> {
 
 async function status(place: Place): Promise<number> {
   const running = await whatRuns(place.dataDir);
+  const usedBy = running ? undefined : newerVersionIn(place.dataDir);
   const lines = running
     ? await describe(place, running)
-    : [`GoodVibes is not running. ${place.isInstalled ? 'To start it: goodvibes service start' : place.notInstalled}`];
+    : usedBy !== undefined
+      ? ['GoodVibes is not running.', ...newerDataText(usedBy)]
+      : [`GoodVibes is not running. ${place.isInstalled ? 'To start it: goodvibes service start' : place.notInstalled}`];
   for (const line of lines) place.say(line);
   return running ? 0 : 3;
 }

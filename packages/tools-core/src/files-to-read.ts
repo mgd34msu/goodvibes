@@ -31,7 +31,7 @@ export const notOpened = (label: string, err: unknown): string => `Unable to ope
 
 export const notFound = (label: string): string => `File not found: "${label}". Use \`glob\` to locate the exact path in the workspace.`;
 
-export const notAttached =(path: string): string => `Nothing with the path "${path}" is attached to this conversation.`;
+export const notAttached = (path: string): string => `Nothing with the path "${path}" is attached to this conversation.`;
 
 /**
  * A file or folder a path of the workspace leads to, or one the session's commands made in their temporary folder,

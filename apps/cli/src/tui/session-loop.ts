@@ -144,7 +144,7 @@ import { showProgramSetups } from './program-setups.ts';
 import { knownProgramAccounts, showProgramAccounts } from './program-sign-in.ts';
 import { renderTuiFrame } from './render-frame.ts';
 import { leaveSecretField } from './secret-prompt-handler.ts';
-import { copyToClipboard } from './selection-clipboard.ts';
+import { copyEnded, copyToClipboard, formatCopyReceipt } from './selection-clipboard.ts';
 import { FILES_OVER_SSH, isModuleSwitchOn, moduleBehind, NO_SIGN_IN_PROVIDER, SIGN_IN_PROVIDERS, SIGN_IN_SETTING, signInProviderIn, YOLO_QUESTION } from './setting-switches.ts';
 import { handleDaemonEvent, handleTerminalEvent } from './terminal-events.ts';
 import { getAllTuiThemes, type TuiThemePalette } from './themes.ts';
@@ -171,7 +171,6 @@ import {
   createInitialTuiState,
   drawsAtOnce,
   extractTranscriptActionBlocks,
-  formatCopyReceipt,
   getActiveSession,
   getCurrentAutonomyLevel,
   getTuiTheme,
@@ -3482,6 +3481,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     // What still waits for a connection is in the input again the next time
     await stopSending(tui.client);
     await answerSoon(tui.client, Promise.all(tui.notesOnTheWay));
+    // Without the app the program for the clipboard would only get a part of the text
+    await copyEnded();
     keepAllUnsent(tui, kept);
   });
 }

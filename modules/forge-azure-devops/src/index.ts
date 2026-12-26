@@ -9,9 +9,11 @@ import {
   hasLineBreak,
   KEEPS_NO_KEYS,
   type ListPage,
+  nameRepository,
   notEncrypted,
   notEntered,
   readListPage,
+  type RepositoryFinder,
   sayMorePages,
   type SecretChanges,
   serviceMoved,
@@ -467,7 +469,14 @@ export interface AzureDevOpsModuleOptions {
   readonly isNonOwnerSession?: ((sessionId: string) => boolean) | undefined;
   readonly isKnownSession?: ((sessionId: string) => boolean) | undefined;
   readonly resolveCallerSessionId?: (() => string | undefined) | undefined;
+  readonly findRepository?: RepositoryFinder | undefined;
 }
+
+/** What the call of a tool says it works on, when the project is named. */
+const labelOf = (what: string, input: unknown): string => {
+  const { organization, project } = input as { readonly organization?: string; readonly project?: string };
+  return `Listing Azure DevOps ${what}${organization && project ? ` (${organization}/${project})` : ''}`.slice(0, 120);
+};
 
 export function createAzureDevOpsForgeModule(
   service = new AzureDevOpsForgeService(),
@@ -623,18 +632,16 @@ export function createAzureDevOpsForgeModule(
 
       ctx.registerTool?.({
         name: 'azdo_prs',
-        description: 'List Azure DevOps pull requests for organization/project/repository, 100 at a time.',
+        description: 'List Azure DevOps pull requests, 100 at a time: of the repository you work in, or of another one with organization, project and repository.',
         riskClass: 'network',
         inputSchema: z.object({
-          organization: z.string().min(1).max(128),
-          project: z.string().min(1).max(128),
-          repository: z.string().min(1).max(128),
+          organization: z.string().min(1).max(128).optional(),
+          project: z.string().min(1).max(128).optional(),
+          repository: z.string().min(1).max(128).optional(),
           status: z.enum(['active', 'abandoned', 'completed', 'all']).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
-        activityLabel: (i) =>
-          `Listing Azure DevOps PRs (${(i as { organization?: string }).organization ?? ''}/${(i as { project?: string }).project ?? ''})`
-            .slice(0, 120),
+        activityLabel: (i) => labelOf('PRs', i),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
@@ -657,29 +664,28 @@ export function createAzureDevOpsForgeModule(
               isError: true,
             };
           }
-          const p = i as { organization: string; project: string; repository: string; status?: AzureDevOpsPullRequestStatus; cursor?: string };
-          const page = await service.pageOfPullRequests(p.organization, p.project, p.repository, p.status ?? 'active', p.cursor ?? '');
+          const p = i as { organization?: string; project?: string; repository?: string; status?: AzureDevOpsPullRequestStatus; cursor?: string };
+          const { organization, project, repository } = await nameRepository('azure-devops', p, ['organization', 'project', 'repository'], toolCtx.cwd, options?.findRepository);
+          const page = await service.pageOfPullRequests(organization, project, repository, p.status ?? 'active', p.cursor ?? '');
           const prs = page.items;
           const output = (prs.map((x) => `- #${x.pullRequestId} [${x.status}] ${x.title}`).join('\n') || '(no PRs)') + sayMorePages(page);
-          if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:${p.organization.trim()}/${p.project.trim()}/${p.repository.trim()}`, output);
+          if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:${organization.trim()}/${project.trim()}/${repository.trim()}`, output);
           return { output, detail: `${prs.length} PRs` };
         },
       });
 
       ctx.registerTool?.({
         name: 'azdo_work_items',
-        description: 'List Azure DevOps work items for organization/project, the latest changes first, top (default 50) at a time.',
+        description: 'List Azure DevOps work items, the latest changes first, top (default 50) at a time: of the project you work in, or of another one with organization and project.',
         riskClass: 'network',
         inputSchema: z.object({
-          organization: z.string().min(1).max(128),
-          project: z.string().min(1).max(128),
+          organization: z.string().min(1).max(128).optional(),
+          project: z.string().min(1).max(128).optional(),
           top: z.number().int().min(1).max(200).optional(),
           state: z.string().min(1).max(64).optional(),
           cursor: z.string().max(MAX_LIST_CURSOR_CHARS).optional(),
         }),
-        activityLabel: (i) =>
-          `Listing Azure DevOps work items (${(i as { organization?: string }).organization ?? ''}/${(i as { project?: string }).project ?? ''})`
-            .slice(0, 120),
+        activityLabel: (i) => labelOf('work items', i),
         execute: async (i, toolCtx) => {
           const toolSessionId = toolCtx?.sessionId?.trim() ?? '';
           const callerSessionId = options?.resolveCallerSessionId?.()?.trim() ?? '';
@@ -702,11 +708,12 @@ export function createAzureDevOpsForgeModule(
               isError: true,
             };
           }
-          const p = i as { organization: string; project: string; top?: number; state?: string; cursor?: string };
-          const page = await service.pageOfWorkItems(p.organization, p.project, { ...p, top: p.top ?? 50 });
+          const p = i as { organization?: string; project?: string; top?: number; state?: string; cursor?: string };
+          const { organization, project } = await nameRepository('azure-devops', p, ['organization', 'project'], toolCtx.cwd, options?.findRepository);
+          const page = await service.pageOfWorkItems(organization, project, { ...p, top: p.top ?? 50 });
           const items = page.items;
           const output = (items.map((w) => `- #${w.id} [${w.workItemType}/${w.state}] ${w.title}`).join('\n') || '(no work items)') + sayMorePages(page);
-          if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:wit:${p.organization.trim()}/${p.project.trim()}`, output);
+          if (effectiveSessionId) recordRead(effectiveSessionId, `azdo:wit:${organization.trim()}/${project.trim()}`, output);
           return { output, detail: `${items.length} work items` };
         },
       });

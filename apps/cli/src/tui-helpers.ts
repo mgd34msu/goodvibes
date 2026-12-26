@@ -10,7 +10,6 @@ import {
 import { join, resolve } from 'node:path';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
-import { copyToClipboard as copyToClipboardUnified, type CopyOutcome } from './tui/selection-clipboard.ts';
 
 export const MAX_AT_FILE_TOTAL_BYTES = 400 * 1024;
 const MAX_SINGLE_AT_FILE_BYTES = 128 * 1024;
@@ -191,22 +190,4 @@ export function readSentPrompt(content: string): { readonly text: string; readon
   const attachedFiles = [...typed.slice(filesAt).matchAll(/(?:^|<\/file>)\n\n<file path="([^"\n]*)">\n/g)].map((m) =>
     m[1]!.replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
   return { text: typed.slice(0, filesAt), attachedFiles };
-}
-
-/**
- * Unified clipboard copy delegating to `selection-clipboard.ts` (native OS utilities
- * with SSH-aware OSC 52 fallback and zero `sh -c` shell spawning).
- */
-export async function copyToClipboard(
-  text: string,
-  cwd: string,
-  options?: { readonly writeTerminal?: ((seq: string) => void) | undefined },
-): Promise<{ readonly ok: boolean; readonly outcome: CopyOutcome; readonly backend: string }> {
-  const writeTerminal = options?.writeTerminal ?? (process.stdout.isTTY ? (seq: string) => { process.stdout.write(seq); } : undefined);
-  const outcome = await copyToClipboardUnified(text, { cwd, writeTerminal });
-  return {
-    ok: outcome !== 'failed',
-    outcome,
-    backend: outcome === 'copied' ? 'native' : outcome === 'sent' ? 'osc52' : 'none',
-  };
 }

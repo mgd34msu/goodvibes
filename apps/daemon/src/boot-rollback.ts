@@ -106,6 +106,14 @@ function withReceipt(receipts: readonly BootReceipt[], receipt: BootReceipt): re
   return [...receipts.slice(1 - MAX_KEPT_RECEIPTS), { ...receipt, isUntold: true }];
 }
 
+export const A_LATER_VERSION = 'a later version';
+
+/** The version that has left a database which `current` cannot read, as far as it is written down. */
+export function laterVersionIn({ version: lastTried, versionBefore, lastStartedVersion, rejectedVersion }: LifecycleMarker, current: string): string {
+  return [lastTried, versionBefore, lastStartedVersion, rejectedVersion].find((version) => version !== undefined && compareVersions(version, current) > 0)
+    ?? A_LATER_VERSION;
+}
+
 /** A version that was not to be installed or did not run. */
 export interface FailedVersion {
   readonly version: string;
@@ -1005,9 +1013,26 @@ export class BootRollbackCoordinator {
 
   /** The version that has left a database which this one cannot read, as far as it is written down. */
   laterVersion(): string {
-    const { version: lastTried, versionBefore, lastStartedVersion, rejectedVersion } = this.readMarker();
-    return [lastTried, versionBefore, lastStartedVersion, rejectedVersion].find((version) => version !== undefined && compareVersions(version, this.currentVersion) > 0)
-      ?? 'a later version';
+    return laterVersionIn(this.readMarker(), this.currentVersion);
+  }
+
+  /**
+   * Puts the databases back as they were before the update to this version, with what was done since, for a person who
+   * wants an older version again. Nothing may have them open. Gives back nothing when there is no copy of them any more.
+   */
+  putDataBack(): { readonly to: string; readonly databases: readonly PutBack[] } | undefined {
+    const meta = this.mainBackup?.meta();
+    if (meta?.toVersion !== normalizeVersion(this.currentVersion)) return undefined;
+    const { fromVersion: to } = meta;
+    const databases = this.allBackups().flatMap((backup) => {
+      const { toVersion, createdAt } = backup.meta() ?? {};
+      return toVersion === meta.toVersion && createdAt !== undefined ? [backup.putBack(this.currentVersion, createdAt)] : [];
+    });
+    const { undoNext: _noMore, versionBefore: _thatOne, startUnderway: _none, ...marker } = this.readMarker();
+    this.writeMarker({ ...marker, version: to, lastStartedVersion: to, failedStartTimestamps: [] });
+    // Until then this can be done once more, should it be cut off.
+    for (const backup of this.allBackups()) if (backup.meta()?.toVersion === meta.toVersion) backup.drop();
+    return { to, databases };
   }
 
   /** How often the version that is in place since `at` has failed to start, once that is too often. */

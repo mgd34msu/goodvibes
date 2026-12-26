@@ -1,9 +1,9 @@
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
-import { isBranchName } from '@goodvibes/contracts';
+import { type ForgeRepository, isBranchName } from '@goodvibes/contracts';
 import { walkShellCommand, type ShellWord } from '@goodvibes/policy';
 import { assertSafeWorkspaceDir } from '@goodvibes/sandbox';
-import { listAllGit, nameText, type VcsContainmentOptions } from '@goodvibes/vcs-git';
+import { findRemoteRepository, findRepository, listAllGit, listRemotes, nameText, type VcsContainmentOptions } from '@goodvibes/vcs-git';
 
 export interface DetectedCiPush {
   readonly kind: 'push' | 'pr';
@@ -66,7 +66,6 @@ const GIT_PUSHES_NOTHING = new Set([
   'remote', 'rev-list', 'rev-parse', 'shortlog', 'show', 'status', 'tag',
 ]);
 const SAFE_REMOTE_NAME = /^[A-Za-z0-9._][A-Za-z0-9._-]*$/;
-const GITHUB_SLUG_SEGMENT = /^[A-Za-z0-9_.-]+$/;
 const MAX_CI_WATCH_SLUG_LEN = 256;
 const isWatchedRef = (ref: string): boolean => ref.length <= MAX_CI_WATCH_SLUG_LEN && isBranchName(ref);
 
@@ -156,7 +155,7 @@ export function readPushArguments(words: readonly string[]): readonly DetectedCi
   }
   // The first word goes before what `--repo` says.
   const [target = repository, ...refspecs] = named;
-  const slug = target === undefined ? null : parseGitHubRemoteSlug(target);
+  const slug = target === undefined ? undefined : atGitHub(findRepository(target));
   if (target !== undefined && !slug && (!SAFE_REMOTE_NAME.test(target) || target === '.' || target === '..')) return [];
   const push: DetectedCiPush = {
     kind: 'push',
@@ -207,80 +206,18 @@ function readPullRequestArguments(words: readonly string[]): readonly DetectedCi
   return [push];
 }
 
+/** `--repo` also takes the name without an address, with or without the server in front of it. */
 function parseGhRepoFlagToRemoteUrl(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const direct = parseGitHubRemoteSlug(trimmed);
-  if (direct) {
-    return `https://github.com/${direct.owner}/${direct.repo}`;
-  }
-  const withoutHost = /^github\.com\//i.test(trimmed)
-    ? trimmed.slice('github.com/'.length)
-    : trimmed;
-  if (
-    withoutHost.includes('://')
-    || withoutHost.includes('?')
-    || withoutHost.includes('#')
-    || withoutHost.includes('\\')
-  ) {
-    return null;
-  }
-  const slug = parseOwnerRepoSegments(`/${withoutHost}`);
-  if (!slug) return null;
-  return `https://github.com/${slug.owner}/${slug.repo}`;
+  const named = raw.trim();
+  const slug = atGitHub(findRepository(named)) ?? atGitHub(findRepository(`https://github.com/${named.replace(/^github\.com\//i, '')}`));
+  return slug ? `https://github.com/${slug.owner}/${slug.repo}` : null;
 }
 
-function parseOwnerRepoSegments(rawPath: string): { readonly owner: string; readonly repo: string } | null {
-  if (!rawPath.startsWith('/')) return null;
-  const withoutTrailing = rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath;
-  const parts = withoutTrailing.slice(1).split('/');
-  if (parts.length !== 2) return null;
-  const owner = parts[0]!;
-  const rawRepo = parts[1]!;
-  const repo = rawRepo.endsWith('.git') ? rawRepo.slice(0, -4) : rawRepo;
-  if (!owner || !repo || owner.length > MAX_CI_WATCH_SLUG_LEN || repo.length > MAX_CI_WATCH_SLUG_LEN) return null;
-  if (!GITHUB_SLUG_SEGMENT.test(owner) || !GITHUB_SLUG_SEGMENT.test(repo)) return null;
-  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
-  return { owner, repo };
-}
-
-export function parseGitHubRemoteSlug(remoteUrl: string): { readonly owner: string; readonly repo: string } | null {
-  const trimmed = remoteUrl.trim();
-  if (!trimmed || trimmed.includes('\\')) return null;
-
-  if (trimmed.startsWith('git@github.com:')) {
-    const rest = trimmed.slice('git@github.com:'.length);
-    if (rest.includes('?') || rest.includes('#') || rest.startsWith('/') || rest.endsWith('/')) return null;
-    return parseOwnerRepoSegments(`/${rest}`);
-  }
-
-  if (/^(?:https?|ssh):\/\//i.test(trimmed)) {
-    if (trimmed.includes('?') || trimmed.includes('#')) return null;
-    let parsed: URL;
-    try {
-      parsed = new URL(trimmed);
-    } catch {
-      return null;
-    }
-    const proto = parsed.protocol.toLowerCase();
-    if (proto !== 'http:' && proto !== 'https:' && proto !== 'ssh:') return null;
-    if (parsed.hostname.toLowerCase() !== 'github.com') return null;
-    if (parsed.search || parsed.hash) return null;
-    if (proto === 'ssh:') {
-      if (parsed.username !== 'git' || parsed.password !== '') return null;
-      if (parsed.port !== '' && parsed.port !== '22') return null;
-    } else {
-      if (parsed.port !== '') return null;
-    }
-    const schemeEnd = trimmed.indexOf('://');
-    const pathStart = trimmed.indexOf('/', schemeEnd + 3);
-    if (pathStart < 0) return null;
-    const rawPathname = trimmed.slice(pathStart);
-    if (rawPathname !== parsed.pathname) return null;
-    return parseOwnerRepoSegments(parsed.pathname);
-  }
-
-  return null;
+/** The names of a repository at GitHub, where the checks are asked. Undefined for one that is elsewhere. */
+function atGitHub(repository: ForgeRepository | undefined): { readonly owner: string; readonly repo: string } | undefined {
+  if (repository?.forge !== 'github' || !repository.isSetUp) return undefined;
+  const { owner, repo } = repository;
+  return owner.length <= MAX_CI_WATCH_SLUG_LEN && repo.length <= MAX_CI_WATCH_SLUG_LEN ? { owner, repo } : undefined;
 }
 
 /** Whether a remote address leads to this repository, on whichever forge. */
@@ -297,7 +234,7 @@ async function askGit(folder: string, args: readonly string[], c: VcsContainment
 
 /** The remote addresses of the repository in a folder; none when there is no repository. */
 export async function readRemoteUrls(folder: string): Promise<readonly string[]> {
-  return (await askGit(resolve(folder), ['remote', '-v'])).map((line) => line.split('\t')[1]?.split(' ')[0] ?? '').filter(Boolean);
+  return (await listRemotes(resolve(folder)).catch(() => [])).flatMap(({ addresses }) => addresses);
 }
 
 /**
@@ -333,6 +270,6 @@ export async function resolveGitPushTarget(
     return null;
   }
   const [address] = remoteUrl !== undefined ? [remoteUrl] : remote === undefined ? [] : await askGit(repoDir, ['remote', 'get-url', '--push', '--', remote], c);
-  const slug = address === undefined ? null : parseGitHubRemoteSlug(address);
-  return slug && { owner: slug.owner, repo: slug.repo, ref: branch, kind, repoDir };
+  const slug = address === undefined ? undefined : atGitHub(await findRemoteRepository(address, {}, c));
+  return slug ? { ...slug, ref: branch, kind, repoDir } : null;
 }

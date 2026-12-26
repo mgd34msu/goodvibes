@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { GitHubForgeService, type GitHubFetchLike } from '@goodvibes/forge-github';
-import { parseGitHubRemoteSlug, readCommand, resolveGitPushTarget } from './auto-watch.ts';
+import { readCommand, resolveGitPushTarget } from './auto-watch.ts';
 import {
   CiWatchService,
   CiWatchValidationError,
@@ -75,9 +75,8 @@ describe('mod-ci-watch', () => {
 
     // 2. Overlong (>256 chars) owner, repo, and branch refs fail closed without throwing in autoMintFromCommand
     const longSlug = 'a'.repeat(300);
-    expect(parseGitHubRemoteSlug(`https://github.com/${longSlug}/repo`)).toBeNull();
-    expect(parseGitHubRemoteSlug(`https://github.com/acme/${longSlug}`)).toBeNull();
     expect(pushesOf(`git push https://github.com/${longSlug}/repo main`)).toEqual([]);
+    expect(pushesOf(`git push https://github.com/acme/${longSlug} main`)).toEqual([]);
     expect(pushesOf(`git push https://github.com/acme/repo ${longSlug}`)).toEqual([]);
     expect(
       await resolveGitPushTarget(process.cwd(), { kind: 'push', remoteUrl: 'https://github.com/acme/repo', branch: longSlug }),

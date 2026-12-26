@@ -1,5 +1,6 @@
 import { redactLocalText } from '@goodvibes/redaction';
 import {
+  Pace,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   readBoundedTextStream,
@@ -57,7 +58,10 @@ export const HASHED_EMBEDDING_PROVIDER: EmbeddingProvider = {
   dimensions: CODE_VECTOR_DIMS,
   semanticRetrievalAvailable: false,
   async embedBatch(texts) {
-    return texts.map((text) => {
+    const pace = new Pace();
+    const vectors: Array<readonly number[]> = [];
+    for (const text of texts) {
+      if (pace.isDue()) await pace.rest();
       const vec = new Array<number>(CODE_VECTOR_DIMS).fill(0);
       const rawTokens = text.split(/[^A-Za-z0-9_]+/).filter((t) => t.length > 0);
       const normTokens: string[] = [];
@@ -85,8 +89,9 @@ export const HASHED_EMBEDDING_PROVIDER: EmbeddingProvider = {
       for (let i = 0; i < normTokens.length - 1; i += 1) {
         addHashedFeature(vec, `b:${normTokens[i]}_${normTokens[i + 1]}`, 0.9);
       }
-      return normalizeVector(vec, CODE_VECTOR_DIMS);
-    });
+      vectors.push(normalizeVector(vec, CODE_VECTOR_DIMS));
+    }
+    return vectors;
   },
 };
 

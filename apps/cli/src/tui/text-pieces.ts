@@ -170,9 +170,9 @@ export function pieceGroup(
 export function textGroups(
   text: string,
   key: string,
-  { cols, width }: { readonly cols: number; readonly width: number },
+  { cols, width, text: asRead }: { readonly cols: number; readonly width: number; readonly text?: ((piece: string) => string) | undefined },
   draw: (piece: string, at: TextPiece) => readonly DrawnRow[],
   version?: () => unknown,
 ): RowGroup[] {
-  return textPieces(text, width).map((piece) => pieceGroup(() => text, piece, { key, cols, version, draw: (slice) => draw(slice, piece) }));
+  return textPieces(text, width).map((piece) => pieceGroup(() => text, piece, { key, cols, version, draw: (slice) => draw(slice, piece), text: asRead }));
 }

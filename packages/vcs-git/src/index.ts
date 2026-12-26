@@ -38,6 +38,7 @@ import {
   copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look, moveFile,
   nameText, onNames, readGit, textName,
 } from './file-names.ts';
+import { readProjectRemotes, type ForgeAddresses } from './forge-repositories.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createFolderLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { removeEmptyFolders, restoreHiddenCheckpoint } from './restore.ts';
@@ -57,6 +58,7 @@ export * from './multi-repo-checkpoints.ts';
 export * from './checkpoint-folders.ts';
 export { restoreHiddenCheckpoint } from './restore.ts';
 export { findNotedPushes, isPushNoted, type NotedPush } from './pushes.ts';
+export { findRemoteRepository, findRepository, listRemotes, readProjectRemotes, type ForgeAddresses, type GitRemote } from './forge-repositories.ts';
 export interface GitFileStatus {
   readonly path: string;
   readonly oldPath?: string | undefined;
@@ -2435,6 +2437,7 @@ export const DEFAULT_CHECKPOINT_ROLLBACK_TURNS = 1;
  */
 export function createVcsGitModule(options?: {
   readonly rollbackDriverForSession?: ((sessionId: string, turns: number) => Promise<boolean>) | undefined;
+  readonly forgeAddresses?: (() => ForgeAddresses) | undefined;
 } & UserCommitOptions & VcsContainmentOptions): GoodVibesModule {
   const containment = pickContainment(options);
   const commits = new UserCommits(containment, options ?? {});
@@ -2449,6 +2452,7 @@ export function createVcsGitModule(options?: {
       capabilities: [
         'git.status',
         'git.branches',
+        'git.remotes',
         'git.diff',
         'git.stage',
         'git.unstage',
@@ -2481,6 +2485,13 @@ export function createVcsGitModule(options?: {
         description: 'List local and remote git branches and current HEAD ref',
         inputSchema: z.object({ cwd: z.string().min(1) }),
         handler: async (input) => listGitBranches(input.cwd, containment),
+      });
+      ctx.registerRpc({
+        method: 'git.remotes',
+        riskClass: 'read',
+        description: 'List the repositories that the remotes of a folder lead to at GitHub, GitLab, Forgejo, Gitea, Bitbucket and Azure DevOps, named as the calls of that forge take them. First the one that the current branch follows, else origin',
+        inputSchema: z.object({ cwd: z.string().min(1) }),
+        handler: async (input) => readProjectRemotes(input.cwd, options?.forgeAddresses?.(), containment),
       });
       ctx.registerRpc({
         method: 'git.diff',

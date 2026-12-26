@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, constants, lstatSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from 'node:fs';
+import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -9,8 +9,10 @@ import {
   unrefTimer,
 } from '@goodvibes/contracts';
 import { inEqualParts, isLongerThan, JsonReader, type LongJson } from '@goodvibes/contracts/long-json';
-import { freeSpaceIn, Pace } from '@goodvibes/sandbox';
+import { Pace } from '@goodvibes/sandbox';
+import { WaitingOnDisk } from './waiting-on-disk.ts';
 
+/** Up to 4.4.0 a service kept what waits for its clients in such folders of the temporary folder. */
 const OUTBOX_DIR_PREFIX = 'gv-ws-outbox-';
 
 function isPidAliveForCurrentUser(pid: number): boolean {
@@ -68,11 +70,6 @@ export function sweepStaleWebSocketOutboxes(baseTmpDir: string = tmpdir()): numb
   }
   return removed;
 }
-
-/**
- * WebSocket frame chunking, ordered message reassembly, and disk-spilled backpressure outbox
- * lifted from v3 (`transport-core/src/websocket-messages.ts` + `daemon/websocket-outbox.ts`).
- */
 
 export function* encodeWebSocketMessage(message: string | LongJson): Generator<string> {
   if (isLongerThan(message, WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS)) {
@@ -154,28 +151,24 @@ export interface BackpressureSocketLike {
   readonly readyState?: number | undefined;
 }
 
-interface SpillFile {
-  readonly fd: number;
-  readonly path: string;
-  written: number;
-  pending: number;
+export interface WebSocketOutboxOptions {
+  /** Where messages wait that are too many for the memory. Without a folder they only wait there. */
+  readonly folder?: string | undefined;
+  readonly onDropped?: ((count: number) => void) | undefined;
+  /** So many characters wait in memory at most. */
+  readonly mostInMemory?: number | undefined;
+  /** With more than that in the socket, messages wait. */
+  readonly highWaterBytes?: number | undefined;
+  /** How long the client may read nothing at all. */
+  readonly maxStallMs?: number | undefined;
 }
 
-interface SpillRecord {
-  readonly file: SpillFile;
-  readonly offset: number;
-  readonly length: number;
+/** Messages that wait on the disk, one behind the other. */
+interface OnDisk {
+  onDisk: number;
 }
 
-/** A message with very long texts waits in memory: what it is made of is mostly there already, for the other clients too. */
-interface HeldMessage {
-  readonly json: LongJson;
-}
-
-const SOCKET_HIGH_WATER_BYTES = 4 * 1024 * 1024;
-const SPILL_FILE_BYTES = 4 * 1024 * 1024;
-/** How many characters of long messages wait in memory. More of them wait on the disk. */
-const MAX_HELD_CHARS = 32 * 1024 * 1024;
+const lengthOf = (message: string | LongJson): number => (typeof message === 'string' ? message.length : message.leastChars);
 
 function* resumeFrames(first: string, rest: Generator<string>): Generator<string> {
   yield first;
@@ -183,31 +176,31 @@ function* resumeFrames(first: string, rest: Generator<string>): Generator<string
 }
 
 /**
- * Per-socket WebSocket outbox with high-water-mark backpressure, chunked >64KB frame delivery,
- * and private mode-0600 disk spillover so stalled clients never OOM the daemon.
+ * Sends the messages of one client, long ones in pieces. What it has not read yet waits, a few megabytes in memory and the
+ * rest on the disk. Where neither has room left, the client is let go.
  */
 export class WebSocketOutbox {
   private readonly lifetime = new AbortController();
-  private readonly records: (SpillRecord | HeldMessage)[] = [];
-  private readonly files: SpillFile[] = [];
-  private directory: string | undefined;
-  private fileCount = 0;
-  private pendingBytes = 0;
-  private heldChars = 0;
+  private readonly waiting: (string | LongJson | OnDisk)[] = [];
+  private readonly disk: WaitingOnDisk | undefined;
+  private readonly onDropped: ((count: number) => void) | undefined;
+  private readonly mostInMemory: number;
+  private readonly highWaterBytes: number;
+  private readonly maxStallMs: number;
+  private waitingCount = 0;
+  private charsInMemory = 0;
   private running = false;
   private drainWakeup: (() => void) | null = null;
 
-  /** Without `maxPendingBytes`, as much may wait on the disk as stays free there. */
   constructor(
     private readonly socket: BackpressureSocketLike,
-    private readonly maxPendingBytes?: number,
-    private readonly onDropped?: (count: number) => void,
-    private readonly highWaterBytes = SOCKET_HIGH_WATER_BYTES,
-    private readonly maxStallMs = 60_000,
-  ) {}
-
-  getPendingBytes(): number {
-    return this.pendingBytes;
+    { folder, onDropped, mostInMemory = 32 * 1024 * 1024, highWaterBytes = 4 * 1024 * 1024, maxStallMs = 60_000 }: WebSocketOutboxOptions = {},
+  ) {
+    this.disk = folder === undefined ? undefined : new WaitingOnDisk(folder);
+    this.onDropped = onDropped;
+    this.mostInMemory = mostInMemory;
+    this.highWaterBytes = highWaterBytes;
+    this.maxStallMs = maxStallMs;
   }
 
   /** Called by the host WebSocket `drain` callback when socket send buffers free up. */
@@ -217,7 +210,7 @@ export class WebSocketOutbox {
       const wake = this.drainWakeup;
       this.drainWakeup = null;
       wake();
-    } else if (!this.running && this.records.length > 0) {
+    } else if (!this.running && this.waitingCount > 0) {
       void this.drain();
     }
   }
@@ -227,37 +220,50 @@ export class WebSocketOutbox {
       this.onDropped?.(1);
       return;
     }
-    if (!this.running && this.records.length === 0 && this.getSocketBuffered() <= this.highWaterBytes) {
+    if (!this.running && this.waitingCount === 0 && this.getSocketBuffered() <= this.highWaterBytes) {
       this.sendNow(message);
       return;
     }
-    if (typeof message !== 'string' && this.heldChars + message.leastChars <= MAX_HELD_CHARS) {
-      this.records.push({ json: message });
-      this.heldChars += message.leastChars;
-      if (!this.running) void this.drain();
-      return;
-    }
-    const bytes = Buffer.from(typeof message === 'string' ? message : [...message].join(''), 'utf8');
-    if (!this.hasRoomFor(bytes.length)) {
-      this.onDropped?.(this.records.length + 1);
-      this.abandon(1013, 'WebSocket consumer too slow');
-      return;
-    }
-    try {
-      this.enqueue(bytes);
-    } catch {
-      this.onDropped?.(this.records.length + 1);
-      this.abandon(1011, 'WebSocket outbox spill failed');
+    if (!this.wait(message)) {
+      this.onDropped?.(this.waitingCount + 1);
+      this.end(1013, 'WebSocket consumer too slow');
       return;
     }
     if (!this.running) void this.drain();
   }
 
-  private hasRoomFor(bytes: number): boolean {
-    const pending = this.pendingBytes + bytes;
-    if (this.maxPendingBytes !== undefined) return pending <= this.maxPendingBytes;
-    // Without a file yet, and with little in it, the disk isn't asked for every event.
-    return pending <= SPILL_FILE_BYTES || pending <= (freeSpaceIn(this.directory ?? tmpdir()) ?? Infinity);
+  /** Puts a message behind the others. False when there is no room for it. */
+  private wait(message: string | LongJson): boolean {
+    const chars = this.charsInMemory + lengthOf(message);
+    // What a long message is made of is mostly in memory already, for the other clients too.
+    if (chars > (typeof message === 'string' ? this.mostInMemory / 8 : this.mostInMemory)) {
+      if (this.disk?.add(typeof message === 'string' ? message : [...message].join(''))) {
+        const last = this.waiting.at(-1);
+        if (typeof last === 'object' && 'onDisk' in last) last.onDisk += 1;
+        else this.waiting.push({ onDisk: 1 });
+        this.waitingCount += 1;
+        return true;
+      }
+      if (chars > this.mostInMemory) return false;
+    }
+    this.waiting.push(message);
+    this.waitingCount += 1;
+    this.charsInMemory = chars;
+    return true;
+  }
+
+  private next(): string | LongJson | undefined {
+    const [first] = this.waiting;
+    if (first === undefined) return undefined;
+    this.waitingCount -= 1;
+    if (typeof first === 'object' && 'onDisk' in first) {
+      first.onDisk -= 1;
+      if (first.onDisk === 0) this.waiting.shift();
+      return this.disk!.next();
+    }
+    this.waiting.shift();
+    this.charsInMemory -= lengthOf(first);
+    return first;
   }
 
   private getSocketBuffered(): number {
@@ -284,75 +290,19 @@ export class WebSocketOutbox {
       }
     } catch {
       this.onDropped?.(1);
-      this.abandon(1011, 'WebSocket delivery failed');
+      this.end(1011, 'WebSocket delivery failed');
     }
-  }
-
-  private enqueue(bytes: Buffer): void {
-    if (this.directory === undefined) {
-      this.directory = mkdtempSync(join(tmpdir(), `gv-ws-outbox-${process.pid}-`));
-      try { chmodSync(this.directory, 0o700); } catch { /* ignore */ }
-    }
-    let file = this.files[this.files.length - 1];
-    if (file !== undefined && file.pending === 0) file.written = 0;
-    if (file === undefined || file.written >= SPILL_FILE_BYTES) {
-      const path = join(this.directory, `outbox-${this.fileCount++}`);
-      const flags = constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | (constants.O_NOFOLLOW ?? 0);
-      file = { fd: openSync(path, flags, 0o600), path, written: 0, pending: 0 };
-      this.files.push(file);
-    }
-    const offset = file.written;
-    let written = 0;
-    while (written < bytes.length) {
-      const n = writeSync(file.fd, bytes, written, bytes.length - written, offset + written);
-      if (n <= 0) {
-        throw new Error(`Short write to WebSocket outbox spill file "${file.path}": wrote ${written}/${bytes.length} bytes`);
-      }
-      written += n;
-    }
-    file.written += bytes.length;
-    file.pending += 1;
-    this.records.push({ file, offset, length: bytes.length });
-    this.pendingBytes += bytes.length;
-  }
-
-  private release(file: SpillFile): void {
-    file.pending -= 1;
-    if (file.pending > 0 || file === this.files[this.files.length - 1]) return;
-    const idx = this.files.indexOf(file);
-    if (idx >= 0) this.files.splice(idx, 1);
-    try { closeSync(file.fd); } catch { /* ignore */ }
-    try { rmSync(file.path, { force: true }); } catch { /* ignore */ }
-  }
-
-  private readBack({ file, offset, length }: SpillRecord): string {
-    const bytes = Buffer.alloc(length);
-    let read = 0;
-    while (read < bytes.length) {
-      const n = readSync(file.fd, bytes, read, bytes.length - read, offset + read);
-      if (!n) throw new Error('Incomplete WebSocket outbox spill read');
-      read += n;
-    }
-    this.release(file);
-    return bytes.toString('utf8');
   }
 
   private async drain(first?: Iterable<string>, pace = new Pace()): Promise<void> {
     this.running = true;
     try {
       let frames = first;
-      let pendingByteLength = 0;
       while (!this.lifetime.signal.aborted) {
         if (frames === undefined) {
-          const rec = this.records.shift();
-          if (!rec) break;
-          if ('json' in rec) {
-            this.heldChars -= rec.json.leastChars;
-            frames = encodeWebSocketMessage(rec.json);
-          } else {
-            pendingByteLength = rec.length;
-            frames = encodeWebSocketMessage(this.readBack(rec));
-          }
+          const message = this.next();
+          if (message === undefined) break;
+          frames = encodeWebSocketMessage(message);
         }
         for (const frame of frames) {
           if (pace.isDue()) await pace.rest();
@@ -360,90 +310,83 @@ export class WebSocketOutbox {
           if (this.socket.readyState !== undefined && this.socket.readyState !== 1) {
             throw new Error('WebSocket is no longer open');
           }
-          if (this.getSocketBuffered() > this.highWaterBytes) {
-            const stallStartedAt = Date.now();
-            let pollDelayMs = 10;
-            while (this.getSocketBuffered() > this.highWaterBytes) {
-              if (this.socket.readyState !== undefined && this.socket.readyState !== 1) {
-                throw new Error('WebSocket closed while draining');
-              }
-              const elapsed = Date.now() - stallStartedAt;
-              if (elapsed >= this.maxStallMs) {
-                throw new Error(`WebSocket consumer stalled for ${elapsed}ms while draining`);
-              }
-              const waitMs = Math.min(pollDelayMs, Math.max(1, this.maxStallMs - elapsed));
-              pollDelayMs = Math.min(250, pollDelayMs * 2);
-              await new Promise<void>((resolveWait, rejectWait) => {
-                let settled = false;
-                const done = (): void => {
-                  if (settled) return;
-                  settled = true;
-                  clearTimeout(t);
-                  this.drainWakeup = null;
-                  this.lifetime.signal.removeEventListener('abort', onAbort);
-                  resolveWait();
-                };
-                const onAbort = (): void => {
-                  if (settled) return;
-                  settled = true;
-                  clearTimeout(t);
-                  this.drainWakeup = null;
-                  rejectWait(this.lifetime.signal.reason ?? new Error('aborted'));
-                };
-                this.drainWakeup = done;
-                const t = setTimeout(done, waitMs);
-                unrefTimer(t);
-                this.lifetime.signal.addEventListener('abort', onAbort, { once: true });
-              });
-            }
-          }
+          await this.untilRead();
           if (this.socket.send(frame) === 0) {
             throw new Error('WebSocket dropped an outgoing frame');
           }
-        }
-        if (pendingByteLength > 0) {
-          this.pendingBytes = Math.max(0, this.pendingBytes - pendingByteLength);
-          pendingByteLength = 0;
         }
         frames = undefined;
       }
     } catch {
       if (!this.lifetime.signal.aborted) {
-        this.onDropped?.(this.records.length + 1);
-        this.lifetime.abort();
-        this.records.length = 0;
-        this.pendingBytes = 0;
-        this.socket.close?.(1011, 'WebSocket delivery failed');
+        this.onDropped?.(this.waitingCount + 1);
+        this.end(1011, 'WebSocket delivery failed');
       }
     } finally {
       this.running = false;
-      this.cleanup();
+      if (this.waitingCount === 0) this.disk?.clear();
     }
   }
 
-  private abandon(code: number, reason: string): void {
-    this.lifetime.abort();
-    this.records.length = 0;
-    this.pendingBytes = 0;
-    if (!this.running) this.cleanup();
+  /** Waits until the client has read enough of what the socket holds. */
+  private async untilRead(): Promise<void> {
+    let left = Infinity;
+    let readAt = 0;
+    let pollDelayMs = 10;
+    for (let buffered = this.getSocketBuffered(); buffered > this.highWaterBytes; buffered = this.getSocketBuffered()) {
+      if (this.socket.readyState !== undefined && this.socket.readyState !== 1) {
+        throw new Error('WebSocket closed while draining');
+      }
+      if (buffered < left) {
+        left = buffered;
+        readAt = Date.now();
+      }
+      const silentMs = Date.now() - readAt;
+      if (silentMs >= this.maxStallMs) {
+        throw new Error(`WebSocket consumer read nothing for ${silentMs}ms while draining`);
+      }
+      const waitMs = Math.min(pollDelayMs, Math.max(1, this.maxStallMs - silentMs));
+      pollDelayMs = Math.min(250, pollDelayMs * 2);
+      await new Promise<void>((resolveWait, rejectWait) => {
+        let settled = false;
+        const done = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(t);
+          this.drainWakeup = null;
+          this.lifetime.signal.removeEventListener('abort', onAbort);
+          resolveWait();
+        };
+        const onAbort = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(t);
+          this.drainWakeup = null;
+          rejectWait(this.lifetime.signal.reason ?? new Error('aborted'));
+        };
+        this.drainWakeup = done;
+        const t = setTimeout(done, waitMs);
+        unrefTimer(t);
+        this.lifetime.signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  }
+
+  private end(code: number, reason: string): void {
+    this.forget();
     this.socket.close?.(code, reason);
   }
 
   close(): void {
-    if (this.records.length > 0) this.onDropped?.(this.records.length);
-    this.lifetime.abort();
-    this.records.length = 0;
-    this.pendingBytes = 0;
-    if (!this.running) this.cleanup();
+    if (this.waitingCount > 0) this.onDropped?.(this.waitingCount);
+    this.forget();
   }
 
-  private cleanup(): void {
-    for (const file of this.files.splice(0)) {
-      try { closeSync(file.fd); } catch { /* ignore */ }
-    }
-    if (this.directory !== undefined) {
-      try { rmSync(this.directory, { recursive: true, force: true }); } catch { /* ignore */ }
-      this.directory = undefined;
-    }
+  private forget(): void {
+    this.lifetime.abort();
+    this.waiting.length = 0;
+    this.waitingCount = 0;
+    this.charsInMemory = 0;
+    this.disk?.clear();
   }
 }

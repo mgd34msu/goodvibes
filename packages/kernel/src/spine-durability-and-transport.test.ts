@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -349,33 +349,34 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
     let buffered = 10_000;
     let resolveDelivered!: () => void;
     const allDelivered = new Promise<void>((r) => { resolveDelivered = r; });
+    const messages = Array.from({ length: 40 }, (_, seq) => JSON.stringify({ seq, text: 'für 日本 '.repeat(seq * 20) }));
+    const folder = createTempDir('gv-unread-');
     const outbox = new WebSocketOutbox(
       {
         send: (data) => {
           delivered.push(data);
-          if (delivered.length === 2) resolveDelivered();
+          if (delivered.length === messages.length) resolveDelivered();
           return data.length;
         },
         getBufferedAmount: () => buffered,
       },
-      1024 * 1024,
-      undefined,
-      1024, // 1KB high-water mark so buffered=10_000 spills immediately
+      // An eighth of it waits in memory, the others on the disk, or in memory as well where the folder is in memory itself.
+      { folder, mostInMemory: 120_000, highWaterBytes: 1024 },
     );
 
-    outbox.send(JSON.stringify({ seq: 1 }));
-    outbox.send(JSON.stringify({ seq: 2 }));
-    expect(outbox.getPendingBytes()).toBeGreaterThan(0);
+    for (const message of messages) outbox.send(message);
     expect(delivered.length).toBe(0);
 
     // Free socket buffer and notify drain
     buffered = 0;
     outbox.notifyDrain();
     await allDelivered;
-    expect(delivered).toEqual([JSON.stringify({ seq: 1 }), JSON.stringify({ seq: 2 })]);
+    expect(delivered).toEqual(messages);
     outbox.close();
+    expect(readdirSync(folder)).toEqual([]);
+    rmSync(folder, { recursive: true, force: true });
 
-    // Slow consumer exceeding maxPendingBytes gets closed with 1013 and onDropped count
+    // A client for which nowhere is room any more gets closed with 1013 and onDropped count
     let closedCode: number | undefined;
     let droppedCount = 0;
     const tightOutbox = new WebSocketOutbox(
@@ -384,12 +385,13 @@ describe('Spine durability, outbox worker, home lock & WS transport', () => {
         close: (code) => { closedCode = code; },
         getBufferedAmount: () => 50_000,
       },
-      128, // tiny 128-byte cap
-      (count) => { droppedCount = count; },
-      64,
+      { mostInMemory: 128, onDropped: (count) => { droppedCount = count; }, highWaterBytes: 64 },
     );
+    // On its way, waiting, and too much.
     tightOutbox.send('A'.repeat(100));
     tightOutbox.send('B'.repeat(100));
+    expect(closedCode).toBeUndefined();
+    tightOutbox.send('C'.repeat(100));
     expect(closedCode).toBe(1013);
     expect(droppedCount).toBeGreaterThan(0);
     // P2-6: sending after abort reports dropped count

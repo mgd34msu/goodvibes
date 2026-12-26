@@ -1,6 +1,5 @@
 import {
   assertSafePublicHttpsUrlResolved,
-  isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
   resolveSafePublicDestination,
@@ -8,6 +7,7 @@ import {
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
 import { movedText, refusalOf } from './refusals.ts';
+import { socketAddress } from './socket-address.ts';
 
 const UNRESOLVED_SECRET_REF_RE = /(?:^|[\s=,;:'"])(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:env|file):)/i;
 
@@ -173,25 +173,7 @@ export class DiscordGatewayClient {
   }
 
   private formatGatewayWsUrl(rawBase: string): string {
-    const parsed = new URL(rawBase);
-    if (parsed.username || parsed.password) {
-      throw new Error('Refused Discord gateway URL containing embedded credentials');
-    }
-    if (parsed.protocol !== 'wss:') {
-      throw new Error(`Refused non-TLS Discord gateway URL: ${parsed.protocol}`);
-    }
-    if (isRestrictedHost(parsed.hostname)) {
-      throw new Error(`Refused restricted host in Discord gateway URL: ${parsed.hostname}`);
-    }
-    const host = parsed.hostname.trim().toLowerCase().replace(/\.$/, '');
-    if (
-      host !== 'discord.gg'
-      && !host.endsWith('.discord.gg')
-      && host !== 'discord.com'
-      && !host.endsWith('.discord.com')
-    ) {
-      throw new Error(`Refused non-Discord gateway hostname: ${parsed.hostname}`);
-    }
+    const parsed = socketAddress('Discord', rawBase, ['discord.gg', 'discord.com']);
     if (!parsed.searchParams.has('v')) parsed.searchParams.set('v', '10');
     if (!parsed.searchParams.has('encoding')) parsed.searchParams.set('encoding', 'json');
     return parsed.toString();

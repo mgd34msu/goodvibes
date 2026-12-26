@@ -728,6 +728,7 @@ describe('codemode abort and interrupt', () => {
       const dir = makeTempDir('gv-r5-gitignore-');
       try {
         const ws = join(dir, 'ws');
+        mkdirSync(join(ws, '.git'), { recursive: true });
         mkdirSync(join(ws, 'foo'), { recursive: true });
         mkdirSync(join(ws, 'baz', 'foo'), { recursive: true });
         mkdirSync(join(ws, 'a', 'b'), { recursive: true });

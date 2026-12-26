@@ -146,7 +146,7 @@ export class GoodVibesClient {
     },
     (sessionId) => this.setState(this.withFiles(this.transport.state, sessionId)),
   );
-  private readonly waitingCalls = new Map<string, { readonly call: WaitingCall; readonly stop: () => void }>();
+  private readonly waitingCalls = new Map<string, { readonly call: WaitingCall; readonly stop: () => string | undefined }>();
   private readonly callLine: CallLine = {
     connection: () => this.currentConnection(),
     isInOrder: () => this.transport.ws !== null,
@@ -970,9 +970,17 @@ export class GoodVibesClient {
     return this.callUntilAnswered<TResult>(method, params, callOptions, callOptions.isRepeatable ?? callOptions.idempotencyKey !== undefined);
   }
 
-  /** Stops a call that takes long (`state.waitingCalls`), or the waiting for it when the service can't stop it. */
-  stopCall(callId: string): void {
-    this.waitingCalls.get(callId)?.stop();
+  /**
+   * Stops a call that takes long (`state.waitingCalls`), or the waiting for it when the service can't stop it. When only
+   * the waiting ended, it gives what to say of the work: the screen that made the call can be closed by now.
+   */
+  stopCall(callId: string): string | undefined {
+    return this.waitingCalls.get(callId)?.stop();
+  }
+
+  /** The same for several calls that are shown as one. */
+  stopCalls(callIds: readonly string[]): string | undefined {
+    return callIds.map((callId) => this.stopCall(callId)).find((said) => said !== undefined);
   }
 
   private async callUntilAnswered<TResult>(

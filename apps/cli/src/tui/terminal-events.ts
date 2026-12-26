@@ -1233,7 +1233,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     }
     const waiting = shownWaiting(tui)?.stops;
     if (waiting?.key.key === 'esc') {
-      waiting.run();
+      const said = waiting.run();
+      if (said) actions.setTransientStatus(said);
       return;
     }
     const suggestion = offeredNextMessage(tui);

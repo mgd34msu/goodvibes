@@ -54,7 +54,7 @@ export interface CallLine {
    * `giveUpAt`, and `closed` when nobody wants one any more.
    */
   readonly nextConnection: (failed: object | null, giveUpAt: number, signal: AbortSignal) => Promise<'same' | 'other' | 'none' | 'closed'>;
-  readonly onWaiting: (call: WaitingCall, stop: () => void) => void;
+  readonly onWaiting: (call: WaitingCall, stop: () => string | undefined) => void;
   readonly onEnded: (callId: string) => void;
 }
 
@@ -145,21 +145,29 @@ export async function callUntilAnswered(
     isStopping = false;
     work = 'goes on';
   };
-  /** The person no longer waits for a call that can't be stopped, or is being stopped already. */
-  const stopWaiting = (): void => {
-    if (!wasSent) stop(new StoppedCallError());
-    else if (isStopping) stop(new StoppedWaitingError('It is not known yet whether the work has stopped.'));
+  /** The person no longer waits for a call that can't be stopped, or is being stopped already. Gives what is said of the work, unless none was begun. */
+  const stopWaiting = (): string | undefined => {
+    if (!wasSent) {
+      stop(new StoppedCallError());
+      return undefined;
+    }
+    const goesOn = !isStopping && work === 'goes on' && line.connection() !== null;
+    const reason = new StoppedWaitingError(
+      isStopping ? 'It is not known yet whether the work has stopped.' : goesOn ? 'The work goes on.' : 'It is not known whether this was done.',
+    );
     // The service isn't told: by now it might be able to stop it, and the control said that it goes on.
-    else if (work === 'goes on' && line.connection() !== null) ending.abort(new StoppedWaitingError('The work goes on.'));
-    else stop(new StoppedWaitingError('It is not known whether this was done.'));
+    if (goesOn) ending.abort(reason);
+    else stop(reason);
+    return reason.message;
   };
   const showWaiting = (seen: WorkSeen): void => {
     work = seen;
     if (options.isShown) return;
     const canStop = seen === 'can stop' && !isStopping;
     line.onWaiting({ callId, method, since, canStop }, () => {
-      if (canStop) void askToStop();
-      else stopWaiting();
+      if (!canStop) return stopWaiting();
+      void askToStop();
+      return undefined;
     });
   };
   const onRunning = (canStop: boolean): void => {

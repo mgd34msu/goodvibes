@@ -407,9 +407,9 @@ export class GitSettingsCopy {
   }
 
   remove(): void {
-    // The second line is what `GitFiles` keeps there.
+    // The first one tells the next start that there is something to save. The second line is what `GitFiles` keeps there.
     for (const ending of [
-      '', '.of', '.before', '.link', '.next', '.never', '.hooks',
+      '.of', '', '.before', '.link', '.next', '.never', '.hooks',
       '.files', '.files.next', '.packed-refs', '.index', '.index.now', '.locks', '.again', '.HEAD', '.trees',
     ]) removeIfPossible(`${this.folder}${ending}`);
   }

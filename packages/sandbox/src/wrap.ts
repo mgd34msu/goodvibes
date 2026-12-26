@@ -14,7 +14,8 @@ import {
 import { fileWithBrowserFolders, otherBrowserFolders } from './browser-profiles.ts';
 import { databaseMounts } from './database-sockets.ts';
 import type { ForGit } from './git-box.ts';
-import { gitIdentityFolder, gitSettingsFiles } from './git-identity.ts';
+import { GIT_FOLDER_VARIABLE, gitThatFindsSettings } from './git-finds-settings.ts';
+import { closedGitSettings, gitIdentityFolder, gitSettingsCover, gitSettingsFiles } from './git-identity.ts';
 import { buildLandlockWrappedCommand } from './landlock.ts';
 import { detectLandlockHelper, processesOfHelper } from './landlock-helper.ts';
 import { wrapWithLinuxCgroup } from './linux-cgroup.ts';
@@ -1247,13 +1248,18 @@ export function wrapContainedCommand(
             ]))),
         ...mountsOf(cwdIsNestedReadOnly ? [] : [cwdIsReadOnly ? '--ro-bind' : '--bind', realCwd, realCwd]),
       ];
-      const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]);
 
       // In place of the settings of the computer, so that every other setting still comes before it. Only where Git leaves
       // those out, or the person's own settings files are covered, it takes their place: Git gives up when it can't open them.
       const settingsAreCovered = options.withoutSystemGitSettings === true
         || (realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots)));
       const gitIdentity = forGit?.settings ? null : gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], !settingsAreCovered);
+      const settingsForGit = forGit?.settings ?? (gitIdentity ? '/run/goodvibes-git/0' : null);
+      const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
+      const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome);
+      const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]).map((mount) => (
+        settingsCover !== null && mount.source === '/dev/null' && closedSettings.has(mount.path) ? { ...mount, source: settingsCover } : mount
+      ));
       const settingsMounts: readonly Mount[] = [
         ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: '/run/goodvibes-git' } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
@@ -1262,7 +1268,7 @@ export function wrapContainedCommand(
       ];
       const settingsArgs = [
         ...(settingsAreCovered || forGit?.settings
-          ? ['--setenv', 'GIT_CONFIG_GLOBAL', forGit?.settings ?? (gitIdentity ? '/run/goodvibes-git/0' : '/dev/null')]
+          ? ['--setenv', 'GIT_CONFIG_GLOBAL', settingsForGit ?? '/dev/null']
           : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : []),
         ...(options.settingsFolder ? ['HOME', 'XDG_CONFIG_HOME'].flatMap((name) => ['--setenv', name, '/run/goodvibes-settings']) : []),
       ];
@@ -1335,7 +1341,7 @@ export function wrapContainedCommand(
       const sharedCovers = helper?.canWatch
         ? [
             // A cover in a folder that is replaced stays: no other program gets at that folder.
-            ...covers.filter(({ path }) => !overlayDirs.has(dirname(path))).map(({ kind, source, path }) => ({ path, isReadable: kind === 'ro-bind' && source !== '/dev/null' })),
+            ...covers.filter(({ path }) => !overlayDirs.has(dirname(path))).map(({ kind, source, path }) => ({ path, isReadable: kind === 'ro-bind' && source !== '/dev/null' && source !== settingsCover })),
             // Until the command ends it can only read a new one: which folders are in it and what has to be closed isn't known.
             ...boundGitFolders.map(({ path }) => ({ path, isReadable: true })),
           ].flatMap((cover) => {
@@ -1413,13 +1419,18 @@ export function wrapContainedCommand(
     const decided = hasHelper && !options.noOtherPrograms ? gitFolders.filter((git) => git.writable).map(worktreesOf) : [];
     const rightsBefore = rightsOfWorktrees(decided);
     const gitSettings = hasHelper ? gitCopies?.copyGitSettings(writableGitFolders.map((git) => git.path)) : undefined;
-    const gitCommand = hasHelper ? undefined : gitCopies?.makeGitCommand(writableGitFolders.map((git) => ({
+    const ownGit = hasHelper ? undefined : gitCopies?.makeGitCommand(writableGitFolders.map((git) => ({
       real: git.path,
       top: git.top,
       never: ['config.worktree', ...[...git.fixed, ...git.missing].filter((path) => dirname(path) === git.path).map((path) => basename(path))],
     })), gitSettingsFile, isAlone);
+    // Nothing can stand in the place of a closed file here, so a Git that is started without the variables finds others by a script.
+    const script = hasHelper || ownGit || options.noOtherPrograms || realHome === '' ? null : gitThatFindsSettings(rawHome, gitSettingsFile, join(realCwd, '.git'));
+    const firstGit = ownGit ?? (script === null ? undefined : { folder: script, readable: [script], writable: [], env: {}, pushes: [] });
+    const gitCommand = firstGit && forGit ? { ...firstGit, env: { ...firstGit.env, [GIT_FOLDER_VARIABLE]: firstGit.folder } } : firstGit;
+    const settingsCover = hasHelper && realHome !== '' ? gitSettingsCover(realHome, gitSettingsFile === '/dev/null' ? null : gitSettingsFile) : null;
     const named = ownProgram ? throughOwnBun(argv, ownProgram) : argv;
-    const command = gitCommand ? withNamedGits(named, gitCommand) : named;
+    const command = ownGit ? withNamedGits(named, ownGit) : named;
     gitCopies?.begin([], [], true);
     const shared = hasHelper && sessionFolder ? sharedTmp(sessionFolder) : undefined;
     const release = {
@@ -1432,7 +1443,7 @@ export function wrapContainedCommand(
           }
         : {}),
       ...(gitCopies ? { keepFor: (pid: number) => gitCopies.keepFor(pid) } : {}),
-      ...(gitCommand ? { pushes: gitCommand.pushes } : {}),
+      ...(ownGit ? { pushes: ownGit.pushes } : {}),
     };
     if (seatbelt) {
       const seatbeltRoFiles: string[] = [];
@@ -1525,6 +1536,7 @@ export function wrapContainedCommand(
         homeDir: rawHome,
         ownProgram,
         gitIdentity,
+        settingsCover: settingsCover === null ? undefined : { file: settingsCover, places: closedGitSettings(realHome) },
         settingsFolder: options.settingsFolder,
         forGit,
         noOtherPrograms: options.noOtherPrograms,

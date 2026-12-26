@@ -23,8 +23,10 @@ import {
   endInstallation,
   exchangeWithPrevious,
   finishInstallation,
+  installingNow,
   isRealFolder,
   isSameAgain,
+  isUnfinished,
   keepAside,
   normalizeVersion,
   readPreviousVersionSidecar,
@@ -38,6 +40,8 @@ export { CRASH_LOOP_FAILED_START_THRESHOLD, normalizeVersion, writePreviousVersi
 
 /** Default post-boot uptime window (ms) required before a newly started daemon clears its failed-start record. */
 export const DEFAULT_BOOT_STABILITY_WINDOW_MS = 30_000;
+
+const INSTALLER_LOOK_MS = 100;
 
 export interface ParsedSemver {
   readonly major: number;
@@ -520,6 +524,23 @@ export class BootRollbackCoordinator {
         ? this.onlyThisStart(prev)
         : { failedStartTimestamps: [], startUnderway: undefined }),
     });
+  }
+
+  /**
+   * Waits while the installer puts a version in place, which would otherwise look like one that was cut off. Says so when
+   * it is another version that is in place then, and this start has to end.
+   */
+  async untilInstalled(): Promise<string | undefined> {
+    const [program] = this.targets;
+    if (!program) return undefined;
+    const folder = dirname(resolveCanonicalTargetPath(program.path));
+    const installing = installingNow(folder);
+    if (!installing) return undefined;
+    console.warn(`[goodvibes-daemon] The installer is putting GoodVibes ${installing.to} in place. The start goes on when it is done.`);
+    while (installingNow(folder)) await Bun.sleep(INSTALLER_LOOK_MS);
+    // It may have been cut off in the meantime.
+    if (isUnfinished(folder, installing.work) || this.isThisVersion(installing.to)) return undefined;
+    return `GoodVibes ${installing.to} is installed now and comes with the next start.`;
   }
 
   /**

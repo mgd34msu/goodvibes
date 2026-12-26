@@ -616,20 +616,17 @@ export function registerSystemRpcs(ctx: ModuleContext, daemon: DaemonContext): v
     const decisionModelAvailable = Boolean(live.currentJudgmentPort) && !failing;
     const withoutModel = (configuredLevel === 'medium' || configuredLevel === 'high') && !decisionModelAvailable;
     // An organisation's limit below Max keeps these levels from running things unasked.
-    const effectiveLevel: AutonomyLevel = !withoutModel
-      ? configuredLevel
-      : policy.clampPermissionMode('just-vibes') === 'just-vibes' ? 'max' : 'low';
+    const levelWithoutModel = policy.clampPermissionMode('just-vibes') === 'just-vibes' ? 'max' : 'low';
     return {
       configuredLevel,
-      effectiveLevel,
+      effectiveLevel: withoutModel ? levelWithoutModel : configuredLevel,
       decisionModelAvailable,
       /** Only while a model that is set does not answer: having none set needs no warning. */
       fallbackActive: withoutModel && failing,
-      ...(withoutModel
-        ? {
-            fallbackReason: `${why}, so this level acts like ${effectiveLevel === 'max' ? 'Max' : 'Low'}.`,
-          }
-        : {}),
+      /** Given at every level: where the level is chosen it says what Medium and High would do. */
+      ...(decisionModelAvailable
+        ? {}
+        : { fallbackReason: `${why}, so Medium and High act like ${levelWithoutModel === 'max' ? 'Max' : 'Low'}.` }),
     };
   };
 

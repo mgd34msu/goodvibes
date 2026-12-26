@@ -93,6 +93,7 @@ import type { ImportScreen } from './modals/import-conversations.ts';
 import type { Mail, MailScreen } from './modals/mail.ts';
 import type { PagedRows } from './paged-rows.ts';
 import type { PluginLogView } from './modals/plugin-log.ts';
+import type { DecisionModelState } from './modals/settings.ts';
 import type { UsageScreen } from './modals/usage.ts';
 import type { PickerItem } from './palette.ts';
 import {
@@ -293,7 +294,6 @@ export type ActiveWorkspaceModal =
       statusNotice?: string | undefined;
       pendingYoloConfirm?: boolean | undefined;
       providers?: ReadonlyArray<{ readonly id: string; readonly configured: boolean }> | undefined;
-      decisionModelAvailable?: boolean | undefined;
       mcpServerCount?: number | undefined;
       modulesEnabled?: number | undefined;
       modulesTotal?: number | undefined;
@@ -302,9 +302,6 @@ export type ActiveWorkspaceModal =
       readonly kind: 'autonomy';
       selectedIndex: number;
       confirmingYolo: boolean;
-      decisionModelAvailable?: boolean | undefined;
-      fallbackActive?: boolean | undefined;
-      fallbackReason?: string | undefined;
     }
   | {
       readonly kind: 'theme';
@@ -652,7 +649,8 @@ export interface TuiSessionState {
   search: CompositorSearchState;
   slashCompletionIndex: number;
   slashSelectionMoved: boolean;
-  autonomyFallbackActive: boolean;
+  /** As the service last said it; empty until then. */
+  decisionModel: DecisionModelState;
   gitDirty: boolean;
   lastSlashQuery: string;
   turnStartedAt: number | null;
@@ -963,7 +961,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     search: { active: false, query: '', matchIndex: 0 },
     slashCompletionIndex: 0,
     slashSelectionMoved: false,
-    autonomyFallbackActive: false,
+    decisionModel: {},
     gitDirty: false,
     lastSlashQuery: '',
     turnStartedAt: null,

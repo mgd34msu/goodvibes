@@ -21,6 +21,7 @@ import {
   type ModuleModalEntry,
   type SettingsModalEntry,
 } from '../modals.ts';
+import { DECISION_MODEL_ENTRY, openDecisionModel } from '../decision-model-screen.ts';
 import { chooseVersionEntry, isVersionEntry } from '../goodvibes-update.ts';
 import { doneNotice, failedNotice } from '../modals/notice.ts';
 import { MODULE_SWITCH_OVER_SSH, moduleBehind, setModuleSwitch, SIGN_IN_PROVIDERS, SIGN_IN_SETTING } from '../setting-switches.ts';
@@ -51,6 +52,10 @@ export function activateSettingsEntry(
   }
   if (isVersionEntry(entry)) {
     chooseVersionEntry(tui, actions, wm, entry.id);
+    return;
+  }
+  if (entry.id === DECISION_MODEL_ENTRY) {
+    openDecisionModel(tui, actions, wm);
     return;
   }
   if (entry.kind === 'action') {
@@ -142,15 +147,6 @@ export function activateSettingsEntry(
             wm.statusNotice = doneNotice(`${entry.label}: ${appliedLvl === 'yolo' ? 'YOLO!' : appliedLvl}`);
             actions.renderNow();
           }
-          void tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {})
-            .then((res) => {
-              if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && isLatestModalEntrySeq(wm, entry.id, seq) && res) {
-                wm.decisionModelAvailable = res.decisionModelAvailable;
-                tui.autonomyFallbackActive = Boolean(res.fallbackActive);
-                actions.renderNow();
-              }
-            })
-            .catch(() => {});
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
@@ -207,17 +203,6 @@ export function activateSettingsEntry(
         .then(() => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;
           tellOutcome(tui, actions, wm, doneNotice, `${entry.label}: ${nextChoice}`);
-          if (entry.settingKey === 'decision.policy') {
-            void tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {})
-              .then((res) => {
-                if (!tui.closed && tui.hostGen === hostGen && tui.activeWorkspaceModal === wm && isLatestModalEntrySeq(wm, entry.id, seq) && res) {
-                  wm.decisionModelAvailable = res.decisionModelAvailable;
-                  tui.autonomyFallbackActive = Boolean(res.fallbackActive);
-                  actions.renderNow();
-                }
-              })
-              .catch(() => {});
-          }
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen || !isLatestModalEntrySeq(wm, entry.id, seq)) return;

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInitialClientState, type ClientRuntimeState, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { SessionRecord } from '@goodvibes/contracts';
+import type { DecisionModelSettings } from '@goodvibes/contracts/decision-model';
 import { buildSlashCommandMap, buildWriteQuitCommitMessage, collectWriteQuitChanges, createBuiltinSlashCommands, executeWriteQuit, isVimQuitShortcut } from '../commands.ts';
 import { ComposerBuffer } from './composer.ts';
 import { buildScreenFrame, renderUserMessageCard } from './compositor.ts';
@@ -11,9 +12,17 @@ import { runFullScreenTuiSession, type FullScreenTuiController } from './session
 import { DEFAULT_DARK_TOKENS, resolveTuiTheme } from './themes.ts';
 import { stripAnsi } from './width.ts';
 
-function flushMicrotasks(): Promise<void> {
-  return new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 12; i += 1) await Promise.resolve();
 }
+
+const NO_DECISION_MODEL: DecisionModelSettings = {
+  main: { address: '', model: '', format: 'decision' },
+  usual: { address: 'https://decisions.example.com', model: 'decider' },
+  hosted: 'https://decisions.example.com',
+  fallbacks: [],
+  keys: [],
+};
 
 function makeFakeClient(
   initialState: ClientRuntimeState,
@@ -26,7 +35,8 @@ function makeFakeClient(
     subscribe: () => () => {},
     subscribeState: () => () => {},
     subscribeEvents: () => () => {},
-    call: (method: string, params?: Record<string, unknown>) => onCall(method, params ?? {}),
+    call: async (method: string, params?: Record<string, unknown>) => (
+      method === 'decision.model.get' ? NO_DECISION_MODEL : onCall(method, params ?? {})),
     loadSessionDetail: async () => {},
   };
   return fake as unknown as GoodVibesClient;
@@ -577,7 +587,8 @@ describe('TUI Redesign — main visual parity, bottom-aligned transcript, and in
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'autonomy.set')).toBe(true);
 
-      // Move down to Row 2 (`OS Contained Sandbox`): Autonomy slider MUST disappear, sandbox description MUST show, AND modal bounds MUST NOT JUMP!
+      // Move down past the decision model to the sandbox row: Autonomy slider MUST disappear, sandbox description MUST show, AND modal bounds MUST NOT JUMP!
+      ctrl!.feedInput('\x1b[B');
       ctrl!.feedInput('\x1b[B');
       await flushMicrotasks();
       const sandboxRowView = gridText(ctrl!);

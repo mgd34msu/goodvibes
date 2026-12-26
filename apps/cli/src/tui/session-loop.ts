@@ -1,5 +1,5 @@
 import { StringDecoder } from 'node:string_decoder';
-import { approvalDetailLabel, loadConnections } from '@goodvibes/client-runtime';
+import { approvalDetailLabel, loadConnections, loadDecisionModel } from '@goodvibes/client-runtime';
 import {
   AUTONOMY_LEVELS,
   autonomyLevelToPermissionMode,
@@ -68,6 +68,7 @@ import { refreshChannels } from './channel-screen.ts';
 import { refreshSchedules } from './schedule-screen.ts';
 import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
+import { decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -107,6 +108,7 @@ import {
   type SubscriptionAuthKind,
 } from './modals.ts';
 import { doneNotice, failedNotice } from './modals/notice.ts';
+import type { DecisionModelState } from './modals/settings.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
 import {
   classifyLuminance,
@@ -251,14 +253,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
   const refreshAutonomyFallback = (): void => {
     const hostGen = tui.hostGen;
-    void tui.client.call<{ fallbackActive?: boolean }>('autonomy.get', {})
+    void tui.client.call<DecisionModelState>('autonomy.get', {})
       .then((res) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        const next = Boolean(res?.fallbackActive);
-        if (next !== tui.autonomyFallbackActive) {
-          tui.autonomyFallbackActive = next;
-          renderNow();
-        }
+        tui.decisionModel = res ?? {};
+        renderNow();
       })
       .catch(() => {});
   };
@@ -1043,23 +1042,14 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     renderNow();
 
     if (kind === 'autonomy') {
-      const res = await tui.client.call<{
-        configuredLevel?: AutonomyLevel;
-        effectiveLevel?: AutonomyLevel;
-        decisionModelAvailable?: boolean;
-        fallbackActive?: boolean;
-        fallbackReason?: string;
-      }>('autonomy.get', {}).catch(() => null);
+      const res = await tui.client.call<DecisionModelState & { configuredLevel?: AutonomyLevel }>('autonomy.get', {}).catch(() => null);
       if (isStaleOpen()) return;
       const curLvl = res?.configuredLevel ?? getCurrentAutonomyLevel(tui);
-      tui.autonomyFallbackActive = Boolean(res?.fallbackActive);
+      tui.decisionModel = res ?? {};
       tui.activeWorkspaceModal = {
         kind: 'autonomy',
         selectedIndex: Math.max(0, AUTONOMY_LEVELS.indexOf(curLvl)),
         confirmingYolo: false,
-        decisionModelAvailable: res?.decisionModelAvailable,
-        fallbackActive: res?.fallbackActive,
-        fallbackReason: res?.fallbackReason,
       };
       syncSpinner();
       renderNow();
@@ -1168,6 +1158,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         programSwitches,
         historyRes,
         languageRes,
+        decisionModel,
       ] = await Promise.all([
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'model.reasoningEffort' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'context.autoCompactThreshold' }).catch(() => null),
@@ -1179,7 +1170,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showThinking' }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: 'display.showUsage' }).catch(() => null),
         tui.client.call<{ modules?: Array<{ id?: string; enabled: boolean; builtIn?: boolean }> }>('modules.list', {}).catch(() => null),
-        tui.client.call<{ fallbackActive?: boolean; decisionModelAvailable?: boolean }>('autonomy.get', {}).catch(() => null),
+        tui.client.call<DecisionModelState>('autonomy.get', {}).catch(() => null),
         tui.client.call<{ providers?: Array<{ id: string; configured: boolean }> }>('providers.list', { waitForPlugins: false }).catch(() => null),
         tui.client.call<{ servers?: Array<unknown> }>('mcp.servers.list', {}).catch(() => null),
         Promise.all([...PROGRAM_SWITCHES, ...USAGE_SWITCHES].map(async (option): Promise<SettingsModalEntry> => {
@@ -1196,9 +1187,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })),
         tui.client.call<{ value?: unknown }>('settings.get', { key: HISTORY_AS_TEXT.key }).catch(() => null),
         tui.client.call<{ value?: unknown }>('settings.get', { key: SPEECH_LANGUAGE_SETTING }).catch(() => null),
+        loadDecisionModel((method, params) => tui.client.call(method, params)).catch(() => undefined),
       ]);
       if (isStaleOpen()) return;
-      tui.autonomyFallbackActive = Boolean(autonomyRes?.fallbackActive);
+      tui.decisionModel = autonomyRes ?? {};
       const optInMods = (modRes?.modules ?? []).filter((m) => !m.builtIn);
       const enabledModCount = optInMods.filter((m) => m.enabled).length;
       const mcpServerCount = mcpRes?.servers?.length ?? 0;
@@ -1247,6 +1239,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           value: curAutonomy,
           choices: [...AUTONOMY_LEVELS],
         },
+        decisionModelEntry(decisionModel),
         {
           id: 'toggle:sandbox',
           category: 'Autonomy',
@@ -1530,7 +1523,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         topicIndex: 0,
         focusRegion: 'rows',
         providers: providersRes?.providers,
-        decisionModelAvailable: autonomyRes?.decisionModelAvailable,
         mcpServerCount,
         modulesEnabled: enabledModCount,
         modulesTotal: optInMods.length,
@@ -1996,11 +1988,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const prevAutonomy = tui.explicitAutonomyOverride;
     const prevMode = tui.activeModeOverride;
     try {
-      const setRes = await tui.client.call<{
-        level?: string;
-        permissionMode?: PermissionMode;
-        fallbackActive?: boolean;
-      }>('autonomy.set', { level: nextLvl });
+      const setRes = await tui.client.call<DecisionModelState & { level?: string; permissionMode?: PermissionMode }>('autonomy.set', { level: nextLvl });
       if (tui.closed || tui.hostGen !== hostGen || autonomyApplySeq !== seq) return;
       const appliedLvl = (setRes?.level ? parseAutonomyLevel(setRes.level) : null) ?? nextLvl;
       const appliedMode = setRes?.permissionMode ?? autonomyLevelToPermissionMode(appliedLvl);
@@ -2023,7 +2011,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       tui.explicitAutonomyOverride = appliedLvl;
       deps.onAutonomyLevelChanged?.(appliedLvl);
       if (setRes && typeof setRes.fallbackActive === 'boolean') {
-        tui.autonomyFallbackActive = setRes.fallbackActive;
+        tui.decisionModel = setRes;
       } else {
         refreshAutonomyFallback();
       }
@@ -2798,6 +2786,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.purchaseChanges !== prevState.purchaseChanges) refreshPurchases(tui);
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
+    if (reconnectedNow) refreshDecisionModel(tui, actions);
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;
     scheduleRender('frame');
@@ -2965,15 +2954,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
 
     // Hydrate daemon's authoritative 6-level autonomy state (`off..yolo`, distinguishing `medium` vs `high`) + fallback posture
     const startupHostGen = tui.hostGen;
-    void tui.client.call<{ level?: string; fallbackActive?: boolean }>('autonomy.get', {})
+    void tui.client.call<DecisionModelState & { level?: string }>('autonomy.get', {})
       .then((res) => {
         if (tui.closed || tui.hostGen !== startupHostGen) return;
-        let dirty = false;
-        const nextFallback = Boolean(res?.fallbackActive);
-        if (nextFallback !== tui.autonomyFallbackActive) {
-          tui.autonomyFallbackActive = nextFallback;
-          dirty = true;
-        }
+        let dirty = Boolean(res?.fallbackActive);
+        tui.decisionModel = res ?? {};
         if (tui.explicitAutonomyOverride === undefined) {
           const parsed = res?.level ? parseAutonomyLevel(res.level) : null;
           if (parsed && !tui.sawSettingsUpdate) {

@@ -186,7 +186,7 @@ export function getContextInspectorData(s: TuiSessionState): {
 const listNumbers = new WeakMap<object, number>();
 let lastListNumber = 0;
 
-/** A number for a list as it was loaded: another one means other contents. */
+/** A number for a list or an answer as it was loaded: another one means other contents. */
 function keyOf(list: object): number {
   const known = listNumbers.get(list);
   if (known !== undefined) return known;
@@ -255,12 +255,12 @@ function computeWorkspaceModalCacheKey(
       const curSess = getActiveSession(s);
       const tick = lvl === 'yolo' ? s.compositor.getSpinnerTick() : 0;
       const vals = wm.entries.map((e) => (isVersionEntry(e) ? `${e.value} ${e.description}` : e.value)).join('|');
-      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${s.autonomyFallbackActive ? 1 : 0}|${wm.decisionModelAvailable ? 1 : 0}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${vals}`;
+      return `${base}|${wm.query}|${wm.selectedIndex}|${wm.topicIndex}|${wm.focusRegion}|${wm.statusNotice ?? ''}|${lvl}|${keyOf(s.decisionModel)}|${tick}|${s.gitDirty ? 1 : 0}|${curSess.branchName ?? ''}|${st.sessions.length}|${st.connection}|${wm.mcpServerCount ?? ''}|${wm.modulesEnabled ?? ''}/${wm.modulesTotal ?? ''}|${vals}`;
     }
     case 'autonomy': {
       const lvl = getCurrentAutonomyLevel(s);
       const tick = wm.selectedIndex === 5 ? s.compositor.getSpinnerTick() : 0;
-      return `${base}|${lvl}|${wm.selectedIndex}|${wm.confirmingYolo ? 1 : 0}|${wm.decisionModelAvailable ? 1 : 0}|${wm.fallbackActive ? 1 : 0}|${wm.fallbackReason ?? ''}|${tick}`;
+      return `${base}|${lvl}|${wm.selectedIndex}|${wm.confirmingYolo ? 1 : 0}|${keyOf(s.decisionModel)}|${tick}`;
     }
     case 'theme':
       return `${base}|${wm.themes.length}|${wm.selectedIndex}`;
@@ -554,8 +554,7 @@ function buildWorkspaceModalLayerUncached(
     const st = s.client.getState();
     const liveContext: SettingsLiveContext = {
       autonomyLevel: getCurrentAutonomyLevel(s),
-      fallbackActive: s.autonomyFallbackActive,
-      decisionModelAvailable: wm.decisionModelAvailable,
+      decisionModel: s.decisionModel,
       spinnerTick: s.compositor.getSpinnerTick(),
       providers: wm.providers,
       activeTheme: theme,
@@ -592,9 +591,7 @@ function buildWorkspaceModalLayerUncached(
       currentLevel: getCurrentAutonomyLevel(s),
       selectedIndex: wm.selectedIndex,
       confirmingYolo: wm.confirmingYolo,
-      decisionModelAvailable: wm.decisionModelAvailable,
-      fallbackActive: wm.fallbackActive,
-      fallbackReason: wm.fallbackReason,
+      decisionModel: s.decisionModel,
       spinnerTick: s.compositor.getSpinnerTick(),
       isLight,
       tokens,
@@ -817,7 +814,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
       where: formatActiveHostChrome(s),
       ...(contextPercent !== undefined ? { contextPercent } : {}),
       conversationTotal: shownConversationTotal(s),
-      fallbackActive: s.autonomyFallbackActive,
+      fallbackActive: s.decisionModel.fallbackActive,
       ...(isTurnRunning(s)
         ? {
             throbberText: describeRunning(s),

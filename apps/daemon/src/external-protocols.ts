@@ -829,10 +829,6 @@ export class ExternalProtocolsHandler {
             if (closed) return false;
             flushPending();
             if (closed) return false;
-            if (chunk.byteLength > maxPendingBytes) {
-              abortAndClose();
-              return false;
-            }
             if (pendingChunks.length === 0 && (controller.desiredSize === null || controller.desiredSize > 0)) {
               try {
                 controller.enqueue(chunk);
@@ -843,10 +839,11 @@ export class ExternalProtocolsHandler {
               }
             }
             // Enforce strict per-stream pending event count and byte caps; close and abort
-            // stalled readers on overflow so slow SSE consumers cannot exhaust daemon memory.
+            // stalled readers on overflow so slow SSE consumers cannot exhaust daemon memory. A single
+            // piece of a long reply that is larger than that waits for its reader.
             if (
-              pendingChunks.length >= maxPendingEvents
-              || pendingBytes + chunk.byteLength > maxPendingBytes
+              pendingChunks.length > 0
+              && (pendingChunks.length >= maxPendingEvents || pendingBytes + chunk.byteLength > maxPendingBytes)
             ) {
               abortAndClose();
               return false;

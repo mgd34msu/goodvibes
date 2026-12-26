@@ -21,14 +21,11 @@ import {
   approvalKind,
   approvedText,
   backgroundWorkLine,
-  begunMention,
   chooseProgramModel,
-  completeMention,
   createInitialClientState,
   elsewhereLine,
   GoodVibesRpcError,
   isStopping,
-  mentionOf,
   newIdempotencyKey,
   nameOfProgram,
   programState,
@@ -120,6 +117,7 @@ import {
   reconcileTurnFailures,
   savePersistedTurnFailures,
 } from '../lib/turn-failure.ts';
+import { useBegunMention } from '../lib/use-begun-mention.ts';
 import { useModelOptions } from '../lib/use-model-options.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { setWakeSettingsInStorage } from '../lib/voice/wake-settings.ts';
@@ -953,8 +951,7 @@ export function ChatView(props: {
     setSlashIndex(0);
   }, [slashMatches.length, composer]);
 
-  const mention = useMemo(() => begunMention(composer), [composer]);
-  const applyMention = (path: string): void => setComposer((draft) => completeMention(draft, mentionOf(path)));
+  const mention = useBegunMention(composer, setComposer);
 
   const ingestFiles = async (fileList: FileList | readonly File[]): Promise<void> => {
     const next: DraftFile[] = [];
@@ -2108,9 +2105,9 @@ export function ChatView(props: {
             </div>
           )}
 
-          {mention !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedMentionAt !== composer && (
+          {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedMentionAt !== composer && (
             <Suspense fallback={null}>
-              <FileMentionList client={client} folder={activeCwd || '.'} begun={mention} keys={mentionKeys} onPick={applyMention} />
+              <FileMentionList client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onPick={mention.insert} />
             </Suspense>
           )}
 
@@ -2147,6 +2144,7 @@ export function ChatView(props: {
             </button>
           )}
           <textarea
+            ref={mention.box}
             className={offeredText !== undefined ? 'gv-suggested' : undefined}
             placeholder={
               isTurnActive

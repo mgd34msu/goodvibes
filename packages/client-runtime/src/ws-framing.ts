@@ -8,7 +8,9 @@ import type {
 
 const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
 const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
-const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
+/** What the service sends in one message or event at most, see the constant of this name in the contracts. */
+export const WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS = 500 * 1024 * 1024;
+const WEBSOCKET_MAX_CHUNKS = Math.ceil(WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS);
 
 function parseWsChunkFrame(value: unknown): WsChunkFrame | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -164,7 +166,7 @@ export function reassembleIncomingWsMessage(
   chunkState: PendingChunkStream,
   raw: string,
 ): { readonly frame: unknown; readonly byteLength: number } | undefined {
-  if (raw.length > WEBSOCKET_MAX_MESSAGE_CHARS) return undefined;
+  if (raw.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS) return undefined;
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(raw);
@@ -183,12 +185,12 @@ export function reassembleIncomingWsMessage(
     return undefined;
   }
   const { id, index, final, data } = chunk;
-  const maxChunkParts = Math.ceil(WEBSOCKET_MAX_MESSAGE_CHARS / WEBSOCKET_CHUNK_CHARS) + 16;
+  const maxChunkParts = WEBSOCKET_MAX_CHUNKS + 16;
   if (
     data.length > WEBSOCKET_CHUNK_CHARS
     || index !== chunkState.parts.length
     || (chunkState.id !== undefined && id !== chunkState.id)
-    || chunkState.chars + data.length > WEBSOCKET_MAX_MESSAGE_CHARS
+    || chunkState.chars + data.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS
     || (!final && data.length === 0)
     || chunkState.parts.length >= maxChunkParts
   ) {
@@ -206,6 +208,12 @@ export function reassembleIncomingWsMessage(
   } catch {
     return undefined;
   }
+}
+
+/** The number of the event in a frame of the service; 0 when it is none, or has none. */
+export function eventSeqIn(frame: unknown): number {
+  const { kind, envelope } = frame as { readonly kind?: unknown; readonly envelope?: { readonly seq?: unknown } | null };
+  return kind === 'event' && typeof envelope?.seq === 'number' ? envelope.seq : 0;
 }
 
 export function decodeIncomingWirePayload<T>(
@@ -318,6 +326,8 @@ export interface ClientTransportContext {
   handleFrame(frame: WsServerFrame, rawByteLength?: number): void;
   sendFrame(frame: WsClientFrame): void;
   triggerSnapshotResync(): void;
+  /** Goes on behind an event that can't be taken in, and has what is shown loaded anew. 0 for one without a number. */
+  skipEvent(seq: number): void;
   scheduleMultiRouteReconnect(): void;
   /** Looks for a socket to take over from an event stream, until that ends. */
   seekSocket(stream: AbortSignal): void;

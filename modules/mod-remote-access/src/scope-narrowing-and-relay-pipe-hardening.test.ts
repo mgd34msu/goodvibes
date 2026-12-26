@@ -195,7 +195,7 @@ describe('Wildcard scope narrowing and relay pipe/registration hardening', () =>
     db.close();
   });
 
-  test('oversized stream-data frame delivers terminal stream-close error instead of dropping on self-aborted signal', async () => {
+  test('a chunk of a stream that no relay message can hold reaches the client whole', async () => {
     const { identity } = await generateRelayIdentity();
     const srv = new RelayServer({ maxMessageBytes: 256 * 1024 });
 
@@ -226,32 +226,15 @@ describe('Wildcard scope narrowing and relay pipe/registration hardening', () =>
     });
     await client.connect();
 
-    let streamClosedReason: string | undefined;
-    await new Promise<void>((resolve, reject) => {
-      const done = client.request({
-        method: 'GET',
-        path: '/api/events',
-        headers: {},
-        stream: {
-          onData: () => {},
-          onClose: (err) => {
-            streamClosedReason = err;
-            resolve();
-          },
-        },
-      });
-      done.catch((err) => {
-        if (!streamClosedReason) {
-          streamClosedReason = err instanceof Error ? err.message : String(err);
-        }
-        resolve();
-      });
-      // Safety net so test fails quickly if stream-close is dropped
-      setTimeout(() => reject(new Error('stream-close frame was dropped (client hung)')), 3000).unref?.();
+    let received = 0;
+    await client.request({
+      method: 'GET',
+      path: '/api/events',
+      headers: {},
+      stream: { onData: (chunk) => { received += chunk.byteLength; } },
     });
 
-    expect(streamClosedReason).toBeDefined();
-    expect(streamClosedReason).toContain('exceeds maximum message size');
+    expect(received).toBe(25 * 1024 * 1024);
 
     client.close();
     reg.stop();

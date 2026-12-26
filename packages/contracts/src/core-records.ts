@@ -167,7 +167,7 @@ export const AttachmentRecordSchema = z.object({
   textPath: z.string().max(4096).optional(),
   /** The attached file itself, when `path` is a picture made of it. */
   originalPath: z.string().max(4096).optional(),
-  /** `dataBase64` was too large to come along, see `LARGE_FILE_CHARS`. `session.file` has it. */
+  /** `dataBase64` was too large to come along, see `STREAM_FILES_CHARS`. `session.file` has it. */
   dataLeftOut: z.boolean().optional(),
 });
 export type AttachmentRecord= z.infer<typeof AttachmentRecordSchema>;

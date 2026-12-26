@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, lstatSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_MESSAGE_CHARS, unrefTimer } from '@goodvibes/contracts';
+import {
+  WEBSOCKET_CHUNK_CHARS,
+  WEBSOCKET_MAX_MESSAGE_CHARS,
+  WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
+  unrefTimer,
+} from '@goodvibes/contracts';
 
 const OUTBOX_DIR_PREFIX = 'gv-ws-outbox-';
 
@@ -68,8 +73,8 @@ export function sweepStaleWebSocketOutboxes(baseTmpDir: string = tmpdir()): numb
  */
 
 export function* encodeWebSocketMessage(text: string): Generator<string> {
-  if (text.length > WEBSOCKET_MAX_MESSAGE_CHARS) {
-    throw new Error(`WebSocket message of ${text.length} characters exceeds the ${WEBSOCKET_MAX_MESSAGE_CHARS} character limit`);
+  if (text.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS) {
+    throw new Error(`WebSocket message of ${text.length} characters exceeds the ${WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS} character limit`);
   }
   if (text.length <= WEBSOCKET_CHUNK_CHARS) {
     yield text;

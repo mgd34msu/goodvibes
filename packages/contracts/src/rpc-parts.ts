@@ -21,10 +21,13 @@ export const MAX_RPC_PARTS = 4096;
 export const RPC_RESEND_WITHIN_MS = 10 * 60_000;
 
 /**
- * A file with more than this in base64 is left out of the messages that go over a relay or an event stream. Loaded by
- * itself, it does not hold up what comes after it.
+ * How much of its files a message brings along over a relay or an event stream, in characters of base64 for all of them
+ * together. What is over that is left out and loaded by itself, so that it does not hold up what comes after it.
  */
-export const LARGE_FILE_CHARS = 256 * 1024;
+export const STREAM_FILES_CHARS = 256 * 1024;
+
+/** The same over a WebSocket. */
+export const SOCKET_FILES_CHARS = 4 * 1024 * 1024;
 
 export interface RpcParts {
   readonly id: string;

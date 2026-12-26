@@ -20,7 +20,9 @@ import {
   permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
   sameValues,
+  STREAM_FILES_CHARS,
   THINKING_OPTION,
+  withFilesUpTo,
   withValue,
   type AttachmentRecord,
   type DriverId,
@@ -96,7 +98,6 @@ import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { applyArrivedSecurity, collectSecurityStateForSession } from './handoff-v2.ts';
-import { withoutLargeFiles } from './large-files.ts';
 import { storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
@@ -828,10 +829,13 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       before: z.string().min(1).optional(),
       /** Without the contents of large files, which `session.file` has. */
       filesLater: z.boolean().optional(),
+      /** The same, with a size of its own: how much of the files of each message comes along, in characters of base64. */
+      filesUpTo: z.number().int().nonnegative().optional(),
     }),
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const caller = requestPrincipalStorage.getStore();
+      const room = p.filesUpTo ?? (p.filesLater ? STREAM_FILES_CHARS : Infinity);
       const detail = await sink.getSessionDetailAsync(
         p.sessionId,
         p.maxChars !== undefined ? { maxChars: p.maxChars, before: p.before } : undefined,
@@ -842,7 +846,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       return sanitizeSessionDetailForPrincipal(
         {
           ...detail,
-          ...(p.filesLater ? { messages: detail.messages.map(withoutLargeFiles), queued: detail.queued.map(withoutLargeFiles) } : {}),
+          messages: detail.messages.map((message) => withFilesUpTo(message, room)),
+          queued: detail.queued.map((item) => withFilesUpTo(item, room)),
           ...(suggestion ? { suggestion } : {}),
           ...(activity ? { activity } : {}),
           // Part of the settings, which these callers do not see.

@@ -19,12 +19,15 @@ import type {
   WsServerFrame,
 } from '@goodvibes/contracts';
 import {
+  eventWithFilesUpTo,
   getEventDomain,
   MODULE_HTTP_AUTH_MODES,
   MODULE_HTTP_METHODS,
   MODULE_HTTP_SCOPE_PATTERN,
   OUTBOX_REPLAY_CLASSES,
   RPC_PARTS_PATH,
+  SOCKET_FILES_CHARS,
+  WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS,
   WsClientFrameSchema,
 } from '@goodvibes/contracts';
 import type { EventSink } from './event-sink.ts';
@@ -978,8 +981,14 @@ export interface WsRpcRejection {
   readonly next?: readonly string[] | undefined;
 }
 
+/** What an adapter returns for a frame that no message can hold (`WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS`). Nothing was sent. */
+export const WS_FRAME_TOO_LARGE = 'too-large';
+
 export interface WsConnectionAdapter {
-  /** Send a frame to the client. Returning `false` signals a revoked/closed client and detaches it immediately. */
+  /**
+   * Send a frame to the client. Returning `false` signals a revoked/closed client and detaches it immediately, and
+   * `WS_FRAME_TOO_LARGE` that something else has to go out in its place.
+   */
   send(frame: WsServerFrame): unknown;
   /** Optional pre-serialized frame delivery path used for WeakMap-memoized fanout and outbox backpressure. Returning `false` signals a revoked/closed client and detaches it immediately. */
   sendRaw?: ((serializedFrame: string) => unknown) | undefined;
@@ -1123,7 +1132,7 @@ export class KernelWsHub {
       return cached;
     }
     this.memoMisses += 1;
-    const serialized = JSON.stringify({ kind: 'event', envelope } satisfies WsServerFrame);
+    const serialized = JSON.stringify({ kind: 'event', envelope: eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) } satisfies WsServerFrame);
     this.serializedFrameCache.set(envelope, serialized);
     return serialized;
   }
@@ -1142,7 +1151,16 @@ export class KernelWsHub {
     if (!this.clients.has(client)) return false;
     try {
       const result = client.adapter.send(frame);
-      if (result === false) {
+      if (result === WS_FRAME_TOO_LARGE && frame.kind === 'rpc.response' && frame.ok) {
+        // Without an answer the client would ask the same again on the next connection
+        return this.sendFrame(client, {
+          kind: 'rpc.response',
+          requestId: frame.requestId,
+          ok: false,
+          error: { code: 'RESPONSE_TOO_LARGE', message: 'The answer is too large to be sent', status: 413 },
+        });
+      }
+      if (result === false || result === WS_FRAME_TOO_LARGE) {
         this.dropClient(client);
         return false;
       }
@@ -1156,9 +1174,11 @@ export class KernelWsHub {
   private deliverEvent(client: ClientSubState, envelope: EventEnvelope): boolean {
     if (!this.clients.has(client)) return false;
     try {
-      const delivered = client.adapter.sendRaw
-        ? client.adapter.sendRaw(this.getSerializedEventFrame(envelope))
-        : client.adapter.send({ kind: 'event', envelope });
+      const delivered = this.sendEvent(client, envelope);
+      if (delivered === WS_FRAME_TOO_LARGE) {
+        this.startOver(client, envelope.seq);
+        return false;
+      }
       if (delivered === false) {
         this.dropClient(client);
         return false;
@@ -1169,6 +1189,24 @@ export class KernelWsHub {
       this.dropClient(client);
       return false;
     }
+  }
+
+  private sendEvent({ adapter }: ClientSubState, envelope: EventEnvelope): unknown {
+    if (!adapter.sendRaw) return adapter.send({ kind: 'event', envelope: eventWithFilesUpTo(envelope, SOCKET_FILES_CHARS) });
+    const serialized = this.getSerializedEventFrame(envelope);
+    return serialized.length > WEBSOCKET_MAX_SERVICE_MESSAGE_CHARS ? WS_FRAME_TOO_LARGE : adapter.sendRaw(serialized);
+  }
+
+  /** An event can't be sent: the client starts over behind it, and loads the conversation that it shows anew. */
+  private startOver(client: ClientSubState, seq: number): void {
+    // Live pieces have no number, and what they are of comes from the log
+    if (seq === 0) return;
+    if (!this.sendFrame(client, { kind: 'gap', expectedSeq: seq, currentSeq: this.sink.getCurrentSeq() })) return;
+    void this.handleFrame(client, {
+      kind: 'subscribe',
+      ...(client.sessionFilter ? { sessionId: client.sessionFilter } : {}),
+      ...(client.domainFilter ? { domains: [...client.domainFilter] } : {}),
+    }, {}).catch(() => this.dropClient(client));
   }
 
   getMetrics(): KernelWsHubMetrics {

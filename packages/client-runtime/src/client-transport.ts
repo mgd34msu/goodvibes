@@ -34,6 +34,7 @@ import {
   decodeIncomingWirePayload,
   detachRelayTunnel,
   endOldStream,
+  eventSeqIn,
   reassembleIncomingWsMessage,
   resetChunkState,
   stopHeartbeat,
@@ -509,7 +510,8 @@ export function adoptConnectedWebSocket(
       const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
       ctx.handleFrame(decoded.payload as WsServerFrame, decoded.effectiveBytes);
     } catch {
-      // Ignore malformed, decompression-bomb, or excessively nested server frame
+      // A malformed, decompression-bomb, or excessively nested server frame
+      ctx.skipEvent(eventSeqIn(assembled.frame));
     }
   });
   ws.addEventListener('close', () => {
@@ -1147,7 +1149,8 @@ function attachSocket(
       const decoded = decodeIncomingWirePayload(ctx.options.compact, assembled.frame, assembled.byteLength);
       ctx.handleFrame(decoded.payload as WsServerFrame, decoded.effectiveBytes);
     } catch {
-      // Ignore malformed, decompression-bomb, or excessively nested server frame so WS message listener never throws uncaught
+      // A malformed, decompression-bomb, or excessively nested server frame. The listener never throws.
+      ctx.skipEvent(eventSeqIn(assembled.frame));
     }
   });
 

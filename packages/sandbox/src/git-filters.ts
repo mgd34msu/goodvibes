@@ -9,7 +9,7 @@ import {
 import { explainHookName } from './git-identity.ts';
 import { isPathAtOrInside } from './paths.ts';
 import { PrivateFolder } from './private-folder.ts';
-import { foldersOfPerson } from './session-folder.ts';
+import { foldersOfPerson, temporaryPath } from './session-folder.ts';
 import { runContained } from './spawn.ts';
 import { wrapContainedCommand, type WrappedCommand } from './wrap.ts';
 
@@ -241,8 +241,7 @@ function sandboxedScript(
   isolateNetwork: boolean,
   sessionFolder: string,
 ): Pick<WrappedCommand, 'release' | 'keepFor'> & { readonly script: string } {
-  const onDisk = join(sessionFolder, 'tmp');
-  const temp = detectBubblewrapPath() ? '/tmp' : onDisk;
+  const temp = detectBubblewrapPath() ? '/tmp' : temporaryPath(sessionFolder);
   // Git puts the quoted name of the file where %f stands. Here it goes in as the first argument of the shell.
   const command = key === 'process'
     ? program.command
@@ -254,7 +253,7 @@ function sandboxedScript(
     extraRwBinds: [commonDir],
     // What is in sight already would be read-only as a mount of its own.
     extraRoBinds: outOfSight(program.shown),
-    privateTmpDir: onDisk,
+    privateTmpDir: join(sessionFolder, 'tmp'),
     sessionFolder,
   });
   const script = `${wrapped.sandboxBackend === 'landlock' ? 'export BUN_BE_BUN=1\n' : ''}exec ${wrapped.cmd.map(quote).join(' ')} "$@"\n`;

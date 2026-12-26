@@ -140,11 +140,11 @@ function containsRun(segments: readonly string[], run: readonly string[]): boole
 }
 
 /**
- * The part of `segments` below the agent's own worktree, or all of them. The worktree lies inside GoodVibes'
- * data folder, which is no reason to treat a file in it as GoodVibes' own.
+ * The part of `segments` below one of the agent's own folders, or all of them. Its worktree and its temporary folder lie
+ * inside GoodVibes' data folder, which is no reason to treat a file in them as GoodVibes' own.
  */
-function belowOwnWorktree(segments: readonly string[], ownWorktree: readonly string[]): readonly string[] {
-  for (const own of ownWorktree) {
+function belowOwnFolder(segments: readonly string[], ownFolders: readonly string[]): readonly string[] {
+  for (const own of ownFolders) {
     const root = segmentsOf(own).map((segment) => segment.toLowerCase());
     if (segments.length >= root.length && root.every((word, at) => segments[at] === word)) {
       return segments.slice(root.length);
@@ -232,13 +232,13 @@ function globPathCanEncloseRunByItselfFolder(
 export function pathRunsByItself(
   targetPath: string,
   searchPath: readonly string[] = [],
-  ownWorktree: readonly string[] = [],
+  ownFolders: readonly string[] = [],
 ): boolean {
   const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
   const name = segments.at(-1);
   if (name === undefined) return false;
   if (NAMES.has(name) || ENDINGS.some((ending) => name.endsWith(ending) && name.length > ending.length)) return true;
-  const inProject = belowOwnWorktree(segments, ownWorktree);
+  const inProject = belowOwnFolder(segments, ownFolders);
   if (FOLDERS_LOWER.some((run) => containsRun(inProject, run))) return true;
   const normal = `/${segments.join('/')}`;
   return searchPath.some((folder) => {
@@ -265,7 +265,7 @@ function posixGlobMatchesSegment(patternSeg: string, targetSeg: string): boolean
 function globPathCanRunByItself(
   targetPath: string,
   searchPath: readonly string[] = [],
-  ownWorktree: readonly string[] = [],
+  ownFolders: readonly string[] = [],
 ): boolean {
   const segments = segmentsOf(targetPath).map((segment) => segment.toLowerCase());
   const name = segments.at(-1);
@@ -278,7 +278,7 @@ function globPathCanRunByItself(
       if (posixGlobMatchesSegment(name, `x${ending}`)) return true;
     }
   }
-  const inProject = belowOwnWorktree(segments, ownWorktree);
+  const inProject = belowOwnFolder(segments, ownFolders);
   for (const run of FOLDERS_LOWER) {
     for (let at = 0; at + run.length <= inProject.length; at += 1) {
       if (inProject.slice(at, at + run.length).every(isOnlyWildcards)) continue;
@@ -315,7 +315,7 @@ export function writesRunByItself(
   searchPath: readonly string[] = [],
   homeDir?: string,
   isDirectoryTree = false,
-  ownWorktree: readonly string[] = [],
+  ownFolders: readonly string[] = [],
 ): string | undefined {
   const baseFolders = searchPath.filter((folder) => isAbsolute(folder)).map((folder) => resolve(folder));
   const folders = [
@@ -331,7 +331,7 @@ export function writesRunByItself(
   ];
 
   const matchesPath = (candidate: string): boolean =>
-    pathRunsByItself(candidate, folders, ownWorktree)
+    pathRunsByItself(candidate, folders, ownFolders)
     || (isDirectoryTree && pathEnclosesRunByItselfFolder(candidate, homeDir));
 
   for (const rawInputPath of paths) {
@@ -382,7 +382,7 @@ export function writesRunByItself(
       if (matchesPath(given)) return raw;
       if (
         /[*?[]/.test(variant)
-        && (globPathCanRunByItself(given, folders, ownWorktree) || (isDirectoryTree && globPathCanEncloseRunByItselfFolder(given, homeDir)))
+        && (globPathCanRunByItself(given, folders, ownFolders) || (isDirectoryTree && globPathCanEncloseRunByItselfFolder(given, homeDir)))
       ) {
         return raw;
       }

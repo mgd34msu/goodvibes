@@ -211,7 +211,7 @@ Each program is used with one account, and you can set how it is started. In the
 - **On and off**: A program that is off answers no conversation. You can also leave it out of a single project. When the program of a conversation is off or cannot start, your message is not sent, and you see why.
 - **Going on in another folder or program**: When you give Claude Code or Codex another folder, or switch a conversation to another program, a new conversation of the program begins, and the newest messages go along as text. **Settings → Harnesses & Routing** sets how much, 16,000 tokens at first. The files you attached to these messages are named in them, so the program can open them; thinking and tool results are not in it. A conversation you hand to another machine goes on there with the account of that machine.
 - **Reset to defaults**: The name, settings, models and stored values go. The sign-in and the conversations stay.
-- **Several accounts from version 4.4 or earlier**: The first account of each program stays with its settings. What was set for the others is deleted; their conversations stay and go on with the account that is left, and what they used stays in the usage history. The folders with their sign-ins are left on the computer.
+- **Several accounts from version 4.4 or earlier**: The first account of each program stays with its settings. The program is on wherever one of its accounts was on. What was set for the others is deleted; their conversations stay and go on with the account that is left, and what they used stays in the usage history. The folders with their sign-ins are left on the computer.
 
 ### Usage History
 

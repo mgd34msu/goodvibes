@@ -47,6 +47,8 @@ export interface StepUpChallengePrompt {
   readonly nextAction?: string | undefined;
   readonly next?: readonly string[] | undefined;
   readonly stepUpChallenge?: StepUpChallengeData | undefined;
+  /** The name of the machine it is for, when that isn't the open one. */
+  readonly machine?: string | undefined;
 }
 
 let stepUpPromptSeq = 0;

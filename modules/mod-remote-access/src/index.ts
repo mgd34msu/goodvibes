@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { hostname } from 'node:os';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -39,7 +40,7 @@ import {
 } from './pairing-authority.ts';
 import { RelayCodeStore, type RelayCodeRecord } from './relay-codes.ts';
 import { base64UrlDecode, RelayIdentityStore, type RelaySecretStorePort } from './relay-crypto.ts';
-import { encodeRelayPairingPayload, validateRelayUrl } from './relay-protocol.ts';
+import { encodeRelayPairingPayload, validateRelayUrl, type RelayPairingPayload } from './relay-protocol.ts';
 import {
   describeRelayStatus,
   probeRelayReachability,
@@ -769,17 +770,10 @@ export class RemoteAccessService {
         });
         let relayPairing: string | undefined;
         if (trimmedRelayUrl && identity) {
-          const safeLabel = input.label?.trim() || undefined;
-          const rc = this.relayCodes.mint({ deviceId: mintedTx.offer.id, name: safeLabel ?? 'Paired Device' });
-          relayPairing = encodeRelayPairingPayload(
-            {
-              p: 1,
-              u: trimmedRelayUrl,
-              r: identity.rendezvousId,
-              k: identity.publicKeyBase64Url,
-              c: rc.code,
-              ...(safeLabel ? { l: safeLabel } : {}),
-            },
+          const rc = this.relayCodes.mint({ deviceId: mintedTx.offer.id, name: input.label?.trim() || 'Paired Device' });
+          relayPairing = encodeNamedPairing(
+            { p: 1, u: trimmedRelayUrl, r: identity.rendezvousId, k: identity.publicKeyBase64Url, c: rc.code },
+            input.label,
             { allowLoopback: input.allowLoopbackRelay },
           );
         }
@@ -1434,6 +1428,19 @@ function reedSolomonEcc(data: readonly number[], ecLen: number): number[] {
   return rem;
 }
 
+const MAX_QR_BYTES = 520;
+
+/**
+ * A pairing over the relay, with the name the other device shows for this machine: the given one, or its own if there is
+ * room for it.
+ */
+function encodeNamedPairing(payload: RelayPairingPayload, label: string | undefined, options?: { readonly allowLoopback?: boolean | undefined }): string {
+  const given = label?.trim();
+  // macOS adds `.local` to the name.
+  const named = encodeRelayPairingPayload({ ...payload, l: given || hostname().replace(/\.local$/i, '') }, options);
+  return given || Buffer.byteLength(named) <= MAX_QR_BYTES ? named : encodeRelayPairingPayload(payload, options);
+}
+
 function encodeQrMatrix(payload: string): boolean[][] {
   const bytes = Buffer.from(payload, 'utf8');
   const spec = QR_EC_L_SPECS.find((s) => {
@@ -1442,7 +1449,7 @@ function encodeQrMatrix(payload: string): boolean[][] {
     return cap >= bytes.length + headerBytes;
   });
   if (!spec) {
-    throw new Error(`QR payload too long (${bytes.length} bytes, max 520 bytes)`);
+    throw new Error(`QR payload too long (${bytes.length} bytes, max ${MAX_QR_BYTES} bytes)`);
   }
   const dataCapacity = spec.g1Blocks * spec.g1Data + spec.g2Blocks * spec.g2Data;
   const bits: number[] = [];
@@ -2046,16 +2053,14 @@ export function createRemoteAccessModule(
           return db.transaction(() => {
             svc.revokeExpiredPairingRelayCodes();
             svc.assertRelayCodeTargetValid(p.deviceId, callerDeviceId);
-            const safeLabel = p.label?.trim() || undefined;
             const minted = svc.relayCodes.mint({ deviceId: p.deviceId, name: p.name });
-            const payload = encodeRelayPairingPayload({
+            const payload = encodeNamedPairing({
               p: 1,
               u: relayUrl,
               r: identity.rendezvousId,
               k: identity.publicKeyBase64Url,
               c: minted.code,
-              ...(safeLabel ? { l: safeLabel } : {}),
-            });
+            }, p.label);
             const qr = generatePairingQr(payload);
             return { record: minted.record, payload, qr };
           })();

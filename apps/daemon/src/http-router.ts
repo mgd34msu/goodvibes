@@ -32,7 +32,7 @@ import {
   MAX_RPC_BODY_BYTES,
   type HttpRouterState,
 } from './http/shared.ts';
-import { heldForSlowClient } from './http/unsent.ts';
+import { heldForSlowClient, keptWhileRead } from './http/unsent.ts';
 import { pageAddress, pageHeaders, withSlashScript } from './http/web-page.ts';
 import { createWebhookRouteHandlers } from './http/webhooks.ts';
 import { endExpiredMcpSignIns, refusalText } from './mcp-sign-ins.ts';
@@ -656,6 +656,7 @@ export function createDaemonHttpRouter(daemon: DaemonContext): DaemonHttpRouter 
         const isOfAnySize = response.headers.has(BACKUP_BYTES_HEADER) || req.url.includes(PREVIEW_HTTP_PATH);
         const mayBeSilent = isOfAnySize || response.headers.get('content-type')?.startsWith('text/event-stream');
         srv.timeout(req, mayBeSilent ? 0 : IDLE_SECONDS);
+        if (!mayBeSilent) keptWhileRead(httpCtx, (seconds = IDLE_SECONDS) => srv.timeout(req, seconds));
         return isOfAnySize ? heldForSlowClient(response, httpCtx) : response;
       },
       websocket: rpcSseWs.createBunWebsocketHandler(),

@@ -1,11 +1,6 @@
 import { isIP } from 'node:net';
-import {
-  buildHardenedGitArgs as buildGitArgs,
-  GitHardeningError as ForgeGitHardeningError,
-  type BuildHardenedGitArgsOptions as BuildGitArgsOptions,
-} from '@goodvibes/vcs-git';
+import { GitHardeningError as ForgeGitHardeningError } from '@goodvibes/vcs-git';
 
-export { buildHardenedGitEnv, discoverRepoLayout } from '@goodvibes/vcs-git';
 export { ForgeGitHardeningError };
 
 const SAFE_PINNED_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
@@ -47,22 +42,9 @@ function assertValidPinnedCurloptResolveEntry(entry: string): string {
   return entry;
 }
 
-export interface BuildHardenedGitArgsOptions extends BuildGitArgsOptions {
-  /**
-   * Verified `<host>:<port>:<ip>[,<ip>...]` entries computed from `resolveSafePublicDestination` /
-   * `resolveSafeServiceDestination` to pin libcurl DNS resolution (`CURLOPT_RESOLVE`) and close
-   * DNS-rebinding TOCTOU between JS validation and `git-remote-https`.
-   */
-  readonly pinnedCurloptResolves?: readonly string[] | undefined;
-}
-
-/** The flags every Git run of GoodVibes gets, and those that a run which reaches a forge needs besides. */
-export function buildHardenedGitArgs(
-  repoRoot: string | undefined,
-  args: readonly string[],
-  options?: BuildHardenedGitArgsOptions,
-): string[] {
-  // These come after `http.curloptResolve=` has cleared what the user's own settings say. The repository can't set it.
-  const pins = (options?.pinnedCurloptResolves ?? []).flatMap((entry) => ['-c', `http.curloptResolve=${assertValidPinnedCurloptResolveEntry(entry)}`]);
-  return buildGitArgs(repoRoot, [...pins, ...args], options);
-}
+/**
+ * Flags that keep Git to these addresses, each `<host>:<port>:<ip>[,<ip>...]` as it was found and checked before. They come
+ * after `http.curloptResolve=` has cleared what the user's own settings say. The repository can't set it.
+ */
+export const pinnedAddresses = (entries: Iterable<string>): string[] =>
+  [...entries].flatMap((entry) => ['-c', `http.curloptResolve=${assertValidPinnedCurloptResolveEntry(entry)}`]);

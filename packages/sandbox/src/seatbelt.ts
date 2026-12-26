@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { otherBrowserFolders } from './browser-profiles.ts';
 import { DATABASE_SOCKETS } from './database-sockets.ts';
+import type { ForGit } from './git-box.ts';
 import type { GitCommand } from './git-command.ts';
 import {
   assertNotForbiddenSystemCwd,
@@ -31,6 +32,12 @@ import type { KnownWorktree } from './worktree-check.ts';
 export function escapeSbplString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
+
+/** What programs are and need on macOS. */
+export const MAC_SYSTEM_FOLDERS: readonly string[] = [
+  '/usr', '/bin', '/sbin', '/lib', '/System', '/Library', '/opt', '/nix', '/etc', '/private/etc', '/dev', '/var/run', '/private/var/run',
+  '/var/db', '/private/var/db', '/var/select', '/private/var/select', '/private/preboot', '/Applications/Xcode.app',
+];
 
 /** As it is in a pattern. A pattern can't hold a quotation mark, so there any sign may stand for one. */
 const inPattern = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replaceAll('"', '.');
@@ -213,6 +220,7 @@ export function buildSeatbeltRules(
     readonly ownProgram?: string | undefined;
     /** The folder of `gitIdentityFolder` and others with settings: they lie in there as well. */
     readonly settingsFolders?: ReadonlyArray<string | undefined> | undefined;
+    readonly forGit?: ForGit | undefined;
     /** The `git` of the command with its folders, which lie in GoodVibes' own folder as well. */
     readonly gitCommand?: Pick<GitCommand, 'readable' | 'writable' | 'socket'> | null | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
@@ -422,25 +430,7 @@ export function buildSeatbeltRules(
   const ownFolderVariants = (extra?.ownFolders ?? []).flatMap((p) => macPathVariants(p));
   const readAllowSubpaths = [
     ...new Set([
-      '/usr',
-      '/bin',
-      '/sbin',
-      '/lib',
-      '/System',
-      '/Library',
-      '/opt',
-      '/nix',
-      '/etc',
-      '/private/etc',
-      '/dev',
-      '/var/run',
-      '/private/var/run',
-      '/var/db',
-      '/private/var/db',
-      '/var/select',
-      '/private/var/select',
-      '/private/preboot',
-      '/Applications/Xcode.app',
+      ...MAC_SYSTEM_FOLDERS,
       ...ownExecDirVariants,
       ...cwdVariants,
       ...tmpVariants,
@@ -567,9 +557,12 @@ export function buildSeatbeltRules(
   const variantsOf = (paths: readonly string[]): string[] => paths.flatMap((path) => macPathVariants(path)).map(escapeSbplString);
   const ownWritable = [
     ...(extra?.isSessionTmp ? tmpVariants.map(escapeSbplString) : []),
-    ...variantsOf([...(extra?.ownHome ? [extra.ownHome] : []), ...(extra?.gitCommand?.writable ?? [])]),
+    ...variantsOf([...(extra?.ownHome ? [extra.ownHome] : []), ...(extra?.gitCommand?.writable ?? []), ...(extra?.forGit?.writes ?? [])]),
   ];
-  const ownReadable = [...ownWritable, ...variantsOf([...(extra?.ownProgram ? [extra.ownProgram] : []), ...(extra?.gitCommand?.readable ?? [])])];
+  const ownReadable = [
+    ...ownWritable,
+    ...variantsOf([...(extra?.ownProgram ? [extra.ownProgram] : []), ...(extra?.gitCommand?.readable ?? []), ...(extra?.forGit?.reads ?? [])]),
+  ];
 
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER
   // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable

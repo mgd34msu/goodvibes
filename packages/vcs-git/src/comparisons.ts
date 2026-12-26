@@ -1,9 +1,9 @@
 import { accessSync, constants } from 'node:fs';
 import { join } from 'node:path';
-import { removeTreeSync } from '@goodvibes/sandbox';
+import { makeWorkFolder, removeTreeSync } from '@goodvibes/sandbox';
 import { copyIndex, joinNames, listAllGit, listGit, look, nameText, placeOf } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
-import { createTempCheckpointIndexDir, execHardenedGit, type GitExecOptions } from './index.ts';
+import { execHardenedGit, type GitExecOptions } from './index.ts';
 
 export interface LineCount {
   readonly added: number;
@@ -162,7 +162,7 @@ export async function compareReadable<T>(
     options.signal?.throwIfAborted();
     const unreadable = await listUnreadable(cwd, options).catch(() => []);
     if (unreadable.length === 0) throw error;
-    const dir = createTempCheckpointIndexDir(cwd);
+    const dir = makeWorkFolder();
     try {
       const index = join(dir, 'index');
       const inUse = options.env?.['GIT_INDEX_FILE'] ?? join(discoverRepoLayout(cwd).gitDir ?? '', 'index');

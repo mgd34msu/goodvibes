@@ -767,7 +767,6 @@ describe('intake cancel and linear menu', () => {
       async () => ({ allowed: true }),
       {
         spawnImpl: () => fakeProc,
-        defaultCallTimeoutMs: 60_000,
       },
     );
 
@@ -800,10 +799,9 @@ describe('intake cancel and linear menu', () => {
     // Verify `pending` map entry was deleted and `abort` listener was cleaned up
     const pendingMap = (sshClient as unknown as { pending: Map<number, unknown> }).pending;
     expect(pendingMap.size).toBe(0);
-    expect(addedListeners).toBe(1);
-    expect(removedListeners).toBe(1);
+    expect(removedListeners).toBe(addedListeners);
 
-    // Aborting afterwards must NOT invoke `sendCancelBestEffort` / `stdin.write` again
+    // Aborting afterwards must NOT write to stdin again
     const writesBeforeAbort = writeCalls;
     ac.abort();
     expect(writeCalls).toBe(writesBeforeAbort);

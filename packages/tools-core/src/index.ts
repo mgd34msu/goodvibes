@@ -176,7 +176,13 @@ export {
 
 const MAX_READ_OUTPUT_CHARS = 48 * 1024;
 /** What a model gets to see of the output of one command, more of it from the beginning than from the end. */
-const MAX_EXEC_OUTPUT_BYTES = 32 * 1024;
+export const MAX_EXEC_OUTPUT_BYTES = 32 * 1024;
+/** What `exec` takes in a session on another machine, where a command runs until it ends. */
+export const remoteExecInput = z.object({
+  command: z.string().min(1).describe('Shell command to execute'),
+  cwd: z.string().optional().describe('Optional working directory inside the workspace'),
+  timeoutMs: z.number().int().positive().optional().describe('Ends the command after this many milliseconds. Without it the command runs until it is done.'),
+});
 const MAX_BACKGROUND_OUTPUT_BYTES = 64 * 1024;
 const MAX_GREP_LINE_CHARS = 500;
 const WEB_SEARCH_TIMEOUT_MS = 20_000;

@@ -172,7 +172,7 @@ function ForgeCard({ forge, heading, client, isConnected, hostId, cwd, remotes, 
   const parts = all.filter(({ reading }) => !isMissingThere(reading));
   const load = (wanted: readonly Part[], why: WhyRead): void => {
     if (!client) return;
-    // Several that need the passkey ask for it once.
+    // Several that need the passkey ask for it in turn, and no more once the person closed the question.
     const asker = why.isByPerson ? askingInTurn(client) : undefined;
     for (const part of wanted) void part.load(why, asker);
   };

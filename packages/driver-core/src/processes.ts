@@ -2,7 +2,7 @@
  * What the system says about this user's processes: who started them, when, and with which variables.
  * Read when it is needed, never followed. Linux and macOS only.
  */
-import { readdir, readFile, readlink } from 'node:fs/promises';
+import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { runContained } from '@goodvibes/sandbox';
 import { resolveSafeProbeCwd } from './env.ts';
@@ -63,9 +63,9 @@ async function readLinux(pids: readonly number[]): Promise<SeenProcess[]> {
 }
 
 /** `ps` of macOS, whose lines are `pid ppid pgid stat Thu Dec 24 13:48:02 2026 command and variables`. */
-async function readMac(pids: readonly number[] | undefined): Promise<SeenProcess[]> {
+async function readMac(pids: readonly number[] | undefined, hasVariables = true): Promise<SeenProcess[]> {
   const { stdout } = await runContained(
-    ['/bin/ps', '-ww', '-E', ...(pids ? ['-p', pids.join(',')] : ['-x']), '-o', 'pid=,ppid=,pgid=,stat=,lstart=,command='],
+    ['/bin/ps', '-ww', ...(hasVariables ? ['-E'] : []), ...(pids ? ['-p', pids.join(',')] : ['-x']), '-o', 'pid=,ppid=,pgid=,stat=,lstart=,command='],
     {
       cwd: resolveSafeProbeCwd(homedir()),
       env: { LC_ALL: 'C', TZ: 'UTC' },
@@ -102,6 +102,47 @@ export async function readProcesses(): Promise<SeenProcess[]> {
     ? await readLinux((await readdir('/proc')).filter((name) => /^\d+$/.test(name)).map(Number))
     : await readMac(undefined);
   return all.filter(({ pid }) => pid !== process.pid);
+}
+
+/**
+ * The programs of this user that nobody can say who started: macOS hides the variables of its own programs, such as
+ * `sleep`, and their parent is gone. `variables` is their command line.
+ */
+export async function readUntold(startedSince: number): Promise<SeenProcess[]> {
+  if (process.platform !== 'darwin') return [];
+  const [shown, bare] = await Promise.all([readMac(undefined), readMac(undefined, false)]);
+  const commands = new Map(bare.map(({ pid, variables }) => [pid, variables]));
+  return shown.filter(({ pid, parentPid, startedAt, variables }) =>
+    // Its start is told in whole seconds
+    parentPid === 1 && startedAt >= startedSince - 1_000 && commands.get(pid) === variables
+    // What macOS starts by itself is called by its path
+    && !/^\/(?:System|Library|usr\/libexec|usr\/sbin)\//.test(variables));
+}
+
+/**
+ * Who has an empty file of this user open, by the file itself and not only by its name. Only on macOS, which hides the
+ * variables of its own programs but not this.
+ */
+export async function holdersOf(path: string): Promise<ReadonlySet<number>> {
+  const found = new Set<number>();
+  if (process.platform !== 'darwin') return found;
+  const file = await lstat(path).catch(() => undefined);
+  if (!file?.isFile() || file.size > 0 || file.uid !== process.getuid?.()) return found;
+  const { stdout } = await runContained(
+    ['/usr/sbin/lsof', '-nPw', '-F', 'pDi', '--', path],
+    { cwd: resolveSafeProbeCwd(homedir()), env: { LC_ALL: 'C' }, exactEnv: true, timeoutMs: LOOK_MS },
+  );
+  let pid = 0;
+  let isOnDevice = false;
+  for (const line of stdout.split('\n')) {
+    const value = line.slice(1);
+    if (line.startsWith('p')) pid = Number(value);
+    // Its number is signed in one place and not in the other
+    if (line.startsWith('D')) isOnDevice = (Number(value) | 0) === (file.dev | 0);
+    if (line.startsWith('i') && isOnDevice && Number(value) === file.ino) found.add(pid);
+  }
+  found.delete(process.pid);
+  return found;
 }
 
 /** The processor time a process has used so far, in milliseconds; undefined when that cannot be read. */

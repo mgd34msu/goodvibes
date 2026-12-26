@@ -1,6 +1,16 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { backgroundWorkLine, elsewhereLine, isStopping, suggestedNextMessage, type GoodVibesClient, type RouteKind } from '@goodvibes/client-runtime';
+import {
+  backgroundWorkLine,
+  elsewhereLine,
+  isStopping,
+  suggestedNextMessage,
+  waitingLine,
+  waitingWork,
+  type GoodVibesClient,
+  type RouteKind,
+  type WaitingWork,
+} from '@goodvibes/client-runtime';
 import { UsageHistories, type UsageMachine } from '@goodvibes/client-runtime/usage-history';
 import {
   autonomyLevelToPermissionMode,
@@ -19,6 +29,7 @@ import {
   type NextMessageSuggestion,
   type PermissionMode,
   type ProgramServerRef,
+  type RunningHook,
   type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -36,6 +47,7 @@ import type {
   WorkspaceModalKind,
   WorkspaceModalOptions,
 } from '../commands.ts';
+import { LineQueue } from '../line-queue.ts';
 import type { RenderedPluginPanelData } from '../plugin-command.ts';
 import { programOf } from '../program-models.ts';
 import { formatPluginPromptLines, type ParsedPluginPromptEvent, type QuestionProgress } from '../plugin-ui-events.ts';
@@ -264,6 +276,8 @@ export type ActiveWorkspaceModal =
       primaryHint?: string | undefined;
       deleteHint?: string | undefined;
       items: ResourceInspectorItem[];
+      /** In the list of hooks. */
+      runningHooks?: readonly RunningHook[] | undefined;
       query: string;
       /** What the daemon found for a query, best match first, as far as it is read. */
       found?: { readonly query: string; readonly items: readonly ResourceInspectorItem[]; readonly total: number } | undefined;
@@ -670,7 +684,8 @@ export interface TuiSessionState {
   changesLoadSeq: number;
   mcpLoadSeq: number;
   finishLoop: (() => void) | null;
-  lineChain: Promise<void>;
+  /** What was entered and has not ended. */
+  readonly lines: LineQueue;
   paletteProbeListener: ((chunk: string) => void) | null;
   paletteProbeRunning: boolean;
   readonly pasteTrackerState: BracketedPasteTrackerState;
@@ -981,7 +996,7 @@ export function createInitialTuiState(deps: FullScreenTuiDeps): TuiSessionState 
     changesLoadSeq: 0,
     mcpLoadSeq: 0,
     finishLoop: null,
-    lineChain: Promise.resolve(),
+    lines: new LineQueue(client),
     paletteProbeListener: null,
     paletteProbeRunning: false,
     pasteTrackerState: createBracketedPasteTrackerState(),
@@ -1054,6 +1069,18 @@ export function shownBackgroundWork(s: TuiSessionState): string | undefined {
 export function shownElsewhere(s: TuiSessionState): string | undefined {
   const line = elsewhereLine(s.client.getState(), s.activeSessionId);
   return line && sanitizeDisplayText(line);
+}
+
+/** What GoodVibes works on for long, apart from replies, with what Esc ends of it now. */
+export function shownWaiting(s: TuiSessionState): { readonly text: string; readonly stops?: WaitingWork | undefined } | undefined {
+  const st = s.client.getState();
+  const [first, ...more] = waitingWork(st.waitingCalls);
+  if (!first) return undefined;
+  const isEscFree = s.openedFrom.length === 0 && !isTurnRunning(s) && shownBackgroundWork(s) === undefined && shownFilesOnTheWay(s) === undefined;
+  return {
+    text: `${waitingLine(first, st.connection)}${more.length > 0 ? ` · and ${more.length} more` : ''}`,
+    ...(isEscFree ? { stops: first } : {}),
+  };
 }
 
 /** Stops the running reply or, between two replies, what the program goes on with. */

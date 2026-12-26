@@ -71,7 +71,8 @@ export interface GoodVibesClientOptions {
   readonly domains?: readonly EventDomain[] | undefined;
   readonly reconnect?: boolean | undefined;
   readonly maxReconnectDelayMs?: number | undefined;
-  readonly rpcTimeoutMs?: number | undefined;
+  /** How long a browser waits for the ticket for its socket, which is then tried without one. 0 for no limit. */
+  readonly preAuthTimeoutMs?: number | undefined;
   /**
    * How many characters of a session to load at once, newest messages first; `loadOlderMessages` loads the ones before.
    * Unset, and on the daemon's own computer, a session comes whole.
@@ -310,7 +311,8 @@ export interface ClientTransportContext {
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   heartbeatTimer: ReturnType<typeof setInterval> | null;
   relayCheckTimer: ReturnType<typeof setTimeout> | null;
-  lastPongAt: number;
+  /** When something came over the socket, a piece of a large message too. */
+  lastHeardAt: number;
   snapshotResyncInFlight: boolean;
   openResolve: (() => void) | null;
   openReject: ((err: Error) => void) | null;

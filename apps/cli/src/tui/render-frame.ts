@@ -1,4 +1,4 @@
-import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
+import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping, stopWaitingLabel } from '@goodvibes/client-runtime';
 import { fileSizeText, holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
@@ -65,6 +65,7 @@ import {
   shownBackgroundWork,
   shownElsewhere,
   shownFilesOnTheWay,
+  shownWaiting,
   stopKey,
   type ActiveWorkspaceModal,
   type TuiSessionState,
@@ -732,6 +733,7 @@ export function renderTuiFrame(s: TuiSessionState): void {
   const backgroundWork = shownBackgroundWork(s);
   const elsewhere = shownElsewhere(s);
   const files = shownFilesOnTheWay(s);
+  const waiting = shownWaiting(s);
   const isBeingStopped = isStopping(st, s.activeSessionId);
   const pendingApproval = st.approvals.find(
     (a) => a.sessionId === s.activeSessionId && !s.resolvingApprovalIds.has(a.id),
@@ -859,6 +861,12 @@ export function renderTuiFrame(s: TuiSessionState): void {
     fleetNodes: st.fleet.filter((n) => !n.isBackgroundService).map((n) => ({ ...n, status: fleetNodeStatus(st, n) })),
     ...(pluginWidgets ? { pluginWidgets } : {}),
     ...(trouble ? { trouble: `${trouble} Change it in /settings, "Accounts of Other Programs".` } : {}),
+    ...(waiting ? {
+      waiting: {
+        text: waiting.text,
+        ...(waiting.stops ? { key: { key: 'esc', does: stopWaitingLabel(waiting.stops).toLowerCase() } } : {}),
+      },
+    } : {}),
     modal: s.modal,
     search: { ...s.search, closedRows: closedMatches(s) },
     slashCompletions,

@@ -9,6 +9,7 @@ export * from './decision-model.ts';
 export * from './channels.ts';
 export * from './purchases.ts';
 export * from './plugin-log.ts';
+export * from './running-hooks.ts';
 export * from './program-accounts.ts';
 export * from './program-models.ts';
 export * from './program-setups.ts';
@@ -24,6 +25,8 @@ export * from './mail-file.ts';
 export * from './mail-writing.ts';
 export * from './whole-list.ts';
 export * from './left-alone.ts';
+export * from './waiting-calls.ts';
+export { LostAnswerError, StoppedCallError, type WaitingCall } from './answered-call.ts';
 
 export {
   applyEnvelope,

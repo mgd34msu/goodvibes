@@ -1,12 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { WorktreeLoss } from '@goodvibes/contracts';
-import {
-  CHECKPOINT_LISTING_MAX_OUTPUT_BYTES,
-  execHardenedGit,
-  porcelainZPaths,
-  type GitWorktreeInfo,
-  type VcsContainmentOptions,
-} from './index.ts';
+import { listAllGit, listChangedFiles, nameText } from './file-names.ts';
+import { execHardenedGit, type GitWorktreeInfo, type VcsContainmentOptions } from './index.ts';
 import { describeSubmoduleWork, findWorkNotInStatus } from './submodules.ts';
 
 const NAMES_SHOWN = 5;
@@ -40,27 +35,28 @@ export async function inspectWorktreeLoss(
   const lost: string[] = [];
   const notes: string[] = [];
   let files: string[] = [];
-  const git = (cwd: string, args: readonly string[]) => execHardenedGit(cwd, args, { ...c, maxOutputBytes: CHECKPOINT_LISTING_MAX_OUTPUT_BYTES });
+  const git = (cwd: string, args: readonly string[]) => execHardenedGit(cwd, args, c);
   const cannotTell = (what: string, why: string): void => {
     lost.push(`${what} can't be looked at, so there may be more: ${why.trim()}`);
   };
 
   if (folder === 'own') {
-    const [status, other, ignored] = await Promise.all([
+    const asError = (err: unknown): Error => (err instanceof Error ? err : new Error(String(err)));
+    const [changed, other, ignored] = await Promise.all([
       // Every new file by itself, also when the user's Git leaves them out of `git status`.
-      git(path, ['-c', 'core.quotepath=false', 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty', '-z']),
-      findWorkNotInStatus(path, c).catch((err: unknown) => err instanceof Error ? err : new Error(String(err))),
-      git(path, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z']),
+      listChangedFiles(path, ['status', '--untracked-files=all', '--ignore-submodules=dirty'], c).catch(asError),
+      findWorkNotInStatus(path, c).catch(asError),
+      listAllGit(path, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], c).catch(asError),
     ]);
-    if (!status.ok || status.truncated) cannotTell('Its files', status.ok ? 'there are too many' : status.stderr || status.stdout);
-    files = [...status.ok ? porcelainZPaths(status.stdout) : [], ...other instanceof Error ? [] : other.files];
+    if (changed instanceof Error) cannotTell('Its files', changed.message);
+    files = [...changed instanceof Error ? [] : changed.map(nameText), ...other instanceof Error ? [] : other.files];
     if (files.length > 0) {
       lost.push(`${files.length === 1 ? '1 file that is' : `${files.length} files that are`} in no commit: ${listed(files.length, files, NAMES_SHOWN, ', ')}`);
     }
     if (other instanceof Error) cannotTell('Its submodules', other.message);
     else for (const submodule of other.submodules) lost.push(submodule.problem ?? describeSubmoduleWork(submodule));
-    const left = ignored.stdout.split('\0').filter(Boolean);
-    if (left.length > 0) notes.push(`Files that Git ignores go with it: ${listed(left.length, left, NAMES_SHOWN, ', ')}`);
+    if (ignored instanceof Error) cannotTell('The files in it that Git ignores', ignored.message);
+    else if (ignored.length > 0) notes.push(`Files that Git ignores go with it: ${listed(ignored.length, ignored.slice(0, NAMES_SHOWN).map(nameText), NAMES_SHOWN, ', ')}`);
   } else {
     notes.push(folder === 'gone' ? 'Its folder is not there any more.' : 'The folder there does not belong to it any more, so the folder stays.');
   }

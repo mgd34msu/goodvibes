@@ -277,9 +277,9 @@ function firstLeftIn(path: string): string {
 
 const isUnnamed = (err: unknown): boolean => (err as NodeJS.ErrnoException | undefined)?.code === 'EFAULT';
 
-const isLeft = (path: string): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+const isLeft = (path: string | Buffer): boolean => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 
-const notDeleted = (path: string, cause: unknown): Error => new Error(`"${firstLeftIn(path)}" could not be deleted`, { cause });
+const notDeleted = (path: string | Buffer, cause: unknown): Error => new Error(`"${firstLeftIn(path.toString())}" could not be deleted`, { cause });
 
 /**
  * Deletes a file, or a folder with all that is in it, also while another program deletes or makes something there. If
@@ -288,7 +288,7 @@ const notDeleted = (path: string, cause: unknown): Error => new Error(`"${firstL
  * Bun's `rmSync` with `force` ends as if all had gone well when an entry of a folder disappears before its turn, with the
  * rest still there. And what it has no name for is `EFAULT` there, whatever the system has said.
  */
-export function removeTreeSync(path: string): void {
+export function removeTreeSync(path: string | Buffer): void {
   let failed: unknown;
   for (let round = 0; round < DELETION_ROUNDS; round++) {
     const failedBefore = failed;

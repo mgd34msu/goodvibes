@@ -26,6 +26,7 @@ import {
   deletedKeyNote,
   DRIVER_IDS,
   eachListPage,
+  hookTimeoutOf,
   keyHoldLine,
   mcpServerAfterCallsLine,
   mcpServerNeedLabel,
@@ -262,6 +263,27 @@ async function sendFrom(
 /** The folder of the project, also while the session works in a worktree of it. */
 function projectFolder(ctx: SlashCommandContext): string {
   return ctx.client.getState().projects?.find((project) => project.id === ctx.projectId)?.path ?? ctx.cwd;
+}
+
+/** The words of a typed command, with what stands in quotes as one: `--command "sleep 5"` has two. */
+function wordsWithQuotes(typed: readonly string[]): string[] {
+  const words: string[] = [];
+  let quote: string | undefined;
+  for (const word of typed) {
+    if (quote === undefined) {
+      const [, before = '', opened, rest = ''] = /^(--[\w-]+=)?(["'])(.*)$/s.exec(word) ?? [];
+      quote = opened;
+      words.push(opened === undefined ? word : before + rest);
+    } else {
+      words.push(`${words.pop()} ${word}`);
+    }
+    const last = words.at(-1) ?? '';
+    if (quote !== undefined && last.endsWith(quote)) {
+      words[words.length - 1] = last.slice(0, -1);
+      quote = undefined;
+    }
+  }
+  return quote === undefined ? words : [...typed];
 }
 
 /** The session a command works on, with the program that answers it. */
@@ -1751,7 +1773,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'hooks',
       category: 'modules',
       summary: 'List, register, or remove lifecycle hooks',
-      usage: '/hooks [list|add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--allow-internal] [--async] <msg...>|remove <id>]',
+      usage: '/hooks [list|add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--timeout <seconds>] [--allow-internal] [--async] <msg...>|remove <id>]',
       complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove'] : []),
       async run(args, ctx) {
         if (args[0] === 'remove' && args[1]) {
@@ -1760,13 +1782,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'add') {
-          const [, stage, toolPattern, action, ...rest] = args;
+          const [, stage, toolPattern, action, ...rest] = wordsWithQuotes(args);
           if (!stage || !toolPattern || !action) {
-            ctx.write('Usage: /hooks add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--allow-internal] [--async] [msg...]\n');
+            ctx.write('Usage: /hooks add <stage> <pattern> <action> [--command <cmd>|--http <url>] [--timeout <seconds>] [--allow-internal] [--async] [msg...]\n');
             return;
           }
           let command: string | undefined;
           let httpUrl: string | undefined;
+          let timeout: number | null | undefined = null;
           let allowInternal = false;
           let asyncBackground = false;
           const msgParts: string[] = [];
@@ -1784,6 +1807,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
               httpUrl = tok.slice('--http='.length);
             } else if (tok.startsWith('--url=')) {
               httpUrl = tok.slice('--url='.length);
+            } else if (tok === '--timeout') {
+              timeout = hookTimeoutOf(rest[i + 1] ?? '-');
+              i += 1;
+            } else if (tok.startsWith('--timeout=')) {
+              timeout = hookTimeoutOf(tok.slice('--timeout='.length));
             } else if (tok === '--allow-internal') {
               allowInternal = true;
             } else if (tok === '--async') {
@@ -1794,6 +1822,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           }
           if (command && httpUrl) {
             ctx.write('Error: specify either --command or --http, not both.\n');
+            return;
+          }
+          if (timeout === undefined) {
+            ctx.write('Error: --timeout takes the seconds after which the hook is ended, such as --timeout 30.\n');
             return;
           }
           const runner: 'command' | 'http' | undefined = command ? 'command' : httpUrl ? 'http' : undefined;
@@ -1814,6 +1846,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
             ...(httpUrl ? { url: httpUrl } : {}),
             ...(allowInternal ? { allowInternal: true } : {}),
             ...(asyncBackground ? { asyncBackground: true } : {}),
+            ...(timeout === null ? {} : { timeout }),
           });
           ctx.write(`Registered ${runner ?? 'pattern'} hook ${sanitizeDisplayText(h.id)}.\n`);
           return;

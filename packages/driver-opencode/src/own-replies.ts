@@ -4,23 +4,13 @@
  */
 import { ownTurnName, type OwnTurnCause, type OwnTurnResult } from '@goodvibes/contracts';
 import { doneOrAborted, type DriverSessionOptions, type DriverTurnUsage } from '@goodvibes/driver-core';
-import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { openOpenCodeEvents, type OpenCodeEvent } from './event-stream.ts';
-import {
-  addOpenCodeStepUsage,
-  discardBody,
-  encodeSafePathSegment,
-  pause,
-  requestOpenCode,
-  type OpenCodeServer,
-} from './session-controls.ts';
+import { isCutShort, MISSED_MESSAGES, openCodeMessage, readMessagesFrom, readOpenRequests, type OpenCodeMessage } from './missed.ts';
+import { SILENCE_LIMIT_MS } from './reply-watch.ts';
+import { addOpenCodeStepUsage, pause, reopenDelayMs, withAnswerLimit, withOpeningLimit, type OpenCodeServer } from './session-controls.ts';
 
 type Fields = Readonly<Record<string, unknown>>;
 
-const MAX_MESSAGES_BYTES = 32 * 1024 * 1024;
-/** Enough for the newest message of the conversation and the steps of its answer. */
-const RECENT_MESSAGES = 20;
-const OPEN_TIMEOUT_MS = 5_000;
 /** How long OpenCode may take to begin the answer to a message of its own. */
 const BEGIN_WAIT_MS = 10_000;
 
@@ -31,6 +21,8 @@ const words = (value: unknown): string | undefined => (typeof value === 'string'
 type Deferred = ReturnType<typeof Promise.withResolvers<void>>;
 
 interface OwnReply {
+  /** The message of OpenCode's own that it answers. */
+  readonly messageId: string;
   readonly kept: OpenCodeEvent[];
   /** OpenCode has begun to answer; before that it can still leave it. */
   hasBegun: boolean;
@@ -38,6 +30,8 @@ interface OwnReply {
   readonly begun: Deferred;
   isOver: boolean;
   over: Deferred;
+  /** OpenCode does not work on it any more, and it has no end. */
+  isCut?: boolean;
   /** Takes each further event once the reply is shown. */
   show?: (event: OpenCodeEvent) => void;
 }
@@ -47,6 +41,7 @@ export interface ShownOwnReply {
   readonly events: ReadableStream<Uint8Array>;
   /** Whether OpenCode has said that it is done. */
   readonly isOver: () => boolean;
+  readonly isCut: () => boolean;
 }
 
 interface Helper {
@@ -56,22 +51,33 @@ interface Helper {
 
 export class OpenCodeOwnReplies {
   private stream: AbortController | undefined;
+  /** The one the stream comes over now. */
+  private connection: AbortController | undefined;
+  /** The stream broke off, and what happened since has not been read yet. */
+  private isCutOff = false;
   private own: OwnReply | undefined;
   /** The user wants to see nothing of what it does now. Resolves at the end of that. */
-  private skipped: Deferred | undefined;
+  private skipped: (Deferred & Pick<OwnReply, 'messageId'>) | undefined;
   private readonly helpers = new Map<string, Helper>();
   /** The messages OpenCode wrote; it sends each again when it adds something to it. */
   private readonly written = new Set<string>();
+  /** The steps of replies nobody saw, whose use has been told. */
+  private readonly counted = new Set<unknown>();
 
   constructor(private readonly input: {
     readonly server: OpenCodeServer;
     readonly sessionId: () => string;
     /** Whether a message of the user's side is one a turn has shown already. */
     readonly isShown: (messageId: string) => boolean;
+    /** Whether OpenCode works on a reply in this conversation; undefined when it does not say. */
+    readonly isAtWork: (signal: AbortSignal) => Promise<boolean | undefined>;
     /** Ends what OpenCode does now. */
     readonly stopReply: () => void;
+    readonly serverExited: AbortSignal;
     readonly session: DriverSessionOptions;
-  }) {}
+  }) {
+    input.serverExited.addEventListener('abort', () => { this.close(); }, { once: true });
+  }
 
   /** A helper that was started, or is at work. */
   noteHelper(sessionId: string, about: Helper): void {
@@ -90,6 +96,8 @@ export class OpenCodeOwnReplies {
 
   /** Before a message is sent: waits for the end of a reply nobody wants to see, and until it is clear whether one begins. */
   async ready(signal: AbortSignal): Promise<void> {
+    // What came while the stream was not open is part of the conversation before the message.
+    if (this.isCutOff) await doneOrAborted(this.readMissed(signal).catch(() => {}), signal);
     if (this.skipped) await doneOrAborted(this.skipped.promise, signal);
     if (this.own && !this.own.hasBegun) {
       await doneOrAborted(Promise.race([this.own.begun.promise, pause(BEGIN_WAIT_MS)]), signal);
@@ -98,27 +106,91 @@ export class OpenCodeOwnReplies {
 
   /** Listens to what OpenCode does. */
   async follow(): Promise<void> {
-    if (this.stream || !this.input.session.onOwnTurn) return;
+    if (this.stream || !this.input.session.onOwnTurn || this.input.serverExited.aborted) return;
     const stream = new AbortController();
     this.stream = stream;
-    try {
-      const { ended } = await openOpenCodeEvents(
-        this.input.server,
-        'v1',
-        (event) => { if (this.stream === stream) this.onEvent(event); },
-        AbortSignal.timeout(OPEN_TIMEOUT_MS),
-        stream.signal,
-      );
-      void ended.then(() => { if (this.stream === stream) this.close(); });
-    } catch {
-      if (this.stream === stream) this.stream = undefined;
+    const opening = this.open(stream);
+    void this.keepOpen(stream, opening.then(({ ended }) => ended));
+    await opening.catch(() => {});
+  }
+
+  private open(
+    stream: AbortController,
+    onOpened?: () => Promise<void>,
+    failedBefore = 0,
+  ): Promise<{ readonly ended: Promise<void> }> {
+    const connection = new AbortController();
+    this.connection = connection;
+    const closing = AbortSignal.any([stream.signal, connection.signal]);
+    return openOpenCodeEvents(
+      this.input.server,
+      'v1',
+      (event) => { if (this.stream === stream) this.onEvent(event); },
+      withOpeningLimit(closing, failedBefore),
+      closing,
+      onOpened,
+    );
+  }
+
+  /** Opens the stream again when it breaks off, and reads what happened meanwhile. */
+  private async keepOpen(stream: AbortController, firstEnded: Promise<void>): Promise<void> {
+    const { signal } = stream;
+    let ended = firstEnded;
+    let reached = performance.now();
+    const onOpened = async (): Promise<void> => {
+      await this.readMissed(signal);
+      this.isCutOff = false;
+    };
+    let failed = 0;
+    for (let attempt = 1; ; attempt += 1) {
+      const wasOpen = await ended.then(() => true, () => false);
+      if (signal.aborted) return;
+      this.isCutOff = true;
+      failed = wasOpen ? 0 : failed + 1;
+      if (wasOpen) reached = performance.now();
+      if (performance.now() - reached > SILENCE_LIMIT_MS) {
+        this.close();
+        return;
+      }
+      await doneOrAborted(pause(reopenDelayMs(attempt)), signal);
+      if (signal.aborted) return;
+      ended = this.open(stream, onOpened, failed).then((opened) => opened.ended);
     }
+  }
+
+  private async readMissed(signal: AbortSignal): Promise<void> {
+    const { server, sessionId, isAtWork: askForWork } = this.input;
+    // Asked before the messages are read: with nothing at work, those are complete.
+    const isAtWork = await askForWork(withAnswerLimit(signal));
+    const messageId = this.own?.messageId ?? this.skipped?.messageId;
+    const [{ events }, messages] = await Promise.all([
+      readOpenRequests(server, signal),
+      messageId === undefined ? [] : readMessagesFrom(server, sessionId(), ({ info }) => info['id'] === messageId, signal),
+    ]);
+    if (signal.aborted) return;
+    if (messages.length > 0) {
+      for (const message of messages) if (message.info['role'] === 'user') this.tellOf(message);
+      this.onOwnEvent({ type: MISSED_MESSAGES, data: { messages } });
+      if (messages.some(({ info }) => info['role'] === 'assistant')) this.onOwnEvent({ type: 'session.status', data: { status: { type: 'busy' } } });
+    } else {
+      await this.catchUp(isAtWork !== false);
+    }
+    for (const event of events) this.onEvent(event);
+    if (isAtWork !== false) return;
+    if (this.own?.hasBegun && this.own.messageId === messageId && !this.own.isOver) this.own.isCut = isCutShort(messages);
+    this.onOwnEvent({ type: 'session.idle', data: {} });
+  }
+
+  /** The stream can be dead without having ended. What it did not tell is read when it is opened again. */
+  readAgain(): void {
+    this.connection?.abort();
   }
 
   /** Stops listening. A reply in the middle stays as it is. */
   close(): void {
     this.stream?.abort();
     this.stream = undefined;
+    this.isCutOff = false;
     this.endSkipped();
     if (!this.own) return;
     if (this.own.hasBegun) this.own.over.resolve();
@@ -127,21 +199,21 @@ export class OpenCodeOwnReplies {
 
   /** Reads what OpenCode did while nobody listened: a helper can report in the moment its reply ends. */
   async catchUp(isAtWork: boolean): Promise<void> {
-    if (this.own || this.skipped || !this.stream) return;
-    const path = `/session/${encodeSafePathSegment(this.input.sessionId(), 'sessionId')}/message?limit=${RECENT_MESSAGES}`;
-    const response = await requestOpenCode(this.input.server, 'GET', path);
-    if (!response.ok) return discardBody(response);
-    const answer = await readBoundedJsonStrict(response, MAX_MESSAGES_BYTES, 'OpenCode messages');
-    const messages = (Array.isArray(answer) ? answer : []).map(record);
-    const newest = messages.findLastIndex(({ info }) => record(info)['role'] === 'user');
-    const id = words(record(messages[newest]?.['info'])['id']);
-    if (this.own || !id || this.isKnown(id)) return;
-    for (const { info, parts } of messages.slice(newest)) {
-      this.onOwnEvent({ type: 'message.updated', data: { info } });
-      for (const part of Array.isArray(parts) ? parts : []) this.onOwnEvent({ type: 'message.part.updated', data: { part } });
-    }
+    const { stream } = this;
+    if (this.own || this.skipped || !stream) return;
+    const isOfUser = ({ info }: OpenCodeMessage): boolean => info['role'] === 'user';
+    const messages = await readMessagesFrom(this.input.server, this.input.sessionId(), isOfUser, stream.signal);
+    const id = words(messages[0]?.info['id']);
+    if (this.own || this.stream !== stream || !id || this.isKnown(id)) return;
+    for (const message of messages) if (isOfUser(message)) this.tellOf(message);
+    this.onOwnEvent({ type: MISSED_MESSAGES, data: { messages } });
     this.onOwnEvent({ type: 'session.status', data: { status: { type: 'busy' } } });
     if (!isAtWork) this.onOwnEvent({ type: 'session.idle', data: {} });
+  }
+
+  private tellOf({ info, parts }: OpenCodeMessage): void {
+    this.onOwnEvent({ type: 'message.updated', data: { info } });
+    for (const part of parts) this.onOwnEvent({ type: 'message.part.updated', data: { part } });
   }
 
   /** Hands the reply over to the turn that shows it. */
@@ -167,7 +239,7 @@ export class OpenCodeOwnReplies {
         if (!this.stream) own.over.resolve();
       },
     });
-    return { events, isOver: () => own.isOver };
+    return { events, isOver: () => own.isOver, isCut: () => own.isCut === true };
   }
 
   private isKnown(messageId: string): boolean {
@@ -192,7 +264,7 @@ export class OpenCodeOwnReplies {
     const info = record(data['info']);
     const id = words(info['id']);
     if (type === 'message.updated' && info['role'] === 'user' && id && !this.isKnown(id)) {
-      this.own ??= { kept: [], hasBegun: false, begun: Promise.withResolvers(), isOver: false, over: Promise.withResolvers() };
+      this.own ??= { messageId: id, kept: [], hasBegun: false, begun: Promise.withResolvers(), isOver: false, over: Promise.withResolvers() };
       this.written.add(id);
     }
     const { own } = this;
@@ -207,6 +279,7 @@ export class OpenCodeOwnReplies {
       if (own.isOver) {
         // It goes on a second time before the first was shown: both are one reply.
         own.isOver = false;
+        own.isCut = false;
         own.over = Promise.withResolvers();
       }
       if (!own.hasBegun) {
@@ -232,7 +305,7 @@ export class OpenCodeOwnReplies {
         onDropped: () => {
           if (this.own !== own || own.show) return;
           if (!own.isOver && this.stream) {
-            this.skipped = Promise.withResolvers();
+            this.skipped = { ...Promise.withResolvers<void>(), messageId: own.messageId };
             this.input.stopReply();
           }
           this.drop(own);
@@ -256,13 +329,15 @@ export class OpenCodeOwnReplies {
   }
 
   private countUnshown(events: readonly OpenCodeEvent[]): void {
-    const steps = new Map<unknown, Fields>();
-    for (const { data } of events) {
-      const part = record(data['part']);
-      if (part['type'] === 'step-finish') steps.set(part['id'], part);
-    }
+    const parts = events.flatMap(({ type, data }) => (type === MISSED_MESSAGES && Array.isArray(data['messages'])
+      ? data['messages'].flatMap((message: unknown) => openCodeMessage(message).parts)
+      : [record(data['part'])]));
     let usage: DriverTurnUsage | undefined;
-    for (const { tokens, cost } of steps.values()) usage = addOpenCodeStepUsage(usage, tokens, cost);
+    for (const { type, id, tokens, cost } of parts) {
+      if (type !== 'step-finish' || this.counted.has(id)) continue;
+      this.counted.add(id);
+      usage = addOpenCodeStepUsage(usage, tokens, cost);
+    }
     if (!usage) return;
     try {
       this.input.session.onUsageOutsideTurn?.(usage);

@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 export type HashSize = 20 | 32;
 
 /** So many bytes are read at a time. */
-const PIECE = 1024 * 1024;
+export const PIECE = 1024 * 1024;
 /** Where the mode of an entry is. The name of its content comes after the times, the numbers of the file and its size. */
 const MODE_AT = 24;
 const CONTENT_AT = 40;
@@ -19,19 +19,22 @@ export interface IndexEntry {
   sha(): string;
   /** The path from the top of the repository, each byte as one character. */
   name(): string;
-  /** The bytes that say when and as what the file was read: its times, its place on the disk, owner and size. */
-  readonly stat: Buffer;
+  /** When and as what the file was read, and what it contains, byte for byte as it is in the index. */
+  readonly state: Buffer;
+  /** Where in the index it begins. */
+  readonly at: number;
 }
 
 /**
- * Hands over the entries of an index one after another, in pieces of the file, so that its size doesn't matter. An entry
- * is only good until the next one. Nothing for a file that is no index; Git says what is wrong with it. An index can be
- * split: then it returns the name of the file beside it that has the other entries.
+ * The entries of an index one after another, read in pieces of the file, so that its size doesn't matter. An entry is
+ * only good until the next one. Nothing for a file that is no index; Git says what is wrong with it. An index can be
+ * split: then this returns the name of the file beside it that has the other entries.
  */
-export function readIndexEntries(file: string, hashSize: HashSize, use: (entry: IndexEntry) => void): string | undefined {
+export function* indexEntries(file: string, hashSize: HashSize): Generator<IndexEntry, string | undefined, undefined> {
   const fd = openSync(file, 'r');
   try {
     const { size } = fstatSync(fd);
+    /** How far the file is read, and the piece of it that is held. */
     let position = 0;
     let piece = Buffer.alloc(0);
     let at = 0;
@@ -77,12 +80,13 @@ export function readIndexEntries(file: string, hashSize: HashSize, use: (entry: 
       }
       const [bytes, start, from, to] = [piece, at, at + nameAt, end];
       if (version === 4) last += bytes.toString('latin1', from, to);
-      use({
+      yield {
         mode: bytes.readUInt32BE(start + MODE_AT),
-        stat: bytes.subarray(start, start + CONTENT_AT),
+        state: bytes.subarray(start, start + CONTENT_AT + hashSize),
+        at: position - bytes.length + start,
         sha: () => bytes.toString('hex', start + CONTENT_AT, start + CONTENT_AT + hashSize),
         name: () => (version === 4 ? last : bytes.toString('latin1', from, to)),
-      });
+      };
       // All versions but the fourth fill an entry up to a multiple of eight. Those bytes can lie in the next piece.
       const length = version === 4 ? to + 1 - start : (to - start + 8) & ~7;
       if (!have(length)) return undefined;
@@ -126,12 +130,17 @@ export function readSubmodulePaths(file: string, hashSize: HashSize): readonly s
   const known = knownSubmodules.get(file);
   if (known?.stamp === stamp) return known.paths;
   const paths: string[] = [];
-  const take = (entry: IndexEntry): void => {
-    if (entry.mode === SUBMODULE) paths.push(Buffer.from(entry.name(), 'latin1').toString('utf8'));
+  const read = (from: string): string | undefined => {
+    const entries = indexEntries(from, hashSize);
+    let step = entries.next();
+    for (; !step.done; step = entries.next()) {
+      if (step.value.mode === SUBMODULE) paths.push(Buffer.from(step.value.name(), 'latin1').toString('utf8'));
+    }
+    return step.value;
   };
-  const others = readIndexEntries(file, hashSize, take);
+  const others = read(file);
   // The name of that file is the hash of what is in it.
-  if (others !== undefined) readIndexEntries(join(dirname(file), others), hashSize, take);
+  if (others !== undefined) read(join(dirname(file), others));
   if (isSettled(st, now)) knownSubmodules.set(file, { stamp, paths });
   else knownSubmodules.delete(file);
   return paths;

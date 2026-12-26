@@ -18,9 +18,6 @@ export type ProgramRpcCall = (
   options?: { readonly timeoutMs?: number | undefined; readonly idempotencyKey?: string | undefined },
 ) => Promise<unknown>;
 
-/** An ACP agent may take a minute to give its list. */
-const PROGRAM_MODELS_TIMEOUT_MS = 90_000;
-
 /** What names a program in a request. */
 export function programParams({ driverId, acpAgentId }: ProgramRef): Record<string, unknown> {
   return { driverId, ...(acpAgentId ? { acpAgentId } : {}) };
@@ -38,11 +35,7 @@ export async function loadProgramModels(
   const isAsking = forceRefresh || saved.stale;
   onList(saved, isAsking);
   if (!isAsking) return;
-  const list = await call(
-    'drivers.models',
-    { ...params, ...(forceRefresh ? { forceRefresh: true } : {}) },
-    { timeoutMs: PROGRAM_MODELS_TIMEOUT_MS },
-  ) as ProgramModels;
+  const list = await call('drivers.models', { ...params, ...(forceRefresh ? { forceRefresh: true } : {}) }) as ProgramModels;
   onList(list, false);
 }
 
@@ -54,7 +47,7 @@ export async function lastProgramModels(call: ProgramRpcCall, program: ProgramRe
   const params = { ...programParams(program), ...(withHidden ? { hidden: true } : {}) };
   const saved = await call('drivers.models', { ...params, saved: true }) as ProgramModels;
   if (saved.checkedAt !== undefined || saved.problem) return saved;
-  return await call('drivers.models', params, { timeoutMs: PROGRAM_MODELS_TIMEOUT_MS }) as ProgramModels;
+  return await call('drivers.models', params) as ProgramModels;
 }
 
 export interface ProgramModelGroup {

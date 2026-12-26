@@ -27,6 +27,7 @@ import type {
 } from '@goodvibes/contracts';
 import { addTextPart, addThinkingPart, putPart, settleParts, withProgress, withToolAttachments } from '@goodvibes/contracts/message-parts';
 import { nameProgramWork } from '@goodvibes/contracts/programs';
+import type { WaitingCall } from './answered-call.ts';
 import { permissionModeToAutonomyLevel } from './runtime-helpers.ts';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
@@ -108,6 +109,8 @@ export interface ClientRuntimeState {
   readonly resyncEpoch?: number | undefined;
   /** Wire protocol major version advertised by the connected daemon (defaults to 1 for older v4 daemons). */
   readonly daemonProtocolVersion?: number | undefined;
+  /** The calls of this client that take long, the oldest first. `GoodVibesClient.stopCall` stops one. */
+  readonly waitingCalls?: readonly WaitingCall[] | undefined;
   /** Non-blocking warning emitted if the daemon advertises an incompatible future major protocol version. */
   readonly protocolWarning?: string | undefined;
   readonly lastError?: string | undefined;

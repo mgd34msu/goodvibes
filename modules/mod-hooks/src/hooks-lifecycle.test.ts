@@ -379,7 +379,7 @@ describe('mod-hooks', () => {
     }
   });
 
-  test('fail-closed missing command/url runners, and the reason of a failed command holds the start of its error output', async () => {
+  test('fail-closed missing command/url runners, and the reason of a failed command holds its error output', async () => {
     const db = new Database(':memory:');
     try {
       const eng = new HookChainEngine(db);
@@ -431,7 +431,7 @@ describe('mod-hooks', () => {
       expect(httpRes.decision).toBe('deny');
       expect(httpRes.deniedBy).toBe('corrupt-http');
 
-      // --- Non-zero command hook: the reason is the first 300 chars of stderr, as they are ---
+      // --- Non-zero command hook: the reason is its stderr, as it is ---
       const password = ['Zq', 'pass', '1', 'wort'].join('');
       const paddedStderr = `password=${password} ${'e'.repeat(300)}`;
       eng.register({
@@ -446,8 +446,7 @@ describe('mod-hooks', () => {
       const failRes = await eng.dispatchAsync('pre-tool', 'tool_fail_secret', { cwd: process.cwd() });
       expect(failRes.allowed).toBe(false);
       expect(failRes.decision).toBe('deny');
-      expect(failRes.reason).toContain(paddedStderr.slice(0, 300));
-      expect(failRes.reason).not.toContain(paddedStderr.slice(0, 301));
+      expect(failRes.reason).toBe(paddedStderr);
     } finally {
       db.close();
     }
@@ -1519,7 +1518,7 @@ describe('mod-hooks', () => {
     const db = new Database(':memory:');
     try {
       const eng = new HookChainEngine(db);
-      eng.register({
+      const gate = eng.register({
         name: 'http-pre-dns-gate',
         stage: 'pre-tool',
         toolPattern: 'deploy_*',
@@ -1606,8 +1605,8 @@ describe('mod-hooks', () => {
       expect(fetchCalls).toBe(0);
 
       // 3. Stalling DNS resolution fails closed when the single shared deadline expires
+      eng.changeTimeout(gate.id, 0.025);
       const timeoutRes = await eng.dispatchAsync('pre-tool', 'deploy_app', {
-        httpTimeoutMs: 25,
         dnsLookupFn: async () => {
           dnsCalls += 1;
           return new Promise<readonly { readonly address: string }[]>(() => {});
@@ -1624,6 +1623,7 @@ describe('mod-hooks', () => {
       expect(fetchCalls).toBe(0);
 
       // 4. Mid-DNS dispose() unblocks immediately, and post-dispose calls do zero DNS/fetch
+      eng.changeTimeout(gate.id, null);
       let disposeDnsStarted!: () => void;
       const disposeDnsStartedP = new Promise<void>((r) => { disposeDnsStarted = r; });
       const disposeDnsP = eng.dispatchAsync('pre-tool', 'deploy_app', {

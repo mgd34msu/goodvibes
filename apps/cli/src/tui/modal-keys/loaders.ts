@@ -1,10 +1,13 @@
 import { relative, resolve } from 'node:path';
 import { channelListener, contractRounds, missingSecretsText, readWholeList, unchangeableReason, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
+  hookEndText,
   parseDiffLines,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
+  takesTime,
   unrefTimer,
+  type ListedHook,
   type McpServerAfterCalls,
   type McpServerSignIn,
   type McpServerVariable,
@@ -423,22 +426,32 @@ async function readResourceInspector(
       };
     }
     case 'hooks': {
-      const res = await callAutoEnableRpc<{
-        rules?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
-        hooks?: Array<{ id: string; stage: string; toolPattern: string; action: string }>;
-      }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [], hooks: [] }));
-      const list = Array.isArray(res?.rules) ? res.rules : (Array.isArray(res?.hooks) ? res.hooks : []);
+      const { rules } = await callAutoEnableRpc<{ rules: ListedHook[] }>(tui, 'mod-hooks', 'hooks.list', {}).catch(otherwise({ rules: [] }));
       return {
         title: 'Lifecycle Hooks',
-        emptyMessage: 'No lifecycle hooks registered. Use /hooks add <stage> <pattern> <action> <msg>.',
+        emptyMessage: 'No lifecycle hooks registered.',
+        primaryHint: 'when it ends and more',
         deleteHint: 'remove',
-        items: list.map((h) => ({
+        items: rules.map((h) => ({
           id: h.id,
           label: `${h.stage}: ${h.toolPattern}`,
-          desc: h.action,
+          desc: `${h.action} · ${h.name}`,
           right: h.stage,
           status: 'ok' as const,
-          detailLines: [`Stage: ${h.stage}`, `Tool pattern: ${h.toolPattern}`, `Action: ${h.action}`, `ID: ${h.id}`, '', 'Press Ctrl+D to remove this hook.'],
+          hook: h,
+          detailLines: [
+            `Name: ${h.name}`,
+            `Stage: ${h.stage}`,
+            `Tool pattern: ${h.toolPattern}`,
+            `Action: ${h.action}`,
+            `Message: ${h.message}`,
+            ...(h.command ? [`Command: ${h.command}`] : []),
+            ...(h.url ? [`Address: ${h.url}`] : []),
+            ...(takesTime(h) ? [`It ${hookEndText(h.timeout)}`] : []),
+            `ID: ${h.id}`,
+            '',
+            'Press Ctrl+D to remove this hook.',
+          ],
         })),
       };
     }

@@ -2,7 +2,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { ACCOUNT_RESET_NOTE, changeProgramAccount, resetProgramAccount, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AccountChange, DriverId, ProgramAccountSettings } from '@goodvibes/contracts/programs';
-import { draftChange, draftProblems, EMPTY_DRAFT, type AccountDraft } from '../lib/account-draft.ts';
+import { draftAfter, draftChange, draftProblems, EMPTY_DRAFT, type AccountDraft } from '../lib/account-draft.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { AccountProblem } from './AccountProblem.tsx';
@@ -95,7 +95,7 @@ export function ProgramAccountPage(props: {
   });
   const save = async (): Promise<void> => {
     if (change && await send(change)) {
-      setDraft(EMPTY_DRAFT);
+      setDraft((now) => draftAfter(now, draft));
       onNotify(`Saved. It counts from the next message with ${change.name ?? account.name}.`, 'success');
     }
   };

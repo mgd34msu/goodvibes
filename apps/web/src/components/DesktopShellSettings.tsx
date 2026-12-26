@@ -16,6 +16,7 @@ import {
   type DesktopHostsStore,
 } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { emptied } from '../lib/typed-text.ts';
 
 const ROUTE_TIERS = ['local', 'lan', 'tailscale', 'relay', 'ssh', 'public'] as const;
 
@@ -70,10 +71,10 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
         return;
       }
       setHostsStore(saved);
-      setHostId('');
-      setHostLabel('');
-      setHostUrl('');
-      setHostRelayUrl('');
+      setHostId(emptied(hostId));
+      setHostLabel(emptied(hostLabel));
+      setHostUrl(emptied(hostUrl));
+      setHostRelayUrl(emptied(hostRelayUrl));
       setHostIsDefault(false);
       onNotify('Saved desktop host profile', 'success');
     } catch (err) {

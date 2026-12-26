@@ -33,7 +33,7 @@ const PairRedeemSchema = z.object({
 export interface AuthRouteHandlers {
   readonly handleWsTicket: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Promise<Response>;
   readonly handleLogout: (req: Request, helpers: HttpRequestHelpers) => Response;
-  readonly handleLocalSession: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Response;
+  readonly handleLocalSession: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Promise<Response>;
   readonly handleBrowserSession: (req: Request, httpCtx: HttpRequestContext, helpers: HttpRequestHelpers) => Promise<Response>;
   readonly handlePairRedeem: (req: Request, helpers: HttpRequestHelpers) => Response | Promise<Response>;
 }
@@ -248,7 +248,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
     );
   };
 
-  const handleLocalSession: AuthRouteHandlers['handleLocalSession'] = (req, httpCtx, helpers) => {
+  const handleLocalSession: AuthRouteHandlers['handleLocalSession'] = async (req, httpCtx, helpers) => {
     const { isHttpsRequest, withCors } = helpers;
     const isRelayed = requestRelayedStorage.getStore() === true || hasRelayedHeader(req.headers);
     const hostHeader = req.headers.get('host');
@@ -281,7 +281,7 @@ export function createAuthRouteHandlers(daemon: DaemonContext, state: HttpRouter
       || !isOwnPageFetch(req.headers)
       || !bootstrapTokenValid
       || !ct.startsWith('application/json')
-      || !canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayed)
+      || !await canUseLocalSessionBootstrap(daemon, req, httpCtx, isRelayed)
     ) {
       return withCors(Response.json({ ok: false, code: 'FORBIDDEN', message: 'Local loopback same-origin session bootstrap refused' }, { status: 403 }));
     }

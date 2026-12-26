@@ -315,6 +315,7 @@ export function ChatView(props: {
   const replyNotes = useReplyNotes(effectiveStore, activeSessionId);
   const storeBackgroundWork = useBackgroundWorkLine(effectiveStore, activeSessionId);
   const storeElsewhere = useElsewhereLine(effectiveStore, activeSessionId);
+  const storeServiceId = useClientStore(effectiveStore, (known) => known.serviceId);
 
   const connection = stateProp ? stateProp.connection : storeConnection;
   const sessions = stateProp ? stateProp.sessions : storeSessions;
@@ -359,7 +360,7 @@ export function ChatView(props: {
   /** The reply whose suggestion the user has put aside. */
   const [dismissedSuggestion, setDismissedSuggestion] = useState<string>();
 
-  const draft = useDraft(activeSessionId, hostId);
+  const draft = useDraft(activeSessionId, hostId, stateProp ? stateProp.serviceId : storeServiceId);
   const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments } = draft;
   const isSending = draft.sending !== undefined && draft.sending.client === client;
   const onTheWay = isSending ? draft.onTheWay : undefined;

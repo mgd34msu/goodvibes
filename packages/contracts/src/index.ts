@@ -408,6 +408,8 @@ export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>;
 
 export const ShellSnapshotSchema = z.object({
   cursor: z.number().int().nonnegative(),
+  /** Tells this service from another one that has the same chats, such as one made of its backup. */
+  serviceId: z.string().optional(),
   permissionMode: PermissionModeSchema,
   autonomyLevel: AutonomyLevelSchema.optional(),
   defaultDriver: DriverIdSchema,

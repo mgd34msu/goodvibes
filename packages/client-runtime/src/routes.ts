@@ -1,5 +1,5 @@
 import { base64UrlDecode, base64UrlEncode, type RelayCipherSuite } from '@goodvibes/relay-protocol';
-import { isNotReached, NotReachedError } from './not-reached.ts';
+import { isNotReached, NotReachedError, StillStartingError } from './not-reached.ts';
 import { unrefTimer } from './runtime-helpers.ts';
 
 /**
@@ -349,6 +349,7 @@ export function raceResumeConnection<T>(
     const errors: string[] = [];
     /** One of the routes said something else than that nobody answers there. */
     let hasOtherReason = false;
+    let starting: StillStartingError | undefined;
 
     const existingController = new AbortController();
     const candidateControllers = new Map<CandidateDialer<T>, AbortController>();
@@ -432,7 +433,7 @@ export function raceResumeConnection<T>(
         cleanupOuterSignal();
         const detail = errors.length > 0 ? `: ${errors.join('; ')}` : '';
         const error = new Error(`All resume connection probes and replacement routes failed${detail}`);
-        reject(hasOtherReason ? error : new NotReachedError(error));
+        reject(starting ?? (hasOtherReason ? error : new NotReachedError(error)));
       }
     };
 
@@ -500,6 +501,7 @@ export function raceResumeConnection<T>(
             if (!settled && !ctrl.signal.aborted) {
               errors.push(`${candidate.route.kind}(${candidate.route.url}): ${errorObj.message}`);
               hasOtherReason ||= !isNotReached(errorObj);
+              if (errorObj instanceof StillStartingError) starting = errorObj;
               try {
                 options?.onCandidateFailure?.(candidate.route, errorObj);
               } catch {

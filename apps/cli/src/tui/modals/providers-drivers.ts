@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { rankProviders } from '@goodvibes/client-runtime';
+import { programState, rankProviders, ruleLine, type SavedRule } from '@goodvibes/client-runtime';
 import {
   ACCOUNT_STATE_LABELS,
   CONNECTION_FORMAT_NAMES,
@@ -134,7 +134,7 @@ export function buildMcpWorkspaceModal(input: {
     const fields = mcpFormFields(f);
     const current = fields[f.focusedField];
     const frame = beginModal(input.cols, input.rows, {
-      title: 'MCP Workspace',
+      title: 'MCP Servers',
       crumbs: [f.editingId ? `Edit ${f.editingId}` : 'Add Server'],
       hints: [
         ['tab', 'next field'],
@@ -196,7 +196,7 @@ export function buildMcpWorkspaceModal(input: {
   }
   if (input.mode === 'sign-in' && input.programSignIn) {
     const frame = beginModal(input.cols, input.rows, {
-      title: 'MCP Workspace',
+      title: 'MCP Servers',
       hints: programSignInHints(input.programSignIn),
       height: fitModalPresetHeight(input.rows, 'standard'),
       center: true,
@@ -228,7 +228,7 @@ export function buildMcpWorkspaceModal(input: {
   const nextLine = focused && mcpServerNextLine(focused);
   const lastError = isFocusedStarting ? undefined : focused?.lastError;
   const frame = beginModal(input.cols, input.rows, {
-    title: 'MCP Workspace',
+    title: 'MCP Servers',
     hints: [
       ...(isElsewhere || isFocusedStarting
         ? []
@@ -522,10 +522,12 @@ function holdOf({ connection, hold }: ProviderModalEntry): KeyHold | undefined {
 function providerStatusLine(entry: ProviderModalEntry, tokens: TuiThemeTokens): InsetLine {
   const hold = holdOf(entry);
   if (hold) {
-    return { text: `Status: ● ${entry.subscriptionProvider ? 'sign-in' : 'key'} ${keyHoldLine(hold)}`, style: { fg: tokens.warning } };
+    return { text: `● ${entry.subscriptionProvider ? 'Sign-in' : 'Key'}: ${keyHoldLine(hold)}`, style: { fg: tokens.warning } };
   }
   return {
-    text: `Status: ${entry.configured ? '● signed in / configured' : '○ not configured'}`,
+    text: entry.subscriptionProvider
+      ? (entry.configured ? '● Signed in' : '○ Not signed in')
+      : entry.configured ? '● Ready' : entry.localOnly ? '○ Not running' : '○ No key yet',
     style: { fg: entry.configured ? tokens.success : tokens.warning },
   };
 }
@@ -647,7 +649,7 @@ export function buildProvidersModal(input: {
           : p.program
             ? ACCOUNT_STATE_LABELS[p.program.status.state]
             : p.subscriptionProvider
-              ? (p.configured ? 'sub · on' : 'OAuth sub')
+              ? (p.configured ? 'signed in' : 'not signed in')
               : p.connection?.check === 'running'
                 ? 'checking…'
                 : modelCount ?? (p.connection?.check ? 'no models' : p.configured ? 'ready' : 'off'),
@@ -656,7 +658,7 @@ export function buildProvidersModal(input: {
     };
   });
   if (rows.length === 0) {
-    rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No providers match the active filter.', muted: true });
+    rows.push({ label: input.isNotLoaded ? NOT_LOADED : 'No provider here.', muted: true });
   }
 
   const hints: KitHint[] = input.mode === 'set-key'
@@ -666,12 +668,12 @@ export function buildProvidersModal(input: {
       : input.mode === 'oauth-pending'
         ? (input.oauthInfo?.kind === 'device-code'
             ? [['ctrl+y', 'copy code'], ['esc', 'cancel']]
-            : [['⏎', 'submit code/url'], ['ctrl+y', 'copy url'], ['esc', 'cancel']])
+            : [['⏎', 'send'], ['ctrl+y', 'copy link'], ['esc', 'cancel']])
         : [
             ['↑↓', 'move'],
             ...(focused?.program && (!focused.program.method || isSignInElsewhere(focused.program.status))
               ? []
-              : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : 'configure'] as const]),
+              : [['⏎', focused?.connection ? (focused.connection === 'new' ? 'add' : 'open') : focused && hasOwnSignIn(focused) ? 'sign in' : 'enter a key'] as const]),
             ['ctrl+o', 'models'],
             ...(focused?.connection || (focused?.program && !focused.program.status.canSignOut)
               ? []
@@ -681,8 +683,8 @@ export function buildProvidersModal(input: {
           ];
 
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Providers & Auth',
-    sub: `${configuredCount} of ${providerCount} configured${input.refreshing ? ' · refreshing…' : ''}`,
+    title: 'Providers',
+    sub: `${configuredCount} of ${providerCount} ready${input.refreshing ? ' · loading…' : ''}`,
     hints,
     height: fitModalPresetHeight(input.rows, 'workspace'),
     center: true,
@@ -690,7 +692,7 @@ export function buildProvidersModal(input: {
     isLight: input.isLight,
   });
 
-  searchRow(frame, frame.top, input.query, 'Search providers, subscriptions, or env keys', `${foundCount} ${foundCount === 1 ? 'provider' : 'providers'}`);
+  searchRow(frame, frame.top, input.query, 'Search providers', `${foundCount} ${foundCount === 1 ? 'provider' : 'providers'}`);
   if (frame.top + 2 <= frame.bottom) {
     drawTabs(
       frame.canvas,
@@ -700,8 +702,8 @@ export function buildProvidersModal(input: {
         { id: 'pfilt:all', label: `all (${providerCount})`, active: input.filter === 'all' },
         { id: 'pfilt:subscriptions', label: `subscriptions (${subCount})`, active: input.filter === 'subscriptions' },
         { id: 'pfilt:configured', label: `ready (${configuredCount})`, active: input.filter === 'configured' },
-        { id: 'pfilt:unconfigured', label: `off (${providerCount - configuredCount})`, active: input.filter === 'unconfigured' },
-        { id: 'prefresh', label: input.refreshing ? '⟳ refreshing' : '↻ refresh', active: Boolean(input.refreshing) },
+        { id: 'pfilt:unconfigured', label: `not ready (${providerCount - configuredCount})`, active: input.filter === 'unconfigured' },
+        { id: 'prefresh', label: input.refreshing ? '⟳ loading' : '↻ load again', active: Boolean(input.refreshing) },
       ],
       frame.r,
     );
@@ -714,10 +716,9 @@ export function buildProvidersModal(input: {
     if (input.mode === 'set-key' && keyTarget) {
       const masked = input.keyDraft.length > 0 ? '•'.repeat(Math.min(28, input.keyDraft.length)) : '';
       return [
-        { text: `Configure ${keyTarget.displayName ?? keyTarget.id} (${keyTarget.id})`, style: { fg: tokens.text, bold: true } },
-        { text: `Enter ${keyTarget.apiKeyEnv ?? `${keyTarget.id.toUpperCase()}_API_KEY`}:`, style: { fg: tokens.brand, bold: true } },
+        { text: `Key for ${keyTarget.displayName ?? keyTarget.id}`, style: { fg: tokens.text, bold: true } },
         { text: `▏ ${masked}▌`, style: { fg: tokens.text } },
-        { text: 'Stored encrypted in the local vault; Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
+        { text: 'It is kept encrypted on this computer.', style: { fg: tokens.textFaint } },
       ];
     }
     if (input.mode === 'sign-in' && input.programSignIn) {
@@ -727,10 +728,9 @@ export function buildProvidersModal(input: {
       const oi = input.oauthInfo;
       if (oi.kind === 'device-code') {
         return [
-          { text: 'OAuth Device Sign-In (polling automatically…)', style: { fg: tokens.brand, bold: true } },
-          ...(oi.verificationUri ? [{ text: `Open: ${oi.verificationUri}`, style: { fg: tokens.text } }] : []),
+          { text: 'Open this page and enter the code there. This window notices when you are done.', style: { fg: tokens.brand, bold: true } },
+          ...(oi.verificationUri ? [{ text: `Page: ${oi.verificationUri}`, style: { fg: tokens.text } }] : []),
           ...(oi.userCode ? [{ text: `Code: ${oi.userCode}`, style: { fg: tokens.success, bold: true } }] : []),
-          { text: 'Press Ctrl+Y to copy code · Esc to cancel.', style: { fg: tokens.textFaint } },
         ];
       }
       const urlDisplay = oi.authorizationUrl
@@ -739,10 +739,15 @@ export function buildProvidersModal(input: {
       const rawCodeDraft = input.codeDraft ?? '';
       const maskedCode = rawCodeDraft.length > 0 ? '•'.repeat(Math.min(28, rawCodeDraft.length)) : '';
       return [
-        { text: oi.localCallbackListening ? '● Browser sign-in open (listening on localhost:1455…)' : 'Open sign-in URL in browser, then paste callback URL/code:', style: { fg: tokens.brand, bold: true } },
+        { text: 'Sign in on the page that opened in your browser.', style: { fg: tokens.brand, bold: true } },
         ...(urlDisplay ? [{ text: urlDisplay, style: { fg: tokens.textMuted } }] : []),
-        { text: `Paste callback URL or code: ▏ ${maskedCode}▌`, style: { fg: tokens.text } },
-        { text: 'Auto-completes on local browser redirect, or press Enter after paste. Ctrl+Y copies full URL.', style: { fg: tokens.textFaint } },
+        {
+          text: oi.localCallbackListening
+            ? 'This window notices when you are done. If it does not, paste the address the browser ended on, and press Enter.'
+            : 'Then paste the address the browser ended on, and press Enter.',
+          style: { fg: tokens.textFaint },
+        },
+        { text: `Address or code: ▏ ${maskedCode}▌`, style: { fg: tokens.text } },
       ];
     }
     return [];
@@ -760,7 +765,7 @@ export function buildProvidersModal(input: {
       if (focused && input.mode !== 'sign-in') {
         lines.push(
           { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
-          { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
+          { text: focused.id, style: { fg: tokens.brand } },
           { text: '' },
           providerStatusLine(focused, tokens),
           { text: '' },
@@ -775,35 +780,35 @@ export function buildProvidersModal(input: {
       if (previewModels.length > 0) {
         lines.push(
           { text: '' },
-          { text: 'Featured models:', style: { fg: tokens.textMuted } },
+          { text: 'Some of its models:', style: { fg: tokens.textMuted } },
           ...previewModels.map((model) => ({ text: `  ${model}`, style: { fg: tokens.textFaint } })),
         );
       }
     } else if (focused) {
       lines.push(
         { text: focused.displayName ?? focused.id, style: { fg: tokens.text, bold: true } },
-        { text: `${focused.id}${focused.subscriptionProvider ? ' · OAuth subscription' : focused.protocol ? ` · ${focused.protocol}` : ''}`, style: { fg: tokens.brand } },
+        { text: focused.id, style: { fg: tokens.brand } },
         { text: '' },
         providerStatusLine(focused, tokens),
       );
       if (focused.subscriptionProvider) {
         lines.push({
           text: focused.subscriptionProvider === 'openai-codex'
-            ? 'Auth: OpenAI ChatGPT / Codex OAuth PKCE (browser sign-in)'
-            : 'Auth: GitHub Copilot OAuth Device Flow',
+            ? 'You sign in with your ChatGPT account in a browser.'
+            : 'You sign in with your GitHub account: with a code that you enter on a page of GitHub.',
           style: { fg: tokens.textMuted },
         });
       } else if (focused.apiKeyEnv) {
         lines.push({
-          text: `Env key: ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` / ${focused.altApiKeyEnv}` : ''}`,
+          text: `The key can also be in the variable ${focused.apiKeyEnv}${focused.altApiKeyEnv ? ` or ${focused.altApiKeyEnv}` : ''}.`,
           style: { fg: tokens.textMuted },
         });
       } else if (focused.localOnly) {
-        lines.push({ text: 'Auth: local loopback runtime (no API key required)', style: { fg: tokens.textMuted } });
+        lines.push({ text: 'It runs on this computer and needs no key.', style: { fg: tokens.textMuted } });
       }
       const previewModels = (focused.defaultModels ?? []).slice(0, 3);
       if (previewModels.length > 0) {
-        lines.push({ text: '' }, { text: 'Featured models:', style: { fg: tokens.textMuted } });
+        lines.push({ text: '' }, { text: 'Some of its models:', style: { fg: tokens.textMuted } });
         for (const m of previewModels) {
           lines.push({ text: `  ${m}`, style: { fg: tokens.textFaint } });
         }
@@ -813,16 +818,16 @@ export function buildProvidersModal(input: {
         {
           text: focused.subscriptionProvider
             ? (focused.configured
-                ? 'Press Enter to re-authenticate, Ctrl+X to sign out, or Ctrl+O for models.'
-                : 'Press Enter to start OAuth subscription sign-in.')
+                ? 'Press Enter to sign in again, Ctrl+X to sign out, or Ctrl+O for its models.'
+                : 'Press Enter to sign in.')
             : focused.localOnly
-              ? 'Press Ctrl+R to probe local server, or Ctrl+O to browse models.'
-              : 'Press Enter to set encrypted API key, Ctrl+X to remove, or Ctrl+O for models.',
+              ? 'Press Ctrl+R to look whether it runs, or Ctrl+O for its models.'
+              : 'Press Enter to enter a key, Ctrl+X to remove it, or Ctrl+O for its models.',
           style: { fg: tokens.brand },
         },
       );
     } else {
-      lines.push({ text: 'Select a provider or subscription to sign in or refresh live models.', style: { fg: tokens.textFaint } });
+      lines.push({ text: 'Choose a provider to sign in or to enter a key.', style: { fg: tokens.textFaint } });
     }
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else if (bodyTop <= frame.bottom) {
@@ -928,6 +933,8 @@ export function driverSetupKeys(setup: ProgramSetup): ReadonlyArray<{
   ];
 }
 
+const sentence = (text: string): string => `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
+
 /** Whether "Import conversations" can ask it; what is not installed has none. ACP agents are asked one by one. */
 export const keepsConversations = ({ id, installed }: Pick<DriverModalEntry, 'id' | 'installed'>): boolean =>
   id === 'acp' || (installed && KEEPS_CONVERSATIONS.some((known) => known === id));
@@ -965,7 +972,7 @@ export function buildDriversModal(input: {
     markFg: d.active ? tokens.brand : d.installed ? tokens.success : tokens.textFaint,
     label: d.displayName,
     desc: d.id,
-    right: d.active ? 'active' : d.authenticated ? 'auth' : d.installed ? 'ready' : 'missing',
+    right: d.active ? 'in use' : programState(d),
     rightFg: d.active ? tokens.brand : d.installed ? tokens.success : tokens.textFaint,
     muted: !d.installed,
     selected: idx === clamped,
@@ -973,11 +980,11 @@ export function buildDriversModal(input: {
   }));
 
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Agent Drivers & Harnesses',
+    title: 'Programs',
     sub: `${input.drivers.filter((d) => d.installed).length} of ${input.drivers.length} installed`,
     hints: [
       ['↑↓', 'move'],
-      ['⏎', 'switch driver'],
+      ['⏎', 'use it'],
       ...(focused && focused.id !== 'native' ? [['a', 'accounts and settings'] satisfies KitHint] : []),
       ...(focused?.setup ? driverSetupKeys(focused.setup).map(({ key, label }): [string, string] => [key, label]) : []),
       ...(focused && keepsConversations(focused) ? [['o', 'import conversations'] as const] : []),
@@ -1001,16 +1008,14 @@ export function buildDriversModal(input: {
       ...(focused
         ? [
             { text: focused.displayName, style: { fg: tokens.text, bold: true } },
-            { text: `ID: ${focused.id}`, style: { fg: tokens.brand } },
-            { text: '' },
-            { text: `Installed: ${focused.installed ? 'yes' : 'no'}`, style: { fg: focused.installed ? tokens.success : tokens.warning } },
-            { text: `Authenticated: ${focused.authenticated ? 'yes' : focused.signInUnknown ? 'not known' : 'not detected'}`, style: { fg: focused.authenticated ? tokens.success : tokens.textMuted } },
+            { text: sentence(programState(focused)), style: { fg: focused.authenticated ? tokens.success : focused.installed ? tokens.textMuted : tokens.warning } },
             ...setupLines,
-            ...(focused.active ? [{ text: 'Current active harness for this session.', style: { fg: tokens.brand } }] : []),
             { text: '' },
-            { text: 'Press Enter to switch this session to this harness.', style: { fg: tokens.textFaint } },
+            focused.active
+              ? { text: 'This chat uses it.', style: { fg: tokens.brand } }
+              : { text: 'Press Enter to use it in this chat.', style: { fg: tokens.textFaint } },
           ]
-        : input.isNotLoaded ? [] : [{ text: 'No drivers registered.', style: { fg: tokens.textFaint } }]),
+        : input.isNotLoaded ? [] : [{ text: 'There are no programs.', style: { fg: tokens.textFaint } }]),
     ];
     insetLines(frame.canvas, p, p.l, p.top, lines);
   } else {
@@ -1039,14 +1044,10 @@ export function buildDriversModal(input: {
 
 export type PermissionsTab = 'rules' | 'never-run' | 'exposure';
 
-export interface PermissionRuleEntry {
+export interface PermissionRuleEntry extends SavedRule {
   readonly id: string;
   readonly toolName: string;
   readonly action: string;
-  readonly scope: string;
-  readonly commandPrefix?: string | undefined;
-  readonly pathPrefix?: string | undefined;
-  readonly covers?: string | undefined;
 }
 
 export interface NeverRunEntry {
@@ -1096,8 +1097,8 @@ export function buildPermissionsModal(input: {
           mark: r.action === 'allow' ? '●' : '✕',
           markFg: r.action === 'allow' ? tokens.success : tokens.error,
           label: r.toolName,
-          desc: [r.scope, r.commandPrefix ?? r.pathPrefix ?? r.covers].filter(Boolean).join(' · '),
-          right: r.action,
+          desc: ruleLine(r),
+          right: r.action === 'allow' ? 'allow' : 'refuse',
           rightFg: r.action === 'allow' ? tokens.success : tokens.error,
           selected: idx === clamped,
           hitId: `perm:${idx}`,
@@ -1109,7 +1110,7 @@ export function buildPermissionsModal(input: {
             markFg: tokens.error,
             label: n.pattern,
             desc: n.label,
-            right: 'deny',
+            right: 'never runs',
             rightFg: tokens.error,
             selected: idx === clamped,
             hitId: `perm:${idx}`,
@@ -1130,24 +1131,24 @@ export function buildPermissionsModal(input: {
         problem
           ? NOT_LOADED
           : input.tab === 'rules'
-            ? 'No remembered permission rules.'
+            ? 'No rules yet.'
             : input.tab === 'never-run'
-              ? 'No hard-deny never-run patterns configured.'
-              : 'Session has no untrusted external-content exposure.',
+              ? 'None yet.'
+              : 'This chat has read nothing from outside.',
       muted: true,
     });
   }
 
   const hints: KitHint[] = input.addingNeverRun
-    ? [['⏎', 'add pattern'], ['esc', 'cancel']]
+    ? [['⏎', 'add'], ['esc', 'cancel']]
     : input.tab === 'rules'
-      ? [['tab', 'section'], ['↑↓', 'move'], ['d', 'revoke'], ['esc', 'close']]
+      ? [['tab', 'section'], ['↑↓', 'move'], ['d', 'remove'], ['esc', 'close']]
       : input.tab === 'never-run'
         ? [['tab', 'section'], ['↑↓', 'move'], ['a', 'add'], ['d', 'remove'], ['esc', 'close']]
-        : [['tab', 'section'], ['↑↓', 'move'], ['c', 'clear exposure'], ['esc', 'close']];
+        : [['tab', 'section'], ['↑↓', 'move'], ['c', 'empty the list'], ['esc', 'close']];
 
   const frame = beginModal(input.cols, input.rows, {
-    title: 'Permissions & Safety',
+    title: 'Permissions',
     sub: `mode: ${input.permissionMode}`,
     hints,
     height: fitModalPresetHeight(input.rows, 'tall'),
@@ -1162,8 +1163,8 @@ export function buildPermissionsModal(input: {
     frame.top,
     [
       { id: 'ptab:rules', label: `Rules${countOf('rules', input.rules)}`, active: input.tab === 'rules' },
-      { id: 'ptab:never-run', label: `Never-Run${countOf('never-run', input.neverRun)}`, active: input.tab === 'never-run' },
-      { id: 'ptab:exposure', label: `Exposure${countOf('exposure', input.exposures)}`, active: input.tab === 'exposure' },
+      { id: 'ptab:never-run', label: `Commands that never run${countOf('never-run', input.neverRun)}`, active: input.tab === 'never-run' },
+      { id: 'ptab:exposure', label: `Read from outside${countOf('exposure', input.exposures)}`, active: input.tab === 'exposure' },
     ],
     frame.r,
   );
@@ -1180,24 +1181,22 @@ export function buildPermissionsModal(input: {
     ];
     if (input.addingNeverRun) {
       lines.push(
-        { text: 'Add Hard-Deny Pattern', style: { fg: tokens.brand, bold: true } },
-        { text: 'Any matching command is unconditionally blocked across all autonomy levels.', style: { fg: tokens.textMuted } },
+        { text: 'Command that never runs', style: { fg: tokens.brand, bold: true } },
+        { text: 'It is refused at every autonomy level, also at YOLO.', style: { fg: tokens.textMuted } },
         { text: '' },
         { text: `▏ ${input.neverRunDraft}▌`, style: { fg: tokens.text } },
-        { text: 'Press Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
       );
     } else if (input.tab === 'rules') {
       const r = input.rules[clamped];
       if (r) {
         lines.push(
           { text: r.toolName, style: { fg: tokens.text, bold: true } },
-          { text: `Action: ${r.action} · Scope: ${r.scope}`, style: { fg: r.action === 'allow' ? tokens.success : tokens.error } },
-          { text: `Rule ID: ${r.id}`, style: { fg: tokens.textFaint } },
+          { text: `${r.action === 'allow' ? 'Allow' : 'Refuse'}: ${ruleLine(r)}`, style: { fg: r.action === 'allow' ? tokens.success : tokens.error } },
           { text: '' },
-          { text: 'Press d to revoke this remembered rule.', style: { fg: tokens.textFaint } },
+          { text: 'Press d to remove this rule. Without it, the autonomy level decides.', style: { fg: tokens.textFaint } },
         );
       } else {
-        lines.push({ text: 'Remembered allow/deny decisions appear here.', style: { fg: tokens.textFaint } });
+        lines.push({ text: 'A rule comes from your answer to a question of the agent, when it is to count from then on.', style: { fg: tokens.textFaint } });
       }
     } else if (input.tab === 'never-run') {
       const n = input.neverRun[clamped];
@@ -1205,15 +1204,14 @@ export function buildPermissionsModal(input: {
         lines.push(
           { text: n.pattern, style: { fg: tokens.error, bold: true } },
           ...(n.label ? [{ text: n.label, style: { fg: tokens.textMuted } }] : []),
-          { text: `ID: ${n.id}`, style: { fg: tokens.textFaint } },
           { text: '' },
-          { text: 'Press a to add a new pattern, or d to remove.', style: { fg: tokens.textFaint } },
+          { text: 'Press a to add another one, or d to remove it.', style: { fg: tokens.textFaint } },
         );
       } else {
         lines.push(
-          { text: 'Hard-deny patterns block matching shell commands even in max/YOLO autonomy.', style: { fg: tokens.textMuted } },
+          { text: 'A command that stands here is refused at every autonomy level, also at YOLO.', style: { fg: tokens.textMuted } },
           { text: '' },
-          { text: 'Press a to add a never-run pattern.', style: { fg: tokens.brand } },
+          { text: 'Press a to add one.', style: { fg: tokens.brand } },
         );
       }
     } else {
@@ -1221,13 +1219,12 @@ export function buildPermissionsModal(input: {
       if (e) {
         lines.push(
           { text: e.origin, style: { fg: tokens.warning, bold: true } },
-          { text: `Surface: ${e.surface}`, style: { fg: tokens.textMuted } },
-          { text: `Recorded: ${safeIsoTimestamp(e.at)}`, style: { fg: tokens.textFaint } },
+          { text: `${e.surface}, ${safeIsoTimestamp(e.at)}`, style: { fg: tokens.textMuted } },
           { text: '' },
-          { text: 'Press c to explicitly clear session exposure.', style: { fg: tokens.brand } },
+          { text: 'Press c to empty this list. The chat itself does not change.', style: { fg: tokens.textFaint } },
         );
       } else if (!problem) {
-        lines.push({ text: 'Clean session — no untrusted external content has been ingested.', style: { fg: tokens.success } });
+        lines.push({ text: 'Web pages, mails, CI logs, channels and MCP servers stand here once the chat has read from them. That never locks it or makes it ask more.', style: { fg: tokens.textMuted } });
       }
     }
     insetLines(frame.canvas, p, p.l, p.top, lines);
@@ -1241,9 +1238,8 @@ export function buildPermissionsModal(input: {
     }
     if (input.addingNeverRun && curTop <= frame.bottom) {
       const promptLines: InsetLine[] = [
-        { text: 'Add Hard-Deny Pattern', style: { fg: tokens.brand, bold: true } },
+        { text: 'Command that never runs', style: { fg: tokens.brand, bold: true } },
         { text: `▏ ${input.neverRunDraft}▌`, style: { fg: tokens.text } },
-        { text: 'Press Enter to save, Esc to cancel.', style: { fg: tokens.textFaint } },
       ];
       const promptH = Math.min(5, frame.bottom - curTop + 1);
       const p = inset(frame.canvas, frame.l, curTop, innerW, promptH);

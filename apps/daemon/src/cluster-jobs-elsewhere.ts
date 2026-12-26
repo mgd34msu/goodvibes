@@ -3,7 +3,7 @@
  * Resume reaches that machine as soon as it can be reached, and what is still to come is shown until then.
  */
 import { randomUUID } from 'node:crypto';
-import { ownTurnName, unrefTimer, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { firstChars, ownTurnName, unrefTimer, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import type { FleetControlVerb, FleetProcessNode } from '@goodvibes/fleet';
 import type {
   ClusterJobLeaseManager,
@@ -703,7 +703,7 @@ export class JobsElsewhere {
     }
     daemon.fleet.recordActivity(`sub_${agent.sessionId}`, {
       kind: frame.deltaKind === 'status' ? 'phase' : 'output-line',
-      text: (frame.deltaKind === 'text' ? lastWholeLine(agent.text) : frame.content).slice(0, 160),
+      text: firstChars(frame.deltaKind === 'text' ? lastWholeLine(agent.text) : frame.content, 160),
       at: frame.sentAt,
     });
   }

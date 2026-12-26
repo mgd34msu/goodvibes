@@ -223,9 +223,12 @@ export class CdpSessionClient {
     return this.sendRaw(method, params, effectiveSessionId, effectiveSessionId === this.defaultSessionId);
   }
 
-  /** Like `send`, for reading or using a frame that has a session of its own: a box on the page stops it as well. */
-  async sendToFrame(method: string, params: Record<string, unknown>, sessionId: string | undefined): Promise<Record<string, unknown>> {
-    return this.sendRaw(method, params, sessionId ?? this.defaultSessionId, true);
+  /**
+   * Like `send`, for reading or using a frame that has a session of its own: a box on the page stops it as well. `work` is a
+   * script of ours that comes to an end by itself, however large the page is, so it is waited for as long as it takes.
+   */
+  async sendToFrame(method: string, params: Record<string, unknown>, sessionId: string | undefined, work?: { readonly stop?: AbortSignal | undefined }): Promise<Record<string, unknown>> {
+    return this.sendRaw(method, params, sessionId ?? this.defaultSessionId, true, work);
   }
 
   private async sendRaw(
@@ -233,9 +236,11 @@ export class CdpSessionClient {
     params: Record<string, unknown> = {},
     sessionId?: string,
     stopsAtBox = false,
+    work?: { readonly stop?: AbortSignal | undefined },
   ): Promise<Record<string, unknown>> {
     if (this.closed) throw new Error('CDP session closed');
     await this.connect();
+    work?.stop?.throwIfAborted();
     if (this.closed || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('CDP session closed');
     }
@@ -244,22 +249,28 @@ export class CdpSessionClient {
     const id = this.nextId++;
     const ws = this.ws;
     return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const giveUp = (why: unknown): void => {
         this.pending.delete(id);
-        reject(new Error(`CDP call "${method}" timed out`));
-      }, 15_000);
-      unrefTimer(timer);
+        end();
+        reject(why);
+      };
+      const timer = work ? undefined : setTimeout(() => giveUp(new Error(`CDP call "${method}" timed out`)), 15_000);
+      if (timer) unrefTimer(timer);
+      const stopped = (): void => giveUp(work?.stop?.reason);
+      work?.stop?.addEventListener('abort', stopped, { once: true });
+      const end = (): void => {
+        clearTimeout(timer);
+        work?.stop?.removeEventListener('abort', stopped);
+      };
       this.pending.set(id, {
-        resolve: (v) => { clearTimeout(timer); resolve((v && typeof v === 'object' ? v : {}) as Record<string, unknown>); },
-        reject: (e) => { clearTimeout(timer); reject(e); },
+        resolve: (v) => { end(); resolve((v && typeof v === 'object' ? v : {}) as Record<string, unknown>); },
+        reject: (e) => { end(); reject(e); },
         ...(onPage !== undefined ? { onPage } : {}),
       });
       try {
         ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
       } catch (err) {
-        this.pending.delete(id);
-        clearTimeout(timer);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        giveUp(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }

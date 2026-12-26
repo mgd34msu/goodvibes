@@ -2,10 +2,11 @@
  * What an answer for the session, the workspace or always covers: never more than the user saw.
  *
  * A command is kept by its first two words where those are harmless, otherwise as exactly that command;
- * a web page by its site; a file by its path; any other tool by its target, or by the tool where it has none.
+ * a web page by its site; a file by its real path; any other tool by its target, or by the tool where it has none.
  */
 
 import { createHash } from 'node:crypto';
+import { shortTitle } from '@goodvibes/contracts';
 import { homedir } from 'node:os';
 import { relative } from 'node:path';
 import { isLongNumber } from '@goodvibes/redaction';
@@ -19,7 +20,7 @@ import {
   hasMalformedRawInputCommands,
   normalizeCandidatePath,
 } from './product-reach.ts';
-import { isPlainCommand, matchRulesFromList, validateAllowPathPrefix } from './remembered-rules.ts';
+import { canonicalizeWorkspaceRoot, isPlainCommand, matchRulesFromList, placeOfPath, validateAllowPathPrefix } from './remembered-rules.ts';
 
 export interface KeptAnswer {
   /** What it covers, in the words of the card. */
@@ -68,8 +69,7 @@ function matchKeyOf(kind: string, value: unknown): string {
 }
 
 function shorten(words: string): string {
-  const line = words.replace(/\s+/g, ' ').trim();
-  return line.length > MAX_COVERS_CHARS ? `${line.slice(0, MAX_COVERS_CHARS - 1)}…` : line;
+  return shortTitle(words.replace(/\s+/g, ' ').trim(), MAX_COVERS_CHARS);
 }
 
 export function commandsOf(req: PolicyRequest): readonly string[] {
@@ -128,7 +128,10 @@ function filesOf(req: PolicyRequest): { readonly given: ReadonlySet<string>; rea
   const folder = extracted.workingDirs[0]
     ? normalizeCandidatePath(extracted.workingDirs[0], req.workspaceRoot, home) ?? req.workspaceRoot
     : req.workspaceRoot;
-  const full = new Set([...given].map((path) => normalizeCandidatePath(path, folder, home) ?? path));
+  const full = new Set([...given].map((path) => {
+    const place = placeOfPath(req, path);
+    return normalizeCandidatePath(place, folder, home) ?? place;
+  }));
   return { given, full: [...full].sort() };
 }
 
@@ -141,10 +144,9 @@ function followLinks(path: string): string {
 }
 
 function fileWords(req: PolicyRequest, paths: readonly string[]): string {
-  const shown = paths.slice(0, 3).map((path) => {
-    const inside = relative(req.workspaceRoot, path);
-    return inside && !inside.startsWith('..') ? inside : path;
-  });
+  const { lex, real } = canonicalizeWorkspaceRoot(req.workspaceRoot);
+  const shown = paths.slice(0, 3).map((path) =>
+    [lex, real].map((root) => relative(root, path)).find((inside) => inside && !inside.startsWith('..')) ?? path);
   const more = paths.length - shown.length;
   return more > 0 ? `${shown.join(', ')} and ${more} more` : shown.join(', ');
 }
@@ -204,7 +206,7 @@ function byWordsOrPath(req: PolicyRequest): KeptAnswer | undefined {
   const [path, ...others] = full;
   if (!path || others.length > 0) return undefined;
   const valid = validateAllowPathPrefix(path, req.workspaceRoot, 'workspace', process.env['HOME']?.trim() || homedir());
-  return valid.ok ? { pathPrefix: valid.lexPrefix, covers: fileWords(req, [path]) } : undefined;
+  return valid.ok ? { pathPrefix: valid.realPrefix, covers: fileWords(req, [path]) } : undefined;
 }
 
 /**
@@ -219,9 +221,8 @@ export function keptAnswerFor(
   if (cause.fixedRule || cause.deletes.length > 0) return same;
   const wider = byWordsOrPath(req);
   if (!wider) return same;
-  const { covers: _covers, ...rule } = wider;
   const isFoundAgain = (['always', 'workspace'] as const).every((scope) => matchRulesFromList(
-    [{ ...rule, scope, action: 'allow' as const, toolName: req.toolName, workspaceRoot: req.workspaceRoot }],
+    [{ ...wider, scope, action: 'allow' as const, toolName: req.toolName, workspaceRoot: req.workspaceRoot }],
     req,
   ) !== undefined);
   return isFoundAgain ? wider : same;

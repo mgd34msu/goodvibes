@@ -47,7 +47,7 @@ export interface WatchedFolder {
   readonly target: string;
   /** Where a folder of the command's own stands in for the real one: its path, and when the real one last changed. */
   readonly standIn?: { readonly path: string; readonly changed: string } | undefined;
-  /** It stands in for a folder of the project: what the command makes there is made in the real one right away. */
+  /** It stands in for a folder of the project, or of another repository: what the command makes there is made in the real one right away. */
   readonly isInProject?: boolean | undefined;
   /** Names that stay as they are, whether there is something or not. */
   readonly never: readonly string[];
@@ -128,6 +128,7 @@ const numbersOf = (calls: Calls): string =>
   Object.entries({ ...calls.numbers, ...NEW_CALLS, nofollow: constants.O_NOFOLLOW, directory: constants.O_DIRECTORY }).map(([name, number]) => `${name}=${number}`).join(',');
 
 const LEAVE_OR_MOVE = ['unlink', 'rmdir', 'unlinkat', 'rename', 'renameat', 'renameat2'];
+const LINK = ['link', 'linkat'];
 /** For a folder that is read-only for the command. Of the calls that open a file, only the ones that may make it. */
 const MAKE = ['mkdir', 'mkdirat', 'creat', 'openat2'];
 const CHANGE_MODE = ['chmod', 'fchmodat', 'fchmodat2'];
@@ -200,7 +201,7 @@ export function callsForLandlock(abiVersion: number): Readonly<Record<'numbers' 
   if (!calls) return null;
   const isFree = abiVersion >= LANDLOCK_HAS_SOCKETS;
   const sockets = isFree ? 'free' : 'asked';
-  const names = [...LEAVE_OR_MOVE, ...MAKE, 'link', 'linkat', 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', ...CHANGE_MODE, 'execve', 'execveat', 'bind', 'connect'];
+  const names = [...LEAVE_OR_MOVE, ...MAKE, ...LINK, 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', ...CHANGE_MODE, 'execve', 'execveat', 'bind', 'connect'];
   const changing = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR | constants.O_DIRECTORY;
   return {
     numbers: numbersOf(calls),
@@ -261,9 +262,9 @@ function fixedArgs(language: MountHelper['language'], calls: Calls): Fixed {
       ...(language === 'perl' ? [PERL, '-e', PERL_HELPER, '--'] : [BUN_AT, '-e', BUN_START, '--']),
     ],
     after: {
-      linking: [numbers, filterFor(calls, [...making, 'link', 'linkat'], constants.O_CREAT), program],
+      linking: [numbers, filterFor(calls, [...making, ...LINK], constants.O_CREAT), program],
       making: [numbers, filterFor(calls, making, constants.O_CREAT), program],
-      moving: [numbers, filterFor(calls, LEAVE_OR_MOVE, 0), program],
+      moving: [numbers, filterFor(calls, [...LEAVE_OR_MOVE, ...LINK], 0), program],
     },
   };
 }
@@ -353,9 +354,12 @@ export const helperArgs = (
   { args }: MountHelper,
   { file, list, watched, cwd }: { readonly file: string; readonly list: HelperList; readonly watched: readonly WatchedFolder[]; readonly cwd: string },
   argv: readonly string[],
-): string[] => [
-  ...args.before,
-  `${HOST_FOLDER}/real${file}`, String(list.watching), HOST_FOLDER, cwd,
-  ...(watched.some(({ isInProject }) => isInProject) ? args.after.linking : watched.some(({ standIn }) => !standIn) ? args.after.making : args.after.moving),
-  ...argv,
-];
+): string[] => {
+  const isMaking = watched.some(({ standIn, isInProject }) => !standIn || isInProject);
+  return [
+    ...args.before,
+    `${HOST_FOLDER}/real${file}`, String(list.watching), HOST_FOLDER, cwd,
+    ...(!isMaking ? args.after.moving : watched.some(({ standIn }) => standIn) ? args.after.linking : args.after.making),
+    ...argv,
+  ];
+};

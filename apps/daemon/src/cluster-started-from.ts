@@ -3,7 +3,7 @@
  * outside, whose words it works on, and whether anybody is there to answer it. The same rules hold for it there as here.
  */
 import {
-  AutonomyLevelSchema, PermissionModeSchema, permissionModeToAutonomyLevel, ReasoningEffortSchema, type PermissionMode,
+  AutonomyLevelSchema, firstChars, PermissionModeSchema, permissionModeToAutonomyLevel, ReasoningEffortSchema, type PermissionMode,
 } from '@goodvibes/contracts';
 import type { SessionReplicaSnapshot } from '@goodvibes/mod-cluster';
 import type { WorkflowStepRunContext } from '@goodvibes/mod-workflows';
@@ -43,7 +43,7 @@ const chosenIn = (overrides: SessionOverrides): Pick<StartedFrom, 'reasoningEffo
 });
 
 const placesOf = (exposures: readonly ConversationExposure[]): StartedFrom['exposure'] =>
-  exposures.map(({ surface, origin }) => ({ surface, origin: origin.slice(0, MAX_ORIGIN_CHARS) }));
+  exposures.map(({ surface, origin }) => ({ surface, origin: firstChars(origin, MAX_ORIGIN_CHARS) }));
 
 /** `sessionId` stands here for the agent, and has taken over what the session that started it had read. */
 export function startedFrom(daemon: ClusterBridgeDaemonPort, sessionId: string, parentSessionId: string | undefined): StartedFrom {

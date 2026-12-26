@@ -8,7 +8,6 @@ import type { AgentDriver, DriverSession, DriverSessionOptions } from '@goodvibe
 import {
   ClusterService,
   createEphemeralClusterSecretStore,
-  generateNodeKeyBundle,
 } from '@goodvibes/mod-cluster';
 import { runContained } from '@goodvibes/sandbox';
 import {
@@ -1125,29 +1124,13 @@ describe('Multi-User Principals, Share Links, Rooms, OIDC SSO, Handoff v2 & Clus
       secretStore: createEphemeralClusterSecretStore(),
     });
     try {
-      const workerKeys = generateNodeKeyBundle();
       const admitRes = await callRpc(daemon.url, ownerAuth, 'cluster.group.admit', {
-        candidateNodeId: 'worker-gpu-1',
-        candidateLabel: 'GPU Worker',
-        candidateVersion: '4.4.0',
-        candidatePublicKeys: {
-          identityPublicPem: workerKeys.identityPublicPem,
-          agreementPublicPem: workerKeys.agreementPublicPem,
-        },
+        request: workerCluster.joining.request().text,
         joinKey,
       });
       expect(admitRes.body['ok']).toBe(true);
-      const admitPayload = admitRes.body['result'] as {
-        ok: boolean;
-        bundle?: Parameters<ClusterService['group']['joinFromAdmissionBundle']>[0]['bundle'];
-      };
-      expect(admitPayload.ok).toBe(true);
-      expect(
-        workerCluster.group.joinFromAdmissionBundle({
-          nodeKeys: workerKeys,
-          bundle: admitPayload.bundle!,
-        }).ok,
-      ).toBe(true);
+      const { text: answer } = admitRes.body['result'] as { text: string };
+      await workerCluster.joining.join({ answer, joinKey });
       const workerMesh = workerCluster.listenMesh({ host: '127.0.0.1', port: 0 });
       const connectRes = await callRpc(daemon.url, ownerAuth, 'cluster.mesh.connectPeer', {
         peerId: 'worker-gpu-1',

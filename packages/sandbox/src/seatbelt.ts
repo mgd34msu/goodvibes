@@ -4,6 +4,7 @@ import { DATABASE_SOCKETS } from './database-sockets.ts';
 import type { GitCommand } from './git-command.ts';
 import {
   assertNotForbiddenSystemCwd,
+  closedInHome,
   collectRelocatedSensitiveEnvPaths,
   collectRelocatedWriteDeniedEnvPaths,
   ensurePrivateSafeTmpCwd,
@@ -19,7 +20,6 @@ import {
   normalizePathForCompare,
   resolveRealOrParent,
   SEATBELT_ALLOWED_HOME_TOOLCHAINS,
-  SEATBELT_DENIED_HOME_SUBPATHS,
   SEATBELT_WRITE_ONLY_DENIED_HOME_SUBPATHS,
 } from './paths.ts';
 import type { KnownWorktree } from './worktree-check.ts';
@@ -134,8 +134,10 @@ export function buildSeatbeltProfile(
     readonly programFolders?: readonly string[] | undefined;
     /** Repositories around the shown folders (`gitAccessFor`): readable, and no more writable than without them. */
     readonly around?: readonly string[] | undefined;
-    /** The folder of `gitIdentityFolder`: it lies in GoodVibes' own folder, which stays closed otherwise. */
-    readonly gitIdentity?: string | undefined;
+    /** The file of GoodVibes itself, for a command that it runs as Bun: it can lie in GoodVibes' own folder, which stays closed otherwise. */
+    readonly ownProgram?: string | undefined;
+    /** The folder of `gitIdentityFolder` and others with settings: they lie in there as well. */
+    readonly settingsFolders?: ReadonlyArray<string | undefined> | undefined;
     /** The `git` of the command with its folders, which lie in GoodVibes' own folder as well. */
     readonly gitCommand?: Pick<GitCommand, 'readable' | 'writable' | 'socket'> | null | undefined;
     /** The home folder and other folders of the person that a command may read and write, except for what is denied in them. */
@@ -170,7 +172,7 @@ export function buildSeatbeltProfile(
   const relocatedEnvTargets = collectRelocatedSensitiveEnvPaths(realHome || homeDir).map((e) => e.path);
   const relocatedWriteDeniedTargets = collectRelocatedWriteDeniedEnvPaths(realHome || homeDir).map((e) => e.path);
   const nonProductDeniedTargets = [
-    ...homeRoots.flatMap((h) => SEATBELT_DENIED_HOME_SUBPATHS.filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
+    ...homeRoots.flatMap((h) => closedInHome(h).filter((s) => s !== '.goodvibes').map((s) => join(h, s))),
     ...relocatedEnvTargets,
   ];
   const writeOnlyDeniedTargets = [
@@ -475,7 +477,7 @@ export function buildSeatbeltProfile(
     ...(extra?.isSessionTmp ? tmpVariants.map(escapeSbplString) : []),
     ...variantsOf([...(extra?.ownHome ? [extra.ownHome] : []), ...(extra?.gitCommand?.writable ?? [])]),
   ];
-  const ownReadable = [...ownWritable, ...variantsOf(extra?.gitCommand?.readable ?? [])];
+  const ownReadable = [...ownWritable, ...variantsOf([...(extra?.ownProgram ? [extra.ownProgram] : []), ...(extra?.gitCommand?.readable ?? [])])];
 
   // Explicitly deny writes to every read-only bind (and to cwd when cwdIsReadOnly) AFTER
   // `(allow file-write* ...)` so nested read-only roots inside writable roots are never writable
@@ -614,9 +616,9 @@ export function buildSeatbeltProfile(
     ...[...worktreeReadTargets.map(escapeSbplString), ...ownReadable].map((p) =>
       `(allow file-read-metadata ${[1, 2, 3, 4].map((up) => `(literal "${resolve(p, '../'.repeat(up))}")`).join(' ')})`),
     ...ownReadable.map((p) => `(allow file-read* (subpath "${p}"))`),
-    ...(extra?.gitIdentity
-      ? [`(allow file-read* ${macPathVariants(extra.gitIdentity).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
-      : []),
+    ...(extra?.settingsFolders ?? []).flatMap((folder) => (folder
+      ? [`(allow file-read* ${macPathVariants(folder).map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ')})`]
+      : [])),
     ...otherDenyReadRules,
     `(allow file-write* ${writeAllowExpr})`,
     ...productHomeDenyWriteRules,

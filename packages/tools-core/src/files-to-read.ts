@@ -17,10 +17,8 @@ export interface FileOfConversation extends FoundFile {
   readonly path: () => Promise<string>;
 }
 
-/** What tools can read of a session beside its project. */
+/** What the tools of modules need to know of a session to read its files. */
 export interface SessionFiles {
-  /** The folder its commands have as `/tmp`. */
-  readonly folderOf: (sessionId: string) => string | undefined;
   /** What decides where a path of the session leads, for a call that is only described yet. */
   readonly contextOf: (sessionId: string) => Pick<ToolExecutionContext, 'additionalWorkspaceRoots' | 'readOnlyWorkspaceRoots' | 'isSandboxOff'>;
   /** A file attached to its conversation, as it was given. */
@@ -97,7 +95,9 @@ async function readAt(fd: number, from: number, to: number): Promise<Uint8Array>
 }
 
 /** Opens a file for a tool of a module, by a path as `read` takes it. */
-export async function openForTool(ctx: ReadingContext, path: string, files: SessionFiles | undefined): Promise<OpenedFile | { readonly error: string }> {
+export async function openForTool(
+  ctx: ReadingContext, path: string, sessionFolder: string | undefined, files: SessionFiles | undefined,
+): Promise<OpenedFile | { readonly error: string }> {
   let place: PlaceOfFile;
   let name = basename(path);
   if (path.startsWith(ATTACHMENT_PATH)) {
@@ -108,7 +108,7 @@ export async function openForTool(ctx: ReadingContext, path: string, files: Sess
     name = attached.name;
   } else {
     try {
-      const inspected = inspectReadPath(ctx, path, files?.folderOf(ctx.sessionId));
+      const inspected = inspectReadPath(ctx, path, sessionFolder);
       if (!inspected.ok) return { error: inspected.error };
       place = inspected;
     } catch (err) {
@@ -123,10 +123,10 @@ export async function openForTool(ctx: ReadingContext, path: string, files: Sess
 }
 
 /** The file such a path leads to, for what is said of a call before it runs. */
-export function findForTool(ctx: ReadingContext, path: string, files: SessionFiles | undefined): FoundFile | undefined {
+export function findForTool(ctx: ReadingContext, path: string, sessionFolder: string | undefined, files: SessionFiles | undefined): FoundFile | undefined {
   if (path.startsWith(ATTACHMENT_PATH)) return files?.attached(ctx.sessionId, path.slice(ATTACHMENT_PATH.length));
   try {
-    const inspected = inspectReadPath(ctx, path, files?.folderOf(ctx.sessionId));
+    const inspected = inspectReadPath(ctx, path, sessionFolder);
     return inspected.ok && inspected.stat ? { name: path, sizeBytes: Number(inspected.stat.size) } : undefined;
   } catch {
     // Why it can't be opened is said when the tool runs.

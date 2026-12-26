@@ -30,8 +30,9 @@ pub use files::{
 };
 pub use hosts::{
     default_desktop_hosts_store, format_desktop_window_title, is_valid_safe_host_id,
-    load_desktop_hosts_from, save_desktop_host_in, save_desktop_hosts_to, switch_desktop_host_in,
-    DesktopHostProfile, DesktopHostsStore, SwitchHostPayload, DEFAULT_HOST_ID, DEFAULT_HOST_LABEL,
+    load_desktop_hosts_from, remove_desktop_host_in, save_desktop_host_in, save_desktop_hosts_to,
+    DesktopHostProfile, DesktopHostsStore, ShownHost, SwitchHostPayload, DEFAULT_HOST_ID,
+    DEFAULT_HOST_LABEL,
 };
 pub use media::{
     build_screenshot_result_from_bytes, encode_base64, parse_png_dimensions,
@@ -84,8 +85,7 @@ use discovery::discover_daemon_blocking;
 use files::{open_workspace_file_blocking, reveal_in_file_manager_blocking};
 use media::capture_desktop_screenshot_blocking;
 use preview_window::{close_preview_window_blocking, open_preview_window_blocking};
-use routes::extract_host_id_from_hash_route;
-use saved_files::{forget_files_of, save_piece, SavedPiece};
+use saved_files::{clear_unfinished, forget_files_of, note_of_files, read_note, save_piece, SavedPiece};
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use single_instance::SingleInstanceGuard;
 use window_state::{
@@ -94,6 +94,17 @@ use window_state::{
 };
 
 struct PendingDeepLink(Mutex<Option<String>>);
+
+/// Which computer each window is on, and which window the menus speak of.
+#[derive(Default)]
+struct ShownHosts {
+    by_window: HashMap<String, ShownHost>,
+    in_front: Option<String>,
+    /// What the dot in the menus stands at.
+    marked: Option<String>,
+}
+
+struct WindowHosts(Mutex<ShownHosts>);
 
 pub(crate) static NEXT_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
 static SETUP_COMPLETE: AtomicBool = AtomicBool::new(false);
@@ -107,6 +118,25 @@ pub struct DesktopInfo {
     pub platform: String,
     pub state_dir: String,
     pub is_desktop: bool,
+    /// What this computer is called in its network, for the list of devices on another one.
+    pub computer_name: Option<String>,
+}
+
+#[cfg(unix)]
+fn computer_name() -> Option<String> {
+    let mut name = [0_u8; 256];
+    // SAFETY: the buffer is as long as it is said to be, and the last byte stays zero
+    let failed = unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) } != 0;
+    if failed {
+        return None;
+    }
+    let text = std::ffi::CStr::from_bytes_until_nul(&name).ok()?.to_str().ok()?;
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+#[cfg(not(unix))]
+fn computer_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().filter(|name| !name.is_empty())
 }
 
 pub(crate) fn spawn_and_reap(mut cmd: Command) -> Result<(), String> {
@@ -140,6 +170,7 @@ fn get_desktop_info() -> DesktopInfo {
         platform: std::env::consts::OS.to_string(),
         state_dir: resolve_v4_home().display().to_string(),
         is_desktop: true,
+        computer_name: computer_name(),
     }
 }
 
@@ -244,7 +275,10 @@ async fn transcribe_desktop_speech(
     window: tauri::WebviewWindow,
     language: Option<String>,
 ) -> Result<DesktopSpeechResult, String> {
-    let turn = Turn::next(window.label());
+    let page = window.clone();
+    let turn = Turn::next(window.label(), move || {
+        emit_webview_window_event(&page, "goodvibes:dictation-has-sound", &());
+    });
     tauri::async_runtime::spawn_blocking(move || {
         transcribe_desktop_speech_blocking(turn, language.as_deref())
     })
@@ -301,7 +335,7 @@ async fn save_file_piece(
         .or_else(|_| places.home_dir().map(|home| home.join("Downloads")))
         .map_err(|e| format!("The Downloads folder was not found: {e}"))?;
     tauri::async_runtime::spawn_blocking(move || {
-        save_piece(&folder, window.label(), file, &name, &piece, is_last)
+        save_piece(&folder, &note_of_files(), window.label(), file, &name, &piece, is_last)
     })
     .await
     .map_err(|e| format!("Failed to join save file task: {e}"))?
@@ -325,24 +359,13 @@ async fn open_workspace_file(path: String, workspace_root: String) -> Result<(),
     .map_err(|e| format!("Failed to join open workspace file task: {e}"))?
 }
 
-fn active_host_window_title() -> String {
-    let store = load_desktop_hosts_from(&resolve_v4_home());
-    store
-        .hosts
-        .iter()
-        .find(|h| h.id == store.active_host_id)
-        .map(format_desktop_window_title)
-        .unwrap_or_else(|| "GoodVibes".to_string())
-}
-
 fn build_new_window(app: &tauri::AppHandle, route: Option<&str>) -> Result<String, String> {
     let safe_route = validate_window_route(route)?;
     let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
     let label = format!("goodvibes-win-{seq}");
     let url = WebviewUrl::App(PathBuf::from(safe_route));
-    let title = active_host_window_title();
     let win = WebviewWindowBuilder::new(app, &label, url)
-        .title(&title)
+        .title("GoodVibes")
         .inner_size(1280.0, 820.0)
         .min_inner_size(860.0, 580.0)
         // Files that are dropped are for the page, as in the main window (`dragDropEnabled`).
@@ -376,6 +399,19 @@ fn focused_or_primary_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWin
         }
     }
     find_primary_window(app)
+}
+
+/// The window used last, also while a menu or the tray has the focus.
+fn window_in_front(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    let label = app
+        .state::<WindowHosts>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|shown| shown.in_front.clone());
+    label
+        .and_then(|label| app.get_webview_window(&label))
+        .or_else(|| focused_or_primary_window(app))
 }
 
 fn focus_window(win: &tauri::WebviewWindow) {
@@ -420,11 +456,19 @@ pub(crate) fn emit_webview_app_event<T: Serialize>(
     }
 }
 
-fn emit_webview_window_event(win: &tauri::WebviewWindow, event_name: &str) {
-    let _ = win.emit(event_name, ());
-    if let Ok(js_name) = serde_json::to_string(event_name) {
+fn emit_webview_window_event<T: Serialize>(
+    win: &tauri::WebviewWindow,
+    event_name: &str,
+    payload: &T,
+) {
+    let _ = win.emit_to(win.label(), event_name, payload);
+    if let (Ok(js_name), Ok(raw_detail)) = (
+        serde_json::to_string(event_name),
+        serde_json::to_string(payload),
+    ) {
+        let js_detail = escape_js_json_literal(&raw_detail);
         let _ = win.eval(format!(
-            "window.dispatchEvent(new CustomEvent({js_name}));"
+            "window.dispatchEvent(new CustomEvent({js_name}, {{ detail: {js_detail} }}));"
         ));
     }
 }
@@ -437,22 +481,6 @@ fn deliver_deep_link_to_window(app: &tauri::AppHandle, win: &tauri::WebviewWindo
         ));
     }
     let _ = app.emit("goodvibes:deep-link", hash_route);
-    if let Some(host_id) = extract_host_id_from_hash_route(hash_route) {
-        let _ = apply_desktop_host_switch(app, host_id).or_else(|_| {
-            let payload = SwitchHostPayload {
-                host_id: host_id.to_string(),
-            };
-            emit_webview_app_event(app, "goodvibes:switch-host", &payload);
-            Ok::<DesktopHostProfile, String>(DesktopHostProfile {
-                id: host_id.to_string(),
-                label: host_id.to_string(),
-                url: "http://127.0.0.1:4878".to_string(),
-                relay_url: None,
-                route_tier: "local".to_string(),
-                is_default: false,
-            })
-        });
-    }
 }
 
 fn dispatch_runtime_deep_link(app: &tauri::AppHandle, hash_route: String) {
@@ -521,10 +549,15 @@ async fn restart_local_daemon(app: tauri::AppHandle) -> Result<DaemonRestartResu
 fn build_hosts_submenu(
     app: &tauri::AppHandle,
     store: &DesktopHostsStore,
+    marked: Option<&str>,
 ) -> tauri::Result<tauri::menu::Submenu<tauri::Wry>> {
     let mut sub = SubmenuBuilder::new(app, "Hosts");
     for host in &store.hosts {
-        let marker = if host.id == store.active_host_id { "● " } else { "  " };
+        let marker = if marked == Some(host.id.as_str()) {
+            "● "
+        } else {
+            "  "
+        };
         let title = format!("{marker}{} [{}]", host.label, host.route_tier);
         let item_id = format!("{HOST_MENU_ITEM_PREFIX}{}", host.id);
         let item = MenuItemBuilder::with_id(item_id, title).build(app)?;
@@ -536,6 +569,7 @@ fn build_hosts_submenu(
 fn build_app_menu(
     app: &tauri::AppHandle,
     store: &DesktopHostsStore,
+    marked: Option<&str>,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let app_menu = SubmenuBuilder::new(app, "GoodVibes")
         .item(
@@ -560,7 +594,7 @@ fn build_app_menu(
         .item(&PredefinedMenuItem::paste(app, None)?)
         .item(&PredefinedMenuItem::select_all(app, None)?)
         .build()?;
-    let hosts_menu = build_hosts_submenu(app, store)?;
+    let hosts_menu = build_hosts_submenu(app, store, marked)?;
     let view_menu = SubmenuBuilder::new(app, "View")
         .item(
             &MenuItemBuilder::with_id("view-reload", "Reload")
@@ -597,8 +631,9 @@ fn build_app_menu(
 fn build_tray_menu(
     app: &tauri::AppHandle,
     store: &DesktopHostsStore,
+    marked: Option<&str>,
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let hosts_menu = build_hosts_submenu(app, store)?;
+    let hosts_menu = build_hosts_submenu(app, store, marked)?;
     MenuBuilder::new(app)
         .item(&MenuItemBuilder::with_id("tray-show", "Show GoodVibes").build(app)?)
         .item(&MenuItemBuilder::with_id("new-window", "New Window").build(app)?)
@@ -609,36 +644,68 @@ fn build_tray_menu(
         .build()
 }
 
-fn refresh_desktop_host_menus(app: &tauri::AppHandle, store: &DesktopHostsStore) {
-    if let Ok(menu) = build_app_menu(app, store) {
+fn draw_host_menus(app: &tauri::AppHandle, store: &DesktopHostsStore, marked: Option<&str>) {
+    if let Ok(menu) = build_app_menu(app, store, marked) {
         let _ = app.set_menu(menu);
     }
     if let Some(tray) = app.tray_by_id("goodvibes-tray") {
-        if let Ok(tray_menu) = build_tray_menu(app, store) {
+        if let Ok(tray_menu) = build_tray_menu(app, store, marked) {
             let _ = tray.set_menu(Some(tray_menu));
         }
     }
 }
 
-fn update_window_titles_for_host(app: &tauri::AppHandle, profile: &DesktopHostProfile) {
-    let title = format_desktop_window_title(profile);
-    for win in app.webview_windows().values() {
-        let _ = win.set_title(&title);
-    }
+/// Changes what is known of the windows, and moves the dot in the menus when the one in front is on another host now.
+fn note_shown_hosts(app: &tauri::AppHandle, change: impl FnOnce(&mut ShownHosts)) {
+    let primary = find_primary_window(app).map(|win| win.label().to_string());
+    let marked = {
+        let state = app.state::<WindowHosts>();
+        let Ok(mut shown) = state.0.lock() else {
+            return;
+        };
+        change(&mut shown);
+        let marked = shown
+            .in_front
+            .as_ref()
+            .filter(|label| shown.by_window.contains_key(*label))
+            .or(primary.as_ref())
+            .and_then(|label| shown.by_window.get(label))
+            .and_then(|host| host.host_id.clone());
+        if marked == shown.marked {
+            return;
+        }
+        shown.marked.clone_from(&marked);
+        marked
+    };
+    draw_host_menus(app, &load_desktop_hosts_from(&resolve_v4_home()), marked.as_deref());
 }
 
-fn apply_desktop_host_switch(
-    app: &tauri::AppHandle,
-    host_id: &str,
-) -> Result<DesktopHostProfile, String> {
-    let (store, profile) = switch_desktop_host_in(&resolve_v4_home(), host_id)?;
-    refresh_desktop_host_menus(app, &store);
-    update_window_titles_for_host(app, &profile);
-    let payload = SwitchHostPayload {
-        host_id: profile.id.clone(),
-    };
-    emit_webview_app_event(app, "goodvibes:switch-host", &payload);
-    Ok(profile)
+fn announce_hosts(app: &tauri::AppHandle, store: &DesktopHostsStore) {
+    let marked = app
+        .state::<WindowHosts>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|shown| shown.marked.clone());
+    draw_host_menus(app, store, marked.as_deref());
+    emit_webview_app_event(app, "goodvibes:hosts-changed", store);
+}
+
+/// A host was chosen in the menu: the window in front goes there, when it can be reached.
+fn choose_host(app: &tauri::AppHandle, host_id: &str) {
+    if let Some(win) = window_in_front(app) {
+        focus_window(&win);
+        let payload = SwitchHostPayload {
+            host_id: host_id.to_string(),
+        };
+        emit_webview_window_event(&win, "goodvibes:switch-host", &payload);
+    } else {
+        let handle = app.clone();
+        let route = format!("#/host/{host_id}");
+        std::thread::spawn(move || {
+            let _ = build_new_window(&handle, Some(&route));
+        });
+    }
 }
 
 #[tauri::command]
@@ -652,19 +719,27 @@ fn save_desktop_host(
     host: DesktopHostProfile,
 ) -> Result<DesktopHostsStore, String> {
     let store = save_desktop_host_in(&resolve_v4_home(), host)?;
-    refresh_desktop_host_menus(&app, &store);
-    if let Some(active) = store.hosts.iter().find(|h| h.id == store.active_host_id) {
-        update_window_titles_for_host(&app, active);
-    }
+    announce_hosts(&app, &store);
     Ok(store)
 }
 
 #[tauri::command]
-fn switch_desktop_host(
+fn remove_desktop_host(
     app: tauri::AppHandle,
     host_id: String,
-) -> Result<DesktopHostProfile, String> {
-    apply_desktop_host_switch(&app, &host_id)
+) -> Result<DesktopHostsStore, String> {
+    let store = remove_desktop_host_in(&resolve_v4_home(), &host_id)?;
+    announce_hosts(&app, &store);
+    Ok(store)
+}
+
+/// The page tells which computer it is on, at the start and with every change.
+#[tauri::command]
+fn show_desktop_host(app: tauri::AppHandle, window: tauri::WebviewWindow, host: ShownHost) {
+    let _ = window.set_title(&format_desktop_window_title(&host));
+    note_shown_hosts(&app, |shown| {
+        shown.by_window.insert(window.label().to_string(), host);
+    });
 }
 
 pub fn run() {
@@ -693,6 +768,7 @@ pub fn run() {
         .manage(PendingDeepLink(Mutex::new(cold_deep_link)))
         .manage(DaemonBootTracker(Mutex::new(None)))
         .manage(WindowZoomState(Mutex::new(HashMap::new())))
+        .manage(WindowHosts(Mutex::default()))
         // Nobody is left to end a recording or to send the rest of a file when the page is loaded again or its window closed
         .on_page_load(|webview, load| {
             if load.event() == PageLoadEvent::Started {
@@ -700,11 +776,23 @@ pub fn run() {
                 forget_files_of(webview.label());
             }
         })
-        .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::Destroyed) {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Destroyed => {
                 end_recording(window.label());
                 forget_files_of(window.label());
+                note_shown_hosts(window.app_handle(), |shown| {
+                    shown.by_window.remove(window.label());
+                    if shown.in_front.as_deref() == Some(window.label()) {
+                        shown.in_front = None;
+                    }
+                });
             }
+            tauri::WindowEvent::Focused(true) if window.label() != PREVIEW_WINDOW_LABEL => {
+                note_shown_hosts(window.app_handle(), |shown| {
+                    shown.in_front = Some(window.label().to_string());
+                });
+            }
+            _ => {}
         });
 
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -728,6 +816,11 @@ pub fn run() {
                 }
             }
 
+            let unfinished = read_note(&note_of_files());
+            if !unfinished.is_empty() {
+                std::thread::spawn(move || clear_unfinished(&unfinished, &note_of_files()));
+            }
+
             // Auto-start local daemon on a background thread so UI creation never blocks on TCP health probes
             let no_autostart = std::env::var("GOODVIBES_NO_AUTOSTART_DAEMON")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -741,13 +834,12 @@ pub fn run() {
 
             // Native App, Edit, Hosts & View Menus with standard accelerators aligned with WebUI shortcuts
             let initial_hosts = load_desktop_hosts_from(&resolve_v4_home());
-            let menu = build_app_menu(app.handle(), &initial_hosts)?;
+            let menu = build_app_menu(app.handle(), &initial_hosts, None)?;
             let _ = app.set_menu(menu);
             app.on_menu_event(|app_handle, event| {
                 let id = event.id().as_ref();
                 if let Some(host_id) = id.strip_prefix(HOST_MENU_ITEM_PREFIX) {
-                    let _ = apply_desktop_host_switch(app_handle, host_id);
-                    show_or_open_window(app_handle);
+                    choose_host(app_handle, host_id);
                     return;
                 }
                 match id {
@@ -760,7 +852,7 @@ pub fn run() {
                     "open-settings" => {
                         if let Some(win) = focused_or_primary_window(app_handle) {
                             focus_window(&win);
-                            emit_webview_window_event(&win, "goodvibes:open-settings");
+                            emit_webview_window_event(&win, "goodvibes:open-settings", &());
                         } else {
                             let handle = app_handle.clone();
                             std::thread::spawn(move || {
@@ -775,7 +867,7 @@ pub fn run() {
                     }
                     "toggle-inspector" => {
                         if let Some(win) = focused_or_primary_window(app_handle) {
-                            emit_webview_window_event(&win, "goodvibes:toggle-inspector");
+                            emit_webview_window_event(&win, "goodvibes:toggle-inspector", &());
                         }
                     }
                     "zoom-in" => {
@@ -807,7 +899,7 @@ pub fn run() {
             });
 
             // System Tray with Show / New Window / Hosts submenu / Quit actions
-            if let Ok(tray_menu) = build_tray_menu(app.handle(), &initial_hosts) {
+            if let Ok(tray_menu) = build_tray_menu(app.handle(), &initial_hosts, None) {
                 let mut tray_builder = TrayIconBuilder::with_id("goodvibes-tray")
                     .menu(&tray_menu)
                     .tooltip("GoodVibes")
@@ -828,13 +920,6 @@ pub fn run() {
             }
 
             if let Some(win) = app.get_webview_window("main") {
-                if let Some(active_host) = initial_hosts
-                    .hosts
-                    .iter()
-                    .find(|h| h.id == initial_hosts.active_host_id)
-                {
-                    let _ = win.set_title(&format_desktop_window_title(active_host));
-                }
                 if let Some(saved) = load_window_state_from(&resolve_v4_home()) {
                     let monitors = collect_window_monitors(&win);
                     let validated = clamp_window_state_to_monitors(saved, &monitors);
@@ -888,7 +973,8 @@ pub fn run() {
             restart_local_daemon,
             list_desktop_hosts,
             save_desktop_host,
-            switch_desktop_host,
+            remove_desktop_host,
+            show_desktop_host,
             open_preview_window,
             close_preview_window,
             capture_desktop_screenshot,

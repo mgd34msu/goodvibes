@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
 import {
-  defineModule, fileSizeText, MAIL_IS_INCOMPLETE, mailTextWithFiles, PDF_QUESTION, textPiece, type FoundFile, type GoodVibesModule, type OpenedFile,
+  defineModule, fileSizeText, firstChars, MAIL_IS_INCOMPLETE, mailTextWithFiles, PDF_QUESTION, textPiece, type FoundFile, type GoodVibesModule, type OpenedFile,
 } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy';
 import type {
@@ -253,7 +253,7 @@ export function createEmailModule(
         }),
         activityLabel: (input) => {
           const { folder, query } = input as { folder?: string; query?: string };
-          return query ? `Searching ${folder ?? 'all'} emails for "${query.slice(0, 120)}"` : `Listing ${folder ?? 'all'} emails`;
+          return query ? `Searching ${folder ?? 'all'} emails for "${firstChars(query, 120)}"` : `Listing ${folder ?? 'all'} emails`;
         },
         execute: async (input, toolCtx) => {
           const { sessionId, refused } = toolSession('email_list', toolCtx);

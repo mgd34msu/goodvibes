@@ -496,11 +496,11 @@ export function thoseInPlace(paths: readonly string[]): ReadonlySet<string> {
   return found;
 }
 
-/** Write all bytes of `buf` to file descriptor `fd`, looping to prevent POSIX short-write truncation. */
-export function writeAllSync(fd: number, buf: Uint8Array): void {
+/** Writes all of `buf` to an open file, from `at` on when it is given: one `writeSync` may take only a part, for example on a full disk. */
+export function writeAllSync(fd: number, buf: Uint8Array, at?: number): void {
   let offset = 0;
   while (offset < buf.byteLength) {
-    const written = writeSync(fd, buf, offset, buf.byteLength - offset);
+    const written = writeSync(fd, buf, offset, buf.byteLength - offset, at === undefined ? null : at + offset);
     if (written <= 0) {
       throw new Error(`Short write to fd ${fd}: wrote ${offset}/${buf.byteLength} bytes`);
     }

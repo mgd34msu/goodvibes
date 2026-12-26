@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
+import { firstChars } from '@goodvibes/contracts';
 import { settleContract } from './budget.ts';
 import { ENDED_WITH_ERROR, STOPPED_EARLY } from './refusal.ts';
 import {
@@ -551,7 +552,7 @@ export async function onPostTurnImpl(
   input: ContractPostTurnInput): Promise<ContractAttemptRecord | null> {
     const gen = host.getGeneration();
     const attempt = host.getAttemptBySession(input.sessionId);
-    const summaryText = input.content.slice(0, 600) || `Turn ${input.status}`;
+    const summaryText = firstChars(input.content, 600) || `Turn ${input.status}`;
     if (!attempt) {
       // Only buffer early post-turn payloads for explicitly expected or active contract launches
       // so non-contract daemon turns are never stored in memory or replayed onto unrelated attempts.

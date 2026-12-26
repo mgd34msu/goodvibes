@@ -1,26 +1,33 @@
-/** Which page of this browser records: one that has crashed or was killed can't say itself that its recording has ended. */
+/** Which page of this browser records: one that was closed or has crashed can't tell the service that its recording has ended. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { KeptRecording } from '@goodvibes/contracts/recordings';
 
 const NAME = 'gv_recording:';
 
-/** The browser lets go of it when the page is gone. */
-export function holdRecording(id: string, untilItEnds: Promise<void>): void {
-  if (!navigator.locks) return;
+/** Until the page has done all it does with it. The browser lets go of it before that when the page is gone. */
+export function holdRecording(id: string, untilDone: Promise<void>): void {
   const name = `${NAME}${id}`;
-  localStorage.setItem(name, '1');
-  void navigator.locks.request(name, () => untilItEnds).then(() => localStorage.removeItem(name), () => {});
+  void navigator.locks?.request(name, () => {
+    localStorage.setItem(name, '1');
+    return untilDone;
+  }).catch(() => {});
 }
 
-/** Tells the service of the recordings whose page is gone, so that it writes them down at once. */
-export async function endAbandonedRecordings(client: GoodVibesClient, recordings: readonly KeptRecording[]): Promise<void> {
-  const names = Object.keys(localStorage).filter((name) => name.startsWith(NAME));
-  if (names.length === 0 || !navigator.locks) return;
-  const { held = [] } = await navigator.locks.query();
-  for (const name of names) {
-    if (held.some((lock) => lock.name === name)) continue;
-    localStorage.removeItem(name);
-    const id = name.slice(NAME.length);
-    if (recordings.some((one) => one.id === id && one.state === 'recording')) await client.call('voice.recordings.stop', { recordingId: id });
+const awaited = new Set<string>();
+
+/** Tells the service of each recording of this browser as soon as its page is gone, so that it writes it down at once. */
+export function endAbandonedRecordings(client: GoodVibesClient): void {
+  if (!navigator.locks) return;
+  for (const name of Object.keys(localStorage)) {
+    if (!name.startsWith(NAME) || awaited.has(name)) continue;
+    awaited.add(name);
+    void navigator.locks.request(name, async () => {
+      // Another page may have been faster
+      if (localStorage.getItem(name) === null) return;
+      const id = name.slice(NAME.length);
+      const { recordings } = await client.call<{ readonly recordings: readonly KeptRecording[] }>('voice.recordings.list', {});
+      if (recordings.some((one) => one.id === id && one.state === 'recording')) await client.call('voice.recordings.stop', { recordingId: id });
+      localStorage.removeItem(name);
+    }).catch(() => {}).finally(() => awaited.delete(name));
   }
 }

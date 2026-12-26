@@ -14,7 +14,6 @@ import {
   assertWithinWorkspace,
   buildSanitizedEnv,
   carryOverNewFiles,
-  compileSafeRegex,
   ContainmentUnavailableError,
   endCommand,
   fetchSafePublicText,
@@ -23,36 +22,33 @@ import {
   listenForPushes,
   openFolder,
   openOrMakeFolder,
+  OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
   readPieces,
+  removeIfUnfinished,
   resolveSafePublicDestination,
   resolveSafeServiceDestination, resolveShellCommandArgv,
   runContained,
   sessionFolder,
+  startExpendable,
   startIn,
   temporaryPath,
-  thoseInPlace,
   TO_READ,
+  watchMemory,
   wrapContainedCommand,
   writeWholeIn,
   type DnsLookupFn,
   type GitPush,
   type HeldFolder,
   type ResolvedDestination,
-  type SafeRegex,
 } from '@goodvibes/sandbox';
 import { zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence } from './edit-match.ts';
 import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
-import { inspectWorkspacePath } from './behind-links.ts';
+import { inspectWorkspacePath, placeBehindLinks } from './behind-links.ts';
 import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
 import { createReplTool, ReplHistoryStore } from './repl/index.ts';
-import {
-  isSensitiveWorkspaceFilePath,
-  SENSITIVE_RIPGREP_EXCLUDE_GLOBS,
-  sliceUtf16SafeStart,
-} from './sensitive-files.ts';
 import {
   escapesWorkspaceRelative,
   inspectMultiWorkspacePathNoSymlinks,
@@ -64,12 +60,15 @@ import {
   type PlaceOfFile,
   type WorkspacePathInspection,
 } from './multi-workspace.ts';
-import { diffOutput, diffText, unrefTimer } from '@goodvibes/contracts';
-import { canOpenFolder, isNoAccessError, scanReadableFiles, unreadableInRipgrepMessages, unreadableNote } from './file-search.ts';
-import { decodeFileText, encodeFileText, encodingName, readableFileText, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
+import { diffOutput, diffText, firstChars, unrefTimer } from '@goodvibes/contracts';
+import { isNoAccessError } from './file-search.ts';
+import { decodeFileText, encodeFileText, encodingName, shownFileText, textToShow, type FileEncoding } from './file-text.ts';
+import { IGNORE_DIRS } from './file-walk.ts';
 import { findForTool, inspectReadPath, notAttached, notOpened, openForTool, openRegularFile, throughLink, type SessionFiles } from './files-to-read.ts';
 import { largeFile, type LargeFilePlace } from './large-files.ts';
+import { answerForModel } from './long-answer.ts';
 import { writeNewFile } from './new-file.ts';
+import { createGlobTool, createGrepTool } from './search-tools.ts';
 import { HEAD_BYTES, MAX_TEXT_READ_BYTES, showFile, wholeSize } from './shown-file.ts';
 import { fromColumn, linesOfText, rangeOf, showFolder, type ReadInput } from './text-lines.ts';
 import { contentAfter, isUnchangedSince, takeBackChange, undoEntry, type UndoEntry } from './undo-change.ts';
@@ -93,8 +92,10 @@ export { isSensitiveWorkspaceFilePath } from './sensitive-files.ts';
 export { imagesOfCall, mcpFiles, toolAttachments, withFileIds } from './tool-files.ts';
 export * from './pdf-pages.ts';
 export { beginningOfFile, readTextPart, type TextPart } from './large-files.ts';
-export { inspectWorkspacePath, realPathOf, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
+export { inspectWorkspacePath, realPathOf, shownPlace, whyNotBehindLinks, type BehindLinks } from './behind-links.ts';
 export type { FileOfConversation, SessionFiles } from './files-to-read.ts';
+export { globAsData, grepAsData, SEARCH_RULES } from './search-as-data.ts';
+export { globFiles, grepFiles, type FoundFiles, type FoundMatches, type GlobInput, type GrepInput } from './search-tools.ts';
 export { NO_TEMPORARY_FILE } from './session-files.ts';
 export { HEAD_BYTES, showFile, wholeSize } from './shown-file.ts';
 export { fromColumn, MAX_READ_OUTPUT_CHARS, rangeOf, showFolder, type ReadInput, type SomeLines } from './text-lines.ts';
@@ -189,7 +190,6 @@ export const remoteExecInput = z.object({
   timeoutMs: z.number().int().positive().optional().describe('Ends the command after this many milliseconds. Without it the command runs until it is done.'),
 });
 const MAX_BACKGROUND_OUTPUT_BYTES = 64 * 1024;
-const MAX_GREP_LINE_CHARS = 500;
 const WEB_SEARCH_TIMEOUT_MS = 20_000;
 
 export interface ReadImage {
@@ -222,6 +222,13 @@ export interface ToolFile {
   readonly dataBase64: string;
 }
 
+/** What a call does, in the words the user is asked with, and to what. */
+export interface FoundTarget {
+  readonly label: string;
+  readonly targetPaths: readonly string[];
+  readonly placesThere?: ReadonlyMap<string, string> | undefined;
+}
+
 export interface ToolExecutionContext {
   readonly sessionId: string;
   readonly workspaceRoot: string;
@@ -231,6 +238,11 @@ export interface ToolExecutionContext {
   readonly passMcpResult?: ((result: unknown) => void) | undefined;
   /** Shows at the call, in one line, how far the tool is, and since when, where the time matters; empty text takes it away. */
   readonly onProgress?: ((said: string, since?: number) => void) | undefined;
+  /** What the call was judged for. `again` has it judged once more when it turns out to act on something else. */
+  readonly judged?: {
+    readonly targetPaths: readonly string[];
+    readonly again: (found: FoundTarget) => Promise<{ readonly allowed: boolean; readonly reason?: string | undefined }>;
+  } | undefined;
   /** Optional attached workspace roots permitted for multi-repo sessions. */
   readonly additionalWorkspaceRoots?: readonly string[] | undefined;
   /** Optional read-only workspace roots that may be read/searched but NEVER written. */
@@ -330,14 +342,35 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly writesPath?: boolean | undefined;
   /** Why a session doesn't get the tool, or with an input why not this call. */
   readonly whyWithheld?: ((sessionId: string, input?: unknown) => string | undefined) | undefined;
-  /** Human-readable activity label shown live in WebUI/Desktop/CLI. */
-  describeActivity(input: TInput, context?: ToolActivityContext): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
+  /** Finds out what only another computer knows, so that the call is described and judged by it. The call does without when it fails. */
+  readonly beforeJudging?: ((input: unknown, signal: AbortSignal | undefined) => Promise<void>) | undefined;
+  /**
+   * Human-readable activity label shown live in WebUI/Desktop/CLI.
+   * `placesThere`: which of the paths, and of the folders above them, stand for another place on another computer.
+   */
+  describeActivity(input: TInput, context?: ToolActivityContext): {
+    readonly label: string;
+    readonly detail?: string | undefined;
+    readonly command?: string | undefined;
+    readonly targetPaths?: readonly string[] | undefined;
+    readonly placesThere?: ReadonlyMap<string, string> | undefined;
+  };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
 
 export interface ToolActivityContext {
   readonly sessionId?: string | undefined;
   readonly workspaceRoot?: string | undefined;
+  readonly additionalWorkspaceRoots?: readonly string[] | undefined;
+  /** Where a path leads that goes through a link on another computer, as far as that is known. */
+  readonly placeOf?: ((path: string) => string | undefined) | undefined;
+}
+
+/** A call that changes a file. When its path goes through a link, the user is asked about the file that is really changed. */
+function describeChange(path: string, context: ToolActivityContext | undefined, label: (name: string) => string): ReturnType<CoreToolDefinition['describeActivity']> {
+  const { workspaceRoot, placeOf } = context ?? {};
+  const place = placeOf ? placeOf(path) : workspaceRoot === undefined ? undefined : placeBehindLinks({ ...context, workspaceRoot }, path);
+  return { label: label(place === undefined ? path : `${path}, which is ${place}`), detail: place ?? path, targetPaths: [path] };
 }
 
 /** What changed in a file. */
@@ -349,9 +382,8 @@ function shownChange(path: string, before: string, after: string): ToolOutput | 
 const MAX_LABEL_COMMAND_CHARS = 160;
 
 const shortCommand = (command: string): string =>
-  (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${command.slice(0, MAX_LABEL_COMMAND_CHARS - 1)}…`);
+  (command.length <= MAX_LABEL_COMMAND_CHARS ? command : `${firstChars(command, MAX_LABEL_COMMAND_CHARS - 1)}…`);
 
-const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
 const MAX_UNDO_PER_SESSION = 50;
 const MAX_UNDO_BYTES_PER_SESSION = 8 * 1024 * 1024;
 const MAX_UNDO_BYTES_GLOBAL = 32 * 1024 * 1024;
@@ -854,7 +886,8 @@ export function createBuiltinCoreTools(options?: {
   const namesInFolder = async (realPath: string): Promise<string[]> => {
     const folder = openFolder(realPath);
     try {
-      return (await folder.entries()).map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name)).sort();
+      return (await folder.entries()).filter((entry) => !removeIfUnfinished(join(realPath, entry.name)))
+        .map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name)).sort();
     } finally {
       folder.close();
     }
@@ -915,9 +948,7 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().min(1).describe('File path inside workspace'),
       content: z.string().describe('Full text content to write'),
     }),
-    describeActivity(input) {
-      return { label: `Writing ${input.path}`, detail: input.path, targetPaths: [input.path] };
-    },
+    describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Writing ${name}`),
     async execute(input, ctx) {
       const inspected = inspectWorkspacePath(ctx, input.path, {
         maxBytes: MAX_TEXT_READ_BYTES,
@@ -1004,9 +1035,8 @@ export function createBuiltinCoreTools(options?: {
       }).optional().describe('Location hints to disambiguate matches'),
       cellIndex: z.number().int().nonnegative().optional().describe('0-based cell index for .ipynb Jupyter notebook edits'),
     }),
-    describeActivity(input) {
-      return { label: `Editing ${input.path}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`, detail: input.path, targetPaths: [input.path] };
-    },
+    describeActivity: (input, actCtx) =>
+      describeChange(input.path, actCtx, (name) => `Editing ${name}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`),
     async execute(input, ctx) {
       const inspected = inspectWorkspacePath(ctx, input.path, {
         requireExisting: true,
@@ -1239,9 +1269,7 @@ export function createBuiltinCoreTools(options?: {
         replaceAll: z.boolean().optional(),
       })).min(1).describe('Ordered list of edits to apply atomically'),
     }),
-    describeActivity(input) {
-      return { label: `Editing ${input.path} (${input.edits.length} hunks)`, detail: input.path, targetPaths: [input.path] };
-    },
+    describeActivity: (input, actCtx) => describeChange(input.path, actCtx, (name) => `Editing ${name} (${input.edits.length} hunks)`),
     async execute(input, ctx) {
       const inspected = inspectWorkspacePath(ctx, input.path, {
         requireExisting: true,
@@ -1298,13 +1326,7 @@ export function createBuiltinCoreTools(options?: {
       path: z.string().optional().describe('Optional workspace file path to restore; defaults to most recently edited file'),
     }),
     describeActivity(input, actCtx) {
-      if (input.path) {
-        return {
-          label: `Undoing edit on ${input.path}`,
-          detail: input.path,
-          targetPaths: [input.path],
-        };
-      }
+      if (input.path) return describeChange(input.path, actCtx, (name) => `Undoing edit on ${name}`);
       const formatTarget = (absPath: string): string => {
         if (actCtx?.workspaceRoot) {
           try {
@@ -1577,7 +1599,7 @@ export function createBuiltinCoreTools(options?: {
           output: rendered,
           error: res.timedOut
             ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.${netHint}`
-            : `Exited with code ${res.exitCode}${netHint}`,
+            : `Exited with code ${res.exitCode}${res.outOfMemory ? `. ${OUT_OF_MEMORY}` : ''}${netHint}`,
           summary: `exit ${res.exitCode}${containment.isolateNetwork ? ' (network isolated)' : ''}${containmentWarning ? ' (unconfined host)' : ''}`,
         };
       }
@@ -1585,303 +1607,6 @@ export function createBuiltinCoreTools(options?: {
         ok: true,
         output: rendered || '(no output)',
         summary: containmentWarning ? 'exit 0 (unconfined host)' : 'exit 0',
-      };
-    },
-  };
-
-  const globTool: CoreToolDefinition<{ pattern: string; dir?: string | undefined; maxResults?: number | undefined }> = {
-    name: 'glob',
-    riskClass: 'read',
-    description: 'Find workspace files matching a glob pattern.',
-    inputSchema: z.object({
-      pattern: z.string().min(1).describe('Glob pattern such as "**/*.ts"'),
-      dir: z.string().optional().describe('Optional subdirectory inside workspace'),
-      maxResults: z.number().int().positive().max(500).optional(),
-    }),
-    describeActivity(input) {
-      return {
-        label: `Finding ${input.pattern}`,
-        detail: input.pattern,
-        ...(input.dir ? { targetPaths: [input.dir] } : {}),
-      };
-    },
-    async execute(input, ctx) {
-      if (input.pattern.startsWith('/') || input.pattern.split(/[\\/]/).includes('..')) {
-        return { ok: false, output: '', error: `Refused unsafe glob pattern "${input.pattern}"` };
-      }
-      const wsRoots = resolveWorkspaceRoots(ctx);
-      const scanTargets: Array<{ readonly dir: string; readonly prefixFull: boolean }> = input.dir
-        ? [{ dir: assertWithinAnyWorkspace(wsRoots.allRoots, input.dir).resolvedPath, prefixFull: false }]
-        : wsRoots.allRoots.map((r, i) => ({
-            dir: assertSafeWorkspaceDir(r, 'workspace root'),
-            prefixFull: i > 0,
-          }));
-      const glob = new Bun.Glob(input.pattern);
-      const limit = input.maxResults ?? 200;
-      const matches: Array<{ readonly at: string; readonly shown: string }> = [];
-      const unreadable: string[] = [];
-      let truncated = false;
-      for (const target of scanTargets) {
-        if (truncated) break;
-        const found = new Set<string>();
-        const take = async (files: AsyncIterable<string>): Promise<void> => {
-          for await (const rel of files) {
-            if (found.has(rel) || rel.split('/').some((seg) => IGNORE_DIRS.has(seg))) continue;
-            let full: string;
-            try {
-              full = assertWithinAnyWorkspace(wsRoots.allRoots, join(target.dir, rel)).resolvedPath;
-            } catch {
-              continue;
-            }
-            if (matches.length >= limit) {
-              truncated = true;
-              break;
-            }
-            found.add(rel);
-            matches.push({ at: full, shown: target.prefixFull ? full : rel });
-          }
-        };
-        try {
-          await take(glob.scan({ cwd: target.dir, dot: false }));
-        } catch (err) {
-          // It also gives up when a folder goes while it looks.
-          const isGone = ['ENOENT', 'ENOTDIR', 'ELOOP'].includes((err as NodeJS.ErrnoException).code ?? '') && existsSync(target.dir);
-          if (!isGone && !isNoAccessError(err)) throw err;
-          const left: string[] = [];
-          await take(scanReadableFiles(target.dir, input.pattern, IGNORE_DIRS, left));
-          unreadable.push(...left.map((rel) => (target.prefixFull ? join(target.dir, rel) : rel)));
-        }
-      }
-      const inPlace = thoseInPlace(matches.map((match) => match.at));
-      const files = matches.filter((match) => inPlace.has(match.at)).map((match) => match.shown).sort();
-      const body = `${files.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
-      const output = truncated ? `${body}\n[Results truncated at ${limit} files. Narrow the glob pattern or \`dir\` to see more.]` : body;
-      return { ok: true, output, summary: `${files.length} files${truncated ? '+' : ''}` };
-    },
-  };
-
-  const grepTool: CoreToolDefinition<{ query: string; dir?: string | undefined; regex?: boolean | undefined; glob?: string | undefined; maxMatches?: number | undefined }> = {
-    name: 'grep',
-    riskClass: 'read',
-    description: 'Search text or regex across workspace files with optional glob filter.',
-    inputSchema: z.object({
-      query: z.string().min(1).describe('Text or regular expression to search for'),
-      dir: z.string().optional().describe('Subdirectory inside workspace'),
-      regex: z.boolean().optional().describe('Treat query as a regular expression (default false = fixed string)'),
-      glob: z.string().optional().describe('Optional file glob filter, e.g. "*.ts"'),
-      maxMatches: z.number().int().positive().max(200).optional(),
-    }),
-    describeActivity(input) {
-      return {
-        label: `Searching "${input.query}"`,
-        detail: input.query,
-        ...(input.dir ? { targetPaths: [input.dir] } : {}),
-      };
-    },
-    async execute(input, ctx) {
-      if (input.glob !== undefined) {
-        const g = input.glob;
-        const gNorm = g.replace(/\\/g, '/');
-        const gCore = gNorm.startsWith('!') ? gNorm.slice(1) : gNorm;
-        const segments = gCore.split('/');
-        if (
-          g.startsWith('/')
-          || g.startsWith('\\')
-          || g.startsWith('-')
-          || gCore.startsWith('/')
-          || g.includes('\0')
-          || segments.some((s) => s === '..')
-        ) {
-          return {
-            ok: false,
-            output: '',
-            error: `Invalid glob pattern "${input.glob}": leading "/", leading "-", and ".." path segments are not allowed.`,
-          };
-        }
-      }
-      const wsRoots = resolveWorkspaceRoots(ctx);
-      const searchTargets: Array<{
-        readonly canonicalRoot: string;
-        readonly dir: string;
-        readonly prefixFull: boolean;
-      }> = input.dir
-        ? (() => {
-            const matchedDir = assertWithinAnyWorkspace(wsRoots.allRoots, input.dir);
-            return [{ canonicalRoot: matchedDir.root, dir: matchedDir.resolvedPath, prefixFull: false }];
-          })()
-        : wsRoots.allRoots.map((r, i) => {
-            const safe = assertWithinWorkspace(r, '.');
-            return { canonicalRoot: safe, dir: safe, prefixFull: i > 0 };
-          });
-      if (searchTargets.length === 1) {
-        const only = searchTargets[0]!;
-        const rootRelFromWs = relative(only.canonicalRoot, only.dir).replace(/\\/g, '/');
-        if (
-          rootRelFromWs
-          && (isSensitiveWorkspaceFilePath(rootRelFromWs) || isSensitiveWorkspaceFilePath(`${rootRelFromWs}/_`))
-        ) {
-          return { ok: true, output: '(no matches)', summary: '0 matches' };
-        }
-      }
-      const maxMatches = input.maxMatches ?? 100;
-      const formatLine = (l: string): string =>
-        l.length > MAX_GREP_LINE_CHARS ? `${sliceUtf16SafeStart(l, MAX_GREP_LINE_CHARS)}… [line truncated]` : l;
-      const rgPath = env['PATH'] !== undefined ? Bun.which('rg', { PATH: env['PATH'] }) : Bun.which('rg');
-      if (rgPath) {
-        const linesOfFiles = new Map<string, readonly string[]>();
-        /** ripgrep gives the bytes of a file that isn't UTF-8 as they are, so such a line is read again in its encoding. */
-        const inItsEncoding = (line: string, fullFile: string, relPath: string, lineNum: number): string => {
-          if (!line.includes('\uFFFD')) return line;
-          let lines = linesOfFiles.get(fullFile);
-          if (lines === undefined) {
-            const file = readRegularFileNoFollowBounded({ fullPath: fullFile, realPath: fullFile }, MAX_TEXT_READ_BYTES, relPath, 'search');
-            lines = file.ok ? readableFileText(file.bytes).split('\n') : [];
-            linesOfFiles.set(fullFile, lines);
-          }
-          return lines[lineNum - 1]?.replace(/\r$/, '') ?? line;
-        };
-        const formattedHits: string[] = [];
-        const unreadable: string[] = [];
-        let truncated = false;
-        for (const target of searchTargets) {
-          if (truncated) break;
-          if (!canOpenFolder(target.dir)) {
-            unreadable.push(target.prefixFull ? target.dir : input.dir ?? '.');
-            continue;
-          }
-          const rgArgs = [rgPath, '--no-config', '--no-follow', '-n', '--no-heading', '-0', '-m', String(maxMatches + 1)];
-          if (!input.regex) rgArgs.push('-F');
-          if (input.glob) {
-            rgArgs.push('--glob', input.glob);
-          }
-          // Negative sensitive-file globs MUST follow user `--glob` so user patterns cannot override them.
-          for (const excl of SENSITIVE_RIPGREP_EXCLUDE_GLOBS) {
-            rgArgs.push('--glob', excl);
-          }
-          rgArgs.push('--', input.query, '.');
-          const grepBinds = resolveContainedWorkspaceBinds(ctx, target.dir, wsRoots);
-          const res = await runContained(rgArgs, {
-            cwd: target.dir,
-            workspaceRoot: ctx.workspaceRoot,
-            ...(wsRoots.additionalRoots.length > 0 ? { additionalWorkspaceRoots: wsRoots.additionalRoots } : {}),
-            ...(grepBinds.extraRwBinds.length > 0 ? { extraRwBinds: grepBinds.extraRwBinds } : {}),
-            ...(grepBinds.extraRoBinds.length > 0 ? { extraRoBinds: grepBinds.extraRoBinds } : {}),
-            ...(grepBinds.readOnlyCwd ? { readOnlyCwd: true } : {}),
-            signal: ctx.signal,
-            timeoutMs: 15_000,
-          });
-          if (res.timedOut) {
-            return { ok: false, output: '', error: 'grep search timed out after 15s; narrow `dir` or `glob`.' };
-          }
-          if (res.exitCode >= 2) {
-            // It also ends like this when all went well but for a few files and folders it may not open.
-            const left = unreadableInRipgrepMessages(res.stderr).filter((rel) => !isSensitiveWorkspaceFilePath(rel));
-            if (left.length === 0) {
-              return { ok: false, output: '', error: res.stderr.trim() || `rg failed with exit code ${res.exitCode}` };
-            }
-            unreadable.push(...left.map((rel) => (target.prefixFull ? join(target.dir, rel) : rel)));
-          }
-          const rawLines = res.stdout.length > 0 ? res.stdout.split('\n') : [];
-          if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
-          for (const rawLine of rawLines) {
-            const nullIdx = rawLine.indexOf('\0');
-            if (nullIdx <= 0) continue;
-            const rawFile = rawLine.slice(0, nullIdx);
-            const rest = rawLine.slice(nullIdx + 1).replace(/\r$/, '');
-            const colonIdx = rest.indexOf(':');
-            if (colonIdx <= 0) continue;
-            const lineNumStr = rest.slice(0, colonIdx);
-            if (!/^\d+$/.test(lineNumStr)) continue;
-            const relFile = rawFile.replace(/^\.\//, '');
-            const lineNum = Number.parseInt(lineNumStr, 10);
-            let fullFile: string;
-            try {
-              fullFile = assertWithinWorkspace(target.dir, relFile);
-              assertWithinWorkspace(target.canonicalRoot, fullFile);
-            } catch {
-              continue;
-            }
-            const wsRel = relative(target.canonicalRoot, fullFile).replace(/\\/g, '/');
-            if (isSensitiveWorkspaceFilePath(wsRel)) continue;
-            if (formattedHits.length >= maxMatches) {
-              truncated = true;
-              break;
-            }
-            const line = inItsEncoding(rest.slice(colonIdx + 1), fullFile, relFile, lineNum);
-            formattedHits.push(`${target.prefixFull ? fullFile : relFile}:${lineNum}:${formatLine(line)}`);
-          }
-        }
-        const body = `${formattedHits.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
-        return {
-          ok: true,
-          output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
-          summary: `${formattedHits.length} matches${truncated ? ` (capped at ${maxMatches})` : ''}`,
-        };
-      }
-      let matcher: SafeRegex | null = null;
-      if (input.regex) {
-        try {
-          matcher = compileSafeRegex(input.query, { label: 'grep regex', maxInputChars: 64 * 1024 });
-        } catch (err) {
-          return { ok: false, output: '', error: `Invalid or unsafe regular expression "${input.query}": ${err instanceof Error ? err.message : String(err)}` };
-        }
-      }
-      const fileGlob = input.glob ? new Bun.Glob(input.glob) : null;
-      const hits: string[] = [];
-      const unreadable: string[] = [];
-      let truncated = false;
-      const walk = (baseDir: string, canonRoot: string, dir: string, prefixFull: boolean): void => {
-        if (truncated) return;
-        let entries: string[];
-        try {
-          entries = readdirSync(dir);
-        } catch (err) {
-          if (isNoAccessError(err)) unreadable.push(prefixFull ? dir : relative(baseDir, dir) || '.');
-          return;
-        }
-        for (const entry of entries) {
-          if (IGNORE_DIRS.has(entry) || entry.startsWith('.')) continue;
-          const full = join(dir, entry);
-          let st: ReturnType<typeof lstatSync>;
-          try { st = lstatSync(full); } catch { continue; }
-          if (st.isSymbolicLink()) continue;
-          const wsRel = relative(canonRoot, full).replace(/\\/g, '/');
-          if (st.isDirectory()) {
-            if (isSensitiveWorkspaceFilePath(`${wsRel}/_`)) continue;
-            walk(baseDir, canonRoot, full, prefixFull);
-          } else if (st.isFile() && st.size <= 512 * 1024) {
-            const rel = relative(baseDir, full).replace(/\\/g, '/');
-            if (isSensitiveWorkspaceFilePath(wsRel)) continue;
-            if (fileGlob && !fileGlob.match(rel) && !fileGlob.match(entry)) continue;
-            const fileRead = readRegularFileNoFollowBounded({ fullPath: full, realPath: full }, 512 * 1024, rel, 'search');
-            if (!fileRead.ok) {
-              if (fileRead.reason === 'io') unreadable.push(prefixFull ? full : rel);
-              continue;
-            }
-            const lines = readableFileText(fileRead.bytes).split('\n');
-            const displayFile = prefixFull ? full : rel;
-            for (let i = 0; i < lines.length; i += 1) {
-              const line = lines[i]!;
-              if (matcher ? matcher.test(line) : line.includes(input.query)) {
-                if (hits.length >= maxMatches) {
-                  truncated = true;
-                  return;
-                }
-                hits.push(`${displayFile}:${i + 1}:${formatLine(line)}`);
-              }
-            }
-          }
-        }
-      };
-      for (const target of searchTargets) {
-        if (truncated) break;
-        walk(target.dir, target.canonicalRoot, target.dir, target.prefixFull);
-      }
-      const body = `${hits.join('\n') || '(no matches)'}${unreadableNote(unreadable)}`;
-      return {
-        ok: true,
-        output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
-        summary: `${hits.length} matches${truncated ? ` (capped at ${maxMatches})` : ''}`,
       };
     },
   };
@@ -1932,7 +1657,7 @@ export function createBuiltinCoreTools(options?: {
       maxResults: z.number().int().min(1).max(15).optional(),
     }),
     describeActivity(input) {
-      return { label: `Searching web: ${input.query.slice(0, 64)}`, detail: input.query };
+      return { label: `Searching web: ${firstChars(input.query, 64)}`, detail: input.query };
     },
     async execute(input, ctx) {
       assertNoUnconsumedSecretRefs(input, 'web_search tool input');
@@ -2082,7 +1807,7 @@ export function createBuiltinCoreTools(options?: {
         const body = await readBoundedTextStream(resp, 256 * 1024);
         const parsedRes = parseSearchJson<{ data?: Array<{ title?: string; url?: string; description?: string; markdown?: string }> }>('Firecrawl Search', body.text);
         if (!parsedRes.ok) return { ok: false, output: '', error: parsedRes.error };
-        const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${(r.description ?? r.markdown ?? '').slice(0, 400)}`);
+        const rows = (parsedRes.data.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${firstChars(r.description ?? r.markdown ?? '', 400)}`);
         return saveCache('api.firecrawl.dev', rows.join('\n\n') || '(no results)', `${rows.length} results`);
       }
 
@@ -2224,7 +1949,7 @@ export function createBuiltinCoreTools(options?: {
               .map((line, i) => ({ line: line.trim(), num: i + 1 }))
               .filter((l) => SYMBOL_LINE_RE.test(l.line))
               .slice(0, 12)
-              .map((l) => `  L${l.num}: ${l.line.slice(0, 100)}`);
+              .map((l) => `  L${l.num}: ${firstChars(l.line, 100)}`);
             entries.push(syms.length > 0 ? `${rel}\n${syms.join('\n')}` : rel);
             if (entries.length >= maxFiles) return;
           }
@@ -2440,6 +2165,7 @@ export function createBuiltinCoreTools(options?: {
       let release: (() => readonly string[]) | undefined;
       let hearPushes: ReturnType<typeof listenForPushes>;
       let wrapped: ReturnType<typeof wrapContainedCommand>;
+      let hasRunOut: ReturnType<typeof watchMemory>;
       let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
       try {
         wrapped = wrapContainedCommand(resolveShellCommandArgv(cmd), {
@@ -2459,14 +2185,15 @@ export function createBuiltinCoreTools(options?: {
         const tmp = wrapped.sandboxedWithBwrap ? '/tmp' : folder ? temporaryPath(folder) : tmpdir();
         const commandEnv = buildSanitizedEnv(env, { TMPDIR: tmp, TEMP: tmp, TMP: tmp });
         hearPushes = tell && listenForPushes(wrapped, folder, commandEnv);
-        proc = startIn(safeCwd, () => Bun.spawn([...wrapped.cmd], {
+        hasRunOut = watchMemory();
+        proc = startIn(safeCwd, () => startExpendable(() => Bun.spawn([...wrapped.cmd], {
           cwd: safeCwd,
           env: commandEnv,
           stdin: 'ignore',
           stdout: 'pipe',
           stderr: 'pipe',
           detached: true,
-        }));
+        })));
       } catch (err) {
         release?.();
         void hearPushes?.();
@@ -2511,7 +2238,7 @@ export function createBuiltinCoreTools(options?: {
           streamAbort.abort();
         }, 250);
         unrefTimer(drainGraceTimer);
-        const newFileNotes = release?.() ?? [];
+        const notes = [...(code !== 0 && hasRunOut() ? [OUT_OF_MEMORY] : []), ...(release?.() ?? [])];
         if (tell) {
           const { sessionId, command: text, cwd: started, startedAt } = rec;
           void Promise.resolve(hearPushes?.()).then((pushes) => tell({ sessionId, text, folder: started, startedAt, isDone: code === 0, isBackground: true, pushes }));
@@ -2521,7 +2248,10 @@ export function createBuiltinCoreTools(options?: {
         } finally {
           clearTimeout(drainGraceTimer);
         }
-        if (newFileNotes.length > 0) void output.add(Buffer.from(`${newFileNotes.join('\n')}\n`));
+        if (notes.length > 0) {
+          const said = output.text();
+          void output.add(Buffer.from(`${said === '' || said.endsWith('\n') ? '' : '\n'}${notes.join('\n')}\n`));
+        }
         await output.finish();
         rec.exitCode = code;
         activeBgProcessesGlobal.delete(rec);
@@ -2563,13 +2293,13 @@ export function createBuiltinCoreTools(options?: {
       prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
       driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
       model: z.string().optional().describe('Optional model override for the child subagent'),
-      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional target cluster node ID for remote execution'),
+      targetNodeId: z.string().trim().min(1).max(128).optional().describe('Optional name or id of another machine of the user\'s group that is to do it'),
       requiredCapabilities: z.array(z.string().trim().min(1).max(64)).max(32).optional().describe('Optional required cluster worker capabilities'),
       fallbackLocal: z.boolean().optional().describe('Whether to fall back to local execution when no matching remote node is available'),
     }),
     describeActivity(input) {
       return {
-        label: `Delegating subagent: ${input.title.slice(0, 64)}`,
+        label: `Delegating subagent: ${firstChars(input.title, 64)}`,
         detail: input.targetNodeId ? `${input.driverId ?? 'native'} @ ${input.targetNodeId}` : (input.driverId ?? 'native'),
       };
     },
@@ -2666,8 +2396,8 @@ export function createBuiltinCoreTools(options?: {
     multiEditTool as CoreToolDefinition,
     undoEditTool as CoreToolDefinition,
     execTool as CoreToolDefinition,
-    globTool as CoreToolDefinition,
-    grepTool as CoreToolDefinition,
+    createGlobTool() as CoreToolDefinition,
+    createGrepTool(env) as CoreToolDefinition,
     fetchTool as CoreToolDefinition,
     webSearchTool as CoreToolDefinition,
     repoMapTool as CoreToolDefinition,
@@ -2686,11 +2416,22 @@ export function createBuiltinCoreTools(options?: {
 
 export class ToolRegistry {
   private readonly tools = new Map<string, CoreToolDefinition>();
-  /** What the tools of modules can open beside the project of a session. */
+  /** For the tools of modules that open files. */
   sessionFiles: SessionFiles | undefined;
 
-  /** `projectOf` tells the folder of a session's project, for tools that belong to one. */
-  constructor(private readonly projectOf?: (sessionId: string) => string | undefined) {}
+  /**
+   * `projectOf` tells the folder of a session's project, for tools that belong to one, `folderOf` that of the session
+   * itself, where long answers are kept and its commands have their `/tmp`.
+   */
+  constructor(
+    private readonly projectOf?: (sessionId: string) => string | undefined,
+    private readonly folderOf?: (sessionId: string) => string | undefined,
+  ) {}
+
+  /** What the model gets of a tool's answer: of one longer than `shown` characters the beginning, the end, and where the rest is. */
+  async answerForModel(answer: string, shown: number, sessionId: string): Promise<string> {
+    return answer.length <= shown ? answer : answerForModel(answer, shown, this.folderOf?.(sessionId));
+  }
 
   register(tool: CoreToolDefinition): void {
     this.tools.set(tool.name, tool);
@@ -2716,7 +2457,7 @@ export class ToolRegistry {
       describeActivity: (input, { sessionId, workspaceRoot } = {}) => {
         const path = reg.writesPath ? (input as { readonly path?: unknown }).path : undefined;
         const findFile = (name: string): FoundFile | undefined => (sessionId === undefined || workspaceRoot === undefined ? undefined
-          : findForTool({ sessionId, workspaceRoot, ...this.sessionFiles?.contextOf(sessionId) }, name, this.sessionFiles));
+          : findForTool({ sessionId, workspaceRoot, ...this.sessionFiles?.contextOf(sessionId) }, name, this.folderOf?.(sessionId), this.sessionFiles));
         return {
           label: reg.activityLabel ? reg.activityLabel(input, findFile) : `Running ${reg.name}`,
           ...(typeof path === 'string' ? { detail: path, targetPaths: [path] } : {}),
@@ -2729,7 +2470,7 @@ export class ToolRegistry {
           sessionId: ctx.sessionId,
           signal: ctx.signal,
           onProgress: ctx.onProgress,
-          openFile: (path) => openForTool(ctx, path, this.sessionFiles),
+          openFile: (path) => openForTool(ctx, path, this.folderOf?.(ctx.sessionId), this.sessionFiles),
           ...(reg.writesPath ? { saveFile: (path: string, bytes: Uint8Array) => writeNewFile(ctx, path, bytes) } : {}),
         });
         return {
@@ -2778,7 +2519,9 @@ export class ToolRegistry {
   ): Promise<AutoRepairResult> {
     const tool = this.tools.get(name);
     if (!tool) return { args: rawArgs, repairs: [], warnings: [], unknownParamHints: [] };
-    return repairToolCall(name, rawArgs, getToolJsonSchema(tool), options);
+    const repaired = await repairToolCall(name, rawArgs, getToolJsonSchema(tool), options);
+    await tool.beforeJudging?.(repaired.args, options?.signal).catch(() => { /* the call itself says what is wrong */ });
+    return repaired;
   }
 }
 

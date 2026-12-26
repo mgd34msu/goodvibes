@@ -15,7 +15,8 @@ import {
   type EnvironmentPoolRecord,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
-import { PERMISSION_MODES, type PermissionMode } from '@goodvibes/contracts';
+import { firstChars, PERMISSION_MODES, type PermissionMode } from '@goodvibes/contracts';
+import type { SshHost } from '@goodvibes/contracts/ssh-runs';
 import {
   fetchClusterNodeRoutes,
   type ClusterNodeRouteEntry,
@@ -35,7 +36,7 @@ import { SwitchedOff } from './SwitchedOff.tsx';
 const CloudflareOperatorPanel = lazy(() =>
   import('./CloudflareOperatorPanel.tsx').then((m) => ({ default: m.CloudflareOperatorPanel })),
 );
-const SshCommands = lazy(() => import('./SshCommands.tsx').then((m) => ({ default: m.SshCommands })));
+const SshHosts = lazy(() => import('./SshHosts.tsx').then((m) => ({ default: m.SshHosts })));
 
 export {
   fetchClusterNodeRoutes,
@@ -371,10 +372,7 @@ export function InfraView(props: {
   const [cfTunnelName, setCfTunnelName] = useState('');
 
   // SSH
-  const [sshHosts, setSshHosts] = useState<Array<{ id: string; label: string; host: string; port: number; username: string }>>([]);
-  const [sshLabel, setSshLabel] = useState('');
-  const [sshHost, setSshHost] = useState('');
-  const [sshUser, setSshUser] = useState('');
+  const [sshHosts, setSshHosts] = useState<readonly SshHost[]>([]);
 
   // Peer Links
   const [peers, setPeers] = useState<Array<{ id: string; label: string; url: string; modeCeiling: string; enabled: boolean }>>([]);
@@ -725,7 +723,7 @@ export function InfraView(props: {
                       </button>
                     </div>
                     <div className="gv-muted" style={{ fontSize: 11 }}>{p.url}</div>
-                    <div style={{ fontSize: 12 }}>{p.textExcerpt.slice(0, 220)}</div>
+                    <div style={{ fontSize: 12 }}>{firstChars(p.textExcerpt, 220)}</div>
                   </div>
                 ))}
               </div>
@@ -905,58 +903,17 @@ export function InfraView(props: {
             </div>
           )}
 
-          {tab === 'ssh' && (
-            <div className="gv-dest-grid">
-              <div className="gv-card">
-                <strong>Register SSH Host</strong>
-                <input className="gv-input" placeholder="Label" value={sshLabel} onChange={(e) => setSshLabel(e.target.value)} />
-                <input className="gv-input" placeholder="Host / IP" value={sshHost} onChange={(e) => setSshHost(e.target.value)} />
-                <input className="gv-input" placeholder="Username" value={sshUser} onChange={(e) => setSshUser(e.target.value)} />
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!sshLabel.trim() || !sshHost.trim() || !sshUser.trim()}
-                  onClick={() => void runGuardedStepUp(
-                    'ssh.hosts.upsert',
-                    { label: sshLabel.trim(), host: sshHost.trim(), username: sshUser.trim() },
-                    async () => {
-                      setSshLabel(''); setSshHost(''); setSshUser('');
-                      await loadTab();
-                      onNotify('Saved SSH host', 'success');
-                    },
-                  )}
-                >
-                  Save Host
-                </button>
-              </div>
-              <div className="gv-card">
-                <strong>SSH Hosts{count(sshHosts)} &amp; Remote Command</strong>
-                {sshHosts.map((h) => (
-                  <div key={h.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                    <span><strong>{h.label}</strong> ({h.username}@{h.host}:{h.port})</span>
-                    <button
-                      type="button"
-                      className="gv-icon-btn"
-                      aria-label={`Delete SSH host ${h.label}`}
-                      onClick={() => setConfirmAction({
-                        title: 'Delete SSH Host?',
-                        message: `Remove SSH host "${h.label}" (${h.username}@${h.host}:${h.port}) from configuration?`,
-                        confirmLabel: 'Delete Host',
-                        danger: true,
-                        run: () => runGuardedStepUp('ssh.hosts.delete', { id: h.id }, () => loadTab()),
-                      })}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                ))}
-                {client && readings.ssh?.isShown && (
-                  <Suspense fallback={<div className="gv-lazy-fallback">Loading the commands…</div>}>
-                    <SshCommands client={client} isConnected={state.connection === 'connected'} hosts={sshHosts} onNotify={onNotify} />
-                  </Suspense>
-                )}
-              </div>
-            </div>
+          {tab === 'ssh' && client && readings.ssh?.isShown && (
+            <Suspense fallback={<div className="gv-lazy-fallback">Loading the SSH hosts…</div>}>
+              <SshHosts
+                client={client}
+                isConnected={state.connection === 'connected'}
+                hosts={sshHosts}
+                heading={`SSH Hosts${count(sshHosts)} and Commands`}
+                onChanged={loadTab}
+                onNotify={onNotify}
+              />
+            </Suspense>
           )}
 
           {tab === 'peers' && (

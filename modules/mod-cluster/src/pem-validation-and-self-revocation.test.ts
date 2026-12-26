@@ -28,6 +28,7 @@ import {
   type ClusterEnvelope,
   type ElectionMessage,
 } from './index.ts';
+import { NodePublicKeysSchema } from './schemas.ts';
 import type { EventEnvelope, ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
 
 /** Build a valid SPKI X25519 PEM wrapping an arbitrary 32-byte raw u-coordinate (e.g. RFC 7748 low-order point). */
@@ -99,17 +100,6 @@ describe('mod-cluster regression suite', () => {
       secretStore: createEphemeralClusterSecretStore(),
       clock,
     });
-
-    const rpcDb = new Database(':memory:');
-    const rpcs = new Map<string, RpcMethodRegistration>();
-    const mod = createClusterModule(rpcDb, { nodeId: 'node-a', clock });
-    const ctx: ModuleContext = {
-      registerRpc: (reg) => {
-        rpcs.set(reg.method, reg as RpcMethodRegistration);
-      },
-      publishEvent: () => ({ seq: 1, ts: clock.now(), event: { type: 'settings.updated' } }) as unknown as EventEnvelope,
-    };
-    void mod.setup(ctx);
 
     try {
       const created = await runtime.createGroup({ name: 'Key Validation Group' });
@@ -203,31 +193,10 @@ describe('mod-cluster regression suite', () => {
       expect(applyRes.ok).toBe(false);
       expect(runtime.listMembers().map((m) => m.nodeId)).toEqual(['node-a', 'node-b']);
 
-      // NodePublicKeysSchema in cluster.group.admit rejects garbage/swapped/low-order keys
-      const admitSchema = rpcs.get('cluster.group.admit')!.inputSchema!;
-      for (const badKeys of badKeyPairs) {
-        expect(
-          admitSchema.safeParse({
-            candidateNodeId: 'node-c',
-            candidateLabel: 'C',
-            candidateVersion: '4.0.0',
-            candidatePublicKeys: badKeys,
-            joinKey: created.joinKey,
-          }).success,
-        ).toBe(false);
-      }
-      expect(
-        admitSchema.safeParse({
-          candidateNodeId: 'node-c',
-          candidateLabel: 'C',
-          candidateVersion: '4.0.0',
-          candidatePublicKeys: {
-            identityPublicPem: validKeys.identityPublicPem,
-            agreementPublicPem: validKeys.agreementPublicPem,
-          },
-          joinKey: created.joinKey,
-        }).success,
-      ).toBe(true);
+      // NodePublicKeysSchema for the request of a new machine rejects garbage/swapped/low-order keys
+      for (const badKeys of badKeyPairs) expect(NodePublicKeysSchema.safeParse(badKeys).success).toBe(false);
+      const { identityPublicPem, agreementPublicPem } = validKeys;
+      expect(NodePublicKeysSchema.safeParse({ identityPublicPem, agreementPublicPem }).success).toBe(true);
 
       // Defense-in-depth: even if a corrupt member entry existed in persisted SQLite, rotateKeys still seals cleanly
       db.query('INSERT INTO mod_cluster_authority (entry_key, entry_json) VALUES (?, ?)').run(
@@ -253,9 +222,7 @@ describe('mod-cluster regression suite', () => {
         await restarted.dispose();
       }
     } finally {
-      await mod.dispose?.();
       await runtime.dispose();
-      rpcDb.close();
       db.close();
     }
   });
@@ -1115,26 +1082,7 @@ describe('mod-cluster regression suite', () => {
     }
   });
 
-  test('ClusterService.stopMesh() detaches disposed transport & VectorClock avoids Object.prototype lookups', async () => {
-    // 1. stopMesh() detaches WsMeshTransport from ClusterGroupRuntime
-    const clock = new FakeClusterClock(1_765_900_000_000);
-    const db = new Database(':memory:');
-    const svc = new ClusterService(db, { nodeId: 'node-a', clock });
-    try {
-      await svc.group.createGroup({ name: 'Detach Transport' });
-      svc.listenMesh({ host: '127.0.0.1', port: 0 });
-      expect(() => svc.group.sendEnvelope('custom.ping', { ok: true })).not.toThrow();
-
-      svc.stopMesh();
-      expect(svc.getMeshStatus().listening).toBeNull();
-      // Runtime MUST have detached the disposed transport (throws instead of sending on a disposed WsMeshTransport)
-      expect(() => svc.group.sendEnvelope('custom.ping', { ok: true })).toThrow(/No cluster mesh transport attached/i);
-    } finally {
-      await svc.dispose();
-      db.close();
-    }
-
-    // 2. VectorClock prototype-chain & prototype-key safety
+  test('VectorClock avoids Object.prototype lookups', () => {
     const clockA = { 'node-a': 1 };
     const clockWithProtoMethod = { 'node-a': 1, toString: 3, valueOf: 2 };
     expect(compareVectorClocks(clockA, clockWithProtoMethod)).toBe('before');

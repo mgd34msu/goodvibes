@@ -20,6 +20,8 @@ import {
   ownCheckout,
   relaunchDaemonDetached,
   relaunchWhenUnwatched,
+  START_AGAIN,
+  startArgs,
   startDaemon,
   stripInheritedSupervisorEnv,
   type DaemonOptions,
@@ -820,7 +822,7 @@ export async function handleDaemonOrWebCommand(input: {
         if (isSupervisedFn()) {
           // Exit with EX_TEMPFAIL (75) so systemd (`Restart=on-failure`) / launchd relaunches the swapped binary.
           restartHandoverRequested = true;
-          exitCode = 75;
+          exitCode = START_AGAIN;
           resolveRunWait?.();
           return { ok: true };
         }
@@ -841,7 +843,7 @@ export async function handleDaemonOrWebCommand(input: {
         console.error(`[goodvibes-daemon] Auto-update handover incomplete: ${reason}`);
         if (stopStarted) {
           restartHandoverRequested = true;
-          exitCode = 75;
+          exitCode = START_AGAIN;
           resolveRunWait?.();
         }
       },
@@ -864,8 +866,10 @@ export async function handleDaemonOrWebCommand(input: {
       if (startErr instanceof Error && startErr.name === 'BootRollbackTriggeredError') {
         console.error(`[goodvibes-daemon] ${startErr.message}`);
         relaunchWhenUnwatched();
-        return 75;
+        return START_AGAIN;
       }
+      // Another one was faster. The next start waits for it.
+      if (isHomeLockBusyError(startErr) && isSupervisedFn()) return START_AGAIN;
       throw startErr;
     }
     const activeRunning = running;
@@ -1296,10 +1300,7 @@ export function resolveDetachedDaemonCommand(
       return [resolvedExec, 'daemon', ...portArgs];
     }
     const repoDaemonEntry = resolve(moduleDir, '../../daemon/src/index.ts');
-    if (exists(repoDaemonEntry)) {
-      // Bun would otherwise read the `.env` of the project the daemon happens to start in.
-      return [resolvedExec, '--no-env-file', repoDaemonEntry];
-    }
+    if (exists(repoDaemonEntry)) return [resolvedExec, ...startArgs([repoDaemonEntry])];
   }
 
   const pathDaemon = which('goodvibes-daemon');
@@ -1367,7 +1368,7 @@ export function spawnDetachedSharedDaemon(
   });
   child.once('exit', (code) => {
     exited = true;
-    wantsRestart = code === 75;
+    wantsRestart = code === START_AGAIN;
   });
   child.once('error', () => { exited = true; });
   child.unref();

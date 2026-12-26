@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, lstatSync, read } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { firstChars, lastChars } from '@goodvibes/contracts';
 import type { Candidate, JsonValue } from '@goodvibes/judgment';
 import { assertSafeWorkspaceDir, assertWithinWorkspace, openInPlace } from '@goodvibes/sandbox';
 
@@ -40,12 +41,11 @@ export function headAndTail(text: string, maxChars: number): { readonly text: st
   if (maxChars <= 0) return { text: '', truncated: text.length > 0 };
   if (text.length <= maxChars) return { text, truncated: false };
   // A character of two units stays whole: a half one makes a request that some servers refuse.
-  let headEnd = Math.floor(maxChars * 0.6);
-  if (/[\uD800-\uDBFF]/.test(text.charAt(headEnd - 1))) headEnd -= 1;
-  let tailStart = text.length - (maxChars - Math.floor(maxChars * 0.6));
-  if (/[\uDC00-\uDFFF]/.test(text.charAt(tailStart))) tailStart += 1;
+  const headChars = Math.floor(maxChars * 0.6);
+  const head = firstChars(text, headChars);
+  const tail = lastChars(text, maxChars - headChars);
   return {
-    text: `${text.slice(0, headEnd)}\n... [${tailStart - headEnd} chars omitted] ...\n${text.slice(tailStart)}`,
+    text: `${head}\n... [${text.length - head.length - tail.length} chars omitted] ...\n${tail}`,
     truncated: true,
   };
 }

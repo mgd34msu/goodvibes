@@ -711,7 +711,7 @@ describe('Native Menu Event Bridge (open-settings & toggle-inspector)', () => {
 describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotator, File Reveal/Open)', () => {
   test('DesktopShellSettings wires list/save/switch hosts, deep-link jump, new window, and start daemon', async () => {
     const calls: Array<{ readonly cmd: string; readonly args?: Record<string, unknown> | undefined }> = [];
-    const { doc, rootEl } = installDom(async (cmd, args) => {
+    const { win, doc, rootEl } = installDom(async (cmd, args) => {
       calls.push({ cmd, args });
       if (cmd === 'list_desktop_hosts') {
         return {
@@ -721,9 +721,6 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
             { id: 'prod', label: 'Prod Box', url: 'https://prod.tail.ts.net', routeTier: 'tailscale', isDefault: false },
           ],
         };
-      }
-      if (cmd === 'switch_desktop_host') {
-        return { id: 'prod', label: 'Prod Box', url: 'https://prod.tail.ts.net', routeTier: 'tailscale', isDefault: false };
       }
       if (cmd === 'open_deep_link') return '#/work';
       if (cmd === 'open_new_window') return 'goodvibes-win-2';
@@ -746,12 +743,15 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
       });
 
       expect(doc.body.textContent).toContain('Prod Box');
-      expect(doc.body.textContent).toContain('Desktop Host Profiles');
 
+      const chosen: unknown[] = [];
+      win.addEventListener('goodvibes:switch-host', (event) => { chosen.push('detail' in event ? event.detail : undefined); });
+      const goThere = findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.includes('Go There'));
       await act(async () => {
-        findButtonByText(doc.body, 'Switch').click();
+        goThere.at(-1)?.click();
         await flushMicrotasks();
       });
+      expect(chosen).toEqual([{ hostId: 'prod' }]);
       await act(async () => {
         findButtonByText(doc.body, 'goodvibes://work').click();
         await flushMicrotasks();
@@ -766,7 +766,6 @@ describe('Desktop Shell v2 WebUI controls (Hosts, Deep Links, Screenshot Annotat
       });
 
       expect(calls.some((c) => c.cmd === 'list_desktop_hosts')).toBe(true);
-      expect(calls.some((c) => c.cmd === 'switch_desktop_host' && c.args?.['hostId'] === 'prod')).toBe(true);
       expect(calls.some((c) => c.cmd === 'open_deep_link' && c.args?.['url'] === 'goodvibes://work')).toBe(true);
       expect(calls.some((c) => c.cmd === 'open_new_window')).toBe(true);
       expect(calls.some((c) => c.cmd === 'start_local_daemon')).toBe(true);

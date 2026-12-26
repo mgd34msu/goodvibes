@@ -12,27 +12,18 @@ import {
   type CheckoutBrowserEngine,
   type FillCardResult,
 } from './fill-card.ts';
-import {
-  extractCurrencyDiscountMinorValues,
-  extractMonetaryMinorValues,
-  formatMinorUnits,
-  hasForeignCurrencyAmount,
-  hasUnparseableMonetaryToken,
-  MAX_PARSEABLE_MINOR_UNITS,
-  stripInvisibleFormatChars,
-} from './money.ts';
+import { formatMinorUnits } from './money.ts';
 import {
   ORDER_IS_MISSING,
   ORDER_OUTCOMES,
-  readOrderAnswer,
-  readOrderList,
-  showsAmount,
   waitForOrderAnswer,
   type OrderAnswer,
   type OrderAnswerTiming,
   type OrderListReading,
+  type OrderReading,
 } from './order-answer.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { readPage } from './page-reading.ts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import type { PurchaseWindowRecord } from './checkout-flow.ts';
 
 type SentPurchase = Pick<PurchaseWindowRecord, 'merchantDomain' | 'summary' | 'totalMinor' | 'currency' | 'createdAt'>;
@@ -44,6 +35,9 @@ export interface SubmitOrderResult {
   readonly title?: string | undefined;
   readonly reason: string;
 }
+
+/** An order that was sent stays sent: when its answer can't be read, what became of it is unclear. */
+const readAnswer = (title: string, text: string): Promise<OrderReading | null> => readPage('readOrderAnswer', title, text).catch(() => null);
 
 /**
  * Browser checkout automation driver lifted from v3 `platform/payments/browser-checkout-driver.ts`.
@@ -152,346 +146,15 @@ export class BrowserCheckoutDriver {
         reason: `Page snapshot domain "${snapReg || 'unknown'}" drifted from approved checkout domain "${approvedReg}".`,
       };
     }
-    const expectedMinor = params.decision.approvedTotalMinor;
-    const expectedFormatted = formatMinorUnits(expectedMinor, params.decision.currency);
-    const cleanTitle = stripInvisibleFormatChars(snap.title);
-    const cleanBody = stripInvisibleFormatChars(snap.textExcerpt);
-    const combined = `${cleanTitle}\n${cleanBody}`;
-
-    // Extract explicitly labeled payable grand/order totals from the checkout BODY (never letting
-    // `<title>` or product names like "Total Gym Cable $12.99" satisfy an approved total).
-    const nonPayableLineRe =
-      /\b(?:sub[\s-]?total|item\s+total|cart\s+total|bag\s+total|product\s+total|merchandise\s+total|goods\s+total|shipping\s+total|tax\s+total)\b|\btotal\s+(?:savings?|discounts?|items?|weight|quantity|qty|tax|shipping|before)\b/i;
-    const preDiscountLineRe =
-      /\b(?:sub[\s-]?total|item\s+total|cart\s+total|bag\s+total|product\s+total|merchandise\s+total|goods\s+total|original\s+price|list\s+price|retail\s+price)\b|\btotal\s+before\b/i;
-    const formerPriceLineRe =
-      /^\s*(?:was|originally|orig\.?|reg\.?|regular(?:ly)?|list(?:\s+price)?|msrp|compare\s+at)\b/i;
-    const chargeComponentLineRe =
-      /\b(?:tax(?:es)?|estimated\s+tax|sales\s+tax|vat|gst|shipping|delivery|handling|fee|fees|surcharge|tip|gratuity)\b/i;
-    const chargeDisallowedDiscountLineRe =
-      /\b(?:charge|tax(?:es)?|estimated\s+tax|sales\s+tax|vat|gst|shipping|delivery|handling|fee|fees|surcharge|tip|gratuity)\b/i;
-    const discountLineLabelRe =
-      /\b(?:discount|promo(?:tion)?\s+(?:discount|code\s+applied|savings?|credit)|coupon(?:\s+(?:discount|savings?|applied))?|total\s+savings?|savings?|rebate|voucher|(?:store|account)\s+credit|gift\s*card\s+(?:applied|credit|redeemed|discount))\b/i;
-    const standaloneBreakdownLineRe =
-      /\b(?:tax(?:es)?|estimated\s+tax|sales\s+tax|vat|gst|shipping|delivery|handling|fee|fees|surcharge|discount|promo(?:tion)?|coupon|savings?|tip|gratuity|sub[\s-]?total)\b/i;
-    const nonPayableSpanRe =
-      /\b(?:sub[\s-]?total|item\s+total|cart\s+total|bag\s+total|product\s+total|merchandise\s+total|goods\s+total|shipping\s+total|tax\s+total)\b|\btotal\s+(?:savings?|discounts?|items?|weight|quantity|qty|tax|shipping|before)\b/gi;
-    const strongPayableTotalRe =
-      /\b(?:order\s+total|grand\s+total|total\s+due|amount\s+due|total\s+to\s+pay|final\s+total|final\s+price|balance\s+due|due\s+today|billed\s+today|charged\s+today|amount\s+to\s+charge|you\s+pay|pay\s+now|pay\s+today|final\s+charge|total\s+charge|estimated\s+total|total\s+payable|total\s+price|total\s+cost|total\s+amount)\b|\bpay\b(?=\s*(?:now\s*)?(?:\p{Sc}|[A-Za-z]{1,3}\$|[A-Za-z]{3}\s*\d|\d))/giu;
-    // Match standalone "total" ONLY as a label/amount cue (followed by `:`, `=`, dash, EOL, parenthetical, currency, or digit),
-    // never inside arbitrary product names like "Total Gym Cable $12.99".
-    const standaloneTotalRe =
-      /\btotal\b(?=\s*(?:[:=—–-]|$|\p{Sc}|[A-Za-z]{1,3}\$|\d|\([^)]*\)\s*(?:[:=—–-]|$|\p{Sc}|[A-Za-z]{1,3}\$|\d)|(?:[A-Za-z]{3}|S?Fr\.|Rs\.?|Rp\.?|RM|kr\.?|zł\.?|Kč\.?|Ft\.?)(?=\s*\d)))/giu;
-
-    const findPayableTotalAnchor = (line: string): number | null => {
-      const nonPayableSpans: Array<readonly [number, number]> = [];
-      for (const m of line.matchAll(nonPayableSpanRe)) {
-        const start = m.index ?? 0;
-        nonPayableSpans.push([start, start + m[0].length]);
-      }
-      const overlapsNonPayable = (start: number, end: number): boolean =>
-        nonPayableSpans.some(([npStart, npEnd]) => start < npEnd && npStart < end);
-
-      let bestAnchor: number | null = null;
-      for (const m of line.matchAll(strongPayableTotalRe)) {
-        const start = m.index ?? 0;
-        if (!overlapsNonPayable(start, start + m[0].length)) {
-          bestAnchor = bestAnchor === null ? start : Math.min(bestAnchor, start);
-          break;
-        }
-      }
-      for (const m of line.matchAll(standaloneTotalRe)) {
-        const start = m.index ?? 0;
-        if (!overlapsNonPayable(start, start + m[0].length)) {
-          bestAnchor = bestAnchor === null ? start : Math.min(bestAnchor, start);
-          break;
-        }
-      }
-      return bestAnchor;
-    };
-
-    const titleLines = cleanTitle.split(/\r?\n/);
-    const bodyLines = cleanBody.split(/\r?\n/);
-    // Compute actual parsed currency-marked discount/credit amounts on the checkout body
-    // (never triggered by bare checkout UI text like "Credit Card", "Have a promo code?", or dates).
-    let totalDiscountMinor = 0;
-    for (const d of extractCurrencyDiscountMinorValues(cleanBody, params.decision.currency)) {
-      totalDiscountMinor = Math.min(MAX_PARSEABLE_MINOR_UNITS, totalDiscountMinor + d);
-    }
-    for (const rawLine of bodyLines) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
-      if (findPayableTotalAnchor(trimmed) !== null) continue;
-      if (chargeComponentLineRe.test(trimmed) || preDiscountLineRe.test(trimmed)) continue;
-      if (!discountLineLabelRe.test(trimmed)) continue;
-      for (const d of extractMonetaryMinorValues(trimmed, params.decision.currency)) {
-        totalDiscountMinor = Math.min(MAX_PARSEABLE_MINOR_UNITS, totalDiscountMinor + d);
-      }
-    }
-    const labeledTotals: number[] = [];
-    let sawForeignCurrencyOnTotalLine = false;
-    let sawUnparseableTotalLine = false;
-    let labeledTotalMismatch: number | undefined;
-
-    // Strip benign parenthetical label qualifiers like "(2 items)" or "(incl. 8% tax)" when
-    // checking whether a total line still needs next-line lookahead (never stripping parentheticals
-    // that carry a currency symbol, foreign currency, valid monetary value, or unparseable monetary token).
-    const stripBenignLabelQualifiers = (text: string): string =>
-      text.replace(/\([^()]*\)/g, (paren) => {
-        if (
-          /\p{Sc}/u.test(paren)
-          || hasForeignCurrencyAmount(paren, params.decision.currency)
-          || hasUnparseableMonetaryToken(paren, params.decision.currency)
-          || extractMonetaryMinorValues(paren, params.decision.currency).length > 0
-        ) {
-          return paren;
-        }
-        return ' ';
-      });
-
-    for (let i = 0; i < bodyLines.length; i += 1) {
-      const line = bodyLines[i]!.trim();
-      if (!line) continue;
-      const payableAnchor = findPayableTotalAnchor(line);
-      if (payableAnchor === null) continue;
-      const prefix = payableAnchor > 0 ? line.slice(0, payableAnchor) : '';
-      const hasPrefixBreakdown =
-        payableAnchor > 0 && (nonPayableLineRe.test(prefix) || standaloneBreakdownLineRe.test(prefix));
-
-      const candidateLine = hasPrefixBreakdown ? line.slice(payableAnchor) : line;
-      let candidate = candidateLine;
-      if (!/\d/.test(stripBenignLabelQualifiers(candidate))) {
-        let added = 0;
-        for (
-          let j = i + 1;
-          j < bodyLines.length && added < 2 && !/\d/.test(stripBenignLabelQualifiers(candidate));
-          j += 1
-        ) {
-          const next = bodyLines[j]!.trim();
-          if (!next) continue;
-          const nextHasNonPayable = nonPayableLineRe.test(next) || standaloneBreakdownLineRe.test(next);
-          const nextPayableAnchor = nextHasNonPayable ? findPayableTotalAnchor(next) : null;
-          if (nextHasNonPayable && nextPayableAnchor === null) {
-            sawUnparseableTotalLine = true;
-            break;
-          }
-          const nextCandidate = nextHasNonPayable && nextPayableAnchor !== null
-            ? next.slice(nextPayableAnchor)
-            : next;
-          candidate = `${candidate} ${nextCandidate}`;
-          added += 1;
-        }
-      }
-
-      if (hasForeignCurrencyAmount(candidate, params.decision.currency)) {
-        sawForeignCurrencyOnTotalLine = true;
-      }
-      if (hasUnparseableMonetaryToken(candidate, params.decision.currency)) {
-        sawUnparseableTotalLine = true;
-      }
-      const vals = extractMonetaryMinorValues(candidate, params.decision.currency);
-      if (vals.length > 0) {
-        const higher = vals.find((v) => v > expectedMinor);
-        if (higher !== undefined) {
-          labeledTotalMismatch ??= higher;
-        } else if (!vals.includes(expectedMinor)) {
-          labeledTotalMismatch ??= vals[0]!;
-        }
-        labeledTotals.push(...vals);
-      } else if (/\d/.test(stripBenignLabelQualifiers(candidate)) || /\p{Sc}/u.test(candidate)) {
-        sawUnparseableTotalLine = true;
-      }
-    }
-
-    if (sawForeignCurrencyOnTotalLine) {
-      return {
-        ok: false,
-        reason: `Checkout total currency mismatch: total line displays a different currency than approved ${params.decision.currency} (${expectedFormatted})`,
-        textExcerpt: snap.textExcerpt,
-      };
-    }
-
-    // H-4: ALWAYS run page-wide foreign-currency and unparseable currency-marked checks across the
-    // ENTIRE page (including title and breakdown lines) — never short-circuit on a matching total line.
-    // Well-formed same-currency discount/credit amounts (-$5.00, $-5.00, ($5.00), -USD 5.00, -€5,00)
-    // are accepted ONLY on non-charge, non-total body lines of pages with an explicit labeled payable total
-    // (or the pre-anchor prefix of a combined breakdown+total line); foreign, malformed, unlabeled-page,
-    // or charge-labeled negative amounts still fail closed.
-    if (hasForeignCurrencyAmount(combined, params.decision.currency)) {
-      return {
-        ok: false,
-        reason: `Checkout currency mismatch: page displays a different currency than approved ${params.decision.currency} (${expectedFormatted})`,
-        textExcerpt: snap.textExcerpt,
-      };
-    }
-    const pageHasUnparseableCurrencyToken = (): boolean => {
-      if (labeledTotals.length === 0) {
-        return hasUnparseableMonetaryToken(combined, params.decision.currency, { currencyMarkedOnly: true });
-      }
-      if (hasUnparseableMonetaryToken(cleanTitle, params.decision.currency, { currencyMarkedOnly: true })) {
-        return true;
-      }
-      for (const rawLine of bodyLines) {
-        const trimmed = rawLine.trim();
-        if (!trimmed) continue;
-        const anchor = findPayableTotalAnchor(trimmed);
-        if (anchor !== null && anchor > 0) {
-          const pre = trimmed.slice(0, anchor);
-          const post = trimmed.slice(anchor);
-          const allowPreDiscount = !chargeDisallowedDiscountLineRe.test(pre);
-          if (
-            hasUnparseableMonetaryToken(pre, params.decision.currency, {
-              currencyMarkedOnly: true,
-              allowCurrencyMarkedDiscounts: allowPreDiscount,
-            })
-            || hasUnparseableMonetaryToken(post, params.decision.currency, { currencyMarkedOnly: true })
-          ) {
-            return true;
-          }
-          continue;
-        }
-        const allowLineDiscount = anchor === null && !chargeDisallowedDiscountLineRe.test(trimmed);
-        if (
-          hasUnparseableMonetaryToken(trimmed, params.decision.currency, {
-            currencyMarkedOnly: true,
-            allowCurrencyMarkedDiscounts: allowLineDiscount,
-          })
-        ) {
-          return true;
-        }
-      }
-      return false;
-    };
-    if (pageHasUnparseableCurrencyToken()) {
-      return {
-        ok: false,
-        reason: `Checkout page contained an unparseable or ambiguous monetary amount for ${params.decision.currency} (expected ${expectedFormatted})`,
-        textExcerpt: snap.textExcerpt,
-      };
-    }
-
-    if (labeledTotals.length > 0) {
-      if (labeledTotalMismatch !== undefined) {
-        return {
-          ok: false,
-          reason: `Checkout total mismatch: page displays ${formatMinorUnits(labeledTotalMismatch, params.decision.currency)}, expected approved total ${expectedFormatted}.`,
-          textExcerpt: snap.textExcerpt,
-        };
-      }
-      if (sawUnparseableTotalLine) {
-        return {
-          ok: false,
-          reason: `Checkout total line contained an unparseable or ambiguous monetary amount for ${params.decision.currency} (expected ${expectedFormatted})`,
-          textExcerpt: snap.textExcerpt,
-        };
-      }
-      // H-4: Unconditionally inspect EVERY line across the entire page (title + body) for higher charges.
-      // Only allow pre-discount subtotal/item lines up to `expectedMinor + totalDiscountMinor` when an
-      // actual parsed currency-marked discount/credit is present on the page; NEVER exempt shipping,
-      // delivery, handling, fees, surcharges, tax, tip, or payable totals, and ALWAYS inspect the
-      // pre-anchor segment on single-line summaries (e.g. "Subtotal: $500.00 | Order Total: $20.00").
-      const taggedLines: Array<{ readonly text: string; readonly isTitle: boolean }> = [
-        ...titleLines.map((text) => ({ text, isTitle: true })),
-        ...bodyLines.map((text) => ({ text, isTitle: false })),
-      ];
-      for (const { text: rawLine, isTitle } of taggedLines) {
-        const trimmed = rawLine.trim();
-        if (!trimmed) continue;
-        const anchor = findPayableTotalAnchor(trimmed);
-        if (anchor !== null && anchor > 0) {
-          const postSegment = trimmed.slice(anchor);
-          const postHigher = extractMonetaryMinorValues(postSegment, params.decision.currency)
-            .find((v) => v > expectedMinor);
-          if (postHigher !== undefined) {
-            return {
-              ok: false,
-              reason: `Checkout total mismatch: page displays ${formatMinorUnits(postHigher, params.decision.currency)}, expected approved total ${expectedFormatted}.`,
-              textExcerpt: snap.textExcerpt,
-            };
-          }
-          const preSegment = trimmed.slice(0, anchor);
-          const preIsChargeComponent = chargeComponentLineRe.test(preSegment);
-          const preMaxAllowed =
-            !isTitle && totalDiscountMinor > 0 && !preIsChargeComponent && preDiscountLineRe.test(preSegment)
-              ? expectedMinor + totalDiscountMinor
-              : expectedMinor;
-          const preHigher = extractMonetaryMinorValues(preSegment, params.decision.currency)
-            .find((v) => v > preMaxAllowed);
-          if (preHigher !== undefined) {
-            return {
-              ok: false,
-              reason: `Checkout total mismatch: page displays ${formatMinorUnits(preHigher, params.decision.currency)}, expected approved total ${expectedFormatted}.`,
-              textExcerpt: snap.textExcerpt,
-            };
-          }
-          continue;
-        }
-        const isChargeComponent = chargeComponentLineRe.test(trimmed);
-        if (!isTitle && anchor === null && !isChargeComponent && formerPriceLineRe.test(trimmed)) {
-          continue;
-        }
-        const allowPreDiscountBudget =
-          !isTitle
-          && anchor === null
-          && totalDiscountMinor > 0
-          && !isChargeComponent
-          && (preDiscountLineRe.test(trimmed) || !nonPayableLineRe.test(trimmed));
-        const maxAllowed = allowPreDiscountBudget ? expectedMinor + totalDiscountMinor : expectedMinor;
-        const pageVals = extractMonetaryMinorValues(trimmed, params.decision.currency);
-        const higher = pageVals.find((v) => v > maxAllowed);
-        if (higher !== undefined) {
-          return {
-            ok: false,
-            reason: `Checkout total mismatch: page displays ${formatMinorUnits(higher, params.decision.currency)}, expected approved total ${expectedFormatted}.`,
-            textExcerpt: snap.textExcerpt,
-          };
-        }
-      }
-      return {
-        ok: true,
-        reason: `Checkout page displays approved total ${expectedFormatted} on ${approvedReg}`,
-        textExcerpt: snap.textExcerpt,
-        origin: verifiedOrigin,
-        url: snap.url,
-        title: snap.title,
-      };
-    }
-
-    if (sawUnparseableTotalLine) {
-      return {
-        ok: false,
-        reason: `Checkout total line contained an unparseable or ambiguous monetary amount for ${params.decision.currency} (expected ${expectedFormatted})`,
-        textExcerpt: snap.textExcerpt,
-      };
-    }
-
-    // Fallback when page has no explicit payable total label: require a boundary-checked whole
-    // monetary token in the body (never title-only or substring) and refuse if any higher amount appears.
-    const bodyAmounts = extractMonetaryMinorValues(cleanBody, params.decision.currency);
-    if (!bodyAmounts.includes(expectedMinor)) {
-      return {
-        ok: false,
-        reason: `Approved total ${expectedFormatted} is not visibly shown as a whole amount on the checkout page before submission`,
-        textExcerpt: snap.textExcerpt,
-      };
-    }
-    const allAmounts = extractMonetaryMinorValues(combined, params.decision.currency);
-    const maxDisplayed = Math.max(...allAmounts);
-    if (maxDisplayed > expectedMinor) {
-      return {
-        ok: false,
-        reason: `Checkout page shows a higher amount (${formatMinorUnits(maxDisplayed, params.decision.currency)}) than approved total ${expectedFormatted} without an explicit matching total label`,
-        textExcerpt: snap.textExcerpt,
-      };
-    }
-    return {
-      ok: true,
-      reason: `Checkout page displays approved total ${expectedFormatted} on ${approvedReg}`,
-      textExcerpt: snap.textExcerpt,
-      origin: verifiedOrigin,
-      url: snap.url,
-      title: snap.title,
-    };
+    const { textExcerpt, title } = snap;
+    const { ok, reason } = await readPage('readApprovedTerms', {
+      title,
+      text: textExcerpt,
+      totalMinor: params.decision.approvedTotalMinor,
+      currency: params.decision.currency,
+      shop: approvedReg,
+    }).catch((err: Error) => ({ ok: false, reason: `The checkout page could not be checked: ${err.message}` }));
+    return ok ? { ok, reason, textExcerpt, origin: verifiedOrigin, url: snap.url, title } : { ok, reason, textExcerpt };
   }
 
   /**
@@ -624,8 +287,8 @@ export class BrowserCheckoutDriver {
       pageId,
       sessionId: decision.sessionId,
       before: { url: termsCheck.url ?? '', title: termsCheck.title ?? '', text: termsCheck.textExcerpt ?? '' },
-      totalMinor: decision.approvedTotalMinor,
-      currency: decision.currency,
+      readAnswer,
+      belongsToOrder: (question) => readPage('belongsToApprovedOrder', question, decision.approvedTotalMinor, decision.currency).catch(() => false),
       scrub,
       modelReads: this.judgmentPort?.() !== undefined,
       timing: this.answerTiming,
@@ -640,7 +303,7 @@ export class BrowserCheckoutDriver {
         evaluatedBy: 'deterministic',
         url,
         title,
-        reason: `The shop asked "${answer.refusedQuestion.slice(0, 300)}". That is not part of the approved purchase, so it was answered with Cancel.`,
+        reason: `The shop asked "${firstChars(answer.refusedQuestion, 300)}". That is not part of the approved purchase, so it was answered with Cancel.`,
       };
     }
     return this.judgeAnswer({ ...answer, title, url });
@@ -654,8 +317,9 @@ export class BrowserCheckoutDriver {
     const page = await this.readShopPage(pageId, sessionId, purchase.merchantDomain);
     if ('problem' in page) return { status: 'unclear', evaluatedBy: 'deterministic', reason: page.problem };
     const { url, title, text } = page;
-    const res = await this.judgeAnswer({ url, title, text, reading: readOrderAnswer(title, text) ?? undefined });
-    const isAboutThisOrder = isAnswer || (res.status !== 'failed' && showsAmount(`${title}\n${text}`, purchase.totalMinor, purchase.currency));
+    const res = await this.judgeAnswer({ url, title, text, reading: await readAnswer(title, text) ?? undefined });
+    const isAboutThisOrder = isAnswer
+      || (res.status !== 'failed' && await readPage('showsAmount', `${title}\n${text}`, purchase.totalMinor, purchase.currency).catch(() => false));
     return isAboutThisOrder ? res : { ...res, status: 'unclear', reason: 'The page does not show for certain what became of this order.' };
   }
 
@@ -670,7 +334,7 @@ export class BrowserCheckoutDriver {
         {
           order: `${summary}, ${formatMinorUnits(totalMinor, currency)}, sent ${new Date(createdAt).toISOString().slice(0, 10)}`,
           title: page.title,
-          text: page.text.slice(0, 6_000),
+          text: firstChars(page.text, 6_000),
         },
         { site: 'mod-payments.orderList', signal },
       );
@@ -680,7 +344,8 @@ export class BrowserCheckoutDriver {
     });
     if (choice === 'not_listed') return ORDER_IS_MISSING;
     if (choice === 'listed') return { isMissing: false, reason: 'The shop\'s list of orders has it.' };
-    return readOrderList(page, totalMinor, currency);
+    return readPage('readOrderList', page, totalMinor, currency)
+      .catch((err: Error) => ({ isMissing: false, reason: `The page could not be read: ${err.message}` }));
   }
 
   private async readShopPage(pageId: string, sessionId: string, merchantDomain: string): Promise<{ readonly url: string; readonly title: string; readonly text: string } | { readonly problem: string }> {
@@ -714,7 +379,7 @@ export class BrowserCheckoutDriver {
   private async judgeAnswer({ url, title, text, reading }: OrderAnswer): Promise<SubmitOrderResult> {
     // A page that shows nothing new has no answer to read; what it said before is about the time before the order.
     const choice = !text ? undefined : await this.decide(async (port, signal) => {
-      const run = await confirmationBattery.run(port, { title, text: text.slice(0, 2_000) }, { site: 'mod-payments.confirmation', signal });
+      const run = await confirmationBattery.run(port, { title, text: firstChars(text, 2_000) }, { site: 'mod-payments.confirmation', signal });
       if (run.readings.outcome.outcome !== 'act') return undefined;
       run.recordAction(`order:${run.readings.outcome.choice}`);
       return run.readings.outcome.choice;

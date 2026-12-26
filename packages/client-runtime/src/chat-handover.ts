@@ -1,10 +1,23 @@
 /** Takes in a chat that GoodVibes on another computer gave out as a file. */
+import { bytesToHex, sha256End, sha256Start, sha256Take } from '@goodvibes/relay-protocol';
 import type { ProgramRpcCall } from './program-models.ts';
 
 /** What the service takes in one piece. */
 const PIECE_BYTES = 192 * 1024;
+/** What is hashed here before the page gets its turn again. */
+const HASHED_AT_ONCE = 1024 * 1024;
 
-const inHex = (bytes: Uint8Array): string => [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+async function checksumOf(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  // A browser only has its own over https or on this computer itself.
+  if (globalThis.crypto?.subtle) return bytesToHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+  const state = sha256Start();
+  let at = 0;
+  for (; bytes.byteLength - at > HASHED_AT_ONCE; at += HASHED_AT_ONCE) {
+    sha256Take(state, bytes.subarray(at, at + HASHED_AT_ONCE));
+    await new Promise((resolve) => setTimeout(resolve));
+  }
+  return bytesToHex(sha256End(state, bytes.subarray(at), bytes.byteLength));
+}
 
 function inBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -14,10 +27,8 @@ function inBase64(bytes: Uint8Array): string {
 
 /** A chat with its sub-agents and files goes over in pieces, with a checksum of the whole. */
 async function takeInPieces(call: ProgramRpcCall, text: string): Promise<void> {
-  // A browser only has it where nobody on the way can change the page.
-  if (!globalThis.crypto?.subtle) throw new Error('Taking in this chat needs a connection over https, or this computer itself.');
   const bytes = new TextEncoder().encode(text);
-  const sha256 = inHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+  const sha256 = await checksumOf(bytes);
   const { transferId } = await call('session.handoff.init', {
     handoffId: `file_${sha256.slice(0, 32)}`,
     totalBytes: bytes.byteLength,

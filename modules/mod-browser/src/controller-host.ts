@@ -14,6 +14,19 @@ export interface FrameAddress {
   readonly frameId?: string | undefined;
 }
 
+export interface PageReading {
+  readonly stop?: AbortSignal | undefined;
+  /** The page has answered, and the reading begins. */
+  readonly onBegin?: (() => void) | undefined;
+}
+
+/** What a control was called when the reader was last told. */
+export interface KnownName {
+  readonly name: string;
+  /** The reader was told that it had changed. From then on numbers in it may change, as in a countdown. */
+  readonly hasChanged?: boolean | undefined;
+}
+
 /** A frame, worker or tab that Chromium attached to a page's session. */
 export interface AttachedChildTarget {
   readonly targetId?: string | undefined;
@@ -46,6 +59,10 @@ export interface BrowserControllerHost {
   readonly internalControlSelectors: Map<string, Map<string, string>>;
   /** For each page, the frame of every control that is not in the page's own documents. */
   readonly controlFrames: Map<string, Map<string, FrameAddress>>;
+  /** For each page, the ref of every control in the last snapshot with what it was called, and the highest number given so far. */
+  readonly controlRefs: Map<string, { readonly last: number; readonly refs: ReadonlyMap<string, string>; readonly names: Map<string, KnownName> }>;
+  /** The whole text of the pages that were read without a browser. */
+  readonly pageTexts: Map<string, string>;
   /** For each page, the tabs it opened that have not been reported yet. */
   readonly openedTabs: Map<string, OpenedTabs>;
   readonly inFlightCdpOpens: Set<CdpSessionClient>;
@@ -97,6 +114,8 @@ export interface BrowserControllerHost {
        * when it opened a box, which holds back its own answer.
        */
       readonly action?: boolean | undefined;
+      /** This reads a page of any size, and takes as long as that takes once the page answers at all. */
+      readonly reading?: PageReading | undefined;
     },
   ): Promise<{
     readonly evalRes: Record<string, unknown>;

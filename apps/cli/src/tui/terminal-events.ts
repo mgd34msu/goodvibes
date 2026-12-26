@@ -24,11 +24,13 @@ import { handleImportHit, searchImport } from './import-screen.ts';
 import {
   activateSettingsEntry,
   getSettingsTopics,
+  goToListedChat,
   handleHostsModalHit,
   handleWorkspaceModalKey,
   showSelectedChange,
   switchChangesScope,
   toggleModuleEntry,
+  typeInHosts,
 } from './modal-key-handlers.ts';
 import {
   filterBookmarks,
@@ -52,6 +54,7 @@ import { handleMailHit, searchMails } from './mail-screen.ts';
 import { tableAsRecords } from './markdown-table.ts';
 import { changeMcpField, isMcpSecret, mcpFormFields } from './mcp-form.ts';
 import { JUST_SHOWN_MS, PRESS_AGAIN_MS } from './one-press.ts';
+import { openChat } from './open-chat.ts';
 import { filterPickerItems } from './palette.ts';
 import { clickConnection, pasteIntoConnection } from './connections.ts';
 import { clickProgramAccount, pasteIntoProgramAccounts } from './program-accounts.ts';
@@ -61,6 +64,7 @@ import { getActiveSlashCompletions } from './render-frame.ts';
 import { ClipboardSilentError, copyToClipboard, readClipboard, SelectionManager, type ClipboardContent } from './selection-clipboard.ts';
 import {
   dropSentPrompt,
+  forgetDraft,
   formatCopyReceipt,
   getActiveSession,
   getCurrentAutonomyLevel,
@@ -159,28 +163,20 @@ function openFullTable(tui: TuiSessionState, actions: TuiSessionActions, table: 
 }
 
 /** Go to the session of an agent, or back from it. `openedFrom` is what Esc goes back through from there. */
-function showSession(tui: TuiSessionState, actions: TuiSessionActions, sessionId: string, openedFrom: readonly string[]): void {
-  const hostGen = tui.hostGen;
-  const switchGen = ++tui.sessionSwitchGen;
-  const isStale = (): boolean => tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen;
-  void tui.client.loadSessionDetail(sessionId).then((detail) => {
-    if (isStale()) return;
-    if (tui.deps.sshActive && detail?.session?.driverId !== 'native') {
-      actions.setTransientStatus('This agent cannot be opened while --ssh is active');
-      return;
-    }
-    actions.setSessionId(sessionId);
-    tui.openedFrom.push(...openedFrom);
-    const back = openedFrom.at(-1);
-    const { title } = getActiveSession(tui);
-    const backTitle = tui.client.getState().sessions.find((x) => x.id === back)?.title;
-    actions.setTransientStatus(back === undefined ? `Back in "${title}"` : `Opened "${title}" · Esc goes back${backTitle ? ` to "${backTitle}"` : ''}`);
-  }).catch((err) => {
-    if (isStale()) return;
+async function showSession(tui: TuiSessionState, actions: TuiSessionActions, sessionId: string, openedFrom: readonly string[]): Promise<void> {
+  const titleOf = (id: string | undefined): string | undefined => tui.client.getState().sessions.find((x) => x.id === id)?.title;
+  const outcome = await openChat(tui, actions, { id: sessionId, title: titleOf(sessionId) });
+  if (outcome === 'past') return;
+  if (outcome === 'failed') {
     // There is nothing to go back to any more.
     if (sessionId === tui.openedFrom.at(-1)) tui.openedFrom.pop();
-    actions.setTransientStatus(`Could not open the session: ${err instanceof Error ? err.message : String(err)}`);
-  });
+    return;
+  }
+  tui.openedFrom.push(...openedFrom);
+  const back = openedFrom.at(-1);
+  const { title } = getActiveSession(tui);
+  const backTitle = titleOf(back);
+  actions.setTransientStatus(back === undefined ? `Back in "${title}"` : `Opened "${title}" · Esc goes back${backTitle ? ` to "${backTitle}"` : ''}`);
 }
 
 /** Carry out what a key or click on the selected row asks for. False when it is not for the row at all. */
@@ -206,7 +202,7 @@ function runTreeAction(tui: TuiSessionState, actions: TuiSessionActions, action:
         .catch(() => actions.setTransientStatus(`Could not copy ${named(blk)}`));
     });
   } else if (action.openAgentId) {
-    showSession(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
+    void showSession(tui, actions, action.openAgentId, [...tui.openedFrom, tui.activeSessionId]);
   } else if (action.openTable) {
     openFullTable(tui, actions, action.openTable);
   } else if (action.openProcessId) {
@@ -287,6 +283,7 @@ function sayItJustCame(tui: TuiSessionState, actions: TuiSessionActions, how: 'C
 }
 
 export function handleTerminalEvent(tui: TuiSessionState, actions: TuiSessionActions, ev: TerminalEvent, opts?: InputOptions): void {
+  if (ev.kind === 'key' || ev.kind === 'paste' || ev.kind === 'mouse_down') tui.isUsed = true;
   if (ev.kind === 'mouse_down' && ev.button === 0) {
     if (!tui.onePress.admitsClick(`click:${ev.row}`)) return;
     const frame = tui.compositor.getLastFrame();
@@ -461,26 +458,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
             const target = Number.isFinite(idx) ? shownSessions(tui.activeWorkspaceModal)[idx] : undefined;
             if (target) {
               if (tui.activeWorkspaceModal.selectedIndex === idx) {
-                if (tui.deps.sshActive && target.driverId !== 'native') {
-                  actions.setTransientStatus(`Refused switching to "${target.title}" (driver "${target.driverId}") while --ssh is active`);
-                  return;
-                }
-                actions.closeModal(null);
-                const hostGen = tui.hostGen;
-                const switchGen = ++tui.sessionSwitchGen;
-                void tui.client.loadSessionDetail(target.id).then((detail) => {
-                  if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-                  if (tui.deps.sshActive && (!detail?.session || detail.session.driverId !== 'native')) {
-                    actions.setTransientStatus(`Refused switching to "${target.title}" while --ssh is active (non-native or unknown driver)`);
-                    return;
-                  }
-                  tui.activeModeOverride = undefined;
-                  actions.setSessionId(target.id);
-                  actions.setTransientStatus(`Switched to "${target.title}"`);
-                }).catch((err) => {
-                  if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
-                  actions.setTransientStatus(`Switch session error: ${err instanceof Error ? err.message : String(err)}`);
-                });
+                goToListedChat(tui, actions, target);
               } else {
                 tui.activeWorkspaceModal.selectedIndex = idx;
                 actions.renderNow();
@@ -966,6 +944,8 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
         pasteIntoConnection(actions, wm, singleLinePaste);
       } else if (wm.kind === 'channel') {
         typeInChannel(actions, wm, singleLinePaste);
+      } else if (wm.kind === 'hosts') {
+        typeInHosts(actions, wm, singleLinePaste);
       } else if (wm.kind === 'pages') {
         wm.type(stripAllAnsi(ev.text.replace(/\r\n?/g, '\n')));
       } else if (wm.kind === 'contract-change') {
@@ -1228,7 +1208,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
   if (ev.name === 'escape') {
     if (tui.pendingYoloConfirmUntil > 0) {
       tui.pendingYoloConfirmUntil = 0;
-      actions.setTransientStatus('Cancelled YOLO! autonomy confirmation');
+      actions.setTransientStatus('YOLO! is not switched on');
       actions.renderNow();
       return;
     }
@@ -1267,7 +1247,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     const startedFrom = tui.openedFrom.at(-1);
     if (startedFrom !== undefined) {
       // An agent works on when its session is left; Ctrl+C is what stops it.
-      showSession(tui, actions, startedFrom, tui.openedFrom.slice(0, -1));
+      void showSession(tui, actions, startedFrom, tui.openedFrom.slice(0, -1));
     } else if (isTurnRunning(tui) || shownBackgroundWork(tui) !== undefined) {
       stopActiveSession(tui, actions.setTransientStatus);
     } else if (tui.fleetPaneOpen) {
@@ -1341,7 +1321,7 @@ function handleInput(tui: TuiSessionState, actions: TuiSessionActions, ev: Termi
     if (nextLevel === 'yolo' && Date.now() > tui.pendingYoloConfirmUntil) {
       tui.pendingYoloConfirmUntil = Date.now() + 5_000;
       tui.onePress.spend(PRESS_AGAIN_MS);
-      actions.setTransientStatus('Press Shift+Tab again within 5s to confirm YOLO! autonomy', 5_000);
+      actions.setTransientStatus('Press Shift+Tab again within 5s to switch YOLO! on', 5_000);
       return;
     }
     tui.pendingYoloConfirmUntil = 0;
@@ -1744,6 +1724,7 @@ export function handleDaemonEvent(
         actions.renderNow();
       }
     }
+    forgetDraft(tui, deletedId);
     return;
   }
 

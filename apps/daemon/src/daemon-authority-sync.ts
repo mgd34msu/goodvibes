@@ -521,6 +521,8 @@ export function createDaemonAuthoritySync(deps: {
           continue;
         }
         if (!live.optInRuntimes.cluster?.classifyConfigPath(entry.path).replicate) continue;
+        // These are about the machines of the group and read there.
+        if (entry.path.startsWith('machines.')) continue;
 
         if (entry.path === 'drivers.default') {
           if (entry.deleted) {

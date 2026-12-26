@@ -1,3 +1,4 @@
+import { firstChars } from '@goodvibes/contracts';
 import { browserCredentialPageBattery } from './batteries.ts';
 import type { BrowserControllerHost } from './controller-host.ts';
 import {
@@ -459,7 +460,7 @@ export async function evaluateImpl(
     const raw = typeof val === 'string' ? val : JSON.stringify(val ?? null);
     await host.getLivePageUrl(pageId);
     const currentPage = host.assertPageLiveAndUncontained(pageId, cdp, startEpoch, secretErrorMsg);
-    const scrubbed = host.scrubForPage(raw, pageId, currentPage.sessionId).slice(0, 32 * 1024);
+    const scrubbed = firstChars(host.scrubForPage(raw, pageId, currentPage.sessionId), 32 * 1024);
     host.recordUntrustedRead(currentPage, readerSessionId, currentPage.url, scrubbed);
     return { value: scrubbed };
   }

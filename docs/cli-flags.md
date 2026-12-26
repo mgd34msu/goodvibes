@@ -10,7 +10,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Command | Description |
 | --- | --- |
-| `goodvibes [tui] ["<prompt>"]` | Launch the unified interactive 2D cell-grid TUI (connects to local daemon over WebSocket, or starts an embedded daemon if none is running) |
+| `goodvibes [tui] ["<prompt>"]` | Launch the unified interactive 2D cell-grid TUI (connects to local daemon over WebSocket, or starts an embedded daemon if none is running). When one of your [hosts](web-desktop-and-remote.md#other-computers-hosts) is the default, it opens there instead, and on this computer while that one can't be reached |
 | `goodvibes --agent` | Opens the integrated Agent/Autonomy & Fleet cockpit pane on startup (legacy `goodvibes-agent` shim aliases to this) |
 | `goodvibes run\|exec "<prompt>"` | Scriptable headless turn runner (also triggered by `-p` / `--prompt` / `--print`) |
 | `goodvibes daemon\|serve [--hostname <host>] [--port 4878]` | Start the local GoodVibes v4 daemon |
@@ -22,7 +22,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 
 | Command | Description |
 | --- | --- |
-| `goodvibes setup` | Launch the guided multi-topic Onboarding & Setup Wizard |
+| `goodvibes setup` | Open the setup: which program and model answer, what is asked before, theme and modules |
 | `goodvibes auth [status\|set <KEY> [--stdin]\|delete <KEY> [--yes]\|login github-copilot\|poll github-copilot <codeId>]` | Manage encrypted credentials and OAuth device-code sign-in (reads secrets via `--stdin` or hidden TTY prompt rather than argv) |
 | `goodvibes status` | Show live daemon connectivity, cursor, mode, default driver, sessions, and active Fleet count, and the version of GoodVibes with the reason why a newer one could not be installed |
 | `goodvibes doctor [explain <tool\|cmd>\|routing\|hooks] [--strict] [--json]` | Run workspace, daemon, routing, hook, and live policy diagnostics |
@@ -48,7 +48,7 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | `goodvibes work\|tasks [list\|show\|create]` | Manage workspaces and autonomous work contracts |
 | `goodvibes remote [discover\|pair]` / `goodvibes pair [--origin <url>]` | Discover remote daemons and generate single-use QR pairing codes |
 | `goodvibes open goodvibes://...` | Handle validated `goodvibes://` deep links |
-| `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI. `goodvibes ssh exec <hostId> <command>` sends everything after the host to the other computer as it is, so GoodVibes' own flags go before `ssh`. It writes the output as it comes and says how the command ended. `Ctrl+C` ends it there with everything it started, and a second `Ctrl+C` doesn't wait for that. With `--output json` you get one value at the end |
+| `goodvibes memory\|knowledge\|skills\|hooks\|schedules\|workflows\|channels\|tailscale\|ssh\|cluster\|browser\|ci` | Inspect and manage opt-in module resources from the CLI. `goodvibes ssh exec <hostId> <command>` sends everything after the host to the other computer as it is, so GoodVibes' own flags go before `ssh`. It writes the output as it comes and says how the command ended. `Ctrl+C` ends it there with everything it started, and a second `Ctrl+C` doesn't wait for that. With `--output json` you get one value at the end. When the host shows a key that isn't known yet, you see its fingerprint and are asked whether to trust it. Without a terminal nothing runs there until you trust it in an app |
 | `goodvibes db <salvage\|...>` / `goodvibes backup` | Offline WAL SQLite salvage and encrypted portable `~/.goodvibes/v4/` backup/restore of any size. A backup holds what you and your agents have made in the folder, such as changes in worktrees that are not committed and the files you opened from mails, and the sign-ins of the agent's browser. It names what it does not hold, with the reason. What was at work, due or still to be sent when the backup was made may have been done since, so it does not go on by itself after an import: each reply, run, schedule, purchase and message says so where you see it |
 | `goodvibes import-v3 [--source <dir>] [--archive-v3]` | One-way read-only migration from GoodVibes v3 (pass `--archive-v3` to tidy loose legacy `~/.goodvibes/*` files into `~/.goodvibes/v3/`) |
 | `goodvibes completion <bash\|zsh\|fish>` | Print shell completion scripts |
@@ -93,8 +93,8 @@ GoodVibes v4.4.0 ships one unified CLI/TUI binary (`goodvibes`, plus `goodvibes-
 | Flag | Description |
 | --- | --- |
 | `--cwd`, `--working-dir`, `--cd`, `-C <dir>` | Target workspace directory (exit `2` if it doesn't exist) |
-| `--continue` | Continue the most recent daemon session (cannot be combined with `--resume`/`--session`) |
-| `-r`, `--resume <id>`, `-s`, `--session <id>` | Resume a specific daemon session |
+| `--continue` | Continue the most recent daemon session, on the default host when you have one and it can be reached (cannot be combined with `--resume`/`--session`) |
+| `-r`, `--resume <id>`, `-s`, `--session <id>` | Resume a specific daemon session. One that isn't on this computer is looked for on the default host |
 | `--fork` | Fork the target session when combined with `--continue` or `--resume` |
 | `--standalone` | Run against an isolated ephemeral in-process daemon (ideal for CI and scripts) |
 | `--agent` | Open the integrated Agent/Autonomy & Fleet cockpit pane on startup |

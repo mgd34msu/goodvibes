@@ -6,7 +6,7 @@ import { sanitizeDisplayText } from './ansi-sanitize.ts';
 import type { CopySource, Line, TerminalBuffer } from './cell-grid.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE } from './typed-ahead.ts';
 import { getDisplayWidth } from './width.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 /**
  * In-TUI mouse & keyboard text selection (chrome-stripped, soft-wrap-rejoining),
@@ -251,6 +251,10 @@ export function clipboardWritePrograms(
   return progs;
 }
 
+/** `pbcopy` and `pbpaste` go by the language of the terminal. In one that names none they lose every letter outside ASCII. */
+const inUtf8 = (platform: NodeJS.Platform): { readonly env?: Record<string, string | undefined> } =>
+  platform === 'darwin' ? { env: { ...process.env, LC_ALL: 'en_US.UTF-8' } } : {};
+
 export function encodeOsc52Copy(text: string): string {
   return `\x1b]52;c;${Buffer.from(text, 'utf8').toString('base64')}\x07`;
 }
@@ -272,7 +276,8 @@ export async function copyToClipboard(
   if (!text) return 'failed';
   const env = options?.env ?? process.env;
   const which = options?.whichImpl ?? ((bin: string) => Bun.which(bin));
-  const programs = clipboardWritePrograms(options?.platform ?? process.platform, env);
+  const platform = options?.platform ?? process.platform;
+  const programs = clipboardWritePrograms(platform, env);
 
   for (const argv of programs) {
     const resolvedBin = which(argv[0]!);
@@ -280,6 +285,7 @@ export async function copyToClipboard(
     try {
       const child = spawnContainedProcess([resolvedBin, ...argv.slice(1)], {
         cwd: options?.cwd ?? process.cwd(),
+        ...inUtf8(platform),
         sandboxPolicy: 'host',
         stdin: 'pipe',
         stdout: 'ignore',
@@ -390,6 +396,7 @@ export async function readClipboard(options: ReadClipboardOptions): Promise<Clip
   const run = async (argv: readonly string[]): Promise<Uint8Array | undefined> => {
     const child = spawnContainedProcess(argv, {
       cwd: options.cwd,
+      ...inUtf8(platform),
       sandboxPolicy: 'host',
       stdin: 'ignore',
       stdout: 'pipe',
@@ -517,7 +524,7 @@ export class BookmarkStore {
       this.save(data);
       return { bookmarked: false };
     }
-    const safeLabel = sanitizeDisplayText(label).slice(0, 120);
+    const safeLabel = firstChars(sanitizeDisplayText(label), 120);
     const rec: BookmarkRecord = { key, label: safeLabel, createdAt: new Date().toISOString() };
     data.items.unshift(rec);
     this.save(data);
@@ -545,13 +552,13 @@ export class BookmarkStore {
         const existing = data.items[idx]!;
         data.items[idx] = {
           ...existing,
-          label: sanitizeDisplayText(existing.label).slice(0, 120),
+          label: firstChars(sanitizeDisplayText(existing.label), 120),
           savedPath: outPath,
         };
       } else {
         data.items.unshift({
           key,
-          label: sanitizeDisplayText(rawContent.trim().split('\n', 1)[0] ?? '').slice(0, 80) || key,
+          label: firstChars(sanitizeDisplayText(rawContent.trim().split('\n', 1)[0] ?? ''), 80) || key,
           savedPath: outPath,
           createdAt: new Date().toISOString(),
         });

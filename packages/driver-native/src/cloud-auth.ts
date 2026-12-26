@@ -2,6 +2,7 @@ import { createHash, createHmac, createSign, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { firstChars } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -948,7 +949,7 @@ export async function exchangeOpenAiCodexAuthCode(input: {
   if (!res.ok) {
     const rawBody = await readBoundedTextStrict(res, 64 * 1024, 'OpenAI OAuth exchange error').catch(() => '');
     const safeBody = redactLocalText(rawBody, [input.code, input.codeVerifier]);
-    throw new Error(`OpenAI subscription code exchange failed (${res.status}): ${safeBody.slice(0, 200)}`);
+    throw new Error(`OpenAI subscription code exchange failed (${res.status}): ${firstChars(safeBody, 200)}`);
   }
   const rawJson = await readBoundedJsonStrict(res, 1024 * 1024, 'OpenAI OAuth exchange');
   const json = asRecord(rawJson);
@@ -1225,7 +1226,7 @@ export class OpenAiCodexAuthManager {
       if (this.generation === startGen && this.current?.bundle === bundle) {
         this.current = null;
       }
-      return { status: 'session-dead', reason: `OpenAI subscription sign-in has ended (${res.status}): ${safeBody.slice(0, 200)}` };
+      return { status: 'session-dead', reason: `OpenAI subscription sign-in has ended (${res.status}): ${firstChars(safeBody, 200)}` };
     }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});

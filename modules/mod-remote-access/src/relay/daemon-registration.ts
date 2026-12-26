@@ -72,6 +72,8 @@ interface DaemonPipeRuntime {
   closing: boolean;
   readonly joiner: TunnelFragmentJoiner;
   readonly inflightControllers: Map<string, AbortController>;
+  /** For each stream that goes out: keeps it back, or lets it go on. */
+  readonly holds: Map<string, (isHeld: boolean) => void>;
   recvQueue: Promise<void>;
   sendQueue: Promise<void>;
   pendingRecvCount: number;
@@ -519,6 +521,7 @@ export class RelayDaemonRegistration {
           initiallyAuthenticated ? MAX_TUNNEL_FRAGMENTS : DEFAULT_PRE_AUTH_MAX_FRAGMENTS,
         ),
         inflightControllers: new Map(),
+        holds: new Map(),
         recvQueue: Promise.resolve(),
         sendQueue: Promise.resolve(),
         pendingRecvCount: 0,
@@ -666,6 +669,10 @@ export class RelayDaemonRegistration {
       pipe.wake?.();
       return;
     }
+    if (msg.kind === 'stream-hold') {
+      pipe.holds.get(msg.id)?.(msg.isHeld);
+      return;
+    }
     if (msg.kind !== 'request') return;
     if (msg.readReports) pipe.pace.clientCanReport();
 
@@ -791,6 +798,8 @@ export class RelayDaemonRegistration {
           id: msg.id,
           status: resp.status,
           headers: resp.headers,
+          // Events are made whether anybody reads them or not, so holding them only moves them to where they are made
+          ...(resp.headers['content-type']?.toLowerCase().includes('text/event-stream') ? {} : { canHold: true }),
         });
         if (ac.signal.aborted || this.pipes.get(pipe.pipeId) !== pipe) return;
         try {
@@ -828,7 +837,10 @@ export class RelayDaemonRegistration {
     }
   }
 
-  /** Passes a stream on no faster than the client reads. What comes in the meantime goes out together, and once a frame is full nothing more is read. */
+  /**
+   * Passes a stream on no faster than the client reads, and not at all while the client holds it. What comes in the
+   * meantime goes out together, and once a frame is full nothing more is read.
+   */
   private async sendStream(
     pipe: DaemonPipeRuntime,
     id: string,
@@ -839,11 +851,19 @@ export class RelayDaemonRegistration {
     const waiting: Uint8Array[] = [];
     let waitingBytes = 0;
     let hasEnded = false;
-    // Reading waits only while something is there to be sent, and sending only while nothing is
-    let goOn = (): void => {};
-    const change = (): Promise<void> => new Promise((resolve) => { goOn = resolve; });
-    const onAbort = (): void => { goOn(); };
-    signal.addEventListener('abort', onAbort, { once: true });
+    let isHeld = false;
+    let change = Promise.withResolvers<void>();
+    /** Lets the reading and the sending look again whether they can go on. */
+    const goOn = (): void => {
+      change.resolve();
+      change = Promise.withResolvers<void>();
+    };
+    signal.addEventListener('abort', goOn, { once: true });
+    const hold = (isWanted: boolean): void => {
+      isHeld = isWanted;
+      goOn();
+    };
+    pipe.holds.set(id, hold);
     const reading = (async () => {
       try {
         for await (const chunk of stream) {
@@ -854,7 +874,7 @@ export class RelayDaemonRegistration {
           waitingBytes += chunk.byteLength;
           goOn();
           while (waitingBytes >= fullFrameBytes) {
-            await change();
+            await change.promise;
             if (signal.aborted) return;
           }
         }
@@ -866,10 +886,10 @@ export class RelayDaemonRegistration {
     reading.catch(() => {});
     try {
       while (!signal.aborted) {
-        const chunk = waiting.shift();
+        const chunk = isHeld ? undefined : waiting.shift();
         if (!chunk) {
-          if (hasEnded) return await reading;
-          await change();
+          if (hasEnded && waitingBytes === 0) return await reading;
+          await change.promise;
           continue;
         }
         const together = [chunk];
@@ -884,7 +904,8 @@ export class RelayDaemonRegistration {
         await this.sendTunnelResponse(pipe, { kind: 'stream-data', id, chunkBase64: base64UrlEncode(together.length > 1 ? Buffer.concat(together) : chunk) }, signal);
       }
     } finally {
-      signal.removeEventListener('abort', onAbort);
+      signal.removeEventListener('abort', goOn);
+      if (pipe.holds.get(id) === hold) pipe.holds.delete(id);
       goOn();
     }
   }

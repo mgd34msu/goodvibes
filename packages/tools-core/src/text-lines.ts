@@ -1,8 +1,8 @@
 import { read } from 'node:fs';
-import { fileSizeText } from '@goodvibes/contracts';
+import { fileSizeText, firstChars } from '@goodvibes/contracts';
 import { newLinesIn } from '@goodvibes/sandbox';
+import { characterStart, utf16Of } from './file-content.ts';
 import type { ToolRunOutput } from './index.ts';
-import { sliceUtf16SafeStart } from './sensitive-files.ts';
 
 /** So much of a file is read at once. */
 const PIECE = 1024 * 1024;
@@ -12,18 +12,6 @@ const NEW_LINE = 10;
 const readInto = (fd: number, bytes: Buffer, from: number): Promise<number> => new Promise((done, failed) => {
   read(fd, bytes, from, bytes.length - from, null, (err, count) => (err ? failed(err) : done(count)));
 });
-
-function decoderFor(beginning: Uint8Array): TextDecoder | undefined {
-  if (beginning[0] === 0xff && beginning[1] === 0xfe) return new TextDecoder('utf-16le');
-  return beginning[0] === 0xfe && beginning[1] === 0xff ? new TextDecoder('utf-16be') : undefined;
-}
-
-/** The place before `at` where no character of UTF-8 is cut in two. */
-function characterStart(bytes: Uint8Array, at: number): number {
-  let start = at;
-  while (start > 0 && at - start < 3 && ((bytes[start] ?? 0) & 0xc0) === 0x80) start -= 1;
-  return ((bytes[start] ?? 0) & 0xc0) === 0x80 ? at : start;
-}
 
 /** Whole lines of a file, or a part of a line that is longer than what is read at once. */
 export interface TextPiece {
@@ -57,7 +45,10 @@ export async function* textPieces(fd: number): AsyncGenerator<TextPiece> {
     const from = decoder ? 0 : rest.length;
     const count = await readInto(fd, bytes, from);
     if (count === 0) break;
-    if (isFirst) decoder = decoderFor(bytes);
+    if (isFirst) {
+      const encoding = utf16Of(bytes);
+      if (encoding) decoder = new TextDecoder(encoding);
+    }
     const all = decoder ? Buffer.concat([rest, Buffer.from(decoder.decode(bytes.subarray(from, from + count), { stream: true }))]) : bytes.subarray(0, from + count);
     const lines = all.lastIndexOf(NEW_LINE) + 1;
     const end = lines > 0 ? lines : all.length >= PIECE ? characterStart(all, all.length - 1) : 0;
@@ -104,7 +95,7 @@ export function numberedLines(lines: readonly string[], { start, column }: LineR
     left -= number.length + line.length + 1;
     if (left < 0 && i > 0) break;
     if (left < 0) {
-      const cut = sliceUtf16SafeStart(line, room - number.length);
+      const cut = firstChars(line, room - number.length);
       return { text: number + cut, shown: [cut], nextColumn: column + cut.length };
     }
     numbered.push(number + line);

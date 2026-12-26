@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import {
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedJsonStrict,
-  readBoundedTextStream,
+  readFittingText,
+  requestUntilSilent,
 } from '@goodvibes/sandbox';
 import { CdpSessionClient } from './cdp-client.ts';
+import { KEPT_TEXT_CHARS } from './controller-actions.ts';
 import type { AttachedChildTarget, BrowserControllerHost } from './controller-host.ts';
 import { OpenedTabs } from './opened-tabs.ts';
 import { PageBoxOpenError } from './page-box.ts';
@@ -15,15 +17,24 @@ import {
   buildPageNetworkGuardScript,
   evaluateCdpInterceptedRequest,
   extractTitleAndText,
-  MAX_BODY_BYTES,
   MAX_REDIRECTS,
   type BrowserPageSession,
 } from './url-guard.ts';
 
+/** What is read of a page when it opens. */
+interface PageDocument {
+  readonly title?: string;
+  /** The beginning of its text. */
+  readonly text?: string;
+  readonly textLength?: number;
+  readonly href?: string;
+  readonly loading?: boolean;
+}
+
 /** `openTabId` is a tab that a page has opened and that already shows `safeUrl`: it becomes a page instead of a new tab. */
 export async function tryOpenViaCdpImpl(
   host: BrowserControllerHost,
-  safeUrl: URL, sessionId?: string, openTabId?: string): Promise<BrowserPageSession | null> {
+  safeUrl: URL, sessionId?: string, openTabId?: string, stop?: AbortSignal): Promise<BrowserPageSession | null> {
     const cdpBaseUrl = host.effectiveCdpBaseUrl();
     if (!cdpBaseUrl) return null;
     const openGen = host.getClearGen();
@@ -1156,7 +1167,7 @@ export async function tryOpenViaCdpImpl(
         markNavSettled();
       });
 
-      let parsedVal: { title?: string; text?: string; href?: string; loading?: boolean };
+      let parsedVal: PageDocument;
       let authoritativeHref: string | undefined;
       try {
         navStarted = true;
@@ -1172,12 +1183,14 @@ export async function tryOpenViaCdpImpl(
         targetFrameId = typeof navRes['frameId'] === 'string' ? navRes['frameId'] : undefined;
         rememberOwnedFrameId(targetFrameId);
 
-        const readPageDoc = async (): Promise<{ title?: string; text?: string; href?: string; loading?: boolean; frameUrl?: string | undefined }> => {
+        // A little more than is kept, so that a stored key across the end is found before it is cut.
+        const beginning = KEPT_TEXT_CHARS + 1024;
+        const readPageDoc = async (): Promise<PageDocument & { readonly frameUrl?: string | undefined }> => {
           documentParsed = false;
           const answer = await host.evaluateInIsolatedWorld(
             activeCdp,
-            'JSON.stringify({ title: document.title || "", text: (document.body ? document.body.innerText : "").slice(0, 33792), href: location.href, loading: document.readyState === "loading" })',
-            { knownFrameId: targetFrameId },
+            `(() => { const text = document.body ? document.body.innerText : ""; return JSON.stringify({ title: document.title || "", text: text.slice(0, ${beginning}), textLength: text.length, href: location.href, loading: document.readyState === "loading" }); })()`,
+            { knownFrameId: targetFrameId, reading: { stop } },
           ).catch((err: unknown) => {
             if (err instanceof PageBoxOpenError) return null;
             throw err;
@@ -1191,7 +1204,7 @@ export async function tryOpenViaCdpImpl(
           }
           const { evalRes, frameUrl } = answer;
           const valStr = ((evalRes['result'] as { value?: unknown } | undefined)?.value ?? '{}') as string;
-          const doc = JSON.parse(valStr) as { title?: string; text?: string; href?: string; loading?: boolean };
+          const doc = JSON.parse(valStr) as PageDocument;
           return { ...doc, ...(frameUrl !== undefined ? { frameUrl } : {}) };
         };
 
@@ -1266,8 +1279,8 @@ export async function tryOpenViaCdpImpl(
       }
       const pageId = `page_${randomUUID().slice(0, 10)}`;
       const safeUrlStr = host.scrubForPage(safeFinal.toString(), pageId, sessionId);
-      const safeTitle = host.scrubForPage(parsedVal.title || 'Untitled page', pageId, sessionId).slice(0, 200);
-      const safeText = host.scrubForPage(parsedVal.text || '', pageId, sessionId).slice(0, 32 * 1024);
+      const safeTitle = firstChars(host.scrubForPage(parsedVal.title || 'Untitled page', pageId, sessionId), 200);
+      const safeText = firstChars(host.scrubForPage(parsedVal.text || '', pageId, sessionId), KEPT_TEXT_CHARS);
       if (sessionId) {
         host.recordBrowserExposure(sessionId, safeFinal.origin, [safeUrlStr, safeTitle, safeText].filter(Boolean).join('\n'));
       }
@@ -1277,6 +1290,7 @@ export async function tryOpenViaCdpImpl(
         url: safeUrlStr,
         title: safeTitle,
         textExcerpt: safeText,
+        ...(parsedVal.textLength !== undefined ? { textLength: parsedVal.textLength } : {}),
         backend: 'cdp',
         updatedAt: Date.now(),
       };
@@ -1351,7 +1365,7 @@ export async function tryOpenViaCdpImpl(
 
 export async function openPageImpl(
   host: BrowserControllerHost,
-  url: string, sessionId?: string): Promise<BrowserPageSession> {
+  url: string, sessionId?: string, stop?: AbortSignal): Promise<BrowserPageSession> {
     if (sessionId !== undefined && !sessionId.trim()) {
       throw new Error('Invalid sessionId: must be a non-empty string when provided.');
     }
@@ -1370,8 +1384,9 @@ export async function openPageImpl(
     if (openGen !== host.getClearGen()) {
       throw new Error('Browser controller cleared while opening page');
     }
-    const cdpPage = await tryOpenViaCdpImpl(host, currentUrl, normalizedSessionId);
+    const cdpPage = await tryOpenViaCdpImpl(host, currentUrl, normalizedSessionId, undefined, stop);
     if (cdpPage) return cdpPage;
+    stop?.throwIfAborted();
     if (openGen !== host.getClearGen()) {
       throw new Error('Browser controller cleared while opening page');
     }
@@ -1388,19 +1403,11 @@ export async function openPageImpl(
       if (normalizedSessionId && hop > 0) {
         host.recordBrowserExposure(normalizedSessionId, currentUrl.origin, host.sanitizeUrlForTaint(currentUrl, normalizedSessionId));
       }
-      const signal = AbortSignal.timeout(15_000);
       const headers = { 'user-agent': `GoodVibes-Browser/${GOODVIBES_VERSION}` };
-      resp = host.fetchImpl === fetch && currentDest.addresses.length > 0
-        ? await pinnedHttpRequestAnyAddress(currentUrl, currentDest.addresses, {
-            method: 'GET',
-            headers,
-            signal,
-          })
-        : await host.fetchImpl(key, {
-            redirect: 'manual',
-            signal,
-            headers,
-          });
+      const { url: at, addresses } = currentDest;
+      resp = await requestUntilSilent(at.hostname, (signal) => (host.fetchImpl === fetch && addresses.length > 0
+        ? pinnedHttpRequestAnyAddress(at, addresses, { method: 'GET', headers, signal })
+        : host.fetchImpl(key, { redirect: 'manual', signal, headers })), stop);
       if (openGen !== host.getClearGen()) {
         await resp.body?.cancel().catch(() => {});
         throw new Error('Browser controller cleared while opening page');
@@ -1421,20 +1428,21 @@ export async function openPageImpl(
     }
 
     if (!resp) throw new Error('Browser request failed');
-    const { text: html } = await readBoundedTextStream(resp, MAX_BODY_BYTES);
-    const { title, text } = extractTitleAndText(html);
+    const { title, text } = extractTitleAndText(await readFittingText(resp, 'The page'));
 
     const sanitizedUrl = new URL(currentUrl.toString());
     sanitizedUrl.username = '';
     sanitizedUrl.password = '';
 
     const pageId = `page_${randomUUID().slice(0, 10)}`;
+    const safeText = host.scrubForPage(text, pageId, normalizedSessionId);
     const page: BrowserPageSession = {
       pageId,
       ...(normalizedSessionId !== undefined ? { sessionId: normalizedSessionId } : {}),
       url: host.scrubForPage(sanitizedUrl.toString(), pageId, normalizedSessionId),
-      title: host.scrubForPage(title, pageId, normalizedSessionId).slice(0, 200),
-      textExcerpt: host.scrubForPage(text, pageId, normalizedSessionId).slice(0, 32 * 1024),
+      title: firstChars(host.scrubForPage(title, pageId, normalizedSessionId), 200),
+      textExcerpt: firstChars(safeText, KEPT_TEXT_CHARS),
+      textLength: safeText.length,
       backend: 'fetch',
       updatedAt: Date.now(),
     };
@@ -1446,6 +1454,7 @@ export async function openPageImpl(
       host.recordBrowserExposure(normalizedSessionId, currentUrl.origin, bodyText || currentUrl.origin);
     }
     host.storePage(page);
+    host.pageTexts.set(pageId, safeText);
     return page;
   }
 
@@ -1479,6 +1488,8 @@ export function closePageImpl(
     host.controlSnapshots.delete(pageId);
     host.internalControlSelectors.delete(pageId);
     host.controlFrames.delete(pageId);
+    host.controlRefs.delete(pageId);
+    host.pageTexts.delete(pageId);
     host.openedTabs.delete(pageId);
     const cleanupCb = host.pageCleanupCallbacks.get(pageId);
     host.pageCleanupCallbacks.delete(pageId);
@@ -1605,6 +1616,8 @@ export async function clearPagesImpl(
     host.pageCleanupCallbacks.clear();
     host.internalControlSelectors.clear();
     host.controlFrames.clear();
+    host.controlRefs.clear();
+    host.pageTexts.clear();
     host.openedTabs.clear();
     host.secretFilledPages.clear();
     host.secretFilledSelectorsByPage.clear();

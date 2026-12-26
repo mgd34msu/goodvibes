@@ -25,10 +25,11 @@ import {
   snapshotControlsInternalImpl,
   typeImpl,
 } from './controller-actions.ts';
-import type { BrowserControllerHost, CdpTargetEntry, FrameAddress } from './controller-host.ts';
+import type { BrowserControllerHost, CdpTargetEntry, FrameAddress, PageReading } from './controller-host.ts';
 import { findFrameNode, type FrameTreeNode } from './frames.ts';
 import type { ActionReport, OpenedTabs, OpenedTabsReport } from './opened-tabs.ts';
 import { PageBoxOpenError, type PageBox } from './page-box.ts';
+import { describePage, HIDDEN_TEXT, type PageView } from './page-view.ts';
 import {
   clearPagesImpl,
   closePageImpl,
@@ -81,6 +82,8 @@ export class BrowserController {
   private readonly pendingCloseCleanups = new Set<Promise<void>>();
   private readonly internalControlSelectors = new Map<string, Map<string, string>>();
   private readonly controlFrames = new Map<string, Map<string, FrameAddress>>();
+  private readonly controlRefs: BrowserControllerHost['controlRefs'] = new Map();
+  private readonly pageTexts = new Map<string, string>();
   private readonly openedTabs = new Map<string, OpenedTabs>();
   private readonly inFlightCdpOpens = new Set<CdpSessionClient>();
   private readonly rebindingBlockedHosts = new Set<string>();
@@ -300,6 +303,7 @@ export class BrowserController {
     options?: FrameAddress & {
       readonly knownFrameId?: string | undefined;
       readonly action?: boolean | undefined;
+      readonly reading?: PageReading | undefined;
     },
   ): Promise<{
     readonly evalRes: Record<string, unknown>;
@@ -338,6 +342,8 @@ export class BrowserController {
         throw new Error('Failed to create isolated V8 world for trusted DOM evaluation (missing executionContextId).');
       }
     }
+    const reading = contextId !== undefined ? options?.reading : undefined;
+    reading?.onBegin?.();
     const evalRes = await cdp.sendToFrame(
       'Runtime.evaluate',
       {
@@ -347,6 +353,7 @@ export class BrowserController {
         ...(contextId !== undefined ? { contextId } : {}),
       },
       options?.cdpSessionId,
+      reading,
     ).catch((err: unknown) => {
       // The action itself opened a box: it is done, and only its answer waits for the box.
       if (options?.action && err instanceof PageBoxOpenError && err.interrupted) return { result: { value: 'ok' } };
@@ -647,6 +654,8 @@ export class BrowserController {
       pendingCloseCleanups: this.pendingCloseCleanups,
       internalControlSelectors: this.internalControlSelectors,
       controlFrames: this.controlFrames,
+      controlRefs: this.controlRefs,
+      pageTexts: this.pageTexts,
       openedTabs: this.openedTabs,
       inFlightCdpOpens: this.inFlightCdpOpens,
       rebindingBlockedHosts: this.rebindingBlockedHosts,
@@ -720,8 +729,8 @@ export class BrowserController {
     this.pages.set(page.pageId, page);
   }
 
-  async open(url: string, sessionId?: string): Promise<BrowserPageSession> {
-    return openPageImpl(this.getHost(), url, sessionId);
+  async open(url: string, sessionId?: string, stop?: AbortSignal): Promise<BrowserPageSession> {
+    return openPageImpl(this.getHost(), url, sessionId, stop);
   }
 
   private recordUntrustedRead(
@@ -761,6 +770,18 @@ export class BrowserController {
   /** Capture a ref-indexed interactive control tree (`e1`, `e2`, ...), scrubbed via `CardFieldGuard`. */
   async snapshotControls(pageId: string, readerSessionId?: string): Promise<BrowserPageControlSnapshot> {
     return this.snapshotControlsInternal(pageId, readerSessionId, false);
+  }
+
+  /** Reads the page as it is now, and puts the part of it that `view` asks for into words. */
+  async showPage(pageId: string, view: PageView, readerSessionId?: string, stop?: AbortSignal): Promise<{ readonly snap: BrowserPageControlSnapshot; readonly output: string; readonly detail: string }> {
+    let shown: ReturnType<typeof describePage> | undefined;
+    const snap = await snapshotControlsInternalImpl(this.getHost(), pageId, readerSessionId, false, (whole) => {
+      shown = describePage(whole, view);
+      return shown.output;
+    }, stop);
+    // A secret may have been filled in since.
+    if (this.isSecretContained(pageId)) return { snap, ...describePage({ ...snap, textExcerpt: HIDDEN_TEXT }, view) };
+    return { snap, ...(shown ?? describePage(snap, view)) };
   }
 
   /**

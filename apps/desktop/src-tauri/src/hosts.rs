@@ -27,11 +27,27 @@ pub struct DesktopHostProfile {
     pub is_default: bool,
 }
 
+/// The computers the app can work on. This one is always among them, and exactly one is the default.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopHostsStore {
+    /// The default host. GoodVibes before 4.5.0 kept the last one chosen here and reads the file only with it.
+    #[serde(default)]
     pub active_host_id: String,
     pub hosts: Vec<DesktopHostProfile>,
+}
+
+/// The computer a window is on, as its page tells.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShownHost {
+    /// Which one of the list it is. None for one that isn't in it.
+    #[serde(default)]
+    pub host_id: Option<String>,
+    pub label: String,
+    #[serde(default)]
+    pub route_tier: String,
+    pub is_connected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,30 +140,56 @@ fn validate_desktop_host_profile(profile: DesktopHostProfile) -> Result<DesktopH
     })
 }
 
-pub fn default_desktop_hosts_store() -> DesktopHostsStore {
-    DesktopHostsStore {
-        active_host_id: DEFAULT_HOST_ID.to_string(),
-        hosts: vec![DesktopHostProfile {
-            id: DEFAULT_HOST_ID.to_string(),
-            label: DEFAULT_HOST_LABEL.to_string(),
-            url: "http://127.0.0.1:4878".to_string(),
-            relay_url: None,
-            route_tier: DEFAULT_HOST_ID.to_string(),
-            is_default: true,
-        }],
+fn this_computer() -> DesktopHostProfile {
+    DesktopHostProfile {
+        id: DEFAULT_HOST_ID.to_string(),
+        label: DEFAULT_HOST_LABEL.to_string(),
+        url: "http://127.0.0.1:4878".to_string(),
+        relay_url: None,
+        route_tier: DEFAULT_HOST_ID.to_string(),
+        is_default: false,
     }
 }
 
-pub fn format_desktop_window_title(profile: &DesktopHostProfile) -> String {
-    let safe_label = sanitize_notification_text(&profile.label, 64);
-    let safe_tier = sanitize_notification_text(&profile.route_tier, 24);
-    if safe_label.is_empty() {
-        "GoodVibes".to_string()
-    } else if safe_tier.is_empty() {
-        format!("GoodVibes — {safe_label}")
-    } else {
-        format!("GoodVibes — {safe_label} [{safe_tier}]")
+/// Puts this computer into the list when it is missing, and leaves one default: the first, or else this computer.
+fn store_of(mut hosts: Vec<DesktopHostProfile>) -> DesktopHostsStore {
+    if !hosts.iter().any(|h| h.id == DEFAULT_HOST_ID) {
+        hosts.insert(0, this_computer());
     }
+    let default_id = hosts
+        .iter()
+        .find(|h| h.is_default)
+        .map_or_else(|| DEFAULT_HOST_ID.to_string(), |h| h.id.clone());
+    for host in &mut hosts {
+        host.is_default = host.id == default_id;
+    }
+    DesktopHostsStore {
+        active_host_id: default_id,
+        hosts,
+    }
+}
+
+pub fn default_desktop_hosts_store() -> DesktopHostsStore {
+    store_of(Vec::new())
+}
+
+pub fn format_desktop_window_title(shown: &ShownHost) -> String {
+    let label = sanitize_notification_text(&shown.label, 64);
+    let tier = sanitize_notification_text(&shown.route_tier, 24);
+    if label.is_empty() {
+        return "GoodVibes".to_string();
+    }
+    let over = if tier.is_empty() {
+        String::new()
+    } else {
+        format!(" [{tier}]")
+    };
+    let state = if shown.is_connected {
+        ""
+    } else {
+        " (not connected)"
+    };
+    format!("GoodVibes — {label}{over}{state}")
 }
 
 /// Load persisted multi-host profiles from `<data_dir>/desktop-hosts.json`.
@@ -174,20 +216,7 @@ pub fn load_desktop_hosts_from(data_dir: &Path) -> DesktopHostsStore {
             }
         }
     }
-    if hosts.is_empty() {
-        return default_desktop_hosts_store();
-    }
-    let active_host_id = if hosts.iter().any(|h| h.id == parsed.active_host_id) {
-        parsed.active_host_id
-    } else if let Some(def) = hosts.iter().find(|h| h.is_default) {
-        def.id.clone()
-    } else {
-        hosts[0].id.clone()
-    };
-    DesktopHostsStore {
-        active_host_id,
-        hosts,
-    }
+    store_of(hosts)
 }
 
 pub(crate) fn ensure_safe_state_dir(data_dir: &Path, label: &str) -> Result<(), String> {
@@ -265,37 +294,29 @@ pub fn save_desktop_host_in(
     profile: DesktopHostProfile,
 ) -> Result<DesktopHostsStore, String> {
     let valid = validate_desktop_host_profile(profile)?;
-    let mut store = load_desktop_hosts_from(data_dir);
+    let mut hosts = load_desktop_hosts_from(data_dir).hosts;
     if valid.is_default {
-        for h in &mut store.hosts {
+        for h in &mut hosts {
             h.is_default = false;
         }
     }
-    if let Some(slot) = store.hosts.iter_mut().find(|h| h.id == valid.id) {
+    if let Some(slot) = hosts.iter_mut().find(|h| h.id == valid.id) {
         *slot = valid;
     } else {
-        store.hosts.push(valid);
+        hosts.push(valid);
     }
-    if !store.hosts.iter().any(|h| h.id == store.active_host_id) {
-        store.active_host_id = store.hosts[0].id.clone();
-    }
+    let store = store_of(hosts);
     save_desktop_hosts_to(data_dir, &store)?;
     Ok(store)
 }
 
-pub fn switch_desktop_host_in(
-    data_dir: &Path,
-    host_id: &str,
-) -> Result<(DesktopHostsStore, DesktopHostProfile), String> {
-    let clean_id = host_id.trim();
-    if !is_valid_safe_host_id(clean_id) {
-        return Err(format!("Invalid desktop host id '{clean_id}'"));
+pub fn remove_desktop_host_in(data_dir: &Path, host_id: &str) -> Result<DesktopHostsStore, String> {
+    if host_id == DEFAULT_HOST_ID {
+        return Err("This computer stays in the list.".to_string());
     }
-    let mut store = load_desktop_hosts_from(data_dir);
-    let Some(found) = store.hosts.iter().find(|h| h.id == clean_id).cloned() else {
-        return Err(format!("Unknown desktop host id '{clean_id}'"));
-    };
-    store.active_host_id = found.id.clone();
+    let mut hosts = load_desktop_hosts_from(data_dir).hosts;
+    hosts.retain(|h| h.id != host_id);
+    let store = store_of(hosts);
     save_desktop_hosts_to(data_dir, &store)?;
-    Ok((store, found))
+    Ok(store)
 }

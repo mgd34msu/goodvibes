@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import {
   acpSelection,
   DriverIdSchema,
+  firstChars,
   isSwitchOn,
   LOOK_FOR_UPDATES,
   PLUGIN_LOGGED,
@@ -50,7 +51,9 @@ import {
   hasOsContainmentBackend,
   markWhatIsStarted,
   removeUnfinishedFiles,
+  sessionFolder,
   setTrustedFolderCheck,
+  shortenCrashFile,
   StandInFolders,
   verifyHomeCustody,
   writeFileAtomic,
@@ -94,8 +97,6 @@ import {
   DAEMON_VERSION,
   isExecutionReservedHttpPath,
   resolveDefaultRollbackTargets,
-  resolveGoodVibesNextHome,
-  resolveGoodVibesV4Home,
   validateExplicitDaemonToken,
 } from './daemon-boot.ts';
 import { createDaemonRpcBudgetMonitor } from './daemon-perf.ts';
@@ -136,7 +137,6 @@ import {
   registerCoreAndBuiltinModules,
   runningOptInModules,
 } from './daemon-module-loader.ts';
-import { isDaemonSupervised } from './daemon-cli.ts';
 import {
   cleanupFailedStartup,
   createDaemonStopper,
@@ -145,6 +145,7 @@ import {
 import { NoRoomForCopyError } from './database-backup.ts';
 import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
+import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { hasConversation } from './driver-reopen.ts';
@@ -170,11 +171,14 @@ import { ProjectPlaces } from './project-places.ts';
 import { createDaemonRelayManager } from './relay-reachability.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
-import { completeServiceEntry } from './service-entry.ts';
+import { completeServiceEntry, leaveServiceEntryToVersionBefore } from './service-entry.ts';
+import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
 import { KEEPS_COPY, StartNotice } from './start-notice.ts';
+import { isDaemonSupervised, resolveGoodVibesV4Home } from './supervised.ts';
 import { createDaemonTurnPipeline } from './turn-pipeline.ts';
 import { clearUnfinishedWrites, noteWrittenFolders } from './unfinished-writes.ts';
+import { forgetDrafts } from './unsent-drafts.ts';
 import { Updates } from './updates.ts';
 import { DaemonUsageHistory } from './usage-history.ts';
 import { readPlan } from './whole-checkout.ts';
@@ -186,7 +190,6 @@ export {
   isValidWildcardOriginPattern,
   ownBrowserOrigins,
   resolveDefaultRollbackTargets,
-  resolveGoodVibesNextHome,
   resolveGoodVibesV4Home,
 };
 export type { DaemonOptions, OptInModuleEntry, RunningDaemon };
@@ -254,6 +257,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     throw new Error(postCreateCustodyRefusal);
   }
   markWhatIsStarted(dataDir);
+  shortenCrashFile();
 
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   const discoveryPath = join(dataDir, 'daemon.json');
@@ -261,6 +265,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
   StandInFolders.finishAbandoned();
 
   const cleanupRefs = createEmptyCleanupRefs();
+  let serviceId: string | undefined;
   if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
     cleanupRefs.homeLock = acquireHomeSingleWriterLock(dataDir, { forService: true });
     if (!options.checkStartOnly) {
@@ -269,6 +274,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       removeUnfinishedFiles(dataDir);
       rmSync(discoveryPath, { force: true });
       cleanupRefs.writtenFolders = noteWrittenFolders(dataDir);
+      serviceId = readServiceId(dataDir);
     }
   }
   bootTimer.endPhase('lockMs');
@@ -426,9 +432,12 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     bootTimer.endPhase('vaultMs');
     cleanupRefs.secrets = secrets;
     bootTimer.startPhase('sqliteMs');
-    const sink = new EventSink(dbPath, { dataDir });
+    const sink = new EventSink(dbPath, { dataDir, serviceId });
     setTrustedFolderCheck((folder) => sink.isWorkspaceTrusted(folder));
     cleanupRefs.sink = sink;
+    sink.subscribe(({ event }) => {
+      if (event.type === 'session.deleted') forgetDrafts(dataDir, event.sessionId, serviceId);
+    });
     runDaemonMigrations(sink);
     keptDatabases?.follow(sink.db, bootRollback.dbBackupOfThisUpdate());
     // Recover any sessions/outbox rows left stuck from an unclean prior crash
@@ -610,7 +619,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       });
     });
 
-    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId));
+    const tools = new ToolRegistry((sessionId) => projectFolderOf(sink, sessionId), (sessionId) => sessionFolder(sessionId, dataDir));
     const registeredOutboxKinds = new Set<string>();
     const registeredModuleHttpRoutes = new Set<string>();
     const registry = new ModuleRegistry(sink, {
@@ -978,7 +987,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       if (live.hooksEngine) {
         const preSessionRes = await live.hooksEngine.dispatchAsync('pre-session', target, {
           cwd: effectiveCwd,
-          summary: input.title.slice(0, 200),
+          summary: firstChars(input.title, 200),
           input: {
             projectId: input.projectId,
             title: input.title,
@@ -1026,7 +1035,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         ? await live.hooksEngine.dispatchAsync('pre-turn', 'turn', {
             ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
             sessionId: input.sessionId,
-            summary: input.prompt.slice(0, 200),
+            summary: firstChars(input.prompt, 200),
             input: { prompt: input.prompt },
             eventPath: 'pre:turn:steer',
             signal,
@@ -1833,6 +1842,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     bootTimer.endPhase('listenMs');
     cleanupRefs.server = server;
     preview.setDaemonServedPort(server.port ?? requestedPort);
+    if (!options.checkStartOnly) getReadyForPages(daemonCtx);
 
     // Record the crash-rollback start attempt ONLY AFTER the HTTP/WS listener binds successfully so
     // unrelated startup failures such as port conflicts (EADDRINUSE) never trigger binary rollback.
@@ -2027,6 +2037,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       managedPolicy,
       allowThirdPartyPlugins,
       sink,
+      policy,
       engine,
       registry,
       drivers,
@@ -2062,6 +2073,11 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       subscriptionFlows,
       clockNow,
     });
+    if (startupErr instanceof BootRollbackTriggeredError && isDaemonSupervised()) {
+      await leaveServiceEntryToVersionBefore().catch((err: unknown) => {
+        console.warn(`[goodvibes-daemon] The entry of the service could not be made as it was before: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
     if (goesBack !== undefined) throw new BootRollbackTriggeredError(goesBack);
     if (dbPath !== ':memory:' && !options.checkStartOnly && bootRollbackRef && !bootAttemptRecorded && !isNonRollbackStartupError(startupErr)) {
       try {
@@ -2079,7 +2095,6 @@ export { KEEPS_COPY } from './start-notice.ts';
 export {
   completeSearchPath,
   INHERITED_SUPERVISOR_ENV_KEYS,
-  isDaemonSupervised,
   isStartCheck,
   ownCheckout,
   relaunchWhenUnwatched,
@@ -2089,3 +2104,5 @@ export {
   type RelaunchDaemonDetachedOptions,
   type RelaunchDaemonDetachedResult,
 } from './daemon-cli.ts';
+export { isDaemonSupervised, START_AGAIN } from './supervised.ts';
+export { startArgs } from './whole-checkout.ts';

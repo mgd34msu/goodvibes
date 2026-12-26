@@ -82,10 +82,15 @@ function countsByItsName(root: string, path: string): boolean {
     || pathRunsByItself(join(root, path), parseSearchPath(process.env['PATH']), [root]);
 }
 
+/** A real path in the words of the user, from the workspace on where it is in there. */
+export function shownPlace(real: string, root: string): string {
+  const below = relative(root, real).replaceAll('\\', '/') || '.';
+  return escapesWorkspaceRelative(below) ? real : below;
+}
+
 /** Why the tools don't go where `path` leads through a link, or `undefined` when they do. Paths are shown from the first root on. */
 export function whyNotBehindLinks(path: string, { real, isDead }: BehindLinks, roots: readonly string[]): string | undefined {
-  const below = relative(roots[0]!, real).replaceAll('\\', '/') || '.';
-  const shown = escapesWorkspaceRelative(below) ? real : below;
+  const shown = shownPlace(real, roots[0]!);
   if (isDead) return `"${path}" goes through the symbolic link "${shown}", which leads nowhere.`;
   const [root] = roots.filter((one) => isPathAtOrInside(real, one)).sort((a, b) => b.length - a.length);
   if (root === undefined) return `"${path}" leads through a symbolic link to "${real}", which is outside of the workspace.`;
@@ -102,11 +107,8 @@ type InspectedPath = WorkspacePathInspection & { readonly folder?: string | unde
 const withFolder = (inspected: WorkspacePathInspection, folder: () => string): InspectedPath =>
   (inspected.ok || inspected.reason !== 'directory' ? inspected : { ...inspected, folder: folder() });
 
-/**
- * What a path of the agent's leads to, for the tools that read and change files. Links inside the folders of the workspace
- * and from one to another are followed. `folder`: the real path of a folder.
- */
-export function inspectWorkspacePath(ctx: MultiWorkspaceContextLike, path: string, options: InspectionOptions = {}): InspectedPath {
+/** `roots`: the real paths of the folders of the workspace. */
+function lookBehindLinks(ctx: MultiWorkspaceContextLike, path: string): { readonly allRoots: readonly string[]; readonly roots: readonly string[]; readonly behind: BehindLinks | undefined } {
   const { allRoots } = resolveWorkspaceRoots(ctx);
   const roots = allRoots.map((root) => canonicalizeRootBestEffort(root));
   const slashed = path.replaceAll('\\', '/');
@@ -115,7 +117,26 @@ export function inspectWorkspacePath(ctx: MultiWorkspaceContextLike, path: strin
     ? allRoots.flatMap((root, i) => [resolve(root), roots[i]!].map((at) => ({ at, root: roots[i]! })))
         .filter(({ at }) => slashed === at || slashed.startsWith(`${at}/`)).sort((a, b) => b.at.length - a.at.length)
     : [{ at: '', root: roots[0]! }];
-  const behind = start && !path.includes('\0') ? follow(start.root, slashed.slice(start.at.length)) : undefined;
+  return { allRoots, roots, behind: start && !path.includes('\0') ? follow(start.root, slashed.slice(start.at.length)) : undefined };
+}
+
+/** The place a path with a link in it stands for, in the words of the user. `undefined` when it is its own. */
+export function placeBehindLinks(ctx: MultiWorkspaceContextLike, path: string): string | undefined {
+  try {
+    const { roots, behind } = lookBehindLinks(ctx, path);
+    return behind && !behind.isDead ? shownPlace(behind.real, roots[0]!) : undefined;
+  } catch {
+    // What is wrong with the workspace is said when the tool runs.
+    return undefined;
+  }
+}
+
+/**
+ * What a path of the agent's leads to, for the tools that read and change files. Links inside the folders of the workspace
+ * and from one to another are followed. `folder`: the real path of a folder.
+ */
+export function inspectWorkspacePath(ctx: MultiWorkspaceContextLike, path: string, options: InspectionOptions = {}): InspectedPath {
+  const { allRoots, roots, behind } = lookBehindLinks(ctx, path);
   if (!behind) return withFolder(inspectMultiWorkspacePathNoSymlinks(ctx, path, options), () => assertWithinAnyWorkspace(allRoots, path).resolvedPath);
   const label = options.displayPath ?? path;
   const error = whyNotBehindLinks(label, behind, roots);

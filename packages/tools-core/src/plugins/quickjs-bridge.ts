@@ -1,4 +1,4 @@
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import type {
   QuickJSContext,
   QuickJSDeferredPromise,
@@ -376,7 +376,7 @@ export async function createQuickJsVmSession(
 
   const stampRefusal = (err: PluginTierRefusalError): QuickJSHandle | null => {
     const token = `[gv-tier-refusal:${++refusalSeq}]`;
-    const boundedMsg = err.message.length > 512 ? `${err.message.slice(0, 509)}...` : err.message;
+    const boundedMsg = err.message.length > 512 ? `${firstChars(err.message, 509)}...` : err.message;
     const boundedCap = err.capability.length > 128 ? err.capability.slice(0, 128) : err.capability;
     const boundedErr =
       boundedMsg === err.message && boundedCap === err.capability

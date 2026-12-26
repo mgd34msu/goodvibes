@@ -30,6 +30,21 @@ export function FramedPreview({ url, title, viewportMode }: PreviewPageProps & {
   );
 }
 
+/** About two hundred lines. */
+const BLOCK_CHARS = 20_000;
+
+/** In blocks of whole lines, so that a text of many MB takes the browser no more memory and time than what is in view. */
+function LongText({ text }: { readonly text: string }) {
+  const blocks = [];
+  for (let at = 0; at < text.length;) {
+    const lineEnd = text.indexOf('\n', at + BLOCK_CHARS);
+    const next = lineEnd === -1 ? text.length : lineEnd + 1;
+    blocks.push(<div key={at}>{text.slice(at, next)}</div>);
+    at = next;
+  }
+  return <pre className="gv-code gv-preview-text" style={{ maxHeight: 360, overflow: 'auto', fontSize: 12 }}>{blocks}</pre>;
+}
+
 function sizeOf(bytes: number): string {
   return bytes < 1_000_000 ? `${Math.max(1, Math.round(bytes / 1_000))} KB` : `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
@@ -40,7 +55,7 @@ export function RelayedPreview({ client, relayPath, title, viewportMode }: Previ
 }) {
   const [doc, setDoc] = useState<RelayedPreviewDocument | 'stopped' | null>(null);
   const [part, setPart] = useState<PreviewPart | null>(null);
-  /** Set while the rest of a long text waits until somebody wants it. */
+  /** Set while the rest of a long page waits until somebody wants it. */
   const [goOn, setGoOn] = useState<(() => void) | null>(null);
   const [hasLeft, setHasLeft] = useState(false);
   const loading = useRef<{ readonly gone: AbortController; readonly enough: AbortController } | null>(null);
@@ -68,7 +83,7 @@ export function RelayedPreview({ client, relayPath, title, viewportMode }: Previ
           resolve(isWanted);
         };
         if (gone.signal.aborted) return resolve(false);
-        gone.signal.addEventListener('abort', () => answer(false), { once: true });
+        for (const signal of [gone.signal, enough.signal]) signal.addEventListener('abort', () => answer(false), { once: true });
         setGoOn(() => () => answer(true));
       }),
     }).then(show, (err: unknown) => show({ ok: false, status: 0, contentType: 'text/plain', error: errMsg(err) }));
@@ -103,23 +118,26 @@ export function RelayedPreview({ client, relayPath, title, viewportMode }: Previ
     );
   }
   const text = doc?.text ?? part?.text;
-  const arrived = part ? `${sizeOf(part.bytes)}${part.total ? ` of ${sizeOf(part.total)}` : ''}` : undefined;
+  const arrived = part ? `${sizeOf(part.bytes)}${part.total && !part.isAll ? ` of ${sizeOf(part.total)}` : ''}` : '';
+  const isShown = text !== undefined;
+  const showBeginning = <button type="button" className="gv-btn" onClick={() => loading.current?.enough.abort()}>Show what is there</button>;
   return (
     <>
       {failure}
-      {text !== undefined && (
-        <pre className="gv-code" style={{ maxHeight: 360, overflow: 'auto', fontSize: 12 }}>{text}</pre>
-      )}
+      {text !== undefined && <LongText text={text} />}
       {!doc && (
         <div className="gv-card gv-row-between">
           <span className="gv-muted" role="status">
-            {goOn ? `${arrived ?? ''} shown. There is more.` : arrived ? `Loading the page: ${arrived} so far` : 'Loading the page…'}
+            {goOn
+              ? `${arrived} ${isShown ? 'shown' : 'loaded'}. There is more.`
+              : part?.isAll ? `${arrived} loaded. The page is being prepared…` : part ? `Loading the page: ${arrived} so far` : 'Loading the page…'}
           </span>
           {goOn ? (
-            <button type="button" className="gv-btn" onClick={goOn}>Show more</button>
-          ) : part ? (
-            <button type="button" className="gv-btn" onClick={() => loading.current?.enough.abort()}>Show what is there</button>
-          ) : (
+            <div className="gv-row" style={{ gap: 6 }}>
+              {!isShown && showBeginning}
+              <button type="button" className="gv-btn" onClick={goOn}>{isShown ? 'Show more' : 'Load more'}</button>
+            </div>
+          ) : part && !part.isAll ? showBeginning : (
             <button
               type="button"
               className="gv-btn"

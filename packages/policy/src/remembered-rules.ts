@@ -4,7 +4,7 @@
 
 import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, resolve } from 'node:path';
+import { basename, isAbsolute, relative, resolve } from 'node:path';
 import type { ApprovalScope } from '@goodvibes/contracts';
 import {
   isCaseInsensitivePlatform,
@@ -216,6 +216,32 @@ export function canonicalizeWorkspaceRoot(ws: string): { readonly lex: string; r
     // keep lexical path
   }
   return { lex, real };
+}
+
+/** A path in the workspace, whose own folder may be reached through a link. */
+function inRealWorkspace(path: string, workspaceRoot: string): string {
+  const { lex, real } = canonicalizeWorkspaceRoot(workspaceRoot);
+  return pathMatchesPrefix(path, lex) ? resolve(real, relative(lex, path)) : path;
+}
+
+/** A path of the call, and the place it stands for where the call runs on another computer and there is a link in it. */
+export const placeOfPath = (req: PolicyRequest, path: string): string => req.placesThere?.get(path.trim()) ?? path;
+
+/**
+ * What an allowed path is where the call runs. The user's own rule for a folder there goes along with the link that folder
+ * is. A kept answer is for the real file already.
+ */
+function prefixThere(
+  { pathPrefix = '', workspaceRoot, covers }: { readonly pathPrefix?: string | undefined; readonly workspaceRoot?: string | undefined; readonly covers?: string | undefined },
+  req: PolicyRequest,
+  homeDir: string,
+): string {
+  if (!req.placesThere || covers !== undefined) return pathPrefix;
+  const { lex, real } = canonicalizeWorkspaceRoot(workspaceRoot ?? req.workspaceRoot);
+  const path = stripTrailingSlashes(normalizeCandidatePath(pathPrefix, real, homeDir) ?? pathPrefix);
+  const root = [real, lex].find((one) => pathMatchesPrefix(path, one));
+  const place = root === undefined ? undefined : req.placesThere.get(relative(root, path).replaceAll('\\', '/'));
+  return root === undefined || place === undefined ? pathPrefix : resolve(root, place);
 }
 
 export function workspaceRootsMatch(ruleWs: string | undefined, reqWs: string): boolean {
@@ -446,6 +472,8 @@ export function matchRulesFromList<
     readonly commandPrefix?: string | undefined;
     readonly pathPrefix?: string | undefined;
     readonly matchKey?: string | undefined;
+    /** Set for an answer the user kept. */
+    readonly covers?: string | undefined;
     readonly action: 'allow' | 'deny' | 'ask' | 'warn';
   },
 >(
@@ -687,9 +715,12 @@ export function matchRulesFromList<
     }
     if (rule.pathPrefix) {
       if (rule.action === 'allow') {
-        const validated = validateAllowPathPrefix(rule.pathPrefix, rule.workspaceRoot, rule.scope, homeDir);
+        const validated = validateAllowPathPrefix(prefixThere(rule, req, homeDir), rule.workspaceRoot, rule.scope, homeDir);
         if (!validated.ok) continue;
         const { lexPrefix, realPrefix: normPrefix } = validated;
+        // An answer the user kept is for the file with that real path, by whatever name: not for the one a link in its place
+        // leads to by now.
+        if (rule.covers !== undefined && !isPathEqual(normPrefix, inRealWorkspace(rule.pathPrefix, rule.workspaceRoot ?? req.workspaceRoot), isCaseInsensitivePlatform())) continue;
         const rawExtracted = extractRawInputPaths(req.rawInput);
         const baseDirs = precomputed?.candidateCwds ?? resolveCandidateWorkingDirs(req.workspaceRoot, req.rawInput).dirs;
         const cmdScope = extractCommandPathsForWorkspaceScope(req, baseDirs[0] ?? req.workspaceRoot);
@@ -704,7 +735,7 @@ export function matchRulesFromList<
         // must normalize cleanly AND reside inside lexPrefix (lexically) AND normPrefix (after symlink resolution).
         const allInside = candidatePaths.every((p) =>
           baseDirs.every((baseDir) => {
-            const abs = normalizeCandidatePath(p, baseDir, homeDir);
+            const abs = normalizeCandidatePath(placeOfPath(req, p), baseDir, homeDir);
             if (!abs) return false;
             let real: string;
             try {

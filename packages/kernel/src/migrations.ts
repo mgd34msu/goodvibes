@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import { runStatements } from '@goodvibes/sandbox';
+import { resolvePathThroughSymlinks, runStatements } from '@goodvibes/sandbox';
 import { rejoinLostBranches } from './lost-parents.ts';
 import { noteTextsToMend } from './torn-texts.ts';
 
@@ -891,6 +891,12 @@ const CORE_V17_AGENT_SESSIONS_SQL = `
   CREATE INDEX IF NOT EXISTS idx_sessions_agents ON sessions(parent_session_id) WHERE is_agent = 1;
 `;
 
+/** The sessions that were deleted, for apps that keep something of one and were closed then. The events only say so for a while. */
+const CORE_V21_DELETED_SESSIONS_SQL = `
+  CREATE TABLE IF NOT EXISTS deleted_sessions (id TEXT PRIMARY KEY);
+  INSERT OR IGNORE INTO deleted_sessions SELECT session_id FROM events WHERE type = 'session.deleted' AND session_id IS NOT NULL;
+`;
+
 /** What the model of GoodVibes' own agent was given (zstd-compressed JSON), and the messages left out of it. */
 const CORE_V13_MODEL_CONVERSATION_DDL = `
   CREATE TABLE IF NOT EXISTS conversation_parts (
@@ -1073,4 +1079,31 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     checksumSource: '-- data:every text column,messages(parts_json)',
     up: noteTextsToMend,
   },
+  {
+    version: 20,
+    name: 'core_v4_kept_real_paths',
+    checksumSource: '-- data:permission_rules(path_prefix)',
+    up: keepRealPaths,
+  },
+  {
+    version: 21,
+    name: 'core_v4_deleted_sessions',
+    checksumSource: CORE_V21_DELETED_SESSIONS_SQL,
+    up: (db) => runStatements(db, CORE_V21_DELETED_SESSIONS_SQL),
+  },
 ];
+
+/**
+ * An answer the user kept is for the file with the real path it had then, and doesn't count for a link that takes its
+ * place later. Version 4.4.0 followed such a link, so what it has allowed this way until now goes on being allowed.
+ */
+function keepRealPaths(db: Database): void {
+  const rows = db.query<{ readonly id: string; readonly path: string }, []>(
+    'SELECT id, path_prefix AS path FROM permission_rules WHERE covers IS NOT NULL AND path_prefix IS NOT NULL',
+  ).all();
+  for (const { id, path } of rows) {
+    try {
+      db.query('UPDATE permission_rules SET path_prefix = ? WHERE id = ?').run(resolvePathThroughSymlinks(path), id);
+    } catch { /* a circle of links has no real path */ }
+  }
+}

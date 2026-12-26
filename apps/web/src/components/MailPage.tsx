@@ -33,6 +33,7 @@ import { buttonOfRow, HIDDEN, useInPlaceOfList } from '../lib/use-in-place-of-li
 import { useListPlace } from '../lib/use-list-place.ts';
 import { useStableCallback } from '../lib/use-paged-list.ts';
 import { ListEnd } from './ListEnd.tsx';
+import { ListParts } from './ListParts.tsx';
 import { MailAttachments, MailContent, type MailAttachment } from './MailAttachments.tsx';
 import { MailForm, type MailBusy } from './MailForm.tsx';
 import { MailSetup } from './MailSetup.tsx';
@@ -79,31 +80,35 @@ const NEW_MAIL = 'new';
 
 const keptAs = (opened: Opened): string => (opened.kind === 'mail' ? opened.mail.id : NEW_MAIL);
 
-const mailTime = (at: number): string => new Date(at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+/** Made once, because that takes longer than drawing a row. */
+const MAIL_TIME = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short' });
 
-/** Drawn again only when the mails change, not at every key pressed in a field beside them. */
-const MailRows = memo(function MailRows({ mails, client, onOpen, onNotify }: {
-  readonly mails: readonly Mail[];
+interface MailRowActions {
   readonly client: GoodVibesClient | null;
   readonly onOpen: (mail: Mail) => void;
   readonly onNotify: Notify;
-}) {
-  return mails.map((mail) => {
-    const isOwn = mail.folder === 'sent' || mail.folder === 'drafts';
-    return (
-      <div key={mail.id} className="gv-card" data-row={mail.id}>
-        <div className="gv-row-between">
-          <strong style={{ minWidth: 0 }}>{mail.subject || '(no subject)'}</strong>
-          <button type="button" className="gv-btn" aria-label={`Read ${mail.subject || 'mail without a subject'}`} onClick={() => onOpen(mail)}>Read</button>
-        </div>
-        <div className="gv-muted" style={{ fontSize: 12 }}>
-          {isOwn ? `To: ${mail.toAddr}` : `From: ${mail.fromAddr}`} · {mailTime(mail.receivedAt)}
-        </div>
-        <div>{mail.body}</div>
-        <MailAttachments client={client} attachments={mail.attachments} onNotify={onNotify} />
+}
+
+const MailRow = memo(function MailRow({ mail, client, onOpen, onNotify }: MailRowActions & { readonly mail: Mail }) {
+  const isOwn = mail.folder === 'sent' || mail.folder === 'drafts';
+  return (
+    <div className="gv-card" data-row={mail.id}>
+      <div className="gv-row-between">
+        <strong style={{ minWidth: 0 }}>{mail.subject || '(no subject)'}</strong>
+        <button type="button" className="gv-btn" aria-label={`Read ${mail.subject || 'mail without a subject'}`} onClick={() => onOpen(mail)}>Read</button>
       </div>
-    );
-  });
+      <div className="gv-muted" style={{ fontSize: 12 }}>
+        {isOwn ? `To: ${mail.toAddr}` : `From: ${mail.fromAddr}`} · {MAIL_TIME.format(mail.receivedAt)}
+      </div>
+      <div>{mail.body}</div>
+      <MailAttachments client={client} attachments={mail.attachments} onNotify={onNotify} />
+    </div>
+  );
+});
+
+/** Gone through only when a mail changes, not at every key pressed in a field beside them, and then only that mail is drawn again. */
+const MailRows = memo(function MailRows({ mails, ...actions }: MailRowActions & { readonly mails: readonly Mail[] }) {
+  return <ListParts rows={mails}>{(mail) => <MailRow mail={mail} {...actions} />}</ListParts>;
 });
 
 function OpenedMail({ mail, isLoading, client, onNotify }: {
@@ -117,7 +122,7 @@ function OpenedMail({ mail, isLoading, client, onNotify }: {
       <strong style={{ overflowWrap: 'anywhere' }}>{mail.subject || '(no subject)'}</strong>
       <div className="gv-muted" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
         From: {mail.fromAddr}{mail.toAddr ? ` · To: ${mail.toAddr}` : ''}
-        {mail.replyTo ? ` · Reply to: ${mail.replyTo}` : ''} · {mailTime(mail.receivedAt)}
+        {mail.replyTo ? ` · Reply to: ${mail.replyTo}` : ''} · {MAIL_TIME.format(mail.receivedAt)}
       </div>
       {mail.isIncomplete && <div className="gv-muted">{MAIL_IS_INCOMPLETE}</div>}
       {isLoading

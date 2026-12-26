@@ -1,5 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { ModuleContext } from '@goodvibes/contracts';
 import { createSshModule, SshService } from './index.ts';
 
@@ -153,6 +156,63 @@ describe('mod-ssh', () => {
     }
   });
 
+  test('nothing runs on a host until its key is trusted, and a changed key not before the old one is forgotten', async () => {
+    const db = new Database(':memory:');
+    const homeDir = mkdtempSync(join(tmpdir(), 'ssh-keys-'));
+    const knownHosts = join(homeDir, '.ssh', 'known_hosts');
+    const keyOf = (seed: number): string => {
+      const type = Buffer.from('ssh-ed25519');
+      return `ssh-ed25519 ${Buffer.concat([Buffer.from([0, 0, 0, type.length]), type, Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, seed)]).toString('base64')}`;
+    };
+    let shown = keyOf(1);
+    const ran: string[] = [];
+    try {
+      const svc = new SshService(db, async (args) => {
+        const into = args.find((arg) => arg.startsWith('UserKnownHostsFile='));
+        if (into) {
+          writeFileSync(into.slice('UserKnownHostsFile='.length).replaceAll('"', ''), `any ${shown}\n`);
+          return { exitCode: 255, stdout: '', stderr: 'Permission denied (publickey).' };
+        }
+        if (!existsSync(knownHosts) || !readFileSync(knownHosts, 'utf8').includes(shown)) return { exitCode: 255, stdout: '', stderr: 'Host key verification failed.' };
+        ran.push(args.at(-1) ?? '');
+        return { exitCode: 0, stdout: 'done', stderr: '' };
+      }, { homeDir });
+      const host = svc.upsertHost({ label: 'Box', host: 'box.internal', port: 2222, username: 'ops' });
+
+      expect((await svc.exec({ hostId: host.id, command: 'one' })).ending).toContain('not known yet');
+      expect(ran).toEqual([]);
+      expect(existsSync(knownHosts)).toBe(false);
+      const first = await svc.unknownKeyOf(host.id);
+      expect(first).toMatchObject({ kind: 'ED25519', name: '[box.internal]:2222', known: [] });
+      await svc.trustKey(host.id, first!);
+      expect(readFileSync(knownHosts, 'utf8')).toBe(`[box.internal]:2222 ${shown}\n`);
+      expect(await svc.unknownKeyOf(host.id)).toBeUndefined();
+      expect((await svc.exec({ hostId: host.id, command: 'two' })).exitCode).toBe(0);
+
+      const before = shown;
+      shown = keyOf(2);
+      const changed = await svc.unknownKeyOf(host.id);
+      expect(changed?.known).toMatchObject([{ fingerprint: first!.fingerprint, file: knownHosts, line: 1, isOwn: true }]);
+      await expect(svc.trustKey(host.id, changed!)).rejects.toThrow('has to be forgotten first');
+      expect((await svc.exec({ hostId: host.id, command: 'three' })).ending).toContain('has changed');
+      expect(readFileSync(knownHosts, 'utf8')).toContain(before);
+
+      await svc.forgetKeys(host.id);
+      const renewed = await svc.unknownKeyOf(host.id);
+      expect(renewed?.known).toEqual([]);
+      // The key was shown at another address than the one the host has now
+      svc.upsertHost({ ...host, host: 'other.internal' });
+      await expect(svc.trustKey(host.id, renewed!)).rejects.toThrow('address');
+      svc.upsertHost(host);
+      await svc.trustKey(host.id, renewed!);
+      expect((await svc.exec({ hostId: host.id, command: 'four' })).exitCode).toBe(0);
+      expect(ran).toEqual(['two', 'four']);
+    } finally {
+      db.close();
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
   test('default runner uses a private safe tmp cwd instead of process.cwd() so ssh.exec works when daemon cwd is /', async () => {
     const db = new Database(':memory:');
     const origCwd = process.cwd();
@@ -228,7 +288,8 @@ describe('mod-ssh', () => {
       );
       const hkRes = await hostKeySvc.exec({ hostId: host.id, command: 'uname -a' });
       expect(hkRes.exitCode).toBe(255);
-      expect(hostKeyAttempts).toEqual(['ops@::1']);
+      // It is asked there which key it shows
+      expect(new Set(hostKeyAttempts)).toEqual(new Set(['ops@::1']));
 
       // M-5: ssh_hosts enforces resolveCallerSessionId and isKnownSession
       let callerSession: string | undefined = 'peer_sess';

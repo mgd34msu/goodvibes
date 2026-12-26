@@ -1,3 +1,5 @@
+import { firstChars } from './text-piece.ts';
+
 /** A command, a request or a question of a hook, for as long as it takes. */
 export interface HookRun {
   readonly name: string;
@@ -20,6 +22,19 @@ export interface RunningHook extends Omit<HookRun, 'stop'> {
   readonly startedAt: number;
 }
 
+/** The hooks of a plugin that can't run on this computer. */
+export interface HooksThatCannotRun {
+  /** Of the plugin or hook pack. */
+  readonly name: string;
+  readonly why: string;
+}
+
+/** What `hooks.running` answers. A service up to 4.4.0 tells only those that run. */
+export interface RunningHooksAnswer {
+  readonly hooks: readonly RunningHook[];
+  readonly cannotRun?: readonly HooksThatCannotRun[] | undefined;
+}
+
 /** The event that brings the hooks that run when they have changed. */
 export const HOOKS_RUNNING = 'hooks.running';
 
@@ -33,7 +48,7 @@ const MAX_HOOK_CONTEXT_CHARS = 64 * 1024;
 /** What a hook tells the model, or its beginning with how much more there was. */
 export function hookContext(text: string): string {
   const left = text.length - MAX_HOOK_CONTEXT_CHARS;
-  return left > 0 ? `${text.slice(0, MAX_HOOK_CONTEXT_CHARS)}\n[The hook wrote ${left} characters more. They are left out here.]` : text;
+  return left > 0 ? `${firstChars(text, MAX_HOOK_CONTEXT_CHARS)}\n[The hook wrote ${left} characters more. They are left out here.]` : text;
 }
 
 /** An error of a hook that was stopped by hand. */

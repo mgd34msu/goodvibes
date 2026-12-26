@@ -1,6 +1,6 @@
 /** The MCP servers of GoodVibes at an address on the computer of an OpenCode that cannot reach this one. */
 import * as crypto from 'node:crypto';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { doneOrAborted, type DriverMcpServerSpec } from '@goodvibes/driver-core';
 import { readBoundedJsonStrict } from '@goodvibes/sandbox';
 import { FAR_COMMAND, FRAME, openTalk, PIECE_BYTES, type Talk } from './far-program.ts';
@@ -206,7 +206,7 @@ export class FarGateway {
       }
     };
     socket.onclose = ({ code, reason }) => {
-      const words = said.startsWith('goodvibes:') ? '' : said.trim().slice(0, MAX_SAID_CHARS);
+      const words = said.startsWith('goodvibes:') ? '' : firstChars(said.trim(), MAX_SAID_CHARS);
       over(isOpen ? words || `the terminal was closed (${reason || code})` : 'the WebSocket to its terminal could not be opened');
     };
     return promise;

@@ -4,7 +4,7 @@
  * plain words for the common ones.
  */
 
-import type { ToolOutputInfo } from '@goodvibes/contracts';
+import { firstChars, type ToolOutputInfo } from '@goodvibes/contracts';
 
 export type ToolGroup = 'read' | 'search';
 
@@ -188,7 +188,7 @@ export function shortReason(error: string): string {
 }
 
 function shorten(text: string): string {
-  return text.length <= MAX_RESULT_CHARS ? text : `${text.slice(0, MAX_RESULT_CHARS - 1).trimEnd()}…`;
+  return text.length <= MAX_RESULT_CHARS ? text : `${firstChars(text, MAX_RESULT_CHARS - 1).trimEnd()}…`;
 }
 
 /** Some agents send the start of an output as its summary, cut at this length. */

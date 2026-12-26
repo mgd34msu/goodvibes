@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { firstChars } from '@goodvibes/contracts';
 import { randomUUID } from 'node:crypto';
 import { runStatements } from '@goodvibes/kernel';
 
@@ -14,13 +15,12 @@ const INVISIBLE_FORMAT_CHARS_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEF
 
 /** The name of a sender as one short line, without characters that show nothing or turn the line around. */
 export function senderLine(rawSender: string, maxChars: number): string {
-  return rawSender
+  const name = rawSender
     .replace(INVISIBLE_FORMAT_CHARS_RE, '')
     .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxChars)
-    .trim() || 'unknown-sender';
+    .trim();
+  return firstChars(name, maxChars).trim() || 'unknown-sender';
 }
 
 export type DelegatedReviewState = 'pending' | 'approved' | 'denied';
@@ -85,7 +85,6 @@ export class DurableChannelOffsetStore {
 
 const MAX_DELEGATED_REVIEW_ROWS = 1_000;
 const MAX_DELEGATED_SENDER_CHARS = 128;
-const MAX_DELEGATED_CONTENT_CHARS = 32_768;
 
 export class DelegatedTelegramReviewQueue {
   constructor(private readonly db: Database) {
@@ -103,16 +102,15 @@ export class DelegatedTelegramReviewQueue {
     `);
   }
 
-  enqueue(input: { readonly channelId: string; readonly sender: string; readonly content: string }): DelegatedReviewRecord {
+  enqueue({ channelId, content, ...input }: { readonly channelId: string; readonly sender: string; readonly content: string }): DelegatedReviewRecord {
     const id = `drev_${randomUUID().slice(0, 10)}`;
     const sender = senderLine(input.sender, MAX_DELEGATED_SENDER_CHARS);
-    const content = input.content.slice(0, MAX_DELEGATED_CONTENT_CHARS);
     const createdAt = Date.now();
     this.db.query(
       "INSERT INTO mod_channel_delegated_reviews (id, channel_id, sender, content, state, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
-    ).run(id, input.channelId, sender, content, createdAt);
+    ).run(id, channelId, sender, content, createdAt);
     this.pruneOverflow();
-    return { id, channelId: input.channelId, sender, content, state: 'pending', createdAt };
+    return { id, channelId, sender, content, state: 'pending', createdAt };
   }
 
   private pruneOverflow(): void {

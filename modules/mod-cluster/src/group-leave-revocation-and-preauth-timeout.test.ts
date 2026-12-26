@@ -1,9 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import type { EventEnvelope, ModuleContext, RpcMethodRegistration } from '@goodvibes/contracts';
 import {
+  CandidateNodeIdSchema,
   ClusterGroupRuntime,
-  createClusterModule,
   createEphemeralClusterSecretStore,
   FakeClusterClock,
   generateNodeKeyBundle,
@@ -600,7 +599,7 @@ describe('mod-cluster regression suite', () => {
     }
   });
 
-  test('admitMember and cluster.group.admit reject self-overwrite, @ slot collisions, prototype keys, empty and >128 char IDs without mutating authority', async () => {
+  test('admitMember and CandidateNodeIdSchema reject self-overwrite, @ slot collisions, prototype keys, empty and >128 char IDs without mutating authority', async () => {
     const clock = new FakeClusterClock(1_764_300_000_000);
     const db = new Database(':memory:');
     const runtime = new ClusterGroupRuntime({
@@ -611,17 +610,6 @@ describe('mod-cluster regression suite', () => {
       secretStore: createEphemeralClusterSecretStore(),
       clock,
     });
-
-    const rpcDb = new Database(':memory:');
-    const rpcs = new Map<string, RpcMethodRegistration>();
-    const mod = createClusterModule(rpcDb, { nodeId: 'node-a', clock });
-    const ctx: ModuleContext = {
-      registerRpc: (reg) => {
-        rpcs.set(reg.method, reg as RpcMethodRegistration);
-      },
-      publishEvent: () => ({ seq: 1, ts: clock.now(), event: { type: 'settings.updated' } }) as unknown as EventEnvelope,
-    };
-    void mod.setup(ctx);
 
     try {
       const created = await runtime.createGroup({ name: 'Admit Hardening' });
@@ -702,28 +690,14 @@ describe('mod-cluster regression suite', () => {
       expect(runtime.listMembers().map((m) => m.nodeId)).toContain('node-trimmed');
       expect(runtime.listMembers().map((m) => m.nodeId)).toContain(maxLenId);
 
-      // Verify cluster.group.admit Zod schema enforces consistent bounds
-      const admitRpc = rpcs.get('cluster.group.admit');
-      expect(admitRpc?.inputSchema).toBeDefined();
-      const admitSchema = admitRpc!.inputSchema!;
-      const basePayload = {
-        candidateLabel: 'Peer',
-        candidateVersion: '4.0.0',
-        candidatePublicKeys: {
-          identityPublicPem: attackerKeys.identityPublicPem,
-          agreementPublicPem: attackerKeys.agreementPublicPem,
-        },
-        joinKey: created.joinKey,
-      };
+      // The schema for what a new machine's request says enforces the same bounds
       for (const badSchemaId of ['', '   ', 'node-b@fp2', 'constructor', '__proto__', 'prototype', 'y'.repeat(129)]) {
-        expect(admitSchema.safeParse({ ...basePayload, candidateNodeId: badSchemaId }).success).toBe(false);
+        expect(CandidateNodeIdSchema.safeParse(badSchemaId).success).toBe(false);
       }
-      expect(admitSchema.safeParse({ ...basePayload, candidateNodeId: 'node-valid' }).success).toBe(true);
-      expect(admitSchema.safeParse({ ...basePayload, candidateNodeId: 'z'.repeat(128) }).success).toBe(true);
+      expect(CandidateNodeIdSchema.safeParse('node-valid').success).toBe(true);
+      expect(CandidateNodeIdSchema.safeParse('z'.repeat(128)).success).toBe(true);
     } finally {
-      await mod.dispose?.();
       await runtime.dispose();
-      rpcDb.close();
       db.close();
     }
   });

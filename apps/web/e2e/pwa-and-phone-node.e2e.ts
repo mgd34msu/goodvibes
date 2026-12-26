@@ -57,8 +57,8 @@ test.describe('PWA manifest, Service Worker lifecycle, offline status, and Phone
         themeColor: document.querySelector('meta[name="theme-color"]')?.getAttribute('content'),
         viewport: document.querySelector('meta[name="viewport"]')?.getAttribute('content'),
       }));
-      expect(headMeta.manifestHref).toBe('/manifest.webmanifest');
-      expect(headMeta.appleIconHref).toBe('/icon-192.png');
+      expect(headMeta.manifestHref).toBe('./manifest.webmanifest');
+      expect(headMeta.appleIconHref).toBe('./icon-192.png');
       expect(headMeta.themeColor).toBe('#0b0e14');
       expect(headMeta.viewport).toContain('viewport-fit=cover');
 

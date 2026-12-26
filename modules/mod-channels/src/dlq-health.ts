@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { firstChars } from '@goodvibes/contracts';
 import { createHash, randomUUID } from 'node:crypto';
 import { runSchemaMigrations, runStatements, type SchemaMigrationSpec } from '@goodvibes/kernel';
 
@@ -82,8 +83,8 @@ export class ChannelDeadLetterStore {
   }): ChannelDeadLetterRecord {
     const id = `dlq_${randomUUID().slice(0, 10)}`;
     const now = Date.now();
-    const text = input.text.slice(0, MAX_DLQ_TEXT_CHARS);
-    const errorReason = input.errorReason.slice(0, 500);
+    const text = firstChars(input.text, MAX_DLQ_TEXT_CHARS);
+    const errorReason = firstChars(input.errorReason, 500);
     const targetHash = hashChannelTarget(input.rawTarget);
     this.db.query(
       `INSERT INTO mod_channel_dlq (id, channel_id, original_target, original_target_hash, text, error_reason, attempts, status, created_at, updated_at)
@@ -164,7 +165,7 @@ export class ChannelDeadLetterStore {
 
   recordReplayFailure(id: string, reason: string): void {
     this.db.query("UPDATE mod_channel_dlq SET attempts = attempts + 1, error_reason = ?, updated_at = ? WHERE id = ? AND status = 'queued'")
-      .run(reason.slice(0, 500), Date.now(), id);
+      .run(firstChars(reason, 500), Date.now(), id);
   }
 
   discard(id: string): boolean {
@@ -290,7 +291,7 @@ export class ChannelHealthWatcher {
   ): ChannelHealthAnnouncement | null {
     const prev = this.get(channelId);
     const failures = (prev?.consecutiveFailures ?? 0) + 1;
-    const lastError = errorReason.slice(0, 300);
+    const lastError = firstChars(errorReason, 300);
     const shouldAlert = !prev?.lastAlertedAt || (nowMs - prev.lastAlertedAt >= HEALTH_ALERT_REPEAT_MS);
     const fallbackChannel = otherHealthyChannelIds.find((id) => id !== channelId);
 

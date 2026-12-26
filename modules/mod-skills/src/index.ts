@@ -12,7 +12,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, firstChars, type GoodVibesModule } from '@goodvibes/contracts';
 import { runSchemaMigrations, runStatements } from '@goodvibes/kernel';
 import { MOD_SKILLS_MIGRATIONS } from './migrations.ts';
 import { MOD_SKILLS_OWNED_TABLES, publishSkillsCatalogEvent } from './events.ts';
@@ -370,7 +370,7 @@ function sanitizeIndexField(raw: string, maxLen: number): string {
     .trim();
   if (clean.length <= maxLen) return clean;
   if (maxLen <= 1) return clean.slice(0, Math.max(0, maxLen));
-  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+  return `${firstChars(clean, maxLen - 1).trimEnd()}…`;
 }
 
 function formatSkillIndexLine(skill: DiscoveredSkill, maxDescChars: number, maxTriggers: number): string {
@@ -413,7 +413,7 @@ export function buildAvailableSkillsIndex(
   const minWrapperLen = header.length + footer.length;
   if (maxChars <= minWrapperLen) {
     const compact = `<available_skills>\n(${active.length} skills)\n</available_skills>`;
-    return compact.length <= maxChars ? compact : compact.slice(0, maxChars);
+    return firstChars(compact, maxChars);
   }
 
   const lines: string[] = [];
@@ -441,12 +441,12 @@ export function buildAvailableSkillsIndex(
     if (bodyLen + sep + note.length <= maxBodyLen) {
       lines.push(note);
     } else if (lines.length === 0) {
-      lines.push(note.slice(0, maxBodyLen));
+      lines.push(firstChars(note, maxBodyLen));
     }
   }
 
   const rendered = `${header}${lines.join('\n')}${footer}`;
-  return rendered.length <= maxChars ? rendered : rendered.slice(0, maxChars);
+  return firstChars(rendered, maxChars);
 }
 
 function skillTier1Fingerprint(skill: DiscoveredSkill): string {
@@ -564,7 +564,7 @@ export class SkillsIndexDeltaTracker {
       added,
       removed,
       updated,
-      renderedDelta: rendered.length <= maxChars ? rendered : rendered.slice(0, maxChars),
+      renderedDelta: firstChars(rendered, maxChars),
     };
   }
 

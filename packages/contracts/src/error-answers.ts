@@ -1,4 +1,5 @@
 /** What a service says in an answer that refuses a request. */
+import { firstChars } from './text-piece.ts';
 
 export const MAX_ERROR_TEXT_CHARS = 400;
 const ERROR_TEXT_FIELDS = ['error', 'message', 'msg', 'err_msg', 'detail', 'details', 'error_description', 'title'];
@@ -20,7 +21,7 @@ export function readableErrorBody(body: string): string | undefined {
   const written = body.trim();
   if (written.startsWith('<')) {
     const page = /<title[^>]*>([^<]+)</i.exec(written) ?? /<h1[^>]*>([^<]+)</i.exec(written);
-    return page?.[1]?.replace(/\s+/g, ' ').trim().slice(0, MAX_ERROR_TEXT_CHARS) || undefined;
+    return firstChars(page?.[1]?.replace(/\s+/g, ' ').trim() ?? '', MAX_ERROR_TEXT_CHARS) || undefined;
   }
   let text: string | undefined;
   try {
@@ -30,5 +31,5 @@ export function readableErrorBody(body: string): string | undefined {
   } catch {
     // Plain text
   }
-  return (text ?? written).slice(0, MAX_ERROR_TEXT_CHARS) || undefined;
+  return firstChars(text ?? written, MAX_ERROR_TEXT_CHARS) || undefined;
 }

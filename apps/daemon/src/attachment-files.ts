@@ -8,7 +8,7 @@ import { constants, mkdirSync } from 'node:fs';
 import { copyFile, link, mkdir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { freemem } from 'node:os';
 import { join } from 'node:path';
-import { fileSizeText, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { fileSizeText, firstChars, type AttachmentRecord, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { pictureFiles, picturePage } from '@goodvibes/documents/picture-files';
 import { picturesWithin, type PictureLimits } from '@goodvibes/documents/pictures';
 import { COMMON_PICTURES, mediaTypeOf, orientationOf, pictureTypeOf } from '@goodvibes/documents/picture-types';
@@ -254,7 +254,7 @@ interface FileText {
 function beginningOf({ text, lines }: FileText, maxChars: number): FileText {
   const end = text.lastIndexOf('\n', maxChars);
   const isLineCut = end <= 0;
-  return { text: isLineCut ? text.slice(0, maxChars).replace(/[\ud800-\udbff]$/, '') : text.slice(0, end), isWhole: false, isLineCut, lines };
+  return { text: isLineCut ? firstChars(text, maxChars) : text.slice(0, end), isWhole: false, isLineCut, lines };
 }
 
 async function textOf(dataDir: string, sessionId: string, file: AttachmentRecord, maxChars: number): Promise<FileText | undefined> {

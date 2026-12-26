@@ -72,7 +72,7 @@ import { OpenCodeOwnReplies } from './own-replies.ts';
 import { openCodeConversations, type RunningOpenCode } from './stored-conversations.ts';
 import { takeBack } from './take-back.ts';
 import { watchReply } from './reply-watch.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import {
   addOpenCodeStepUsage,
   allocateLoopbackPort,
@@ -642,7 +642,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
         return;
       }
       const message = asRecord(rec['data'])?.['message'];
-      turnState.error = (typeof message === 'string' && message ? message : name).slice(0, 300);
+      turnState.error = firstChars(typeof message === 'string' && message ? message : name, 300);
     };
     /** One model request's numbers, counted once however often the part arrives. */
     const addStep = (partId: string, part: Record<string, unknown>, callbacks: DriverTurnCallbacks): void => {
@@ -968,11 +968,11 @@ export class OpenCodeAgentDriver implements AgentDriver {
             if (st === 'completed' || st === 'done') {
               const rawOutput = stringifySafeText(stateRec?.['output']);
               safeInvokeCallback(() => {
-                callbacks.onToolResult(callId, 'done', rawOutput?.slice(0, 200), undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
+                callbacks.onToolResult(callId, 'done', rawOutput === undefined ? undefined : firstChars(rawOutput, 200), undefined, openCodeToolOutput(toolName, stateRec, rawOutput, sessionOpts.cwd));
               });
             } else if (st === 'error' || st === 'failed') {
               const rawErr = stringifySafeText(stateRec?.['error']) ?? stringifySafeText(stateRec?.['output']) ?? 'Tool error';
-              const errText = rawErr.slice(0, 200);
+              const errText = firstChars(rawErr, 200);
               safeInvokeCallback(() => {
                 callbacks.onToolResult(callId, 'error', errText, errText, { kind: 'text', text: rawErr });
               });
@@ -1929,7 +1929,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
             await eventBusPromise.catch(() => {});
             noteNotTaken();
             const errBody = await readBoundedTextStrict(resp, 8 * 1024, 'OpenCode error').catch(() => '');
-            const detail = errBody.slice(0, 300);
+            const detail = firstChars(errBody, 300);
             const prefix = resp.status === 429 || isRateLimitOrQuotaError(detail)
               ? 'OpenCode rate/quota limit reached: '
               : '';

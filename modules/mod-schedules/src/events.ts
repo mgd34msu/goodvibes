@@ -1,4 +1,4 @@
-import { SCHEDULE_NODE_PREFIX, type ModuleContext } from '@goodvibes/contracts';
+import { firstChars, SCHEDULE_NODE_PREFIX, type ModuleContext } from '@goodvibes/contracts';
 
 export const MOD_SCHEDULES_OWNED_TABLES = [
   'mod_schedules',
@@ -16,7 +16,7 @@ export function publishScheduleStatusEvent(
       node: {
         id: SCHEDULE_NODE_PREFIX + schedule.id,
         kind: 'background-service',
-        label: `Schedule ${schedule.name.slice(0, 120)} (${status})`,
+        label: `Schedule ${firstChars(schedule.name, 120)} (${status})`,
         status,
         isBackgroundService: true,
         updatedAt: Date.now(),

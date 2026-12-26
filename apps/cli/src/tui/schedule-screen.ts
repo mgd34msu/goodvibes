@@ -3,6 +3,7 @@ import {
   CRON_HELP,
   EMPTY_SCHEDULE,
   EVERY_UNITS,
+  firstChars,
   isFailedScheduleRun,
   isScheduleOver,
   newScheduleOf,
@@ -195,7 +196,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
       lines: [...(desc ? [{ text: desc }] : []), ...(areOff ? [{ text: areOff, isWarning: true }] : [])],
       rows: [
         ...(isScheduleOver(schedule) ? [] : [{ id: 'enabled', label: enabled ? 'Turn it off' : 'Turn it on', right: enabled ? 'on' : 'off', decides: true, run: () => this.toggle(schedule) }]),
-        { id: 'prompt', label: 'What it does', detail: prompt.slice(0, ROW_CHARS), run: () => this.open({ at: 'prompt' }) },
+        { id: 'prompt', label: 'What it does', detail: firstChars(prompt, ROW_CHARS), run: () => this.open({ at: 'prompt' }) },
         {
           id: 'history',
           label: 'History',
@@ -223,7 +224,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
         label: runTime(run),
         right: scheduleRunText(run.status),
         isDanger: isFailedScheduleRun(run),
-        ...(run.note ? { detail: run.note.slice(0, ROW_CHARS), run: () => this.open({ at: 'run', run }) } : {}),
+        ...(run.note ? { detail: firstChars(run.note, ROW_CHARS), run: () => this.open({ at: 'run', run }) } : {}),
       })),
     };
   }
@@ -251,7 +252,7 @@ class ScheduleScreen extends PagesScreen<SchedulePage> {
         {
           id: 'prompt',
           label: 'What it does',
-          detail: draft.prompt.slice(0, ROW_CHARS) || 'missing',
+          detail: firstChars(draft.prompt, ROW_CHARS) || 'missing',
           run: () => this.write({
             label: 'What it does',
             help: 'Such as: Look through yesterday\'s changes and write a summary.',

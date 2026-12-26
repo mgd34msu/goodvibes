@@ -1,4 +1,5 @@
 import type { ActiveClientTransport, GoodVibesClient } from '@goodvibes/client-runtime';
+import { firstChars } from '@goodvibes/contracts';
 import { getAppBasePath, isLoopbackHostName, parseSafeDaemonUrl } from './desktop-bridge.ts';
 import {
   MAX_SANDBOXED_HTML_BYTES,
@@ -288,7 +289,7 @@ export async function fetchRelayedPreviewDocument(
         ok: false,
         status: res.status,
         contentType,
-        error: bodyText.trim().slice(0, 300) || `Relayed preview failed (HTTP ${res.status})`,
+        error: firstChars(bodyText.trim(), 300) || `Relayed preview failed (HTTP ${res.status})`,
       };
     }
     const isHtml = /text\/html|application\/xhtml\+xml/i.test(contentType);

@@ -4,7 +4,7 @@
  */
 import { createServer } from 'node:net';
 import { pathToFileURL } from 'node:url';
-import { unrefTimer, type AttachmentRecord, type AutonomyLevel } from '@goodvibes/contracts';
+import { firstChars, unrefTimer, type AttachmentRecord, type AutonomyLevel } from '@goodvibes/contracts';
 import {
   attachedImages,
   doneOrAborted,
@@ -151,7 +151,7 @@ export async function refusalOf(response: Response): Promise<string> {
   } catch {
     // Not JSON: the text says it itself.
   }
-  const shown = message.replace(/\s+/g, ' ').slice(0, MAX_REASON_CHARS);
+  const shown = firstChars(message.replace(/\s+/g, ' '), MAX_REASON_CHARS);
   return shown ? `HTTP ${response.status}: ${shown}` : `HTTP ${response.status}`;
 }
 
@@ -512,7 +512,7 @@ export async function sendOpenCodeReply(
       }
       return await refusalOf(response);
     } catch (err) {
-      if (isOver()) return (err instanceof Error ? err.message : String(err)).slice(0, MAX_REASON_CHARS);
+      if (isOver()) return firstChars(err instanceof Error ? err.message : String(err), MAX_REASON_CHARS);
     }
     await pause(REPLY_AGAIN_MS);
   }

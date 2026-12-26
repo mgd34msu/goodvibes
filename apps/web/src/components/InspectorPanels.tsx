@@ -25,7 +25,7 @@ import {
   type GoodVibesClient,
   type RestoreAnswer,
 } from '@goodvibes/client-runtime';
-import { DRIVER_IDS, isBranchName, toBranchName, type DriverId } from '@goodvibes/contracts';
+import { DRIVER_IDS, firstChars, isBranchName, toBranchName, type DriverId } from '@goodvibes/contracts';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
 import { listChangedFiles, withAllLines, type ChangedFile, type GitChanges, type GitFileState } from '../lib/changed-files.ts';
 import { closeDesktopPreviewWindow, openDesktopPreviewWindow, openExternalUrl, revealInFileManager } from '../lib/desktop-actions.ts';
@@ -713,7 +713,7 @@ export function InspectorPanels(props: {
             const chunkBytes = typeof chunk === 'string' ? new TextEncoder().encode(chunk).byteLength : chunk.byteLength;
             setTunnelBytesRx((prev) => prev + chunkBytes);
             if (text) {
-              setTunnelProbeExcerpt((prev) => (prev + text).slice(0, 600));
+              setTunnelProbeExcerpt((prev) => firstChars(prev + text, 600));
             }
           },
           onError: (err) => {

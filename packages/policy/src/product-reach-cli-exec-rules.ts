@@ -1,3 +1,4 @@
+import { firstChars } from '@goodvibes/contracts';
 import { readTextFileBounded } from './command-expansion.ts';
 import {
   DB_NESTED_INCLUDE_RE,
@@ -183,7 +184,7 @@ function checkDbClientInlineText(
   if (dbClientTextHasDirectExec(name, text)) {
     return {
       reachesProduct: true,
-      reason: `Command "${name}" executes shell/file meta-command "${text.slice(0, 64)}".`,
+      reason: `Command "${name}" executes shell/file meta-command "${firstChars(text, 64)}".`,
     };
   }
   if (name === 'sqlite3' || name === 'duckdb') {

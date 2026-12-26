@@ -91,6 +91,7 @@ import {
   type TurnSignalRecord,
   type TurnSuspensionRecord,
   type TurnUsage,
+  firstChars,
 } from '@goodvibes/contracts';
 
 export { buildFts5MatchQuery };
@@ -2282,7 +2283,7 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       const text = content.trim();
       if (!text) continue;
       if (left <= 0) break;
-      kept.unshift(text.length > left ? `${text.slice(0, left)} …` : text);
+      kept.unshift(text.length > left ? `${firstChars(text, left)} …` : text);
       left -= text.length;
     }
     return kept;

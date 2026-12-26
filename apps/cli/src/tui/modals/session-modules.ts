@@ -1,5 +1,5 @@
 import { SECRET_WANTED, secretPromptIn } from '@goodvibes/client-runtime';
-import type { OneUseSecretPromptRecord } from '@goodvibes/contracts';
+import { firstChars, type OneUseSecretPromptRecord } from '@goodvibes/contracts';
 import { START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText } from '@goodvibes/contracts/search-text';
 import type { SurfaceLayer } from '../cell-grid.ts';
@@ -54,7 +54,7 @@ export function buildCommandPaletteModal(input: {
       rows.push({ header: cat });
       lastCat = cat;
     }
-    const label = item.label.slice(0, MAX_LABEL_CHARS);
+    const label = firstChars(item.label, MAX_LABEL_CHARS);
     const slashMatch = /\(\/([a-z0-9-]+)\)$/.exec(label);
     const cleanLabel = slashMatch ? label.slice(0, slashMatch.index).trim() : label;
     const rightText = slashMatch
@@ -96,7 +96,7 @@ export function buildCommandPaletteModal(input: {
     const res = drawList(frame.canvas, { rows, top: bodyTop, bottom: frame.bottom, x0: frame.l, x1: listX1 });
     frame.hintRight = scrollCountText(res.above, res.below);
 
-    const label = focused?.label.slice(0, MAX_LABEL_CHARS) ?? '';
+    const label = firstChars(focused?.label ?? '', MAX_LABEL_CHARS);
     const slashMatch = /\(\/([a-z0-9-]+)\)$/.exec(label);
     const cleanTitle = slashMatch ? label.slice(0, slashMatch.index).trim() : label;
     const cmdChip = slashMatch ? `/${slashMatch[1]}` : focused?.id.startsWith('cmd:') ? `/${focused.id.slice(4)}` : label.startsWith('/') ? label : '';

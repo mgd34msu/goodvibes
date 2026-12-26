@@ -1,5 +1,6 @@
 import { approvalChoices, approvedText, unofferedApprovalText, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  firstChars,
   permissionModeToAutonomyLevel,
   type ApprovalScope,
   type AttachmentRecord,
@@ -410,7 +411,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
           if (curMode === 'plan') {
             throw new Error('SSH policy denied exec: Blocked in read-only plan mode');
           }
-          const approved = await confirmDirectSshExec(`Remote exec "${rawCmd.slice(0, 80)}" on ${sshTargetDestination}`);
+          const approved = await confirmDirectSshExec(`Remote exec "${firstChars(rawCmd, 80)}" on ${sshTargetDestination}`);
           if (!approved) {
             throw new Error('SSH policy denied exec: Owner declined remote SSH execution in ask mode');
           }

@@ -3,6 +3,7 @@ import { lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   defineModule,
+  firstChars,
   PermissionModeSchema,
   RECORDINGS_CHANGED,
   type GoodVibesModule,
@@ -1056,7 +1057,7 @@ export function populateOptInCatalog(deps: {
       if (live.daemonStopped || sink.isClosed()) return;
       channelBridge.dispatchScopedPush({
         title: 'Memory consolidation completed',
-        body: (formatted || `Merged ${receipt.merged}, archived ${receipt.archived}, proposed ${receipt.proposalsCreated}`).slice(0, 180),
+        body: firstChars(formatted || `Merged ${receipt.merged}, archived ${receipt.archived}, proposed ${receipt.proposalsCreated}`, 180),
         requiredAnyScopes: ['admin'],
       });
     },
@@ -1086,13 +1087,12 @@ export function populateOptInCatalog(deps: {
       const title = due.length === 1
         ? `Upcoming occasion: ${first.title}`
         : `${due.length} upcoming occasions (${first.title} + ${due.length - 1} more)`;
-      const body = due
+      const body = firstChars(due
         .slice(0, 3)
         .map((o) => `${o.title} (${o.month}/${o.day}, ${o.daysUntil === 0 ? 'today' : `in ${o.daysUntil}d`}, ${o.cadenceStage})`)
-        .join('; ')
-        .slice(0, 180);
+        .join('; '), 180);
       channelBridge.dispatchScopedPush({
-        title: title.slice(0, 120),
+        title: firstChars(title, 120),
         body,
         data: {
           kind: 'occasion-due',
@@ -1122,7 +1122,7 @@ export function populateOptInCatalog(deps: {
           .join('; ');
         channelBridge.dispatchScopedPush({
           title: `Judgment volume budget exceeded (${alert.breaches.length})`,
-          body: (detail || 'Judgment volume budget exceeded').slice(0, 180),
+          body: firstChars(detail || 'Judgment volume budget exceeded', 180),
           requiredAnyScopes: ['admin'],
         });
       } else if (alert.kind === 'incomplete-window') {
@@ -1134,7 +1134,7 @@ export function populateOptInCatalog(deps: {
       } else if (alert.kind === 'unavailable') {
         channelBridge.dispatchScopedPush({
           title: 'Judgment volume monitor unavailable',
-          body: alert.reason.slice(0, 180),
+          body: firstChars(alert.reason, 180),
           requiredAnyScopes: ['admin'],
         });
       } else {

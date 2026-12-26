@@ -5,6 +5,7 @@ import type { EffortLevel, HookCallback, McpServerStatus, Options } from '@anthr
 import {
   canLeaveOutServer,
   CONTEXT_OPTION,
+  firstChars,
   LARGE_CONTEXT,
   ownTurnText,
   SPEED_OPTION,
@@ -1615,7 +1616,7 @@ export class ClaudeConversation implements DriverSession {
         turn.mcpCalls.delete(callId);
         isolated(() => { turn.callbacks.onMcpCall?.(callId, { toolName: mcpTool, result: claudeMcpResult(block['content'], isError) }); });
       }
-      const detail = said?.slice(0, 200);
+      const detail = said === undefined ? undefined : firstChars(said, 200);
       const output = claudeToolOutput(structured, said, this.setup.session.cwd);
       isolated(() => {
         turn.callbacks.onToolResult(callId, isError ? 'error' : 'done', detail, isError ? detail ?? 'Tool error' : undefined, output);

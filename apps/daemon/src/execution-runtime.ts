@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import {
+  firstChars,
   unrefTimer,
   type CheckpointRecord,
   type PermissionMode,
@@ -163,7 +164,7 @@ export interface DaemonExecutionRuntime {
 
 /** What is sent after a signal when whoever waited for it left no message of their own. */
 export function promptOfSignal(signalName: string, payload: unknown): string {
-  return `[Resumed from signal "${signalName}"] Payload: ${payload === undefined ? '{}' : JSON.stringify(payload).slice(0, 2_000)}`;
+  return `[Resumed from signal "${signalName}"] Payload: ${payload === undefined ? '{}' : firstChars(JSON.stringify(payload), 2_000)}`;
 }
 
 const SUSPENSION_WAKEUP_OUTBOX_KIND = 'turn.suspension.wakeup';

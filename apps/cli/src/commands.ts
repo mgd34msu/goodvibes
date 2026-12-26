@@ -50,6 +50,7 @@ import {
   type SessionRecord,
   worktreeName,
   type WorktreeLoss,
+  firstChars,
 } from '@goodvibes/contracts';
 import { USAGE_PERIODS } from '@goodvibes/contracts/usage';
 import { discoverAcpPresets, type DiscoveredAcpPreset } from '@goodvibes/driver-core';
@@ -1675,7 +1676,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return { items: res.memories, total: res.total ?? 0 };
         });
         if (memories.length === 0) { ctx.write('No memories found.\n'); return; }
-        for (const m of memories) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${sanitizeDisplayText(m.content).slice(0, 100)}\n`);
+        for (const m of memories) ctx.write(`  [${sanitizeDisplayText(m.id)}] ${sanitizeDisplayText(m.title)}: ${firstChars(sanitizeDisplayText(m.content), 100)}\n`);
       },
     }),
     defineCommand({

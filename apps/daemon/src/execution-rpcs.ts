@@ -10,6 +10,7 @@ import {
   type RpcCall,
   type SessionRecord,
   type SessionWorkspaceRoot,
+  firstChars,
 } from '@goodvibes/contracts';
 import { discoverAcpPresets } from '@goodvibes/driver-core';
 import { extractOutgoingTaintSpecForTool } from '@goodvibes/policy';
@@ -68,10 +69,10 @@ function buildAutoBranchSummary(messages: readonly { readonly role: string; read
   const recent = messages.slice(-6);
   const parts = recent.map((m) => {
     const oneLine = m.content.replace(/\s+/g, ' ').trim();
-    const clipped = oneLine.length > 140 ? `${oneLine.slice(0, 140)}...` : oneLine;
+    const clipped = oneLine.length > 140 ? `${firstChars(oneLine, 140)}...` : oneLine;
     return `${m.role}: ${clipped || '(no text)'}`;
   });
-  return `Branch (${messages.length} message${messages.length === 1 ? '' : 's'}): ${parts.join(' | ')}`.slice(0, 1200);
+  return firstChars(`Branch (${messages.length} message${messages.length === 1 ? '' : 's'}): ${parts.join(' | ')}`, 1200);
 }
 
 export function registerExecutionRpcs(ctx: ModuleContext, daemon: DaemonContext): void {

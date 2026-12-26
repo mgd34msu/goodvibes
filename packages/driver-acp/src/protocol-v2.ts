@@ -3,7 +3,7 @@
  * is offered version 2; one that takes it answers a prompt as soon as it has it, tells the end of its
  * reply in a report, sends whole messages as well as pieces, and names some fields differently.
  */
-import { MAX_TOOL_OUTPUT_KEPT_CHARS } from '@goodvibes/contracts';
+import { lastChars, MAX_TOOL_OUTPUT_KEPT_CHARS } from '@goodvibes/contracts';
 import { asRecord, messageChunkText } from './protocol.ts';
 import { acpFinalStatus } from './tool-display.ts';
 
@@ -211,7 +211,7 @@ export class ReportsFromVersion2 {
     const terminal = known ?? { text: '', decoder: new TextDecoder() };
     // A character can lie in two pieces.
     const said = typeof data === 'string' ? terminal.decoder.decode(Buffer.from(data, 'base64'), { stream: true }) : '';
-    terminal.text = `${terminal.text}${said}`.slice(-MAX_TOOL_OUTPUT_KEPT_CHARS);
+    terminal.text = lastChars(`${terminal.text}${said}`, MAX_TOOL_OUTPUT_KEPT_CHARS);
     this.terminals.set(id, terminal);
   }
 }

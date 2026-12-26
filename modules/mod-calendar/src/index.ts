@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { defineModule, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
+import { defineModule, firstChars, userTimeZone, type GoodVibesModule } from '@goodvibes/contracts';
 import { ChangeNotice, runSchemaMigrations } from '@goodvibes/kernel';
 import { MOD_CALENDAR_MIGRATIONS } from './migrations.ts';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
@@ -450,7 +450,7 @@ export function parseIcsEvents(
 function storedRule(rrule: string): string {
   const rule = rrule.trim();
   const [readable = ''] = rule.split(/[\r\n\0]/, 1);
-  return readable === rule && rule.length <= MAX_RRULE_LENGTH ? rule : `${readable.slice(0, 1_000)}${CUT_RULE}`;
+  return readable === rule && rule.length <= MAX_RRULE_LENGTH ? rule : `${firstChars(readable, 1_000)}${CUT_RULE}`;
 }
 
 /** Reads the unfolded lines of a calendar one after the other. The line that ends an event gives that event, if it can be read. */

@@ -4,7 +4,7 @@ import type { JudgmentPort } from '@goodvibes/judgment';
 import { runStatements } from '@goodvibes/kernel';
 import { contentRankBattery, scopeSelectionBattery } from './batteries.ts';
 import type { KnowledgeEdgeProvenance, KnowledgeGraphStore, KnowledgeNode } from './index.ts';
-import { shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
+import { firstChars, shortTitle, textPiece, unrefTimer } from '@goodvibes/contracts';
 
 export interface InjectableMemoryRecord {
   readonly id: string;
@@ -357,7 +357,7 @@ export async function buildTurnKnowledgeInjection(
     try {
       const run = await scopeSelectionBattery.run(
         opts.judgmentPort,
-        { prompt: trimmedQuery.slice(0, 800) },
+        { prompt: firstChars(trimmedQuery, 800) },
         { site: 'daemon.turn-injection.scope', signal: controller.signal },
       );
       if (opts.signal?.aborted) {
@@ -568,7 +568,7 @@ export async function buildTurnKnowledgeInjection(
           }
         }
       } else {
-        const query = trimmedQuery.slice(0, 600);
+        const query = firstChars(trimmedQuery, 600);
         const rankController = new AbortController();
         const onExternalAbort = (): void => {
           rankController.abort(opts.signal?.reason ?? new Error('Relevance rank aborted'));
@@ -599,7 +599,7 @@ export async function buildTurnKnowledgeInjection(
                 judgmentPort,
                 {
                   query,
-                  candidate: `${cand.title}: ${cand.body.slice(0, 360)}`,
+                  candidate: `${cand.title}: ${firstChars(cand.body, 360)}`,
                 },
                 { site: 'daemon.turn-injection.rank', signal: rankController.signal },
               );

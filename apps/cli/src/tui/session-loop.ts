@@ -26,6 +26,7 @@ import {
   type PermissionMode,
   type ProgramModels,
   type ProgramRef,
+  firstChars,
   unrefTimer,
 } from '@goodvibes/contracts';
 import { isSwitchedOn } from '@goodvibes/contracts/failed-modules';
@@ -2455,7 +2456,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const target = blocks.find((b) => b.id === pickedBlock.id);
     if (!target) return;
     const action = await openModalPicker({
-      title: `Block Action — ${target.label.slice(0, 48)}`,
+      title: `Block Action — ${firstChars(target.label, 48)}`,
       items: [
         { id: 'copy', label: 'Copy block to clipboard', category: 'Action' },
         { id: 'save', label: `Save block to file (.${target.ext})`, category: 'Action' },

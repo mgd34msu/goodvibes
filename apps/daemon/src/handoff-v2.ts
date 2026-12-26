@@ -13,6 +13,7 @@ import {
   MAX_SESSION_NOTES,
   SessionNoteSchema,
   ThreadHandoffBundleV2Schema,
+  firstChars,
   type DriverId,
   type HandoffContextEdit,
   type HandoffSecurityState,
@@ -278,7 +279,7 @@ export function collectSecurityStateForSession(
   sessionId: string,
 ): HandoffSecurityState {
   const exposures = daemon.exposure.get(sessionId).map(({ surface, origin, at }) => {
-    const sent = origin.slice(0, MAX_HANDOFF_ORIGIN_CHARS) || 'unknown';
+    const sent = firstChars(origin, MAX_HANDOFF_ORIGIN_CHARS) || 'unknown';
     return { surface, origin: sent, ...(sent === origin ? {} : { wholeOrigin: origin }), at };
   });
   const hasTaint = daemon.policy.taintLedger.hasSources(sessionId);
@@ -759,7 +760,7 @@ export function createDaemonHandoffV2Service(daemon: DaemonContext): DaemonHando
         const { afterMessageId: sentAfter, ...rest } = note;
         const afterMessageId = sentAfter ? messageIds.get(sentAfter) : undefined;
         if (sentAfter && !afterMessageId) return [];
-        const text = note.text.slice(0, MAX_SESSION_NOTE_CHARS);
+        const text = firstChars(note.text, MAX_SESSION_NOTE_CHARS);
         return [{
           sessionId: created.id,
           event: { type: 'session.noted', note: { ...rest, sessionId: created.id, text, ...(afterMessageId ? { afterMessageId } : {}) } },

@@ -3,7 +3,7 @@
  * session later by itself. What the user writes in the app is answered in the app.
  */
 import { createHash } from 'node:crypto';
-import type { MessageRecord, SessionEvent } from '@goodvibes/contracts';
+import { cutAt, firstChars, type MessageRecord, type SessionEvent } from '@goodvibes/contracts';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
 import type { DaemonLiveServices } from './daemon-context.ts';
 import { instructionAfter } from './own-reply.ts';
@@ -43,7 +43,7 @@ function split(text: string, limit: number): readonly [part: string, rest: strin
   if (text.length <= limit) return [text, ''];
   const room = text.slice(0, limit);
   const end = ['\n\n', '\n', ' '].map((gap) => room.lastIndexOf(gap)).find((at) => at > limit / 2)
-    ?? (/[\uD800-\uDBFF]$/.test(room) ? limit - 1 : limit);
+    ?? cutAt(text, limit);
   return [text.slice(0, end).trimEnd(), text.slice(end).replace(/^(?:\n+| )/, '')];
 }
 
@@ -252,7 +252,7 @@ export class ChannelReplies {
       return;
     }
     const reason = event.error.trim();
-    this.say(turn.chat, reason ? `[GoodVibes] Turn failed: ${reason.slice(0, 400)}` : '[GoodVibes] Turn failed before a reply could be generated.', sessionId, turnId);
+    this.say(turn.chat, reason ? `[GoodVibes] Turn failed: ${firstChars(reason, 400)}` : '[GoodVibes] Turn failed before a reply could be generated.', sessionId, turnId);
   }
 
   private begin({ sessionId, turnId, goesOnFrom, userMessageId: messageId }: Extract<SessionEvent, { type: 'turn.started' }>): void {

@@ -29,43 +29,6 @@ function isDangerousC1Introducer(ch: string): boolean {
   return ch === '\x9d' || ch === '\x90' || ch === '\x98' || ch === '\x9e' || ch === '\x9f';
 }
 
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-/** Keep up to `maxChars` trailing UTF-16 code units without starting on an orphaned low surrogate. */
-export function sliceTailSafeUtf16(str: string, maxChars: number): string {
-  if (str.length <= maxChars) return str;
-  if (maxChars <= 0) return '';
-  let start = str.length - maxChars;
-  if (
-    start > 0
-    && start < str.length
-    && isLowSurrogate(str.charCodeAt(start))
-    && isHighSurrogate(str.charCodeAt(start - 1))
-  ) {
-    start += 1;
-  }
-  return str.slice(start);
-}
-
-/** Adjust a split boundary `end` within `[minEnd, str.length]` so a UTF-16 surrogate pair is never split. */
-export function adjustSplitIndexSafeUtf16(str: string, end: number, minEnd: number): number {
-  if (
-    end > minEnd
-    && end < str.length
-    && isHighSurrogate(str.charCodeAt(end - 1))
-    && isLowSurrogate(str.charCodeAt(end))
-  ) {
-    return end - 1;
-  }
-  return end;
-}
-
 function isUnsafeStreamingCtrlCode(code: number): boolean {
   return (
     code <= 0x07

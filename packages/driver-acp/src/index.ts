@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
+import { firstChars, signInNeededText, type ApprovalQuestion, type AttachmentRecord, type DriverId, type DriverStatusRecord, type RiskClass } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import type { TurnInputParty } from '@goodvibes/policy';
 import {
@@ -332,7 +332,7 @@ const HELPERS_CURRENT_MS = 2_000;
 
 function sanitizeDriverErrorText(raw: unknown): string {
   const str = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
-  return str.length <= MAX_ACP_ERROR_CHARS ? str : `${str.slice(0, MAX_ACP_ERROR_CHARS - 3)}...`;
+  return str.length <= MAX_ACP_ERROR_CHARS ? str : `${firstChars(str, MAX_ACP_ERROR_CHARS - 3)}...`;
 }
 
 function normalizeAcpUsageLimits(driverId: DriverId, raw: unknown): DriverUsageLimits | undefined {
@@ -370,7 +370,7 @@ function normalizeAcpUsageLimits(driverId: DriverId, raw: unknown): DriverUsageL
   if (!available) return undefined;
   const tier = typeof rec['tier'] === 'string' && rec['tier'].trim() ? rec['tier'].trim() : undefined;
   const summary = typeof rec['summary'] === 'string' && rec['summary'].trim()
-    ? rec['summary'].trim().slice(0, 240)
+    ? firstChars(rec['summary'].trim(), 240)
     : windows.length > 0
       ? windows.map((w) => `${w.label}: ${w.usedPct}%`).join(' · ')
       : undefined;
@@ -1264,14 +1264,14 @@ export class AcpAgentDriver implements AgentDriver {
     const showHelper = ({ callId, title, isWorking, report }: AcpHelper): void => {
       if (!activeCallbacks) return;
       const call = activeToolCalls.get(callId);
-      const label = call?.label ?? title.slice(0, 200);
+      const label = call?.label ?? firstChars(title, 200);
       if (isWorking) {
         openRows.add(callId);
         activeCallbacks.onToolCall({ callId, toolName: call?.kind ?? 'tool', label, status: 'running', startedAt: call?.startedAt ?? Date.now() });
         return;
       }
       openRows.delete(callId);
-      activeCallbacks.onToolResult(callId, 'done', report?.slice(0, 200) || label, undefined, report
+      activeCallbacks.onToolResult(callId, 'done', firstChars(report ?? '', 200) || label, undefined, report
         ? { kind: 'text', text: report }
         : call && acpToolOutput(call, sessionOpts.cwd));
     };
@@ -1327,7 +1327,7 @@ export class AcpAgentDriver implements AgentDriver {
         const reason = typeof error === 'string' && error ? error : undefined;
         activeCallbacks.onCompaction?.(status === 'completed' ? 'done' : status === 'failed' || status === 'cancelled' ? 'failed' : 'running', reason);
       } else if (kind === 'notice') {
-        const title = typeof update['title'] === 'string' ? update['title'].trim().slice(0, 1024) : '';
+        const title = typeof update['title'] === 'string' ? firstChars(update['title'].trim(), 1024) : '';
         if (!title) return;
         const text = typeof update['description'] === 'string' ? update['description'].trim() : '';
         const callId = randomUUID();
@@ -1379,7 +1379,7 @@ export class AcpAgentDriver implements AgentDriver {
         const extractedDetail = extractAcpPlainText(update['error'])
           || extractAcpPlainText(call.content)
           || extractAcpPlainText(call.rawOutput);
-        const detailText = extractedDetail ? extractedDetail.slice(0, 200) : undefined;
+        const detailText = extractedDetail ? firstChars(extractedDetail, 200) : undefined;
         if (finalStatus === 'done') {
           const output = acpToolOutput(call, sessionOpts.cwd, (path) => filesBefore.of(callId, path));
           activeCallbacks.onToolResult(callId, 'done', detailText ?? title, undefined, output);

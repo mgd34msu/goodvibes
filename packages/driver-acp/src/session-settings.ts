@@ -5,6 +5,7 @@
 import {
   CONTEXT_OPTION,
   countsAt,
+  firstChars,
   MODE_OPTION,
   SPEED_OPTION,
   takesValue,
@@ -82,8 +83,8 @@ function selectChoices(option: Fields | undefined): readonly Choice[] {
 
 function describe(name: unknown, fallback: string, description: unknown): { readonly name: string; readonly description?: string } {
   return {
-    name: (typeof name === 'string' && name.trim() ? name.trim() : fallback).slice(0, MAX_NAME_CHARS),
-    ...(typeof description === 'string' && description.trim() ? { description: description.trim().slice(0, MAX_DESCRIPTION_CHARS) } : {}),
+    name: firstChars(typeof name === 'string' && name.trim() ? name.trim() : fallback, MAX_NAME_CHARS),
+    ...(typeof description === 'string' && description.trim() ? { description: firstChars(description.trim(), MAX_DESCRIPTION_CHARS) } : {}),
   };
 }
 

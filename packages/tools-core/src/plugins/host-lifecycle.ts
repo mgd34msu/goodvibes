@@ -1,4 +1,4 @@
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { parseJsonExactly } from '@goodvibes/redaction';
 import { isBundlePrivilegeDowngraded } from './bundle-activation.ts';
 import {
@@ -865,7 +865,7 @@ export async function performPluginReload(
             }
             seenToolNames.add(tool.name);
             const zodSchema = jsonSchemaToZod(tool.inputSchema);
-            const boundedDesc = (tool.description || `Plugin tool "${tool.name}" from ${manifest.id}`).slice(0, MAX_PLUGIN_DESCRIPTION_CHARS);
+            const boundedDesc = firstChars(tool.description || `Plugin tool "${tool.name}" from ${manifest.id}`, MAX_PLUGIN_DESCRIPTION_CHARS);
             const effectiveRiskClass = clampPluginToolRiskClass(tool.riskClass, activeCapSet);
             const reg: PluginRuntimeToolRegistration = {
               pluginId: manifest.id,
@@ -945,7 +945,7 @@ export async function performPluginReload(
             const reg: PluginRuntimeCommandRegistration = {
               pluginId: manifest.id,
               name: normalizedCmdName,
-              description: cmd.description.slice(0, MAX_PLUGIN_DESCRIPTION_CHARS),
+              description: firstChars(cmd.description, MAX_PLUGIN_DESCRIPTION_CHARS),
               execute: async (args, print, cmdCtx) => {
                 if (unloadState.unloaded) {
                   throw new Error(`Plugin "${manifest.id}" is unloaded.`);
@@ -1404,7 +1404,7 @@ export async function performPluginReload(
             const reg: PluginRuntimePanelRegistration = {
               pluginId: manifest.id,
               id: panel.id,
-              title: panel.title.slice(0, MAX_PLUGIN_PANEL_TITLE_CHARS),
+              title: firstChars(panel.title, MAX_PLUGIN_PANEL_TITLE_CHARS),
               ...(panel.slot !== undefined ? { slot: panel.slot } : {}),
               ...(panel.description !== undefined ? { description: panel.description } : {}),
               hasActions: panel.hasActions,

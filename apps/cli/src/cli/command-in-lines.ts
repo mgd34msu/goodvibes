@@ -1,5 +1,6 @@
 /** Shows a command typed with `!` where what is written stays: with `--inline`, with `--accessible` and without a terminal. */
 import { formatRunning } from '@goodvibes/client-runtime';
+import { firstChars } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from '../tui/ansi-sanitize.ts';
 import { asDrawn, type CommandView, type RunningCommand } from '../typed-command.ts';
 
@@ -41,7 +42,7 @@ export function commandInLines({ write, isAtLineStart, canDraw, isTyped, drawPro
     onStart: ({ command, startedAt }: RunningCommand) => {
       if (!isTyped) return;
       const whole = sanitizeDisplayText(command);
-      const name = whole.length > MAX_NAME_CHARS ? `${whole.slice(0, MAX_NAME_CHARS)}…` : whole;
+      const name = whole.length > MAX_NAME_CHARS ? `${firstChars(whole, MAX_NAME_CHARS)}…` : whole;
       show = () => {
         const ranMs = Date.now() - startedAt;
         const ran = formatRunning(ranMs);

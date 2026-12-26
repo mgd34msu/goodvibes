@@ -1,5 +1,5 @@
 /** The connection to one `codex app-server`: JSON-RPC over its pipes, a message to a line, both ways. */
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, readJsonLine, tooLargeText } from '@goodvibes/driver-core';
 import { TooLargeError, type TooLargeMessage } from '@goodvibes/sandbox';
@@ -54,7 +54,7 @@ const MAX_ERROR_CHARS = 512;
 /** An error of Codex, at a length that fits in a message. */
 export function codexErrorText(raw: unknown): string {
   const said = (raw instanceof Error ? raw.message : String(raw ?? '')).trim();
-  return said.length <= MAX_ERROR_CHARS ? said : `${said.slice(0, MAX_ERROR_CHARS - 3)}...`;
+  return said.length <= MAX_ERROR_CHARS ? said : `${firstChars(said, MAX_ERROR_CHARS - 3)}...`;
 }
 
 export class CodexAppServer {

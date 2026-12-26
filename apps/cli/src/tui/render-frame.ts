@@ -1,5 +1,5 @@
 import { accountTrouble, fleetNodeStatus, inferRouteKindFromUrl, isStopping } from '@goodvibes/client-runtime';
-import { failedModuleText, fileSizeText, holdsOnlyStarted } from '@goodvibes/contracts';
+import { failedModuleText, fileSizeText, firstChars, holdsOnlyStarted } from '@goodvibes/contracts';
 import { formatHostChromeBadge } from '../cli-hosts.ts';
 import { CORE_SLASH_COMMANDS } from '../commands.ts';
 import { completeAtFileCandidates } from '../tui-helpers.ts';
@@ -166,7 +166,7 @@ export function getContextInspectorData(s: TuiSessionState): {
   const cur = getActiveSession(s);
   const messages = msgs.map((m) => ({
     role: m.role,
-    label: m.content.replace(/\s+/g, ' ').slice(0, 72) || '(empty)',
+    label: firstChars(m.content.replace(/\s+/g, ' '), 72) || '(empty)',
     tokens: Math.max(1, Math.ceil(m.content.length / 4)),
   }));
   if (cur.driverId === 'native') {

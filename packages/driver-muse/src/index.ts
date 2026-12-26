@@ -78,7 +78,7 @@ import {
   sanitizeMuseErrorText as sanitizeDriverErrorText,
 } from './session-helpers.ts';
 import { openMuseConversations } from './stored-conversations.ts';
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 
 export { buildMuseServeArgs } from './session-helpers.ts';
 
@@ -1281,7 +1281,7 @@ export class MuseAgentDriver implements AgentDriver {
         } else if (method === 'item/completed' && callId) {
           const failed = item['status'] === 'failed' || item['status'] === 'declined' || item['status'] === 'error' || item['isError'] === true;
           const detailRaw = item['detail'] ?? item['output'] ?? item['error'];
-          const detail = typeof detailRaw === 'string' ? detailRaw.slice(0, 200) : undefined;
+          const detail = typeof detailRaw === 'string' ? firstChars(detailRaw, 200) : undefined;
           const turnRef = activeTurn;
           safeInvokeCallback(() => {
             turnRef.callbacks.onToolResult(
@@ -1310,9 +1310,9 @@ export class MuseAgentDriver implements AgentDriver {
         const callId = String(params['callId'] ?? params['id'] ?? '');
         if (callId) {
           const isErr = params['isError'] === true || params['status'] === 'error';
-          const detail = typeof params['detail'] === 'string' ? params['detail'].slice(0, 200) : undefined;
+          const detail = typeof params['detail'] === 'string' ? firstChars(params['detail'], 200) : undefined;
           const errText = isErr
-            ? (typeof params['error'] === 'string' ? params['error'].slice(0, 200) : (detail ?? 'Tool error'))
+            ? (typeof params['error'] === 'string' ? firstChars(params['error'], 200) : (detail ?? 'Tool error'))
             : undefined;
           const turnRef = activeTurn;
           safeInvokeCallback(() => {

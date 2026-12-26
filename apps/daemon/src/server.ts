@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import {
   acpSelection,
   DriverIdSchema,
+  firstChars,
   isSwitchOn,
   LOOK_FOR_UPDATES,
   PLUGIN_LOGGED,
@@ -975,7 +976,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       if (live.hooksEngine) {
         const preSessionRes = await live.hooksEngine.dispatchAsync('pre-session', target, {
           cwd: effectiveCwd,
-          summary: input.title.slice(0, 200),
+          summary: firstChars(input.title, 200),
           input: {
             projectId: input.projectId,
             title: input.title,
@@ -1023,7 +1024,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
         ? await live.hooksEngine.dispatchAsync('pre-turn', 'turn', {
             ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
             sessionId: input.sessionId,
-            summary: input.prompt.slice(0, 200),
+            summary: firstChars(input.prompt, 200),
             input: { prompt: input.prompt },
             eventPath: 'pre:turn:steer',
             signal,

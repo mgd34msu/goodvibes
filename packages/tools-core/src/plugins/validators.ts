@@ -1,4 +1,4 @@
-import { RISK_CLASSES, type RiskClass } from '@goodvibes/contracts';
+import { firstChars, RISK_CLASSES, type RiskClass } from '@goodvibes/contracts';
 import {
   PLUGIN_PANEL_SLOTS,
   type PluginPanelAction,
@@ -751,8 +751,8 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
         if (metrics.length >= MAX_PANEL_METRICS) break;
         if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         const mRec = item as Record<string, unknown>;
-        const label = typeof mRec['label'] === 'string' ? mRec['label'].trim().slice(0, MAX_PANEL_LABEL_CHARS) : '';
-        const value = typeof mRec['value'] === 'string' ? mRec['value'].slice(0, MAX_PANEL_CELL_CHARS) : '';
+        const label = typeof mRec['label'] === 'string' ? firstChars(mRec['label'].trim(), MAX_PANEL_LABEL_CHARS) : '';
+        const value = typeof mRec['value'] === 'string' ? firstChars(mRec['value'], MAX_PANEL_CELL_CHARS) : '';
         if (!label) continue;
         const rawTone = typeof mRec['tone'] === 'string' ? mRec['tone'].trim() : undefined;
         const tone: PluginPanelMetricTone | undefined =
@@ -773,7 +773,7 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
         for (const col of (tRec['columns'] as unknown[]).slice(0, MAX_PANEL_TABLE_COLUMNS * 4)) {
           if (columns.length >= MAX_PANEL_TABLE_COLUMNS) break;
           if (typeof col === 'string') {
-            columns.push(col.slice(0, MAX_PANEL_LABEL_CHARS));
+            columns.push(firstChars(col, MAX_PANEL_LABEL_CHARS));
           }
         }
         if (columns.length > 0) {
@@ -785,7 +785,7 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
               const cells: string[] = [];
               for (let c = 0; c < columns.length; c += 1) {
                 const rawCell = rawRow[c];
-                cells.push(typeof rawCell === 'string' ? rawCell.slice(0, MAX_PANEL_CELL_CHARS) : rawCell == null ? '' : String(rawCell).slice(0, MAX_PANEL_CELL_CHARS));
+                cells.push(rawCell == null ? '' : firstChars(String(rawCell), MAX_PANEL_CELL_CHARS));
               }
               rows.push(cells);
             }
@@ -804,7 +804,7 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
         if (progress.length >= MAX_PANEL_PROGRESS) break;
         if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         const pRec = item as Record<string, unknown>;
-        const label = typeof pRec['label'] === 'string' ? pRec['label'].trim().slice(0, MAX_PANEL_LABEL_CHARS) : '';
+        const label = typeof pRec['label'] === 'string' ? firstChars(pRec['label'].trim(), MAX_PANEL_LABEL_CHARS) : '';
         const rawVal = pRec['value'];
         const rawMax = pRec['max'];
         if (!label || typeof rawVal !== 'number' || !Number.isFinite(rawVal) || typeof rawMax !== 'number' || !Number.isFinite(rawMax) || rawMax <= 0) {
@@ -822,7 +822,7 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
       if (actionId && Array.isArray(fRec['fields'])) {
         const submitLabel =
           typeof fRec['submitLabel'] === 'string' && fRec['submitLabel'].trim().length > 0
-            ? fRec['submitLabel'].trim().slice(0, MAX_PANEL_LABEL_CHARS)
+            ? firstChars(fRec['submitLabel'].trim(), MAX_PANEL_LABEL_CHARS)
             : undefined;
         const fields: PluginPanelFormField[] = [];
         for (const item of (fRec['fields'] as unknown[]).slice(0, MAX_PANEL_FORM_FIELDS * 4)) {
@@ -830,25 +830,25 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
           if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
           const fld = item as Record<string, unknown>;
           const name = typeof fld['name'] === 'string' ? fld['name'].trim().slice(0, MAX_SANDBOX_SELECTOR_ID_CHARS) : '';
-          const label = typeof fld['label'] === 'string' ? fld['label'].trim().slice(0, MAX_PANEL_LABEL_CHARS) : '';
+          const label = typeof fld['label'] === 'string' ? firstChars(fld['label'].trim(), MAX_PANEL_LABEL_CHARS) : '';
           const rawKind = typeof fld['kind'] === 'string' ? fld['kind'].trim() : '';
           if (!name || !label || !VALID_PANEL_FORM_FIELD_KINDS.has(rawKind)) continue;
           const kind = rawKind as PluginPanelFormFieldKind;
           const placeholder =
-            typeof fld['placeholder'] === 'string' ? fld['placeholder'].slice(0, MAX_PANEL_LABEL_CHARS) : undefined;
+            typeof fld['placeholder'] === 'string' ? firstChars(fld['placeholder'], MAX_PANEL_LABEL_CHARS) : undefined;
           let options: string[] | undefined;
           if (kind === 'select' && Array.isArray(fld['options'])) {
             options = [];
             for (const opt of (fld['options'] as unknown[]).slice(0, MAX_PANEL_FORM_FIELD_OPTIONS * 4)) {
               if (options.length >= MAX_PANEL_FORM_FIELD_OPTIONS) break;
-              if (typeof opt === 'string') options.push(opt.slice(0, MAX_PANEL_LABEL_CHARS));
+              if (typeof opt === 'string') options.push(firstChars(opt, MAX_PANEL_LABEL_CHARS));
             }
           }
           let defaultValue: string | boolean | undefined;
           if (kind === 'toggle' && typeof fld['defaultValue'] === 'boolean') {
             defaultValue = fld['defaultValue'];
           } else if (kind !== 'toggle' && typeof fld['defaultValue'] === 'string') {
-            defaultValue = fld['defaultValue'].slice(0, MAX_PANEL_CELL_CHARS);
+            defaultValue = firstChars(fld['defaultValue'], MAX_PANEL_CELL_CHARS);
           }
           fields.push({
             name,
@@ -875,7 +875,7 @@ export function normalizePanelRenderOutput(raw: unknown): PluginPanelRenderedOut
         if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         const tabRec = item as Record<string, unknown>;
         const id = typeof tabRec['id'] === 'string' ? tabRec['id'].trim().slice(0, MAX_SANDBOX_SELECTOR_ID_CHARS) : '';
-        const label = typeof tabRec['label'] === 'string' ? tabRec['label'].trim().slice(0, MAX_PANEL_LABEL_CHARS) : '';
+        const label = typeof tabRec['label'] === 'string' ? firstChars(tabRec['label'].trim(), MAX_PANEL_LABEL_CHARS) : '';
         if (!id || !label) continue;
         const active = typeof tabRec['active'] === 'boolean' ? tabRec['active'] : undefined;
         tabs.push({

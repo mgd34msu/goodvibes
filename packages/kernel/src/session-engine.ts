@@ -37,6 +37,7 @@ import {
   type TurnUsage,
   unrefTimer,
   answerProblem,
+  firstChars,
   isWaitRow,
   modelFailureNoteId,
   ruleNoteId,
@@ -75,7 +76,7 @@ const MAX_CARD_DETAIL_CHARS = 100_000;
 /** A card keeps the start of a very long detail and says that the rest was cut. */
 function cutCardDetail(detail: string): string {
   if (detail.length <= MAX_CARD_DETAIL_CHARS) return detail;
-  return `${detail.slice(0, MAX_CARD_DETAIL_CHARS)}\n[cut: ${detail.length - MAX_CARD_DETAIL_CHARS} more characters]`;
+  return `${firstChars(detail, MAX_CARD_DETAIL_CHARS)}\n[cut: ${detail.length - MAX_CARD_DETAIL_CHARS} more characters]`;
 }
 
 /**
@@ -2339,7 +2340,7 @@ export class SessionEngine {
       sessionId: note.sessionId,
       id: note.id,
       tone: note.tone,
-      text: left > 0 ? `${text.slice(0, MAX_SESSION_NOTE_CHARS)}\n… ${left.toLocaleString('en-US')} characters not kept …` : text,
+      text: left > 0 ? `${firstChars(text, MAX_SESSION_NOTE_CHARS)}\n… ${left.toLocaleString('en-US')} characters not kept …` : text,
     });
   }
 

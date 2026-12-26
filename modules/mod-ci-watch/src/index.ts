@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   defineModule,
+  firstChars,
   isBranchName,
+  lastChars,
   projectAskedOrFrom,
   StartedFromSchema,
   unrefTimer,
@@ -318,11 +320,11 @@ function extractFailingJobLogExcerpt(checks: readonly CiCheckRun[]): string | un
     const rawTrimmed = c.jobLogExcerpt.trim();
     if (!rawTrimmed) continue;
     const boundedRaw = rawTrimmed.length > MAX_CHECK_LOG_INPUT_CHARS
-      ? rawTrimmed.slice(0, MAX_CHECK_LOG_INPUT_CHARS)
+      ? firstChars(rawTrimmed, MAX_CHECK_LOG_INPUT_CHARS)
       : rawTrimmed;
     const trimmed = stripUntrustedLogControls(boundedRaw).trim();
     if (!trimmed) continue;
-    const safeName = stripUntrustedLogControls(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2)).slice(0, MAX_CHECK_NAME_CHARS);
+    const safeName = firstChars(stripUntrustedLogControls(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2)), MAX_CHECK_NAME_CHARS);
     const entry = `[${safeName}]\n${trimmed}`;
     parts.push(entry);
     totalPreBounded += entry.length;
@@ -334,7 +336,7 @@ function extractFailingJobLogExcerpt(checks: readonly CiCheckRun[]): string | un
   const head = Math.floor(MAX_JOB_LOG_EXCERPT_CHARS * 0.4);
   const tail = MAX_JOB_LOG_EXCERPT_CHARS - head;
   const omitted = combined.length - MAX_JOB_LOG_EXCERPT_CHARS;
-  return `${combined.slice(0, head)}\n... [${omitted} chars omitted] ...\n${combined.slice(-tail)}`;
+  return `${firstChars(combined, head)}\n... [${omitted} chars omitted] ...\n${lastChars(combined, tail)}`;
 }
 
 function safeParseStringArray(raw: string | null | undefined): string[] {
@@ -432,11 +434,11 @@ export function formatFailingCheckSummary(checks: readonly CiCheckRun[]): string
   if (failing.length === 0) return '';
   return failing
     .map((c) => {
-      const safeName = stripUntrustedLogControls(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2)).slice(0, MAX_CHECK_NAME_CHARS);
+      const safeName = firstChars(stripUntrustedLogControls(c.name.slice(0, MAX_CHECK_NAME_CHARS * 2)), MAX_CHECK_NAME_CHARS);
       const safeUrl = c.detailsUrl ? stripUntrustedLogControls(c.detailsUrl.slice(0, MAX_CHECK_URL_CHARS * 2)).slice(0, MAX_CHECK_URL_CHARS) : '';
       const urlPart = safeUrl ? ` (${safeUrl})` : '';
       const excerptPart = c.jobLogExcerpt?.trim()
-        ? `\n${stripUntrustedLogControls(c.jobLogExcerpt.trim().slice(0, MAX_CHECK_LOG_INPUT_CHARS)).slice(0, 1_000)}`
+        ? `\n${firstChars(stripUntrustedLogControls(c.jobLogExcerpt.trim().slice(0, MAX_CHECK_LOG_INPUT_CHARS)), 1_000)}`
         : '';
       return `${safeName}: ${c.conclusion ?? c.status}${urlPart}${excerptPart}`;
     })
@@ -457,13 +459,13 @@ function sanitizeCheckRuns(rawChecks: readonly CiCheckRun[]): CiCheckRun[] {
       ? c.jobLogExcerpt.slice(0, MAX_CHECK_LOG_INPUT_CHARS * 2)
       : c.jobLogExcerpt;
     return {
-      name: stripUntrustedLogControls(boundedName).slice(0, MAX_CHECK_NAME_CHARS),
+      name: firstChars(stripUntrustedLogControls(boundedName), MAX_CHECK_NAME_CHARS),
       status: stripUntrustedLogControls(c.status.slice(0, MAX_CHECK_STATUS_CHARS * 2)).slice(0, MAX_CHECK_STATUS_CHARS),
       conclusion: c.conclusion !== null
         ? stripUntrustedLogControls(c.conclusion.slice(0, MAX_CHECK_STATUS_CHARS * 2)).slice(0, MAX_CHECK_STATUS_CHARS)
         : null,
       ...(boundedUrl !== undefined ? { detailsUrl: stripUntrustedLogControls(boundedUrl).slice(0, MAX_CHECK_URL_CHARS) } : {}),
-      ...(boundedLog !== undefined ? { jobLogExcerpt: stripUntrustedLogControls(boundedLog).slice(0, MAX_CHECK_LOG_INPUT_CHARS) } : {}),
+      ...(boundedLog !== undefined ? { jobLogExcerpt: firstChars(stripUntrustedLogControls(boundedLog), MAX_CHECK_LOG_INPUT_CHARS) } : {}),
       ...(c.mergeRequest !== undefined ? { mergeRequest: c.mergeRequest } : {}),
       ...(c.startedBy !== undefined ? { startedBy: c.startedBy } : {}),
       ...(c.run ? { run: c.run } : {}),
@@ -1135,7 +1137,7 @@ export class CiWatchService {
 
     const failingChecks = input.failingChecks
       .slice(0, MAX_FAILING_CHECKS_PER_TARGET)
-      .map((name) => stripUntrustedLogControls(name).slice(0, MAX_CHECK_NAME_CHARS));
+      .map((name) => firstChars(stripUntrustedLogControls(name), MAX_CHECK_NAME_CHARS));
     const cont: CiContinuationRecord = {
       id: `cicont_${randomUUID().slice(0, 10)}`,
       watchId: target.id,

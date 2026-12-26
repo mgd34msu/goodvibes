@@ -1,5 +1,5 @@
 /** GoodVibes on other computers, as a person saves it: signing in there, connecting, and calling until it answers. */
-import { unrefTimer } from '@goodvibes/contracts';
+import { firstChars, unrefTimer } from '@goodvibes/contracts';
 import { GoodVibesClient } from './client.ts';
 import { isLoopbackHostName, normalizeDaemonWsUrl, sameEndpointUrl, whyNobodyThere } from './host-address.ts';
 import { parseRelayPairingPayload } from './relay-client.ts';
@@ -112,7 +112,7 @@ async function redeemOverRelay(relay: string, code: string, device: Device, sign
 /** Pairs this computer with a host. A code is good for one time: what else can fail has to be tried before. */
 async function redeemHostCode(host: SavedHost, way: { readonly code: string; readonly relay?: string | undefined }, deviceName: string, signal?: AbortSignal): Promise<HostKey> {
   const { code, relay } = way;
-  const device = { deviceName: deviceName.slice(0, 120), principalId: `${deviceName.split(' ', 1)[0]!.toLowerCase()}-${Date.now().toString(36)}` };
+  const device = { deviceName: firstChars(deviceName, 120), principalId: `${deviceName.split(' ', 1)[0]!.toLowerCase()}-${Date.now().toString(36)}` };
   if (relay !== undefined) {
     try {
       return await redeemOverRelay(relay, code, device, signal);

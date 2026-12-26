@@ -1516,6 +1516,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
           safetyCheckpoints: multiRes.safetyCheckpoints,
           leftAlone: multiRes.leftAlone,
           notRemoved: multiRes.notRemoved,
+          unreadable: multiRes.unreadable,
         };
       } else {
         const result = await restoreHiddenCheckpoint({

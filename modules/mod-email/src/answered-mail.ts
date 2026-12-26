@@ -1,6 +1,7 @@
 /** What ties a reply to the mail it answers, so that both stay in one conversation everywhere. */
 import { createHash } from 'node:crypto';
 import { findGmailMail, findOutlookMail, gmailMailUrl, OUTLOOK_MAILBOX, type MailApi } from './api-attachments.ts';
+import { sameForAddress } from './mail-address.ts';
 import { buildContainedUrl } from './pinned-transport.ts';
 
 /** What a mail says about the conversation it belongs to, as its headers have it. */
@@ -81,7 +82,7 @@ export const inOneLine = (text: string): string => text.replace(/\s+/g, ' ').tri
 
 /** Who a mail goes to and what it says, by which it is known again where the mail service gave it a Message-ID of its own. */
 export const whatMailSays = (to: string, body: string): string =>
-  `${(to.toLowerCase().match(/[^\s<>,;"]+@[^\s<>,;"]+/g) ?? []).sort().join(' ')}\n${inOneLine(body)}`;
+  `${(to.match(/[^\s<>,;"]+@[^\s<>,;"]+/g) ?? []).map(sameForAddress).sort().join(' ')}\n${inOneLine(body)}`;
 
 /**
  * The Message-ID a mail sent from here has got from Outlook, which does not tell it when it takes the mail. With `body`
@@ -115,6 +116,6 @@ export async function askOutlookForSentId(
     .filter((sent) => sent.internetMessageId
       && sent.subject?.trim() === mail.subject.trim()
       && saysTheSame(sent.bodyPreview ?? '')
-      && sent.toRecipients?.some((r) => r.emailAddress?.address?.toLowerCase() === mail.to.toLowerCase()))
+      && sent.toRecipients?.some((r) => sameForAddress(r.emailAddress?.address ?? '') === sameForAddress(mail.to)))
     .sort((a, b) => away(a) - away(b))[0]?.internetMessageId;
 }

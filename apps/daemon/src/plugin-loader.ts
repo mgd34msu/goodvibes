@@ -2605,18 +2605,24 @@ export class DaemonPluginHost {
     };
   }
 
-  dispose(): void {
-    if (this.disposed) return;
+  /** The names of the plugins that end and still save what they want to keep. */
+  get stillSaving(): readonly string[] {
+    return this.host.stillSaving;
+  }
+
+  /** Ends all of it at once. Settles when each plugin has saved what it wants to keep. */
+  async dispose(): Promise<void> {
+    if (!this.disposed) this.end();
+    await this.host.dispose();
+  }
+
+  private end(): void {
     this.disposed = true;
     this.cancelPendingPromptsForPlugin();
     for (const bundleId of [...this.activatedPolicyPackBundles.keys()]) {
       this.handleDeactivatePolicyPackBundle(bundleId);
     }
-    try {
-      this.host.dispose();
-    } catch {
-      // best-effort teardown
-    }
+    this.host.dispose().catch(() => { /* the rest is ended all the same */ });
     for (const [toolName, owner] of [...this.toolOwners.entries()]) {
       this.handleUnregisterTool(toolName, owner.pluginId);
     }

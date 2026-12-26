@@ -32,6 +32,32 @@ export function safeRemoveLocalStorage(key: string): boolean {
   }
 }
 
+/** What the names in the storage that begin with `prefix` go on with. */
+export function storedIn(prefix: string): readonly string[] {
+  try {
+    return Object.keys(window.localStorage).filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
+  } catch {
+    // No storage, so nothing is kept in it.
+    return [];
+  }
+}
+
+const holders: Array<(isForgotten: (key: string) => boolean) => void> = [];
+/** Has `forget` told which names are forgotten, for a part of the page that still holds what was stored under them. */
+export function alsoForgotten(forget: (isForgotten: (key: string) => boolean) => void): void {
+  holders.push(forget);
+}
+
+/** Removes all that is stored under names that begin with `prefix`, or what of it is of one computer. */
+export function forgetStored(prefix: string, computer?: string): void {
+  const start = computer === undefined ? prefix : `${prefix}${computer}:`;
+  // The same address with a port is another computer
+  const mayHavePort = computer !== undefined && /^direct:/.test(computer) && !/:\d+$/.test(computer);
+  const isForgotten = (key: string): boolean => key.startsWith(start) && !(mayHavePort && /^\d+:/.test(key.slice(start.length)));
+  for (const key of storedIn('')) if (isForgotten(key)) safeRemoveLocalStorage(key);
+  for (const forget of holders) forget(isForgotten);
+}
+
 export function safeGetSessionStorage(key: string): string | null {
   try {
     if (typeof window === 'undefined' || !window.sessionStorage) return null;

@@ -48,6 +48,10 @@ export interface EnvironmentPoolRecord {
   readonly lastError?: string | undefined;
   /** Which service answered. */
   readonly serviceId?: string | undefined;
+  /** And what its computer is called. */
+  readonly computerName?: string | undefined;
+  /** That service has removed this device. */
+  readonly isRemoved?: true | undefined;
 }
 
 export interface EnvironmentOperationOutcome {
@@ -494,6 +498,8 @@ export class MultiEnvironmentConnectionPool {
         connected: st.connection === 'connected',
         ...(st.lastError !== undefined ? { lastError: st.lastError } : {}),
         ...(st.serviceId !== undefined ? { serviceId: st.serviceId } : {}),
+        ...(st.computerName !== undefined ? { computerName: st.computerName } : {}),
+        ...(st.isRemoved ? { isRemoved: st.isRemoved } : {}),
       });
     }
     return out;

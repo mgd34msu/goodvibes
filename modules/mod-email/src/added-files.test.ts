@@ -78,3 +78,30 @@ test('a draft that is changed while it is being sent stays, with its file', asyn
     db.close();
   }
 });
+
+test('a draft that is saved from an older version of it replaces nothing, and has its files also after that was sent', async () => {
+  const db = new Database(':memory:');
+  const service = new EmailService(db, undefined, async () => ({ messageId: '<1@example.test>' }));
+  try {
+    const bytes = Buffer.from('the plan');
+    const file = { id: 'att_plan0001', name: 'plan.txt' };
+    await service.addFilePiece({ fileId: file.id, name: file.name, sizeBytes: bytes.length, offset: 0, bytes });
+    const mail = { toAddr: 'bo@example.test', subject: 'Plan' };
+    const first = await service.saveDraftAndSync({ ...mail, body: 'First', files: [file] });
+    const asOpened = { ...mail, id: first.id, draftSavedAt: first.receivedAt, draftFiles: [file] };
+    const drafts = async (): Promise<string[]> => (await Promise.all(service.list('drafts').map(async ({ id, body }) => (
+      `${body}: ${(await Promise.all(service.listEmailAttachments(id).map(async (a) => Buffer.from((await service.getAttachment(a.id)).contentBase64, 'base64').toString()))).join()}`
+    )))).sort();
+
+    await service.saveDraftAndSync({ ...asOpened, body: 'From one window' });
+    expect((await service.saveDraftAndSync({ ...asOpened, body: 'From the other' })).draftStays).toBe(true);
+    expect(await drafts()).toEqual(['From one window: the plan', 'From the other: the plan']);
+
+    await service.send({ to: mail.toAddr, subject: mail.subject, body: 'From one window', draftId: first.id });
+    await service.saveDraftAndSync({ ...asOpened, body: 'After it was sent' });
+    expect(await drafts()).toEqual(['After it was sent: the plan', 'From the other: the plan']);
+  } finally {
+    service.dispose();
+    db.close();
+  }
+});

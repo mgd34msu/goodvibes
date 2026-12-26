@@ -464,7 +464,6 @@ export class SessionEngine {
     }
   }
 
-  /** True when the session was explicitly marked as having an interactive owner present. */
   /** The mode a session's tool calls are judged by. */
   permissionModeOf(sessionId: string | undefined): PermissionMode {
     return this.policy.clampPermissionMode(
@@ -473,6 +472,7 @@ export class SessionEngine {
     );
   }
 
+  /** True when the session was explicitly marked as having an interactive owner present. */
   isSessionInteractiveOwner(sessionId: string): boolean {
     return this.interactiveOwnerSessions.has(sessionId);
   }

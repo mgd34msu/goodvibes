@@ -14,6 +14,8 @@ export const time = (value: unknown): number | undefined => {
 };
 
 /** A thought. Muse gives it in parts, or whole where the provider does. */
-export const thoughtOf = ({ summary, text }: Json): string =>
-  (Array.isArray(summary) ? summary : [summary]).flatMap((part) => words(part, record(part)['text']) ?? []).join('\n\n')
-  || (words(text) ?? '');
+export function thoughtOf({ summary, text, truncated }: Json): string {
+  const thought = (Array.isArray(summary) ? summary : [summary]).flatMap((part) => words(part, record(part)['text']) ?? []).join('\n\n')
+    || (words(text) ?? '');
+  return thought && truncated === true ? `${thought}\n\nMuse cut this thought off here.` : thought;
+}

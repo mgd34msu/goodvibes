@@ -8,6 +8,7 @@ import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 import { PluginTierRefusalError, resolveCapabilityManifest } from './trust.ts';
 import {
   LIMITED_PLUGIN_TIMEOUT_MS,
+  pluginIsEnding,
   type BridgedPluginChannel,
   type BridgedPluginCommand,
   type BridgedPluginGatewayMethod,
@@ -21,14 +22,17 @@ import {
   type SandboxedPluginInstance,
 } from './validators.ts';
 import {
+  PLUGIN_WORKER_INTERRUPT_BYTES,
   PLUGIN_WORKER_INTERRUPT_DISPOSED,
   PLUGIN_WORKER_INTERRUPT_RUNNING,
   PLUGIN_WORKER_INTERRUPT_TIMEOUT,
+  PLUGIN_WORKER_LOOKS,
   PLUGIN_WORKER_SYNC_BUFFER_BYTES,
   PLUGIN_WORKER_SYNC_HEADER_BYTES,
   PLUGIN_WORKER_SYNC_PAYLOAD_BYTES,
   type AsyncHostCallPayload,
   type MainToWorkerMessage,
+  type SentByThread,
   type SerializedTierRefusal,
   type SyncBridgeOp,
   type SyncBridgeResponse,
@@ -110,11 +114,13 @@ export async function loadLimitedPluginInWorker(
   options.signal?.throwIfAborted();
   const timeoutMs = Math.max(1, options.timeoutMs ?? LIMITED_PLUGIN_TIMEOUT_MS);
 
-  const interruptBuf = new SharedArrayBuffer(8);
+  const interruptBuf = new SharedArrayBuffer(PLUGIN_WORKER_INTERRUPT_BYTES);
   const interruptView = new Int32Array(interruptBuf);
   Atomics.store(interruptView, 0, PLUGIN_WORKER_INTERRUPT_RUNNING);
   const underWay = new UnderWay(new Int32Array(interruptBuf, 4, 1));
-  /** Ends what the plugin has begun: files, requests and programs. */
+  /** Ends the plugin's programs and requests, when it is told to end. */
+  const leaving = new AbortController();
+  /** Ends its work with files, when nothing of it runs any more. */
   const ended = new AbortController();
 
   const syncBuf = new SharedArrayBuffer(PLUGIN_WORKER_SYNC_BUFFER_BYTES);
@@ -173,11 +179,12 @@ export async function loadLimitedPluginInWorker(
 
   /**
    * Ends the plugin when its thread says nothing for `quietMs` although it owes an answer and waits for none. The script's
-   * own time is counted in the sandbox; this is for a thread that doesn't get that far any more.
+   * own time is counted in the sandbox, and takes longer on a busy computer; this is for a thread that doesn't look at it any more.
    */
   const watchThread = (quietMs: number, onStuck: (err: Error) => void): Watch => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let isLastChance = false;
+    let looks = 0;
     const wait = (ms: number, then: () => void): void => {
       timer = setTimeout(then, ms);
       unrefTimer(timer);
@@ -195,9 +202,11 @@ export async function loadLimitedPluginInWorker(
         // The service itself can have stood still, and hears only now what the thread said long ago
         if (isLastChance) Atomics.store(interruptView, 0, PLUGIN_WORKER_INTERRUPT_RUNNING);
         isLastChance = false;
+        looks = Atomics.load(interruptView, PLUGIN_WORKER_LOOKS);
         wait(quietMs, () => {
           // The end of the last one starts the time anew
           if (openHostCalls > 0) return;
+          if (Atomics.load(interruptView, PLUGIN_WORKER_LOOKS) !== looks) return watch.again();
           isLastChance = true;
           Atomics.store(interruptView, 0, PLUGIN_WORKER_INTERRUPT_TIMEOUT);
           wait(200, giveUp);
@@ -220,6 +229,7 @@ export async function loadLimitedPluginInWorker(
     Atomics.store(syncHeader, 0, -1);
     Atomics.notify(syncHeader, 0, 1);
     const err = new Error(reason ?? `Plugin "${options.pluginId}" disposed`);
+    leaving.abort(err);
     ended.abort(err);
     for (const [id, pending] of [...pendingVmCalls.entries()]) {
       pendingVmCalls.delete(id);
@@ -770,7 +780,8 @@ export async function loadLimitedPluginInWorker(
 
   const handleAsyncHostCall = async (callId: number, req: AsyncHostCallPayload): Promise<void> => {
     openHostCalls += 1;
-    const call = { signal: stopOfPluginCall(ended.signal), underWay };
+    const isForOthers = req.op === 'hostFetch' || req.op === 'hostExec';
+    const call = { signal: stopOfPluginCall((isForOthers ? leaving : ended).signal), underWay };
     try {
       let value: unknown;
       switch (req.op) {
@@ -833,7 +844,7 @@ export async function loadLimitedPluginInWorker(
     }
   };
 
-  type Loaded = Pick<SandboxedPluginInstance, 'grantedCapabilities' | 'css' | 'leftOut'>;
+  type Loaded = Pick<SandboxedPluginInstance, 'grantedCapabilities' | 'css' | 'leftOut' | 'hasDeactivate'>;
   let initResolve!: (loaded: Loaded) => void;
   let initReject!: (err: Error) => void;
   let initSettled = false;
@@ -873,10 +884,10 @@ export async function loadLimitedPluginInWorker(
     setImmediate(fn);
   };
 
-  worker.onmessage = (ev: MessageEvent<WorkerToMainMessage>) => {
+  worker.onmessage = ({ data }: MessageEvent<SentByThread>) => {
     if (disposed) return;
     signOfLife();
-    const msg = fromScriptValue(ev.data) as WorkerToMainMessage;
+    const msg = data.hasBigInts ? fromScriptValue(data.msg) as WorkerToMainMessage : data.msg;
     switch (msg.type) {
       case 'started':
         startWatch = watchThread(timeoutMs + 1_500, initReject);
@@ -888,6 +899,7 @@ export async function loadLimitedPluginInWorker(
             grantedCapabilities: msg.grantedCapabilities ?? capRes.granted,
             css: msg.css,
             leftOut: msg.leftOut ?? [],
+            hasDeactivate: msg.hasDeactivate ?? false,
           };
           settleAsync(() => initResolve(loaded));
         } else {
@@ -939,8 +951,8 @@ export async function loadLimitedPluginInWorker(
         terminateWorker(msg.reason, true);
         return;
       case 'cmd-print': {
-        const pending = pendingVmCalls.get(msg.callId);
-        pending?.onPrint?.(msg.line);
+        const print = pendingVmCalls.get(msg.callId)?.onPrint;
+        if (print) for (const line of msg.lines) print(line);
         return;
       }
       case 'vm-res': {
@@ -1025,9 +1037,10 @@ export async function loadLimitedPluginInWorker(
     },
     deactivate: async () => {
       if (disposed) return;
-      ended.abort(new Error(`Plugin "${options.pluginId}" is unloaded.`));
+      leaving.abort(pluginIsEnding(options.pluginId));
       try {
-        await invokeWorker({ op: 'deactivate' });
+        // One that has nothing to do then is not asked, as its thread can be at work for long
+        if (loaded.hasDeactivate) await invokeWorker({ op: 'deactivate' });
       } finally {
         terminateWorker(`Plugin "${options.pluginId}" deactivated`, false);
       }

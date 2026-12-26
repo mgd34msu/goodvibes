@@ -137,10 +137,10 @@ export abstract class PagesVisit<Page, Visit, Screen extends Pages<Page, Visit>>
   private spendAgain: (() => void) | undefined;
 
   /** Does something the service may refuse, and says so then. */
-  attempt(work: () => Promise<unknown>, said?: string): void {
+  attempt(work: () => Promise<unknown>, said?: string | (() => string)): void {
     const { spendAgain } = this;
     void work().finally(() => spendAgain?.()).then(
-      () => { if (said) this.say(doneNotice(said)); },
+      () => { if (said) this.say(doneNotice(typeof said === 'string' ? said : said())); },
       (err: unknown) => this.say(failure(err)),
     );
   }

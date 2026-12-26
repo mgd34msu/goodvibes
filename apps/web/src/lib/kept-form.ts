@@ -3,13 +3,12 @@
  * another project was open or the page was loaded again. Not for keys and passwords, which are never written down.
  */
 import { useCallback, useSyncExternalStore } from 'react';
+import { FORMS } from './kept-names.ts';
 import { errMsg } from './rpc-helpers.ts';
-import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
+import { alsoForgotten, safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from './safe-browser.ts';
 import { isStepUpCancelledError } from './step-up-rpc.ts';
 import { emptiedSince } from './typed-text.ts';
 import type { Notify } from './use-client-calls.ts';
-
-const PREFIX = 'gv_form:';
 
 /** By the name of the field. One that is missing was not touched. */
 export type KeptForm = Readonly<Record<string, string | undefined>>;
@@ -54,7 +53,7 @@ function subscribe(listener: () => void): () => void {
 }
 
 export function useKeptForm(hostId: string, name: string): readonly [KeptForm, (change: ChangeForm) => void] {
-  const key = `${PREFIX}${hostId}:${name}`;
+  const key = `${FORMS}${hostId}:${name}`;
   const now = (): KeptForm => read(key);
   const typed = useSyncExternalStore(subscribe, now, now);
   const type = useCallback((change: ChangeForm): void => {
@@ -95,13 +94,7 @@ export function useSending(name: string, onNotify: Notify): readonly [boolean, (
   return [useSyncExternalStore(subscribe, isSending, isSending), send];
 }
 
-/** For a sign-out. */
-export function forgetKeptForms(): void {
-  forms.clear();
-  try {
-    for (const key of Object.keys(window.localStorage)) if (key.startsWith(PREFIX)) safeRemoveLocalStorage(key);
-  } catch {
-    // No storage, so nothing is kept in it.
-  }
+alsoForgotten((isForgotten) => {
+  for (const key of forms.keys()) if (isForgotten(key)) forms.delete(key);
   tellAll();
-}
+});

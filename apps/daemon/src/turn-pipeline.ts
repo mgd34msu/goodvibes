@@ -83,6 +83,7 @@ import {
 import { GO_ON_AFTER_RESTART, lastReplyText, leftOff } from './after-restart.ts';
 import { holdToStartedFrom, StartedFromSchema } from './cluster-started-from.ts';
 import { isReadOnlySession } from './command-folder.ts';
+import { addSummary } from './conversation-summary.ts';
 import type {
   ActiveDriverSessionEntry,
   DaemonContext,
@@ -2243,6 +2244,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           inputTokens: u.inputTokens,
           outputTokens: u.outputTokens,
           ...(u.cacheReadTokens !== undefined ? { cacheReadTokens: u.cacheReadTokens } : {}),
+          ...(u.cacheWriteTokens !== undefined ? { cacheWriteTokens: u.cacheWriteTokens } : {}),
           ...addCosts(u),
           model: u.model ?? recordedModel ?? driver.id,
         });
@@ -2501,9 +2503,16 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
           };
           let isConversationKept = false;
           /** Keeps what the model was given, so that the session can be opened with it again. */
-          const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, summaryId) => {
+          const onConversation: NativeDriverTurnCallbacks['onConversation'] = (messages, shortened) => {
             if (sink.isClosed() || !sink.getMessage(ctx.userMessageId)) return;
-            keepConversation(sink, dataDir, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, { startsTurn: !isConversationKept, summaryId });
+            const summary = shortened?.summary;
+            sink.db.transaction(() => {
+              keepConversation(sink, dataDir, { sessionId: ctx.session.id, turnId: ctx.turnId }, messages, {
+                startsTurn: !isConversationKept,
+                summaryId: shortened && (summary?.snapshotId ?? ''),
+              });
+              if (summary) addSummary(sink, summary);
+            })();
             isConversationKept = true;
             program.seenThrough = ctx.assistantMessageId;
           };

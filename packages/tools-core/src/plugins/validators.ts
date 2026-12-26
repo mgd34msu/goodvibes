@@ -45,6 +45,21 @@ export {
 
 export const LIMITED_PLUGIN_MEMORY_BYTES = 64 * 1024 * 1024;
 
+/**
+ * For a value that can be as large as the plugin's memory. What is there more than once in it counts each time, or a small one
+ * could become endless outside. In the sandbox a value in a list takes 8 bytes, and each list or object 48 more.
+ */
+export const WHOLE_PLUGIN_VALUE = {
+  maxStringChars: Infinity,
+  maxTotalChars: LIMITED_PLUGIN_MEMORY_BYTES,
+  maxValues: LIMITED_PLUGIN_MEMORY_BYTES / 8,
+  valuesPerObject: 7,
+} as const;
+
+/** For what a plugin asks for while it ends. */
+export const pluginIsEnding = (pluginId: string): Error =>
+  new Error(`Plugin "${pluginId}" is ending. It can still save what it wants to keep, but it can't run programs, send requests or events, or ask questions any more.`);
+
 /** For a call of a plugin that gives more than the plugin has room for. */
 export const tooLargeForPlugin = (what: string): Error =>
   new Error(`${what} doesn't fit into the plugin's sandbox, which has ${LIMITED_PLUGIN_MEMORY_BYTES / 1024 / 1024} MB of memory for the script and everything it works with.`);
@@ -1018,7 +1033,10 @@ export interface LoadLimitedPluginOptions {
   readonly memoryBytes?: number | undefined;
   /** Called when the plugin's own code begins to run. Reading, checking and compiling it, which takes longer the longer it is, are done then. */
   readonly onStart?: (() => void) | undefined;
-  /** Eight bytes shared with the thread of the service: whether the script has to stop, and how much is on its way (`UnderWay`). */
+  /**
+   * Three numbers shared with the thread of the service: whether the script has to stop, how much is on its way (`UnderWay`),
+   * and how often the sandbox has looked at the script's time.
+   */
   readonly interruptBuf?: SharedArrayBuffer | undefined;
   /** Execute QuickJS-WASM inside an isolated Bun Worker thread (defaults to `true` in `loadLimitedPluginInWorker`). */
   readonly useWorker?: boolean | undefined;
@@ -1044,7 +1062,10 @@ export interface SandboxedPluginInstance {
   /** What they name outside the plugin. */
   readonly leftOut: readonly LeftOutAddress[];
   readonly disposed: boolean;
+  /** The plugin has something to do when it ends. */
+  readonly hasDeactivate: boolean;
   emitEvent(eventName: string, payload: unknown): Promise<void>;
+  /** Has the plugin save what it wants to keep, and ends it. Until then it has its storage and files, but nothing else. */
   deactivate(): Promise<void>;
   dispose(): void;
 }

@@ -405,11 +405,41 @@ sub hand_over {
 }
 
 sub rename_with { return syscall($n{renameat2}, -100, $_[0], -100, $_[1], $_[2]) == 0 ? 0 : $! + 0 }
+
+# Asks GoodVibes about a path. It answers with what the list would have said about it, or with nothing. $pipes is how the
+# paths of the two pipes begin.
+my ($question, $answers);
+sub ask {
+  my ($pipes, $path) = @_;
+  # So that it is there in one piece. No path of Git's is as long.
+  return '' if length $path > 4000;
+  # When GoodVibes is gone, nobody waits: the first one can't be opened then, and the other one says that there is no more.
+  local $SIG{PIPE} = 'IGNORE';
+  if (!$answers) {
+    sysopen $question, "$pipes.asked", 04001 and sysopen my $in, "$pipes.told", 04000 or return '';
+    fcntl $in, 4, 0;
+    $answers = $in;
+  }
+  syswrite $question, "$path\0" or return '';
+  my $length = answered(4) // return '';
+  return answered(unpack 'L', $length) // '';
+}
+sub answered {
+  my ($count) = @_;
+  my $text = '';
+  while ($count) {
+    my $got = sysread $answers, $text, $count, length $text;
+    next if !defined $got && $! == 4;
+    return unless $got;
+    $count -= $got;
+  }
+  return $text;
+}
 `;
 
 /** The part of the helper in Perl that watches. */
 export const PERL_WATCHER = String.raw`
-my ($calls, $space, $own_space, $view, $whole, @top, %known, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, $has_own, %closed, @asked);
+my ($calls, $space, $own_space, $view, $whole, @top, %known, %watched, %made_in, %guarded, $asker, $request, %untold, @with_trees, @with_modules, %module_at, $has_own, %closed, @asked);
 my (@later, $found, $found_in, @shown_roots);
 # Told when somebody opens a file whose writers are just being looked for.
 $SIG{IO} = 'IGNORE';
@@ -423,11 +453,7 @@ sub watch {
     if ($kind eq 'fixed' || $kind eq 'hidden') { push @covers, { fixed => $kind eq 'fixed', root => $first, path => $second } }
     elsif ($kind eq 'later') { push @later, { root => $first, path => $second } }
     elsif ($kind eq 'found') { $found = $second; push @shown_roots, $first }
-    elsif ($kind eq 'never') { $folders[-1]{never}{$first} = 1 }
-    elsif ($kind eq 'trees') { $folders[-1]{own_tree} = $first; push @with_trees, $folders[-1] }
-    elsif ($kind eq 'project') { $folders[-1]{project} = 1 }
-    elsif ($kind eq 'of') { @{$folders[-1]}{'path', 'since'} = ($first, $second); $has_own = 1 }
-    else { push @folders, { git => $kind eq 'git', at => $first, path => $first, seen => $second, never => {} } }
+    else { note_folder(\@folders, $kind, $first, $second) }
   }
   # Folders stay open here.
   my $most = pack 'Q2', 0, 0;
@@ -449,13 +475,7 @@ sub watch {
   $whole = syscall($n{openat}, -100, $real, 0x280000, 0) if @with_trees || $has_own;
   open $space, '<', "/proc/$command/ns/mnt" or return 0;
   open $own_space, '<', '/proc/self/ns/mnt' or return 0;
-  for (@folders) {
-    my $is_there = hold($_);
-    if ($_->{git}) { $is_there or next; $_->{at} = $_->{real} }
-    my @s = stat $_->{at} or next;
-    $_->{disk} = $s[0];
-    $known{$s[1]} = $_;
-  }
+  for (@folders) { know($_) if hold($_) || !$_->{git} }
   $changes = syscall($n{inotify_init1}, 0x80800);
   for (grep { !$_->{git} } @folders) {
     # Where the folders of all running commands are.
@@ -469,6 +489,26 @@ sub watch {
   }
   cover_again($_) for @covers;
   return 1;
+}
+# What the list or GoodVibes says about a folder: a new one, or something about the last one.
+sub note_folder {
+  my ($all, $kind, $first, $second) = @_;
+  if ($kind eq 'never') { $all->[-1]{never}{$first} = 1 }
+  elsif ($kind eq 'trees') { $all->[-1]{own_tree} = $first; push @with_trees, $all->[-1] }
+  elsif ($kind eq 'asks') { $all->[-1]{asks} = $first; push @with_modules, $all->[-1] }
+  elsif ($kind eq 'settings') { $all->[-1]{copy} = { git => 1, path => $first, never => {}, inside => $all->[-1] } }
+  elsif ($kind eq 'project') { $all->[-1]{project} = 1 }
+  elsif ($kind eq 'of') { @{$all->[-1]}{'path', 'since'} = ($first, $second); $has_own = 1 }
+  else { push @$all, { git => $kind eq 'git', at => $first, path => $first, seen => $second, never => {} } }
+}
+# From now on, what the command does in it comes here.
+sub know {
+  my ($f) = @_;
+  $f->{at} = $f->{real} if $f->{git};
+  my @s = stat $f->{at} or return;
+  $f->{disk} = $s[0];
+  $known{$s[1]} = $f;
+  delete $f->{copy} if $f->{copy} && !hold($f->{copy});
 }
 # A real folder is opened once, and what the command does is done in the one that was opened. A command of another session can
 # put a link in its place, and this process gets further than the command.
@@ -592,8 +632,9 @@ sub act_more {
   return $number == $n{linkat} ? put_link(@given[0 .. 3]) : change_mode(@given);
 }
 
+# With $is_target, something is to be renamed to that: also to new settings for Git.
 sub place_of {
-  my ($folder, $at) = @_;
+  my ($folder, $at, $is_target) = @_;
   my $path = memory($at, 4096);
   return unless defined $path;
   $path = substr $path, 0, index($path, "\0");
@@ -605,27 +646,28 @@ sub place_of {
   my $start = ord $path == 47 ? $view : $folder == -100 ? "/proc/$asker/cwd" : "/proc/$asker/fd/$folder";
   my $above = $cut < 0 ? '' : '/' . substr $path, 0, $cut;
   # The two folders of the last call, see "between".
-  @asked = ($asked[-1] // (), "$start$above");
-  my @s = stat "$start$above";
+  my $dir = "$start$above";
+  @asked = ($asked[-1] // (), $dir);
+  my @s = stat $dir;
   if ($cut >= 0 && (!@s || $s[0] == $top[0])) {
     # A link on the way leads to nowhere from here, or to an empty folder, because this process sees other mounts.
-    my $whole = (ord $path == 47 ? '' : readlink($start) // return) . $above;
-    my ($root, $how) = (substr($view, 14) + 0, pack 'Q3', 0x280000, 0, 0x10);
-    my $open = syscall($n{openat2}, $root, $whole, $how, 24);
-    return if $open < 0;
-    @s = stat "/proc/self/fd/$open";
-    syscall($n{close}, $open);
+    my $open = open_in($view, (ord $path == 47 ? '' : readlink($start) // return) . $above) // return;
+    $dir = "/proc/self/fd/$open";
+    @s = stat $dir;
   }
   my $found = @s ? $known{$s[1]} : undef;
   $found = undef if $found && $found->{disk} != $s[0];
   if (!$found && @with_trees && @s) {
     my $seen = (ord $path == 47 ? '' : readlink($start) // '') . $above;
-    $found = place_in_trees($seen, @s) if $seen =~ m{/worktrees(?:/|\z)};
+    # Everything in the modules is read-only (30) until it is first used.
+    $found = place_in_modules($seen, @s) if @with_modules && syscall($n{faccessat}, -100, $dir, 2) != 0 && $! == 30;
+    $found = place_in_trees($seen, @s) if !$found && $seen =~ m{/worktrees(?:/|\z)};
   }
   # One that the command has closed to itself: the kernel says so.
   return if $found && !$found->{git} && ($s[2] & 0300) != 0300;
+  my $has_copy = $found && $found->{copy};
   # The folder with the worktrees can be made, and deleted while there is none in it.
-  return unless $found && (!$found->{never}{$name} || defined $found->{tree} || $name eq 'worktrees' && defined $found->{own_tree});
+  return unless $found && (!$found->{never}{$name} || defined $found->{tree} || $name eq 'worktrees' && defined $found->{own_tree} || $has_copy && $is_target && $name eq 'config');
   # A program in a sandbox of its own sees other mounts, and those count for it.
   my @space = stat "/proc/$asker/ns/mnt";
   my @its_top = stat "/proc/$asker/root";
@@ -633,7 +675,74 @@ sub place_of {
   my $same = substr $request, 0, 8;
   return unless ioctl $calls, 0x40082102, $same;
   follow($found) unless $found->{git};
+  # Git's settings are closed, and the command has a copy of them. Git writes new ones beside it, and so does whoever doesn't see
+  # that they are somewhere else.
+  return ($found->{copy}, $name) if $has_copy && ($name eq 'config.lock' || $is_target && $name eq 'config');
   return ($found, $name, $found->{never}{$name});
+}
+
+# The submodules of a repository: which of their Git folders this is, or a folder in one. There can be thousands of them, so
+# GoodVibes says what is closed in one when the command first changes something there.
+sub place_in_modules {
+  my ($path, @s) = @_;
+  my $open = open_in($view, $path) // return;
+  my $seen = readlink "/proc/self/fd/$open";
+  my ($g) = grep { index($seen, "$_->{seen}/modules/") == 0 } @with_modules or return;
+  my $m = module_with($seen) || begin_module($g, $seen) || return;
+  my $found = $m;
+  my ($rest, $first) = substr($seen, length $m->{seen}) =~ m{\A/(([^/]+).*)\z}s;
+  if (defined $rest) {
+    # The folders in it are open now, but not to a program that has been in one since before.
+    return if $m->{never}{$first};
+    $found = { git => 1, inside => $m, never => {}, seen => $seen };
+    hold_in($found, $m, $rest) or return;
+    push @opened, $found->{open};
+  }
+  return $found->{number} eq "$s[0] $s[1]" ? $found : undef;
+}
+# The submodule that is known for this path, or a folder in one with something closed in it. A submodule that has been
+# replaced isn't known any more, and one in its modules never was.
+sub module_with {
+  my ($seen) = @_;
+  for (my $at = $seen; $at ne ''; $at =~ s{/[^/]*\z}{}) {
+    my $m = $module_at{$at} or next;
+    return if index(substr($seen, length $at) . '/', '/modules/') == 0;
+    my @now = lstat $m->{path};
+    return $m if @now && "$now[0] $now[1]" eq $m->{number};
+    # What is known about its worktrees still needs the old one, so that stays open.
+    my @its = grep { $_->{module} == $m->{module} } values %module_at;
+    delete @known{map { (split / /, $_->{number})[1] } @its};
+    delete @module_at{map { $_->{seen} } @its};
+    @with_trees = grep { $_ != $m->{module} } @with_trees;
+    return;
+  }
+  return;
+}
+sub begin_module {
+  my ($g, $seen) = @_;
+  my @all = split /\0/, ask($g->{asks}, $seen);
+  my (@folders, @mounts);
+  while (@all) {
+    my ($kind, $first, $second) = (splice(@all, 0, 3), '', '');
+    if ($kind eq 'bind' || $kind eq 'link') { push @mounts, [$first, $second] } else { note_folder(\@folders, $kind, $first, $second) }
+  }
+  my $m = $folders[0] or return;
+  if (grep { !hold($_) } @folders) { @with_trees = grep { $_ != $m } @with_trees; return }
+  for (@folders) { $_->{module} = $m; $module_at{$_->{seen}} = $_; know($_) }
+  for my $f (@folders) {
+    # One with something closed further down stays as it is too, and what the command makes there comes here.
+    show_folders($f, sub { my $path = "$f->{seen}/$_[0]/"; return $f->{never}{$_[0]} || grep { index("$_->{seen}/", $path) == 0 } @folders });
+  }
+  show(@$_) for @mounts;
+  return module_with($seen);
+}
+# Shows the folders in a folder that is read-only as a whole, except for the closed ones.
+sub show_folders {
+  my ($f, $is_closed) = @_;
+  my $path = $f->{real};
+  opendir my $all, $path or return 0;
+  for (readdir $all) { show("$path/$_", "$f->{seen}/$_") if $_ ne '.' && $_ ne '..' && !-l "$path/$_" && -d _ && !$is_closed->($_) }
+  return 1;
 }
 
 # The worktrees of a repository: which of its folders this is, if it is one of those. Looked for each time, because
@@ -673,10 +782,7 @@ sub begin_tree {
   @$t{'git', 'seen'} = (1, "$t->{above}{seen}/$t->{tree}");
   # Another one may be there since it was looked at.
   hold_in($t, $t->{above}, $t->{tree}) && $t->{number} eq $number or return 0;
-  my $path = $t->{real};
-  opendir my $all, $path or return 0;
-  for (readdir $all) { show("$path/$_", "$t->{seen}/$_") if $_ ne '.' && $_ ne '..' && !-l "$path/$_" && -d _ && !is_closed_to($t, "/$_") }
-  return 1;
+  return show_folders($t, sub { return is_closed_to($t, "/$_[0]") });
 }
 # Opens a path to refer to it, from the top folder of the command or of the whole computer.
 sub open_in {
@@ -798,12 +904,14 @@ sub move {
   @asked = ();
   my ($f, $from, $is_closed) = place_of($folder, $at);
   return unless $f || $has_own;
-  my ($g, $to, $is_closed_to) = place_of($to_folder, $to_at);
-  return between(0, $f, $from, $folder, $at, $g, $to, $to_folder, $to_at, $flags) if !$f || !$g || $f != $g;
+  my ($g, $to, $is_closed_to) = place_of($to_folder, $to_at, !$flags);
+  # Two folders of one submodule, for a program that has been in one since before it was opened.
+  my $is_same = $f && $g && ($f == $g || !$f->{in_trees} && !$g->{in_trees} && $f->{git} && ($f->{inside} || $f) == ($g->{inside} || $g));
+  return between(0, $f, $from, $folder, $at, $g, $to, $to_folder, $to_at, $flags) unless $is_same;
   if ($f->{in_trees}) { my $error = move_in_tree($f, $from, $to, $flags); return $error if defined $error }
   elsif ($is_closed || $is_closed_to) { return }
+  return rename_with("$f->{real}/$from", "$g->{real}/$to", $flags) if $f->{git};
   my ($real, $real_to, $here, $here_to) = map { ("$_/$from", "$_/$to") } @$f{'real', 'at'};
-  return rename_with($real, $real_to, $flags) if $f->{git};
   return if $flags & ~3;
   my ($is_real, $is_real_to) = (shown($f, $from), shown($f, $to));
   return 2 unless defined $is_real;
@@ -988,9 +1096,11 @@ sub replace {
 
 sub make_file {
   my ($id, $folder, $at, $flags, $mode) = @_;
-  return unless $flags & 0100;
+  # Openings that make no file come here as well where there are submodules.
+  my $may_make = $flags & 0100;
+  return unless $may_make || @with_modules && $flags & 3;
   my ($f, $name, $is_closed) = place_of($folder, $at) or return;
-  return unless $f->{project} ? !defined shown($f, $name) : $f->{git} && !defined $f->{trees};
+  return unless $f->{project} ? $may_make && !defined shown($f, $name) : $f->{git} && !defined $f->{trees};
   return defined $f->{tree} ? open_in_tree($id, $f, $name, $flags) : () if $is_closed;
   my $path = "$f->{real}/$name";
   my @s = lstat $path;
@@ -1029,6 +1139,8 @@ sub change_mode {
   my ($folder, $at, $mode) = @_;
   my ($f, $name, $is_closed) = place_of($folder, $at) or return;
   return if !$f->{git} || $is_closed || defined $f->{trees};
+  # When a branch is deleted, Git gives a new file in such a worktree the permissions of the old one.
+  return 1 if $f->{in_trees} && $name !~ /\.lock\z/ && is_of_another($f->{inside} || $f);
   my $open = open_exactly_in($f->{real}, $name);
   return if $open < 0;
   my $error = chmod($mode & 07777, "/proc/self/fd/$open") ? 0 : $! + 0;
@@ -1439,6 +1551,39 @@ const handOver = (id, open, flags) => {
 };
 
 const renameWith = (from, to, flags) => (does("renameat2", -100, from, -100, to, flags) ? 0 : error);
+
+/**
+ * Asks GoodVibes about a path. It answers with what the list would have said about it, or with nothing. pipes is how the
+ * paths of the two pipes begin.
+ */
+let [question, answers] = [-1, -1];
+const ask = (pipes, path) => {
+  // So that it is there in one piece. No path of Git's is as long.
+  if (path.length > 4000) return "";
+  // When GoodVibes is gone, nobody waits: the first one can't be opened then, and the other one says that there is no more.
+  call("rt_sigaction", 13, new BigUint64Array([1n, 0n, 0n, 0n]), 0, 8);
+  if (question < 0) question = call("open", pipes + ".asked", 0o2004001, 0);
+  if (question >= 0 && answers < 0) {
+    answers = call("open", pipes + ".told", 0o2004000, 0);
+    call("fcntl", answers, 4, 0);
+  }
+  const text = Buffer.from(path + "\0", "latin1");
+  if (question < 0 || answers < 0 || call("write", question, text, text.length) < 0) return "";
+  const length = answered(4);
+  return length ? answered(length.readUInt32LE(0))?.toString("latin1") ?? "" : "";
+};
+const answered = (count) => {
+  const text = Buffer.alloc(count);
+  for (let at = 0; at < count;) {
+    const part = Buffer.alloc(count - at);
+    const got = call("read", answers, part, part.length);
+    if (got < 0 && error === 4) continue;
+    if (got <= 0) return null;
+    part.copy(text, at, 0, got);
+    at += got;
+  }
+  return text;
+};
 `;
 
 /**
@@ -1610,7 +1755,7 @@ call("prctl", 4, 0, 0, 0, 0);
 
 let [changes, mustLook, whole, view, top, space, ownSpace, asker, request] = [-1, false, -1];
 const [known, watched, madeIn, guarded, untold] = [new Map(), new Map(), new Map(), new Map(), new Map()];
-const [withTrees, opened] = [[], []];
+const [withTrees, withModules, moduleAt, opened] = [[], [], new Map(), []];
 const closed = new Set();
 let [hasOwn, asked] = [false, []];
 const [later, shownRoots] = [[], []];
@@ -1627,11 +1772,7 @@ const watch = () => {
     if (kind === "fixed" || kind === "hidden") covers.push({ isFixed: kind === "fixed", root: first, path: second, wasOpen: new Set() });
     else if (kind === "later") later.push({ root: first, path: second, wasOpen: new Set() });
     else if (kind === "found") { found = second; shownRoots.push(first); }
-    else if (kind === "never") folders.at(-1).never.add(first);
-    else if (kind === "trees") { folders.at(-1).ownTree = first; withTrees.push(folders.at(-1)); }
-    else if (kind === "project") folders.at(-1).isProject = true;
-    else if (kind === "of") { Object.assign(folders.at(-1), { path: first, since: second }); hasOwn = true; }
-    else folders.push({ isGit: kind === "git", at: first, path: first, real: "/proc/self/fd/none", seen: second, never: new Set(), put: new Map(), carried: new Map() });
+    else noteFolder(folders, kind, first, second);
   }
   // Folders stay open here.
   const most = new BigUint64Array(2);
@@ -1650,12 +1791,7 @@ const watch = () => {
   space = call("open", "/proc/" + command + "/ns/mnt", 0x80000, 0);
   ownSpace = call("open", "/proc/self/ns/mnt", 0x80000, 0);
   if (space < 0 || ownSpace < 0) return false;
-  for (const f of folders) {
-    const isThere = hold(f);
-    if (f.isGit) { if (!isThere) continue; f.at = f.real; }
-    const s = stat(f.at);
-    if (s) known.set(folderKey(s), f);
-  }
+  for (const f of folders) if (hold(f) || !f.isGit) know(f);
   changes = call("inotify_init1", 0x80800);
   for (const f of folders.filter(({ isGit }) => !isGit)) {
     // Where the folders of all running commands are.
@@ -1669,6 +1805,24 @@ const watch = () => {
   }
   for (const cover of covers) coverAgain(cover, false);
   return true;
+};
+// What the list or GoodVibes says about a folder: a new one, or something about the last one.
+const noteFolder = (folders, kind, first, second) => {
+  const f = folders.at(-1);
+  if (kind === "never") f.never.add(first);
+  else if (kind === "trees") { f.ownTree = first; withTrees.push(f); }
+  else if (kind === "asks") { f.asks = first; withModules.push(f); }
+  else if (kind === "settings") f.copy = { isGit: true, path: first, never: new Set(), inside: f };
+  else if (kind === "project") f.isProject = true;
+  else if (kind === "of") { Object.assign(f, { path: first, since: second }); hasOwn = true; }
+  else folders.push({ isGit: kind === "git", at: first, path: first, real: "/proc/self/fd/none", seen: second, never: new Set(), put: new Map(), carried: new Map() });
+};
+// From now on, what the command does in it comes here.
+const know = (f) => {
+  if (f.isGit) f.at = f.real;
+  const s = stat(f.at);
+  if (s) known.set(folderKey(s), f);
+  if (f.copy && !hold(f.copy)) delete f.copy;
 };
 // A real folder is opened once, and what the command does is done in the one that was opened. A command of another session can
 // put a link in its place, and this process gets further than the command.
@@ -1780,7 +1934,8 @@ const actMore = (number, given, how) => {
   return number === n.linkat ? putLink(...given.slice(0, 4)) : changeMode(given[0], given[1], how(2));
 };
 
-const placeOf = (given, at) => {
+// With isTarget, something is to be renamed to that: also to new settings for Git.
+const placeOf = (given, at, isTarget = false) => {
   const path = textAt(at)?.replace(/\/+$/, "");
   if (path === undefined) return null;
   const cut = path.lastIndexOf("/");
@@ -1791,32 +1946,93 @@ const placeOf = (given, at) => {
   const start = isWhole ? view : folder === -100 ? "/proc/" + asker + "/cwd" : "/proc/" + asker + "/fd/" + folder;
   const above = cut < 0 ? "" : "/" + path.slice(0, cut);
   // The two folders of the last call, see "between".
-  asked = [...asked.slice(-1), start + above];
-  let s = stat(start + above);
+  let dir = start + above;
+  asked = [...asked.slice(-1), dir];
+  let s = stat(dir);
   if (cut >= 0 && (!s || s.disk === top.disk)) {
     // A link on the way leads to nowhere from here, or to an empty folder, because this process sees other mounts.
     const from = isWhole ? "" : readlink(start);
-    if (from === null) return null;
-    const open = call("openat2", Number(view.slice(14)), from + above, new BigUint64Array([0x280000n, 0n, 0x10n]), 24);
+    const open = from === null ? -1 : openIn(view, from + above);
     if (open < 0) return null;
-    s = stat("/proc/self/fd/" + open);
-    call("close", open);
+    dir = "/proc/self/fd/" + open;
+    s = stat(dir);
   }
   let f = s ? known.get(folderKey(s)) : undefined;
   if (!f && s && withTrees.length) {
     const seen = (isWhole ? "" : readlink(start) ?? "") + above;
-    if (/\/worktrees(?:\/|$)/.test(seen)) f = placeInTrees(seen, s);
+    // Everything in the modules is read-only (30) until it is first used.
+    if (withModules.length && !does("faccessat", -100, dir, 2) && error === 30) f = placeInModules(seen, s);
+    if (!f && /\/worktrees(?:\/|$)/.test(seen)) f = placeInTrees(seen, s);
   }
   // One that the command has closed to itself: the kernel says so.
   if (f && !f.isGit && (s.permissions & 0o300) !== 0o300) return null;
+  const isOfCopy = Boolean(f?.copy) && (name === "config.lock" || (isTarget && name === "config"));
   // The folder with the worktrees can be made, and deleted while there is none in it.
-  if (!f || (f.never.has(name) && f.tree === undefined && !(name === "worktrees" && f.ownTree !== undefined))) return null;
+  if (!f || (f.never.has(name) && f.tree === undefined && !(name === "worktrees" && f.ownTree !== undefined) && !isOfCopy)) return null;
   // A program in a sandbox of its own sees other mounts, and those count for it.
   const [its, own, itsTop] = [stat("/proc/" + asker + "/ns/mnt"), stat("/proc/self/fd/" + space), stat("/proc/" + asker + "/root")];
   if (!its || !itsTop || its.number !== own.number || !isSame(itsTop, top)) return null;
   if (call("ioctl", listener, 0x40082102, Buffer.from(request.subarray(0, 8))) < 0) return null;
   if (!f.isGit) follow(f);
-  return [f, name, f.never.has(name)];
+  // Git's settings are closed, and the command has a copy of them. Git writes new ones beside it, and so does whoever doesn't
+  // see that they are somewhere else.
+  return isOfCopy ? [f.copy, name, false] : [f, name, f.never.has(name)];
+};
+
+// The submodules of a repository: which of their Git folders this is, or a folder in one. There can be thousands of them, so
+// GoodVibes says what is closed in one when the command first changes something there.
+const placeInModules = (path, s) => {
+  const open = openIn(view, path);
+  const seen = open < 0 ? "" : readlink("/proc/self/fd/" + open) ?? "";
+  const g = withModules.find((one) => seen.startsWith(one.seen + "/modules/"));
+  const m = g && (moduleWith(seen) ?? beginModule(g, seen));
+  if (!m) return;
+  const rest = seen.slice(m.seen.length + 1);
+  let f = m;
+  if (rest !== "") {
+    // The folders in it are open now, but not to a program that has been in one since before.
+    if (m.never.has(rest.split("/")[0])) return;
+    f = { isGit: true, inside: m, never: new Map(), seen };
+    if (!holdIn(f, m, rest)) return;
+    opened.push(f.open);
+  }
+  return f.key === folderKey(s) ? f : undefined;
+};
+// The submodule that is known for this path, or a folder in one with something closed in it. A submodule that has been
+// replaced isn't known any more, and one in its modules never was.
+const moduleWith = (seen) => {
+  for (let at = seen; at !== ""; at = at.slice(0, at.lastIndexOf("/"))) {
+    const m = moduleAt.get(at);
+    if (!m) continue;
+    if ((seen.slice(at.length) + "/").startsWith("/modules/")) return;
+    const now = lstat(m.path);
+    if (now && folderKey(now) === m.key) return m;
+    // What is known about its worktrees still needs the old one, so that stays open.
+    for (const one of [...moduleAt.values()].filter(({ module }) => module === m.module)) { moduleAt.delete(one.seen); known.delete(one.key); }
+    withTrees.splice(withTrees.indexOf(m.module), 1);
+    return;
+  }
+};
+const beginModule = (g, seen) => {
+  const [folders, mounts] = [[], []];
+  const parts = ask(g.asks, seen).split("\0");
+  for (let i = 0; i + 2 < parts.length; i += 3) {
+    const [kind, first, second] = parts.slice(i, i + 3);
+    if (kind === "bind" || kind === "link") mounts.push([first, second]);
+    else noteFolder(folders, kind, first, second);
+  }
+  const m = folders[0];
+  if (!m) return;
+  if (!folders.every(hold)) { withTrees.splice(withTrees.indexOf(m), 1); return; }
+  for (const f of folders) { f.module = m; moduleAt.set(f.seen, f); know(f); }
+  // One with something closed further down stays as it is too, and what the command makes there comes here.
+  for (const f of folders) showFolders(f, (name) => f.never.has(name) || folders.some((one) => (one.seen + "/").startsWith(f.seen + "/" + name + "/")));
+  for (const mount of mounts) show(...mount);
+  return moduleWith(seen);
+};
+// Shows the folders in a folder that is read-only as a whole, except for the closed ones.
+const showFolders = (f, isClosed) => {
+  for (const name of namesIn(f.real)) if (lstat(f.real + "/" + name)?.isFolder && !isClosed(name)) show(f.real + "/" + name, f.seen + "/" + name);
 };
 
 // The worktrees of a repository: which of its folders this is, if it is one of those. Looked for each time, because
@@ -1854,7 +2070,7 @@ const beginTree = (t) => {
   Object.assign(t, { isGit: true, seen: t.above.seen + "/" + t.tree });
   // Another one may be there since it was looked at.
   if (!holdIn(t, t.above, t.tree) || t.key !== key) return false;
-  for (const name of namesIn(t.real)) if (lstat(t.real + "/" + name)?.isFolder && !isClosedTo(t, "/" + name)) show(t.real + "/" + name, t.seen + "/" + name);
+  showFolders(t, (name) => isClosedTo(t, "/" + name));
   return true;
 };
 // Opens a path to refer to it, from the top folder of the command or of the whole computer.
@@ -1976,14 +2192,16 @@ const move = (folder, at, toFolder, toAt, flags) => {
   asked = [];
   const found = placeOf(folder, at);
   if (!found && !hasOwn) return;
-  const foundTo = placeOf(toFolder, toAt);
-  if (!found || !foundTo || found[0] !== foundTo[0]) return between(false, found, folder, at, foundTo, toFolder, toAt, flags);
+  const foundTo = placeOf(toFolder, toAt, !flags);
+  // Two folders of one submodule, for a program that has been in one since before it was opened.
+  const isSameModule = (one, other) => one.isGit && !one.inTrees && !other.inTrees && (one.inside ?? one) === (other.inside ?? other);
+  if (!found || !foundTo || (found[0] !== foundTo[0] && !isSameModule(found[0], foundTo[0]))) return between(false, found, folder, at, foundTo, toFolder, toAt, flags);
   const [f, from] = found;
-  const to = foundTo[1];
+  const [g, to] = foundTo;
   if (f.inTrees) { const answer = moveInTree(f, from, to, flags); if (answer !== undefined) return answer; }
   else if (found[2] || foundTo[2]) return;
+  if (f.isGit) return renameWith(f.real + "/" + from, g.real + "/" + to, flags);
   const [real, realTo, here, hereTo] = [f.real, f.at].flatMap((path) => [path + "/" + from, path + "/" + to]);
-  if (f.isGit) return renameWith(real, realTo, flags);
   if (flags & ~3) return;
   const [isReal, isRealTo] = [shown(f, from), shown(f, to)];
   if (isReal === undefined) return 2;
@@ -2152,9 +2370,11 @@ const replace = (f, from, to, name) => {
 };
 
 const createFile = (id, folder, at, flags, mode) => {
-  if (!(flags & 0o100)) return;
+  // Openings that make no file come here as well where there are submodules.
+  const mayMake = Boolean(flags & 0o100);
+  if (!mayMake && !(withModules.length && flags & 3)) return;
   const found = placeOf(folder, at);
-  if (!found || !(found[0].isProject ? shown(found[0], found[1]) === undefined : found[0].isGit && found[0].trees === undefined)) return;
+  if (!found || !(found[0].isProject ? mayMake && shown(found[0], found[1]) === undefined : found[0].isGit && found[0].trees === undefined)) return;
   if (found[2]) return found[0].tree === undefined ? undefined : openInTree(id, found[0], found[1], flags);
   const path = found[0].real + "/" + found[1];
   const s = lstat(path);
@@ -2189,6 +2409,8 @@ const makeFolder = (folder, at, mode) => {
 const changeMode = (folder, at, mode) => {
   const found = placeOf(folder, at);
   if (!found?.[0].isGit || found[2] || found[0].trees !== undefined) return;
+  // When a branch is deleted, Git gives a new file in such a worktree the permissions of the old one.
+  if (found[0].inTrees && !found[1].endsWith(".lock") && isOfAnother(found[0].inside ?? found[0])) return 1;
   const open = openExactlyIn(found[0].real, found[1]);
   if (open < 0) return;
   const result = does("chmod", "/proc/self/fd/" + open, mode & 0o7777) ? 0 : error;

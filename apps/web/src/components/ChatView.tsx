@@ -1,4 +1,4 @@
-import { Fragment, Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent } from 'react';
 import {
   ArrowUp,
   Camera,
@@ -90,6 +90,7 @@ import { evaluateChatSearchKeydown } from '../lib/keyboard-shortcut-guards.ts';
 import { captureDesktopScreenshot, type DesktopScreenshotResult } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
 import { dropArrived, endSending, forgetUnanswered, keyOfSending, useDraft, type DraftFile } from '../lib/drafts.ts';
+import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { hasOpenModal } from '../lib/modal-portal.ts';
 import { keepNoticesAbove } from '../lib/notice-place.ts';
 import { useChatHistory, useKeptMatch } from '../lib/older-messages.ts';
@@ -1000,7 +1001,7 @@ export function ChatView(props: {
       };
       if (!standsInMessage(file.size, [...attachments, ...next])) {
         // So that it is here when the message goes out.
-        void import('../lib/large-files.ts').catch(() => {});
+        void loadPart(() => import('../lib/large-files.ts')).catch(() => {});
         next.push({ ...about, content: file });
         continue;
       }
@@ -1016,7 +1017,7 @@ export function ChatView(props: {
     setAttachments((prev) => prev.filter((a) => a.id !== file.id));
     if (file.content === undefined || !client || !activeSessionId) return;
     // What was sent of it before a stop goes too.
-    void import('../lib/large-files.ts').then(({ dropLargeFile }) => dropLargeFile(client, activeSessionId, file)).catch(() => {});
+    void loadPart(() => import('../lib/large-files.ts')).then(({ dropLargeFile }) => dropLargeFile(client, activeSessionId, file)).catch(() => {});
   };
 
   const handleSend = async (steer = false): Promise<void> => {
@@ -1059,7 +1060,7 @@ export function ChatView(props: {
       if (!sid || !isCurrent()) return;
       const isSteer = steer && isTurnActive;
       const files = sending.files.some((file) => file.content)
-        ? await (await import('../lib/large-files.ts')).sendFilesOf(reqClient, sid, sending)
+        ? await (await loadPart(() => import('../lib/large-files.ts'))).sendFilesOf(reqClient, sid, sending)
         : sending.files;
       if (!files) return;
       const content = raw || `Attached ${files.map((file) => file.name).join(', ')}`;

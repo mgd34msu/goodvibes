@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   DriverIdSchema,
@@ -13,7 +13,7 @@ import {
   type RoomParticipantRole,
   type RoomRecord,
 } from '@goodvibes/contracts';
-import type { ShareLinkStore } from '@goodvibes/mod-remote-access';
+import type { ShareLinkRecord, ShareLinkStore } from '@goodvibes/mod-remote-access';
 import {
   assertPrincipalCanAccessSession,
   buildDefaultExportRedactionContext,
@@ -30,8 +30,10 @@ import {
   registerPrincipalRedactionProvider,
   requestPrincipalStorage,
   securityHeaders,
+  SHARE_COOKIE,
   toPrincipalKey,
   type AuthPrincipal,
+  type BrowserSessionEntry,
 } from './auth-principals.ts';
 import { changeLevelOf } from './chat-level.ts';
 import type { DaemonContext } from './daemon-context.ts';
@@ -99,7 +101,12 @@ export interface DaemonShareAndRoomsService {
   readonly registerRpcs: (ctx: ModuleContext) => void;
   readonly handleShareRedeem: (req: Request, helpers: HttpRequestHelpers) => Promise<Response>;
   readonly isShareLinkActive: (shareId: string) => boolean;
+  /** The sign-in of a browser that a share link let in before the last restart. */
+  readonly restoreShareSignIn: (cookie: string) => BrowserSessionEntry | null;
+  readonly forgetShareSignIn: (cookie: string) => void;
 }
+
+const hashOf = (cookie: string): string => createHash('sha256').update(cookie).digest('hex');
 
 function parseJsonStringArray(raw: string | null): string[] | undefined {
   if (!raw) return undefined;
@@ -237,6 +244,60 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       return row.expires_at > now;
     } catch {
       return false;
+    }
+  };
+
+  const guestOf = (link: Pick<ShareLinkRecord, 'id' | 'role' | 'sessionId' | 'roomId' | 'expiresAt'>): AuthPrincipal => {
+    const session = daemon.sink.getSession(link.sessionId);
+    const guest: AuthPrincipal = {
+      kind: 'guest',
+      shareId: link.id,
+      role: link.role,
+      sessionId: link.sessionId,
+      ...(link.roomId ? { roomId: link.roomId } : {}),
+      ...(session ? { workspaceId: session.projectId } : {}),
+      authSource: 'share-link',
+      expiresAt: link.expiresAt,
+      credentialExpiresAt: link.expiresAt,
+    };
+    registerPrincipalRedactionProvider(guest, () =>
+      buildDefaultExportRedactionContext({
+        profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
+      }),
+    );
+    return guest;
+  };
+
+  const restoreShareSignIn = (cookie: string): BrowserSessionEntry | null => {
+    try {
+      const row = daemon.sink.db
+        .query<{ id: string; role: string; session_id: string; room_id: string | null; link_ends: number; ends: number }, [string, number]>(
+          `SELECT l.id, l.role, l.session_id, l.room_id, l.expires_at AS link_ends, s.expires_at AS ends
+           FROM mod_share_link_sign_ins s JOIN mod_share_links l ON l.id = s.share_id
+           WHERE s.cookie_hash = ? AND s.expires_at > ?`,
+        )
+        .get(hashOf(cookie), daemon.clockNow());
+      const role = GuestAccessRoleSchema.safeParse(row?.role);
+      if (!row || !role.success || !isShareLinkActive(row.id)) return null;
+      const principal = guestOf({
+        id: row.id,
+        role: role.data,
+        sessionId: row.session_id,
+        ...(row.room_id !== null ? { roomId: row.room_id } : {}),
+        expiresAt: row.link_ends,
+      });
+      return { rawToken: '', principal, authSource: 'share-link', principalKey: toPrincipalKey(principal), expiresAt: row.ends };
+    } catch {
+      // Nobody has opened a share link here yet.
+      return null;
+    }
+  };
+
+  const forgetShareSignIn = (cookie: string): void => {
+    try {
+      daemon.sink.db.query('DELETE FROM mod_share_link_sign_ins WHERE cookie_hash = ?').run(hashOf(cookie));
+    } catch {
+      // As above.
     }
   };
 
@@ -406,24 +467,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     }
 
     const link = redeemed.link;
-    const targetSession = daemon.sink.getSession(link.sessionId);
-    const guestPrincipal: AuthPrincipal = {
-      kind: 'guest',
-      shareId: link.id,
-      role: link.role,
-      sessionId: link.sessionId,
-      ...(link.roomId ? { roomId: link.roomId } : {}),
-      ...(targetSession ? { workspaceId: targetSession.projectId } : {}),
-      authSource: 'share-link',
-      expiresAt: link.expiresAt,
-      credentialExpiresAt: link.expiresAt,
-    };
-    registerPrincipalRedactionProvider(guestPrincipal, () =>
-      buildDefaultExportRedactionContext({
-        profileValues: daemon.live.ownerProfileStore?.exportMaskValues() ?? [],
-      }),
-    );
-
+    const guestPrincipal = guestOf(link);
     const principalKey = toPrincipalKey(guestPrincipal);
     const reqOrigin = req.headers.get('origin')?.trim() || null;
 
@@ -490,6 +534,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
       principalKey,
       expiresAt: cookieExpiresAt,
     });
+    (await getShareStore()).keepSignIn(sessionCookie, link.id, cookieExpiresAt);
 
     let wsTicket: string | undefined;
     if (includeTicket) {
@@ -532,7 +577,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
           status: 200,
           headers: {
             'cache-control': 'no-store',
-            'set-cookie': `gv_session=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secureAttr}`,
+            'set-cookie': `${SHARE_COOKIE}=${sessionCookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secureAttr}`,
             ...securityHeaders(),
           },
         },
@@ -1180,5 +1225,7 @@ export function createDaemonShareAndRoomsService(daemon: DaemonContext): DaemonS
     registerRpcs,
     handleShareRedeem,
     isShareLinkActive,
+    restoreShareSignIn,
+    forgetShareSignIn,
   };
 }

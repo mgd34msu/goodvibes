@@ -5,6 +5,7 @@ import {
   resolveFetchImpl,
 } from './mobile-adapter.ts';
 import { deriveHttpBaseUrl, getRouteKey, type ClientRoute } from './routes.ts';
+import { shareHeaders } from './share-sign-in.ts';
 import { measureUtf8Bytes } from './wire-compact.ts';
 import {
   buildRelativeSsePath,
@@ -43,6 +44,7 @@ export async function dialSseRoute(
   signal.addEventListener('abort', onOuterAbort, { once: true });
   const headers: Record<string, string> = {
     Accept: 'text/event-stream',
+    ...shareHeaders(ctx.options, base),
   };
   const routeToken = ctx.getTokenForRoute(route);
   if (routeToken) {
@@ -121,6 +123,7 @@ export async function connectSse(
   ctx.sseAbort = abort;
   const headers: Record<string, string> = {
     Accept: 'text/event-stream',
+    ...shareHeaders(ctx.options, ctx.resolveCurrentHttpBaseUrl()),
   };
   const routeToken = ctx.getTokenForRoute(streamRoute);
   if (routeToken) {

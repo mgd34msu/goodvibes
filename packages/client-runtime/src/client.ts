@@ -78,6 +78,7 @@ import {
   setOwnRecordEntry,
   type ClientRuntimeState,
 } from './state-reducer.ts';
+import { shareHeaders } from './share-sign-in.ts';
 import { seekSocket } from './socket-seek.ts';
 import {
   DEFAULT_STREAM_BUDGET_WINDOW_MS,
@@ -434,7 +435,7 @@ export class GoodVibesClient {
   /** The daemon restarted: from here on the client talks to this address with this key, and with no other. */
   private applyAccess(access: ClientAccess): void {
     const t = this.transport;
-    this.authToken = access.token;
+    this.authToken = access.token || undefined;
     if (t.activeRoute && normalizeEndpointUrlForMatch(t.activeRoute.url) === normalizeEndpointUrlForMatch(access.wsUrl)) return;
     const route: ClientRoute = {
       id: t.activeRoute?.id ?? 'default',
@@ -447,6 +448,13 @@ export class GoodVibesClient {
     this.boundEndpointKeys = new Set(computeRouteEndpointIdentityKeys([route], t.relayOptions));
     t.routeSelector.setRoutes([route], this.environmentId);
     t.activeRoute = route;
+  }
+
+  /** Connects to the same service with another key or address, and keeps everything it holds. */
+  async goOnWith(access: ClientAccess): Promise<void> {
+    this.applyAccess(access);
+    if (this.transport.closed) await this.connect();
+    else await this.resume();
   }
 
   getStreamBudgetSnapshot(): StreamBudgetSnapshot {
@@ -1132,6 +1140,7 @@ export class GoodVibesClient {
         }
         return fetchFn(`${base}${path}`, {
           ...init,
+          headers: { ...init.headers as Record<string, string> | undefined, ...shareHeaders(this.options, base) },
           ...(hasBrowserWindow() ? { credentials: 'include' as RequestCredentials } : {}),
         });
       };
@@ -1689,7 +1698,7 @@ export class GoodVibesClient {
     }
     const fetchFn = resolveFetchImpl(this.options.fetchImpl);
     try {
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = shareHeaders(this.options, logoutBase);
       if (logoutToken) headers['Authorization'] = `Bearer ${logoutToken}`;
       const res = await fetchFn(`${logoutBase}/api/logout`, {
         method: 'POST',

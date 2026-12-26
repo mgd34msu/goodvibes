@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Cpu, KeyRound, LogOut, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, ShieldAlert, Sparkles, Trash2, Upload, Volume2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
@@ -17,6 +17,7 @@ import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechL
 import { USAGE_SWITCHES } from '@goodvibes/contracts/usage';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { assessPairingOrigin, getDefaultPairingOrigin, savePairingOrigin } from '../lib/pairing-origin.ts';
 import { dispatchPermissionModeChange } from '../lib/permission-mode-guard.ts';

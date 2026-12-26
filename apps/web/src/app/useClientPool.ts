@@ -13,6 +13,7 @@ import {
   createInitialClientState,
   parseRelayPairingPayload,
   relayBase64UrlDecode,
+  type ClientAccess,
   type ClientRelayOptions,
   type ClientRoute,
   type EnvironmentMembershipNode,
@@ -28,7 +29,6 @@ import type { ClusterNodeRouteEntry } from '../lib/cluster-routes.ts';
 import type { PluginPromptItem } from '../components/Overlays.tsx';
 import {
   bootstrapLocalLoopbackSessionDetailed,
-  clearLocalReauthReloadGuard,
   defaultSameOriginWsUrl,
   discoverLocalDaemon,
   isLoopbackBrowserOrigin,
@@ -36,12 +36,12 @@ import {
   listDesktopHosts,
   parseSafeDaemonUrl,
   resolveDaemonConnection,
-  triggerGuardedLocalReauthReload,
   validateDaemonWsUrl,
   type DesktopHostProfile,
   type ResolvedDaemonConnection,
 } from '../lib/desktop-bridge.ts';
 import { forgetDraft } from '../lib/drafts.ts';
+import { noteServiceAway } from '../lib/lazy-part.ts';
 import type { PhoneNodeExecutor } from '../lib/phone-node.ts';
 import {
   applyPluginStatusUpdate,
@@ -56,6 +56,7 @@ import {
   isPushOwnedByClient,
   resolvePushHostScope,
 } from '../lib/push-scope.ts';
+import { checkForPwaUpdate } from '../lib/pwa.ts';
 import {
   forgetRelayPairing,
   keepRelayPairing,
@@ -71,6 +72,7 @@ import {
   safeRemoveSessionStorage,
   safeSetSessionStorage,
 } from '../lib/safe-browser.ts';
+import { forgetShareSignIn, hasShareSignIn, isSharePage, setSharePageState, sharePageState } from '../lib/share-page.ts';
 import {
   clearCachedStepUpWsTickets,
   createStepUpAwareClientProxy,
@@ -152,7 +154,8 @@ export interface UseClientPoolResult {
   readonly pluginStatuses: readonly PluginStatusEntry[];
   readonly pluginWidgets: readonly PluginWidgetEntry[];
   readonly syncClusterRoutesToPool: (routes: readonly ClusterNodeRouteEntry[]) => void;
-  readonly handleReconnect: (wsUrl: string, token: string) => void;
+  /** `shareLink`: a share link has let the page in. */
+  readonly handleReconnect: (wsUrl: string, token: string, shareLink?: boolean) => void;
   readonly handleReconnectRelay: (
     relay: ParsedRelayPairingPayload,
     token: string,
@@ -308,6 +311,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
           sessionPartChars: 150_000,
           showsFiles: true,
           fetchImpl: createStepUpAwareFetch(),
+          isSharePage: () => sharePageState() !== undefined,
         },
       });
       poolRef.current = pool;
@@ -522,12 +526,9 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         isDefaultLocalTarget
         || (!isTauriDesktop() && initialValidated.ok && initialValidated.isSameOrigin)
         || Boolean(cfg.discoveryPending);
-      if (!isTauriDesktop() && !cfg.token && !cfg.blockedExternalWs && !initialPairPendingRef.current && isLoopbackBrowserOrigin() && isDefaultLocalTarget) {
-        const boot = await bootstrapLocalLoopbackSessionDetailed({ signal: abortCtrl.signal });
+      if (!isTauriDesktop() && !cfg.token && !cfg.blockedExternalWs && !initialPairPendingRef.current && !sharePageState() && isLoopbackBrowserOrigin() && isDefaultLocalTarget) {
+        await bootstrapLocalLoopbackSessionDetailed({ signal: abortCtrl.signal });
         if (isStaleBootstrap()) return;
-        if (boot.status === 'stale-nonce' && triggerGuardedLocalReauthReload()) {
-          return;
-        }
       }
       manualRemoteOverrideRef.current = !cfg.discoveryPending && !isDefaultLocalTarget;
       const savedEnvId = safeGetSessionStorage('gv_env_id')?.trim();
@@ -735,11 +736,21 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     };
   }, [clientRef, signedOut]);
 
+  // The service can have been updated while it was away. The page then offers to load its new version.
+  const wasConnectedRef = useRef(false);
   useEffect(() => {
-    if (connection === 'connected') {
-      clearLocalReauthReloadGuard();
-    }
+    noteServiceAway(wasConnectedRef.current && connection !== 'connected');
+    if (connection !== 'connected') return;
+    if (wasConnectedRef.current) void checkForPwaUpdate().catch(() => {});
+    wasConnectedRef.current = true;
   }, [connection]);
+
+  /** The service on screen has another key or address now. Connects with them and leaves every screen as it is. */
+  const goOnWith = useCallback((access: ClientAccess): void => {
+    const envId = activeEnvIdRef.current;
+    activeConnectionTargetRef.current = { envId, wsUrl: access.wsUrl, token: access.token || undefined };
+    void poolRef.current?.goOnWith(envId, access).catch(() => {});
+  }, [activeEnvIdRef]);
 
   // If the local daemon restarts while a loopback browser tab is open, its in-memory session
   // cookie expires with 401; transparently re-establish a local same-origin session and reconnect.
@@ -751,21 +762,33 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     if (
       !isSessionRefused
       || isTauriDesktop()
-      || !isLoopbackBrowserOrigin()
       || signedOut
       || pendingPair !== null
-      || manualRemoteOverrideRef.current
       || manualExplicitTokenRef.current.has('default')
       || activeEnvId !== 'default'
       || activeEnvIdRef.current !== 'default'
     ) {
       return undefined;
     }
+    if (isSharePage()) {
+      forgetShareSignIn();
+      return undefined;
+    }
+    /** A tab opened later in a browser that a share link let in. */
+    const joinByLink = (): void => {
+      if (wasConnectedRef.current || sharePageState() || !hasShareSignIn()) return;
+      setSharePageState('joined');
+      goOnWith({ wsUrl: defaultSameOriginWsUrl(), token: '' });
+    };
+    if (!isLoopbackBrowserOrigin() || manualRemoteOverrideRef.current) {
+      joinByLink();
+      return undefined;
+    }
     const reqEpoch = hostEpochRef.current;
     let cancelled = false;
     let isBusy = false;
     const signInAgain = async (): Promise<void> => {
-      if (isBusy || Date.now() - lastLocalReauthAttemptRef.current < 5_000) return;
+      if (isBusy || sharePageState() || Date.now() - lastLocalReauthAttemptRef.current < 5_000) return;
       lastLocalReauthAttemptRef.current = Date.now();
       isBusy = true;
       const res = await bootstrapLocalLoopbackSessionDetailed({ preferFreshNonce: true });
@@ -774,6 +797,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         cancelled
         || hostEpochRef.current !== reqEpoch
         || signedOutRef.current
+        || sharePageState()
         || manualRemoteOverrideRef.current
         || manualExplicitTokenRef.current.has('default')
         || activeEnvIdRef.current !== 'default'
@@ -782,9 +806,9 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       }
       if (res.ok) {
         safeRemoveSessionStorage('gv_ws_token');
-        connectClient(defaultSameOriginWsUrl(), undefined, { forceReset: true });
-      } else if (res.status === 'stale-nonce') {
-        triggerGuardedLocalReauthReload();
+        goOnWith({ wsUrl: defaultSameOriginWsUrl(), token: '' });
+      } else if (res.status === 'refused') {
+        joinByLink();
       }
     };
     void signInAgain();
@@ -793,7 +817,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeEnvId, activeEnvIdRef, connectClient, hostEpochRef, isSessionRefused, pendingPair, signedOut]);
+  }, [activeEnvId, activeEnvIdRef, goOnWith, hostEpochRef, isSessionRefused, pendingPair, signedOut]);
 
   // A pairing over the relay that is refused stays refused, as after its device was removed in GoodVibes.
   useEffect(() => {
@@ -851,7 +875,8 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         if (currentRawClient && sameUrl && sameToken) {
           return;
         }
-        connectClient(info.wsUrl, info.token, { label: 'Local Daemon', forceReset: true });
+        if (currentRawClient) goOnWith({ wsUrl: info.wsUrl, token: nextToken ?? '' });
+        else connectClient(info.wsUrl, info.token, { label: 'Local Daemon', forceReset: true });
       } finally {
         polling = false;
       }
@@ -863,7 +888,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       cancelled = true;
       clearInterval(interval);
     };
-  }, [activeEnvId, activeEnvIdRef, connectClient, connection, discoveryPending, hostEpochRef, rawClientRef, signedOut]);
+  }, [activeEnvId, activeEnvIdRef, connectClient, connection, discoveryPending, goOnWith, hostEpochRef, rawClientRef, signedOut]);
 
   // Reconcile Web Push subscription on app startup / reconnect strictly for the push-owning host
   // (either the explicit `gv_push_owner_scope` owner after `forceTakeover`, or legacy `'default'` when unscoped),
@@ -892,7 +917,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       .catch(() => {});
   }, [activeClientState, activeEnvId, activeEnvIdRef, clientRef, connection]);
 
-  const handleReconnect = useCallback((wsUrl: string, token: string) => {
+  const handleReconnect = useCallback((wsUrl: string, token: string, shareLink = false) => {
     const validated = validateDaemonWsUrl(wsUrl);
     if (!validated.ok) {
       notify(validated.error, 'error');
@@ -935,17 +960,28 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
       }
     }
 
+    // The service on screen refused the page and lets it in again: the screens stay as they are.
+    const current = records.find((r) => r.environmentId === activeEnvIdRef.current);
+    const goesOn = current !== undefined
+      && current.environmentId === targetEnvId
+      && recordMatchesWs(current)
+      && !signedOutRef.current
+      && !sharePageState()
+      && pool?.getClient(targetEnvId)?.getState().connection !== 'connected';
+    setSharePageState(shareLink ? 'joined' : undefined);
     setSignedOut(false);
     initialPairPendingRef.current = false;
     setPendingPair(null);
     setBlockedExternalNotice(undefined);
-    clearPluginUiState(activeEnvIdRef.current);
-    onReconnectResetUi();
-    setPluginPromptQueue([]);
-    setPluginStatuses([]);
-    setPluginWidgets([]);
-    clientStore.setState(createInitialClientState(), true);
-    safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
+    if (!goesOn) {
+      clearPluginUiState(activeEnvIdRef.current);
+      onReconnectResetUi();
+      setPluginPromptQueue([]);
+      setPluginStatuses([]);
+      setPluginWidgets([]);
+      clientStore.setState(createInitialClientState(), true);
+      safeRemoveSessionStorage(TURN_FAILURES_STORAGE_KEY);
+    }
     const cleanToken = token.trim();
     // Keep manualRemoteOverrideRef active whenever connecting to any secondary environment
     // or any URL other than the browser's own origin (web) / auto-discovered local daemon (Tauri).
@@ -966,6 +1002,10 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
     // same-origin exchanges for an HttpOnly `gv_session` cookie; cross-origin stays in client memory.
     safeRemoveSessionStorage('gv_ws_token');
     rememberConnection(undefined);
+    if (goesOn) {
+      goOnWith({ wsUrl: validated.wsUrl, token: cleanToken });
+      return;
+    }
     connectClient(validated.wsUrl, cleanToken || undefined, {
       environmentId: targetEnvId,
       ...(targetLabel ? { label: targetLabel } : {}),
@@ -974,6 +1014,7 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
   }, [
     activeEnvIdRef,
     connectClient,
+    goOnWith,
     initialPairPendingRef,
     notify,
     onReconnectResetUi,
@@ -1376,6 +1417,9 @@ export function useClientPool(params: UseClientPoolParams): UseClientPoolResult 
         clientStore.setState(createInitialClientState(), true);
       },
       onLogoutDone: () => {
+        // Only now: signing out takes the link's sign-in as well.
+        if (signedOutRef.current) setSharePageState(undefined);
+        forgetShareSignIn();
         if (detachedPool && !detachedPool.isDisposed) {
           detachedPool.dispose();
         }

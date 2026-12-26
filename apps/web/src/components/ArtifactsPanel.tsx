@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Copy, Download, ExternalLink, FileCode2, FolderOpen, Square, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { fileSizeText, fileText, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
@@ -10,6 +10,7 @@ import {
   getDocumentMimeType,
   type DocumentArtifactKind,
 } from '../lib/document-parsers.ts';
+import { lazy, loadPart } from '../lib/lazy-part.ts';
 import { renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeAtob, safeCopyText } from '../lib/safe-browser.ts';
@@ -211,7 +212,7 @@ export function ArtifactsPanel(props: {
     };
     show(0);
     try {
-      const { getLargeFile } = await import('../lib/large-files.ts');
+      const { getLargeFile } = await loadPart(() => import('../lib/large-files.ts'));
       saveAs(await getLargeFile(client, { sessionId, messageId: art.messageId, fileId: attachment.id }, { onBytes: show, signal: stopper.signal }), attachment.name);
       onNotify(`Downloaded ${attachment.name}`, 'success');
     } catch (err) {

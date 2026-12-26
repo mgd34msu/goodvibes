@@ -1,5 +1,6 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { lazy } from '../lib/lazy-part.ts';
 import {
   MAX_SANDBOXED_HTML_BYTES,
   SandboxedHtmlTooLargeError,

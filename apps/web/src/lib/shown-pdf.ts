@@ -1,5 +1,6 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AttachmentRecord, PdfQuestion } from '@goodvibes/contracts';
+import { loadPart } from './lazy-part.ts';
 
 export type AskAboutPdf = <T>(question: PdfQuestion) => Promise<T>;
 
@@ -38,7 +39,7 @@ export const storedFileOf = (client: Client, sessionId: string, messageId: strin
     id: file.storedAs,
     sizeBytes: file.sizeBytes,
     load: async (signal) => {
-      const { getLargeFile } = await import('./large-files.ts');
+      const { getLargeFile } = await loadPart(() => import('./large-files.ts'));
       return new Uint8Array(await (await getLargeFile(client, { sessionId, messageId, fileId: file.id }, { signal })).arrayBuffer());
     },
   } : undefined;

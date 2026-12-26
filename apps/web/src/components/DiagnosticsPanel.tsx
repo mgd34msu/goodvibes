@@ -1,6 +1,7 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, Cpu, HeartPulse, Radio, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { lazy } from '../lib/lazy-part.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 
 const ObservabilityOperatorPanel = lazy(() =>

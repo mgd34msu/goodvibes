@@ -4,6 +4,7 @@ import { SPEECH_LANGUAGE_SETTING, speechLanguage } from '@goodvibes/contracts/sp
 import { splitForSpeech } from '@goodvibes/contracts/speech-parts';
 import { endDesktopSpeech, transcribeDesktopSpeech } from '../lib/desktop-actions.ts';
 import { isDesktopShell } from '../lib/desktop-bridge.ts';
+import { loadPart } from '../lib/lazy-part.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import type { VoiceStreamClient } from '../lib/voice-stream-client.ts';
@@ -134,7 +135,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     if (voiceStreamRef.current && activeClientRef.current === reqClient) {
       return voiceStreamRef.current;
     }
-    const { VoiceStreamClient: VoiceStreamCtor } = await import('../lib/voice-stream-client.ts');
+    const { VoiceStreamClient: VoiceStreamCtor } = await loadPart(() => import('../lib/voice-stream-client.ts'));
     if (unmountedRef.current || activeClientRef.current !== reqClient) return null;
     if (!voiceStreamRef.current) {
       voiceStreamRef.current = new VoiceStreamCtor(reqClient, {
@@ -184,7 +185,7 @@ export function useChatVoice(params: UseChatVoiceParams): UseChatVoiceResult {
     const phrases = wakePhrase.trim()
       ? [wakePhrase.trim(), ...DEFAULT_WAKE_PHRASES]
       : DEFAULT_WAKE_PHRASES;
-    void import('../lib/voice/wake-runtime.ts').then(({ WakeWordController }) => {
+    void loadPart(() => import('../lib/voice/wake-runtime.ts')).then(({ WakeWordController }) => {
       if (disposed) return;
       const ctrl = new WakeWordController({
         phrases,

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import {
   Cloud,
   Globe,
@@ -22,6 +22,7 @@ import {
   type ClusterPowerSummary,
   type ClusterRoutesFetchResult,
 } from '../lib/cluster-routes.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';

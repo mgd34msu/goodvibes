@@ -1,7 +1,6 @@
 import {
   safeGetSessionStorage,
   safeRemoveSessionStorage,
-  safeSetSessionStorage,
 } from './safe-browser.ts';
 
 export interface DaemonDiscoveryInfo {
@@ -367,15 +366,12 @@ export function isLoopbackBrowserOrigin(): boolean {
   return isLoopbackHostName(loc.hostname);
 }
 
-export type LocalLoopbackBootstrapStatus = 'ok' | 'stale-nonce' | 'unreachable' | 'ineligible';
+export type LocalLoopbackBootstrapStatus = 'ok' | 'refused' | 'unreachable' | 'ineligible';
 
 export interface LocalLoopbackBootstrapResult {
   readonly ok: boolean;
   readonly status: LocalLoopbackBootstrapStatus;
 }
-
-const LOCAL_REAUTH_RELOAD_KEY = 'gv_local_reauth_reload_at';
-const LOCAL_REAUTH_RELOAD_COOLDOWN_MS = 15_000;
 
 export function readLocalBootstrapNonce(): string | null {
   if (typeof document === 'undefined') return null;
@@ -458,9 +454,7 @@ export async function fetchFreshLocalBootstrapNonce(signal?: AbortSignal): Promi
  * local loopback daemon (e.g. `http://127.0.0.1:4878`), so local browsers connect
  * immediately with zero manual token copying and recover cleanly after daemon restarts.
  *
- * Distinguishes `'stale-nonce'` (daemon reachable, but current DOM `<meta>` nonce is stale
- * or absent and requires a fresh live server nonce / top-level document navigation) from
- * `'unreachable'` (daemon down / network failure).
+ * `'refused'`: the daemon answers, but wants a pairing code or a token. `'unreachable'`: it doesn't answer.
  */
 export async function bootstrapLocalLoopbackSessionDetailed(opts?: {
   readonly signal?: AbortSignal | undefined;
@@ -517,46 +511,8 @@ export async function bootstrapLocalLoopbackSessionDetailed(opts?: {
     const retry = await postLocalSession(fresh.nonce);
     if (retry === 'ok') return { ok: true, status: 'ok' };
     if (retry === 'unreachable') return { ok: false, status: 'unreachable' };
-    return { ok: false, status: 'stale-nonce' };
   }
-  // Daemon responded 200 to `GET /`, so it IS reachable, but a top-level document navigation
-  // (`window.location.reload()`) is needed to receive the new boot's `<meta>` nonce.
-  return { ok: false, status: 'stale-nonce' };
-}
-
-export async function bootstrapLocalLoopbackSession(signal?: AbortSignal): Promise<boolean> {
-  const result = await bootstrapLocalLoopbackSessionDetailed({ signal });
-  return result.ok;
-}
-
-export function clearLocalReauthReloadGuard(): void {
-  safeRemoveSessionStorage(LOCAL_REAUTH_RELOAD_KEY);
-}
-
-/**
- * Perform a guarded top-level reload to acquire a fresh per-boot `<meta name="gv-local-bootstrap">`
- * nonce after a local daemon restart. When `force` is false, enforces a 15s cooldown in
- * `sessionStorage` so a daemon with `localSessionAutoLogin: false` can never cause a reload loop.
- */
-export function triggerGuardedLocalReauthReload(opts?: { readonly force?: boolean | undefined }): boolean {
-  if (typeof window === 'undefined' || typeof window.location?.reload !== 'function') {
-    return false;
-  }
-  const now = Date.now();
-  if (!opts?.force) {
-    const prevRaw = safeGetSessionStorage(LOCAL_REAUTH_RELOAD_KEY);
-    const prevTs = prevRaw ? Number(prevRaw) : NaN;
-    if (Number.isFinite(prevTs) && now - prevTs < LOCAL_REAUTH_RELOAD_COOLDOWN_MS) {
-      return false;
-    }
-  }
-  safeSetSessionStorage(LOCAL_REAUTH_RELOAD_KEY, String(now));
-  try {
-    window.location.reload();
-    return true;
-  } catch {
-    return false;
-  }
+  return { ok: false, status: 'refused' };
 }
 
 export async function discoverLocalDaemon(): Promise<DaemonDiscoveryInfo | null> {

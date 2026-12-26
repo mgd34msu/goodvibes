@@ -1,7 +1,8 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { normalizeHttpBaseUrl } from '../app/routes-and-cluster.ts';
+import { lazy } from '../lib/lazy-part.ts';
 import { panelKeyOf, usePluginPanels } from '../lib/use-plugin-panels.ts';
 import { ConfirmDialog } from './Overlays.tsx';
 import type { PluginPanelDangerRequest } from './PluginPanelRenderer.tsx';

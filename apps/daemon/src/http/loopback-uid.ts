@@ -72,6 +72,13 @@ export function injectLocalBootstrapMeta(html: string, bootstrapToken: string): 
   return `${metaTag}${html}`;
 }
 
+/** Whether the browser says that a script of a page this service sent asks. A page can't set these headers itself. */
+export function isOwnPageFetch(headers: Headers): boolean {
+  return headers.get('sec-fetch-site') === 'same-origin'
+    && headers.get('sec-fetch-mode') === 'cors'
+    && headers.get('sec-fetch-dest') === 'empty';
+}
+
 export function canUseLocalSessionBootstrap(
   host: string,
   sink: EventSink,

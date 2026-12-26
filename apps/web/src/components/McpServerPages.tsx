@@ -1,7 +1,8 @@
 /** The pages of the connected MCP servers, opened without a call. */
-import { Suspense, lazy, useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { PageOfServer } from '@goodvibes/contracts';
+import { lazy } from '../lib/lazy-part.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import type { PlaceOfPage } from './McpAppFrame.tsx';
 

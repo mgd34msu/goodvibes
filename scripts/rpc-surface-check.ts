@@ -105,6 +105,7 @@ export const RPC_EXPOSURE_REGISTRY: Readonly<Record<string, RpcExposure>> = {
   'calendar.accounts.register': 'admin',
   'calendar.accounts.remove': 'admin',
   'calendar.caldav.discover': 'agent',
+  'calendar.change': 'ui',
   'calendar.delete': 'ui',
   'calendar.exportIcs': 'ui',
   'calendar.importIcs': 'ui',

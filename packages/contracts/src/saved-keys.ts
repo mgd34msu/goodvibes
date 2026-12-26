@@ -1,3 +1,4 @@
+import { RefusedError } from './rpc-parts.ts';
 import { firstChars } from './text-piece.ts';
 
 /**
@@ -53,9 +54,22 @@ const REFUSALS: Readonly<Record<number, string>> = {
   429: 'got too many requests, so try again later',
 };
 
-export class ServiceRefusedError extends Error {
+/** What is entered for the service is missing or can't be used. The apps offer the fields for it. */
+export class SignInNeededError extends RefusedError {
+  constructor(message: string) {
+    super('SIGN_IN_NEEDED', message);
+  }
+}
+
+/** With another token these may be answered. */
+const NEEDS_SIGN_IN: ReadonlySet<number> = new Set([401, 403, 404]);
+
+export class ServiceRefusedError extends RefusedError {
   constructor(service: string, readonly status: number) {
-    super(`${service} ${REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')} (HTTP ${status}).`);
+    super(
+      NEEDS_SIGN_IN.has(status) ? 'SIGN_IN_NEEDED' : 'SERVICE_REFUSED',
+      `${service} ${REFUSALS[status] ?? (status >= 500 ? 'has a fault' : 'refused this')} (HTTP ${status}).`,
+    );
   }
 }
 

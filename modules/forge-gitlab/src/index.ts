@@ -11,9 +11,11 @@ import {
   notEncrypted,
   notEntered,
   readListPage,
+  RefusedError,
   sayMorePages,
   serviceMoved,
   ServiceRefusedError,
+  SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -84,12 +86,12 @@ const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z
 
 function assertResolvedToken(raw: string | undefined, envKey: string): string {
   if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak(envKey));
+    throw new SignInNeededError(hasLineBreak(envKey));
   }
   const token = raw?.trim();
-  if (!token) throw new Error(notEntered(envKey));
+  if (!token) throw new SignInNeededError(notEntered(envKey));
   if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(cantBeRead(envKey));
+    throw new SignInNeededError(cantBeRead(envKey));
   }
   return token;
 }
@@ -142,10 +144,10 @@ function validateProjectPath(raw: string): string {
 
 function validateGitLabBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak('GITLAB_API_BASE'));
+    throw new SignInNeededError(hasLineBreak('GITLAB_API_BASE'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error(cantBeRead('GITLAB_API_BASE'));
+    throw new SignInNeededError(cantBeRead('GITLAB_API_BASE'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'GitLab API base');
   const parsed = new URL(safe);
@@ -153,7 +155,7 @@ function validateGitLabBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(notEncrypted('GITLAB_TOKEN', host));
+      throw new SignInNeededError(notEncrypted('GITLAB_TOKEN', host));
     }
   }
   return safe;
@@ -200,11 +202,11 @@ export class GitLabForgeService {
     const rawVaultToken = this.options?.vaultSecretResolver?.('GITLAB_TOKEN');
     const rawEnvToken = this.env['GITLAB_TOKEN'];
     if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
-      throw new Error(hasLineBreak('GITLAB_TOKEN'));
+      throw new SignInNeededError(hasLineBreak('GITLAB_TOKEN'));
     }
     const vaultToken = rawVaultToken?.trim();
     if (vaultHasToken && !vaultToken) {
-      throw new Error(cantBeRead('GITLAB_TOKEN'));
+      throw new SignInNeededError(cantBeRead('GITLAB_TOKEN'));
     }
     const tokenFromVault = Boolean(vaultToken);
     const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'GITLAB_TOKEN');
@@ -212,18 +214,18 @@ export class GitLabForgeService {
     const rawVaultBase = this.options?.vaultSecretResolver?.('GITLAB_API_BASE');
     const rawEnvBase = this.env['GITLAB_API_BASE'];
     if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new Error(hasLineBreak('GITLAB_API_BASE'));
+      throw new SignInNeededError(hasLineBreak('GITLAB_API_BASE'));
     }
     const vaultBase = rawVaultBase?.trim();
     if (vaultHasBase && !vaultBase) {
-      throw new Error(cantBeRead('GITLAB_API_BASE'));
+      throw new SignInNeededError(cantBeRead('GITLAB_API_BASE'));
     }
     const envBase = rawEnvBase?.trim();
     if (tokenFromVault && !vaultBase && envBase) {
-      throw new Error(addressNotSaved('GITLAB_TOKEN', 'GITLAB_API_BASE'));
+      throw new SignInNeededError(addressNotSaved('GITLAB_TOKEN', 'GITLAB_API_BASE'));
     }
     if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new Error(hasLineBreak('GITLAB_API_BASE'));
+      throw new SignInNeededError(hasLineBreak('GITLAB_API_BASE'));
     }
     const selectedRawBase = tokenFromVault ? rawVaultBase : (vaultBase ? rawVaultBase : rawEnvBase);
     const rawBase = selectedRawBase?.trim() ? selectedRawBase : 'https://gitlab.com/api/v4';
@@ -234,7 +236,7 @@ export class GitLabForgeService {
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(notEncrypted('GITLAB_TOKEN', dest.url.hostname));
+          throw new SignInNeededError(notEncrypted('GITLAB_TOKEN', dest.url.hostname));
         }
       }
       const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
@@ -270,7 +272,7 @@ export class GitLabForgeService {
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_GL_RESPONSE_BYTES, 'GitLab response');
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
-      if (err instanceof ServiceRefusedError) throw err;
+      if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
     }
   }

@@ -11,9 +11,11 @@ import {
   notEncrypted,
   notEntered,
   readListPage,
+  RefusedError,
   sayMorePages,
   serviceMoved,
   ServiceRefusedError,
+  SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -84,22 +86,22 @@ function assertSlug(raw: string, label: string): string {
 
 function assertResolvedToken(raw: string | undefined, envKey: string): string {
   if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak(envKey));
+    throw new SignInNeededError(hasLineBreak(envKey));
   }
   const token = raw?.trim();
-  if (!token) throw new Error(notEntered(envKey));
+  if (!token) throw new SignInNeededError(notEntered(envKey));
   if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(cantBeRead(envKey));
+    throw new SignInNeededError(cantBeRead(envKey));
   }
   return token;
 }
 
 function validateBitbucketBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak('BITBUCKET_API_BASE'));
+    throw new SignInNeededError(hasLineBreak('BITBUCKET_API_BASE'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error(cantBeRead('BITBUCKET_API_BASE'));
+    throw new SignInNeededError(cantBeRead('BITBUCKET_API_BASE'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'Bitbucket API base');
   const parsed = new URL(safe);
@@ -107,7 +109,7 @@ function validateBitbucketBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(notEncrypted('BITBUCKET_TOKEN', host));
+      throw new SignInNeededError(notEncrypted('BITBUCKET_TOKEN', host));
     }
   }
   return safe;
@@ -199,11 +201,11 @@ export class BitbucketForgeService {
       : this.options?.secretStore?.get?.(key);
     const rawEnv = this.env[key];
     if (rawVault !== undefined && /[\r\n\0]/.test(rawVault)) {
-      throw new Error(hasLineBreak(key));
+      throw new SignInNeededError(hasLineBreak(key));
     }
     const vaultVal = rawVault?.trim();
     if (vaultHas && !vaultVal) {
-      throw new Error(cantBeRead(key));
+      throw new SignInNeededError(cantBeRead(key));
     }
     const fromVault = Boolean(vaultVal);
     const value = assertResolvedToken(fromVault ? rawVault : rawEnv, key);
@@ -232,20 +234,20 @@ export class BitbucketForgeService {
       ? this.options.vaultSecretResolver('BITBUCKET_API_BASE')
       : this.options?.secretStore?.get?.('BITBUCKET_API_BASE');
     if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new Error(hasLineBreak('BITBUCKET_API_BASE'));
+      throw new SignInNeededError(hasLineBreak('BITBUCKET_API_BASE'));
     }
     const vaultBase = rawVaultBase?.trim();
     if (vaultHasBase && !vaultBase) {
-      throw new Error(cantBeRead('BITBUCKET_API_BASE'));
+      throw new SignInNeededError(cantBeRead('BITBUCKET_API_BASE'));
     }
     const rawEnvBase = this.env['BITBUCKET_API_BASE'];
     const envBase = rawEnvBase?.trim();
     const effectiveConfiguredBase = this.configuredApiBase ?? (vaultBase ? rawVaultBase : undefined);
     if (tokenFromVault && !effectiveConfiguredBase && envBase) {
-      throw new Error(addressNotSaved('BITBUCKET_TOKEN', 'BITBUCKET_API_BASE'));
+      throw new SignInNeededError(addressNotSaved('BITBUCKET_TOKEN', 'BITBUCKET_API_BASE'));
     }
     if (!tokenFromVault && !effectiveConfiguredBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new Error(hasLineBreak('BITBUCKET_API_BASE'));
+      throw new SignInNeededError(hasLineBreak('BITBUCKET_API_BASE'));
     }
     const selectedRawBase = effectiveConfiguredBase ?? (tokenFromVault ? undefined : rawEnvBase);
     const rawBase = selectedRawBase?.trim() ? selectedRawBase : 'https://api.bitbucket.org/2.0';
@@ -256,7 +258,7 @@ export class BitbucketForgeService {
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(notEncrypted('BITBUCKET_TOKEN', dest.url.hostname));
+          throw new SignInNeededError(notEncrypted('BITBUCKET_TOKEN', dest.url.hostname));
         }
       }
       const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
@@ -293,6 +295,7 @@ export class BitbucketForgeService {
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_BB_RESPONSE_BYTES, 'Bitbucket response');
       return readPage ? readPage(json) : json as T;
     } catch (err) {
+      if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
     }
   }

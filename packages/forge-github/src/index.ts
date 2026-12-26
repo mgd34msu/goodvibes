@@ -3,7 +3,18 @@ import { existsSync, realpathSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
-import { defineModule, type GoodVibesModule, isBranchName, type ListPage, readListPage } from '@goodvibes/contracts';
+import {
+  defineModule,
+  firstChars,
+  type GoodVibesModule,
+  isBranchName,
+  type ListPage,
+  readListPage,
+  RefusedError,
+  serviceMoved,
+  ServiceRefusedError,
+  SignInNeededError,
+} from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -39,6 +50,8 @@ import { buildHardenedGitArgs, buildHardenedGitEnv, discoverRepoLayout, ForgeGit
 export { ForgeGitHardeningError };
 
 const MAX_GITHUB_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_REFUSAL_BYTES = 64 * 1024;
+const MAX_REFUSAL_CHARS = 300;
 const MAX_FORGE_REMOTE_URL_LENGTH = 2048;
 const MAX_FORGE_PUSH_URLS = 16;
 const MAX_REMOTE_URL_LIST_BYTES = 64 * 1024;
@@ -418,7 +431,44 @@ function extractNextPagePath(linkHeader: string | null, apiBaseUrl: string): str
 }
 
 /** GitHub hides or refuses this; asking less often would not help. */
-class GitHubForbiddenError extends Error {}
+class GitHubForbiddenError extends SignInNeededError {}
+
+/** GitHub counts what it is asked in an hour: 60 times without a token, several thousand with one. */
+function overLimitError(headers: Headers, hasToken: boolean): RefusedError {
+  const resetsAt = Number(headers.get('x-ratelimit-reset')) * 1000;
+  const waitMs = headers.has('retry-after') ? Number(headers.get('retry-after')) * 1000 : resetsAt - Date.now();
+  const minutes = Number.isFinite(waitMs) ? Math.max(1, Math.ceil(waitMs / 60_000)) : 60;
+  const again = `It answers again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`;
+  return hasToken
+    ? new RefusedError('SERVICE_REFUSED', `GitHub was asked too often. ${again}`)
+    : new SignInNeededError(`GitHub was asked too often: without a token it answers only 60 times an hour. ${again}`);
+}
+
+/** Why GitHub can't do what is asked, in its own words: that the branch has no new commits, for example. */
+async function saidBy(resp: Response): Promise<string | undefined> {
+  const said = await readBoundedJsonStrict(resp, MAX_REFUSAL_BYTES, 'GitHub refusal').catch(() => undefined) as
+    { readonly message?: unknown; readonly errors?: unknown } | null | undefined;
+  const reasons = (Array.isArray(said?.errors) ? said.errors as readonly ({ readonly message?: unknown } | null)[] : []).map((error) => error?.message);
+  const text = [...reasons, said?.message].find((reason) => typeof reason === 'string' && reason.trim() !== '');
+  return typeof text === 'string' ? firstChars(text.trim(), MAX_REFUSAL_CHARS) : undefined;
+}
+
+async function refusalOf(resp: Response, token: string | undefined): Promise<RefusedError> {
+  const { status, headers } = resp;
+  const hasToken = token !== undefined;
+  const said = status === 422 ? await saidBy(resp) : undefined;
+  if (said !== undefined) {
+    const reason = redactKnownValues(said, hasToken ? [token] : []).replace(/\.$/, '');
+    return new RefusedError('SERVICE_REFUSED', `GitHub refused this: ${reason} (HTTP ${status}).`);
+  }
+  await resp.body?.cancel().catch(() => {});
+  if (headers.get('x-ratelimit-remaining') === '0' || headers.has('retry-after')) return overLimitError(headers, hasToken);
+  if (status !== 403 && status !== 404) return new ServiceRefusedError('GitHub', status);
+  if (hasToken) return new GitHubForbiddenError(new ServiceRefusedError('GitHub', status).message);
+  return new GitHubForbiddenError(status === 404
+    ? `GitHub finds nothing there, or shows it only with a token, as for a private repository (HTTP ${status}).`
+    : `GitHub shows this only with a token (HTTP ${status}).`);
+}
 
 function assertPositiveInt(value: number, label: string): number {
   if (!Number.isInteger(value) || value <= 0) {
@@ -706,15 +756,9 @@ export class GitHubForgeService {
     }
     if (resp.status >= 300 && resp.status < 400) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`${label} refused HTTP redirect (${resp.status})`);
+      throw new Error(serviceMoved('GitHub', resp.status));
     }
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      const message = `${label} failed: HTTP ${resp.status}`;
-      const overLimit = resp.headers.get('x-ratelimit-remaining') === '0' || resp.headers.has('retry-after');
-      if ((resp.status === 403 || resp.status === 404) && !overLimit) throw new GitHubForbiddenError(message);
-      throw new Error(message);
-    }
+    if (!resp.ok) throw await refusalOf(resp, this.getToken());
     const data = (await readBoundedJsonStrict(resp, maxBytes, label)) as T;
     return { data, headers: resp.headers };
   }

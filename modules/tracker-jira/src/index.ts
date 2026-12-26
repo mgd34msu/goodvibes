@@ -10,9 +10,11 @@ import {
   notEncrypted,
   notEntered,
   readListPage,
+  RefusedError,
   sayMorePages,
   serviceMoved,
   ServiceRefusedError,
+  SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -45,12 +47,12 @@ const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z
 
 function assertResolvedCredential(raw: string | undefined, envKey: string): string {
   if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak(envKey));
+    throw new SignInNeededError(hasLineBreak(envKey));
   }
   const val = raw?.trim();
-  if (!val) throw new Error(notEntered(envKey));
+  if (!val) throw new SignInNeededError(notEntered(envKey));
   if (UNRESOLVED_TOKEN_REF_RE.test(val)) {
-    throw new Error(cantBeRead(envKey));
+    throw new SignInNeededError(cantBeRead(envKey));
   }
   return val;
 }
@@ -61,10 +63,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function validateJiraBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak('JIRA_BASE_URL'));
+    throw new SignInNeededError(hasLineBreak('JIRA_BASE_URL'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error(cantBeRead('JIRA_BASE_URL'));
+    throw new SignInNeededError(cantBeRead('JIRA_BASE_URL'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'Jira base URL');
   const parsed = new URL(safe);
@@ -72,7 +74,7 @@ function validateJiraBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(notEncrypted('JIRA_API_TOKEN', host));
+      throw new SignInNeededError(notEncrypted('JIRA_API_TOKEN', host));
     }
   }
   return safe;
@@ -109,42 +111,42 @@ export class JiraTrackerService {
     const rawTokenVault = this.options?.vaultSecretResolver?.('JIRA_API_TOKEN');
     const rawTokenEnv = this.env['JIRA_API_TOKEN'];
     if (rawBaseVault !== undefined && /[\r\n\0]/.test(rawBaseVault)) {
-      throw new Error(hasLineBreak('JIRA_BASE_URL'));
+      throw new SignInNeededError(hasLineBreak('JIRA_BASE_URL'));
     }
     if (rawTokenVault !== undefined && /[\r\n\0]/.test(rawTokenVault)) {
-      throw new Error(hasLineBreak('JIRA_API_TOKEN'));
+      throw new SignInNeededError(hasLineBreak('JIRA_API_TOKEN'));
     }
     const vaultBase = rawBaseVault?.trim();
     const envBase = rawBaseEnv?.trim();
     const vaultToken = rawTokenVault?.trim();
     if (vaultHasBase && !vaultBase) {
-      throw new Error(cantBeRead('JIRA_BASE_URL'));
+      throw new SignInNeededError(cantBeRead('JIRA_BASE_URL'));
     }
     if (vaultHasToken && !vaultToken) {
-      throw new Error(cantBeRead('JIRA_API_TOKEN'));
+      throw new SignInNeededError(cantBeRead('JIRA_API_TOKEN'));
     }
     const tokenFromVault = Boolean(vaultToken);
     if (!tokenFromVault && !vaultBase && rawBaseEnv !== undefined && /[\r\n\0]/.test(rawBaseEnv)) {
-      throw new Error(hasLineBreak('JIRA_BASE_URL'));
+      throw new SignInNeededError(hasLineBreak('JIRA_BASE_URL'));
     }
-    if (!vaultBase && !envBase) throw new Error(notEntered('JIRA_BASE_URL'));
+    if (!vaultBase && !envBase) throw new SignInNeededError(notEntered('JIRA_BASE_URL'));
     if (tokenFromVault && !vaultBase && envBase) {
-      throw new Error(addressNotSaved('JIRA_API_TOKEN', 'JIRA_BASE_URL'));
+      throw new SignInNeededError(addressNotSaved('JIRA_API_TOKEN', 'JIRA_BASE_URL'));
     }
     const rawBase = tokenFromVault ? rawBaseVault : (vaultBase ? rawBaseVault : rawBaseEnv);
-    if (!rawBase?.trim()) throw new Error(notEntered('JIRA_BASE_URL'));
+    if (!rawBase?.trim()) throw new SignInNeededError(notEntered('JIRA_BASE_URL'));
     const token = assertResolvedCredential(tokenFromVault ? rawTokenVault : rawTokenEnv, 'JIRA_API_TOKEN');
     const vaultHasEmail = Boolean(this.options?.hasVaultKey?.('JIRA_EMAIL'));
     const rawEmailVault = this.options?.vaultSecretResolver?.('JIRA_EMAIL');
     const rawEmailEnv = this.env['JIRA_EMAIL'];
     if (rawEmailVault !== undefined && /[\r\n\0]/.test(rawEmailVault)) {
-      throw new Error(hasLineBreak('JIRA_EMAIL'));
+      throw new SignInNeededError(hasLineBreak('JIRA_EMAIL'));
     }
     if (vaultHasEmail && !rawEmailVault?.trim()) {
-      throw new Error(cantBeRead('JIRA_EMAIL'));
+      throw new SignInNeededError(cantBeRead('JIRA_EMAIL'));
     }
     if (!tokenFromVault && !rawEmailVault?.trim() && rawEmailEnv !== undefined && /[\r\n\0]/.test(rawEmailEnv)) {
-      throw new Error(hasLineBreak('JIRA_EMAIL'));
+      throw new SignInNeededError(hasLineBreak('JIRA_EMAIL'));
     }
     const selectedRawEmail = tokenFromVault ? rawEmailVault : (rawEmailVault?.trim() ? rawEmailVault : rawEmailEnv);
     const email = selectedRawEmail?.trim() ? assertResolvedCredential(selectedRawEmail, 'JIRA_EMAIL') : undefined;
@@ -162,7 +164,7 @@ export class JiraTrackerService {
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(notEncrypted('JIRA_API_TOKEN', dest.url.hostname));
+          throw new SignInNeededError(notEncrypted('JIRA_API_TOKEN', dest.url.hostname));
         }
       }
       const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
@@ -202,6 +204,7 @@ export class JiraTrackerService {
       }
       return await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira response') as T;
     } catch (err) {
+      if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), secrets));
     }
   }

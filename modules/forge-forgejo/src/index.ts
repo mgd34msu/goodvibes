@@ -12,9 +12,11 @@ import {
   notEncrypted,
   notEntered,
   readListPage,
+  RefusedError,
   sayMorePages,
   serviceMoved,
   ServiceRefusedError,
+  SignInNeededError,
 } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
@@ -73,12 +75,12 @@ const UNRESOLVED_URL_REF_RE = /(?:^|[\s=,;:'"])(?:(?!https?:\/\/)[a-zA-Z][a-zA-Z
 
 function assertResolvedToken(raw: string | undefined, envKey: string): string {
   if (raw !== undefined && /[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak(envKey));
+    throw new SignInNeededError(hasLineBreak(envKey));
   }
   const token = raw?.trim();
-  if (!token) throw new Error(notEntered(envKey));
+  if (!token) throw new SignInNeededError(notEntered(envKey));
   if (UNRESOLVED_TOKEN_REF_RE.test(token)) {
-    throw new Error(cantBeRead(envKey));
+    throw new SignInNeededError(cantBeRead(envKey));
   }
   return token;
 }
@@ -111,10 +113,10 @@ function isSamePage(url: unknown, other: string): boolean {
 
 function validateForgejoBaseUrl(raw: string): string {
   if (/[\r\n\0]/.test(raw)) {
-    throw new Error(hasLineBreak('FORGEJO_API_BASE'));
+    throw new SignInNeededError(hasLineBreak('FORGEJO_API_BASE'));
   }
   if (UNRESOLVED_URL_REF_RE.test(raw.trim())) {
-    throw new Error(cantBeRead('FORGEJO_API_BASE'));
+    throw new SignInNeededError(cantBeRead('FORGEJO_API_BASE'));
   }
   const safe = assertSafeServiceBaseUrl(raw, 'Forgejo API base');
   const parsed = new URL(safe);
@@ -122,7 +124,7 @@ function validateForgejoBaseUrl(raw: string): string {
     const host = parsed.hostname;
     const isIpLiteral = /^[\d.]+$/.test(host) || host.includes(':');
     if (isIpLiteral && (!isRestrictedHost(host) || isCloudMetadataHost(host))) {
-      throw new Error(notEncrypted('FORGEJO_TOKEN', host));
+      throw new SignInNeededError(notEncrypted('FORGEJO_TOKEN', host));
     }
   }
   return safe;
@@ -164,30 +166,30 @@ export class ForgejoService {
     const rawVaultToken = this.options?.vaultSecretResolver?.('FORGEJO_TOKEN');
     const rawEnvToken = this.env['FORGEJO_TOKEN'];
     if (rawVaultBase !== undefined && /[\r\n\0]/.test(rawVaultBase)) {
-      throw new Error(hasLineBreak('FORGEJO_API_BASE'));
+      throw new SignInNeededError(hasLineBreak('FORGEJO_API_BASE'));
     }
     if (rawVaultToken !== undefined && /[\r\n\0]/.test(rawVaultToken)) {
-      throw new Error(hasLineBreak('FORGEJO_TOKEN'));
+      throw new SignInNeededError(hasLineBreak('FORGEJO_TOKEN'));
     }
     const vaultBase = rawVaultBase?.trim();
     const envBase = rawEnvBase?.trim();
     const vaultToken = rawVaultToken?.trim();
     if (vaultHasBase && !vaultBase) {
-      throw new Error(cantBeRead('FORGEJO_API_BASE'));
+      throw new SignInNeededError(cantBeRead('FORGEJO_API_BASE'));
     }
     if (vaultHasToken && !vaultToken) {
-      throw new Error(cantBeRead('FORGEJO_TOKEN'));
+      throw new SignInNeededError(cantBeRead('FORGEJO_TOKEN'));
     }
     const tokenFromVault = Boolean(vaultToken);
     if (!tokenFromVault && !vaultBase && rawEnvBase !== undefined && /[\r\n\0]/.test(rawEnvBase)) {
-      throw new Error(hasLineBreak('FORGEJO_API_BASE'));
+      throw new SignInNeededError(hasLineBreak('FORGEJO_API_BASE'));
     }
-    if (!vaultBase && !envBase) throw new Error(notEntered('FORGEJO_API_BASE'));
+    if (!vaultBase && !envBase) throw new SignInNeededError(notEntered('FORGEJO_API_BASE'));
     if (tokenFromVault && !vaultBase && envBase) {
-      throw new Error(addressNotSaved('FORGEJO_TOKEN', 'FORGEJO_API_BASE'));
+      throw new SignInNeededError(addressNotSaved('FORGEJO_TOKEN', 'FORGEJO_API_BASE'));
     }
     const rawBase = tokenFromVault ? rawVaultBase : (vaultBase ? rawVaultBase : rawEnvBase);
-    if (!rawBase?.trim()) throw new Error(notEntered('FORGEJO_API_BASE'));
+    if (!rawBase?.trim()) throw new SignInNeededError(notEntered('FORGEJO_API_BASE'));
     const token = assertResolvedToken(tokenFromVault ? rawVaultToken : rawEnvToken, 'FORGEJO_TOKEN');
     try {
       const dest = await this.resolveDestination(rawBase);
@@ -196,7 +198,7 @@ export class ForgejoService {
           ? dest.addresses.every((addr) => isRestrictedHost(addr) && !isCloudMetadataHost(addr))
           : isRestrictedHost(dest.url.hostname) && !isCloudMetadataHost(dest.url.hostname);
         if (!isPrivateTarget) {
-          throw new Error(notEncrypted('FORGEJO_TOKEN', dest.url.hostname));
+          throw new SignInNeededError(notEncrypted('FORGEJO_TOKEN', dest.url.hostname));
         }
       }
       const baseUrl = `${dest.url.origin}${dest.url.pathname.replace(/\/$/, '')}`;
@@ -232,7 +234,7 @@ export class ForgejoService {
       const json = await readBoundedJsonStrict(resp, readPage ? MAX_LIST_PAGE_BYTES : MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
       return readPage ? readPage(json, resp.headers) : json as T;
     } catch (err) {
-      if (err instanceof ServiceRefusedError) throw err;
+      if (err instanceof RefusedError) throw err;
       throw new Error(redactKnownValues(err instanceof Error ? err.message : String(err), [token]));
     }
   }

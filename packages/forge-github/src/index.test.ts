@@ -138,7 +138,7 @@ describe('forge-github', () => {
         return new Response(makeStream(() => { errorCancelled = true; }), { status: 500 });
       },
     });
-    await expect(svc.listPullRequests('org', 'repo')).rejects.toThrow(/redirect/i);
+    await expect(svc.listPullRequests('org', 'repo')).rejects.toThrow(/HTTP 302/);
     expect(redirectCancelled).toBe(true);
     await expect(svc.listIssues('org', 'repo')).rejects.toThrow(/HTTP 500/);
     expect(errorCancelled).toBe(true);

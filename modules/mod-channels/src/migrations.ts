@@ -24,6 +24,15 @@ const MOD_CHANNEL_FETCHED_UPDATES_DDL = `
   );
 `;
 
+/** What has arrived and no session has yet. */
+const MOD_CHANNEL_WAITING_MESSAGES_DDL = `
+  CREATE TABLE IF NOT EXISTS mod_channel_waiting_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT,
+    message_json TEXT NOT NULL
+  );
+`;
+
 export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = [
   {
     version: 1,
@@ -99,6 +108,30 @@ export const MOD_CHANNELS_PROFILES_MIGRATIONS: readonly SchemaMigrationSpec[] = 
     checksumSource: MOD_CHANNEL_FETCHED_UPDATES_DDL,
     up(db: Database): void {
       db.exec(MOD_CHANNEL_FETCHED_UPDATES_DDL);
+    },
+  },
+  {
+    version: 6,
+    name: 'mod_channels_profiles_v6_waiting_messages',
+    checksumSource: MOD_CHANNEL_WAITING_MESSAGES_DDL,
+    up(db: Database): void {
+      db.exec(MOD_CHANNEL_WAITING_MESSAGES_DDL);
+    },
+  },
+  {
+    version: 7,
+    name: 'mod_channels_profiles_v7_refused_by_telegram',
+    checksumSource: '-- data-v7:listener_enabled of refused telegram channels',
+    up(db: Database): void {
+      if (!db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mod_channel_health'").get()) return;
+      // Up to 4.4.0 a token that Telegram refused was stored as if the user had stopped the channel.
+      db.exec(`
+        UPDATE mod_channel_profiles SET listener_enabled = NULL
+        WHERE kind = 'telegram' AND listener_enabled = 0 AND id IN (
+          SELECT channel_id FROM mod_channel_health
+          WHERE healthy = 0 AND (last_error LIKE '%HTTP 401%' OR last_error LIKE 'Telegram getUpdates failed: HTTP 403%')
+        )
+      `);
     },
   },
   {

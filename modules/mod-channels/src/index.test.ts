@@ -20,6 +20,38 @@ describe('mod-channels', () => {
     }
   });
 
+  test('gives a message again when GoodVibes ended before a session had it, and only then', async () => {
+    const db = new Database(':memory:');
+    try {
+      const channel = { id: 'ch', kind: 'slack', label: 'Ops', target: '#ops', allowedSenderIds: ['U_ME'] } as const;
+      const start = async (hasSession: boolean): Promise<readonly string[]> => {
+        const given: string[] = [];
+        const mgr = new ChannelManager(db, undefined, undefined, {
+          onInboundMessage: async ({ id, content }) => {
+            given.push(`${id} ${content}`);
+            if (!hasSession) throw new Error('GoodVibes is ending');
+            return true;
+          },
+        });
+        await mgr.restoreEnabledListeners();
+        if (!mgr.listProfiles().length) {
+          mgr.upsertProfile(channel);
+          mgr.receiveInbound({ channelId: 'ch', sender: 'U_ME', content: 'Deploy now', externalMessageId: 'm1' });
+        }
+        await Promise.resolve();
+        mgr.dispose();
+        return given;
+      };
+      const first = await start(false);
+      expect(first).toHaveLength(1);
+      expect(await start(false)).toEqual(first);
+      expect(await start(true)).toEqual(first);
+      expect(await start(true)).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
   test('unscoped delegated.list and unverified receiveInbound do not permanently latch ExposureTracker.hasAnyExposed()', () => {
     const db = new Database(':memory:');
     try {

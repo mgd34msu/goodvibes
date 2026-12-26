@@ -1797,6 +1797,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       // any recovered replay_safe outbox rows AND persisted queued prompts for idle sessions. Each turn waits by itself
       // for the plugins and MCP servers.
       started.resolve();
+      channelReplies.start();
       void engine.startOutboxDrain();
       cutOffWork.continueAfterStart(cutOffTurns);
       for (const s of sink.listSessions()) {
@@ -1872,6 +1873,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
       engine,
       activeDriverSessions,
       idleDriverSessions,
+      channelReplies,
       nativeDriver,
       claudeDriver,
       drivers,

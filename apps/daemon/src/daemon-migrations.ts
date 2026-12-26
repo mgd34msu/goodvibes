@@ -300,9 +300,13 @@ CREATE TABLE IF NOT EXISTS daemon_channel_replies (
 
 /** Until then only the messages themselves said which chat they came from: the last one of a session, and those that wait. */
 function findChatsOfSessions(db: Database): void {
-  const lastOf = db.query<{ id: string; content: string }, [string]>(
-    "SELECT id, content FROM messages WHERE session_id = ? AND role = 'user' AND own_turn_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1",
-  );
+  const lastOf = db.query<{ id: string; content: string; isAnswered: number }, [string]>(`
+    SELECT id, content, EXISTS (
+      SELECT 1 FROM messages reply
+      WHERE reply.session_id = asked.session_id AND reply.turn_id = asked.turn_id AND reply.role = 'assistant' AND reply.delivery_state = 'sent'
+    ) AS isAnswered
+    FROM messages asked WHERE session_id = ? AND role = 'user' AND own_turn_json IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1
+  `);
   const waitingOf = db.query<{ id: string; content: string }, [string]>('SELECT id, content FROM queued_messages WHERE session_id = ?');
   const store = db.query('INSERT OR IGNORE INTO daemon_channel_replies (session_id, message_id, channel_id, sender) VALUES (?, ?, ?, ?)');
   const bindings = db.query<{ channel_id: string; session_id: string }, []>('SELECT channel_id, session_id FROM channel_session_bindings').all();
@@ -313,11 +317,23 @@ function findChatsOfSessions(db: Database): void {
       const end = message.content.startsWith(start) ? message.content.indexOf(']: ') : -1;
       if (end < 0) continue;
       const sender = message.content.slice(start.length, end);
-      store.run(sessionId, message.id, channelId, sender);
+      if (message !== last || !last.isAnswered) store.run(sessionId, message.id, channelId, sender);
       if (message === last) store.run(sessionId, '', channelId, sender);
     }
   }
 }
+
+/** What is still to be sent to a chat, the oldest first. A long text loses each part that has been sent. */
+const DAEMON_CHANNEL_TEXTS_DDL = `
+CREATE TABLE IF NOT EXISTS daemon_channel_texts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel_id TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  text TEXT NOT NULL
+);
+`;
 
 /** Every conversation of an outside program that a session has gone on in. One belongs to one session only. */
 const DAEMON_PROGRAM_CONVERSATIONS_DDL = `
@@ -750,6 +766,14 @@ export const DAEMON_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'daemon_mcp_servers_v11',
     checksumSource: 'MCP servers have their project, the header of their key and the variables that are no secret.',
     up: ensureMcpServersSchema,
+  },
+  {
+    version: 12,
+    name: 'daemon_channel_texts_v12',
+    checksumSource: DAEMON_CHANNEL_TEXTS_DDL,
+    up(db) {
+      db.exec(DAEMON_CHANNEL_TEXTS_DDL);
+    },
   },
 ];
 

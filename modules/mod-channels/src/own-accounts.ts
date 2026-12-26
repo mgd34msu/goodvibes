@@ -62,9 +62,15 @@ export class AccountCodeUsedError extends Error {
   }
 }
 
+/** The message was received before. */
+export class DuplicateMessageError extends Error {
+  constructor(externalMessageId: string) {
+    super(`Duplicate inbound channel message "${externalMessageId}" ignored`);
+    this.name = 'DuplicateMessageError';
+  }
+}
+
 /** A message a listener or webhook leaves out without failing. */
 export function isDroppedInbound(err: unknown): boolean {
-  return err instanceof AccountNotAddedError
-    || err instanceof AccountCodeUsedError
-    || (err instanceof Error && /Duplicate inbound channel message/i.test(err.message));
+  return err instanceof AccountNotAddedError || err instanceof AccountCodeUsedError || err instanceof DuplicateMessageError;
 }

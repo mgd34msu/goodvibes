@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
@@ -15,7 +15,7 @@ import { MOD_CHANNELS_PROFILES_MIGRATIONS } from './migrations.ts';
 import { DiscordGatewayClient } from './discord-gateway.ts';
 import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hashChannelTarget, type ChannelHealthAnnouncement } from './dlq-health.ts';
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
-import { AccountCodeUsedError, AccountNotAddedError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
+import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker } from './sharing.ts';
 import { TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
@@ -23,6 +23,7 @@ import { discordHistory, MissedMessages, slackHistory, slackMessageId } from './
 import { movedText, refusalOf, refusalSaid, serviceName, unreachableText } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
+import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature } from './whatsapp-ntfy.ts';
 
 import { isExtendedChannelKind, registerExtendedChannelRpcs, sendExtendedChannelMessage, validateExtendedChannelTarget, type ExtendedChannelKind, type IrcTransportFn } from './extended-adapters.ts';
@@ -102,8 +103,6 @@ interface ChannelInboundPort {
   /** Settles which of the user's machines answers a chat that several have set up. */
   readonly sharing?: MessageSharing | undefined;
 }
-
-type ReceivedMessage = Omit<ArrivedMessage, 'id'> & { readonly id?: string | undefined };
 
 /** The second in which the last message of a topic was written, by the clock of ntfy, and the messages of that second. */
 const HeardSchema = z.object({ time: z.number(), ids: z.array(z.string()) });
@@ -364,10 +363,15 @@ export class ChannelManager implements MessageTaker {
   readonly delegatedReviews: DelegatedTelegramReviewQueue;
   readonly dlq: ChannelDeadLetterStore;
   readonly dedup: InboundMessageDedup;
+  private readonly waiting: WaitingMessages;
   readonly health: ChannelHealthWatcher;
   readonly haChat: HomeAssistantChatRuntime;
 
   private disposed = false;
+  /** It sends nothing any more, and keeps no message that was not delivered. */
+  get isOver(): boolean {
+    return this.disposed;
+  }
   private readonly slackSockets = new Map<string, SlackSocketModeClient>();
   private readonly discordGateways = new Map<string, DiscordGatewayClient>();
   private readonly ntfySubscribers = new Map<string, NtfySubscriber>();
@@ -436,6 +440,7 @@ export class ChannelManager implements MessageTaker {
     this.delegatedReviews = new DelegatedTelegramReviewQueue(this.db);
     this.dlq = new ChannelDeadLetterStore(this.db);
     this.dedup = new InboundMessageDedup(this.db);
+    this.waiting = new WaitingMessages(this.db);
     this.health = new ChannelHealthWatcher(this.db);
     this.haChat = new HomeAssistantChatRuntime({
       onTurn: this.options?.onHomeAssistantTurn,
@@ -742,6 +747,7 @@ export class ChannelManager implements MessageTaker {
     const deletedRow = this.db.query('DELETE FROM mod_channel_profiles WHERE id = ?').run(id).changes > 0;
     this.dlq.deleteByChannel(id);
     this.dedup.deleteByChannel(id);
+    this.waiting.removeOf(id);
     this.delegatedReviews.deleteByChannel(id);
     this.offsets.deleteOffset(id);
     this.health.deleteByChannel(id);
@@ -920,7 +926,9 @@ export class ChannelManager implements MessageTaker {
     if (!profile) return false;
     const code = needsKnownAccount(profile.kind, profile.target) ? accountCodeIn(message.content) : undefined;
     if (code === undefined) {
-      const record = this.store(profile, message);
+      // The same id on every machine, and when it comes again after GoodVibes ended in the middle, so that no session gets it twice.
+      const id = `chm_${createHash('sha256').update([message.place, message.id].join('\0')).digest('hex').slice(0, 32)}`;
+      const record = this.store(profile, message, id);
       if (await this.options?.onInboundMessage?.(record, !isLast) === false && !isLast) {
         // The machine that answers it keeps it.
         this.db.query('DELETE FROM mod_channel_messages WHERE id = ?').run(record.id);
@@ -983,8 +991,25 @@ export class ChannelManager implements MessageTaker {
    * set up, one of them may be the one to answer it. Settles with the message as it was taken here, or else with whether
    * it was answered.
    */
-  private async pass(message: ReceivedMessage, channelId: string | undefined): Promise<ChannelInboundMessage | boolean> {
+  private async pass(message: ReceivedMessage, channelId: string | undefined, keptAs?: number): Promise<ChannelInboundMessage | boolean> {
     if (this.disposed) return false;
+    // The others may take a while to answer. ntfy keeps its messages itself.
+    const isKept = message.id !== undefined && !message.place.startsWith('ntfy:') && this.options?.sharing?.isShared(message.place) === true;
+    const waitingId = keptAs ?? (isKept ? this.waiting.add(channelId, { arrived: message }) : undefined);
+    const forget = (): void => {
+      if (waitingId !== undefined && !this.disposed) this.waiting.remove(waitingId);
+    };
+    try {
+      const passed = await this.passOn(message, channelId);
+      forget();
+      return passed;
+    } catch (err) {
+      if (isDroppedInbound(err)) forget();
+      throw err;
+    }
+  }
+
+  private async passOn(message: ReceivedMessage, channelId: string | undefined): Promise<ChannelInboundMessage | boolean> {
     const { place, id, ...rest } = message;
     if (id !== undefined && this.options?.sharing?.isShared(place)) {
       if (await this.options.sharing.settle({ ...rest, place, id })) return true;
@@ -1087,6 +1112,22 @@ export class ChannelManager implements MessageTaker {
     }
   }
 
+  /** What had arrived when GoodVibes ended, and no session had yet. */
+  private bringWaiting(): void {
+    for (const { id, channelId, message } of this.waiting.list()) {
+      const isGone = channelId !== undefined && this.readableProfile(channelId)?.enabled !== true;
+      if (isGone) this.waiting.remove(id);
+      else if ('taken' in message) this.handOver(id, message.taken);
+      else this.pass(message.arrived, channelId, id).catch(() => { /* a repeat, or it stays for the next start */ });
+    }
+  }
+
+  /** It stays among the waiting ones until its session has it; the rejection says that GoodVibes ends before that. */
+  private handOver(waitingId: number, record: ChannelInboundMessage): void {
+    const { onInboundMessage } = this.options ?? {};
+    void (async () => onInboundMessage?.(record))().then(() => { this.waiting.remove(waitingId); }).catch(() => {});
+  }
+
   /**
    * Restore enabled polling/socket/stream listeners cleanly at module startup without blocking boot.
    * From then on, a channel that is saved begins to listen in the same way.
@@ -1096,6 +1137,7 @@ export class ChannelManager implements MessageTaker {
     const skipped: string[] = [];
     if (this.disposed) return { started, skipped };
     this.isRunning = true;
+    this.bringWaiting();
     const rows = this.db.query<{ id: string }, []>('SELECT id FROM mod_channel_profiles WHERE enabled = 1 ORDER BY created_at ASC').all();
     const isListening = await Promise.all(rows.map(({ id }) => this.listen(id)));
     rows.forEach(({ id }, idx) => (isListening[idx] ? started : skipped).push(id));
@@ -1261,22 +1303,34 @@ export class ChannelManager implements MessageTaker {
       throw new AccountNotAddedError(profile.label);
     }
 
-    const dedupKey = input.externalMessageId ? `${profile.id}:${input.externalMessageId}` : undefined;
-    // Slack delivers one message as two events: the claim also keeps the second one with the code away.
-    if (dedupKey && !this.dedup.claim(dedupKey)) {
-      throw new Error(`Duplicate inbound channel message "${input.externalMessageId}" ignored`);
-    }
+    const { externalMessageId } = input;
+    const claim = (): void => {
+      if (externalMessageId && !this.dedup.claim(`${profile.id}:${externalMessageId}`)) throw new DuplicateMessageError(externalMessageId);
+    };
     if (code) {
+      // Slack delivers one message as two events: the claim also keeps the second one with the code away.
+      claim();
       if (this.addAccountByCode(profile, code, input.sender)) throw new AccountCodeUsedError();
       throw new AccountNotAddedError(profile.label);
     }
 
     try {
-      const record = this.store(profile, input);
-      this.invokeCallbackSafely(this.options?.onInboundMessage, record);
+      // In one step, so that it is not known as received while nothing of it is kept.
+      const { record, waitingId } = this.db.transaction(() => {
+        claim();
+        const stored = this.store(profile, input, `chm_${randomUUID()}`);
+        return { record: stored, waitingId: this.waiting.add(profile.id, { taken: stored }) };
+      })();
+      const { sessionId, sender, content } = record;
+      // The user's own words mark nothing; only a message from the review is text from outside.
+      if (input.fromReview && sessionId && this.isVerifiedSession(sessionId)) {
+        this.exposure?.record(sessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`);
+        this.options?.taintLedger?.recordRead(sessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`, `${sender}\n${content}`);
+      }
+      this.handOver(waitingId, record);
       return record;
     } catch (err) {
-      if (dedupKey) this.dedup.release(dedupKey);
+      if (externalMessageId && !(err instanceof DuplicateMessageError)) this.dedup.release(`${profile.id}:${externalMessageId}`);
       throw err;
     }
   }
@@ -1286,23 +1340,17 @@ export class ChannelManager implements MessageTaker {
     readonly content: string;
     readonly sessionId?: string | undefined;
     readonly fromReview?: true | undefined;
-  }): ChannelInboundMessage {
+  }, id: string): ChannelInboundMessage {
     const normalizedSessionId = input.sessionId?.trim() || undefined;
-    const id = `chm_${randomUUID().slice(0, 10)}`;
     const sender = senderLine(input.sender, MAX_CHANNEL_SENDER_CHARS);
     const { content } = input;
     const receivedAt = Date.now();
     this.db.query(
-      'INSERT INTO mod_channel_messages (id, channel_id, sender, content, session_id, received_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO mod_channel_messages (id, channel_id, sender, content, session_id, received_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).run(id, profile.id, sender, content, normalizedSessionId ?? null, receivedAt);
     this.db.query(
       'DELETE FROM mod_channel_messages WHERE id NOT IN (SELECT id FROM mod_channel_messages ORDER BY received_at DESC LIMIT ?)',
     ).run(MAX_RETAINED_CHANNEL_MESSAGES);
-    // The user's own words mark nothing; only a message from the review is text from outside.
-    if (input.fromReview && normalizedSessionId && this.isVerifiedSession(normalizedSessionId)) {
-      this.exposure?.record(normalizedSessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`);
-      this.options?.taintLedger?.recordRead(normalizedSessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`, `${sender}\n${content}`);
-    }
     return {
       id,
       channelId: profile.id,
@@ -2275,10 +2323,10 @@ export class ChannelManager implements MessageTaker {
   }
 
   /**
-   * Writes to the user's own Telegram chats that are listened to, the ones an answer about a purchase is taken from,
-   * or only to `askedIn` when that is one of them. False when there is none.
+   * The channels of the user's own Telegram chats that are listened to, the ones an answer about a purchase is taken
+   * from, or only `askedIn` when that is one of them.
    */
-  tellOwner(text: string, askedIn?: string): boolean {
+  ownerChats(askedIn?: string): readonly string[] {
     /** One channel for each chat. */
     const chats = new Map<string, string>();
     for (const { id, kind, enabled } of this.listProfiles()) {
@@ -2291,8 +2339,7 @@ export class ChannelManager implements MessageTaker {
       }
     }
     const ids = [...chats.values()];
-    for (const id of ids.filter((each) => each === askedIn || !ids.includes(askedIn ?? ''))) void this.send(id, text).catch(() => {});
-    return ids.length > 0;
+    return askedIn !== undefined && ids.includes(askedIn) ? [askedIn] : ids;
   }
 
   /** A token goes out over https only. */
@@ -2322,6 +2369,8 @@ export class ChannelManager implements MessageTaker {
     opts?: {
       readonly skipDlq?: boolean | undefined;
       readonly throwOnUndelivered?: boolean | undefined;
+      /** The same each time this text is sent, for when it isn't known whether it arrived: Discord takes it only once. */
+      readonly onceId?: string | undefined;
     },
   ): Promise<{ readonly delivered: boolean; readonly error?: string | undefined }> {
     if (this.disposed) {
@@ -2446,7 +2495,7 @@ export class ChannelManager implements MessageTaker {
         const resp = await postPinnedPublic(
           `https://discord.com/api/v10/channels/${safeChan}/messages`,
           { 'content-type': 'application/json', authorization: `Bot ${token}` },
-          JSON.stringify({ content: text }),
+          JSON.stringify({ content: text, ...(opts?.onceId ? { nonce: opts.onceId, enforce_nonce: true } : {}) }),
           true,
         );
         deliveryResult = await record(resp);

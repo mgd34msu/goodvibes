@@ -130,7 +130,13 @@ async function relayPart<T>(get: () => Promise<T | undefined>): Promise<T> {
     return undefined;
   });
   if (part !== undefined) return part;
-  throw new Error('The part of GoodVibes for connections over a relay is not loaded yet. It loads as soon as the network is back.', { cause });
+  throw new Error('The part of GoodVibes for connections over a relay is not on this device yet. It loads as soon as the computer this page came from can be reached.', { cause });
+}
+
+/** Has both parts here before they are needed, so that this device can still be paired when nothing but a relay can be reached. */
+export async function loadRelayParts(): Promise<void> {
+  await Promise.all([importTunnel(), importRedeem()]);
+  await Promise.all([getTunnel(), getRedeem()]);
 }
 
 /**

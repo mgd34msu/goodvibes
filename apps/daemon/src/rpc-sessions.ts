@@ -9,6 +9,7 @@ import {
   AutonomyLevelSchema,
   autonomyLevelToPermissionMode,
   DriverIdSchema,
+  failureInWords,
   foldedSearchTerms,
   foldSearchText,
   HandoffSecurityStateSchema,
@@ -20,6 +21,7 @@ import {
   RefusedError,
   ReplyMarksSchema,
   sameValues,
+  sentParts,
   STREAM_FILES_CHARS,
   THINKING_OPTION,
   withFilesUpTo,
@@ -53,9 +55,8 @@ import {
   type ContextEditEntry,
   type NativeDriverSession,
 } from '@goodvibes/driver-native';
-import { redactExportInSteps, redactValue } from '@goodvibes/redaction';
+import { redactExportInSteps } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination } from '@goodvibes/sandbox';
-import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
 import {
   inspectWorktreeSafety,
   resolveCheckpointFolders,
@@ -88,23 +89,28 @@ import {
   withKeyedLock,
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
-import { addPiece, readPiece, storedFiles } from './arriving-files.ts';
+import { addPiece, attachFromDisk, readPiece, storedFiles } from './arriving-files.ts';
 import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
+import { cleanValue } from './clean-messages.ts';
 import { NOT_KEPT, storeSummary, summariesOf, summaryCalled, undoSummaries } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
+import { withMentionedFiles, type MentionedFilesOptions, type MessageToSend } from './mentioned-files.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
+import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
+/** Up to here nobody has to look for the model that would be chosen. */
+const ALWAYS_FITS_BYTES = 64 * 1024;
 /** What GoodVibes sends of a session by `session.receiveHandoff`, in the versions that do so. */
 const SENT_BY_OLDER_MESSAGES = 200;
 const SENT_BY_OLDER_DIFF_CHARS = 64 * 1024;
@@ -169,6 +175,47 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   /** How much a model of GoodVibes' own agent takes, in tokens. */
   const windowOf = (model: string | undefined): number | undefined => nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
+
+  /** What the user writes, with the files that it names with an `@`. Those who don't have the folder themselves get nothing out of it. */
+  const withFilesNamed = async (session: SessionRecord, content: string, attachments: readonly AttachmentRecord[] = []): Promise<MessageToSend> => {
+    const message = { content, attachments };
+    const caller = requestPrincipalStorage.getStore();
+    const overrides = engine.getSessionOverrides(session.id);
+    const isByOther = isPeerPrincipal(caller) || isRestrictedDevicePrincipal(caller) || caller?.sessionId !== undefined
+      || overrides?.turnInputParty?.party === 'other';
+    const isOwnAgent = session.driverId === 'native';
+    // A program takes one of its own commands only as it was typed.
+    if (isByOther || (!isOwnAgent && programCommand(content))) return message;
+    const folder = resolveSessionCwd(session.id);
+    if (!folder || !existsSync(folder)) return message;
+
+    const mode = policy.clampPermissionMode(overrides?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
+    const mayRead = async (name: string): Promise<boolean> => {
+      const request = {
+        sessionId: session.id,
+        workspaceRoot: folder,
+        riskClass: 'read' as const,
+        summary: `Expand @${name} mention in prompt`,
+        targetPaths: [name, assertWithinWorkspace(folder, name)],
+        rawInput: { path: name },
+        goodvibesHomes: [dataDir],
+        mode,
+        ...(overrides?.turnInputParty ? { turnInputParty: overrides.turnInputParty } : {}),
+      };
+      for (const toolName of ['read', 'read_file']) {
+        if ((await policy.evaluate({ ...request, toolName })).action !== 'allow') return false;
+      }
+      return true;
+    };
+    const roomFor = async (bytes: number): Promise<number> => {
+      if (!isOwnAgent) return roomForTexts(modelChoices.contextWindowOf(session));
+      const model = sessionOrDefaultModel(sink, session)
+        ?? (bytes > ALWAYS_FITS_BYTES ? await nativeDriver?.automaticModel().catch(() => undefined) : undefined);
+      return roomForTexts(windowOf(model));
+    };
+    const attach: MentionedFilesOptions['attach'] = (file, path, others) => attachFromDisk(dataDir, session.id, file, path, others);
+    return withMentionedFiles(message, { folder, mayRead, roomFor, attach, isOwnAgent });
+  };
 
   const evictCachedDriver = async (sessionId: string): Promise<void> => {
     await idleDriverSessions.closeOf(sessionId);
@@ -339,7 +386,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             }
           : null;
         const caller = requestPrincipalStorage.getStore();
-        return { ok: true, overrides: cleanRpcOutputForPrincipal(safeOverrides, caller, buildExportRedactionContext()) };
+        return { ok: true, overrides: await cleanRpcOutputForPrincipal(safeOverrides, caller, buildExportRedactionContext()) };
       });
       if (evictedDriver) {
         await evictedDriver.session.stop().catch(() => {});
@@ -479,16 +526,10 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (p.worktreePath !== undefined && shouldStripHostPathsForPrincipal(caller)) {
         throw new Error('Forbidden: restricted principal cannot set a custom worktreePath');
       }
-      // An outside program ends its reply as it began it; another program or model starts with the next message.
-      const atWork = activeDriverSessions.get(p.sessionId)?.session.driverId ?? existing.driverId;
-      if (
-        (p.worktreePath !== undefined
-          || (atWork === 'native' && (p.driverId !== undefined || p.model !== undefined || p.acpAgentId !== undefined)))
-        && (existing.status !== 'idle' || Boolean(existing.activeTurnId))
-      ) {
-        throw new Error(
-          `Cannot mutate worktreePath, driverId, model, or acpAgentId while session "${p.sessionId}" has an active turn (status: "${existing.status}")`,
-        );
+      // A reply ends as it began; another program or model starts with the next message.
+      const isAnswering = existing.status !== 'idle' || Boolean(existing.activeTurnId);
+      if (p.worktreePath !== undefined && isAnswering) {
+        throw new Error('This chat works in its folder right now. Choose another one when the reply is over.');
       }
       if (p.driverId !== undefined) {
         assertDriverAllowedByManagedPolicy(p.driverId);
@@ -531,7 +572,8 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       // An outside program is left as it is: the next message starts what the session needs then.
       if (
-        (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined)
+        !isAnswering
+        && (p.worktreePath !== undefined || p.driverId !== undefined || p.model === null || p.acpAgentId !== undefined)
         && activeDriverSessions.get(p.sessionId)?.session.driverId === 'native'
       ) {
         await idleDriverSessions.closeOf(p.sessionId);
@@ -568,7 +610,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const search = { query: p.query, limit: p.limit ?? 50, offset: p.offset ?? 0, sessionIds: getPrincipalAllowedSessionIds(caller, sink) };
         if (!isRestrictedDevicePrincipal(caller)) return sink.searchChats(search, call?.signal);
         const exportCtx = buildExportRedactionContext();
-        return findCleanedChats(sink, search, (text) => cleanRpcOutputForPrincipal(text, caller, exportCtx), call?.signal);
+        return findCleanedChats(sink, search, (text) => cleanValue(text, exportCtx), call?.signal);
       }
       const rawResults = await sink.searchSessionsAndMessagesAsync(p.query, p.limit ?? 50);
       const exportCtx = buildExportRedactionContext();
@@ -581,7 +623,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         messages: rawResults.messages.filter((m) => allowedSids.has(m.sessionId)),
       };
       if (isRestrictedDevicePrincipal(caller)) {
-        const redacted = redactValue(scopedResults, 'export', exportCtx) as typeof scopedResults;
+        const redacted = await cleanRpcOutputForPrincipal(scopedResults, caller, exportCtx);
         const tokens = foldedSearchTerms(p.query);
         if (tokens.length === 0) return redacted;
         const matchesAllTokens = (text: string): boolean => holdsEveryTerm(foldSearchText(text), tokens);
@@ -984,7 +1026,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       return cleanRpcOutputForPrincipal(
-        { outputs: sink.getToolOutputs(p.sessionId, p.turnId, p.callIds) },
+        {
+          outputs: sink.getToolOutputs(p.sessionId, p.turnId, p.callIds).map(({ callId, text }) => ({
+            callId,
+            text: /^(?:Error: [^\n]{0,100}\n)?\[subagent \S{1,100} status=failed\]\n/.test(text) ? failureInWords(text) : text,
+          })),
+        },
         requestPrincipalStorage.getStore(),
         buildExportRedactionContext(),
       );
@@ -1036,7 +1083,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
     handler: async (p) => {
       assertSessionScope(p.sessionId);
       const runs = sink.getAgentRuns(p.sessionId, p.agentIds);
-      return { agents: sanitizeAgentRunsForPrincipal(runs, requestPrincipalStorage.getStore(), buildExportRedactionContext()) };
+      return { agents: await sanitizeAgentRunsForPrincipal(runs, requestPrincipalStorage.getStore(), buildExportRedactionContext()) };
     },
   });
 
@@ -1082,84 +1129,20 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
       if (!p.content.trim()) throw new Error('Message content cannot be empty');
       await assertSessionTurnDriverAllowed(targetSession, p.content);
-      const attachments = await filesOf(p);
-      const caller = requestPrincipalStorage.getStore();
-      const isPeerCaller = isPeerPrincipal(caller);
-      const isNonAdminCaller = isRestrictedDevicePrincipal(caller);
-      const isContinuationCaller = caller?.sessionId !== undefined;
+      const files = await filesOf(p);
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
-      let effectiveContent = p.content;
-      const sessionOv = engine.getSessionOverrides(p.sessionId);
-      const skipAtFileExpansion =
-        isPeerCaller
-        || isNonAdminCaller
-        || isContinuationCaller
-        || sessionOv?.turnInputParty?.party === 'other';
-      if (!skipAtFileExpansion && /@[A-Za-z0-9_./-]/.test(p.content) && !p.content.includes('<file path="')) {
-        const proj = sink.listProjects().find((pr) => pr.id === targetSession.projectId);
-        const sessionCwd = targetSession.worktreePath ?? proj?.path;
-        if (sessionCwd && existsSync(sessionCwd)) {
-          const effectiveMode = policy.clampPermissionMode(
-            sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-          );
-          const candidateRe = /(?:^|(?<=[\s(\["']))@([A-Za-z0-9_./-]{1,200})/g;
-          const seenCandidates = new Set<string>();
-          const allowedAtPaths = new Set<string>();
-          let match: RegExpExecArray | null;
-          while ((match = candidateRe.exec(p.content)) !== null && seenCandidates.size < 32) {
-            const rawRel = match[1]!;
-            if (seenCandidates.has(rawRel)) continue;
-            seenCandidates.add(rawRel);
-            let containedFull: string;
-            try {
-              containedFull = assertWithinWorkspace(sessionCwd, rawRel);
-            } catch {
-              continue;
-            }
-            const evalInput = {
-              sessionId: p.sessionId,
-              workspaceRoot: sessionCwd,
-              riskClass: 'read' as const,
-              summary: `Expand @${rawRel} mention in prompt`,
-              targetPaths: [rawRel, containedFull],
-              rawInput: { path: rawRel },
-              goodvibesHomes: [dataDir],
-              mode: effectiveMode,
-              ...(sessionOv?.turnInputParty ? { turnInputParty: sessionOv.turnInputParty } : {}),
-            };
-            const readDecision = await policy.evaluate({
-              ...evalInput,
-              toolName: 'read',
-            });
-            if (readDecision.action === 'allow') {
-              const legacyReadFileDecision = await policy.evaluate({
-                ...evalInput,
-                toolName: 'read_file',
-              });
-              if (legacyReadFileDecision.action === 'allow') {
-                allowedAtPaths.add(rawRel);
-              }
-            }
-          }
-          if (allowedAtPaths.size > 0) {
-            effectiveContent = expandWorkspaceAtFileMentions(
-              p.content,
-              sessionCwd,
-              64 * 1024,
-              8,
-              (relPath) => allowedAtPaths.has(relPath),
-            ).expanded;
-          }
-        }
-      }
+      const { content, attachments } = await withFilesNamed(targetSession, p.content, files);
       offerToPurchase(p.sessionId, p.content);
       const paused = pausedFleetSessions.has(p.sessionId);
       if (!paused) fleet.clearSessionTerminated(p.sessionId);
-      const sent = nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
+      const sent = nextMessages.typedBy(engine.sendMessage(p.sessionId, content, {
         attachments,
         explicitOwnerTurn: true,
       }));
-      return paused ? { ...sent, paused } : sent;
+      // For who sends it without seeing the message afterwards, as `goodvibes run` does.
+      const filesNotWhole = sentParts(content).files
+        .flatMap(({ name, isCut, missing }) => (isCut || missing !== undefined ? [{ name, isCut, missing }] : []));
+      return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
     }),
   });
 
@@ -1202,7 +1185,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       }
       if (!p.content.trim()) throw new Error('Steer content cannot be empty');
       await assertSessionTurnDriverAllowed(session, p.content);
-      const attachments = await filesOf(p);
+      const files = await filesOf(p);
       assertNotStopped();
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
       const ds = activeDriverSessions.get(p.sessionId);
@@ -1212,16 +1195,18 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (typed && session.status !== 'idle' && ds?.session.commands?.()?.some(({ name }) => name === typed.name)) {
         const { messageId } = nextMessages.typedBy(engine.sendMessage(p.sessionId, p.content, {
           ...steerOpts,
-          ...(attachments ? { attachments } : {}),
+          ...(files ? { attachments: files } : {}),
         }));
         return { steeredInPlace: false, steered: false, messageId };
       }
+      const { content, attachments } = await withFilesNamed(session, p.content, files);
+      assertNotStopped();
       // An outside program can take the message into its running reply. GoodVibes' own agent is stopped for it.
       if (session.status === 'running' && ds?.session.steer) {
         const preSteerHook = await runPreTurnHooksForSteer({
           sessionId: p.sessionId,
           cwd: resolveSessionCwd(p.sessionId),
-          prompt: p.content,
+          prompt: content,
         });
         assertNotStopped();
         if (!preSteerHook.allowed) {
@@ -1230,7 +1215,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         const hookedContent = preSteerHook.prompt;
         const ofReply = getActiveTurnSignal(p.sessionId);
         // Without the reply it was meant for, it becomes a message of its own, which is made ready anew.
-        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments ?? [], ofReply).catch((err: unknown) => {
+        const steered = await withAttachedFiles(dataDir, p.sessionId, hookedContent, attachments, ofReply).catch((err: unknown) => {
           if (!ofReply?.aborted) throw err;
           return undefined;
         });
@@ -1275,7 +1260,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             ...(freshSess.activeTurnId ? { turnId: freshSess.activeTurnId } : {}),
             role: 'user',
             content: hookedContent,
-            ...(attachments?.length ? { attachments } : {}),
+            ...(attachments.length > 0 ? { attachments: [...attachments] } : {}),
             driverId: freshSess.driverId,
             deliveryState: 'sent',
             createdAt: now,
@@ -1301,11 +1286,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         // when dispatching the event-sourced turn (avoids double hook execution on `hookedContent`).
         assertNotStopped();
         fleet.clearSessionTerminated(p.sessionId);
-        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, attachments, steerOpts));
+        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, content, attachments, steerOpts));
         return { steeredInPlace: false, ...res };
       }
       fleet.clearSessionTerminated(p.sessionId);
-      const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, attachments, steerOpts));
+      const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, content, attachments, steerOpts));
       return { steeredInPlace: false, ...res };
      });
      // After it, because it may have ended the reply that waited for the answer.
@@ -1325,9 +1310,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
       if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
       if (!p.content.trim()) throw new Error('Queued message content cannot be empty');
-      const queuedExists = sink.listQueued(p.sessionId).some((q) => q.id === p.itemId);
-      if (!queuedExists) throw new Error(`Queued message not found: ${p.itemId}`);
-      engine.editQueuedMessage(p.sessionId, p.itemId, p.content);
+      const item = sink.listQueued(p.sessionId).find((q) => q.id === p.itemId);
+      if (!item) throw new Error(`Queued message not found: ${p.itemId}`);
+      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
+      const { attachments: before = [] } = item;
+      const { content, attachments } = await withFilesNamed(targetSession, p.content, before);
+      const hasOthers = attachments.length !== before.length || attachments.some((file, i) => file !== before[i]);
+      // Its turn can have come meanwhile.
+      if (!engine.editQueuedMessage(p.sessionId, p.itemId, content, hasOthers ? attachments : undefined)) throw new Error(`Queued message not found: ${p.itemId}`);
       return { ok: true };
     }),
   });

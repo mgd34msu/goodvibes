@@ -9,7 +9,6 @@ import {
   firstChars,
   isSwitchOn,
   LOOK_FOR_UPDATES,
-  placesOfOlderKeys,
   PLUGIN_LOGGED,
   unrefTimer,
   type DriverId,
@@ -82,6 +81,7 @@ import {
   ToolRegistry,
   type CodeIndexReindexScheduler,
   type CodeIndexStore,
+  type CoreToolDefinition,
 } from '@goodvibes/tools-core';
 import { pruneOrphanManagedWorktrees } from '@goodvibes/vcs-git';
 import {
@@ -140,8 +140,6 @@ import type {
   McpServerConnectionState,
   OptInModuleEntry,
   PendingMcpOAuthFlow,
-  PendingPhoneCommandRecord,
-  PhoneCommandResultRecord,
   RunningDaemon,
 } from './daemon-context.ts';
 import {
@@ -167,9 +165,12 @@ import { goBack, leaveEntryToVersionBefore } from './going-back.ts';
 import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
+import { DeviceRequests } from './device-requests.ts';
+import { createAskDeviceTool } from './device-tool.ts';
 import { hasConversation } from './driver-reopen.ts';
 import { DriverStatuses } from './driver-statuses.ts';
 import { IdleDriverSessions } from './idle-driver-sessions.ts';
+import { LentDevices } from './lent-devices.ts';
 import { ModelChoices } from './model-choices.ts';
 import { storedContextEdits } from './model-conversation.ts';
 import { logProblem } from './log-problem.ts';
@@ -198,7 +199,7 @@ import { createDaemonRelayManager } from './relay-reachability.ts';
 import { resolveDefaultRollbackTargets } from './rollback-targets.ts';
 import { extractManagedAllowedPlugins } from './rpc-plugin-admin.ts';
 import { RunningHooks } from './running-hooks.ts';
-import { noteWhatKeysAreFor } from './save-with-keys.ts';
+import { noteServersOfKeys, noteWhatKeysAreFor } from './save-with-keys.ts';
 import { completeServiceEntry } from './service-entry.ts';
 import { readServiceId } from './service-id.ts';
 import { SharedChats } from './shared-chats.ts';
@@ -786,9 +787,17 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     }>();
     const pendingMcpOAuthFlows = new Map<string, PendingMcpOAuthFlow>();
     const phoneCommandStore = new PhoneCommandStore(sink.db, clockNow);
-    const pendingPhoneCommands = new Map<string, PendingPhoneCommandRecord>();
-    cleanupRefs.pendingPhoneCommands = pendingPhoneCommands;
-    const phoneCommandResults: PhoneCommandResultRecord[] = [];
+    const pairedDevice = (deviceId: string): boolean => {
+      const device = live.remoteAccessService?.getDevice(deviceId) ?? undefined;
+      return device !== undefined && device.revokedAt === undefined;
+    };
+    const lentDevices = new LentDevices(sink.db, pairedDevice, clockNow, () => {
+      if (!live.daemonStopped) cleanupRefs.auth?.broadcastCustomEvent({ type: 'list.updated', list: 'devices' });
+    });
+    const deviceRequests = new DeviceRequests(phoneCommandStore, sink, live, clockNow, (deviceId, event) => {
+      cleanupRefs.auth?.broadcastCustomEvent(event, { targetDeviceId: deviceId });
+    });
+    cleanupRefs.deviceRequests = deviceRequests;
     const failedBootModules = new FailedModules(() => {
       const failedModules = failedBootModules.list((id) => optInMap.get(id)?.manifest.name ?? id);
       sink.setFailedModules(failedModules);
@@ -1460,9 +1469,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       return { ptyId, exited: ended, printed, write, close };
     };
     const preview = new PreviewRegistry((ev) => { sink.commit([{ event: ev }]); });
-    if (!options.checkStartOnly) {
-      noteWhatKeysAreFor(secrets, placesOfOlderKeys((name) => secrets.get(name), (name) => process.env[name]));
-    }
+    if (!options.checkStartOnly) await noteServersOfKeys(sink.db, secrets);
     const github = new GitHubForgeService({
       secretResolver: (k) => secrets.resolveRef(k),
       savedKeys: { get: (k) => secrets.resolveRef(k, {}), isSaved: (k) => secrets.has(k), savedFor: (k) => serverOfToken(secrets, k) },
@@ -1673,8 +1680,8 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       mcpServerLocks,
       mcpPinStore,
       phoneCommandStore,
-      pendingPhoneCommands,
-      phoneCommandResults,
+      lentDevices,
+      deviceRequests,
       failedBootModules,
       activePreviewTunnels,
       activeRemotePowerIds,
@@ -1793,6 +1800,14 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
 
     turnPipeline.wireLifecycleHooks();
     turnPipeline.registerCoreTools();
+    tools.register(createAskDeviceTool({
+      lent: lentDevices,
+      requests: deviceRequests,
+      isConnected: (deviceId) => (pairedDevice(deviceId)
+        ? [...[...auth.activeLiveWsClients].map((page) => page.getPrincipal()), ...[...auth.activeSseClients].map(({ principal }) => principal)]
+          .some((principal) => principal?.kind === 'device' && principal.deviceId === deviceId)
+        : undefined),
+    }) as CoreToolDefinition);
     turnPipeline.wireTurnExecutor();
 
     const unsubRuntimeEvents = channelBridge.attachRuntimeEventSubscription();
@@ -1990,7 +2005,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       // for the plugins and MCP servers.
       started.resolve();
       channelReplies.start();
+      deviceRequests.tellCutOff();
       cutOffWork.continueAfterStart(cutOffTurns);
+      deviceRequests.endUnwaited();
       void engine.startOutboxDrain();
       for (const s of sink.listSessions()) {
         if (s.status === 'idle' && !pausedFleetSessions.has(s.id) && (engine.isCutOffByPause(s.id) || sink.listQueued(s.id).length > 0)) {
@@ -2074,7 +2091,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     const rawStopDaemon = createDaemonStopper({
       options,
       discoveryPath,
-      clockNow,
       live,
       daemonShutdownAbort,
       cleanupRefs,
@@ -2088,7 +2104,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       activePreviewTunnels,
       server,
       hub,
-      pendingPhoneCommands,
+      deviceRequests,
       pluginHost,
       engine,
       activeDriverSessions,
@@ -2184,7 +2200,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       daemonShutdownAbort,
       cleanupRefs,
       subscriptionFlows,
-      clockNow,
     });
     if (startupErr instanceof BootRollbackTriggeredError) await leaveEntryToVersionBefore();
     if (goesBack !== undefined) throw new BootRollbackTriggeredError(goesBack);

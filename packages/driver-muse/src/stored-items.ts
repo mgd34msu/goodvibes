@@ -1,24 +1,20 @@
 /** What Muse keeps of a conversation, one item for each message, thought and step, put together to messages. */
 import { describeTaskList, readTaskList, type StoredMessages } from '@goodvibes/driver-core';
+import { records, thoughtOf, time, words, type Json } from './fields.ts';
 import type { FilesOf } from './stored-files.ts';
-
-export type Json = Readonly<Record<string, unknown>>;
-
-export const record = (value: unknown): Json =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : {};
-export const records = (value: unknown): readonly Json[] => (Array.isArray(value) ? value.map(record) : []);
-/** The first of these that says something. */
-export const words = (...values: readonly unknown[]): string | undefined =>
-  values.find((value): value is string => typeof value === 'string' && value.trim() !== '')?.trim();
-export const time = (value: unknown): number | undefined => {
-  const at = typeof value === 'number' ? value : Date.parse(String(value ?? ''));
-  return Number.isFinite(at) && at > 0 ? at : undefined;
-};
+import { argumentsOf, isPlan, isStep, keptOutputOf, readKeptOutput, resultOf, stepOf } from './tool-calls.ts';
 
 /** What Muse writes itself when a message has files and no words. */
 const ONLY_LABELS = /^(?:\[(?:Image|Document) #\d+\]\s*)+$/;
 
-export async function putItem(said: StoredMessages, item: Json, planId: string, filesOf: FilesOf): Promise<void> {
+/** What is asked of Muse beside the items themselves. */
+export interface ItemSources {
+  readonly filesOf: FilesOf;
+  /** Sends one `item/readOutput` for this conversation. */
+  readonly readOutput: (params: Json) => Promise<unknown>;
+}
+
+export async function putItem(said: StoredMessages, item: Json, planId: string, { filesOf, readOutput }: ItemSources): Promise<void> {
   const { kind, status } = item;
   if (item['retracted'] === true) return;
   const at = time(item['recordedAt']);
@@ -29,9 +25,9 @@ export async function putItem(said: StoredMessages, item: Json, planId: string, 
   } else if (kind === 'agentMessage' || kind === 'message') {
     said.text(words(item['text'], textIn(item['content'])) ?? '', at);
   } else if (kind === 'reasoning' || kind === 'thinking') {
-    said.thinking(words(item['text'], item['summary'], textIn(item['summary'])) ?? '', at);
-  } else if (kind === 'toolCall' || kind === 'commandExecution' || kind === 'tool' || kind === 'webSearch') {
-    putCall(said, item, planId, at);
+    said.thinking(thoughtOf(item), at);
+  } else if (isStep(kind)) {
+    await putStep(said, item, planId, at, readOutput);
   } else if (kind === 'error') {
     said.failed(words(item['message'], item['text'], item['fallbackText']) ?? 'Muse could not answer and did not say why.', at);
   }
@@ -40,11 +36,17 @@ export async function putItem(said: StoredMessages, item: Json, planId: string, 
 
 const textIn = (content: unknown): string => records(content).flatMap((part) => words(part['text']) ?? []).join('\n');
 
-function putCall(said: StoredMessages, item: Json, planId: string, at: number | undefined): void {
-  const { status } = item;
-  const toolName = words(item['toolName'], item['tool'], item['name']) ?? String(item['kind']);
-  if (toolName === 'write_todos') {
-    const steps = readTaskList(record(item['input'])['items'] ?? record(item['input'])['todos'] ?? item['items']);
+async function putStep(
+  said: StoredMessages,
+  item: Json,
+  planId: string,
+  at: number | undefined,
+  readOutput: ItemSources['readOutput'],
+): Promise<void> {
+  const { toolName, label } = stepOf(item);
+  if (isPlan(toolName)) {
+    const args = argumentsOf(item);
+    const steps = readTaskList(args['items'] ?? args['plan'] ?? args['todos'] ?? item['items']);
     const shown = describeTaskList(steps ?? []);
     if (!shown) return;
     said.call({ callId: planId, ...shown.call }, at);
@@ -53,14 +55,8 @@ function putCall(said: StoredMessages, item: Json, planId: string, at: number | 
   }
   const callId = words(item['itemId'], item['callId']);
   if (!callId) return;
-  said.call({ callId, toolName, label: words(item['label'], item['title'], item['commandText'], item['objective'], item['summary']) ?? `Muse ${toolName}` }, at);
-  if (status === 'inProgress' || status === 'cancelled' || status === 'interrupted') return;
-  const text = words(item['visibleOutput'], item['output'], item['detail'], item['error'], record(item['error'])['message']);
-  const isError = status === 'failed' || status === 'declined' || status === 'error' || item['isError'] === true;
-  said.result(callId, {
-    status: isError ? 'error' : 'done',
-    detail: text,
-    ...(isError ? { error: text ?? 'Tool error' } : {}),
-    ...(text ? { output: { kind: 'text', text } } : {}),
-  }, undefined);
+  said.call({ callId, toolName, label }, at);
+  if (item['status'] === 'inProgress') return;
+  const kept = keptOutputOf(item);
+  said.result(callId, resultOf(item, kept && await readKeptOutput(readOutput, kept)), undefined);
 }

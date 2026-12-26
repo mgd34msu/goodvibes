@@ -1,7 +1,8 @@
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { GitFiles, isGitAtWork, OpenedFolder, type GitPlaces, type GitUse } from './git-files.ts';
-import { FIND_COMMAND, findSettings, hooksFindGit, type HooksThatFindGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS } from './git-finds-settings.ts';
+import { FIND_COMMAND, findSettings, hooksFindGit, type HooksThatFindGit, lfsThatFindsGit, putFirst, TAKE_BACK, TELL, WITH_HOOKS } from './git-finds-settings.ts';
+import { lineFor } from './git-identity.ts';
 import { BY_NAME, calledAs, REPORTS, type GitPush, type GitReports, type GitWatcher } from './git-reports.ts';
 import { askGit, askGitIn, GitSettingsCopy, readFileAt } from './git-settings.ts';
 import { STEPS_VARIABLE, type GitSteps, type LandlockRights } from './git-steps.ts';
@@ -762,9 +763,11 @@ ${AS_CALLED}
 /** The person's settings as they are in this repository. Git goes by where it works for some of the conditions in there. */
 function settingsIn(real: string, gitSettings: string): string {
   const listed = askGitIn(real, 'config', '--file', gitSettings, '--includes', '-z', '--list') ?? '';
-  return listed.split('\0').flatMap((entry) => {
-    const [, section, name, value] = /^(user|author|committer)\.([\w-]+)\n([^]*)$/.exec(entry) ?? [];
-    return section && name && value !== undefined ? [`[${section}]\n\t${name} = ${settingText(value)}\n`] : [];
+  return listed.split('\0').map((entry) => {
+    const cut = entry.indexOf('\n');
+    const key = cut < 0 ? entry : entry.slice(0, cut);
+    // What they include is in the list as well.
+    return /^include(?:if)?\./.test(key) ? '' : lineFor(key, cut < 0 ? null : entry.slice(cut + 1));
   }).join('');
 }
 
@@ -800,7 +803,7 @@ export function writeGitCommand(
   const find = findSettings(person, open);
   // With a second folder, all hooks have this `git` first already.
   const hooks = isAlone || find === '' ? undefined : hooksFindGit(folder, person, copies);
-  for (const [path, content, mode = 0o600] of hooks?.files ?? []) {
+  for (const [path, content, mode = 0o600] of [...(hooks?.files ?? []), ...lfsThatFindsGit(folder)]) {
     mkdirSync(dirname(join(folder, path)), { recursive: true, mode: 0o700 });
     writeFileSync(join(folder, path), content, { mode });
   }

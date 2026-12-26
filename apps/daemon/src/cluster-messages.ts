@@ -454,8 +454,8 @@ export class SharedMessages implements MessageSharing {
     for (;;) {
       const { svc } = this;
       const taker = this.takerOf(digest)?.taker;
-      if (!svc) return taker?.accepts(message) === true && await this.takeAlone(message, taker);
       if (taker?.isTaken(message) || this.leftToEarlier.has(key)) return true;
+      if (!svc) return taker?.accepts(message) === true && await this.takeAlone(message, taker);
       const order = this.order(svc, digest, 'places').filter((nodeId) => !tried.has(nodeId));
       const unclear = this.firstUnclear(svc, order);
       if (unclear !== undefined) {

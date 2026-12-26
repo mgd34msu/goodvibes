@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { z } from 'zod';
-import { chatsOf, defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, ledFromChannel, readableErrorBody, type SecretChanges, StoppedError } from '@goodvibes/contracts';
+import { chatsOf, defineModule, firstChars, foldedSearchTerms, foldSearchText, type GoodVibesModule, holdsEveryTerm, homeAssistantSignIn, ledFromChannel, readableErrorBody, type SecretChanges, StoppedError } from '@goodvibes/contracts';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
@@ -47,6 +47,8 @@ export interface HomeAssistantClientOptions {
   readonly exposure?: HomeAssistantExposurePort | undefined;
   readonly taintLedger?: HomeAssistantTaintLedgerPort | undefined;
   readonly secretStore?: HomeAssistantSecretStorePort | undefined;
+  /** The server that a saved token was saved for. */
+  readonly serverOfToken?: ((key: string) => string | undefined) | undefined;
   readonly secretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly vaultSecretResolverAsync?: ((key: string) => Promise<string | undefined>) | undefined;
   readonly db?: Database | undefined;
@@ -60,9 +62,6 @@ export interface HomeAssistantClientOptions {
 export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const httpsNeeded = (host: string): string => `${host} is on the internet, so the address of Home Assistant has to begin with https://.`;
-
-/** A saved token only goes to an address that was saved with it, never to one from the environment. */
-const NO_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address with it. Enter both under Personal, Home Assistant.';
 
 const NO_TOKEN_IN_IT = 'That is not a token of Home Assistant. Make one there in your profile, under Security.';
 
@@ -638,96 +637,24 @@ export class HomeAssistantClient {
     return this.resolveExternalRefAsync(this.env[key], kind);
   }
 
-  private async lookupFirstVaultAsync(keys: readonly string[], kind: 'token' | 'url'): Promise<string | undefined> {
-    for (const k of keys) {
-      const v = await this.lookupVaultAsync(k, kind);
-      if (v) return v;
-    }
-    return undefined;
-  }
-
-  private async lookupFirstEnvAsync(keys: readonly string[], kind: 'token' | 'url'): Promise<string | undefined> {
-    for (const k of keys) {
-      const v = await this.lookupEnvAsync(k, kind);
-      if (v) return v;
-    }
-    return undefined;
-  }
-
   private async getConfigAsync(): Promise<{ baseUrl: string; token: string }> {
-    const urlKeys = ['HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL'] as const;
-    const tokenKeys = [
-      'HOME_ASSISTANT_TOKEN',
-      'HOMEASSISTANT_TOKEN',
-      'HA_TOKEN',
-      'HOME_ASSISTANT_ACCESS_TOKEN',
-      'HOMEASSISTANT_ACCESS_TOKEN',
-      'HA_ACCESS_TOKEN',
-    ] as const;
-
-    const configuredToken = this.token !== undefined ? await this.resolveExternalRefAsync(this.token, 'token') : undefined;
-    const vaultToken = configuredToken ? undefined : await this.lookupFirstVaultAsync(tokenKeys, 'token');
-    const pinnedUrl = this.baseUrl ?? savedAddress(this.options?.db, this.options?.secretStore?.get(SAVED_ADDRESS));
-    let rawUrl: string | undefined;
-    let rawToken: string | undefined;
-    if (pinnedUrl) {
-      rawUrl = pinnedUrl;
-      rawToken = configuredToken ?? vaultToken;
-      if (!rawToken && !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
-        for (const k of tokenKeys) {
-          const cand = await this.resolveExternalRefAsync(await this.options.secretResolverAsync(k), 'token');
-          if (cand) {
-            rawToken = cand;
-            break;
-          }
-        }
-      }
-      if (!rawToken) {
-        rawToken = await this.lookupFirstEnvAsync(tokenKeys, 'token');
-      }
-    } else if (configuredToken || vaultToken) {
-      const vaultUrl = await this.lookupFirstVaultAsync(urlKeys, 'url');
-      if (!vaultUrl) {
-        throw new Error(NO_ADDRESS_SAVED);
-      }
-      rawUrl = vaultUrl;
-      rawToken = configuredToken ?? vaultToken;
-    } else {
-      let resolvedTokenFromAsync: string | undefined;
-      let resolvedUrlFromAsync: string | undefined;
-      if (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
-        for (const k of tokenKeys) {
-          const cand = await this.resolveExternalRefAsync(await this.options.secretResolverAsync(k), 'token');
-          if (cand) {
-            resolvedTokenFromAsync = cand;
-            break;
-          }
-        }
-        for (const k of urlKeys) {
-          const cand = await this.resolveExternalRefAsync(await this.options.secretResolverAsync(k), 'url');
-          if (cand) {
-            resolvedUrlFromAsync = cand;
-            break;
-          }
-        }
-      }
-      if (resolvedTokenFromAsync) {
-        rawToken = resolvedTokenFromAsync;
-        rawUrl = (await this.lookupFirstVaultAsync(urlKeys, 'url')) ?? resolvedUrlFromAsync;
-        if (!rawUrl) {
-          throw new Error(NO_ADDRESS_SAVED);
-        }
-      } else {
-        rawUrl = (await this.lookupFirstVaultAsync(urlKeys, 'url'))
-          ?? resolvedUrlFromAsync
-          ?? (await this.lookupFirstEnvAsync(urlKeys, 'url'));
-        rawToken = await this.lookupFirstEnvAsync(tokenKeys, 'token');
-      }
-    }
-    if (!rawUrl || !rawToken) throw new NotConfiguredError();
+    const kindOf = (name: string): 'token' | 'url' => (name.endsWith('_URL') ? 'url' : 'token');
+    const own = this.token === undefined ? undefined : await this.resolveExternalRefAsync(this.token, 'token');
+    const { secretResolverAsync, vaultSecretResolverAsync } = this.options ?? {};
+    const { address, token } = await homeAssistantSignIn({
+      address: this.baseUrl ?? savedAddress(this.options?.db, this.options?.secretStore?.get(SAVED_ADDRESS)),
+      readSaved: async (name) => (own !== undefined && kindOf(name) === 'token' ? own : this.lookupVaultAsync(name, kindOf(name))),
+      readEither: vaultSecretResolverAsync || !secretResolverAsync
+        ? undefined
+        : async (name) => this.resolveExternalRefAsync(await secretResolverAsync(name), kindOf(name)),
+      readEnv: (name) => this.lookupEnvAsync(name, kindOf(name)),
+      env: this.env,
+      savedFor: this.options?.serverOfToken,
+    });
+    if (!address || !token) throw new NotConfiguredError();
     return {
-      baseUrl: this.baseUrl ?? validateHaBaseUrl(rawUrl),
-      token: validateResolvedHaToken(rawToken),
+      baseUrl: this.baseUrl ?? validateHaBaseUrl(address),
+      token: validateResolvedHaToken(token),
     };
   }
 

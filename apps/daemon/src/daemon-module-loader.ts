@@ -926,6 +926,7 @@ export function populateOptInCatalog(deps: {
       auth.disconnectWsDevice(deviceId, authKind);
       auth.disconnectSseDevice(deviceId, authKind);
       if (authKind !== 'peer') {
+        if (daemonCtx.lentDevices.takeBack(deviceId)) daemonCtx.deviceRequests.takenBack(deviceId);
         auth.severRevokedRelayPipes('device-revoked');
         authoritySync.syncClusterDevices(deviceId);
       }
@@ -1090,10 +1091,7 @@ export function populateOptInCatalog(deps: {
       channelBridge.dispatchScopedPush({
         title: due.length === 1 ? 'A date is coming up' : `${due.length} dates are coming up`,
         body: lines.join(' '),
-        data: {
-          kind: 'occasion-due',
-          occasionIds: due.map((o) => o.id),
-        },
+        data: { kind: 'occasion-due' },
         requiredAnyScopes: ['admin'],
       });
     },
@@ -1285,7 +1283,7 @@ export async function registerCoreAndBuiltinModules(deps: {
           rawVcsGitModule.setup({
             ...ctx,
             registerRpc: (reg) => {
-              const sanitizeGitResult = <T>(res: T): T =>
+              const sanitizeGitResult = <T>(res: T): Promise<T> =>
                 sanitizeGitRpcOutputForPrincipal(
                   reg.method,
                   res,

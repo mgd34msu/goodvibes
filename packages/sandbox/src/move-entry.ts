@@ -1,9 +1,7 @@
-import {
-  closeSync, constants, cpSync, linkSync, lstatSync, readdirSync, readlinkSync, readSync, renameSync, symlinkSync, unlinkSync, type Stats,
-} from 'node:fs';
-import { join } from 'node:path';
-import { TO_READ, writeAllSync, type HeldFolder } from './held-folder.ts';
-import { isRefused, openForOwner, OWNER, removeAllSync, removeIfPossible, setMode } from './rights.ts';
+import { closeSync, constants, futimesSync, linkSync, lstatSync, readlinkSync, readSync, symlinkSync, unlinkSync, type Stats } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { openFolder, TO_READ, writeAllSync, type HeldFolder } from './held-folder.ts';
+import { openForOwner, OWNER, withoutHandle } from './rights.ts';
 import { unfinishedName } from './unfinished-files.ts';
 
 const COPIED_AT_ONCE = 1024 * 1024;
@@ -20,50 +18,9 @@ export function freeNameBeside(folder: string, name: string): string {
   }
 }
 
-/** Opens everything in here that its owner can't read. Returns the permissions that it had. */
-function openToRead(path: string, inside = ''): (readonly [inside: string, mode: number])[] {
-  const at = join(path, inside);
-  const st = lstatSync(at);
-  if (!st.isDirectory() && !st.isFile()) return [];
-  const before = openForOwner(at, st.isDirectory() ? OWNER : 0o400);
-  return [
-    ...(before === undefined ? [] : [[inside, before] as const]),
-    ...(st.isDirectory() ? readdirSync(at).flatMap((name) => openToRead(path, join(inside, name))) : []),
-  ];
-}
-
-/** Copies a file or folder with its permissions. Nothing is left of the copy if it can't be complete. */
-function copyWhole(from: string, to: string): void {
-  const copy = (): void => cpSync(from, to, {
-    recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false, filter: (path) => isKept(lstatSync(path)),
-  });
-  try {
-    try {
-      copy();
-    } catch (err) {
-      if (!isRefused(err)) throw err;
-      removeAllSync(to);
-      const closed = openToRead(from).reverse();
-      const close = (folder: string): void => {
-        for (const [inside, mode] of closed) setMode(join(folder, inside), mode);
-      };
-      try {
-        copy();
-        close(to);
-      } catch (failure) {
-        close(from);
-        throw failure;
-      }
-    }
-  } catch (err) {
-    removeIfPossible(to);
-    throw err;
-  }
-}
-
 /**
  * Moves one entry of a command to a name that was free a moment ago, whatever rights the command has left on it. Never
- * replaces a file that came up there meanwhile.
+ * replaces a file that came up there meanwhile. `from` and `folder` are in opened folders.
  */
 export function moveToFreeName(from: string, folder: string, name: string, st: Stats): void {
   const target = join(folder, name);
@@ -86,62 +43,88 @@ export function moveToFreeName(from: string, folder: string, name: string, st: S
       if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP' && code !== 'EMLINK' && code !== 'EXDEV') throw err;
     }
   }
-  moveEntry(from, folder, name, st);
+  const source = openFolder(withoutHandle(dirname(from)));
+  try {
+    const to = openFolder(withoutHandle(folder));
+    try {
+      moveBetween(source, basename(from), to, st, name);
+    } finally {
+      to.close();
+    }
+  } finally {
+    source.close();
+  }
 }
 
-/** Copies a file, a link or a folder with its permissions. */
+/** Copies a file, a link or a folder with its permissions and times. */
 function copyBetween(from: HeldFolder, name: string, to: HeldFolder, as: string): void {
   const at = join(from.path, name);
   const st = lstatSync(at);
   if (st.isSymbolicLink()) return to.makeLink(as, from.target(name));
   if (!isKept(st)) return;
-  const mode = openForOwner(at, st.isDirectory() ? OWNER : 0o400) ?? st.mode & 0o7777;
-  if (st.isDirectory()) {
-    const inside = from.folder(name);
-    try {
-      const made = to.folder(as, 'make');
-      try {
-        for (const one of inside.names()) copyBetween(inside, one, made, one);
-      } finally {
-        made.close();
-      }
-    } finally {
-      inside.close();
-    }
-  } else {
-    const fd = from.open(name, TO_READ);
-    try {
-      const made = to.open(as, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
-      try {
-        const piece = Buffer.allocUnsafe(COPIED_AT_ONCE);
-        for (let bytes = readSync(fd, piece); bytes > 0; bytes = readSync(fd, piece)) writeAllSync(made, piece.subarray(0, bytes));
-      } finally {
-        closeSync(made);
-      }
-    } finally {
-      closeSync(fd);
-    }
+  const closed = openForOwner(at, st.isDirectory() ? OWNER : 0o400);
+  try {
+    if (st.isDirectory()) copyFolder(from, name, to, as, st);
+    else copyFile(from, name, to, as, st);
+  } finally {
+    if (closed !== undefined) from.chmod(name, closed);
   }
-  to.chmod(as, mode);
+  to.chmod(as, st.mode & 0o7777);
+}
+
+function copyFolder(from: HeldFolder, name: string, to: HeldFolder, as: string, st: Stats): void {
+  const inside = from.folder(name);
+  try {
+    const made = to.folder(as, 'make');
+    try {
+      for (const one of inside.names()) copyBetween(inside, one, made, one);
+    } finally {
+      made.close();
+    }
+  } finally {
+    inside.close();
+  }
+  const fd = to.open(as, TO_READ);
+  try {
+    futimesSync(fd, st.atime, st.mtime);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function copyFile(from: HeldFolder, name: string, to: HeldFolder, as: string, st: Stats): void {
+  const fd = from.open(name, TO_READ);
+  try {
+    const made = to.open(as, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+    try {
+      const piece = Buffer.allocUnsafe(COPIED_AT_ONCE);
+      for (let bytes = readSync(fd, piece); bytes > 0; bytes = readSync(fd, piece)) writeAllSync(made, piece.subarray(0, bytes));
+      futimesSync(made, st.atime, st.mtime);
+    } finally {
+      closeSync(made);
+    }
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
  * Moves one entry of a command, whatever rights the command has left on it, into a folder that another command can exchange for a
- * link meanwhile.
+ * link meanwhile. `as`: its name there.
  */
-export function moveBetween(from: HeldFolder, name: string, to: HeldFolder, st: Stats): void {
+export function moveBetween(from: HeldFolder, name: string, to: HeldFolder, st: Stats, as = name): void {
   // A folder can only be moved to another one by who may write to it.
   const before = st.isDirectory() ? openForOwner(join(from.path, name), OWNER) : undefined;
   try {
     try {
-      from.rename(name, name, to);
+      from.rename(name, as, to);
     } catch (err) {
       if (codeOf(err) !== 'EXDEV') throw err;
       // Another disk: the original goes only once the copy stands complete under its name.
-      const part = unfinishedName(name);
+      const part = unfinishedName(as);
       try {
         copyBetween(from, name, to, part);
-        to.rename(part, name);
+        to.rename(part, as);
       } catch (failure) {
         to.removeNow(part);
         throw failure;
@@ -149,30 +132,9 @@ export function moveBetween(from: HeldFolder, name: string, to: HeldFolder, st: 
       from.removeNow(name);
     }
   } finally {
-    if (before !== undefined) (from.has(name) ? from : to).chmod(name, before);
-  }
-}
-
-/** The same in one step, for a file or folder in a place where something may still be at work. */
-function moveEntry(from: string, folder: string, name: string, st: Stats): void {
-  const target = join(folder, name);
-  // A folder can only be moved to another one by who may write to it.
-  const before = st.isDirectory() ? openForOwner(from, OWNER) : undefined;
-  try {
-    renameSync(from, target);
-    if (before !== undefined) setMode(target, before);
-  } catch (err) {
-    try {
-      if (codeOf(err) !== 'EXDEV') throw err;
-      // Another disk: the original goes only once the copy stands complete under its name.
-      const part = join(folder, freeNameBeside(folder, `.${name}`));
-      copyWhole(from, part);
-      renameSync(part, target);
-    } catch (failure) {
-      if (before !== undefined) setMode(from, before);
-      throw failure;
+    if (before !== undefined) {
+      if (from.has(name)) from.chmod(name, before);
+      else to.chmod(as, before);
     }
-    setMode(target, st.mode & 0o7777);
-    removeAllSync(from);
   }
 }

@@ -1,5 +1,6 @@
 import type { MessageRecord, SessionNote } from '@goodvibes/contracts';
-import { MISSING_OWN_TURN_NOTE, ownTurnDetail, shownMessage } from '@goodvibes/contracts/own-turn';
+import { shownMessage } from '@goodvibes/contracts/message-files';
+import { MISSING_OWN_TURN_NOTE, ownTurnDetail } from '@goodvibes/contracts/own-turn';
 
 /** A message of a turn the program began by itself. */
 export interface OwnTurnPlace {

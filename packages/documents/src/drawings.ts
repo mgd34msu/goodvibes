@@ -1,7 +1,7 @@
 /** What the charts and SmartArt graphics of an Office file say. Each is a part of its own. */
 import { DamagedDocument, type Archive } from './archive.ts';
 import { BlockReader, type DocxBlock } from './blocks.ts';
-import { dateStyle, shownDate } from './dates.ts';
+import { numberStyle, shownNumber } from './numbers.ts';
 import { relationsOf, targetsOf, type Relation } from './parts.ts';
 import { attribute, isOn, readXml, type XmlHandler } from './xml.ts';
 
@@ -62,7 +62,10 @@ class ChartReader implements XmlHandler {
       case 'data': this.data.set(attribute(tag, 'id') ?? '', { categories: noPoints(), values: noPoints() }); return;
       case 'strDim': case 'numDim': this.points = [...this.data.values()].at(-1)?.[name === 'strDim' ? 'categories' : 'values']; return;
       case 'dataId': if (series) Object.assign(series, this.data.get(attribute(tag, 'val') ?? '')); return;
-      case 'lvl': this.points?.levels.push(new Map()); return;
+      case 'lvl':
+        this.points?.levels.push(new Map());
+        if (this.points) this.points.format += attribute(tag, 'formatCode') ?? '';
+        return;
       case 'pt':
         this.at = Number(attribute(tag, 'idx')) || 0;
         if (this.points && !this.reading) this.reading = { of: 'point', text: '' };
@@ -113,12 +116,13 @@ class ChartReader implements XmlHandler {
 
 /** The texts of the points with these numbers, each with the names of the groups it is in. */
 function textsOf({ levels, format }: Points, numbers: readonly number[], startsIn1904: boolean): readonly string[] {
-  const style = format === '' ? undefined : dateStyle(0, format);
+  const style = numberStyle(0, format);
   const now = levels.map(() => '');
   return numbers.map((number) => {
     for (const [i, level] of levels.entries()) now[i] = level.get(number) ?? (i === 0 ? '' : now[i] ?? '');
     const text = now.toReversed().filter(Boolean).join(', ');
-    return style && text !== '' && Number.isFinite(Number(text)) ? shownDate(Number(text), style, startsIn1904) : text;
+    // Only numbers have a format.
+    return format === '' ? text : shownNumber(text, style, startsIn1904);
   });
 }
 

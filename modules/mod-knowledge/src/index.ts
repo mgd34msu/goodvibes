@@ -9,7 +9,6 @@ import {
   ledSoOnly,
   shortTitle,
   textPiece,
-  unrefTimer,
 } from '@goodvibes/contracts';
 import {
   matchOfWord,
@@ -26,7 +25,7 @@ import { doInSteps, Pace } from '@goodvibes/sandbox';
 import { hasSignInName, isSameWithoutSigns, normalizeAlias } from './alias.ts';
 import { connectionsOf, edgesOf, relationOf, type KnowledgeConnections, type KnowledgeEdgeRow } from './connections.ts';
 import { MOD_KNOWLEDGE_MIGRATIONS } from './migrations.ts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import {
   type CloseEntry,
   type EmbeddingProvider,
@@ -143,7 +142,6 @@ const MAX_KNOWLEDGE_TOOL_TITLE_CHARS = 200;
 const MAX_KNOWLEDGE_TOOL_BODY_CHARS = 1_000;
 const MAX_WORK_PLAN_BATCH_SIZE = 100;
 const MAX_WORK_PLAN_TASK_JSON_BYTES = 16_384;
-const RESOLVE_ALIAS_TOTAL_BUDGET_MS = 12_000;
 
 interface NodeSqlFilterOpts {
   readonly space?: string | undefined;
@@ -852,33 +850,21 @@ export class KnowledgeGraphStore {
     const meant = await this.nodeNamedWithoutSigns(norm, space);
     if (meant) return { resolved: true, via: 'without-signs', node: meant, confidence: 1 };
 
-    // 4. System One `entityAliasBattery` resolution against top shortlist under a shared total deadline
-    if (input.judgmentPort) {
+    // 4. System One `entityAliasBattery` resolution against top shortlist
+    const port = input.judgmentPort;
+    if (port) {
       const pool = candidates.length > 0 ? candidates : (await this.findByWords('', 12, { space })).map(({ node }) => node);
-      const deadlineMs = Date.now() + RESOLVE_ALIAS_TOTAL_BUDGET_MS;
       for (const c of pool.slice(0, 6)) {
         if (input.signal?.aborted) return { resolved: false, via: 'none', confidence: 0 };
-        const remainingMs = deadlineMs - Date.now();
-        if (remainingMs < 250) break;
-        const controller = new AbortController();
-        const onExternalAbort = (): void => {
-          controller.abort(input.signal?.reason ?? new Error('Entity alias resolution aborted'));
-        };
-        input.signal?.addEventListener('abort', onExternalAbort, { once: true });
-        const timer = setTimeout(
-          () => controller.abort(new DOMException('Entity alias resolution timed out', 'TimeoutError')),
-          Math.min(8_000, remainingMs),
-        );
-        unrefTimer(timer);
         try {
-          const run = await entityAliasBattery.run(
-            input.judgmentPort,
+          const run = await withCallLimit(port, CALL_LIMIT_MS, input.signal, (signal) => entityAliasBattery.run(
+            port,
             {
               entityA: { name: input.name, context: input.context ?? '' },
               entityB: { name: c.title, context: partOfEntry(c.body, input.name, 260) },
             },
-            { site: 'mod-knowledge.entity-alias', signal: controller.signal },
-          );
+            { site: 'mod-knowledge.entity-alias', signal },
+          ));
           if (input.signal?.aborted) {
             return { resolved: false, via: 'none', confidence: 0 };
           }
@@ -892,9 +878,6 @@ export class KnowledgeGraphStore {
           }
         } catch {
           // Continue to next candidate
-        } finally {
-          clearTimeout(timer);
-          input.signal?.removeEventListener('abort', onExternalAbort);
         }
       }
     }
@@ -1996,61 +1979,50 @@ export function createKnowledgeModule(
               ranked: items.slice(0, scoreLimit).map((it) => ({ ...(it.node ? { node: it.node } : { candidate: it.text }), relevance: 2 })),
             };
           }
-          const controller = new AbortController();
-          const onDisposeAbort = (): void => controller.abort(activeDisposeController.signal.reason ?? new Error('Knowledge module disposed'));
-          activeDisposeController.signal.addEventListener('abort', onDisposeAbort, { once: true });
-          const timer = setTimeout(() => controller.abort(new DOMException('Knowledge rank timed out', 'TimeoutError')), 15_000);
-          unrefTimer(timer);
-          try {
-            const scopeRun = await scopeSelectionBattery.run(port, { prompt: p.query }, { site: 'mod-knowledge.rank', signal: controller.signal });
-            if (!isActive()) throw new Error('Knowledge module disposed');
-            const scopeActed = scopeRun.readings.scope.outcome === 'act';
-            const scope = scopeActed ? scopeRun.readings.scope.choice : 'both';
-            scopeRun.recordAction(`knowledge:scope:${scope}`);
-            if (scopeActed && scope === 'none') return { evaluatedBy: 'system-one', scope, ranked: [] };
-            const toScore = items.slice(0, scoreLimit);
-            const scoredResults = new Array<
-              { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } | undefined
-            >(toScore.length);
-            let nextIdx = 0;
-            const worker = async (): Promise<void> => {
-              while (true) {
-                const idx = nextIdx;
-                nextIdx += 1;
-                if (idx >= toScore.length) return;
-                if (!isActive()) throw new Error('Knowledge module disposed');
-                const it = toScore[idx]!;
-                const rankRun = await contentRankBattery.run(
-                  port,
-                  { query: p.query, candidate: it.text },
-                  { site: 'mod-knowledge.rank', signal: controller.signal },
-                );
-                if (!isActive()) throw new Error('Knowledge module disposed');
-                const relevance = rankRun.readings.relevance.level;
-                rankRun.recordAction(`knowledge:rank:relevance:${relevance}`);
-                scoredResults[idx] = {
-                  ...(it.node ? { node: it.node } : { candidate: it.text }),
-                  relevance,
-                };
-              }
-            };
-            await Promise.all(Array.from({ length: Math.min(4, toScore.length) }, () => worker()));
-            const scored = scoredResults.filter(
-              (entry): entry is { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } =>
-                entry !== undefined,
-            );
-            scored.sort((a, b) => b.relevance - a.relevance);
-            const overflow = p.limit === undefined
-              ? items.slice(scoreLimit).map((it) => ({
-                  ...(it.node ? { node: it.node } : { candidate: it.text }),
-                  relevance: 0,
-                }))
-              : [];
-            return { evaluatedBy: 'system-one', scope, ranked: [...scored, ...overflow] };
-          } finally {
-            clearTimeout(timer);
-            activeDisposeController.signal.removeEventListener('abort', onDisposeAbort);
-          }
+          const { signal: disposed } = activeDisposeController;
+          const scopeRun = await withCallLimit(port, CALL_LIMIT_MS, disposed, (signal) =>
+            scopeSelectionBattery.run(port, { prompt: p.query }, { site: 'mod-knowledge.rank', signal }));
+          if (!isActive()) throw new Error('Knowledge module disposed');
+          const scopeActed = scopeRun.readings.scope.outcome === 'act';
+          const scope = scopeActed ? scopeRun.readings.scope.choice : 'both';
+          scopeRun.recordAction(`knowledge:scope:${scope}`);
+          if (scopeActed && scope === 'none') return { evaluatedBy: 'system-one', scope, ranked: [] };
+          const toScore = items.slice(0, scoreLimit);
+          const scoredResults = new Array<
+            { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } | undefined
+          >(toScore.length);
+          let nextIdx = 0;
+          const worker = async (): Promise<void> => {
+            while (true) {
+              const idx = nextIdx;
+              nextIdx += 1;
+              if (idx >= toScore.length) return;
+              if (!isActive()) throw new Error('Knowledge module disposed');
+              const it = toScore[idx]!;
+              const rankRun = await withCallLimit(port, CALL_LIMIT_MS, disposed, (signal) =>
+                contentRankBattery.run(port, { query: p.query, candidate: it.text }, { site: 'mod-knowledge.rank', signal }));
+              if (!isActive()) throw new Error('Knowledge module disposed');
+              const relevance = rankRun.readings.relevance.level;
+              rankRun.recordAction(`knowledge:rank:relevance:${relevance}`);
+              scoredResults[idx] = {
+                ...(it.node ? { node: it.node } : { candidate: it.text }),
+                relevance,
+              };
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(4, toScore.length) }, () => worker()));
+          const scored = scoredResults.filter(
+            (entry): entry is { readonly node?: KnowledgeNode | undefined; readonly candidate?: string | undefined; readonly relevance: number } =>
+              entry !== undefined,
+          );
+          scored.sort((a, b) => b.relevance - a.relevance);
+          const overflow = p.limit === undefined
+            ? items.slice(scoreLimit).map((it) => ({
+                ...(it.node ? { node: it.node } : { candidate: it.text }),
+                relevance: 0,
+              }))
+            : [];
+          return { evaluatedBy: 'system-one', scope, ranked: [...scored, ...overflow] };
         },
       });
       ctx.registerTool?.({

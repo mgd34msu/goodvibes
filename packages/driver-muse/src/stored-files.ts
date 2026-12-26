@@ -5,7 +5,7 @@
 import { stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { newestIn, storedFile, type SentFile } from '@goodvibes/driver-core';
-import { record, records, words, type Json } from './stored-items.ts';
+import { record, records, words, type Json } from './fields.ts';
 
 const CHECKSUM = /^[0-9a-f]{64}$/;
 /** What Muse calls a part of a message that is a picture or a document, and where in `input-assets` these lie. */

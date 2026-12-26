@@ -2,6 +2,7 @@
 import { z } from 'zod';
 import { isSignature, type ServiceCall } from './answer-marks.ts';
 import { discordIdAt, isLater, slackMessageId } from './missed-messages.ts';
+import { signs } from './slack-text.ts';
 import { NTFY_SELF_TAG } from './whatsapp-ntfy.ts';
 
 export interface SaidInChat {
@@ -98,6 +99,38 @@ export async function saidOnNtfy(call: ServiceCall, token: string | undefined, t
     if (!isReply && !isUser(data.title ?? data.topic)) return [];
     return [{ id: isReply ? data.id : `ntfy_${data.id}`, isReply, text: data.message, at: data.time * 1_000 }];
   });
+}
+
+/** In place of a key, a name or the home folder; a private letter that no text has. */
+const BLOTTED = '\uE000';
+
+/** The letters and digits of a text, without what Slack writes in its own way: the address behind words, and emoji. */
+const plain = (text: string): string => text
+  .replace(/<[^<>|]+\|([^<>]*)>/g, '$1')
+  .replace(/(?:https?:\/\/|mailto:|tel:)|:[a-z0-9_+-]+:|[0-9#*]\uFE0F?\u20E3/gi, '')
+  .replace(/[^\p{L}\p{N}\uE000]+/gu, '');
+
+/**
+ * Whether what a service has, as it gives it out, is this reply as a version up to 4.4.0 sent it: at most 3,800
+ * characters of it, and up to 4.3.0 with keys, names and folders blotted out. That one sent Slack the signs & < > as they
+ * were, so Slack may have read a link, a person or a channel in it.
+ */
+export function isSameText(there: string, here: string): boolean {
+  // The ntfy server makes a file of one that is too long for it.
+  if (there === 'You received a file: attachment.txt') return Buffer.byteLength(here) > 4_096;
+  // Slack may have made two messages of one that became longer with its own signs.
+  const isCut = there.length >= 3_800;
+  const whole = plain(signs(here));
+  const parts = plain(signs((isCut ? there.replace(/(?:\[[A-Z_]*)?(?:\.\.\.)?$/, '') : there)
+    .replace(/\[REDACTED(?:_[A-Z_]+)?\]|<[@#!][^<>]*>/g, BLOTTED))).split(BLOTTED);
+  let at = 0;
+  for (const [i, part] of parts.entries()) {
+    const isLast = i === parts.length - 1 && !isCut;
+    const found = isLast ? whole.length - part.length : i === 0 ? 0 : whole.indexOf(part, at);
+    if (found < at || !whole.startsWith(part, found) || (isLast && i === 0 && found !== 0)) return false;
+    at = found + part.length;
+  }
+  return true;
 }
 
 /** The user's messages and the replies, the oldest first, without what the machines wrote for each other. */

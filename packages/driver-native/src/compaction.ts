@@ -7,7 +7,7 @@ import {
   yesNo,
   type JudgmentPort,
 } from '@goodvibes/judgment';
-import { firstChars, lastChars } from '@goodvibes/contracts';
+import { firstChars, lastChars, sentParts } from '@goodvibes/contracts';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 import { PICTURE_TOKENS } from '@goodvibes/tools-core';
 import {
@@ -2031,7 +2031,7 @@ export function describeSummary(
     ...about,
     snapshotId: generateCompactionSnapshotId(about.timestamp),
     messagesBefore: before.length,
-    lineage: { originalTask: first ? firstChars(first.content, 200) : null, entries },
+    lineage: { originalTask: first ? firstChars(sentParts(first.content).text, 200) : null, entries },
   };
 }
 

@@ -1,13 +1,11 @@
 import type { Database } from 'bun:sqlite';
-import { isTooLongToRead, JudgmentError, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
+import { CALL_LIMIT_MS, isTooLongToRead, JudgmentError, withCallLimit, type JudgmentPort } from '@goodvibes/judgment';
 import { decodeEmbeddingBlob } from '@goodvibes/tools-core';
 import { consolidationSurvivorBattery, duplicateAlignmentBattery } from './batteries.ts';
 import type { MemoryRecord } from './index.ts';
 
 /** Memories this much alike are shown to the decision model. */
 const ALIKE = 0.72;
-/** A decision model that doesn't say how long its answer may take. */
-const CALL_LIMIT_MS = 30_000;
 /** How long the comparing goes on before others get their turn. */
 const TURN_MS = 8;
 const VECTORS_AT_ONCE = 200;

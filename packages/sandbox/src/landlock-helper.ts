@@ -1065,11 +1065,6 @@ sub make_folder {
   look_after($open, $next || { never => {}, unread => $f->{unread} || $f->{own}, new => 1 });
   return 0;
 }
-sub open_exactly_in {
-  my ($dir, $name) = @_;
-  my $how = pack 'Q3', 0x280000 | $n{nofollow}, 0, 4;
-  return $dir =~ /(\d+)\z/ ? syscall($n{openat2}, $1 + 0, $name, $how, 24) : -1;
-}
 
 sub remove {
   my ($folder, $at, $flags) = @_;

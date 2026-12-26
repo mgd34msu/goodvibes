@@ -50,6 +50,7 @@ export * from './failed-modules.ts';
 export * from './forge-repositories.ts';
 export * from './hook-runs.ts';
 export * from './key-hold.ts';
+export * from './lent-devices.ts';
 export * from './plugin-log.ts';
 export * from './programs.ts';
 export * from './schedules.ts';
@@ -70,6 +71,7 @@ export * from './rpc-parts.ts';
 export * from './files-along.ts';
 export * from './pdf-question.ts';
 export type * from './commits.ts';
+export * from './message-files.ts';
 export * from './message-parts.ts';
 export * from './own-turn.ts';
 export * from './recordings.ts';
@@ -96,6 +98,7 @@ export {
   type EnteredKey,
   type EnteredKeys,
 } from './key-servers.ts';
+export { homeAssistantSignIn } from './home-assistant-sign-in.ts';
 export * from './acting-chat.ts';
 export type * from './mcp-pages.ts';
 export * from './time-zone.ts';
@@ -260,7 +263,14 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('session.suggested'), sessionId: z.string(), suggestion: NextMessageSuggestionSchema }),
   z.object({ type: z.literal('session.activity'), sessionId: z.string(), activity: ProgramActivitySchema }),
   z.object({ type: z.literal('queue.enqueued'), item: QueuedMessageRecordSchema }),
-  z.object({ type: z.literal('queue.edited'), sessionId: z.string(), itemId: z.string(), content: z.string() }),
+  z.object({
+    type: z.literal('queue.edited'),
+    sessionId: z.string(),
+    itemId: z.string(),
+    content: z.string(),
+    /** The files it goes out with now. Missing when they stay as they are. */
+    attachments: z.array(AttachmentRecordSchema).optional(),
+  }),
   z.object({ type: z.literal('queue.deleted'), sessionId: z.string(), itemId: z.string() }),
   z.object({ type: z.literal('queue.dequeued'), sessionId: z.string(), itemId: z.string(), turnId: z.string() }),
   z.object({

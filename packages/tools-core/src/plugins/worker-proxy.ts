@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { unrefTimer } from '@goodvibes/contracts';
 import { fromScriptValue, toScriptValue } from '@goodvibes/redaction';
 import { endThread, startThread } from '@goodvibes/sandbox';
-import { stopOfPluginCall, UnderWay } from './host-calls.ts';
+import { onStopOfPlugin, stopOfPluginCall, UnderWay } from './host-calls.ts';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 import { PluginTierRefusalError, resolveCapabilityManifest } from './trust.ts';
 import {
@@ -268,7 +268,10 @@ export async function loadLimitedPluginInWorker(
     return new Promise<unknown>((resolve, reject) => {
       let settled = false;
       const watch = watchThread(timeoutMs + 500, reject);
+      const endTelling = onStopOfPlugin((reason) =>
+        postToWorker({ type: 'vm-stop', callId, reason: reason instanceof Error ? reason.message : String(reason) }));
       const clearTimers = (): void => {
+        endTelling();
         activeCallAsyncSnapshots.delete(callId);
         activeCallWorkspaceRoots.delete(callId);
         watch.end();

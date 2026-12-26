@@ -860,7 +860,7 @@ describe('Daemon Security, Multi-User Isolation & Cross-Domain Wiring', () => {
       registerPrincipalRedactionProvider(ownerPrincipal, () =>
         buildDefaultExportRedactionContext({ secretValues: ['SUPER_SECRET_TOKEN_12345'] }),
       );
-      const snap = sanitizeSnapshotForPrincipal(daemon.sink.getShellSnapshot(), ownerPrincipal);
+      const snap = await sanitizeSnapshotForPrincipal(daemon.sink.getShellSnapshot(), ownerPrincipal);
       expect(snap.projects.length).toBeGreaterThanOrEqual(1);
     } finally {
       await daemon.stop();

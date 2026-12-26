@@ -1,13 +1,14 @@
 /** What GoodVibes measures: the time of replies and tools, and how the decision model does. */
 import { useEffect, useState } from 'react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import { MEASUREMENT_WORDS, MEASURING_MODULE, type SendingStatus } from '@goodvibes/client-runtime/measurements';
 import type { SessionRecord } from '@goodvibes/contracts';
 import { useReadings } from '../lib/readings.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { useOnChange } from '../lib/use-on-change.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { DecisionChecks } from './DecisionChecks.tsx';
-import { MeasurementsSent, type SendingStatus } from './MeasurementsSent.tsx';
+import { MeasurementsSent } from './MeasurementsSent.tsx';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import { ReadingLine } from './ReadingLine.tsx';
 import { RecordedSteps } from './RecordedSteps.tsx';
@@ -38,8 +39,8 @@ export function ObservabilityOperatorPanel({ client, connected, sessions, onNoti
   return (
     <div key={turn} className="gv-dest-stack" data-testid="observability-operator-panel">
       {isOff && (
-        <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-observe" onOn={() => setTurn(turn + 1)} onError={tellError}>
-          Measuring is switched off.
+        <SwitchedOff client={client} call={callWithStepUp} moduleId={MEASURING_MODULE} onOn={() => setTurn(turn + 1)} onError={tellError}>
+          {MEASUREMENT_WORDS.isOff}
         </SwitchedOff>
       )}
       <RecordedSteps client={client} isConnected={connected} sessions={sessions} />

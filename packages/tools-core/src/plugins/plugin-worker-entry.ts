@@ -11,6 +11,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { toScriptValue } from '@goodvibes/redaction';
+import { runUntilStopped } from './host-calls.ts';
 import { loadLimitedPluginInSandbox } from './quickjs-loader.ts';
 import { PluginTierRefusalError } from './trust.ts';
 import type {
@@ -101,6 +102,8 @@ const pendingAsyncHostCalls = new Map<
     readonly workspaceRoot?: string | undefined;
   }
 >();
+
+const stopOfVmCall = new Map<number, AbortController>();
 
 const commandByHandle = new Map<number, BridgedPluginCommand>();
 const commandHandleByObj = new WeakMap<BridgedPluginCommand, number>();
@@ -658,8 +661,15 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
     return;
   }
 
+  if (msg.type === 'vm-stop') {
+    stopOfVmCall.get(msg.callId)?.abort(new Error(msg.reason));
+    return;
+  }
+
   if (msg.type === 'vm-call') {
     const { callId, call } = msg;
+    const stop = new AbortController();
+    stopOfVmCall.set(callId, stop);
     const run = async (): Promise<void> => {
       if (!instance) {
         post({ type: 'vm-res', callId, ok: false, error: 'Plugin worker is not initialized or disposed' });
@@ -773,8 +783,9 @@ const handleMainMessage = (msg: MainToWorkerMessage): void => {
         workspaceRootStack.push(scopedWorkspaceRoot);
       }
       const p = activeVmCallIdStore.run(callId, () =>
-        runWithPluginWorkspaceRoot(scopedWorkspaceRoot, run),
+        runUntilStopped(stop.signal, () => runWithPluginWorkspaceRoot(scopedWorkspaceRoot, run)),
       );
+      void p.finally(() => stopOfVmCall.delete(callId));
       if (scopedWorkspaceRoot !== undefined) {
         void p.finally(() => {
           const idx = workspaceRootStack.lastIndexOf(scopedWorkspaceRoot);

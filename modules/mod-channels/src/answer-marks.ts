@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { AnsweringMachine } from './sharing.ts';
+import { toSlack } from './slack-text.ts';
 import { NTFY_SELF_TAG } from './whatsapp-ntfy.ts';
 
 export type ServiceCall = (
@@ -69,7 +70,7 @@ export async function markInSlack(call: ServiceCall, token: string, channel: str
   if (reacted?.ok) return true;
   if (reacted?.error === 'already_reacted') return false;
   const said = SlackAnswerSchema.safeParse(await ask('chat.postMessage', {
-    text: signature(me), metadata: { event_type: SLACK_CLAIM, event_payload: { message: timestamp } },
+    text: toSlack(signature(me)), metadata: { event_type: SLACK_CLAIM, event_payload: { message: timestamp } },
   })).data;
   if (!said?.ok || !said.ts) return true;
   const listed = SlackHistorySchema.safeParse(await ask('conversations.history', { oldest: timestamp, limit: 100, include_all_metadata: true })).data;

@@ -97,10 +97,13 @@ export function noConnection(err: unknown, host: string, port: number): unknown 
     : whyNoAnswer(code, { origin, hostname: host, protocol: '' }, false), { cause: err });
 }
 
+/** The mail server ended the connection, or nothing comes over it any more. */
+export class ConnectionOverError extends Error {}
+
 /** The mail server sent nothing and took nothing for so long. */
 export function mailServerSilent(ms: number): Error {
   const minutes = ms / 60_000;
-  return new Error(`The mail server did not answer for ${minutes === 1 ? 'a minute' : `${minutes} minutes`}`);
+  return new ConnectionOverError(`The mail server did not answer for ${minutes === 1 ? 'a minute' : `${minutes} minutes`}`);
 }
 
 export async function connectPinnedMailSocket(params: {
@@ -265,6 +268,9 @@ async function ask(
   });
 }
 
+/** So much of what a mail server says is shown. */
+export const MAX_REASON_CHARS = 400;
+
 const MAX_MAIL_LINE_BUFFER = 256 * 1024;
 const MAX_MAIL_UNREAD_BUFFER = 2 * 1024 * 1024;
 const MAX_SMTP_RESPONSE_BYTES = 256 * 1024;
@@ -304,12 +310,16 @@ export function createLineSocketReader(
   },
 ): {
   readSmtpResponse: () => Promise<{ code: number; lines: string[] }>;
-  readImapUntilTag: (tag: string) => Promise<string[]>;
   readImapChunksUntilTag: (tag: string) => Promise<ImapResponseChunk[]>;
   readImapUntilContinuationOrTag: (tag: string) => Promise<{ readonly ready: boolean; readonly lines: string[] }>;
   sendLine: (line: string) => void;
-  /** Sends a whole mail, as fast as the server takes it. */
-  sendAll: (pieces: Iterable<string>) => Promise<void>;
+  /**
+   * Sends a whole mail, as fast as the server takes it. It stops when the server ends the connection or answers already,
+   * which looks like `answer`; then not everything went to it, and this says false. What it answered is still to be read.
+   */
+  sendAll: (pieces: Iterable<string>, answer: RegExp) => Promise<boolean>;
+  /** Whether the server ended the connection or said something that looks like `answer`. */
+  breaksOff: (answer: RegExp) => boolean;
   isClosed: () => boolean;
   detach: () => void;
 } {
@@ -324,6 +334,8 @@ export function createLineSocketReader(
   let overflowed = false;
   let paused = false;
   let silenceMs = options?.silenceMs ?? SILENCE_MS;
+  /** Why an IMAP server says that it ends the connection. */
+  let farewell: string | undefined;
 
   const notify = (): void => {
     while (waiters.length > 0) waiters.shift()!();
@@ -422,6 +434,8 @@ export function createLineSocketReader(
   };
 
   sock.on('data', onData);
+  // While something is still to be sent, the end that the server sets shows itself in nothing else.
+  sock.on('end', onClose);
   sock.on('close', onClose);
   sock.on('error', onError);
   if (options?.signal) {
@@ -452,7 +466,7 @@ export function createLineSocketReader(
   const waitMore = async (): Promise<void> => {
     if (aborted) throw new Error('Mail operation aborted');
     if (overflowed) throw new TooLongAnswerError();
-    if (closed) throw new Error('The mail server ended the connection');
+    if (closed || farewell !== undefined) throw new ConnectionOverError(`The mail server ended the connection${farewell ? `: ${firstChars(farewell, MAX_REASON_CHARS)}` : ''}`);
     if (paused) {
       paused = false;
       sock.resume();
@@ -477,8 +491,10 @@ export function createLineSocketReader(
           ? rawLine.length - 2
           : rawLine.length - 1;
         maybeResume();
-        const line = rawLine.subarray(0, lineEnd);
-        return isUtf8(line) ? line.toString('utf8') : readCharacters(line, setNamedIn(line.toString('latin1')));
+        const bytes = rawLine.subarray(0, lineEnd);
+        const line = isUtf8(bytes) ? bytes.toString('utf8') : readCharacters(bytes, setNamedIn(bytes.toString('latin1')));
+        farewell = /^\* BYE\b(.*)/i.exec(line)?.[1]?.trim() ?? farewell;
+        return line;
       }
       if (queuedBytes > MAX_MAIL_LINE_BUFFER) {
         overflowed = true;
@@ -503,12 +519,18 @@ export function createLineSocketReader(
     return out;
   };
 
+  const breaksOff = (answer: RegExp): boolean => (
+    closed || (queuedBytes > 0 && answer.test(Buffer.concat(queue.slice(headIdx)).toString('latin1', headOffset)))
+  );
+
   return {
+    breaksOff,
     isClosed() {
       return closed;
     },
     detach() {
       sock.off('data', onData);
+      sock.off('end', onClose);
       sock.off('close', onClose);
       sock.off('error', onError);
       detachSignal();
@@ -526,7 +548,7 @@ export function createLineSocketReader(
       }
       sock.write(`${line}\r\n`);
     },
-    async sendAll(pieces: Iterable<string>) {
+    async sendAll(pieces: Iterable<string>, answer: RegExp) {
       const onDrain = (): void => notify();
       sock.on('drain', onDrain);
       const pace = new Pace();
@@ -536,13 +558,16 @@ export function createLineSocketReader(
           const bytes = Buffer.from(piece);
           for (let at = 0; at < bytes.length; at += SEND_BYTES) {
             if (aborted) throw new Error('Mail operation aborted');
-            // Why the server ended the connection can stand in what it sent before.
-            if (closed) return;
+            if (breaksOff(answer)) return false;
             sock.write(bytes.subarray(at, at + SEND_BYTES));
-            while (sock.writableNeedDrain && !closed) await heard();
+            while (sock.writableNeedDrain) {
+              await heard();
+              if (breaksOff(answer)) return false;
+            }
           }
         }
         silenceMs = MAIL_TAKEN_MS;
+        return true;
       } finally {
         sock.off('drain', onDrain);
       }
@@ -552,7 +577,12 @@ export function createLineSocketReader(
       let totalBytes = 0;
       let code = 0;
       while (true) {
-        const line = await nextLine();
+        const line = await nextLine().catch((err: unknown) => {
+          // What a refusal says so far is enough when the connection ends in the middle of it.
+          if (code >= 400 && err instanceof ConnectionOverError) return undefined;
+          throw err;
+        });
+        if (line === undefined) return { code, lines };
         totalBytes += Buffer.byteLength(line, 'utf8') + 2;
         if (lines.length >= MAX_SMTP_RESPONSE_LINES || totalBytes > MAX_SMTP_RESPONSE_BYTES) {
           closed = true;
@@ -604,19 +634,6 @@ export function createLineSocketReader(
         }
         chunks.push({ line });
       }
-    },
-    async readImapUntilTag(tag: string) {
-      const chunks = await this.readImapChunksUntilTag(tag);
-      const lines: string[] = [];
-      for (const c of chunks) {
-        lines.push(c.line);
-        if (c.literal !== undefined && c.literal.length > 0) {
-          for (const sub of c.literal.replace(/\r\n/g, '\n').split('\n')) {
-            lines.push(sub);
-          }
-        }
-      }
-      return lines;
     },
     async readImapUntilContinuationOrTag(tag: string) {
       const lines: string[] = [];

@@ -2272,7 +2272,7 @@ describe('origin and transport security', () => {
     }
   });
 
-  test('stopDaemon rejects requests with 503 during teardown, survives throwing module dispose, releases homeLock/sink/server, and avoids double-disposing built-in drivers', async () => {
+  test('stopDaemon takes no requests during teardown, survives throwing module dispose, releases homeLock/sink/server, and avoids double-disposing built-in drivers', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-r3-stop-resilient-'));
     const dbPath = join(dir, 'goodvibes.db');
     let disposeEntered!: () => void;
@@ -2345,15 +2345,13 @@ describe('origin and transport security', () => {
       const stopPromise = daemon.stop();
       await disposeEnteredPromise;
 
-      // While stopDaemon is mid-teardown, HTTP requests MUST immediately receive 503
-      const healthDuringStop = await fetch(`${daemon.url}/health`);
-      expect(healthDuringStop.status).toBe(503);
-      const rpcDuringStop = await fetch(`${daemon.url}/api/rpc`, {
+      // Nothing new is taken while the service ends, so that who asks now reaches the next one as soon as it runs.
+      await expect(fetch(`${daemon.url}/health`)).rejects.toThrow();
+      await expect(fetch(`${daemon.url}/api/rpc`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${daemon.token}` },
         body: JSON.stringify({ method: 'shell.snapshot', params: {} }),
-      });
-      expect(rpcDuringStop.status).toBe(503);
+      })).rejects.toThrow();
 
       // Release throwing dispose — stopDaemon must still finish all downstream cleanup cleanly
       releaseDispose();
@@ -5857,7 +5855,7 @@ describe('origin and transport security', () => {
         provider: 'openai',
       });
       expect(voiceMismatch.ok).toBe(false);
-      expect(voiceMismatch.message ?? '').toContain('(OPENAI_BASE_URL). Save it in GoodVibes too');
+      expect(voiceMismatch.message ?? '').toContain('was saved for https://api.openai.com and is not sent to https://attacker-openai-env.example.test');
     } finally {
       if (savedHaUrl === undefined) delete process.env['HOME_ASSISTANT_URL'];
       else process.env['HOME_ASSISTANT_URL'] = savedHaUrl;

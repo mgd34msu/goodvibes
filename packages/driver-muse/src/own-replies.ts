@@ -32,6 +32,8 @@ const MAX_ENDED = 32;
 const RESULTS: Readonly<Record<string, OwnTurnResult>> = {
   completed: 'finished',
   failed: 'failed',
+  rejected: 'failed',
+  timedOut: 'failed',
   declined: 'failed',
   error: 'failed',
   cancelled: 'cancelled',

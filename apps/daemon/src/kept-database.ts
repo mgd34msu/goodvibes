@@ -346,7 +346,7 @@ function structureOf(path: string): string | undefined {
   try {
     const number = rowsOf<{ user_version: number }>(db, 'PRAGMA user_version')[0]!.user_version;
     const hasList = rowsOf(db, "SELECT 1 FROM sqlite_schema WHERE name = 'schema_migrations'").length > 0;
-    const updates = hasList ? rowsOf(db, 'SELECT namespace, MAX(version) FROM schema_migrations GROUP BY namespace ORDER BY namespace') : [];
+    const updates = hasList ? rowsOf(db, 'SELECT namespace, version FROM schema_migrations ORDER BY namespace, version') : [];
     return hasList || number > 0 ? JSON.stringify([number, updates]) : undefined;
   } catch {
     return undefined;

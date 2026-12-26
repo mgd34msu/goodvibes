@@ -69,7 +69,6 @@ const STATIC_HARDENED_GIT_FLAGS: readonly string[] = [
   '-c', 'core.editor=false',
   '-c', 'core.gitProxy=',
   '-c', 'core.alternateRefsCommand=',
-  '-c', 'core.attributesFile=',
   '-c', 'commit.gpgSign=false',
   '-c', 'commit.template=',
   '-c', 'commit.verbose=false',

@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { actingChat, type ActingChat, defineModule, type GoodVibesModule, RefusedError, unrefTimer } from '@goodvibes/contracts';
+import { actingChat, type ActingChat, defineModule, type GoodVibesModule, homeAssistantSignIn, RefusedError, unrefTimer } from '@goodvibes/contracts';
 import { runSchemaMigrations } from '@goodvibes/kernel';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactKnownValues } from '@goodvibes/redaction';
@@ -17,7 +17,7 @@ import { ChannelDeadLetterStore, ChannelHealthWatcher, InboundMessageDedup, hash
 import { HomeAssistantChatRuntime, type HomeAssistantInputMode } from './homeassistant-chat.ts';
 import { AccountCodeUsedError, AccountNotAddedError, DuplicateMessageError, accountCodeIn, accountId, isDroppedInbound, isKnownAccount, needsKnownAccount, newAccountCode } from './own-accounts.ts';
 import { markInDiscord, markInSlack, markOnNtfy, type ServiceCall } from './answer-marks.ts';
-import { inOrder, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
+import { inOrder, isSameText, saidInDiscord, saidInSlack, saidOnNtfy, type SaidInChat } from './last-messages.ts';
 import { placeOf, type AnsweringMachine, type ArrivedMessage, type MessageSharing, type MessageTaker, type SaidAround } from './sharing.ts';
 import { telegramMessageId, TelegramNumbers, textOnTelegram, type AskTelegram, type HeardUpTo } from './telegram-said.ts';
 import { BESIDE_EARLIER_POLL_MS, HURRIED_POLL_MS, TELEGRAM_POLL_MS, TelegramTurn } from './telegram-turn.ts';
@@ -28,9 +28,10 @@ import {
   type OwnMessages, type SeenOnNtfy,
 } from './missed-messages.ts';
 import { hasArrivedInDiscord, hasArrivedInSlack, hasArrivedOnNtfy, SLACK_MESSAGE, type Asked } from './arrived.ts';
-import { deliver, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
+import { AGAIN_AFTER_MS, deliver, pause, type Delivery, type DeliveryOptions, type Route, type Sent } from './outgoing.ts';
 import { errorText, lookedUp, movedText, noneSaved, refusalOf, refusalSaid, serviceName } from './refusals.ts';
 import { SlackSocketModeClient, verifySlackWebhookSignature } from './slack-socket.ts';
+import { sizeInSlack, SlackNames, toSlack } from './slack-text.ts';
 import { DelegatedTelegramReviewQueue, DurableChannelOffsetStore, senderLine, type DelegatedReviewRecord, type DelegatedReviewState } from './telegram-delegated.ts';
 import { WaitingMessages, type ReceivedMessage } from './waiting-messages.ts';
 import { normalizeWhatsAppPhone, NtfySubscriber, type NtfyInboundEvent, parseWhatsAppWebhookMessages, publishNtfy, sendWhatsAppMessage, verifyWhatsAppChallenge, verifyWhatsAppWebhookSignature, whatsAppNumberId } from './whatsapp-ntfy.ts';
@@ -55,6 +56,8 @@ export interface ChannelSecretStorePort {
   get(key: string): string | undefined;
   set(key: string, value: string): void;
   delete(key: string): boolean;
+  /** Whether something is saved there, also when it is a reference that can't be read now. */
+  has?(key: string): boolean;
   /** The server that a token was saved for. Undefined where that isn't noted. */
   savedFor?(key: string): string | undefined;
 }
@@ -145,6 +148,8 @@ const WHATSAPP_CHARS = 4_096;
 const NTFY_BYTES = 4_096;
 /** Slack itself makes several messages of a text over 4,000 characters, and counts some of them as more than one. */
 const SLACK_CHARS = 3_800;
+/** A text with @everyone or @here in it calls nobody. */
+const CALLED_IN_DISCORD = { parse: ['users', 'roles'] };
 /** The way to a phone takes 4,096 bytes with everything that Home Assistant adds. */
 const PHONE_BYTES = 3_000;
 /** Discord makes no second message of one it got in the past few minutes. */
@@ -275,10 +280,7 @@ function isUnresolvedSecretRef(value: string, isUrlKey = false): boolean {
   return isUrlKey ? EXTERNAL_URL_SECRET_REF_RE.test(value) : UNRESOLVED_SECRET_REF_RE.test(value);
 }
 
-/** A saved token only goes to an address that was saved with it, never to one from the environment. */
-const NO_HOME_ADDRESS_SAVED = 'A token for Home Assistant is saved, but no address with it. Enter both under Personal, Home Assistant.';
-
-const notReadFromManager = (key: string): Error => new Error(`${key} points to an entry in a password manager, and that entry could not be read.`);
+const notReadFromManager = (key: string): Error => new Error(`${key} is only a reference to where it is kept, such as in a password manager, and could not be read there. Put the reference right or enter what it stands for.`);
 
 const noAppSecret = (): Error => new Error(noneSaved('app secret for WhatsApp', 'WHATSAPP_APP_SECRET'));
 
@@ -393,14 +395,38 @@ function requiresHttpsUrlTarget(kind: ChannelKind): boolean {
   return kind === 'slack' || kind === 'discord' || kind === 'telegram' || kind === 'teams';
 }
 
+const NOT_DISCORD_CHANNEL = 'The ID of a Discord channel is a long number. A right click on the channel copies it, once Developer Mode is on in the settings of Discord.';
+const NOT_TELEGRAM_CHAT = 'The ID of a chat in Telegram is a number, with a minus in front of it for a group or a channel. A public group or channel can also be given by its name, such as @my_channel.';
+const NOT_SLACK_CHANNEL = 'The ID of a Slack channel is one word, such as C0123456789. Slack shows it in the details of the channel. A public channel can also be given by its name, such as #general.';
+
 /** The ID of a Discord channel, which becomes a part of the address messages are sent to. */
 function discordChannelId(target: string): string {
   const id = target.trim();
-  if (!/^\d{1,32}$/.test(id)) {
-    throw new Error('The ID of a Discord channel is a long number. A right click on the channel copies it, once Developer Mode is on in the settings of Discord.');
-  }
+  if (!/^\d{1,32}$/.test(id)) throw new Error(NOT_DISCORD_CHANNEL);
   return id;
 }
+
+/** The chat, and after a colon the accounts that may write there. */
+function telegramChat(target: string): string {
+  if (/^(?:bot)?\d{6,}:[\w-]{30,}$/i.test(target)) {
+    throw new Error('That is the token of a bot, which belongs to the sign-in for Telegram. Here goes the ID of the chat.');
+  }
+  if (!/^(?:-?[1-9]\d{0,15}|@[a-z]\w*)$/i.test(parseTelegramTarget(target).chatId)) throw new Error(NOT_TELEGRAM_CHAT);
+  return target;
+}
+
+/** Slack takes the ID of a channel, a chat or a person as well as the name of a channel, in any script. */
+function slackChannel(target: string): string {
+  if (!/^[#@]?[\p{L}\p{M}\p{N}_.-]+$/u.test(target)) throw new Error(NOT_SLACK_CHANNEL);
+  return target;
+}
+
+/** Links that open a chat for a person. Whatever is sent there is lost without a word. */
+const LINKS_TO_CHATS: Readonly<Partial<Record<ChannelKind, readonly [RegExp, string]>>> = {
+  discord: [/^https:\/\/(?:\w+\.)?discord(?:app)?\.com\/channels(?:\/|$)/i, NOT_DISCORD_CHANNEL],
+  slack: [/^https:\/\/(?:(?!hooks\.)[\w-]+\.)*slack\.com(?:\/|$)/i, NOT_SLACK_CHANNEL],
+  telegram: [/^https:\/\/(?:t\.me|telegram\.me|web\.telegram\.org)(?:\/|$)/i, NOT_TELEGRAM_CHAT],
+};
 
 /** The service of Home Assistant that shows a notification, as a part of its address. */
 function homeNotificationPath(target: string): string {
@@ -455,9 +481,12 @@ function validateChannelTarget(kind: ChannelKind, raw: string): string {
     if (isRestrictedHost(parsed.hostname)) {
       throw new Error(`GoodVibes does not send to ${parsed.hostname}: it is on this computer or in its own network.`);
     }
+    const [link, sentence] = LINKS_TO_CHATS[kind] ?? [];
+    if (link?.test(parsed.toString())) throw new Error(sentence);
     return parsed.toString();
   }
-  return kind === 'discord' ? discordChannelId(trimmed) : trimmed;
+  if (kind === 'discord') return discordChannelId(trimmed);
+  return kind === 'telegram' ? telegramChat(trimmed) : slackChannel(trimmed);
 }
 
 export class ChannelManager implements MessageTaker {
@@ -484,6 +513,11 @@ export class ChannelManager implements MessageTaker {
   private readonly asking = new Set<Promise<void>>();
   /** GoodVibes ends. */
   private readonly end = new AbortController();
+  private readonly slackNames = new SlackNames(async (request) => {
+    const token = await this.lookupSecretAsync('SLACK_BOT_TOKEN');
+    if (!token) return undefined;
+    return (await this.callService('GET', `https://slack.com/api/${request}`, { headers: { authorization: `Bearer ${token}` }, signal: this.end.signal })).json();
+  });
   private readonly slackStartGen = new Map<string, number>();
   private readonly discordStartGen = new Map<string, number>();
   private readonly ntfyStartGen = new Map<string, number>();
@@ -600,7 +634,8 @@ export class ChannelManager implements MessageTaker {
     if (!isUnresolvedSecretRef(candidate, isUrlKey)) return candidate;
     const asyncResolver = this.options?.secretResolverAsync ?? this.options?.vaultSecretResolverAsync;
     if (asyncResolver && !/[\r\n\0]/.test(candidate)) {
-      const resolvedRef = (await asyncResolver(candidate))?.trim();
+      // What is no name of a saved value either is refused there with a sentence about names
+      const resolvedRef = (await asyncResolver(candidate).catch(() => undefined))?.trim();
       if (resolvedRef && !isUnresolvedSecretRef(resolvedRef, isUrlKey)) {
         return resolvedRef;
       }
@@ -614,6 +649,8 @@ export class ChannelManager implements MessageTaker {
       if (resolved) {
         return this.resolveExternalRefOrThrow(key, resolved);
       }
+      // What was entered last would be passed over without a word, and something older used instead.
+      if (resolved === undefined && this.options.secretStore?.has?.(key)) throw notReadFromManager(key);
     }
     const syncVal = this.lookupVaultSecret(key);
     if (!syncVal) return undefined;
@@ -622,7 +659,7 @@ export class ChannelManager implements MessageTaker {
 
   private async savedForAsync(key: string, serverKey: string): Promise<string | undefined> {
     const isFor = this.options?.secretStore?.savedFor?.(key);
-    return isFor ? this.resolveExternalRefOrThrow(serverKey, isFor) : undefined;
+    return isFor ? this.resolveExternalRefOrThrow(serverKey, isFor) : isFor;
   }
 
   readonly savedSecrets: SavedSecrets = {
@@ -657,22 +694,6 @@ export class ChannelManager implements MessageTaker {
       return syncVal;
     }
     return this.lookupSecretAsync(key);
-  }
-
-  private async lookupFirstVaultSecretAsync(keys: readonly string[]): Promise<string | undefined> {
-    for (const key of keys) {
-      const val = await this.lookupVaultSecretAsync(key);
-      if (val) return val;
-    }
-    return undefined;
-  }
-
-  private async lookupFirstEnvSecretAsync(keys: readonly string[]): Promise<string | undefined> {
-    for (const key of keys) {
-      const val = await this.lookupEnvSecretAsync(key);
-      if (val) return val;
-    }
-    return undefined;
   }
 
   private hasSessionsTable(): boolean {
@@ -916,7 +937,7 @@ export class ChannelManager implements MessageTaker {
     if (/^https?:\/\//i.test(target)) return [];
     const has = (key: string): boolean => {
       try {
-        return this.lookupSecret(key) !== undefined;
+        return this.lookupSecret(key) !== undefined || this.options?.secretStore?.has?.(key) === true;
       } catch {
         // It is saved and can't be read now.
         return true;
@@ -1108,7 +1129,9 @@ export class ChannelManager implements MessageTaker {
     if (!profile || place === undefined) return undefined;
     const account = profile.kind === 'ntfy' ? sender : accountId(profile.kind, sender);
     const said = await this.lastSaid(profile, (each) => each === account);
-    return said?.map((each) => ({ ...each, id: messageIdOf({ place, id: each.id }) }));
+    return said && Promise.all(said.map(async (each) => ({
+      ...each, id: messageIdOf({ place, id: each.id }), text: profile.kind === 'slack' ? await this.slackNames.read(each.text) : each.text,
+    })));
   }
 
   private async lastSaid({ kind, target }: ChannelProfile, isUser: (account: string) => boolean, since?: number): Promise<readonly SaidInChat[] | undefined> {
@@ -1116,6 +1139,39 @@ export class ChannelManager implements MessageTaker {
     if (kind !== 'slack' && kind !== 'discord') return undefined;
     const token = await this.lookupSecretAsync(kind === 'slack' ? 'SLACK_BOT_TOKEN' : 'DISCORD_BOT_TOKEN');
     return token ? inOrder(await (kind === 'slack' ? saidInSlack : saidInDiscord)(this.callService, token, target.trim(), isUser, since)) : undefined;
+  }
+
+  /**
+   * Which of these replies of an earlier version stand in the chat, the oldest said at `since`. It has not kept under
+   * which numbers. True as well for one that is among the undelivered messages; undefined when the chat can't be asked.
+   */
+  async whichSaid(channelId: string, texts: readonly string[], since: number): Promise<readonly (boolean | undefined)[]> {
+    const isOneOf = (open: { readonly text: string }[], text: string): boolean => {
+      const at = open.findIndex((each) => isSameText(each.text, text));
+      if (at >= 0) open.splice(at, 1);
+      return at >= 0;
+    };
+    const undelivered = this.dlq.list(undefined, channelId).filter(({ createdAt }) => createdAt >= since);
+    const inTheApp = texts.map((text) => isOneOf(undelivered, text) || undefined);
+    const profile = this.getRawProfile(channelId);
+    if (!profile || inTheApp.every(Boolean)) return inTheApp;
+    // The clock of the service may go otherwise than the one here.
+    const from = since - SAID_BEFORE_MS;
+    const ask = async ([wait, ...later]: readonly number[]): Promise<readonly SaidInChat[] | undefined> => {
+      try {
+        return await this.lastSaid(profile, () => true, from);
+      } catch (err) {
+        // Told by the service itself that the app may not read there, or not reached often enough.
+        if (err instanceof z.ZodError || wait === undefined) return undefined;
+      }
+      await pause(wait, [this.end.signal]);
+      return this.end.signal.aborted ? undefined : ask(later);
+    };
+    const said = await Promise.race([ask(AGAIN_AFTER_MS), aborted(this.end.signal)]);
+    // A topic with nothing in it may be one that keeps nothing.
+    if (!said || (profile.kind === 'ntfy' && said.length === 0)) return inTheApp;
+    const open = said.filter(({ isReply, at }) => isReply && at >= from);
+    return texts.map((text, i) => inTheApp[i] ?? isOneOf(open, text));
   }
 
   async saidAround({ place, id: messageId, writtenAt, cameAt }: ArrivedMessage): Promise<readonly SaidAround[]> {
@@ -1266,7 +1322,11 @@ export class ChannelManager implements MessageTaker {
     const place = `slack:${slackChannel}`;
     const id = channelId ?? this.channelAt(place)?.id;
     if (id !== undefined && event === 'message' && !this.heard.of(id).hearsAll) this.heard.keep(id, { hearsAll: true });
-    const pass = (): Promise<ChannelInboundMessage | boolean> => this.pass({ ...rest, place }, id);
+    const pass = (): Promise<ChannelInboundMessage | boolean> => {
+      const hand = (content: string): Promise<ChannelInboundMessage | boolean> => this.pass({ ...rest, content, place }, id);
+      const said = this.slackNames.read(rest.content);
+      return typeof said === 'string' ? hand(said) : said.then(hand);
+    };
     const missed = id === undefined ? undefined : this.missed.get(id);
     return await (missed ? missed.live(rest.writtenAt, pass) : pass()) !== false;
   }
@@ -1291,7 +1351,7 @@ export class ChannelManager implements MessageTaker {
     const missed = new MissedMessages({
       history: isSlack
         // Whatever is written in a direct message is for the app.
-        ? slackHistory({ ...from, hearsAll: () => channel.startsWith('D') || heard.of(id).hearsAll === true })
+        ? slackHistory({ ...from, hearsAll: () => channel.startsWith('D') || heard.of(id).hearsAll === true, read: (text) => this.slackNames.read(text) })
         : discordHistory({ ...from, ownId: () => this.discordGateways.get(id)?.userId }),
       heard: () => heard.of(id).position,
       keep: (position) => heard.keep(id, { position }),
@@ -3128,7 +3188,7 @@ export class ChannelManager implements MessageTaker {
           const resp = await post(
             'https://slack.com/api/chat.postMessage',
             { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-            JSON.stringify({ channel, text: message, ...(isMarked ? { metadata: { event_type: SLACK_MESSAGE, event_payload: { id } } } : {}) }),
+            JSON.stringify({ channel, text: toSlack(message), ...(isMarked ? { metadata: { event_type: SLACK_MESSAGE, event_payload: { id } } } : {}) }),
             stop,
           );
           if (!resp.ok) return sentOf(resp);
@@ -3145,6 +3205,7 @@ export class ChannelManager implements MessageTaker {
         route = {
           service,
           limit: SLACK_CHARS,
+          sizeOf: sizeInSlack,
           send,
           isThere: async (message, id, since) => (isMarked ? hasArrivedInSlack(asked(messageId, message, id, since), token, channel) : undefined),
         };
@@ -3161,7 +3222,7 @@ export class ChannelManager implements MessageTaker {
             const resp = await post(
               `https://discord.com/api/v10/channels/${safeChan}/messages`,
               { 'content-type': 'application/json', authorization: `Bot ${token}` },
-              JSON.stringify({ content: message, nonce: id, enforce_nonce: true }),
+              JSON.stringify({ content: message, nonce: id, enforce_nonce: true, allowed_mentions: CALLED_IN_DISCORD }),
               stop,
             );
             if (!resp.ok) return sentOf(resp);
@@ -3217,73 +3278,18 @@ export class ChannelManager implements MessageTaker {
           isThere: (message, id, since) => hasArrivedOnNtfy(asked(ntfyMessageId, message, id, since), accessToken, profile.target),
         };
       } else if (profile.kind === 'homeassistant') {
-        const persistedHaUrl = this.options?.resolveHomeAssistantBaseUrl?.()?.trim() || undefined;
-        const haUrlKeys = ['HOME_ASSISTANT_URL', 'HOMEASSISTANT_URL', 'HA_URL'] as const;
-        const haTokenKeys = [
-          'HOME_ASSISTANT_TOKEN',
-          'HOMEASSISTANT_TOKEN',
-          'HA_TOKEN',
-          'HOME_ASSISTANT_ACCESS_TOKEN',
-          'HOMEASSISTANT_ACCESS_TOKEN',
-          'HA_ACCESS_TOKEN',
-        ] as const;
-        const vaultHaToken = await this.lookupFirstVaultSecretAsync(haTokenKeys);
-        let rawHaUrl: string | undefined;
-        let haToken: string | undefined;
-        if (persistedHaUrl) {
-          rawHaUrl = persistedHaUrl;
-          haToken = vaultHaToken;
-          if (!haToken && !this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
-            for (const key of haTokenKeys) {
-              const cand = (await this.options.secretResolverAsync(key))?.trim();
-              if (cand) {
-                haToken = await this.resolveExternalRefOrThrow(key, cand);
-                break;
-              }
-            }
-          }
-          if (!haToken) {
-            haToken = await this.lookupFirstEnvSecretAsync(haTokenKeys);
-          }
-        } else if (vaultHaToken) {
-          const vaultHaUrl = await this.lookupFirstVaultSecretAsync(haUrlKeys);
-          if (!vaultHaUrl) {
-            throw new Error(NO_HOME_ADDRESS_SAVED);
-          }
-          rawHaUrl = vaultHaUrl;
-          haToken = vaultHaToken;
-        } else {
-          let resolvedTokenFromAsync: string | undefined;
-          let resolvedUrlFromAsync: string | undefined;
-          if (!this.options?.vaultSecretResolverAsync && this.options?.secretResolverAsync) {
-            for (const key of haTokenKeys) {
-              const cand = (await this.options.secretResolverAsync(key))?.trim();
-              if (cand) {
-                resolvedTokenFromAsync = await this.resolveExternalRefOrThrow(key, cand);
-                break;
-              }
-            }
-            for (const key of haUrlKeys) {
-              const cand = (await this.options.secretResolverAsync(key))?.trim();
-              if (cand) {
-                resolvedUrlFromAsync = await this.resolveExternalRefOrThrow(key, cand);
-                break;
-              }
-            }
-          }
-          if (resolvedTokenFromAsync) {
-            haToken = resolvedTokenFromAsync;
-            rawHaUrl = (await this.lookupFirstVaultSecretAsync(haUrlKeys)) ?? resolvedUrlFromAsync;
-            if (!rawHaUrl) {
-              throw new Error(NO_HOME_ADDRESS_SAVED);
-            }
-          } else {
-            rawHaUrl = (await this.lookupFirstVaultSecretAsync(haUrlKeys))
-              ?? resolvedUrlFromAsync
-              ?? (await this.lookupFirstEnvSecretAsync(haUrlKeys));
-            haToken = await this.lookupFirstEnvSecretAsync(haTokenKeys);
-          }
-        }
+        const { secretResolverAsync, vaultSecretResolverAsync } = this.options ?? {};
+        const { address: rawHaUrl, token: haToken } = await homeAssistantSignIn({
+          address: this.options?.resolveHomeAssistantBaseUrl?.()?.trim(),
+          readSaved: (name) => this.lookupVaultSecretAsync(name),
+          readEither: vaultSecretResolverAsync || !secretResolverAsync ? undefined : async (name) => {
+            const found = (await secretResolverAsync(name))?.trim();
+            return found ? this.resolveExternalRefOrThrow(name, found) : undefined;
+          },
+          readEnv: (name) => this.lookupEnvSecretAsync(name),
+          env: process.env,
+          savedFor: (name) => this.savedForAsync(name, 'HOME_ASSISTANT_URL'),
+        });
         addErrorSecret(haToken);
         if (!rawHaUrl || !haToken) {
           throw new Error(
@@ -3344,15 +3350,18 @@ export class ChannelManager implements MessageTaker {
         const parsed = requireHttps
           ? assertSafePublicHttpsUrl(profile.target)
           : assertSafePublicHttpUrl(profile.target);
+        // A webhook of Slack can also be entered as one of any other service
+        const isSlack = profile.kind === 'slack' || /^hooks\.slack(?:-gov)?\.com$/.test(parsed.hostname);
         const payload = (message: string): object =>
           profile.kind === 'discord'
-            ? { content: message }
+            ? { content: message, allowed_mentions: CALLED_IN_DISCORD }
             : profile.kind === 'telegram'
               ? { chat_id: parsed.searchParams.get('chat_id') ?? undefined, text: message }
-              : { text: message, content: message };
+              : isSlack ? { text: toSlack(message), content: toSlack(message) } : { text: message, content: message };
         route = {
           service,
-          limit: profile.kind === 'discord' ? DISCORD_CHARS : profile.kind === 'telegram' ? TELEGRAM_CHARS : profile.kind === 'slack' ? SLACK_CHARS : undefined,
+          limit: profile.kind === 'discord' ? DISCORD_CHARS : profile.kind === 'telegram' ? TELEGRAM_CHARS : isSlack ? SLACK_CHARS : undefined,
+          ...(isSlack ? { sizeOf: sizeInSlack } : {}),
           send: async (message, _id, stop) =>
             sentOf(await post(parsed.toString(), { 'content-type': 'application/json' }, JSON.stringify(payload(message)), stop, requireHttps)),
         };

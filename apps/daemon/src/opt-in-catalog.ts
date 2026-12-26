@@ -1297,6 +1297,7 @@ export function createDefaultOptInCatalog(deps: {
         vaultSecretResolverAsync,
         warmSecrets: warmExternalSecrets,
         secretStore: resolvedSecretPort,
+        serverOfToken: deps.serverOfToken,
         env: process.env,
         taintLedger: deps.taintLedger,
         judgmentPort: deps.judgmentPort,
@@ -1325,6 +1326,7 @@ export function createDefaultOptInCatalog(deps: {
         secretResolverAsync: resolveSecretAsync,
         vaultSecretResolverAsync,
         secretStore: resolvedSecretPort,
+        serverOfToken: deps.serverOfToken,
         exposure: deps.exposure,
         taintLedger: deps.taintLedger,
         isNonOwnerSession: deps.isNonOwnerSession,
@@ -1356,6 +1358,7 @@ export function createDefaultOptInCatalog(deps: {
             onChange: deps.onRecordings,
             device: () => passkeyHolder(requestPrincipalStorage.getStore()),
           },
+          deps.serverOfToken,
         );
         deps.onRecordingsReady?.(service.recordings);
         return service;
@@ -1390,6 +1393,7 @@ export function createDefaultOptInCatalog(deps: {
           secretResolverAsync: resolveSecretAsync,
           vaultSecretResolverAsync,
           secretStore: resolvedSecretPort,
+          serverOfToken: deps.serverOfToken,
           db: deps.db,
           isKnownSession: resolveEffectiveIsKnownSession(),
         }),
@@ -1944,7 +1948,7 @@ export function createDefaultOptInCatalog(deps: {
     entry('secrets-1password', async () => {
       const { createOnePasswordModule, OnePasswordService } = await import('@goodvibes/secrets-1password');
       const inner = createOnePasswordModule(
-        new OnePasswordService(undefined, process.env, { vaultSecretResolver, listVaultKeys }),
+        new OnePasswordService(undefined, process.env, { vaultSecretResolver, listVaultKeys, serverOfToken: deps.serverOfToken }),
         deps.secretsStore ? { secretsStore: deps.secretsStore } : undefined,
       );
       return {

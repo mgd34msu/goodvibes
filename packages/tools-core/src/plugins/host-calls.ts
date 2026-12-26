@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { LIMITED_PLUGIN_MEMORY_BYTES } from './validators.ts';
+import { unrefTimer } from '@goodvibes/contracts';
+import { LIMITED_PLUGIN_MEMORY_BYTES, MAX_PLUGIN_EVENTS_AT_ONCE } from './validators.ts';
 
 /**
  * The bytes that are on their way from a plugin or to it. They have to fit into its memory together, so no more of them is
@@ -20,6 +21,15 @@ export class UnderWay {
   giveBack(bytes: number): void {
     Atomics.sub(this.counter, 0, bytes);
   }
+}
+
+/** About how many bytes a value takes that waits outside of the sandbox. */
+export function weightOf(value: unknown): number {
+  if (typeof value === 'string') return 2 * value.length;
+  if (typeof value !== 'object' || value === null) return 8;
+  let bytes = 16;
+  for (const [name, item] of Object.entries(value)) bytes += 2 * name.length + weightOf(item);
+  return bytes;
 }
 
 /** What goes along when a plugin reads or writes a file, asks a server or runs a program. */
@@ -56,6 +66,147 @@ export function runForPlugin<T>(signal: AbortSignal | undefined, work: () => Pro
 export function stopOfPluginCall(ended: AbortSignal): AbortSignal {
   const waiter = waiters.getStore();
   return waiter ? AbortSignal.any([ended, waiter]) : ended;
+}
+
+/** What ends a plugin's work: that it has `ended`, and a stop by the one who waits right now. */
+export function stopsOfPlugin(ended: AbortSignal): readonly AbortSignal[] {
+  const waiter = waiters.getStore();
+  return waiter ? [ended, waiter] : [ended];
+}
+
+/** Has a plugin's thread do something for somebody whose stop is `signal`. What it began has to end by that. */
+export const runUntilStopped = <T>(signal: AbortSignal, work: () => T): T => waiters.run(signal, work);
+
+/** For the plugin's thread: tells when the one who waits right now has stopped it, later than now. Gives what ends the telling. */
+export function onStopOfPlugin(tell: (reason: unknown) => void): () => void {
+  const waiter = waiters.getStore();
+  if (!waiter) return () => {};
+  const told = (): void => tell(waiter.reason);
+  if (waiter.aborted) queueMicrotask(told);
+  else waiter.addEventListener('abort', told, { once: true });
+  return () => waiter.removeEventListener('abort', told);
+}
+
+interface Waiting {
+  readonly stops: readonly AbortSignal[];
+  readonly begin: () => void;
+  readonly giveUp: (reason: unknown) => void;
+}
+
+/** What waits for its turn, in the order in which it came. What is stopped meanwhile gives up. */
+class WaitingLine {
+  private readonly waiting = new Set<Waiting>();
+  private readonly watched = new WeakSet<AbortSignal>();
+
+  get isEmpty(): boolean {
+    return this.waiting.size === 0;
+  }
+
+  join(stops: readonly AbortSignal[]): Promise<void> {
+    return new Promise((begin, giveUp) => {
+      this.waiting.add({ stops, begin, giveUp });
+      for (const stop of stops) {
+        if (this.watched.has(stop)) continue;
+        this.watched.add(stop);
+        stop.addEventListener('abort', () => this.leave(stop), { once: true });
+      }
+    });
+  }
+
+  /** False when nothing waits. */
+  letNextBegin(): boolean {
+    for (const next of this.waiting) {
+      this.waiting.delete(next);
+      next.begin();
+      return true;
+    }
+    return false;
+  }
+
+  private leave(stop: AbortSignal): void {
+    for (const one of this.waiting) {
+      if (!one.stops.includes(stop)) continue;
+      this.waiting.delete(one);
+      one.giveUp(stop.reason);
+    }
+  }
+}
+
+const refuseStopped = (stops: readonly AbortSignal[]): void => {
+  for (const stop of stops) stop.throwIfAborted();
+};
+
+/** Has only so many things done at once. The others wait for their turn. */
+export class Turns {
+  private open = 0;
+  private readonly line = new WaitingLine();
+
+  constructor(private readonly atOnce: number) {}
+
+  get areTaken(): boolean {
+    return this.open >= this.atOnce;
+  }
+
+  async take<T>(stops: readonly AbortSignal[], work: () => Promise<T>): Promise<T> {
+    refuseStopped(stops);
+    // The one before hands its turn on
+    if (this.areTaken) await this.line.join(stops);
+    else this.open += 1;
+    try {
+      refuseStopped(stops);
+      return await work();
+    } finally {
+      if (!this.line.letNextBegin()) this.open -= 1;
+    }
+  }
+}
+
+/** Lets only so many things begin in a second. The others wait for the next one. */
+export class Pace {
+  private begun = 0;
+  private isCounting = false;
+  private readonly line = new WaitingLine();
+
+  constructor(private readonly inASecond: number) {}
+
+  async wait(stops: readonly AbortSignal[]): Promise<void> {
+    refuseStopped(stops);
+    if (!this.isCounting) this.beginSecond();
+    if (this.begun < this.inASecond) this.begun += 1;
+    else await this.line.join(stops);
+  }
+
+  private beginSecond(): void {
+    this.isCounting = true;
+    this.begun = 0;
+    while (this.begun < this.inASecond && this.line.letNextBegin()) this.begun += 1;
+    unrefTimer(setTimeout(() => {
+      if (this.line.isEmpty) this.isCounting = false;
+      else this.beginSecond();
+    }, 1_000));
+  }
+}
+
+/** The events a plugin hears. It gets so many at a time; the others wait, as long as they fit into the memory a plugin has. */
+export class EventsForPlugin {
+  private readonly turns: Turns[] = [];
+  private readonly waiting = new UnderWay();
+
+  /**
+   * `depth` tells how many events led to this one. Each depth has turns of its own: what works on an event can wait for one
+   * that comes of it, which must not wait for a turn that only this work would free.
+   */
+  async give(depth: number, payload: unknown, give: () => Promise<void>): Promise<'given' | 'no room'> {
+    const turns = (this.turns[depth] ??= new Turns(MAX_PLUGIN_EVENTS_AT_ONCE));
+    let bytes = turns.areTaken ? weightOf(payload) : 0;
+    if (!this.waiting.take(bytes)) return 'no room';
+    await turns.take([], () => {
+      this.waiting.giveBack(bytes);
+      bytes = 0;
+      return give();
+    });
+    return 'given';
+  }
 }
 
 /** For a call that no plugin's sandbox makes. */

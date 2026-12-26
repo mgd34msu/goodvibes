@@ -64,7 +64,7 @@ import {
   walkShellCommand,
   writesRunByItself,
 } from './index.ts';
-import { hasSensitiveStructuredRawInput } from './gate-reading.ts';
+import { inputForModel } from './gate-reading.ts';
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => Promise<T> | T): Promise<T> {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -5097,14 +5097,17 @@ describe('Shell AST, System One Batteries, Local Logprobs, Taint & Autonomy', ()
         { field: 'cardCode', value: '456' },
         { name: 'security code', value: '789' },
         { 'user password': 'supersecretpassword' },
+        { a: { b: { c: { d: { e: { f: { g: { h: { i: { j: { k: { l: { m: { cvv: '123' } } } } } } } } } } } } } },
+        { file: JSON.stringify({ a: [[[[[[[[[[[[[{ securityCode: '456' }]]]]]]]]]]]]] }, null, 2) },
       ]) {
-        expect(
-          hasSensitiveStructuredRawInput(raw, JSON.stringify(raw), []),
-          `expected sensitive structured rawInput for: ${JSON.stringify(raw)}`,
-        ).toBe(true);
+        const shown = inputForModel(JSON.stringify(raw), []);
+        expect(shown?.holdsSecret, `expected sensitive structured rawInput for: ${JSON.stringify(raw)}`).toBe(true);
+        expect(shown?.text).not.toMatch(/123|456|789|321|654|supersecretpassword/);
       }
-      const benignRaw = { status: 'ok', count: 42 };
-      expect(hasSensitiveStructuredRawInput(benignRaw, JSON.stringify(benignRaw), [])).toBe(false);
+      let nested: unknown = 'innermost';
+      for (let depth = 0; depth < 100; depth += 1) nested = { rows: [nested] };
+      const benignRaw = JSON.stringify({ status: 'ok', count: 42, nested, file: JSON.stringify(nested, null, 2) });
+      expect(inputForModel(benignRaw, [])).toEqual({ text: benignRaw, holdsSecret: false });
 
       // --- Finding 4 [P2]: `detectRunByItselfMutation` GNU `patch` long value options ---
       for (const patchCmd of [

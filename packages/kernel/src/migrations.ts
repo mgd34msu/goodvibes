@@ -414,9 +414,11 @@ export function runSchemaMigrations(
     }
   }
 
+  const applied = new Set(existingRows.map(({ version }) => version));
   const appliedVersions: number[] = [];
   for (const spec of migrations) {
-    if (spec.version <= previousVersion) continue;
+    // A later one may have run already before this one came into the list.
+    if (applied.has(spec.version)) continue;
     const checksum = computeMigrationChecksum(spec.checksumSource);
     if (db.inTransaction) {
       if (spec.disableForeignKeys === true) {
@@ -482,7 +484,7 @@ export function runSchemaMigrations(
   const result = {
     namespace,
     previousVersion,
-    currentVersion: appliedVersions.length > 0 ? appliedVersions[appliedVersions.length - 1]! : previousVersion,
+    currentVersion: Math.max(previousVersion, appliedVersions.at(-1) ?? 0),
     appliedVersions,
     adoptedBaseline,
   };

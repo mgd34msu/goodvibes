@@ -280,7 +280,11 @@ const SIBLING_VALUE_TOKENS: ReadonlySet<string> = new Set([
   'value', 'val', 'data', 'raw', 'text', 'content', 'newvalue', 'oldvalue', 'previousvalue', 'rawvalue',
 ]);
 
-const MAX_STRUCTURED_REDACTION_NODES = 10_000;
+/** A log, a trace or a report gets no more of one value than this. */
+const MAX_LOGGED_VALUES = 10_000;
+const MAX_LOGGED_DEPTH = 8;
+/** Everything else is cleaned whole. No real value is nested deeper than this, and for so much the stack has room. */
+const MAX_DEPTH = 1_000;
 
 function normalizeToken(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -470,7 +474,10 @@ export function redactLogText(text: string, ctx: ExportRedactionContext = {}): s
 
 /** Mask who the owner is (home directory, username, profile values) for outbound export. */
 export function redactExportText(text: string, ctx: ExportRedactionContext = {}): string {
-  const identity = Identity.of(ctx);
+  return hideIdentity(text, Identity.of(ctx), ctx);
+}
+
+function hideIdentity(text: string, identity: Identity, ctx: ExportRedactionContext): string {
   const hideIn = (part: string): string => applySpans(part, identity.find(part));
   if (!text.includes('\x1b')) {
     return hideIn(text);
@@ -513,9 +520,9 @@ export function* redactExportInSteps(text: string, ctx: ExportRedactionContext =
   return out;
 }
 
-function redactTextOfTier(text: string, tier: RedactionTier, ctx: ExportRedactionContext): string {
+function redactTextOfTier(text: string, tier: RedactionTier, ctx: ExportRedactionContext, { identity }: RedactionBudget): string {
   if (tier === 'local') return redactLocalText(text, ctx.secretValues);
-  return tier === 'export' ? redactExportText(text, ctx) : redactLogText(text, ctx);
+  return tier === 'export' ? hideIdentity(text, identity, ctx) : redactLogText(text, ctx);
 }
 
 function splitKeyWords(key: string): string[] {
@@ -668,8 +675,48 @@ function readSafeErrorName(err: Error): { readonly ok: boolean; readonly value: 
 
 interface RedactionBudget {
   nodes: number;
+  readonly maxNodes: number;
+  readonly maxDepth: number;
+  /** Something in it was nested deeper than that, and is left out. */
+  isCut: boolean;
   readonly seen: WeakSet<object>;
+  readonly identity: Identity;
+  /** The names of fields looked at so far, for an export: there a name says the same wherever it stands. */
+  readonly names: Map<string, FieldName>;
 }
+
+interface FieldName {
+  /** The name itself, cleaned. */
+  readonly safe: string;
+  readonly norm: string;
+  readonly kind: ReturnType<typeof classifyKey>;
+}
+
+const isForLogs = (tier: RedactionTier): boolean => tier === 'log' || tier === 'telemetry';
+
+const budgetOf = (tier: RedactionTier, ctx: ExportRedactionContext): RedactionBudget => ({
+  nodes: 0,
+  maxNodes: isForLogs(tier) ? MAX_LOGGED_VALUES : Infinity,
+  maxDepth: isForLogs(tier) ? MAX_LOGGED_DEPTH : MAX_DEPTH,
+  isCut: false,
+  seen: new WeakSet<object>(),
+  identity: Identity.of(ctx),
+  names: new Map(),
+});
+
+function readFieldName(name: string, tier: RedactionTier, ctx: ExportRedactionContext, pathPrefix: readonly string[], budget: RedactionBudget): FieldName {
+  const known = budget.names.get(name);
+  if (known) return known;
+  const read = { safe: redactTextOfTier(name, tier, ctx, budget), norm: normalizeToken(name), kind: classifyKey(name, pathPrefix, tier) };
+  if (tier === 'export') budget.names.set(name, read);
+  return read;
+}
+
+/** Cleans what stands at a place of an array or an object. */
+type CleanInner = (inner: unknown, pathPrefix: readonly string[], place: string | number) => unknown;
+
+/** Stands for an array or an object of which each part has to be cleaned. */
+const HAS_PARTS = Symbol('has parts');
 
 function redactValueInternal(
   value: unknown,
@@ -679,8 +726,29 @@ function redactValueInternal(
   pathPrefix: readonly string[],
   budget: RedactionBudget,
 ): unknown {
+  const cleaned = redactSingle(value, tier, ctx, depth, pathPrefix, budget);
+  if (cleaned !== HAS_PARTS) return cleaned;
+  const holder = value as object;
+  if (budget.seen.has(holder)) return '[CIRCULAR]';
+  budget.seen.add(holder);
+  try {
+    return redactParts(holder, tier, ctx, pathPrefix, budget, (inner, prefix) => redactValueInternal(inner, tier, ctx, depth + 1, prefix, budget));
+  } finally {
+    budget.seen.delete(holder);
+  }
+}
+
+/** Everything but what an array or an object holds. */
+function redactSingle(
+  value: unknown,
+  tier: RedactionTier,
+  ctx: ExportRedactionContext,
+  depth: number,
+  pathPrefix: readonly string[],
+  budget: RedactionBudget,
+): unknown {
   budget.nodes += 1;
-  if (budget.nodes > MAX_STRUCTURED_REDACTION_NODES) return '[REDACTED_TRUNCATED]';
+  if (budget.nodes > budget.maxNodes) return '[REDACTED_TRUNCATED]';
 
   if (typeof value === 'string') {
     // Telemetry tier is fail-closed BEFORE any JSON parsing: undeclared/top-level strings are withheld immediately
@@ -697,20 +765,27 @@ function redactValueInternal(
     }
     const trimmed = value.trim();
     if (depth < 4 && value.length <= 65_536 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+      const wasCut = budget.isCut;
+      budget.isCut = false;
       try {
         const parsed = parseJsonExactly(trimmed);
         const cleaned = JSON.stringify(redactValueInternal(parsed, tier, ctx, depth + 1, pathPrefix, budget));
-        // With nothing to take out, the text goes on as it was written.
-        if (tier !== 'export' || cleaned !== JSON.stringify(parsed)) return cleaned;
+        // With nothing to take out, or when it couldn't be gone through whole, it is cleaned as the text that was written.
+        if (isForLogs(tier) || (!budget.isCut && cleaned !== JSON.stringify(parsed))) return cleaned;
       } catch {
         // Not valid JSON; treat as ordinary text.
+      } finally {
+        budget.isCut = wasCut;
       }
     }
-    return redactTextOfTier(value, tier, ctx);
+    return redactTextOfTier(value, tier, ctx, budget);
   }
   if (value === null || typeof value === 'boolean' || typeof value === 'number' || isLongNumber(value)) return value;
   if (typeof value === 'undefined') return undefined;
-  if (depth >= 8) return '[...]';
+  if (depth >= budget.maxDepth) {
+    budget.isCut = true;
+    return '[...]';
+  }
   if (typeof value !== 'object') return '[REDACTED]';
 
   // Fail closed on Proxy objects (arbitrary traps)
@@ -749,203 +824,213 @@ function redactValueInternal(
     errOut['message'] = !msgField.ok
       ? '[REDACTED]'
       : typeof msgField.value === 'string'
-        ? (tier === 'telemetry' ? '[REDACTED_TEXT]' : redactTextOfTier(msgField.value, tier, ctx))
+        ? (tier === 'telemetry' ? '[REDACTED_TEXT]' : redactTextOfTier(msgField.value, tier, ctx, budget))
         : '[REDACTED]';
     if (stackField.ok && typeof stackField.value === 'string' && tier !== 'telemetry') {
-      errOut['stack'] = redactTextOfTier(stackField.value, tier, ctx);
+      errOut['stack'] = redactTextOfTier(stackField.value, tier, ctx, budget);
     }
     return errOut;
   }
 
-  if (budget.seen.has(value)) return '[CIRCULAR]';
-  budget.seen.add(value);
-  try {
-    if (Array.isArray(value)) {
-      const remaining = MAX_STRUCTURED_REDACTION_NODES - budget.nodes;
-      if (remaining <= 0 || value.length > remaining) {
-        budget.nodes = MAX_STRUCTURED_REDACTION_NODES + 1;
-        return '[REDACTED_TRUNCATED]';
-      }
-      const nextPrefix = tier === 'telemetry' ? [...pathPrefix, '[]'] : pathPrefix;
-      const arrOut: unknown[] = [];
-      const setSafeIndex = (idx: number, elem: unknown): void => {
-        Object.defineProperty(arrOut, idx, {
-          value: elem,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      };
-      for (let i = 0; i < value.length; i += 1) {
-        if (budget.nodes >= MAX_STRUCTURED_REDACTION_NODES) {
-          setSafeIndex(arrOut.length, '[REDACTED_TRUNCATED]');
-          break;
-        }
-        let desc: PropertyDescriptor | undefined;
-        try {
-          desc = Object.getOwnPropertyDescriptor(value, i);
-        } catch {
-          budget.nodes += 1;
-          setSafeIndex(arrOut.length, '[REDACTED]');
-          continue;
-        }
-        if (!desc) {
-          // Sparse hole: skip prototype lookup so inherited getters/values are never read.
-          budget.nodes += 1;
-          setSafeIndex(arrOut.length, undefined);
-          continue;
-        }
-        if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) {
-          // Own accessor at array index: fail closed without invoking getter.
-          budget.nodes += 1;
-          setSafeIndex(arrOut.length, '[REDACTED]');
-          continue;
-        }
-        setSafeIndex(arrOut.length, redactValueInternal(desc.value, tier, ctx, depth + 1, nextPrefix, budget));
-      }
-      return arrOut;
-    }
+  return HAS_PARTS;
+}
 
-    let keys: string[];
-    try {
-      keys = Object.keys(value);
-    } catch {
-      return '[REDACTED]';
-    }
-    const remainingKeys = MAX_STRUCTURED_REDACTION_NODES - budget.nodes;
-    if (remainingKeys <= 0 || keys.length > remainingKeys) {
-      budget.nodes = MAX_STRUCTURED_REDACTION_NODES + 1;
+/** An array or an object with each part cleaned by `cleanInner`, but for what its name already hides. */
+function redactParts(
+  value: object,
+  tier: RedactionTier,
+  ctx: ExportRedactionContext,
+  pathPrefix: readonly string[],
+  budget: RedactionBudget,
+  cleanInner: CleanInner,
+): unknown {
+  if (Array.isArray(value)) {
+    const remaining = budget.maxNodes - budget.nodes;
+    if (remaining <= 0 || value.length > remaining) {
+      budget.nodes = budget.maxNodes + 1;
       return '[REDACTED_TRUNCATED]';
     }
+    const nextPrefix = tier === 'telemetry' ? [...pathPrefix, '[]'] : pathPrefix;
+    const arrOut: unknown[] = [];
+    const setSafeIndex = (idx: number, elem: unknown): void => {
+      Object.defineProperty(arrOut, idx, {
+        value: elem,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    };
+    for (let i = 0; i < value.length; i += 1) {
+      if (budget.nodes >= budget.maxNodes) {
+        setSafeIndex(arrOut.length, '[REDACTED_TRUNCATED]');
+        break;
+      }
+      let desc: PropertyDescriptor | undefined;
+      try {
+        desc = Object.getOwnPropertyDescriptor(value, i);
+      } catch {
+        budget.nodes += 1;
+        setSafeIndex(arrOut.length, '[REDACTED]');
+        continue;
+      }
+      if (!desc) {
+        // Sparse hole: skip prototype lookup so inherited getters/values are never read.
+        budget.nodes += 1;
+        setSafeIndex(arrOut.length, undefined);
+        continue;
+      }
+      if (!('value' in desc) || desc.get !== undefined || desc.set !== undefined) {
+        // Own accessor at array index: fail closed without invoking getter.
+        budget.nodes += 1;
+        setSafeIndex(arrOut.length, '[REDACTED]');
+        continue;
+      }
+      setSafeIndex(arrOut.length, cleanInner(desc.value, nextPrefix, arrOut.length));
+    }
+    return arrOut;
+  }
 
-    let siblingSecret = false;
-    let siblingProfile = false;
-    const siblingNames: string[] = [];
-    const siblingPrefixes: string[][] = [];
-    for (const k of keys) {
-      const norm = normalizeToken(k);
-      const prop = readOwnSafeDataProperty(value, k);
-      if (!prop.ok) continue;
-      const v = prop.value;
-      if (tier !== 'export' && norm === 'secret' && v === true) {
+  let keys: string[];
+  try {
+    keys = Object.keys(value);
+  } catch {
+    return '[REDACTED]';
+  }
+  const remainingKeys = budget.maxNodes - budget.nodes;
+  if (remainingKeys <= 0 || keys.length > remainingKeys) {
+    budget.nodes = budget.maxNodes + 1;
+    return '[REDACTED_TRUNCATED]';
+  }
+
+  let siblingSecret = false;
+  let siblingProfile = false;
+  const siblingNames: string[] = [];
+  const siblingPrefixes: string[][] = [];
+  for (const k of keys) {
+    const norm = budget.names.get(k)?.norm ?? normalizeToken(k);
+    const prop = readOwnSafeDataProperty(value, k);
+    if (!prop.ok) continue;
+    const v = prop.value;
+    if (tier !== 'export' && norm === 'secret' && v === true) {
+      siblingSecret = true;
+      break;
+    }
+    if (typeof v === 'string' && SIBLING_KEY_TOKENS.has(norm)) {
+      const kind = classifyKey(v, pathPrefix, tier);
+      if (kind === 'secret') {
         siblingSecret = true;
         break;
       }
-      if (typeof v === 'string' && SIBLING_KEY_TOKENS.has(norm)) {
-        const kind = classifyKey(v, pathPrefix, tier);
-        if (kind === 'secret') {
-          siblingSecret = true;
-          break;
-        }
-        if (kind === 'profile') siblingProfile = true;
-        siblingNames.push(v);
-        const parts = v.split(/[.\[\]\/:]+/).filter(Boolean);
-        if (parts.length > 0 && siblingPrefixes.length < 10) siblingPrefixes.push(parts);
-      }
+      if (kind === 'profile') siblingProfile = true;
+      siblingNames.push(v);
+      const parts = v.split(/[.\[\]\/:]+/).filter(Boolean);
+      if (parts.length > 0 && siblingPrefixes.length < 10) siblingPrefixes.push(parts);
     }
+  }
 
-    const out = Object.create(null) as Record<string, unknown>;
-    const nextSuffixByBase = new Map<string, number>();
-    for (const k of keys) {
-      if (budget.nodes >= MAX_STRUCTURED_REDACTION_NODES) {
-        budget.nodes = MAX_STRUCTURED_REDACTION_NODES + 1;
-        const truncKey = allocateUniqueOutputKey(out, '[REDACTED_TRUNCATED]', nextSuffixByBase);
-        Object.defineProperty(out, truncKey, {
-          value: '[REDACTED_TRUNCATED]',
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-        break;
-      }
-      const prop = readOwnSafeDataProperty(value, k);
-      const rawSafeKey = redactTextOfTier(k, tier, ctx);
-      // In telemetry tier, undeclared object keys are withheld as [REDACTED_KEY] so free-text keys cannot smuggle user content
-      const telemetryKeyAllowed = tier !== 'telemetry' || isSafeTelemetryKeyName(k);
-      const baseSafeKey = telemetryKeyAllowed ? rawSafeKey : '[REDACTED_KEY]';
-      const safeKey = allocateUniqueOutputKey(out, baseSafeKey, nextSuffixByBase);
-      const keyRedacted = rawSafeKey !== k;
-      const norm = normalizeToken(k);
-      const isSiblingVal = SIBLING_VALUE_TOKENS.has(norm);
-      const directKind = classifyKey(k, pathPrefix, tier);
+  const nextPrefixOf = (key: string, isSiblingVal: boolean): readonly string[] => {
+    // For an export the names around a value say nothing about it.
+    if (tier === 'export') return pathPrefix;
+    return [...pathPrefix, ...(isSiblingVal && siblingPrefixes.length > 0 ? siblingPrefixes.flat() : key.split(/[.\[\]\/:]+/).filter(Boolean))];
+  };
 
-      let safeVal: unknown;
-      if (!prop.ok) {
-        budget.nodes += 1;
-        safeVal = '[REDACTED]';
-      } else {
-        const v = prop.value;
-        if (
-          keyRedacted || directKind === 'secret' || (isSiblingVal && siblingSecret)
-          || (tier !== 'export' && (isLikelySecret(k, v) || (isSiblingVal && siblingNames.some((name) => isLikelySecret(name, v)))))
-        ) {
-          budget.nodes += 1;
-          safeVal = '[REDACTED]';
-        } else if (directKind === 'profile' || (siblingProfile && isSiblingVal)) {
-          budget.nodes += 1;
-          safeVal = '[REDACTED_PROFILE]';
-        } else if (tier === 'telemetry' && !telemetryKeyAllowed) {
-          budget.nodes += 1;
-          // Non-allowlisted telemetry keys withhold strings and nested subtrees fail-closed;
-          // preserve only safe non-identifying scalar primitives or explicit binary/proxy markers.
-          if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
-            safeVal = v;
-          } else if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
-            safeVal = '[REDACTED]';
-          } else if (typeof v === 'object' && v !== null && isBinaryLike(v)) {
-            safeVal = '[REDACTED_BINARY]';
-          } else {
-            safeVal = '[REDACTED_TEXT]';
-          }
-        } else if (directKind === 'telemetry-text' && typeof v === 'string') {
-          budget.nodes += 1;
-          safeVal = '[REDACTED_TEXT]';
-        } else if (tier === 'telemetry' && TELEMETRY_ALLOWED_SCALAR_KEYS.has(norm) && !(typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined || v instanceof Date)) {
-          budget.nodes += 1;
-          if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
-            safeVal = '[REDACTED]';
-          } else if (typeof v === 'object' && v !== null && isBinaryLike(v)) {
-            safeVal = '[REDACTED_BINARY]';
-          } else {
-            safeVal = '[REDACTED_TEXT]';
-          }
-        } else if (
-          tier === 'telemetry'
-          && TELEMETRY_ALLOWED_STRING_KEYS.has(norm)
-          && !TELEMETRY_ALLOWED_CONTAINER_KEYS.has(norm)
-          && !(typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined)
-        ) {
-          budget.nodes += 1;
-          // String-only allowlisted telemetry keys must never accept arrays or objects (prevents `{ status: ['raw prompt'] }` or `{ status: { status: 'leaked' } }`)
-          if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
-            safeVal = '[REDACTED]';
-          } else if (typeof v === 'object' && v !== null && isBinaryLike(v)) {
-            safeVal = '[REDACTED_BINARY]';
-          } else {
-            safeVal = '[REDACTED_TEXT]';
-          }
-        } else {
-          const nextPrefix = isSiblingVal && siblingPrefixes.length > 0
-            ? [...pathPrefix, ...siblingPrefixes.flat()]
-            : [...pathPrefix, ...k.split(/[.\[\]\/:]+/).filter(Boolean)];
-          safeVal = redactValueInternal(v, tier, ctx, depth + 1, nextPrefix, budget);
-        }
-      }
-
-      Object.defineProperty(out, safeKey, {
-        value: safeVal,
+  const out = Object.create(null) as Record<string, unknown>;
+  const nextSuffixByBase = new Map<string, number>();
+  for (const k of keys) {
+    if (budget.nodes >= budget.maxNodes) {
+      budget.nodes = budget.maxNodes + 1;
+      const truncKey = allocateUniqueOutputKey(out, '[REDACTED_TRUNCATED]', nextSuffixByBase);
+      Object.defineProperty(out, truncKey, {
+        value: '[REDACTED_TRUNCATED]',
         enumerable: true,
         writable: true,
         configurable: true,
       });
+      break;
     }
-    return out;
-  } finally {
-    budget.seen.delete(value);
+    const prop = readOwnSafeDataProperty(value, k);
+    const { safe: rawSafeKey, norm, kind: directKind } = readFieldName(k, tier, ctx, pathPrefix, budget);
+    // In telemetry tier, undeclared object keys are withheld as [REDACTED_KEY] so free-text keys cannot smuggle user content
+    const telemetryKeyAllowed = tier !== 'telemetry' || isSafeTelemetryKeyName(k);
+    const baseSafeKey = telemetryKeyAllowed ? rawSafeKey : '[REDACTED_KEY]';
+    const safeKey = allocateUniqueOutputKey(out, baseSafeKey, nextSuffixByBase);
+    const keyRedacted = rawSafeKey !== k;
+    const isSiblingVal = SIBLING_VALUE_TOKENS.has(norm);
+
+    let safeVal: unknown;
+    if (!prop.ok) {
+      budget.nodes += 1;
+      safeVal = '[REDACTED]';
+    } else {
+      const v = prop.value;
+      if (
+        keyRedacted || directKind === 'secret' || (isSiblingVal && siblingSecret)
+        || (tier !== 'export' && (isLikelySecret(k, v) || (isSiblingVal && siblingNames.some((name) => isLikelySecret(name, v)))))
+      ) {
+        budget.nodes += 1;
+        safeVal = '[REDACTED]';
+      } else if (directKind === 'profile' || (siblingProfile && isSiblingVal)) {
+        budget.nodes += 1;
+        safeVal = '[REDACTED_PROFILE]';
+      } else if (tier === 'telemetry' && !telemetryKeyAllowed) {
+        budget.nodes += 1;
+        // Non-allowlisted telemetry keys withhold strings and nested subtrees fail-closed;
+        // preserve only safe non-identifying scalar primitives or explicit binary/proxy markers.
+        if (typeof v === 'number' || typeof v === 'boolean' || v === null) {
+          safeVal = v;
+        } else if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
+          safeVal = '[REDACTED]';
+        } else if (typeof v === 'object' && v !== null && isBinaryLike(v)) {
+          safeVal = '[REDACTED_BINARY]';
+        } else {
+          safeVal = '[REDACTED_TEXT]';
+        }
+      } else if (directKind === 'telemetry-text' && typeof v === 'string') {
+        budget.nodes += 1;
+        safeVal = '[REDACTED_TEXT]';
+      } else if (tier === 'telemetry' && TELEMETRY_ALLOWED_SCALAR_KEYS.has(norm) && !(typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined || v instanceof Date)) {
+        budget.nodes += 1;
+        if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
+          safeVal = '[REDACTED]';
+        } else if (typeof v === 'object' && v !== null && isBinaryLike(v)) {
+          safeVal = '[REDACTED_BINARY]';
+        } else {
+          safeVal = '[REDACTED_TEXT]';
+        }
+      } else if (
+        tier === 'telemetry'
+        && TELEMETRY_ALLOWED_STRING_KEYS.has(norm)
+        && !TELEMETRY_ALLOWED_CONTAINER_KEYS.has(norm)
+        && !(typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined)
+      ) {
+        budget.nodes += 1;
+        // String-only allowlisted telemetry keys must never accept arrays or objects (prevents `{ status: ['raw prompt'] }` or `{ status: { status: 'leaked' } }`)
+        if (typeof v === 'object' && v !== null && utilTypes.isProxy(v)) {
+          safeVal = '[REDACTED]';
+        } else if (typeof v === 'object' && v !== null && isBinaryLike(v)) {
+          safeVal = '[REDACTED_BINARY]';
+        } else {
+          safeVal = '[REDACTED_TEXT]';
+        }
+      } else {
+        safeVal = cleanInner(v, nextPrefixOf(k, isSiblingVal), safeKey);
+      }
+    }
+
+    Object.defineProperty(out, safeKey, {
+      value: safeVal,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
+  return out;
 }
 
-/** Structurally redact any JSON-compatible value according to tier (`local`, `export`, `log`, `telemetry`). */
+/**
+ * Structurally redact any JSON-compatible value according to tier (`local`, `export`, `log`, `telemetry`). Only a log or
+ * telemetry gets no more than the beginning of a very large one.
+ */
 export function redactValue(
   value: unknown,
   tier: RedactionTier,
@@ -953,10 +1038,36 @@ export function redactValue(
   depth = 0,
   pathPrefix: readonly string[] = [],
 ): unknown {
-  return redactValueInternal(value, tier, ctx, depth, pathPrefix, {
-    nodes: 0,
-    seen: new WeakSet<object>(),
-  });
+  return redactValueInternal(value, tier, ctx, depth, pathPrefix, budgetOf(tier, ctx));
+}
+
+/** `redactValue` for an export that may be very long: something else can be done after each step. */
+export function redactValueInSteps(value: unknown, ctx: ExportRedactionContext = {}): Generator<void, unknown> {
+  return redactInSteps(value, ctx, 0, budgetOf('export', ctx));
+}
+
+/** Steps are small enough when what is nested deeper is cleaned at once. */
+const MAX_STEPPED_DEPTH = 5;
+
+function* redactInSteps(value: unknown, ctx: ExportRedactionContext, depth: number, budget: RedactionBudget): Generator<void, unknown> {
+  if (typeof value === 'string' && value.length > REDACTION_STEP_CHARS) return yield* redactExportInSteps(value, ctx);
+  if (depth > MAX_STEPPED_DEPTH) return redactValueInternal(value, 'export', ctx, depth, [], budget);
+  const cleaned = redactSingle(value, 'export', ctx, depth, [], budget);
+  if (cleaned !== HAS_PARTS) return cleaned;
+  const holder = value as object;
+  if (budget.seen.has(holder)) return '[CIRCULAR]';
+  budget.seen.add(holder);
+  try {
+    const parts: Array<{ readonly inner: unknown; readonly place: string | number }> = [];
+    const out = redactParts(holder, 'export', ctx, [], budget, (inner, _prefix, place) => { parts.push({ inner, place }); });
+    for (const { inner, place } of parts) {
+      Reflect.set(out as object, place, yield* redactInSteps(inner, ctx, depth + 1, budget));
+      yield;
+    }
+    return out;
+  } finally {
+    budget.seen.delete(holder);
+  }
 }
 
 export {

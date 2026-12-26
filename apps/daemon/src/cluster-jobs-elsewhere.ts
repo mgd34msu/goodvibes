@@ -449,8 +449,8 @@ export class JobsElsewhere {
     if (this.isClosing()) return [];
     for (const agent of [...this.agents.values()]) {
       if (this.isRemoved(agent.nodeId)) this.leases.giveUp(agent.jobId);
-      // What is paused, or is to be paused or resumed once its machine is back, is not given up meanwhile.
-      else if (agent.isPaused || agent.wanted) this.leases.extendLeases(AFTER_AWAY_MS, agent.jobId);
+      // What is paused, or is to begin, be paused or be resumed once its machine is back, is not given up meanwhile.
+      else if (agent.isPaused || agent.wanted || this.leases.isClaimOnTheWay(agent.jobId)) this.leases.extendLeases(AFTER_AWAY_MS, agent.jobId);
     }
     const now = this.daemon.clockNow();
     for (const step of [...this.steps.values()]) this.waitForStep(step, now);
@@ -595,6 +595,7 @@ export class JobsElsewhere {
     const text = agent.wanted === 'pause' ? (isReachable ? `Pausing on ${label}…` : `Pauses on ${label} as soon as it can be reached`)
       : agent.wanted === 'resume' ? (isReachable ? `Resuming on ${label}…` : `Resumes on ${label} as soon as it can be reached`)
         : agent.isPaused ? `Paused on ${label}`
+          : !isReachable && this.leases.isClaimOnTheWay(agent.jobId) ? `Begins on ${label} as soon as it can be reached`
           : agent.restarts && !agent.isWaiting ? `Goes on after the restart on ${label}` : undefined;
     this.daemon.programActivities.showElsewhere(agent.sessionId, text);
   }

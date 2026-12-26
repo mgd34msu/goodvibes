@@ -9,6 +9,7 @@ export * from './decision-model.ts';
 export * from './channels.ts';
 export * from './purchases.ts';
 export * from './plugin-log.ts';
+export * from './running-hooks.ts';
 export * from './program-accounts.ts';
 export * from './program-models.ts';
 export * from './program-setups.ts';

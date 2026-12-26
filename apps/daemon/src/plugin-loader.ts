@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { PluginLog, RiskClass } from '@goodvibes/contracts';
+import type { HookRunWatcher, PluginLog, RiskClass } from '@goodvibes/contracts';
 import { doneOrAborted, inferProviderFamily } from '@goodvibes/driver-core';
 import {
   BUILTIN_PROVIDERS,
@@ -311,6 +311,7 @@ export interface DaemonPluginHostOptions {
   readonly onPluginSettled?: ((pluginId: string) => void) | undefined;
   /** A plugin wrote to its log for the first time since the log was read. */
   readonly onNewLogLine?: ((pluginId: string) => void) | undefined;
+  readonly onHookRun?: HookRunWatcher | undefined;
   readonly onUiNotify?: ((notification: PluginRuntimeUiNotification) => void) | undefined;
   readonly onUiPrompt?: ((prompt: DaemonPluginUiPromptEvent) => void) | undefined;
   readonly uiPromptTimeoutMs?: number | undefined;
@@ -960,6 +961,7 @@ export class DaemonPluginHost {
         onDeactivatePolicyPackBundle: (bundleId) => this.handleDeactivatePolicyPackBundle(bundleId),
         log: (pluginId, level, message) => this.recordLog(pluginId, level, message),
         attachedFoldersOf: options.attachedFoldersOf,
+        onHookRun: options.onHookRun,
         getConfig: (pluginId, key) => options.readSetting?.(`plugins.${pluginId}.${key}`),
         checkNeverRun: (command, cwd) => {
           const policyGate = this.getPolicyGate?.();
@@ -2566,9 +2568,10 @@ export class DaemonPluginHost {
   async runHooks(
     stage: PluginHookStage,
     payload: Readonly<Record<string, unknown>> = {},
+    signal?: AbortSignal,
   ): Promise<PluginHookRunResult> {
     // A plugin that is still being loaded may have a say in this.
-    await this.whenLoaded(['register.hook']);
+    await this.whenLoaded(['register.hook'], signal);
     if (this.disposed) {
       return { stage, allowed: true, invoked: 0, results: [] };
     }
@@ -2585,7 +2588,7 @@ export class DaemonPluginHost {
       hasNonEmptyCwd || hasNonEmptyWorkspaceRoot
         ? payload
         : { ...payload, workspaceRoot: effectiveWorkspaceRoot };
-    return runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () => this.host.runHooks(stage, effectivePayload));
+    return runWithPluginWorkspaceRoot(effectiveWorkspaceRoot, () => this.host.runHooks(stage, effectivePayload, signal));
   }
 
   /**

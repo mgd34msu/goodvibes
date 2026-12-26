@@ -19,6 +19,7 @@ import {
   type NextMessageSuggestion,
   type PermissionMode,
   type ProgramServerRef,
+  type RunningHook,
   type SessionNote,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -264,6 +265,8 @@ export type ActiveWorkspaceModal =
       primaryHint?: string | undefined;
       deleteHint?: string | undefined;
       items: ResourceInspectorItem[];
+      /** In the list of hooks. */
+      runningHooks?: readonly RunningHook[] | undefined;
       query: string;
       /** What the daemon found for a query, best match first, as far as it is read. */
       found?: { readonly query: string; readonly items: readonly ResourceInspectorItem[]; readonly total: number } | undefined;

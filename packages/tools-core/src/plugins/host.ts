@@ -10,6 +10,7 @@ import {
 } from './bundle-activation.ts';
 import {
   emitPluginEvent,
+  endHookCommands,
   invokePluginCommand,
   invokePluginPanelAction,
   releasePluginEventReservations,
@@ -126,7 +127,13 @@ export class PluginRuntimeHost {
       allowUnverifiedTrusted: this.allowUnverifiedTrusted,
       ...(options.allowedPlugins !== undefined ? { allowedPlugins: options.allowedPlugins } : {}),
       ...(this.runtimeVersion !== undefined ? { runtimeVersion: this.runtimeVersion } : {}),
-      callbacks: options.callbacks,
+      callbacks: {
+        ...options.callbacks,
+        onDeactivateHookPackBundle: (id) => {
+          endHookCommands(this.internalCtx, `hook-pack:${id}`);
+          return options.callbacks.onDeactivateHookPackBundle?.(id);
+        },
+      },
     });
 
     this.internalCtx = {
@@ -155,6 +162,7 @@ export class PluginRuntimeHost {
       hostEventListeners: this.hostEventListeners,
       pluginEventWindows: this.pluginEventWindows,
       activeEventReservationsByPlugin: this.activeEventReservationsByPlugin,
+      hookCommands: new Map(),
       eventDepthStore: this.eventDepthStore,
       isDisposed: () => this.disposed,
       getPendingEventCount: () => this.pendingEventCount,
@@ -545,8 +553,9 @@ export class PluginRuntimeHost {
   async runHooks(
     stage: PluginHookStage,
     payload: Readonly<Record<string, unknown>> = {},
+    signal?: AbortSignal,
   ): Promise<PluginHookRunResult> {
-    return runPluginHooks(this.internalCtx, stage, payload);
+    return runPluginHooks(this.internalCtx, stage, payload, signal);
   }
 
   /**

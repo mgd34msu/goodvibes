@@ -8,6 +8,7 @@ import {
   SCHEDULES_AND_WATCHERS,
   SPEECH_LANGUAGE_SETTING,
   type GoodVibesModule,
+  type HookRunWatcher,
   type ModuleContext,
   type ModuleManifest,
   type PermissionMode,
@@ -542,6 +543,7 @@ export function createDefaultOptInCatalog(deps: {
   readonly whenToolsReady?: ((toolNames: readonly string[]) => Promise<void>) | undefined;
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
   readonly onHookWarning?: ((sessionId: string, warning: RuleWarning) => void) | undefined;
+  readonly onHookRun?: HookRunWatcher | undefined;
   readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
   readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
   readonly getEmbeddingProvider?: (() => EmbeddingProvider) | undefined;
@@ -1234,6 +1236,7 @@ export function createDefaultOptInCatalog(deps: {
           requireOsContainment: deps.requireOsContainment,
           commandFolder: deps.commandFolder,
           onWarning: deps.onHookWarning,
+          onRun: deps.onHookRun,
         },
       ));
     }),

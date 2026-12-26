@@ -4,6 +4,8 @@ import { begunCallId, canGoOn, sendingTimeMs } from './rpc-post.ts';
 
 /** How long an answer may take before the service is asked whether it is still at it, which is then asked again and again. */
 const LOOK_AFTER_MS = 10_000;
+/** The first time, when somebody waits to know that it has begun. */
+const LOOK_SOON_MS = 1_000;
 /** How long the service waits for the end of a call before it says that it is still under way. */
 const FOLLOW_MS = 20_000;
 /** How long a connection over which nothing comes or leaves may take to answer. */
@@ -141,6 +143,7 @@ export async function callUntilAnswered(
   const onRunning = (canStop: boolean): void => {
     onMoved();
     unseenMs = stopwatch();
+    options.onRunning?.();
     showWaiting(canStop);
   };
 
@@ -207,9 +210,11 @@ export async function callUntilAnswered(
       },
     }).then((result) => ({ result }));
     answer.catch(() => {});
+    let lookAfterMs = options.onRunning ? LOOK_SOON_MS : LOOK_AFTER_MS;
     for (let canTell = true; ;) {
-      const first = await within(answer, LOOK_AFTER_MS);
+      const first = await within(answer, lookAfterMs);
       if (first !== LATER) return first.result;
+      lookAfterMs = LOOK_AFTER_MS;
       if (!canTell) continue;
       let fate: CallFate | null | undefined;
       try {

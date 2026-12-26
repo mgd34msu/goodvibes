@@ -61,6 +61,8 @@ export interface GoodVibesRpcCallOptions {
   readonly signal?: AbortSignal | undefined;
   /** The caller shows how it goes on and what stops it, so that it isn't among `state.waitingCalls`. */
   readonly isShown?: boolean | undefined;
+  /** The service says that it works on the call. It is asked when the answer isn't there after a second. */
+  readonly onRunning?: (() => void) | undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

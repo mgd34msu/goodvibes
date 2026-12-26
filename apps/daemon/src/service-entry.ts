@@ -32,12 +32,42 @@ export const systemdCommand = (words: readonly string[]): string => words.map(es
 const ENDS_ITSELF = 'KillMode=process';
 
 /**
- * systemd runs this whenever the service has ended. When that was a normal end, there is nothing left to do. After a
- * crash, GoodVibes ends what the service had started. A version that doesn't know the variable, as after an older one was
- * installed again, would start as a service here. So its file is asked first.
+ * systemd runs this shell whenever the service has ended. After a normal end nothing is left in the service, and it ends as
+ * well. After a crash, GoodVibes itself ends what the service had started. But the file may be of an older version, put back
+ * by hand, that doesn't know the variable and would start as a service here. That one leaves its programs to systemd, so
+ * they are ended here as systemd would do it: told, and after 90 seconds killed. When the user has set a time for the end
+ * themselves, systemd tells the shell that it is over.
+ *
+ * Whom to tell is read by `cat`: `read` in bash starts again after each line, and then skips as many as have just ended.
  */
-const AFTER_THE_END = `ExecStopPost=-/bin/sh -c '[ "$$EXIT_STATUS" = 0 ] && exit; `
-  + `grep -qsF -e ${AFTER_A_CRASH} -- "$$@" && exec env ${AFTER_A_CRASH}=1 "$$@"' goodvibes `;
+const SCRIPT_AFTER_THE_END = `
+  while IFS=: read -r _ tree group; do
+    case "$tree" in "") own=/sys/fs/cgroup$group;; name=systemd) own=/sys/fs/cgroup/systemd$group;; *) continue;; esac;
+    [ -r "$own/cgroup.procs" ] && break;
+  done < /proc/self/cgroup;
+  case "$own" in */${SYSTEMD_UNIT}) ;; *) exit;; esac;
+  lists=$own/cgroup.procs;
+  for below in "$own"/*/; do [ -d "$below" ] && lists=$(find "$own" -name cgroup.procs) && break; done;
+  alone() {
+    for list in $lists; do while read -r one; do [ "$one" = $$ ] || return 1; done < "$list"; done;
+    return 0;
+  };
+  tell() {
+    for one in $(cat $lists); do case $one in 0|$$) ;; *) kill -s "$1" "$one" 2> /dev/null;; esac; done;
+  };
+  alone && exit;
+  grep -qsF -e ${AFTER_A_CRASH} -- "$@" && exec env ${AFTER_A_CRASH}=1 "$@";
+  [ "$(systemctl --user cat ${SYSTEMD_UNIT} | grep -c "^[[:space:]]*KillMode[[:space:]]*=")" -gt 1 ] && exit;
+  tenths=900;
+  trap "tenths=0" TERM;
+  tell TERM;
+  tell CONT;
+  until alone || [ "$tenths" -le 0 ]; do sleep 0.1; tenths=$((tenths - 1)); done;
+  tell KILL;
+  until alone || [ "$tenths" -le -20 ]; do sleep 0.1; tenths=$((tenths - 1)); done`;
+
+/** In an entry, `$` stands for a variable and `%` for something of the service. */
+const AFTER_THE_END = `ExecStopPost=-/bin/sh -c '${SCRIPT_AFTER_THE_END.trim().replace(/[$%]/g, '$&$&').replace(/\n\s*/g, ' ')}' goodvibes `;
 
 /** The program that runs now is a file of its own, or part of a checkout. */
 function lineAfterTheEnd(): string {
@@ -69,6 +99,8 @@ const LIFE: Readonly<Record<ServiceManager, () => Life>> = {
     rest: [
       // A service that still stores what it has is not ended by force.
       { isSet: /^\s*Timeout(?:Stop)?Sec\s*=/m, lines: ['TimeoutStopSec=infinity'] },
+      // Otherwise systemd ends the whole service when the system kills one command of it because the memory has run out.
+      { isSet: /^\s*OOMPolicy\s*=/m, lines: ['OOMPolicy=continue'] },
       // It ends what it has started itself. systemd would kill all of that at once when the service has crashed, and not
       // start it again before all has gone, which never happens to a program that hangs in the system.
       { isSet: /^\s*KillMode\s*=/m, lines: [ENDS_ITSELF, lineAfterTheEnd()], endsItsPrograms: true },
@@ -177,7 +209,8 @@ async function changeServiceEntry(change: (text: string, kind: ServiceManager) =
   await runCommand(['systemctl', '--user', 'daemon-reload'], { env: ownEnv() });
 }
 
-const isLineAfterTheEnd = (line: string): boolean => line.startsWith(AFTER_THE_END);
+/** Also when another version wrote it, with another script. */
+const isLineAfterTheEnd = (line: string): boolean => line.startsWith('ExecStopPost=') && line.includes(AFTER_A_CRASH);
 
 /**
  * Entries that GoodVibes 4.4.0 and earlier wrote, and those written by hand, lack some of it. While the version before
@@ -218,9 +251,12 @@ export function onceEach(say: Say): (line: string, program?: number) => void {
   };
 }
 
-/** Ends what the service had started and has not ended itself. For the service, as the last it does, and for after a crash. */
-export async function endRestOfService(say: Say): Promise<void> {
-  for (const program of await endRestOfUnit(SYSTEMD_UNIT, say)) say(hangs(program));
+/**
+ * Ends what the service had started and has not ended itself. For the service, as the last it does, and for after a crash.
+ * Once `timeIsUp` is aborted, what still works then is ended as well.
+ */
+export async function endRestOfService(say: Say, timeIsUp?: AbortSignal): Promise<void> {
+  for (const program of await endRestOfUnit(SYSTEMD_UNIT, say, timeIsUp)) say(hangs(program));
 }
 
 /**

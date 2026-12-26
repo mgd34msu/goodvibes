@@ -24,6 +24,7 @@ import { isWithoutSystemGitSettings } from './git-identity.ts';
 import { listenForPushes } from './git-pushes.ts';
 import type { GitPush } from './git-reports.ts';
 import { LongOutput, type WholeOutput } from './long-output.ts';
+import { startExpendable, watchMemory } from './memory-shortage.ts';
 import { assertSafeWorkspaceDir, assertWithinAnyWorkspace, assertWithinWorkspace, isPathAtOrInside, startIn } from './paths.ts';
 import { assertLeadsWhereAdded } from './project-places.ts';
 import { temporaryPath } from './session-folder.ts';
@@ -121,6 +122,8 @@ export interface ContainedRunOptions {
   readonly isolateNetwork?: boolean | undefined;
   readonly useBubblewrap?: boolean | undefined;
   readonly resourceLimits?: ContainmentResourceLimits | undefined;
+  /** Then `startExpendable` is not for it. */
+  readonly typedByUser?: boolean | undefined;
 }
 
 export interface ContainedRunResult {
@@ -129,6 +132,8 @@ export interface ContainedRunResult {
   readonly stderr: string;
   readonly timedOut: boolean;
   readonly aborted: boolean;
+  /** It failed, and while it ran the system has ended a program because there was no memory left. `OUT_OF_MEMORY` says so. */
+  readonly outOfMemory?: boolean | undefined;
   readonly truncated: boolean;
   /** With `longOutput`, when `stdout` or `stderr` isn't all of it. */
   readonly wholeStdout?: WholeOutput | undefined;
@@ -412,14 +417,16 @@ export async function runContained(
     let timedOut = false;
     let aborted = false;
 
-    const proc = startIn(cwd, () => Bun.spawn(cmd, {
+    const hasRunOut = watchMemory();
+    const start = () => Bun.spawn(cmd, {
       cwd,
       env,
       stdin: options.input ?? 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
       detached: true,
-    }));
+    });
+    const proc = startIn(cwd, () => (options.typedByUser ? start() : startExpendable(start)));
 
     const readerKillController = new AbortController();
     let isEnding = false;
@@ -472,6 +479,7 @@ export async function runContained(
       stderr: stderrRes.text,
       timedOut,
       aborted,
+      ...(exitCode !== 0 && hasRunOut() ? { outOfMemory: true } : {}),
       truncated: stdoutRes.truncated || stderrRes.truncated,
       ...(stdoutRes.whole ? { wholeStdout: stdoutRes.whole } : {}),
       ...(stderrRes.whole ? { wholeStderr: stderrRes.whole } : {}),
@@ -721,7 +729,7 @@ export function spawnContainedProcess(
     }
 
     const launcher = useSandbox ? undefined : options.launcher;
-    const proc = startIn(safeCwd, () => (launcher
+    const proc = startIn(safeCwd, () => startExpendable(() => (launcher
       ? Bun.spawn([...launcher, ...wrapped.cmd], {
           cwd: safeCwd,
           env: cleanEnv,
@@ -735,7 +743,7 @@ export function spawnContainedProcess(
           stdout: options.stdout ?? 'pipe',
           stderr: options.stderr ?? 'pipe',
           detached: true,
-        })));
+        }))));
 
     let procExited = false;
     const isProcExited = (): boolean => procExited || proc.exitCode !== null || proc.signalCode !== null;

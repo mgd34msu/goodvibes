@@ -12,15 +12,18 @@ import {
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
   IncomingMessage,
+  OUT_OF_MEMORY,
   pinnedHttpRequestAnyAddress,
   removeTreeSync,
   resolvePathThroughSymlinks,
   resolveSafeServiceDestination,
   signalCommand,
   SseFrameParser,
+  startExpendable,
   startIn,
   temporaryPath,
   wasConnectionLost,
+  watchMemory,
   wrapContainedCommand,
   type DnsLookupFn,
   type ParsedSseEvent,
@@ -1044,6 +1047,7 @@ export class McpStdioPluginClient extends McpClientBase {
   private serverRequestChain: Promise<void> = Promise.resolve();
   private queuedServerRequests = 0;
   private lastErrorOutput = '';
+  private hasRunOut = (): boolean => false;
 
   private beginProcTeardown(): Promise<void> {
     const run = this.endProgram();
@@ -1105,14 +1109,15 @@ export class McpStdioPluginClient extends McpClientBase {
       else if (wrapped.containmentStatus !== 'active') mcpTmpDir ??= makeTmpDir();
       const tmp = sandboxedWithBwrap ? '/tmp' : mcpTmpDir ?? (sessionFolder && temporaryPath(sessionFolder));
       const { id, env } = markedLaunch(buildSanitizedEnv(process.env, { ...(this.config.env ?? {}), TMPDIR: tmp, TEMP: tmp, TMP: tmp }));
-      proc = startIn(cwd, () => Bun.spawn([...wrapped.cmd], {
+      this.hasRunOut = watchMemory();
+      proc = startIn(cwd, () => startExpendable(() => Bun.spawn([...wrapped.cmd], {
         cwd,
         env,
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
         detached: true,
-      }));
+      })));
       const { pid, exited } = proc;
       this.endProgram = async () => {
         try { proc.stdin.end(); } catch { /* ignore */ }
@@ -1175,11 +1180,13 @@ export class McpStdioPluginClient extends McpClientBase {
     clearTimeout(timer);
     const notFound = exitCode ? whyNotFound(this.config) : undefined;
     if (notFound) return notFound;
+    // Of a program that was killed in a sandbox, or by a shell, only the exit code tells it.
+    const isOutOfMemory = (proc.signalCode === 'SIGKILL' || exitCode === 137) && this.hasRunOut();
     const how = proc.signalCode
       ? `it was ended by ${proc.signalCode}`
       : exitCode === undefined ? 'it closed its output' : `it ended with exit code ${exitCode}`;
     const said = lastChars(withoutOwnKeys(this.lastErrorOutput, this.config), MAX_SAID_AT_END).trim().split('\n').slice(-3).join(' ').trim();
-    return said ? `${how}: ${said}` : how;
+    return `${how}${said ? `: ${said}` : ''}${isOutOfMemory ? `. ${OUT_OF_MEMORY}` : ''}`;
   }
 
   private handleLine(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, line: string): void {

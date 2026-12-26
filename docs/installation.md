@@ -121,7 +121,9 @@ On Linux the unit is written to the folder your systemd reads: `~/.config/system
 
 Before it ends, GoodVibes stores everything and ends the commands, shells and servers it has started. One that still works then, like a database that writes what it has in memory, gets up to 90 seconds for it. One that does nothing for 5 seconds is ended by force. A program that hangs in the system, for example on a network folder that doesn't answer, can't be ended: it is left behind and does not keep the service from stopping or starting again. `stop`, `restart` and `refresh` say what they wait for when it takes longer than a moment. After a crash the same happens before systemd starts GoodVibes again.
 
-For this the systemd unit has the line `TimeoutStopSec=infinity`, and the lines `KillMode=process` and `ExecStopPost=`, which leave the ending to GoodVibes also after a crash. A unit that lacks them, from an earlier version or written by hand, gets them at the next start. If you have set `TimeoutStopSec=` or `KillMode=` yourself, yours stays, and with your own `KillMode=process` the programs GoodVibes has started go on without it.
+When a command of the agent needs more memory than there is, Linux ends that command and not GoodVibes, and the agent is told why it ended.
+
+For this the systemd unit has the lines `TimeoutStopSec=infinity` and `OOMPolicy=continue`, and the lines `KillMode=process` and `ExecStopPost=`, which leave the ending to GoodVibes also after a crash. A unit that lacks them, from an earlier version or written by hand, gets them at the next start. If you have set `TimeoutStopSec=`, `OOMPolicy=` or `KillMode=` yourself, yours stays, and with your own `KillMode=process` the programs GoodVibes has started go on without it. If you put an older version of GoodVibes back by hand, the line `ExecStopPost=` also ends what that one leaves behind.
 
 ---
 

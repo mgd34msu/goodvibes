@@ -262,7 +262,8 @@ function forgetTimes(index: string, places: readonly number[], hashSize: HashSiz
         if (from + TIMES_BYTES > read) break;
         next += 1;
       }
-      if (isChanged) writeSync(fd, piece, 0, read, at);
+      // A full disk takes a part, and says so with the next one.
+      for (let done = 0; isChanged && done < read;) done += writeSync(fd, piece, done, read - done, at + done);
       hash.update(piece.subarray(0, read));
       at += read;
     }

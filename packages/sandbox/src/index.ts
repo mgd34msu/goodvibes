@@ -11,6 +11,7 @@ export {
   isRestrictedHost,
   NoAnswerError,
   ONLY_TO_SAVE,
+  openSafePublic,
   pinnedHttpRequest,
   pinnedHttpRequestAnyAddress,
   pinnedHttpsFetch,

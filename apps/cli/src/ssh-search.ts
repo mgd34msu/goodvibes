@@ -41,9 +41,21 @@ def is_secret(path):
     or any(len(name) > len(end) and name.endswith(end) for end in SECRET["endings"])
   )
 
+class NamePattern:
+  # "parts" is what is before, between and after the stars of a name. Each is looked for where it comes first after the one
+  # before, so that nothing is tried a second time.
+  def __init__(self, parts):
+    self.first, *self.others = [re.compile(part + ("\\Z" if i + 1 == len(parts) else ""), re.S) for i, part in enumerate(parts)]
+
+  def fits(self, name):
+    found = self.first.match(name)
+    for part in self.others:
+      found = found and part.search(name, found.end())
+    return found is not None
+
 def steps_of(alternatives):
   return [[
-    (step["isAny"], step.get("name"), re.compile(step["like"], re.S) if step.get("like") else None, step["isHidden"]) for step in steps
+    (step["isAny"], step.get("name"), NamePattern(step["like"]) if step.get("like") else None, step["isHidden"]) for step in steps
   ] for steps in alternatives or []]
 
 def fitting(alternatives, steps, name, kind):
@@ -57,7 +69,7 @@ def fitting(alternatives, steps, name, kind):
   for n, first in steps:
     for at in range(first, len(alternatives[n])):
       is_any, wanted, like, names_hidden = alternatives[n][at]
-      if name == wanted if wanted is not None else like is None or like.fullmatch(name):
+      if name == wanted if wanted is not None else like is None or like.fits(name):
         is_last = at + 1 == len(alternatives[n])
         rest = (n, at if is_any else at + 1)
         if not (name == wanted if is_made else not is_hidden or names_hidden):

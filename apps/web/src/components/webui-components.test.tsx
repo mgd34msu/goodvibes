@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { createInitialClientState } from '@goodvibes/client-runtime';
+import { createInitialClientState, parseContractCriteria } from '@goodvibes/client-runtime';
 import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
 import { highlightCodeLines, highlightCodeLinesAsync } from '../lib/highlight.ts';
 import { ArtifactsPanel } from './ArtifactsPanel.tsx';
@@ -33,7 +33,7 @@ import { MemoryProvenanceChip, resolveProvenanceMemoryIds } from './MemoryProven
 import { ConnectionGate } from './Overlays.tsx';
 import { PairingQrScanner, startPairingQrSession } from './PairingQrScanner.tsx';
 import { TurnFailureRow } from './TurnFailureRow.tsx';
-import { WorkView, parseContractCriteria, parseWorkApprovalParams } from './WorkView.tsx';
+import { WorkView, parseWorkApprovalParams } from './WorkView.tsx';
 
 const noop = (): void => {};
 

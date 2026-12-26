@@ -2,7 +2,7 @@ import { memo, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Briefcase, Download, Plus, ShieldAlert } from 'lucide-react';
 import {
   AGENT_WORDS, approvalChoices, approvalDetailLabel, approvalKind, approvedText, CANDIDATE_COUNTS, CANDIDATE_DRIVERS, contractCandidates,
-  fleetNodeStatus, nameOfProgram, newIdempotencyKey, stateWords, type ChangeableContract, type ClientRuntimeState,
+  fleetNodeStatus, nameOfProgram, newIdempotencyKey, parseContractCriteria, stateWords, type ChangeableContract, type ClientRuntimeState,
   type ContractChange as ContractChangeInput, type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import type { UsageMachine } from '@goodvibes/client-runtime/usage-history';
@@ -16,7 +16,6 @@ import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import {
-  parseContractCriteria,
   parseWorkApprovalParams,
   resolveTabDeepLink,
   type PendingApprovalDeepLink,
@@ -36,7 +35,7 @@ const EcosystemOpsPanel = lazy(() =>
 );
 const UsagePage = lazy(() => import('./UsagePage.tsx'));
 
-export { parseContractCriteria, parseWorkApprovalParams, type PendingApprovalDeepLink, type WorkSubTab };
+export { parseWorkApprovalParams, type PendingApprovalDeepLink, type WorkSubTab };
 
 interface ContractRow extends ChangeableContract {
   readonly projectId: string;
@@ -441,12 +440,11 @@ export function WorkView(props: {
                   setCreatingContract(true);
                   const emptied = emptiedSince();
                   try {
-                    const criteria = parseContractCriteria(newGoal, newCriteria);
                     const created = await callWithStepUp<ContractRow>('contracts.create', {
                       projectId,
                       title: newTitle.trim(),
                       goal: newGoal.trim(),
-                      criteria: criteria.length > 0 ? criteria : [newGoal.trim()],
+                      criteria: parseContractCriteria(newGoal, newCriteria),
                     });
                     if (!isCurrentHost(reqClient, reqHostGen)) return;
                     setNewTitle(emptied(newTitle));

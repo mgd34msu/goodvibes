@@ -72,6 +72,31 @@ describe('@goodvibes/secrets', () => {
     }
   });
 
+  test('a key says which address it was saved for, and one that was saved without it gets it once', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-'));
+    try {
+      const store = new EncryptedSecretsStore(dir);
+      store.set('mcp.old.headers', 'one');
+      store.setAll({ 'mcp.new.headers': 'two' }, 'https://two.example.test');
+      const before = store.list();
+      const places = { 'mcp.old.headers': 'https://one.example.test', 'mcp.new.headers': 'https://other.example.test', 'mcp.gone.headers': 'https://gone.example.test' };
+      store.noteFor(places);
+      const file = readFileSync(join(dir, 'secrets.enc'), 'utf8');
+      store.noteFor(places);
+      expect(readFileSync(join(dir, 'secrets.enc'), 'utf8')).toBe(file);
+
+      const reopened = new EncryptedSecretsStore(dir);
+      expect(Object.keys(places).map((key) => [reopened.get(key), reopened.savedFor(key)])).toEqual([
+        ['one', 'https://one.example.test'],
+        ['two', 'https://two.example.test'],
+        [undefined, undefined],
+      ]);
+      expect(reopened.list()).toEqual(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('enforces strict GCM tag/IV lengths, refuses keyfile minting on read, reloads across processes, env precedence, and extracts JSON vault leaves', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-secrets-hard-'));
     try {

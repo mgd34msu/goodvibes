@@ -22,6 +22,7 @@ import {
   resolvePluginWorkspacePath,
   type HostConfinementContext,
 } from './confinement.ts';
+import { EventsForPlugin } from './host-calls.ts';
 import {
   emitPluginEvent,
   endHooks,
@@ -1653,7 +1654,7 @@ export async function performPluginReload(
         guard,
         instance: newInstance,
         unloadState,
-        unfinishedEvents: { count: 0 },
+        events: new EventsForPlugin(),
         tools: stagedTools,
         commands: stagedCommands,
         hooks: stagedHooks,

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { approvalChoices, isNotReached, isRefused, newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, saysNoKeyYet, saysNoProvider, saysToolsFailed, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
+import { addCosts, ApprovalAnswerSchema, firstChars, PURCHASE_TOOL, saysNoKeyYet, saysNoProvider, saysToolsFailed, shownMessage, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
 import { runningService } from './cli-daemon-bootstrap.ts';
 import {
@@ -22,6 +22,7 @@ import {
 } from './plugin-ui-events.ts';
 import { StreamingDeltaDeduplicator } from './stream-dedup.ts';
 import { sanitizeDisplayText, StreamingAnsiStripper, stripAllAnsi } from './tui/ansi-sanitize.ts';
+import { filesNotice, type NamedInMessage } from './tui-helpers.ts';
 import { unrefTimer } from '@goodvibes/contracts';
 import { saysNoAnswer } from '@goodvibes/contracts/no-answer';
 import { endSignals } from '@goodvibes/sandbox/program-end';
@@ -413,9 +414,9 @@ export async function reconcileHeadlessIntakeResume(input: {
           (m) => m.turnId === resumedIntakeRecord!.turnId && isDeliveredAssistant(m),
         );
       } else {
-        const matchedUserIdx = [...msgs].reverse().findIndex(
-          (m) => m.role === 'user' && m.content.trim() === resumedIntakeRecord!.command.text.trim(),
-        );
+        // The files that it names came into it at the service.
+        const asked = shownMessage({ content: resumedIntakeRecord.command.text }).trim();
+        const matchedUserIdx = [...msgs].reverse().findIndex((m) => m.role === 'user' && shownMessage(m).trim() === asked);
         if (matchedUserIdx >= 0) {
           const absUserIdx = msgs.length - 1 - matchedUserIdx;
           for (let i = absUserIdx + 1; i < msgs.length; i += 1) {
@@ -1563,7 +1564,13 @@ export async function executeHeadlessRun(
       }
     }
 
-    const sendPromise = client.call<{ queued: boolean; messageId: string; turnId?: string }>('turn.send', {
+    const sendPromise = client.call<{
+      queued: boolean;
+      messageId: string;
+      turnId?: string;
+      /** Files the prompt names that went along in part or not at all. Missing from a service up to 4.4.0. */
+      filesNotWhole?: readonly NamedInMessage[];
+    }>('turn.send', {
       sessionId,
       content: parsed.prompt!,
     }, { idempotencyKey: newIdempotencyKey() });
@@ -1574,6 +1581,7 @@ export async function executeHeadlessRun(
         if (res.turnId) targetTurnId = res.turnId;
         else if (res.queued) queuedMessageId = res.messageId;
         promoteIntakeRecord(res);
+        if (res.filesNotWhole) errOut(`${filesNotice(res.filesNotWhole)}\n`);
         sendResolved = true;
         if (isTargetTurnActive()) {
           for (const childEnv of bufferedChildEnvelopes) {

@@ -89,12 +89,25 @@ export function keepConversation(
 }
 
 /** What became of a call that failed is only known now: the model reads this as its result, whatever was kept of it. */
-export function changeFailedResult(sink: EventSink, turn: Turn, callId: string, content: string): void {
+function changeFailedResult(sink: EventSink, turn: Turn, callId: string, content: string): void {
   for (const part of listModelMessageParts(sink.db, turn.sessionId).get(turn.turnId) ?? []) {
     const messages = readPart(sink, turn, part);
     if (!messages.some((m) => m.toolCallId === callId)) continue;
     changeModelMessages(sink.db, turn.sessionId, turn.turnId, part.seq,
       messages.map((m) => (m.toolCallId === callId ? { ...m, content, isError: true } : m)));
+  }
+}
+
+/** Gives the calls of the last reply that `isCutOff` names this text as their result, for the user and for the model. */
+export function answerCutOffCalls(sink: EventSink, sessionId: string, isCutOff: (call: ToolActivitySummary) => boolean, text: string): void {
+  const { turnId, tools = [] } = sink.listMessages(sessionId).findLast(({ role }) => role === 'assistant') ?? {};
+  if (turnId === undefined) return;
+  for (const { callId } of tools.filter(isCutOff)) {
+    sink.commit([{
+      sessionId,
+      event: { type: 'turn.tool_result', sessionId, turnId, callId, status: 'error', error: text, finishedAt: Date.now() },
+    }]);
+    changeFailedResult(sink, { sessionId, turnId }, callId, text);
   }
 }
 

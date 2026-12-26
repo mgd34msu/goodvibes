@@ -1,5 +1,5 @@
 /** The search over all chats, as every client asks for it and says what came. */
-import { firstChars, type FoundChat, type FoundChats, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
+import { firstChars, shownMessage, type FoundChat, type FoundChats, type MessageRecord, type SessionRecord } from '@goodvibes/contracts';
 import { StoppedCallError } from './answered-call.ts';
 import type { GoodVibesClient } from './client.ts';
 import { whyNotDone } from './not-reached.ts';
@@ -10,7 +10,7 @@ interface FoundMessages {
   readonly messages: readonly {
     readonly sessionId: string;
     readonly sessionTitle: string;
-    readonly message: Pick<MessageRecord, 'content' | 'createdAt'>;
+    readonly message: Pick<MessageRecord, 'role' | 'content' | 'createdAt'>;
   }[];
 }
 
@@ -26,9 +26,10 @@ export async function searchChats(
   for (const { id, title, updatedAt } of found.sessions) chats.set(id, { sessionId: id, title, updatedAt, isTitle: true, hits: 0 });
   for (const { sessionId, sessionTitle, message } of found.messages) {
     const known = chats.get(sessionId);
+    const excerpt = known?.excerpt ?? firstChars(shownMessage(message), 160);
     chats.set(sessionId, known
-      ? { ...known, hits: known.hits + 1, excerpt: known.excerpt ?? firstChars(message.content, 160) }
-      : { sessionId, title: sessionTitle, updatedAt: message.createdAt, isTitle: false, hits: 1, excerpt: firstChars(message.content, 160) });
+      ? { ...known, hits: known.hits + 1, excerpt }
+      : { sessionId, title: sessionTitle, updatedAt: message.createdAt, isTitle: false, hits: 1, excerpt });
   }
   return { chats: [...chats.values()].slice(offset, offset + limit), total: chats.size };
 }

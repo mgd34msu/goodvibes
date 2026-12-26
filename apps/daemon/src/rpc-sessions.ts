@@ -25,6 +25,7 @@ import {
   STREAM_FILES_CHARS,
   THINKING_OPTION,
   withFilesUpTo,
+  withoutFileTexts,
   withValue,
   type AttachmentRecord,
   type DriverId,
@@ -57,7 +58,6 @@ import {
 } from '@goodvibes/driver-native';
 import { redactExportInSteps, redactValue } from '@goodvibes/redaction';
 import { assertWithinWorkspace, doInSteps, resolveSafeServiceDestination } from '@goodvibes/sandbox';
-import { expandWorkspaceAtFileMentions } from '@goodvibes/tools-core';
 import {
   inspectWorktreeSafety,
   resolveCheckpointFolders,
@@ -91,22 +91,26 @@ import {
 } from './auth-principals.ts';
 import type { DaemonContext } from './daemon-context.ts';
 import { addPiece, readPiece, storedFiles } from './arriving-files.ts';
-import { pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
+import { isPictureOrPdf, pictureToShow, shownFile, withAttachedFiles } from './attachment-files.ts';
 import { chatAsJson, chatAsMarkdown } from './chat-export.ts';
 import { changeLevelOf } from './chat-level.ts';
 import { packTranscript, storeRestored, storeSummary, undoSummary } from './conversation-summary.ts';
 import { firstPromptOfLastTurns, turnsToTakeBack } from './driver-reopen.ts';
 import { findCleanedChats } from './found-chats.ts';
 import { applyArrivedSecurity } from './handoff-security.ts';
+import { withMentionedFiles } from './mentioned-files.ts';
 import { isEditInSummary, storedConversation, withFileTexts } from './model-conversation.ts';
 import { linkSeenFiles } from './seen-files.ts';
 import { intersectAndWriteNonOwnerSessionCeiling } from './non-owner-posture.ts';
 import { peerOutboundTokenCandidateKeys } from './opt-in-catalog.ts';
 import type { PlaceOfComputer } from './other-computer.ts';
 import { checkpointsMadeWith, keepInSession } from './safety-checkpoints.ts';
+import { roomForTexts } from './texts-in-window.ts';
 import { withoutHeld } from './texts-once.ts';
 import { CHAT_IS_PAUSED, programAsking, resolveTurnDriver, sessionOrDefaultModel } from './turn-driver.ts';
 
+/** Up to here nobody has to look for the model that would be chosen. */
+const ALWAYS_FITS_BYTES = 64 * 1024;
 /** What GoodVibes sends of a session by `session.receiveHandoff`, in the versions that do so. */
 const SENT_BY_OLDER_MESSAGES = 200;
 const SENT_BY_OLDER_DIFF_CHARS = 64 * 1024;
@@ -171,6 +175,46 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
 
   /** How much a model of GoodVibes' own agent takes, in tokens. */
   const windowOf = (model: string | undefined): number | undefined => nativeDriver?.contextWindows.resolve(model ?? 'default').tokens;
+
+  /** What the user writes, with the files that it names with an `@`. Those who don't have the folder themselves get nothing out of it. */
+  const withFilesNamed = async (session: SessionRecord, content: string, attachments: readonly AttachmentRecord[] = []): Promise<string> => {
+    const caller = requestPrincipalStorage.getStore();
+    const overrides = engine.getSessionOverrides(session.id);
+    const isByOther = isPeerPrincipal(caller) || isRestrictedDevicePrincipal(caller) || caller?.sessionId !== undefined
+      || overrides?.turnInputParty?.party === 'other';
+    const isOwnAgent = session.driverId === 'native';
+    // A program takes one of its own commands only as it was typed.
+    if (isByOther || (!isOwnAgent && programCommand(content))) return content;
+    const folder = resolveSessionCwd(session.id);
+    if (!folder || !existsSync(folder)) return content;
+
+    const mode = policy.clampPermissionMode(overrides?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'));
+    const mayRead = async (name: string): Promise<boolean> => {
+      const request = {
+        sessionId: session.id,
+        workspaceRoot: folder,
+        riskClass: 'read' as const,
+        summary: `Expand @${name} mention in prompt`,
+        targetPaths: [name, assertWithinWorkspace(folder, name)],
+        rawInput: { path: name },
+        goodvibesHomes: [dataDir],
+        mode,
+        ...(overrides?.turnInputParty ? { turnInputParty: overrides.turnInputParty } : {}),
+      };
+      for (const toolName of ['read', 'read_file']) {
+        if ((await policy.evaluate({ ...request, toolName })).action !== 'allow') return false;
+      }
+      return true;
+    };
+    const roomFor = async (bytes: number): Promise<number> => {
+      if (!isOwnAgent) return roomForTexts(modelChoices.contextWindowOf(session));
+      const model = sessionOrDefaultModel(sink, session)
+        ?? (bytes > ALWAYS_FITS_BYTES ? await nativeDriver?.automaticModel().catch(() => undefined) : undefined);
+      const room = roomForTexts(windowOf(model));
+      return attachments.some((file) => !isPictureOrPdf(file)) ? room / 2 : room;
+    };
+    return withMentionedFiles(content, { folder, mayRead, roomFor, isOwnAgent });
+  };
 
   const evictCachedDriver = async (sessionId: string): Promise<void> => {
     await idleDriverSessions.closeOf(sessionId);
@@ -1100,83 +1144,19 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!p.content.trim()) throw new Error('Message content cannot be empty');
       await assertSessionTurnDriverAllowed(targetSession, p.content);
       const attachments = await filesOf(p);
-      const caller = requestPrincipalStorage.getStore();
-      const isPeerCaller = isPeerPrincipal(caller);
-      const isNonAdminCaller = isRestrictedDevicePrincipal(caller);
-      const isContinuationCaller = caller?.sessionId !== undefined;
       reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
-      let effectiveContent = p.content;
-      const sessionOv = engine.getSessionOverrides(p.sessionId);
-      const skipAtFileExpansion =
-        isPeerCaller
-        || isNonAdminCaller
-        || isContinuationCaller
-        || sessionOv?.turnInputParty?.party === 'other';
-      if (!skipAtFileExpansion && /@[A-Za-z0-9_./-]/.test(p.content) && !p.content.includes('<file path="')) {
-        const proj = sink.listProjects().find((pr) => pr.id === targetSession.projectId);
-        const sessionCwd = targetSession.worktreePath ?? proj?.path;
-        if (sessionCwd && existsSync(sessionCwd)) {
-          const effectiveMode = policy.clampPermissionMode(
-            sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
-          );
-          const candidateRe = /(?:^|(?<=[\s(\["']))@([A-Za-z0-9_./-]{1,200})/g;
-          const seenCandidates = new Set<string>();
-          const allowedAtPaths = new Set<string>();
-          let match: RegExpExecArray | null;
-          while ((match = candidateRe.exec(p.content)) !== null && seenCandidates.size < 32) {
-            const rawRel = match[1]!;
-            if (seenCandidates.has(rawRel)) continue;
-            seenCandidates.add(rawRel);
-            let containedFull: string;
-            try {
-              containedFull = assertWithinWorkspace(sessionCwd, rawRel);
-            } catch {
-              continue;
-            }
-            const evalInput = {
-              sessionId: p.sessionId,
-              workspaceRoot: sessionCwd,
-              riskClass: 'read' as const,
-              summary: `Expand @${rawRel} mention in prompt`,
-              targetPaths: [rawRel, containedFull],
-              rawInput: { path: rawRel },
-              goodvibesHomes: [dataDir],
-              mode: effectiveMode,
-              ...(sessionOv?.turnInputParty ? { turnInputParty: sessionOv.turnInputParty } : {}),
-            };
-            const readDecision = await policy.evaluate({
-              ...evalInput,
-              toolName: 'read',
-            });
-            if (readDecision.action === 'allow') {
-              const legacyReadFileDecision = await policy.evaluate({
-                ...evalInput,
-                toolName: 'read_file',
-              });
-              if (legacyReadFileDecision.action === 'allow') {
-                allowedAtPaths.add(rawRel);
-              }
-            }
-          }
-          if (allowedAtPaths.size > 0) {
-            effectiveContent = expandWorkspaceAtFileMentions(
-              p.content,
-              sessionCwd,
-              64 * 1024,
-              8,
-              (relPath) => allowedAtPaths.has(relPath),
-            ).expanded;
-          }
-        }
-      }
+      const content = await withFilesNamed(targetSession, p.content, attachments);
       offerToPurchase(p.sessionId, p.content);
       const paused = pausedFleetSessions.has(p.sessionId);
       if (!paused) fleet.clearSessionTerminated(p.sessionId);
-      const sent = nextMessages.typedBy(engine.sendMessage(p.sessionId, effectiveContent, {
+      const sent = nextMessages.typedBy(engine.sendMessage(p.sessionId, content, {
         attachments,
         explicitOwnerTurn: true,
       }));
-      return paused ? { ...sent, paused } : sent;
+      // For who sends it without seeing the message afterwards, as `goodvibes run` does.
+      const filesNotWhole = withoutFileTexts(content).files
+        .flatMap(({ name, isCut, missing }) => (isCut || missing !== undefined ? [{ name, isCut, missing }] : []));
+      return { ...sent, ...(paused ? { paused } : {}), ...(filesNotWhole.length > 0 ? { filesNotWhole } : {}) };
     }),
   });
 
@@ -1233,12 +1213,14 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         }));
         return { steeredInPlace: false, steered: false, messageId };
       }
+      const content = await withFilesNamed(session, p.content, attachments);
+      assertNotStopped();
       // An outside program can take the message into its running reply. GoodVibes' own agent is stopped for it.
       if (session.status === 'running' && ds?.session.steer) {
         const preSteerHook = await runPreTurnHooksForSteer({
           sessionId: p.sessionId,
           cwd: resolveSessionCwd(p.sessionId),
-          prompt: p.content,
+          prompt: content,
         });
         assertNotStopped();
         if (!preSteerHook.allowed) {
@@ -1318,11 +1300,11 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
         // when dispatching the event-sourced turn (avoids double hook execution on `hookedContent`).
         assertNotStopped();
         fleet.clearSessionTerminated(p.sessionId);
-        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, attachments, steerOpts));
+        const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, content, attachments, steerOpts));
         return { steeredInPlace: false, ...res };
       }
       fleet.clearSessionTerminated(p.sessionId);
-      const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, p.content, attachments, steerOpts));
+      const res = nextMessages.typedBy(engine.steerMessage(p.sessionId, content, attachments, steerOpts));
       return { steeredInPlace: false, ...res };
      });
      // After it, because it may have ended the reply that waited for the answer.
@@ -1342,9 +1324,12 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       if (!targetSession) throw new Error(`Session not found: ${p.sessionId}`);
       if (targetSession.status === 'closed') throw new Error(`Session "${p.sessionId}" is closed`);
       if (!p.content.trim()) throw new Error('Queued message content cannot be empty');
-      const queuedExists = sink.listQueued(p.sessionId).some((q) => q.id === p.itemId);
-      if (!queuedExists) throw new Error(`Queued message not found: ${p.itemId}`);
-      engine.editQueuedMessage(p.sessionId, p.itemId, p.content);
+      const item = sink.listQueued(p.sessionId).find((q) => q.id === p.itemId);
+      if (!item) throw new Error(`Queued message not found: ${p.itemId}`);
+      reclampSessionCeilingForLiveGlobal(sink, engine, policy, p.sessionId);
+      const content = await withFilesNamed(targetSession, p.content, item.attachments);
+      // Its turn can have come meanwhile.
+      if (!engine.editQueuedMessage(p.sessionId, p.itemId, content)) throw new Error(`Queued message not found: ${p.itemId}`);
       return { ok: true };
     }),
   });
@@ -1830,7 +1815,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
             tokensAfterEstimate: compactedTokens,
             before: sourceMsgs,
             lineage: {
-              originalTask: sourceMsgs.filter((m) => m.role === 'user').slice(0, 1).map((m) => firstChars(m.content, 200))[0] ?? null,
+              originalTask: sourceMsgs.filter((m) => m.role === 'user').slice(0, 1).map((m) => firstChars(withoutFileTexts(m.content).text, 200))[0] ?? null,
               entries: [],
             },
           });

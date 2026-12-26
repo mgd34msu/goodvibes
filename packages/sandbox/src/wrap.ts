@@ -66,6 +66,8 @@ import { filesOfWorktree, type KnownWorktree, openWorktrees, rightsOfWorktrees, 
 
 /** Where bubblewrap shows the program of `isOwnBun`. */
 const OWN_PROGRAM_AT = '/run/goodvibes-program';
+/** Where a command sees the folder of `gitIdentityFolder`. */
+const GIT_SETTINGS_AT = '/run/goodvibes-git';
 
 export interface WrappedCommand {
   readonly cmd: string[];
@@ -1255,15 +1257,17 @@ export function wrapContainedCommand(
       // those out, or the person's own settings files are covered, it takes their place: Git gives up when it can't open them.
       const settingsAreCovered = options.withoutSystemGitSettings === true
         || (realHome !== '' && gitSettingsFiles(realHome).some((file) => isStrictlyInsideAnyRoot(file, hostBoundRoots)));
-      const gitIdentity = forGit?.settings ? null : gitIdentityFolder(realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], !settingsAreCovered);
-      const settingsForGit = forGit?.settings ?? (gitIdentity ? '/run/goodvibes-git/0' : null);
+      const gitIdentity = forGit?.settings ? null : gitIdentityFolder(
+        realHome, [realCwd, ...addedRwBinds, ...inOpenFolders, ...safeExtraRoPaths, ...around], { asSystemFile: !settingsAreCovered, at: GIT_SETTINGS_AT },
+      );
+      const settingsForGit = forGit?.settings ?? (gitIdentity ? join(GIT_SETTINGS_AT, '0') : null);
       const settingsCover = settingsAreCovered && realHome !== '' ? gitSettingsCover(realHome, settingsForGit) : null;
       const closedSettings = settingsCover === null ? new Set<string>() : closedGitSettings(realHome);
       const covers = mountsOf([...postRwRoBinds, ...sensitiveCovers]).map((mount) => (
         settingsCover !== null && mount.source === '/dev/null' && closedSettings.has(mount.path) ? { ...mount, source: settingsCover } : mount
       ));
       const settingsMounts: readonly Mount[] = [
-        ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: '/run/goodvibes-git' } as const] : []),
+        ...(gitIdentity ? [{ kind: 'ro-bind', source: gitIdentity, path: GIT_SETTINGS_AT } as const] : []),
         ...(options.settingsFolder ? [{ kind: 'ro-bind', source: options.settingsFolder, path: '/run/goodvibes-settings' } as const] : []),
         ...(forGit?.reads ?? []).map((path) => ({ kind: 'ro-bind', source: path, path }) as const),
         ...(forGit?.writes ?? []).map((path) => ({ kind: 'bind', source: path, path, folder: true }) as const),
@@ -1271,7 +1275,7 @@ export function wrapContainedCommand(
       const settingsArgs = [
         ...(settingsAreCovered || forGit?.settings
           ? ['--setenv', 'GIT_CONFIG_GLOBAL', settingsForGit ?? '/dev/null']
-          : gitIdentity ? ['--setenv', 'GIT_CONFIG_SYSTEM', '/run/goodvibes-git/0'] : []),
+          : settingsForGit ? ['--setenv', 'GIT_CONFIG_SYSTEM', settingsForGit] : []),
         ...(options.settingsFolder ? ['HOME', 'XDG_CONFIG_HOME'].flatMap((name) => ['--setenv', name, '/run/goodvibes-settings']) : []),
       ];
 
@@ -1404,7 +1408,7 @@ export function wrapContainedCommand(
       );
     }
     const shownFolders = [realCwd, ...(options.extraRwBinds ?? []), ...(options.extraRoBinds ?? []), ...around];
-    const gitIdentity = forGit?.settings ? undefined : gitIdentityFolder(realHome, shownFolders, false) ?? undefined;
+    const gitIdentity = forGit?.settings ? undefined : gitIdentityFolder(realHome, shownFolders) ?? undefined;
     // Git gives up when it can't open the person's own settings, so it gets others in their place.
     const gitSettingsFile = forGit?.settings ?? (gitIdentity ? join(gitIdentity, '0') : '/dev/null');
     const isSessionTmp = Boolean(sessionFolder && options.privateTmpDir === join(sessionFolder, 'tmp'));

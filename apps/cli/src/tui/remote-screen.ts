@@ -2,12 +2,15 @@
 import {
   aboutEndingCode,
   aboutRemovingDevice,
+  aboutTakingBack,
   addressForDevices,
   CODE_SHOWN_MS,
   endRelayCode,
+  lentLine,
   makePairingCode,
   makeRelayCode,
   PAIRING_WORDS,
+  readLentDevices,
   readPairedDevices,
   readRelay,
   RELAY_WORDS,
@@ -16,6 +19,7 @@ import {
   renameDevice,
   rightsLine,
   saveRelayAddress,
+  takeBackDevice,
   turnRelay,
   whyNotDone,
   whyNotLoaded,
@@ -23,7 +27,7 @@ import {
   type RelayCode,
   type RelayStatus,
 } from '@goodvibes/client-runtime';
-import { unrefTimer } from '@goodvibes/contracts';
+import { unrefTimer, type LentDevice } from '@goodvibes/contracts';
 import { withModule } from './modal-keys/loaders.ts';
 import { failedNotice } from './modals/notice.ts';
 import { askFirst, copyText, headed } from './page-parts.ts';
@@ -33,6 +37,7 @@ import type { TuiSessionActions, TuiSessionState } from './tui-state.ts';
 type Page =
   | { readonly at: 'start' | 'pair' | 'made' }
   | { readonly at: 'device' | 'remove'; readonly device: PairedDevice }
+  | { readonly at: 'takeBack'; readonly lent: LentDevice }
   | { readonly at: 'endCode'; readonly code: RelayCode };
 type Row = PagesRow<unknown>;
 type View = PagesView<unknown>;
@@ -58,11 +63,14 @@ class RemoteScreen extends PagesScreen<Page> {
   private devicesProblem: string | undefined;
   private relay: { readonly status: RelayStatus; readonly codes: readonly RelayCode[] } | undefined;
   private relayProblem: string | undefined;
+  /** The devices the agent may use. */
+  private lent: readonly LentDevice[] | undefined;
+  private lentProblem: string | undefined;
   /** Where another device opens this computer. */
   private address: string;
   private mayDoAll = true;
   private made: Made | undefined;
-  private readonly turns = { devices: 0, relay: 0 };
+  private readonly turns = { devices: 0, relay: 0, lent: 0 };
   private relayTimer: ReturnType<typeof setTimeout> | undefined;
   private madeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -76,6 +84,7 @@ class RemoteScreen extends PagesScreen<Page> {
   begin(): void {
     this.show();
     void this.loadDevices();
+    void this.loadLent();
     void this.loadRelay();
     void this.findAddress();
   }
@@ -89,11 +98,12 @@ class RemoteScreen extends PagesScreen<Page> {
   override onChanges(kind?: ChangeKind): void {
     if (kind !== undefined && kind !== 'devices') return;
     void this.loadDevices();
+    void this.loadLent();
     // The codes of a device end with it.
     void this.loadRelay();
   }
 
-  private async read<T>(part: 'devices' | 'relay', ask: () => Promise<T>, put: (answer: T | undefined, problem: string | undefined) => void): Promise<void> {
+  private async read<T>(part: 'devices' | 'relay' | 'lent', ask: () => Promise<T>, put: (answer: T | undefined, problem: string | undefined) => void): Promise<void> {
     const turn = ++this.turns[part];
     const { answer, problem } = await withModule(this.tui, REMOTE_ACCESS_MODULE, ask)
       .then((found) => ({ answer: found, problem: undefined }), (err: unknown) => ({ answer: undefined, problem: whyNotLoaded(err) }));
@@ -106,6 +116,13 @@ class RemoteScreen extends PagesScreen<Page> {
       if (!answer) return;
       this.devices = answer.devices;
       this.isOnlyOwn = answer.isOnlyOwn === true;
+    });
+  }
+
+  private loadLent(): Promise<void> {
+    return this.read('lent', () => readLentDevices(this.call), (answer, problem) => {
+      this.lentProblem = problem;
+      this.lent = answer ?? this.lent;
     });
   }
 
@@ -133,6 +150,7 @@ class RemoteScreen extends PagesScreen<Page> {
         return await withModule(this.tui, REMOTE_ACCESS_MODULE, act);
       } finally {
         void this.loadDevices();
+        void this.loadLent();
         void this.loadRelay();
       }
     });
@@ -160,6 +178,17 @@ class RemoteScreen extends PagesScreen<Page> {
           return said;
         }),
       });
+      case 'takeBack': return askFirst({
+        title: `Stop lending "${page.lent.name}"?`,
+        about: aboutTakingBack(page.lent.name),
+        label: 'Stop it',
+        back: () => this.back(),
+        act: () => this.change('Stopping it', async () => {
+          const said = await takeBackDevice(this.call, page.lent);
+          this.toStart();
+          return said;
+        }),
+      });
       case 'endCode': return askFirst({
         title: 'End this code?',
         about: aboutEndingCode(this.nameOf(page.code)),
@@ -177,10 +206,11 @@ class RemoteScreen extends PagesScreen<Page> {
   private readonly nameOf = ({ deviceId, name }: RelayCode): string => this.devices?.find(({ id }) => id === deviceId)?.name ?? name;
 
   private startView(): View {
-    const { devices, devicesProblem, relay, relayProblem } = this;
+    const { devices, devicesProblem, lent, lentProblem, relay, relayProblem } = this;
     const { enabled: isOn = false, relayUrl = '', words } = relay?.status ?? {};
     const reads = [
       [devices, devicesProblem, 'The paired devices', () => this.loadDevices()],
+      [lent, lentProblem, 'The devices the agent may use', () => this.loadLent()],
       [relay, relayProblem, 'The relay', () => this.loadRelay()],
     ] as const;
     return {
@@ -194,12 +224,15 @@ class RemoteScreen extends PagesScreen<Page> {
         ...(relay && !isOn ? [{ text: RELAY_WORDS.about }] : []),
       ],
       rows: [
-        ...(devicesProblem === undefined && relayProblem === undefined ? [] : [{
+        ...(reads.every(([, problem]) => problem === undefined) ? [] : [{
           id: 'again', label: 'Try again', run: () => reads.forEach(([, problem, , load]) => { if (problem !== undefined) void load(); }),
         }]),
         { id: 'pair', label: 'Connect a phone or another computer…', run: () => this.open({ at: 'pair' }) },
         ...headed('Paired devices', (devices ?? []).map((device) => ({
           id: `device:${device.id}`, label: device.name, detail: `${since(device)}${rightsLine(device.scopes)}`, run: () => this.open({ at: 'device', device }),
+        }))),
+        ...headed('Devices the agent may use', (lent ?? []).map((device) => ({
+          id: `lent:${device.deviceId}`, label: `Stop lending "${device.name}"`, detail: lentLine(device), isDanger: true, run: () => this.open({ at: 'takeBack', lent: device }),
         }))),
         ...(relay ? headed('Through a relay', [
           { id: 'relay', label: 'Reach this computer through a relay', right: isOn ? 'on' : 'off', run: () => this.turn(!isOn, relayUrl) },

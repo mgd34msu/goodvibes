@@ -20,9 +20,12 @@ export function completeMention(text: string, cursor: number, name: string): { r
 /** How a file stands after the `@`. The quote of a folder stays open, for what is in it. */
 export const mentionOf = (path: string): string => (/^"|\s/.test(path) ? `"${path}${path.endsWith('/') ? '' : '"'}` : path);
 
-/** For each file that is named in a text the names it could have, longest first: what stands behind one is often no part of it. */
+/**
+ * For each file that is named in a text the names it could have, longest first: what stands behind one is often no part of
+ * it. No path is longer than 4,096 characters.
+ */
 export function mentionsIn(text: string): readonly (readonly string[])[] {
-  return [...text.matchAll(/(?:^|\s)@(?:"([^"\n]+)"|(\S+))/g)].map(([, quoted, plain = '']) => {
+  return [...text.matchAll(/(?:^|[\s(["'])@(?:"([^"\n]+)"|(\S{1,4096}))/g)].map(([, quoted, plain = '']) => {
     if (quoted) return [quoted];
     const names = [plain, plain.replace(/\p{P}+$/u, '')];
     // `notes.md:12` and `a.ts,@b.ts`.

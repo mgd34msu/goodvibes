@@ -54,6 +54,7 @@ export type RefusalCode =
   | 'BRANCH_NOT_THERE'
   | 'CHANNEL_MOVED'
   | 'FORBIDDEN'
+  | 'NEEDS_CLIENT_ID'
   | 'NO_ADDRESS'
   | 'NO_TAILSCALE'
   | 'NOT_ON_THIS_SERVER'

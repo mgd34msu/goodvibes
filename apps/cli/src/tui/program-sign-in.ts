@@ -485,6 +485,7 @@ export function handleSignInKey(tui: TuiSessionState, actions: Actions, screen: 
 
   if (ev.ctrl && ev.name === 'y') {
     if (step.kind === 'code') copy(tui, visit, step.code, 'the code');
+    if (step.kind === 'form' && step.toCopy) copy(tui, visit, step.toCopy.text, step.toCopy.what);
     if (step.kind === 'page' && isSignInLink(step.url)) {
       copy(tui, visit, step.url, 'the link');
       if (step.needsConsent) agree();

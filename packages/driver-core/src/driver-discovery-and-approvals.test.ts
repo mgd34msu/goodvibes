@@ -428,7 +428,7 @@ describe('Product-Reach Probe, Provider Service, Discovery & Contained Spawn', (
     }
   });
 
-  test('F3/F7/F8/canonical command/path extraction, NdjsonLineBuffer ceiling with newline, inflight invalidation, and native cloud-prefix routing', async () => {
+  test('F3/F7/F8/canonical command/path extraction, a line that is too large for NdjsonLineBuffer, inflight invalidation, and native cloud-prefix routing', async () => {
     const {
       extractHarnessApprovalTargets,
       inferProviderFamily,
@@ -451,9 +451,14 @@ describe('Product-Reach Probe, Provider Service, Discovery & Contained Spawn', (
     expect(extracted.targetPaths).toContain('/home/dev/.goodvibes/v4');
     expect(extracted.targetPaths).toContain('/etc/passwd');
 
-    // F7: NdjsonLineBuffer MUST reject oversized line even when '\n' is present in the same chunk!
-    const lb = new NdjsonLineBuffer(16);
-    expect(() => lb.push(`${'x'.repeat(32)}\n`)).toThrow(/exceeded 16 bytes/i);
+    // F7: a line there is no room for is left out, and the lines around it come as always
+    const leftOut: unknown[] = [];
+    const lines = new NdjsonLineBuffer((line) => leftOut.push(line), () => false);
+    const long = `{"method":"item/completed","params":{"id":3,"text":"${'x'.repeat(17 * 1024 * 1024)}"},"id":"q\\"1"}`;
+    expect(lines.push(`{"a":1}\n${long.slice(0, 1_000)}`)).toEqual(['{"a":1}']);
+    expect(lines.push(`${long.slice(1_000)}\n{"b":2}`)).toEqual([]);
+    expect(lines.flush()).toEqual(['{"b":2}']);
+    expect(leftOut).toEqual([{ chars: long.length, method: 'item/completed', asks: 'q"1' }]);
 
     // P1-7: Cloud/router prefixes MUST NOT be hijacked into vendor CLI harness families
     expect(inferProviderFamily('amazon-bedrock/anthropic.claude-sonnet-4')).toBeUndefined();

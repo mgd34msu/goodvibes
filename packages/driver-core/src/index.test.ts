@@ -76,7 +76,7 @@ describe('driver-core routing and anti-ban guards', () => {
   });
 
   test('buffers chunked NDJSON lines cleanly', () => {
-    const buf = new NdjsonLineBuffer(1024);
+    const buf = new NdjsonLineBuffer();
     expect(buf.push('{"a":1}\n{"b":')).toEqual(['{"a":1}']);
     expect(buf.push('2}\r\n')).toEqual(['{"b":2}']);
   });

@@ -1,7 +1,8 @@
 /** The connection to one `codex app-server`: JSON-RPC over its pipes, a message to a line, both ways. */
 import { unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { createStderrRingBuffer, drainStream, isLongJson, NdjsonLineBuffer, parseLongJson } from '@goodvibes/driver-core';
+import { createStderrRingBuffer, drainStream, NdjsonLineBuffer, readJsonLine, tooLargeText } from '@goodvibes/driver-core';
+import { TooLargeError, type TooLargeMessage } from '@goodvibes/sandbox';
 import { record, type Fields } from './fields.ts';
 
 export interface CodexSubprocessLike {
@@ -19,6 +20,8 @@ export type CodexRequestId = number | string;
 export interface CodexListener {
   readonly onNotice: (method: string, params: Fields) => void;
   readonly onRequest: (id: CodexRequestId, method: string, params: Fields) => void;
+  /** One of these was too large to be read. */
+  readonly onLeftOut?: ((reason: string) => void) | undefined;
   /** Codex has closed its side; nothing more comes, and requests still waiting have failed. */
   readonly onEnd: () => void;
 }
@@ -46,7 +49,6 @@ interface WaitingRequest {
 
 /** For what is asked beside the replies of a Codex that has started. */
 export const SIDE_REQUEST_TIMEOUT_MS = 30_000;
-const MAX_LINE_CHARS = 16 * 1024 * 1024;
 const MAX_ERROR_CHARS = 512;
 
 /** An error of Codex, at a length that fits in a message. */
@@ -70,7 +72,6 @@ export class CodexAppServer {
   constructor(
     private readonly program: CodexSubprocessLike,
     private readonly listener?: CodexListener,
-    private readonly maxLineChars = MAX_LINE_CHARS,
   ) {
     void drainStream(program.stderr, this.errorOutput, this.closing.signal);
     this.reading = this.read();
@@ -111,8 +112,13 @@ export class CodexAppServer {
 
   /** Answers a request of Codex; a `result` of undefined says that we do not know it. */
   answer(id: CodexRequestId, method: string, result: Fields | undefined): void {
+    if (result) this.sendAnswer({ id, result });
+    else this.sendAnswer({ id, error: { code: -32601, message: `Unsupported method: ${method}` } });
+  }
+
+  private sendAnswer(answer: Fields): void {
     try {
-      this.send(result ? { id, result } : { id, error: { code: -32601, message: `Unsupported method: ${method}` } });
+      this.send(answer);
     } catch {
       // Codex is gone, and its question with it.
     }
@@ -147,16 +153,17 @@ export class CodexAppServer {
     const cancel = (): Promise<void> => reader.cancel().catch(() => {});
     signal.addEventListener('abort', cancel, { once: true });
     const decoder = new TextDecoder();
-    const lines = new NdjsonLineBuffer(this.maxLineChars);
+    const lines = new NdjsonLineBuffer((line) => this.leaveOut(line));
+    const take = (message: unknown): void => this.take(record(message));
     try {
       for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+        // A long thread can come in one answer.
         for (const line of lines.push(decoder.decode(chunk.value, { stream: true }))) {
-          // A long thread can come in one answer.
-          if (isLongJson(line)) this.take(record(await parseLongJson(line).catch(() => undefined)));
-          else this.takeLine(line);
+          const reading = readJsonLine(line, take);
+          if (reading) await reading;
         }
       }
-      for (const line of [...lines.push(decoder.decode()), ...lines.flush()]) this.takeLine(line);
+      for (const line of [...lines.push(decoder.decode()), ...lines.flush()]) await readJsonLine(line, take);
     } catch (err) {
       if (!signal.aborted) this.errorOutput.append(err instanceof Error ? err.message : String(err));
     } finally {
@@ -174,14 +181,21 @@ export class CodexAppServer {
     }
   }
 
-  private takeLine(line: string): void {
-    let message: unknown;
-    try {
-      message = JSON.parse(line);
-    } catch {
-      return;
-    }
-    this.take(record(message));
+  /** Everything after a line that has no room goes on. Who waits for what was in it hears why it doesn't come. */
+  private leaveOut(line: TooLargeMessage): void {
+    this.heardAt = Date.now();
+    const { answers, asks } = line;
+    const reason = tooLargeText('Codex', line);
+    if (asks !== undefined) this.sendAnswer({ id: asks, error: { code: -32000, message: 'The request is too large.' } });
+    if (answers === undefined) this.listener?.onLeftOut?.(reason);
+    else this.takeWaiting(answers)?.reject(new TooLargeError(reason));
+  }
+
+  private takeWaiting(id: number): WaitingRequest | undefined {
+    const request = this.waiting.get(id);
+    this.waiting.delete(id);
+    clearTimeout(request?.timer);
+    return request;
   }
 
   private take(message: Fields | undefined): void {
@@ -194,10 +208,8 @@ export class CodexAppServer {
       else this.listener?.onNotice(method, params);
       return;
     }
-    const request = typeof id === 'number' ? this.waiting.get(id) : undefined;
-    if (typeof id !== 'number' || !request) return;
-    this.waiting.delete(id);
-    clearTimeout(request.timer);
+    const request = typeof id === 'number' ? this.takeWaiting(id) : undefined;
+    if (!request) return;
     const error = record(message['error']);
     if (error) {
       request.reject(new CodexRefusalError(codexErrorText(error['message'] ?? 'Codex refused and did not say why.')));

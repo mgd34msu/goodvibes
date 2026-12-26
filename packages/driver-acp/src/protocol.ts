@@ -62,10 +62,8 @@ export function acpSignInInitializeParams(): Record<string, unknown> {
   };
 }
 
-export const MAX_ACP_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
 export const ACP_CHILD_GRACE_MS = 250;
 export const ACP_CHILD_FORCED_EXIT_MS = 5_000;
-export const MAX_ACP_OUTPUT_BYTES = 4 * 1024 * 1024;
 
 export type AcpPermissionOptionKind = 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always';
 

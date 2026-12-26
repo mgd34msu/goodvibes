@@ -21,6 +21,7 @@ import type {
   TurnSuspensionStatus,
   TurnUsage,
 } from '@goodvibes/contracts';
+import { deleteChatSummaries } from './chat-summaries.ts';
 import { deleteModelConversation, deleteOrphanModelConversation } from './model-conversation.ts';
 import { deleteNotes, deleteOrphanNotes } from './transcript-projection.ts';
 
@@ -989,6 +990,7 @@ export function deleteDurableSessionRowsInDb(db: Database, sessionId: string): v
   db.query('DELETE FROM tool_outputs WHERE session_id = ?').run(sessionId);
   deleteModelConversation(db, sessionId);
   deleteNotes(db, sessionId);
+  deleteChatSummaries(db, sessionId);
 }
 
 // ---------------------------------------------------------------------------

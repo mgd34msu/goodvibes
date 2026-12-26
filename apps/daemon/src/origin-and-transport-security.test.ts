@@ -7,8 +7,9 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { defineModule, getEventDomain, ledFromChannel, type EventEnvelope } from '@goodvibes/contracts';
 import type { AgentDriver, DriverMcpServerSpec, DriverSessionOptions } from '@goodvibes/driver-core';
-import { NativeAgentDriver, ProviderHttpError } from '@goodvibes/driver-native';
+import { describeSummary, NativeAgentDriver, ProviderHttpError, type CompactableMessage } from '@goodvibes/driver-native';
 import { isoTime, SqliteDecisionLog } from '@goodvibes/judgment';
+import { addSummary, packLeft } from './conversation-summary.ts';
 import { isValidWildcardOriginPattern, ownBrowserOrigins, startDaemon } from './server.ts';
 
 /** Let a waiting Telegram message from an account that is not added through to a session. */
@@ -1705,10 +1706,7 @@ describe('origin and transport security', () => {
       });
 
     try {
-      const nativeDriver = daemon.drivers.get('native') as NativeAgentDriver | undefined;
-      expect(nativeDriver).toBeDefined();
-
-      // Register a slow-stop custom driver under 'codex' while keeping real nativeDriver active for compaction.restore
+      // A driver that takes its time to stop
       daemon.drivers.register({
         id: 'codex',
         displayName: 'Slow Stop Codex Stub',
@@ -1740,22 +1738,21 @@ describe('origin and transport security', () => {
       await callRpc(daemon.url, daemon.token, 'turn.send', { sessionId: sess.id, content: 'post-compaction message' });
       expect(await done).toBe('turn.completed');
 
-      // Save a pre-compaction snapshot on nativeDriver.compactionSnapshots
-      const snap = nativeDriver!.compactionSnapshots.save({
+      // A summary of version 4.3.0, made before that turn
+      const before: CompactableMessage[] = [
+        { role: 'user', content: 'pre-compaction user prompt' },
+        { role: 'assistant', content: 'pre-compaction assistant reply' },
+      ];
+      const snap = describeSummary({
         sessionId: sess.id,
-        timestamp: Date.now(),
+        timestamp: Date.now() - 60_000,
         trigger: 'manual',
         strategy: 'autocompact',
-        messagesBefore: 2,
         messagesAfter: 1,
         tokensBeforeEstimate: 200,
         tokensAfterEstimate: 50,
-        before: [
-          { role: 'user', content: 'pre-compaction user prompt' },
-          { role: 'assistant', content: 'pre-compaction assistant reply' },
-        ],
-        lineage: { originalTask: 'pre-compaction user prompt', entries: [] },
-      });
+      }, before);
+      addSummary(daemon.sink, snap, packLeft({ model: before }));
 
       let sawSessionUpdatedBeforeStopResolved = false;
       const unsub = daemon.sink.subscribe((env) => {
@@ -1777,6 +1774,8 @@ describe('origin and transport security', () => {
       expect(restoredMsgs.map((m) => m.content)).toEqual([
         'pre-compaction user prompt',
         'pre-compaction assistant reply',
+        'post-compaction message',
+        'post-compaction:post-compaction message',
       ]);
       expect(sawSessionUpdatedBeforeStopResolved).toBe(true);
       unsub();
@@ -1784,7 +1783,7 @@ describe('origin and transport security', () => {
       releaseStop();
       const restoreRes = await restorePromise;
       expect(restoreRes.ok).toBe(true);
-      expect(restoreRes.result?.restoredMessages).toBe(2);
+      expect(restoreRes.result?.restoredMessages).toBe(4);
     } finally {
       await daemon.stop();
       rmSync(dir, { recursive: true, force: true });

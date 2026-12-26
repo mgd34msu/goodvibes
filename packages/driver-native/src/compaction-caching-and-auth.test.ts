@@ -18,7 +18,6 @@ import {
   classifyProviderFailure,
   CompactionManager,
   CompactionQualityError,
-  CompactionSnapshotStore,
   compactConversationHistory,
   compactSmallWindow,
   compactStructured,
@@ -80,6 +79,7 @@ import {
   type AnthropicSystemBlock,
   type AnthropicToolWire,
   type CompactableMessage,
+  type NativeDriverTurnCallbacks,
 } from './index.ts';
 import { estimateConversationTokens, extractCumulativeTrackedFiles } from './compaction.ts';
 import { resolveWellKnownAdcPath } from './cloud-auth.ts';
@@ -109,9 +109,8 @@ function makeStubJudgmentPort(responder: (questions: Record<string, { type: stri
 }
 
 describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel Tools', () => {
-  test('CompactionManager runs multi-strategy compaction, tracks boundary lineage, persists snapshots & invokes System One batteries', async () => {
-    const dir = makeTempDir('gv-compact-');
-    try {
+  test('CompactionManager runs multi-strategy compaction, tracks boundary lineage & invokes System One batteries', async () => {
+    {
       // Auto-compact thresholds & routing
       expect(shouldAutoCompact({ currentTokens: 80_000, contextWindow: 100_000 }).reason).toBe('threshold');
       expect(shouldAutoCompact({ currentTokens: 110_000, contextWindow: 120_000, thresholdPercent: 0 }).reason).toBe('safety-buffer');
@@ -146,13 +145,10 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       const trimmed = trimKeptTailToBudget([{ role: 'user', content: 'summary' }], tail, 400);
       expect(hasOrphanToolResult(trimmed)).toBe(false);
 
-      // Snapshot store persistence + hydration + ref lookups
-      const store = new CompactionSnapshotStore({ snapshotDir: dir });
       const events: string[] = [];
       const mgr = new CompactionManager({
         sessionId: 'sess_1',
         contextWindow: 128_000,
-        snapshotStore: store,
         onEvent: (ev) => events.push(ev.type),
       });
 
@@ -203,11 +199,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       expect(events).toContain('COMPACTION_BOUNDARY_COMMIT');
       expect(events).toContain('COMPACTION_DONE');
 
-      // Reload snapshot store from disk and verify exact / latest / 1-based lookup
-      const reloadedStore = new CompactionSnapshotStore({ snapshotDir: dir });
-      expect(reloadedStore.list('sess_1').length).toBe(1);
-      expect(reloadedStore.get('latest', 'sess_1')?.snapshotId).toBe(run1.snapshot!.snapshotId);
-      expect(reloadedStore.get('#1', 'sess_1')?.snapshotId).toBe(run1.snapshot!.snapshotId);
+      expect(run1.snapshot).toMatchObject({ sessionId: 'sess_1', trigger: 'auto', messagesBefore: longConversation.length, messagesAfter: run1.messages.length });
 
       // 2. Distiller fallback when distiller omits mandatory headings
       const fallbackRes = await distillConversation(longConversation, {
@@ -248,8 +240,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
 
       mgr.dispose();
       await expect(mgr.run({ messages: longConversation, strategy: 'autocompact', trigger: 'manual' })).rejects.toThrow('disposed');
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -707,9 +697,11 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     });
 
     const deltas: string[] = [];
+    const summaries: string[] = [];
     const result = await sess.sendTurn(
       'Run the reads and summarize.',
       {
+        onConversation: (_messages, shortened) => summaries.push(...(shortened?.summary ? [shortened.summary.snapshotId] : [])),
         onDelta: (d) => deltas.push(d),
         onToolCall: () => {},
         onToolResult: () => {},
@@ -723,7 +715,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(peakParallelReads).toBe(2);
     expect(result.content).toBe('Part 1 Part 2 complete.');
     expect(deltas.join('')).toBe('Part 1 Part 2 complete.');
-    expect(driver.compactionSnapshots.list('sess_e2e_b').length).toBeGreaterThanOrEqual(1);
+    expect(summaries.length).toBeGreaterThanOrEqual(1);
     expect(CIRCUIT_BREAKER_TRIPPED).toBe('circuit_breaker');
     // Normal round (before repair) has undefined repair context
     expect(seenRepairContexts).toEqual([undefined, undefined]);
@@ -911,15 +903,10 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     expect(uncQuality.isLowQuality).toBe(true);
     expect(uncQuality.retentionScore).toBe(0);
 
-    // 4. CompactionSnapshotStore rejects path-traversal snapshot IDs on hydration & CompactionManager handles in-flight dispose()
-    const snapDir = makeTempDir('gv-snap-sec-');
-    try {
-      writeFileSync(join(snapDir, 'evil.json'), JSON.stringify({ snapshotId: '../outside', sessionId: 's1', before: [] }), 'utf8');
-      const secStore = new CompactionSnapshotStore({ snapshotDir: snapDir });
-      expect(secStore.list()).toEqual([]);
-
+    // 4. CompactionManager handles in-flight dispose()
+    {
       let releaseDistill: (() => void) | undefined;
-      const inflightMgr = new CompactionManager({ sessionId: 's_disp', contextWindow: 128_000, snapshotStore: secStore });
+      const inflightMgr = new CompactionManager({ sessionId: 's_disp', contextWindow: 128_000 });
       const longMsgs: CompactableMessage[] = Array.from({ length: 10 }, (_, i) => ({
         role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
         content: `Msg ${i} ${'long '.repeat(80)}`,
@@ -939,9 +926,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       inflightMgr.dispose();
       releaseDistill?.();
       await expect(pendingRun).rejects.toThrow();
-      expect(secStore.list('s_disp')).toEqual([]);
-    } finally {
-      rmSync(snapDir, { recursive: true, force: true });
     }
 
     // 5. GeminiExplicitCacheManager LRU eviction (>4), uncacheableKey on HTTP 400 min_total_token_count, and 404 retry
@@ -6548,7 +6532,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       // system (1) + largeHistory (10) + new user turn (1) = 12 messages intact (> 170,000 chars)
       expect(capturedMsgCount).toBe(12);
       expect(capturedTotalChars).toBeGreaterThan(170_000);
-      expect(frontierDriver.compactionSnapshots.list('s-r9-p1-1-frontier').length).toBe(0);
       await frontierSess.stop();
       frontierDriver.dispose();
 
@@ -6863,11 +6846,9 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
     // ---------------------------------------------------------------------
     {
       // 5a. Direct CompactionManager.run beforeCommit unit proof
-      const snapStore = new CompactionSnapshotStore();
       const mgr = new CompactionManager({
         sessionId: 's-r9-p3-1-mgr',
         contextWindow: 16_000,
-        snapshotStore: snapStore,
       });
       const sampleMsgs: CompactableMessage[] = Array.from({ length: 12 }, (_, i) => ({
         role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
@@ -6883,7 +6864,6 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           },
         }),
       ).rejects.toThrow('still too long');
-      expect(snapStore.list('s-r9-p3-1-mgr').length).toBe(0);
       expect(mgr.lastCommit).toBeNull();
       expect(mgr.state).toBe('idle');
 
@@ -6898,8 +6878,7 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
         },
       });
       expect(receivedCompactedCount).toBeGreaterThan(0);
-      expect(okOutcome.snapshot).toBeDefined();
-      expect(snapStore.list('s-r9-p3-1-mgr').length).toBe(1);
+      expect(okOutcome.snapshot.messagesAfter).toBe(receivedCompactedCount);
       expect(mgr.lastCommit).not.toBeNull();
       expect(mgr.lastCommit?.checkpointId).toBe(okOutcome.commit?.checkpointId);
       mgr.dispose();
@@ -6933,15 +6912,19 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
           content: `turn-${i}-` + 'X'.repeat(500),
         })),
       });
+      const summaries: string[] = [];
+      const onConversation: NativeDriverTurnCallbacks['onConversation'] = (_messages, shortened) => {
+        if (shortened?.summary) summaries.push(shortened.summary.sessionId);
+      };
       await expect(
         reactiveFailSess.sendTurn(
           'trigger failing reactive retry',
-          { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+          { onConversation, onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
           new AbortController().signal,
         ),
       ).rejects.toThrow();
       expect(failReactiveCalls).toBe(3); // initial 400 + a shorter one + one shorter still
-      expect(reactiveFailDriver.compactionSnapshots.list('s-r9-p3-1-fail').length).toBe(0);
+      expect(summaries).toEqual([]);
       await reactiveFailSess.stop();
       reactiveFailDriver.dispose();
 
@@ -6981,12 +6964,12 @@ describe('CompactionManager, Caching, Cloud/Sub Auth, Health/Retry & Parallel To
       });
       const rOkRes = await reactiveOkSess.sendTurn(
         'trigger succeeding reactive retry',
-        { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+        { onConversation, onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
         new AbortController().signal,
       );
       expect(okReactiveCalls).toBe(2);
       expect(rOkRes.content).toBe('reactive-retry-succeeded');
-      expect(reactiveOkDriver.compactionSnapshots.list('s-r9-p3-1-ok').length).toBe(1);
+      expect(summaries).toEqual(['s-r9-p3-1-ok']);
       await reactiveOkSess.stop();
       reactiveOkDriver.dispose();
     }

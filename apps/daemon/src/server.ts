@@ -124,6 +124,7 @@ import { Connections } from './connections.ts';
 import { DecisionModel } from './decision-model.ts';
 import { letGoOfFormerAccounts, takeOverSecretsOfNamedAccounts } from './former-accounts.ts';
 import { FormerKeys } from './former-keys.ts';
+import { FormerSummaries } from './former-summaries.ts';
 import { resolveTurnDriver } from './turn-driver.ts';
 import { DAEMON_MIGRATIONS, runDaemonMigrations } from './daemon-migrations.ts';
 import { applyEventRetentionPolicyFromSettings, startDaemonIdleMaintenanceTimer } from './daemon-storage.ts';
@@ -1225,6 +1226,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
     await stopLeftoverPrograms(dataDir);
 
     const formerKeys = new FormerKeys({ dataDir, secrets, sink });
+    const formerSummaries = new FormerSummaries(sink, dataDir);
     if (dbPath !== ':memory:' && !options.checkStartOnly) {
       try {
         takeOverSecretsOfNamedAccounts({ secrets, sink });
@@ -1561,7 +1563,6 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       exposure,
       fleet,
       pluginHost,
-      nativeDriver,
       sharedCardRedactor,
       live,
       daemonShutdownAbort,
@@ -1641,6 +1642,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
       runningHooks,
       exposure,
       pageContexts: new PageContexts(),
+      formerSummaries,
       bootRollback,
       autoUpdater,
       updates,
@@ -2020,6 +2022,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         if (hasMended) hub.startAllOver();
       });
       void sink.fillSearchIndex();
+      void formerSummaries.takeOver();
       void sink.checkIntegrity();
       if (cleanupRefs.writtenFolders) {
         clearUnfinishedWrites(dataDir, cleanupRefs.writtenFolders).catch((err: unknown) => {
@@ -2057,6 +2060,9 @@ async function start(options: DaemonOptions, mayGoBack: boolean, isNoted: boolea
         } catch (err) {
           logProblem('The former key of the decision model is removed after the next start', err, dataDir);
         }
+        formerSummaries.removeFiles().catch((err: unknown) => {
+          logProblem('The files with what was there before chats were shortened are removed after the next start', err, dataDir);
+        });
         letGoOfFormerAccounts(daemonCtx).catch((err: unknown) => {
           if (live.daemonStopped) return;
           logProblem('What is left of removed accounts is cleared after the next start', err, dataDir);

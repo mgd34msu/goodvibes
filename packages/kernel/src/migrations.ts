@@ -897,6 +897,26 @@ const CORE_V21_DELETED_SESSIONS_SQL = `
   INSERT OR IGNORE INTO deleted_sessions SELECT session_id FROM events WHERE type = 'session.deleted' AND session_id IS NOT NULL;
 `;
 
+/**
+ * The summaries of a chat, and what left the chat for each (zstd-compressed JSON). Both belong to a chat that is there: when
+ * something takes that away without them, it fails instead of taking the only copy of these messages along.
+ */
+const CORE_V22_CHAT_SUMMARIES_DDL = `
+  CREATE TABLE IF NOT EXISTS chat_summaries (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) DEFERRABLE INITIALLY DEFERRED,
+    created_at INTEGER NOT NULL,
+    about_json TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_chat_summaries_session ON chat_summaries(session_id, created_at);
+  CREATE TABLE IF NOT EXISTS chat_summary_pieces (
+    summary_id TEXT NOT NULL REFERENCES chat_summaries(id) DEFERRABLE INITIALLY DEFERRED,
+    seq INTEGER NOT NULL,
+    body BLOB NOT NULL,
+    PRIMARY KEY (summary_id, seq)
+  );
+`;
+
 /** What the model of GoodVibes' own agent was given (zstd-compressed JSON), and the messages left out of it. */
 const CORE_V13_MODEL_CONVERSATION_DDL = `
   CREATE TABLE IF NOT EXISTS conversation_parts (
@@ -1090,6 +1110,12 @@ export const CORE_MIGRATIONS: readonly SchemaMigrationSpec[] = [
     name: 'core_v4_deleted_sessions',
     checksumSource: CORE_V21_DELETED_SESSIONS_SQL,
     up: (db) => runStatements(db, CORE_V21_DELETED_SESSIONS_SQL),
+  },
+  {
+    version: 22,
+    name: 'core_v4_chat_summaries',
+    checksumSource: CORE_V22_CHAT_SUMMARIES_DDL,
+    up: (db) => runStatements(db, CORE_V22_CHAT_SUMMARIES_DDL),
   },
 ];
 

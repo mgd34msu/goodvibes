@@ -8,7 +8,6 @@ import {
   type ProjectRecord,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import type { NativeAgentDriver } from '@goodvibes/driver-native';
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
@@ -123,7 +122,6 @@ export function createDaemonChannelBridge(deps: {
   readonly exposure: ExposureTracker;
   readonly fleet: FleetCoordinator;
   readonly pluginHost: DaemonPluginHost;
-  readonly nativeDriver: NativeAgentDriver | undefined;
   readonly sharedCardRedactor: CardMaterialRedactor;
   readonly live: DaemonLiveServices;
   readonly daemonShutdownAbort: AbortController;
@@ -175,7 +173,6 @@ export function createDaemonChannelBridge(deps: {
     exposure,
     fleet,
     pluginHost,
-    nativeDriver,
     sharedCardRedactor,
     live,
     daemonShutdownAbort,
@@ -1244,7 +1241,6 @@ export function createDaemonChannelBridge(deps: {
             }).catch(() => {});
           }
         }
-        nativeDriver?.compactionSnapshots.deleteSession(ev.sessionId);
         live.activePaymentsHandle?.windows.cancelSessionWindows(ev.sessionId);
         live.activePaymentsHandle?.redactor.disarmSession(ev.sessionId);
         sharedCardRedactor.disarmSession(ev.sessionId);

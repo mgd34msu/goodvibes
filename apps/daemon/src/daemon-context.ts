@@ -88,6 +88,7 @@ import type { ExternalProtocolsHandler } from './external-protocols.ts';
 import type { DaemonOidcAuthService } from './oidc-routes.ts';
 import type { DaemonExecutionRuntime } from './execution-runtime.ts';
 import type { CutOffWork } from './cut-off-work.ts';
+import type { FormerSummaries } from './former-summaries.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import type { ModelChoices } from './model-choices.ts';
 import type { ContextEdits } from './model-conversation.ts';
@@ -559,6 +560,7 @@ export interface DaemonContext {
   readonly idleDriverSessions: IdleDriverSessions;
   readonly programActivities: ProgramActivities;
   readonly cutOffWork: CutOffWork;
+  readonly formerSummaries: FormerSummaries;
   readonly sharedChats: SharedChats;
   readonly ownTurns: OwnTurns;
   readonly programConversations: ProgramConversations;

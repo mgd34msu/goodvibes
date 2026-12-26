@@ -166,8 +166,9 @@ export async function appendDraftViaImap(config: {
     io.sendLine(buildImapAppendHeader('A3', mailbox, config.mail.sizeBytes));
     const cont = await io.readImapUntilContinuationOrTag('A3');
     if (!cont.ready) throw refusal('did not take the draft', cont.lines);
-    await io.sendAll(config.mail.pieces());
-    await io.sendAll(['\r\n']);
+    // A server that does not take it can say so before it has all of it.
+    const answer = /^(?:A3|\* BYE)\b[^\n]*\n/im;
+    if (await io.sendAll(config.mail.pieces(), answer)) await io.sendAll(['\r\n'], answer);
     const appendLines = await io.readImapUntilTag('A3');
     if (!/^A3 OK\b/i.test(appendLines.at(-1) ?? '')) throw refusal('did not take the draft', appendLines);
     if (!io.isClosed()) {

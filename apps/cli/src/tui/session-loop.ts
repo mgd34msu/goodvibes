@@ -55,7 +55,9 @@ import {
 import {
   formatPluginPromptLines,
   formatQuestionLines,
+  isBesidePluginPrompt,
   parsePluginPromptAnswer,
+  pluginPromptAgain,
   takeQuestionLine,
 } from '../plugin-ui-events.ts';
 import {
@@ -2847,11 +2849,19 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const submitPromptText = (rawText: string, images: readonly AttachmentRecord[] = [], draft?: ComposerDraft): void => {
-    const trimmed = rawText.trim();
-    if (tui.pendingPluginPrompts.length > 0) {
-      const activePrompt = tui.pendingPluginPrompts[0]!;
+    const activePrompt = tui.pendingPluginPrompts[0];
+    if (activePrompt && isBesidePluginPrompt(activePrompt, rawText)) {
+      submitToChat(rawText, images, draft);
+      if (tui.pendingPluginPrompts[0] !== activePrompt) return;
+      appendTextToTranscript(tui, pluginPromptAgain(activePrompt));
+      renderNow();
+      return;
+    }
+    if (activePrompt) {
       const parsedAnswer = parsePluginPromptAnswer(activePrompt, rawText);
       if (parsedAnswer.invalidReason) {
+        // The line stays where it was written, to be corrected.
+        tui.composer.setEarlier(rawText);
         setTransientStatus(parsedAnswer.invalidReason);
         renderNow();
         return;
@@ -2893,7 +2903,11 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       renderNow();
       return;
     }
-    if (answerOpenQuestion(rawText)) return;
+    if (!answerOpenQuestion(rawText)) submitToChat(rawText, images, draft);
+  };
+
+  const submitToChat = (rawText: string, images: readonly AttachmentRecord[], draft: ComposerDraft | undefined): void => {
+    const trimmed = rawText.trim();
     if (!trimmed) {
       renderNow();
       return;

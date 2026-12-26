@@ -8,11 +8,12 @@ test('a session opened again goes on from the conversation it is given', async (
     tools: new ToolRegistry(),
     env: { OPENAI_API_KEY: 'test-key-rebuild' },
     fetchImpl: async (_url, init) => {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
-      sentMessages.push(body.messages ?? []);
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input?: Array<{ role: string; content: string }> };
+      sentMessages.push(body.input ?? []);
       return Response.json({
-        choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'reply' } }],
-        usage: { prompt_tokens: 20, completion_tokens: 8 },
+        status: 'completed',
+        output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'reply' }] }],
+        usage: { input_tokens: 20, output_tokens: 8 },
       });
     },
   });

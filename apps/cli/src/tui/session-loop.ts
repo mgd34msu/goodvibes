@@ -673,8 +673,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
               : p.localOnly || p.id === 'ollama' || p.id === 'lm-studio' || p.id === 'lmstudio' || p.id === 'llama-cpp' || p.id === 'sglang' || p.id === 'vllm'
                 ? 'free'
                 : 'paid',
-          qualityTier: m.includes('opus') || m.includes('pro') || m.includes('o3') || m.includes('gpt-5') ? 'frontier' : m.includes('mini') || m.includes('haiku') || m.includes('flash') ? 'fast' : 'strong',
-          contextWindow: m.includes('claude') ? 200_000 : m.includes('gemini') ? 1_048_576 : m.includes('gpt-5') ? 400_000 : 128_000,
           source: 'builtin',
           available: p.configured,
           ...(m === curModel ? { pinned: true } : {}),
@@ -715,7 +713,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     const seen = new Set<string>();
     for (const p of provRes.providers) {
       const liveIds = discoveredByProv.get(p.id) ?? [];
-      const combined = [...new Set([...liveIds, ...(p.defaultModels ?? [])])];
+      // Its own list says exactly which models there are.
+      const combined = [...new Set(liveIds.length > 0 ? liveIds : p.defaultModels ?? [])];
       for (const raw of combined) {
         const qualified = raw.toLowerCase().startsWith(`${p.id.toLowerCase()}/`) ? raw : `${p.id}/${raw}`;
         const key = qualified.toLowerCase();
@@ -732,8 +731,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
               : p.localOnly || p.id === 'ollama' || p.id === 'lm-studio' || p.id === 'lmstudio' || p.id === 'llama-cpp' || p.id === 'sglang' || p.id === 'vllm'
                 ? 'free'
                 : 'paid',
-          qualityTier: qualified.includes('opus') || qualified.includes('pro') || qualified.includes('o3') || qualified.includes('gpt-5') ? 'frontier' : qualified.includes('mini') || qualified.includes('haiku') || qualified.includes('flash') ? 'fast' : 'strong',
-          contextWindow: qualified.includes('claude') ? 200_000 : qualified.includes('gemini') ? 1_048_576 : qualified.includes('gpt-5') ? 400_000 : 128_000,
           source: isLive ? 'live' : 'builtin',
           available: p.configured || isLive,
           ...(qualified === curModel ? { pinned: true } : {}),

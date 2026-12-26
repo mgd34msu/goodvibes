@@ -361,23 +361,11 @@ const RESERVED_PROVIDER_IDS: ReadonlySet<string> = new Set([
   ...BUILTIN_PROVIDERS.map((p) => p.id.toLowerCase()),
 ]);
 
-const BUILTIN_DEFAULT_MODEL_IDS: ReadonlySet<string> = new Set(
-  BUILTIN_PROVIDERS.flatMap((p) => {
-    const pid = p.id.toLowerCase();
-    const pidPrefix = `${pid}/`;
-    return p.defaultModels.flatMap((m) => {
-      const mLower = m.toLowerCase();
-      const bare = mLower.startsWith(pidPrefix) ? mLower.slice(pidPrefix.length) : mLower;
-      const qualified = mLower.startsWith(pidPrefix) ? mLower : `${pid}/${mLower}`;
-      return [bare, qualified, mLower];
-    });
-  }),
-);
-
 const MODEL_TAG_SUFFIX_RE = /^(?:latest|free|beta|alpha|preview|thinking|reasoning|instruct|chat|base|\d+(?:\.\d+)?[bm](?:[-_].*)?|\d+)$/i;
 
 function matchesBuiltinBareModelPrefix(bareLower: string): boolean {
-  if (BARE_BEDROCK_MODEL_ID_RE.test(bareLower)) return true;
+  // `auto` leaves the choice of the model to GoodVibes.
+  if (bareLower === 'auto' || BARE_BEDROCK_MODEL_ID_RE.test(bareLower)) return true;
   for (const prefix of RESERVED_BUILTIN_MODEL_PREFIXES) {
     if (prefix === 'o1' || prefix === 'o3' || prefix === 'o4') {
       if (
@@ -1734,7 +1722,6 @@ export class DaemonPluginHost {
       if (
         !PLUGIN_PROVIDER_NAME_RE.test(candidate)
         || RESERVED_PROVIDER_IDS.has(candidate)
-        || BUILTIN_DEFAULT_MODEL_IDS.has(candidate)
         || inferProviderFamily(candidate) !== undefined
         || matchesBuiltinBareModelPrefix(candidate)
         || MODEL_TAG_SUFFIX_RE.test(suffix)
@@ -1775,7 +1762,6 @@ export class DaemonPluginHost {
       // and uniquely matches a single plugin provider (reject ambiguous cross-plugin bare model claims).
       if (
         !matched
-        && !BUILTIN_DEFAULT_MODEL_IDS.has(lower)
         && inferProviderFamily(raw) === undefined
         && !matchesBuiltinBareModelPrefix(lower)
       ) {
@@ -1939,7 +1925,6 @@ export class DaemonPluginHost {
       && (
         RESERVED_PROVIDER_IDS.has(lower)
         || operatorCustomProviderIds.has(lower)
-        || BUILTIN_DEFAULT_MODEL_IDS.has(lower)
         || inferProviderFamily(trimmed) !== undefined
         || matchesBuiltinBareModelPrefix(lower)
       );

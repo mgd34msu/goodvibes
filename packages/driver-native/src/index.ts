@@ -87,7 +87,7 @@ import {
   statedRoomForAnswer,
 } from './retry.ts';
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './tool-batch.ts';
-import { isAsked, isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
+import { isCallMissing, noteStopped, StoppedByRules, withoutStopped } from './answer-end.ts';
 import { providerName } from './provider-error.ts';
 import { ModelFiles, type FileTarget } from './model-files.ts';
 import { askLocalServer, type ModelInputs } from './model-inputs.ts';
@@ -117,8 +117,7 @@ import {
   type WireMessage,
 } from './wire-shared.ts';
 import { HeaderRateLimitTracker } from './usage-probe.ts';
-import { callOpenAiCompatible, forgetRefusedFields } from './wire-openai-chat.ts';
-import { callOpenAiResponses } from './wire-openai-responses.ts';
+import { callOpenAi, forgetRefusals } from './wire-openai.ts';
 import { callAnthropic } from './wire-anthropic.ts';
 import { callGemini } from './wire-gemini.ts';
 import {
@@ -167,6 +166,7 @@ export {
 } from './provider-catalog.ts';
 export * from './catalog.ts';
 export * from './model-catalog-service.ts';
+export * from './listed-thinking.ts';
 export * from './cloud-auth.ts';
 export * from './compaction.ts';
 export * from './routing-batteries.ts';
@@ -398,8 +398,8 @@ export class NativeAgentDriver implements AgentDriver {
     this.modelCatalog = new ModelCatalogService({
       cacheDir: options.modelCatalogCacheDir,
       modelsDevUrl: options.modelsDevUrl,
-      listProviders: () => this.listProviders(),
-      listProvidersAsync: () => this.listProvidersAsync(),
+      listProviders: () => listProvidersWithStatus(this.discoveryContext()),
+      listProvidersAsync: () => listProvidersWithStatusAsync(this.discoveryContext()),
       discoverProviderModels: (pid) => this.discoverProviderModels(pid),
       env: options.env,
       ...(options.secretResolver ? { secretResolver: options.secretResolver } : {}),
@@ -600,7 +600,8 @@ export class NativeAgentDriver implements AgentDriver {
       codexAuth: this.codexAuth,
       copilotAuth: this.copilotAuth,
       onContextWindows: (windows) => this.contextWindows.recordProviderReportedWindows(windows),
-      onInputs: (models) => this.modelCatalog.inputs.list(models),
+      onAbout: (models) => this.modelCatalog.inputs.list(models),
+      endpointsOf: (model) => this.modelCatalog.inputs.of(model).endpoints,
     };
   }
 
@@ -649,7 +650,8 @@ export class NativeAgentDriver implements AgentDriver {
   /** Takes over what was just read of a connection, so that its models are there at once, or forgets one that is gone. */
   connectionChanged(id: string, listed: readonly ListedModel[] = []): void {
     this.providerHealth.clearProvider(id);
-    forgetRefusedFields();
+    forgetRefusals();
+    this.modelCatalog.inputs.forget(id);
     const spec = this.loadCustomProviders().find((p) => p.id === id);
     if (!spec || listed.length === 0) {
       this.modelCatalog.forgetList(id);
@@ -658,6 +660,7 @@ export class NativeAgentDriver implements AgentDriver {
     this.modelCatalog.keepList(id, [...new Set(listed.map((model) => `${id}/${model.id}`))], connectionMark(spec));
     this.contextWindows.recordProviderReportedWindows(listed.flatMap(({ id: model, window }) =>
       (window === undefined ? [] : [[`${id}/${model}`, window] as const])));
+    this.modelCatalog.inputs.list(listed.flatMap(({ id: model, about }) => (about ? [[`${id}/${model}`, about] as const] : [])));
   }
 
   /** Return lowercased IDs of configured custom providers (including GOODVIBES_LOCAL_ENDPOINTS) for prefix parsing. */
@@ -765,15 +768,18 @@ export class NativeAgentDriver implements AgentDriver {
     return resolveLiveProviderEndpoint(this.discoveryContext(), model, env, fetchImpl, signal);
   }
 
-  /** Return all built-in + custom providers with live configured status (secret store + env + cloud ADC/SigV4). */
+  /** Every provider and connection with what is set up of it now, and the models it offers first. */
   listProviders(): ProviderWithStatus[] {
-    return listProvidersWithStatus(this.discoveryContext());
+    return listProvidersWithStatus(this.discoveryContext()).map(this.withFirstModels);
   }
 
   /** Async variant of `listProviders()` that resolves external secret refs such as `op://`. */
   async listProvidersAsync(): Promise<ProviderWithStatus[]> {
-    return listProvidersWithStatusAsync(this.discoveryContext());
+    return (await listProvidersWithStatusAsync(this.discoveryContext())).map(this.withFirstModels);
   }
+
+  private readonly withFirstModels = (provider: ProviderWithStatus): ProviderWithStatus =>
+    (provider.defaultModels.length > 0 ? provider : { ...provider, defaultModels: this.modelCatalog.suggestedModels(provider) });
 
   async probeStatus(): Promise<DriverStatusRecord> {
     const configured = (await this.listProvidersAsync()).filter((p) => p.configured);
@@ -782,9 +788,7 @@ export class NativeAgentDriver implements AgentDriver {
       displayName: this.displayName,
       installed: true,
       authenticated: configured.length > 0 || Boolean(this.options.resolveEndpoint),
-      models: configured.length > 0
-        ? configured.flatMap((p) => p.defaultModels)
-        : ['openai/gpt-5.4', 'openai/gpt-4.1', 'anthropic/claude-sonnet-4-6', 'google/gemini-2.5-pro'],
+      models: configured.flatMap((p) => p.defaultModels),
       capabilities: this.capabilities,
     };
   }
@@ -851,6 +855,8 @@ export class NativeAgentDriver implements AgentDriver {
     let lastAnswering: string | undefined;
     /** The models that answered since another one was chosen. Of those that take over for it, each is new only once. */
     const answeredFor = { chosen: undefined as string | undefined, models: new Set<string>() };
+    /** What was said about thinking levels. It holds for every answer, and is said with the first. */
+    const saidOfLevels = new Set<string>();
     // Always instantiate the lightweight PromptCacheWarmer (allocates zero timers when `enabled: false`)
     // so toggling `promptCache.warming.enabled` from false -> true or updating `budgetAlertUsd` activates
     // live warming on already-running sessions immediately.
@@ -927,7 +933,7 @@ export class NativeAgentDriver implements AgentDriver {
             { maxRetries: 0, baseDelayMs: 50 },
             {
               config: this.options.cacheConfig, providerId: warmProv, maxTokensOverride: 1, customProviderIds: warmCustomIds,
-              isWithoutThinking: isThinkingRefused, onThinkingRefused,
+              isWithoutThinking: isThinkingRefused, onThinkingRefused, thinking: this.modelCatalog.thinkingOf(mdl),
             },
             this.getEffectiveSecretValues(),
           )));
@@ -1390,9 +1396,6 @@ export class NativeAgentDriver implements AgentDriver {
           const extraSecrets = this.getEffectiveSecretValues();
           const effectiveRetryOpts = extra?.canRetry ? { ...retryOpts, canRetry: extra.canRetry } : retryOpts;
           const callSignal = extra?.signal ?? localAbort.signal;
-          const epWithSession: NativeProviderEndpoint = ep.kind === 'openai-responses'
-            ? { ...ep, headers: { ...(ep.headers ?? {}), session_id: sessionOpts.sessionId } }
-            : ep;
           const window = this.contextWindows.resolve(mdl);
           const isWindowKnown = window.provenance !== 'fallback' && window.provenance !== 'accepted_floor';
           /**
@@ -1408,9 +1411,9 @@ export class NativeAgentDriver implements AgentDriver {
           const roomForAnswer = isWindowKnown && usualAnswer !== undefined && roomLeft < usualAnswer ? Math.max(shortestRoom, roomLeft) : undefined;
           const runWireCall = async (msgs: readonly WireMessage[], wireTools: readonly CoreToolDefinition[]): Promise<ParsedLlmResponse> => {
             const ask = (longestAnswer: number | undefined): Promise<ParsedLlmResponse> => {
-              if (epWithSession.kind === 'anthropic') {
+              if (ep.kind === 'anthropic') {
                 return callAnthropic(
-                  epWithSession,
+                  ep,
                   mdl,
                   msgs,
                   wireTools,
@@ -1426,6 +1429,7 @@ export class NativeAgentDriver implements AgentDriver {
                     providerId: provId,
                     customProviderIds,
                     maxOutputTokens: this.modelCatalog.listedLimits(mdl)?.maxOutputTokens,
+                    thinking: this.modelCatalog.thinkingOf(mdl),
                     maxTokensOverride: longestAnswer,
                     isWithoutThinking: isThinkingRefused,
                     onThinkingRefused,
@@ -1433,9 +1437,9 @@ export class NativeAgentDriver implements AgentDriver {
                   extraSecrets,
                 );
               }
-              if (epWithSession.kind === 'google') {
+              if (ep.kind === 'google') {
                 return callGemini(
-                  epWithSession,
+                  ep,
                   mdl,
                   msgs,
                   wireTools,
@@ -1447,25 +1451,11 @@ export class NativeAgentDriver implements AgentDriver {
                   extra?.noCacheWrite ? undefined : this.geminiCache,
                   extraSecrets,
                   customProviderIds,
+                  this.modelCatalog.thinkingOf(mdl),
                 );
               }
-              if (epWithSession.kind === 'openai-responses') {
-                return callOpenAiResponses(
-                  epWithSession,
-                  mdl,
-                  msgs,
-                  wireTools,
-                  cbs,
-                  callSignal,
-                  fetchImpl,
-                  reasoningEffort,
-                  effectiveRetryOpts,
-                  { noCacheWrite: extra?.noCacheWrite, customProviderIds, longestAnswer },
-                  extraSecrets,
-                );
-              }
-              return callOpenAiCompatible(
-                epWithSession,
+              return callOpenAi(
+                ep,
                 mdl,
                 msgs,
                 wireTools,
@@ -1474,7 +1464,22 @@ export class NativeAgentDriver implements AgentDriver {
                 fetchImpl,
                 reasoningEffort,
                 effectiveRetryOpts,
-                { noCacheWrite: extra?.noCacheWrite, sessionId: sessionOpts.sessionId, providerId: provId, customProviderIds, longestAnswer },
+                {
+                  noCacheWrite: extra?.noCacheWrite,
+                  sessionId: sessionOpts.sessionId,
+                  providerId: normProvId,
+                  customProviderIds,
+                  longestAnswer,
+                  thinking: this.modelCatalog.thinkingOf(mdl),
+                  endpoints: this.modelCatalog.inputs.of(mdl).endpoints,
+                  onNote: (note) => {
+                    if (saidOfLevels.has(note)) return;
+                    saidOfLevels.add(note);
+                    sayNote(note);
+                  },
+                  isWithoutThinking: isThinkingRefused,
+                  onThinkingRefused,
+                },
                 extraSecrets,
               );
             };

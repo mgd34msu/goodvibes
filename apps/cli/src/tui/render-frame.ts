@@ -38,7 +38,7 @@ import {
   ONBOARDING_TOPICS,
   type SettingsLiveContext,
 } from './modals.ts';
-import { programOf } from '../program-models.ts';
+import { programOf, programTitle } from '../program-models.ts';
 import { buildImportModal } from './modals/import-conversations.ts';
 import { buildMailModal } from './modals/mail.ts';
 import { buildPagesModal } from './modals/pages.ts';
@@ -142,6 +142,8 @@ export function getActiveSlashCompletions(s: TuiSessionState): SlashCompletionOv
 }
 
 export function getContextInspectorData(s: TuiSessionState): {
+  /** The outside program of the chat. Its instructions, its tools and how much it can take are known to it alone. */
+  readonly program?: string | undefined;
   /** Missing until the service has told it. */
   readonly contextWindow?: number | undefined;
   readonly systemTokens: number;
@@ -169,12 +171,7 @@ export function getContextInspectorData(s: TuiSessionState): {
       warnCompact: use !== undefined && use.usedTokens >= use.contextWindow * 0.8,
     };
   }
-  const contextWindow = cur.model?.includes('claude') ? 200_000 : cur.model?.includes('gemini') ? 1_000_000 : 128_000;
-  const systemTokens = 1_200;
-  const toolSchemaTokens = s.toolCount * 110;
-  const totalMsgTokens = messages.reduce((a, m) => a + m.tokens, 0);
-  const totalTokens = systemTokens + toolSchemaTokens + totalMsgTokens;
-  return { contextWindow, systemTokens, toolSchemaTokens, messages, warnCompact: totalTokens >= contextWindow * 0.8 };
+  return { program: programTitle(programOf(cur) ?? cur), systemTokens: 0, toolSchemaTokens: 0, messages, warnCompact: false };
 }
 
 const listNumbers = new WeakMap<object, number>();
@@ -333,6 +330,7 @@ function buildWorkspaceModalLayerUncached(
     const layer = buildContextInspectorModal({
       cols,
       rows,
+      program: ctxData.program,
       contextWindow: ctxData.contextWindow,
       systemTokens: ctxData.systemTokens,
       toolSchemaTokens: ctxData.toolSchemaTokens,

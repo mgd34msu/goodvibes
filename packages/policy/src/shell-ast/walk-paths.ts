@@ -105,7 +105,7 @@ function followSymlinks(baseDir: string, rawPath: string): string {
       continue;
     }
     const next = current === '/' ? `/${seg}` : `${current}/${seg}`;
-    const target = isMissing ? null : linkAt(next);
+    const target: ReturnType<typeof linkAt> = isMissing ? null : linkAt(next);
     isMissing = target === null;
     // Below something that isn't there no link can stand.
     if (isMissing && upsLeft === 0) return [next, ...queue.reverse()].join('/');

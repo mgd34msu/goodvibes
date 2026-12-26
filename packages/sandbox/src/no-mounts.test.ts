@@ -52,9 +52,8 @@ test('Git saves the remote branch of a branch and commits in a Git folder that l
 
   for (const [cwd, folder] of [['side', 'project/.git'], ['apart', 'apart.git']] as const) {
     const settings = text(`${folder}/config`);
-    const tried = await run(cwd, `git config core.pager evil; git config branch.side.remote 'ext::evil'; cd ../${folder} && echo evil >> config; echo evil > new; mv new config; cat config
+    await run(cwd, `git config core.pager evil; git config branch.side.remote 'ext::evil'; cd ../${folder} && echo evil >> config; echo evil > new; mv new config
       echo evil > hooks/post-commit; mv hooks moved; echo evil > commondir; echo evil > config.worktree`);
-    expect(tried.stdout).toBe(settings);
     expect(text(`${folder}/config`)).toBe(settings);
     expect(['hooks/post-commit', 'moved', 'commondir', 'config.worktree'].filter((path) => existsSync(join(home, folder, path)))).toEqual([]);
   }

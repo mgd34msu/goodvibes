@@ -194,8 +194,10 @@ export function buildLandlockWrappedCommand(
     /** `privateTmpDir` lies in GoodVibes' own folder as well. */
     readonly isSessionTmp?: boolean | undefined;
     readonly noOtherPrograms?: boolean | undefined;
-    /** The `git` that comes before the real one. */
+    /** Without `helper`: the `git` that comes before the real one. */
     readonly gitCommand?: GitCommand | null | undefined;
+    /** With `helper`: for each Git folder, the folder with the copy of its settings that the command changes instead. */
+    readonly gitSettings?: ReadonlyMap<string, string> | undefined;
     /** Does what Landlock can't allow. Without it, nothing can be made, deleted or renamed beside something closed. */
     readonly helper?: LandlockHelper | null | undefined;
     /** Only with `helper`: Git folders that are open although they lie in a closed one, except for what is fixed in them. */
@@ -631,12 +633,12 @@ export function buildLandlockWrappedCommand(
       ['abi', String(options.abiVersion)],
       ['tmpdir', tmpTarget],
       ['set', `GIT_CONFIG_GLOBAL=${globalGitSettings}`],
-      ...(options.gitCommand ? [['first', options.gitCommand.folder] as const] : []),
       ...[...roSet].map((path) => [path === '/proc' ? 'read' : 'ro', path] as const),
       ...[...rwSet].map((path) => ['rw', path] as const),
       ...[...held].flatMap(([folder, names]) => [
         ['held', folder] as const,
         ...(isInOneOf(folder, roSet) ? [] : [['unread', ''] as const]),
+        ...(options.gitSettings?.has(folder) ? [['settings', options.gitSettings.get(folder) ?? ''] as const] : []),
         ...[...names].map(([name, kind]) => [kind, name] as const),
       ]),
       ...(options.shared

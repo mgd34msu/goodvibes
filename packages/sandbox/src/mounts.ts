@@ -196,7 +196,7 @@ export function callsForLandlock(abiVersion: number): Readonly<Record<'numbers' 
   if (!calls) return null;
   const isFree = abiVersion >= LANDLOCK_HAS_SOCKETS;
   const sockets = isFree ? 'free' : 'asked';
-  const names = [...LEAVE_OR_MOVE, ...MAKE, 'link', 'linkat', 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', 'execve', 'execveat', 'bind', 'connect'];
+  const names = [...LEAVE_OR_MOVE, ...MAKE, 'link', 'linkat', 'symlink', 'symlinkat', 'mknod', 'mknodat', 'truncate', ...CHANGE_MODE, 'execve', 'execveat', 'bind', 'connect'];
   const changing = constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR | constants.O_DIRECTORY;
   return {
     numbers: numbersOf(calls),

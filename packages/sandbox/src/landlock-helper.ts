@@ -47,6 +47,7 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
   if ($kind eq 'never') { $held[-1]{never}{$value} = 1 }
   elsif ($kind eq 'later') { $held[-1]{never}{$value} = 2 }
   elsif ($kind eq 'unread') { $held[-1]{unread} = 1 }
+  elsif ($kind eq 'settings') { $held[-1]{copy} = { path => $value, never => {}, is_copy => 1 } }
   elsif ($kind eq 'held') { push @held, { path => $value, never => {} } }
   elsif ($kind eq 'shared') { push @held, $shared = { path => $value, never => {}, own => {} } }
   elsif ($kind eq 'above') { push @above, [$value, ''] }
@@ -63,7 +64,6 @@ for (split /\n/, join '', splice @ARGV, 0, $parts) {
     $rights |= $has_right = 1 << 16 if $value >= ${LANDLOCK_HAS_SOCKETS};
   }
   elsif ($kind eq 'set') { my ($name, $text) = split /=/, $value, 2; $ENV{$name} = $text }
-  elsif ($kind eq 'first') { $ENV{PATH} = defined $ENV{PATH} ? "$value:$ENV{PATH}" : $value }
   elsif ($kind eq 'tmpdir') { for ('TMPDIR', 'TEMP', 'TMP') { $ENV{$_} = $value if ($ENV{$_} // '') =~ m{\A(?:/tmp|/private/tmp|/var/tmp|)\z} } }
   else { push @rules, [$kind, $value] }
 }
@@ -144,7 +144,10 @@ $SIG{IO} = 'IGNORE';
     syscall($n{prlimit64}, 0, 7, 0, $most);
     substr($most, 0, 8) = substr $most, 8;
     syscall($n{prlimit64}, 0, 7, $most, 0);
-    look_after(open_exactly($_->{path}), $_) for @held;
+    for (@held) {
+      look_after(open_exactly($_->{path}), $_);
+      if ($_->{copy}) { $_->{copy}{open} = open_exactly($_->{copy}{path}); delete $_->{copy} if $_->{copy}{open} < 0 }
+    }
     for (@above) { my @s = stat $_->[0]; $above{"$s[0] $s[1]"} = $_->[1] if @s }
     # Where nothing is looked after, a path needs no second look.
     my $all = join "\n", '', (map { $_->{path} } @held), (map { $_->[0] } @above), '';
@@ -165,10 +168,7 @@ while (1) {
   go_on() if @waiting;
   next if $count <= 0;
   my (undef, undef, $signal, undef, undef, $asks, undef, undef, $tells) = unpack 'l s s l s s l s s', $all;
-  if ($tells && !$has_new) {
-    $has_new = something_new();
-    if ($has_new) { substr($poll, 16, 4) = pack 'l', -1; syscall($n{close}, $changes) }
-  }
+  see_all() if $tells && !$has_new && something_new();
   if ($asks & 1) { answer(); syscall($n{close}, $_) for splice @opened }
   elsif ($asks) { substr($poll, 8, 4) = pack 'l', -1 }
   next unless $signal;
@@ -203,6 +203,13 @@ sub something_new {
     return 1 if $f->{own} ? $names =~ m{/\Q$name\E\z} : ($f->{never}{$name} // 0) != 1;
   }
   return 0;
+}
+# From now on, every file that is opened is looked at.
+sub see_all {
+  return if $has_new;
+  $has_new = 1;
+  substr($poll, 16, 4) = pack 'l', -1;
+  syscall($n{close}, $changes);
 }
 
 sub wait_for_command {
@@ -533,7 +540,24 @@ sub place_in {
     my $path = readlink($dir) // return;
     $f = adopt($path, "$path/$name") && $known{"$s[0] $s[1]"} or return;
   }
+  return ($f->{copy}, $name, "/proc/self/fd/$f->{copy}{open}") if $f->{copy} && $name eq 'config.lock';
   return ($f, $name, $dir, $f->{never}{$name});
+}
+# The settings of a repository are closed, but not which remote branch belongs to a branch, and Git keeps both in one file.
+# So the command changes a copy, as with bubblewrap, and GoodVibes saves from there what it may. Git makes a new file, which
+# then takes the place of the old one: that happens beside the copy. Once there is something in it, the command sees the copy.
+sub copy_of {
+  my ($f) = @_;
+  $f->{copy}{is_used} = 1;
+  see_all();
+  return ($f->{copy}, "/proc/self/fd/$f->{copy}{open}");
+}
+sub settings_at {
+  my ($open, $changes) = @_;
+  my $real = readlink("/proc/self/fd/$open") // return;
+  my $f = $real =~ s{/config\z}{} && $folder_at{$real};
+  return unless $f && $f->{copy} && ($changes || $f->{copy}{is_used});
+  return (copy_of($f))[1] . '/config';
 }
 sub allowed { my ($f, $name, $dir, $is_closed) = place_of(@_); return $f && !$is_closed ? ($f, $name, $dir) : () }
 
@@ -777,7 +801,9 @@ sub open_here {
       return unless $f && ($f->{unread} || $f->{own});
     }
   } elsif (-c _) { $path = terminal($open, @s) // return }
-  else { return unless -f _ && (() = place_of_open($open, $flags & 3)) }
+  elsif (!-f _) { return }
+  elsif (defined(my $copy = settings_at($open, $flags & 3))) { $path = $copy }
+  else { return unless () = place_of_open($open, $flags & 3) }
   $open = syscall($n{openat}, -100, $path, $flags & ~($n{nofollow} | 0100) | 0x80100, 0);
   return $! + 0 if $open < 0;
   note_terminal($path, $open) if $path =~ m{/ptmx\z};
@@ -820,6 +846,7 @@ sub make_file {
   }
   for ($flags & 0100 ? 1 .. 5 : ()) {
     my ($f, $name, $dir, $is_closed) = place_of($folder, $at) or last;
+    last if $is_closed && $f->{copy} && $name eq 'config' && !($flags & 0200);
     return if $is_closed;
     my $path = "$dir/$name";
     if ($flags & 0200 ? is_there($f, $name, $dir) : lstat $path) { return 17 if $flags & 0200; last }
@@ -984,6 +1011,7 @@ sub move {
   my ($folder, $at, $to_folder, $to_at, $flags) = @_;
   my ($f, $from, $dir, $is_closed) = place_of($folder, $at);
   my ($g, $to, $to_dir, $is_closed_to) = place_of($to_folder, $to_at);
+  if ($is_closed_to && $g->{copy} && $to eq 'config' && !$flags) { ($g, $to_dir) = copy_of($g); $is_closed_to = 0 }
   return if $is_closed || $is_closed_to || !$f && !$g;
   if (!$f || !$g) {
     # The rights of a folder stay behind when something leaves it. A file is opened here then, but another folder can't be
@@ -1003,6 +1031,7 @@ sub move {
   tell_taken($g, $to) if defined $is_own_to && !$is_own_to;
   return if !$is_own || defined $is_own_to && !$is_own_to;
   my ($path, $path_to) = ("$dir/$from", "$to_dir/$to");
+  if ($g->{is_copy}) { lstat $path; return unless -f _ }
   claim($g, $to, id_of($path)) or return 5 if $g->{own};
   claim($f, $from, id_of($path_to)) or return 5 if $f->{own} && $flags & 2 && $is_own_to;
   my $aside = $is_own_to && !$flags ? put_aside($path_to) : undef;
@@ -1031,7 +1060,23 @@ sub act_more {
   return start_program($here, $given[0], 0) if $number == $n{execve};
   return start_program($given[0], $given[1], $given[4]) if $number == $n{execveat};
   return shorten(@given) if $number == $n{truncate};
+  return change_mode(@given[0 .. 2], $number == $n{fchmodat2} ? $given[3] : 0) if $number == $n{fchmodat} || $number == $n{fchmodat2};
+  return change_mode($here, @given[0, 1], 0) if defined $n{chmod} && $number == $n{chmod};
   return;
+}
+# Landlock has no rights for this. So it is done here, where the command may write.
+sub change_mode {
+  my ($folder, $at, $mode, $flags) = @_;
+  my $path = path_at($at) // return;
+  my ($f, $name, $dir) = $path =~ m{(?:\A|/)config\.lock\z} ? place_in($folder, $path) : ();
+  if ($f && $f->{is_copy}) { $path = "$dir/$name" }
+  else {
+    my $open = refer($folder, $at, $flags & 0x100 ? $n{nofollow} : 0) // return;
+    $path = "/proc/self/fd/$open";
+    return if -c $path;
+    return 13 unless may_use(readlink($path) // '', 1);
+  }
+  return chmod($mode & 07777, $path) ? 0 : $! + 0;
 }
 
 sub make_link {
@@ -1181,13 +1226,14 @@ sub has_name {
   while ($of_session =~ /^(\d+) $text$/mg) { return 1 if index($all, " $1 $name\n") >= 0 }
   return 0;
 }
-# Whether the command has all rights to what is at this path, or may read it.
+# Whether the command has all rights to what is at this path, or, without $changes, may read it.
 sub may_use {
-  my ($path) = @_;
+  my ($path, $changes) = @_;
   while ($path =~ m{\A(.*)/([^/]+)\z}s) {
     my ($above, $name) = ($1, $2);
     my @s = stat $path;
-    return 1 if @s && is_on_list(@s);
+    my $kind = @s ? is_on_list(@s) : undef;
+    return !$changes || $kind eq 'rw' if $kind;
     if (my $f = $folder_at{$above}) {
       return 0 if $f->{never}{$name};
       return 1 if !$f->{own} || is_own($f, $name, $above);
@@ -1250,11 +1296,12 @@ sub now { syscall($n{clock_gettime}, 1, $clock); my ($second, $part) = unpack 'q
 /**
  * One line of the list. `ro`, `rw`: a file or a folder with everything in it. `read`: only to read files in it. `list`: only
  * to list it and the folders in it. `above`: a folder that can be listed, but not what is in it. `instead`: which one is
- * shown in its place. `set`: a variable for the command. `first`: a folder that comes first on `PATH`. `tmpdir`: where the
- * command's temporary files go. `tmux`: a folder in `/tmp` to be made, for the sockets of tmux.
+ * shown in its place. `settings`: after a Git folder that is `held`, the folder with the copy of its settings that the
+ * command changes instead. `set`: a variable for the command. `tmpdir`: where the command's temporary files go. `tmux`: a
+ * folder in `/tmp` to be made, for the sockets of tmux.
  */
 export type LandlockEntry = readonly [
-  kind: 'abi' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'first' | 'tmpdir' | 'tmux',
+  kind: 'abi' | 'ro' | 'rw' | 'read' | 'list' | 'above' | 'instead' | 'held' | 'unread' | 'settings' | 'never' | 'later' | 'shared' | 'names' | 'taken' | 'pool' | 'brief' | 'set' | 'tmpdir' | 'tmux',
   value: string,
 ];
 

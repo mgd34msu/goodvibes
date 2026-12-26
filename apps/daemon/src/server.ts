@@ -1164,11 +1164,18 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     cleanupRefs.drivers = drivers;
     cleanupRefs.nativeDriver = nativeDriver;
     cleanupRefs.claudeDriver = claudeDriver;
-    const connections = nativeDriver && new Connections(join(dataDir, 'providers.json'), secrets, nativeDriver, (id) =>
-      RESERVED_BUILTIN_PROVIDER_IDS.has(id)
-      || DriverIdSchema.safeParse(id).success
-      || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id)
-      || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id));
+    const connections = nativeDriver && new Connections({
+      path: join(dataDir, 'providers.json'),
+      secrets,
+      native: nativeDriver,
+      isTaken: (id) =>
+        RESERVED_BUILTIN_PROVIDER_IDS.has(id)
+        || DriverIdSchema.safeParse(id).success
+        || parseLocalEnvEndpoints(process.env).some((endpoint) => endpoint.id === id)
+        || pluginHost.listProviders().some(({ name }) => name.toLowerCase() === id),
+      onChanged: () => { if (!sink.isClosed()) auth.broadcastCustomEvent({ type: 'connections.updated' }, { adminOnly: true }); },
+      stopped: daemonShutdownAbort.signal,
+    });
     harnessProviderService.stopSessions = (driverId, { acpAgentId }) => programActivities.closeProgram({ driverId, acpAgentId });
     const modelChoices = new ModelChoices(sink, engine, harnessProviderService, programAccounts);
     engine.setNewSessionOptions(({ driverId, model, acpAgentId }) =>
@@ -1624,6 +1631,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     attachDistributedAndExecutionServices(daemonCtx, cleanupRefs);
     // Only now is the list of ACP agents there.
     readDriverStatuses();
+    connections?.start();
 
     const mcpManager = createDaemonMcpManager(daemonCtx);
     daemonCtx.connectAndPersistMcpServer = mcpManager.connectAndPersistMcpServer;

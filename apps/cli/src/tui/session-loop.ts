@@ -90,7 +90,7 @@ import {
   openPluginsWorkspaceModal,
   refreshPluginCommandsLive,
 } from './modal-keys/plugins-panels.ts';
-import { openConnection } from './connections.ts';
+import { openConnection, refreshConnections } from './connections.ts';
 import { searchMemories } from './modal-keys/inspector-items.ts';
 import {
   filterProviderModalEntries,
@@ -2939,6 +2939,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (reconnectedNow || st.mailChanges !== prevState.mailChanges) refreshMails(tui, actions);
     tellPages(tui, reconnectedNow, st, prevState);
     if (reconnectedNow || st.fleet !== prevState.fleet) refreshSchedules(tui, actions, reconnectedNow ? undefined : prevState.fleet);
+    if (reconnectedNow || st.connectionChanges !== prevState.connectionChanges) void refreshConnections(tui, actions);
     if (reconnectedNow) refreshDecisionModel(tui, actions);
     syncSpinner();
     if (!reconnectedNow && !gapSnapshotArrived && isStreamingOnlyStateDelta(prevState, st, tui.activeSessionId)) return;

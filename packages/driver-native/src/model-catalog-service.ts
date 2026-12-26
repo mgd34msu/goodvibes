@@ -883,6 +883,12 @@ export class ModelCatalogService {
     this.lastReports.set(pid, { providerId: pid, count: models.length, source: 'live', added: 0, removed: 0, listedAt: fetchedAt });
   }
 
+  /** The list of a connection, as long as it is the one of `account`. */
+  connectionList(providerId: string, account: string): Pick<ProviderModelsCacheFile, 'models' | 'fetchedAt'> | undefined {
+    const saved = this.loadProviderCacheFromDisk(providerId);
+    return saved?.account === account ? saved : undefined;
+  }
+
   /** Drops what is known about the models of a provider that is gone or was changed. */
   forgetList(providerId: string): void {
     const pid = providerId.toLowerCase();

@@ -23,9 +23,9 @@ A provider has one key or one sign-in; a new one takes its place. Keys are typed
 A proxy (LiteLLM and others) or a model server of your own is a connection. In the web app connections are under **Settings → Providers → Connections**, in the terminal app at the top of `/providers`. **Add a connection** needs an address on this computer, in your network or on the internet, and a key if the server wants one:
 
 - The address may be written short (`localhost:4000`) or copied from an example request. GoodVibes finds out the format (OpenAI, Anthropic or Gemini) and adds `/v1` where it is needed.
-- When you save, GoodVibes reads the list of models of the address and says how many there are, or why it could not read them. Type in the names of the models if there is no list. A connection is also saved when its server does not answer.
+- A connection is saved at once, also when its server is off. GoodVibes then reads the list of models of the address. Until that is done the connection says that it is being checked, afterwards how many models it has, or why they could not be read. Type in the names of the models if there is no list.
 - Its models are in the model picker at once, as `<id>/<model>`. The id is made from the name when you add the connection and stays when you change the name.
-- **Test** asks the server whether it answers and takes the key. **Edit** and **Remove** are beside it. Removing one deletes its key. Conversations with its models stay.
+- **Test** asks the server whether it answers and takes the key. **Stop** ends a test that takes too long. **Edit** and **Remove** are beside it. Removing one deletes its key. Conversations with its models stay.
 - The key is stored encrypted, not in the file, and belongs to the server it was given for. When you change the address to another server, the key is not sent there, and the form says so. Change it back, and the key is used again.
 
 The agent lists connections with `connections_list`, and adds, changes and removes them with `connections_change`. The second one counts as a network action at your autonomy level.

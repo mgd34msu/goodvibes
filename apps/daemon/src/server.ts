@@ -144,6 +144,7 @@ import {
 import { NoRoomForCopyError } from './database-backup.ts';
 import { FailedModules } from './failed-modules.ts';
 import { FinishedTurns } from './finished-turns.ts';
+import { getReadyForPages } from './http/loopback-uid.ts';
 import { createDaemonHttpRouter } from './http-router.ts';
 import { CutOffWork } from './cut-off-work.ts';
 import { hasConversation } from './driver-reopen.ts';
@@ -1840,6 +1841,7 @@ async function start(options: DaemonOptions, mayGoBack: boolean): Promise<Runnin
     bootTimer.endPhase('listenMs');
     cleanupRefs.server = server;
     preview.setDaemonServedPort(server.port ?? requestedPort);
+    if (!options.checkStartOnly) getReadyForPages(daemonCtx);
 
     // Record the crash-rollback start attempt ONLY AFTER the HTTP/WS listener binds successfully so
     // unrelated startup failures such as port conflicts (EADDRINUSE) never trigger binary rollback.

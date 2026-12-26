@@ -1,8 +1,7 @@
-import { accessSync, constants, existsSync } from 'node:fs';
-import { copyFile } from 'node:fs/promises';
+import { accessSync, constants } from 'node:fs';
 import { join } from 'node:path';
 import { removeTreeSync } from '@goodvibes/sandbox';
-import { joinNames, listAllGit, listGit, look, nameText, placeOf } from './file-names.ts';
+import { copyIndex, joinNames, listAllGit, listGit, look, nameText, placeOf } from './file-names.ts';
 import { discoverRepoLayout } from './hardening.ts';
 import { createTempCheckpointIndexDir, execHardenedGit, type GitExecOptions } from './index.ts';
 
@@ -167,7 +166,7 @@ export async function compareReadable<T>(
     try {
       const index = join(dir, 'index');
       const inUse = options.env?.['GIT_INDEX_FILE'] ?? join(discoverRepoLayout(cwd).gitDir ?? '', 'index');
-      if (existsSync(inUse)) await copyFile(inUse, index);
+      await copyIndex(inUse, index);
       const without: GitExecOptions = {
         ...options, env: { ...options.env, GIT_INDEX_FILE: index }, extraRwBinds: [...(options.extraRwBinds ?? []), dir],
       };

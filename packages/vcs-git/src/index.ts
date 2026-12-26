@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
-import { copyFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
@@ -35,13 +34,13 @@ import { findFilesToKeep, nameTogether, readCheckpoint } from './checkpoint-note
 import { createHiddenCheckpoint, listIgnoredTrackedFiles } from './checkpoints.ts';
 import { hashSizeOf, listTree, putFilesBack } from './exact-files.ts';
 import {
-  findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, isSafeName, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look, moveFile,
+  copyIndex, findNameBytes, folderOf, isDamagedName, isDotGitSegmentAlias, isSafeName, joinNames, listAllGit, listChangedFiles, listGit, listNameBytes, look, moveFile,
   nameText, onNames, placeOf, readGit, textName,
 } from './file-names.ts';
 import { findHunkBytes, HUNK_PLACE, readPatchName, writePatchName, type PatchName } from './hunk-patch.ts';
 import { createFolderLookup, createNestedRepositoryLookup, findRepositoriesBelow, isRepositoryDir } from './nested-repositories.ts';
 import { UserCommits, type UserCommitOptions } from './commits.ts';
-import { canBeSparse, keepLeftOutFiles } from './sparse-checkout.ts';
+import { addToIndex, canBeSparse, keepLeftOutFiles } from './sparse-checkout.ts';
 import { describeSubmoduleWork, filesHiddenFromStatus, findWorkNotInStatus, type SubmoduleWork } from './submodules.ts';
 import { whenAllEnded } from './when-all-ended.ts';
 import { inspectWorktreeLoss, type LinkedWorktree } from './worktree-loss.ts';
@@ -1189,8 +1188,13 @@ export async function getGitChanges(
   let anyNew = false;
   /** Folders with a repository of their own, which end with a slash. Git would take in the repository itself. */
   const repositories: string[] = [];
-  await listGit(safeCwd, ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', ...where], c, (name) => {
-    if (name.endsWith('/')) repositories.push(name.slice(0, -1));
+  /** The versions of files in conflict, each with its content. */
+  const inConflict: [name: string, content: string][] = [];
+  const list = ['--literal-pathspecs', 'ls-files', '-t', '--others', '--unmerged', '--exclude-standard', '--full-name', '-z', ...where];
+  await listGit(safeCwd, list, c, (entry) => {
+    const [, content, name] = /^M ([^\t]*)\t([^]*)$/.exec(entry) ?? [];
+    if (content !== undefined && name !== undefined) inConflict.push([name, content]);
+    else if (entry.endsWith('/')) repositories.push(entry.slice(2, -1));
     else anyNew = true;
   });
   if (!anyNew) return readChanges(safeCwd, [...against, ...where], c);
@@ -1198,15 +1202,23 @@ export async function getGitChanges(
   try {
     const index = join(tmpDir, 'index');
     const { gitDir } = discoverRepoLayout(safeCwd);
-    if (gitDir && existsSync(join(gitDir, 'index'))) await copyFile(join(gitDir, 'index'), index);
-    // Each file by its name would take Git minutes when there are very many.
-    const list = join(tmpDir, 'new-files');
-    writeFileSync(list, joinNames([
-      ...where.slice(1).map((path) => Buffer.from(path === '.' ? path : `:(literal)${path}`, 'utf8')),
-      ...repositories.map((name) => Buffer.from(`:(exclude,literal)${name}`, 'latin1')),
-    ]));
+    if (gitDir) await copyIndex(join(gitDir, 'index'), index);
     const opts: GitExecOptions = { ...c, env: { GIT_INDEX_FILE: index }, extraRwBinds: [tmpDir] };
-    const added = await git(safeCwd, ['add', '--intent-to-add', '--ignore-errors', `--pathspec-from-file=${list}`, '--pathspec-file-nul'], opts);
+    // Each file by its name would take Git minutes when there are very many. By its folder, Git goes over the files it
+    // knows there as well: it leaves the entries of changed ones alone, and with `--ignore-removal` those of deleted ones.
+    // But it would put an empty file in the place of all versions of one in conflict, so those are not there meanwhile.
+    await addToIndex(safeCwd, inConflict.map(([name, content]) => [name, content.replace(/^\d+/, '0')]), opts);
+    const files = join(tmpDir, 'new-files');
+    writeFileSync(files, joinNames([
+      ...where.slice(1).map((path) => Buffer.from(path === '.' ? path : `:(literal)${path}`, 'utf8')),
+      ...[...repositories, ...new Set(inConflict.map(([name]) => name))].map((name) => Buffer.from(`:(top,exclude,literal)${name}`, 'latin1')),
+    ]));
+    const added = await git(
+      safeCwd,
+      ['add', '--intent-to-add', '--ignore-removal', '--ignore-errors', `--pathspec-from-file=${files}`, '--pathspec-file-nul'],
+      opts,
+    );
+    await addToIndex(safeCwd, inConflict, opts);
     // Git takes no file with a name like "git~1", for example.
     const notTaken = added.ok ? [] : (await listAllGit(safeCwd, ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', ...where], opts))
       .filter((name) => !name.endsWith('/')).map(nameText);

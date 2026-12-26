@@ -133,6 +133,9 @@ describe('vcs-git', () => {
       expect(counts).toBeUndefined();
       expect(await getGitDiff(dir, undefined, 'staged')).toBe(stagedBefore);
       expect((await getGitStatus(dir)).files.find((f) => f.path === 'new.txt')?.indexStatus).toBe('?');
+      // And a deleted file stays in there beside them
+      rmSync(join(dir, 'file.txt'));
+      expect((await getGitChanges(dir, 'unstaged')).diff).toContain('--- a/file.txt\n+++ /dev/null');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

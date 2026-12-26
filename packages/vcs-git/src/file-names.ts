@@ -1,4 +1,5 @@
 import { copyFileSync, lstatSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { copyFile, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { removeTreeSync } from '@goodvibes/sandbox';
 import {
@@ -190,6 +191,18 @@ export async function onNames<T>(
 /** Names for Git's `--pathspec-file-nul`. */
 export function joinNames(names: readonly Buffer[]): Buffer {
   return Buffer.concat(names.flatMap((name) => [name, Buffer.from([0])]));
+}
+
+/**
+ * Copies the index at `from`, if there is one. The copy keeps its time: Git reads each file again that has changed as
+ * late as the index itself, and with a later time it would take a file changed right after `git add` for an unchanged one.
+ */
+export async function copyIndex(from: string, to: string): Promise<void> {
+  const index = look(from);
+  if (!index) return;
+  await copyFile(from, to);
+  const time = Math.floor(index.mtimeMs / 1000);
+  await utimes(to, time, time);
 }
 
 /** Moves a file or link, also to another disk. */

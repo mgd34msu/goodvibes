@@ -413,7 +413,6 @@ const adopt = (path, changed) => {
     return folderAt.get(path);
   }
 };
-const openIn = (dir, name) => call("openat2", Number(dir.slice(14)), name, new BigUint64Array([BigInt(0x280000 | n.nofollow), 0n, 4n]), 24);
 ${BUN_TREES}
 // A folder somewhere in the one of a worktree, or that one itself.
 const adoptInTrees = (f, path) => {
@@ -427,7 +426,7 @@ const adoptInTrees = (f, path) => {
 const treeAt = (t) => "/proc/self/fd/" + t.open;
 const treePath = (t) => readlink(treeAt(t)) ?? "";
 const beginTree = (t) => {
-  const open = openIn(treeAt(t.above), t.tree);
+  const open = openExactlyIn(treeAt(t.above), t.tree);
   lookAfter(open, t);
   return open >= 0;
 };
@@ -895,7 +894,7 @@ const makeFolder = (folder, at, mode) => {
   if (taken !== undefined) return taken;
   if (!withUmask(umask, () => does("mkdir", path, mode & 0o7777))) return error;
   // The command has no rights there, so what it makes in it is made here too.
-  const open = openIn(dir, name);
+  const open = openExactlyIn(dir, name);
   if (open < 0) return 0;
   if (f.own) claim(f, name, idOf(open).id);
   lookAfter(open, next ?? { never: new Map(), isUnread: f.isUnread || Boolean(f.own), isNew: true });

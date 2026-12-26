@@ -24,6 +24,7 @@ import { GIT_COMMAND_FOLDER, GitFolderCopy, watchGits, writeGitCommand, type Git
 import { GATES, GitReports } from './git-reports.ts';
 import { GitSettingsCopy } from './git-settings.ts';
 import { GitSteps, STEPS } from './git-steps.ts';
+import { openOrMakeFolder } from './held-folder.ts';
 import type { Mount, WatchedFolder } from './mounts.ts';
 import { freeNameBeside, moveToFreeName } from './move-entry.ts';
 import { isStandInContentPath, listStandInRoots } from './paths.ts';
@@ -151,7 +152,7 @@ function withFolder<T>(path: string, use: (at: string) => T): T {
 
 /** The same for a folder known by its real path. It is made if it doesn't exist, and refused if it is no longer there. */
 function withRealFolder<T>(path: string, use: (at: string) => T): T {
-  if (!lstatOrNull(path)) mkdirSync(path, { recursive: true });
+  if (!lstatOrNull(path)) openOrMakeFolder(path).close();
   return withFolder(path, (at) => {
     if (readlinkSync(at) !== path) throw new Error(`${path} is not the same folder any more`);
     return use(at);
@@ -826,7 +827,9 @@ export class StandInFolders {
     const note = `${folder.path}.part`;
     try {
       const part = readFileSync(note, 'utf8');
-      if (dirname(part) === folder.target && /^\..*\.from-command$/.test(basename(part))) rmSync(part, { force: true });
+      if (dirname(part) === folder.target && /^\..*\.from-command$/.test(basename(part)) && lstatOrNull(part)) {
+        withRealFolder(folder.target, (real) => rmSync(join(real, basename(part)), { force: true }));
+      }
       unlinkSync(note);
     } catch {
       // There is none.

@@ -414,7 +414,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     if (parsed.output === 'json' || parsed.output === 'stream-json') {
       out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
     } else {
-      const wasStopped = err instanceof Error && err.name === 'StoppedCallError';
+      const wasStopped = err instanceof Error && (err.name === 'StoppedCallError' || err.name === 'StoppedWaitingError');
       errOut(`${wasStopped ? '' : 'Error: '}${stripAllAnsi(msg)}\n`);
     }
     return 1;

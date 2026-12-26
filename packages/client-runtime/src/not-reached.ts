@@ -25,6 +25,20 @@ export class LostAnswerError extends Error {
   }
 }
 
+/** The person no longer waits for a call that was not stopped, or not yet. */
+export class StoppedWaitingError extends Error {
+  constructor(whatOfTheWork: string) {
+    super(`Stopped waiting. ${whatOfTheWork}`);
+    this.name = 'StoppedWaitingError';
+  }
+}
+
+/** What is said after a call that ended with an error: `what` was not done, and why. One nobody waits for any more may still be done. */
+export function whyNotDone(what: string, err: unknown): string {
+  const reason = err instanceof Error ? err.message : String(err);
+  return err instanceof StoppedWaitingError ? reason : `${what}: ${reason}`;
+}
+
 /** The service has begun to start and says what it is doing. */
 export class StillStartingError extends Error {
   override readonly name = 'StillStartingError';

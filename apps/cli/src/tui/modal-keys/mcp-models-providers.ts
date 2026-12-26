@@ -1,4 +1,4 @@
-import { whyNotLoaded } from '@goodvibes/client-runtime';
+import { whyNotDone, whyNotLoaded } from '@goodvibes/client-runtime';
 import {
   deletedKeyNote,
   hiddenPartLine,
@@ -64,6 +64,7 @@ import {
   clearModalConfirm,
   bumpMcpFormGen,
   reconcileProviderSelection,
+  tellFailure,
   tellOutcome,
 } from './loaders.ts';
 
@@ -108,7 +109,7 @@ function reconnectMcp(tui: TuiSessionState, actions: TuiSessionActions, wm: McpS
       const read = await readMcpServers(tui);
       if (tui.closed || tui.hostGen !== hostGen) return;
       if (tui.activeWorkspaceModal === wm && tui.mcpLoadSeq === ticket) showMcpServers(wm, read);
-      tellOutcome(tui, actions, wm, failedNotice, `"${id}" could not be connected again: ${err instanceof Error ? err.message : String(err)}`);
+      tellFailure(tui, actions, wm, `"${id}" could not be connected again`, err);
     })
     .finally(() => {
       setModalInFlight(wm, opKey, false);
@@ -169,7 +170,7 @@ export function handleMcpModalKey(
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          tellOutcome(tui, actions, wm, failedNotice, `"${id}" could not be removed: ${err instanceof Error ? err.message : String(err)}`);
+          tellFailure(tui, actions, wm, `"${id}" could not be removed`, err);
         })
         .finally(() => {
           setModalInFlight(wm, opKey, false);
@@ -309,7 +310,7 @@ export function handleMcpModalKey(
           })
           .catch((err) => {
             if (tui.closed || tui.hostGen !== hostGen) return;
-            tellOutcome(tui, actions, wm, failedNotice, `"${id}" could not be saved: ${err instanceof Error ? err.message : String(err)}`);
+            tellFailure(tui, actions, wm, `"${id}" could not be saved`, err);
           })
           .finally(() => {
             setModalInFlight(wm, 'mcp:save', false);
@@ -460,7 +461,7 @@ export function handleMcpModalKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        tellOutcome(tui, actions, wm, failedNotice, `The MCP servers of .mcp.json could not be taken over: ${err instanceof Error ? err.message : String(err)}`);
+        tellFailure(tui, actions, wm, 'The MCP servers of .mcp.json could not be taken over', err);
       })
       .finally(() => {
         setModalInFlight(wm, 'mcp:import', false);
@@ -583,7 +584,7 @@ export function handleModelModalKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(`The model could not be chosen: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(whyNotDone('The model could not be chosen', err));
       });
   } else if (ev.ctrl && ev.name === 'g') {
     const order: readonly ModelGroupBy[] = ['provider', 'family', 'pricingTier', 'qualityTier'];
@@ -1051,7 +1052,7 @@ export function handleDriversModalKey(
       })
       .catch((err) => {
         if (tui.closed || tui.hostGen !== hostGen) return;
-        actions.setTransientStatus(`This chat could not be switched to ${picked.displayName}: ${err instanceof Error ? err.message : String(err)}`);
+        actions.setTransientStatus(whyNotDone(`This chat could not be switched to ${picked.displayName}`, err));
       });
   } else if (!ev.ctrl && !ev.alt) {
     const driver = wm.drivers[wm.selectedIndex];

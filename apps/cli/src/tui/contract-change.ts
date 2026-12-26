@@ -10,6 +10,7 @@ import {
   LostAnswerError,
   nameOfProgram,
   newIdempotencyKey,
+  StoppedWaitingError,
   unchangeableReason,
   type ChangeableContract,
   type ContractAttemptState,
@@ -293,7 +294,7 @@ function save(tui: TuiSessionState, actions: Actions, screen: ContractChangeScre
     screen.statusNotice = failure(err);
     if (isShown()) actions.renderNow();
     else if (isHere()) {
-      const wasRefused = !(err instanceof LostAnswerError);
+      const wasRefused = !(err instanceof LostAnswerError || err instanceof StoppedWaitingError);
       tellAfterLeaving(tui, actions, `Your changes to "${before.title}"${wasRefused ? ' were not saved, and' : ''} are still in it: ${messageOf(err)}`, failedNotice);
     }
   }).finally(spendAgain);

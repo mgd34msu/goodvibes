@@ -8,6 +8,7 @@ import {
   isUnknownMethod,
   loadConnections,
   loadDecisionModel,
+  whyNotDone,
   whyNotLoaded,
 } from '@goodvibes/client-runtime';
 import {
@@ -474,7 +475,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const changed = choice.modelId ? `"${choice.modelId}" answers from now on` : `${programTitle(program)} takes the model it chooses itself`;
       setTransientStatus(notice ? `${changed}. ${notice}` : changed);
     } catch (err) {
-      setTransientStatus(`The model stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(whyNotDone('The model stays as it was', err));
     }
   };
 
@@ -496,7 +497,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       await setSessionEffort(tui.client, session, picked.id);
       setTransientStatus(`Reasoning effort: ${picked.id}`);
     } catch (err) {
-      setTransientStatus(`The reasoning effort stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(whyNotDone('The reasoning effort stays as it was', err));
     }
   };
 
@@ -521,7 +522,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       await tui.client.call('settings.set', { key: SPEECH_LANGUAGE_SETTING, value: picked.id });
       setTransientStatus(`Language you speak: ${picked.id ? speechLanguageName(picked.id) : AUTOMATIC_LANGUAGE}`);
     } catch (err) {
-      setTransientStatus(`The language stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+      setTransientStatus(whyNotDone('The language stays as it was', err));
     }
   };
 
@@ -1058,7 +1059,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         ) {
           return;
         }
-        wm.statusNotice = failedNotice(isUnknownMethod(err) ? OLDER_SERVICE : `The sign-in did not begin: ${err instanceof Error ? err.message : String(err)}`);
+        wm.statusNotice = isUnknownMethod(err) ? failedNotice(OLDER_SERVICE) : failure(err, 'The sign-in did not begin');
         renderNow();
       });
   };
@@ -2638,7 +2639,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           setTransientStatus(`Permission mode: ${appliedMode}${clampedNote}`);
         } catch (err) {
           if (!tui.closed && tui.hostGen === hostGen && autonomyApplySeq === modeSeq) {
-            setTransientStatus(`The permission mode stays as it was: ${err instanceof Error ? err.message : String(err)}`);
+            setTransientStatus(whyNotDone('The permission mode stays as it was', err));
           }
         }
       }
@@ -2836,7 +2837,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         })
         .catch((err) => {
           if (tui.closed || tui.hostGen !== hostGen) return;
-          setTransientStatus(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`);
+          setTransientStatus(stripAllAnsi(whyNotDone("Your answer didn't arrive", err)));
         })
         .finally(() => {
           if (tui.hostGen !== hostGen) return;
@@ -2892,7 +2893,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
           if (tui.closed || tui.hostGen !== hostGen || tui.sessionSwitchGen !== switchGen) return;
           showNote(
             tui,
-            `Your answer to the plugin ${activePrompt.pluginId} didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}`,
+            stripAllAnsi(whyNotDone(`Your answer to the plugin ${activePrompt.pluginId} didn't arrive`, err)),
             true,
           );
           if (tui.pendingPluginPrompts.length > 0) {

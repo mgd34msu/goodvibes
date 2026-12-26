@@ -1,5 +1,5 @@
 import { relative, resolve } from 'node:path';
-import { channelListener, contractRounds, isUnknownMethod, missingSecretsText, readWholeList, unchangeableReason, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
+import { channelListener, contractRounds, isUnknownMethod, missingSecretsText, readWholeList, unchangeableReason, whyNotDone, whyNotLoaded, type ChangeableContract, type MessagingChannel } from '@goodvibes/client-runtime';
 import {
   hookEndText,
   parseDiffLines,
@@ -33,7 +33,7 @@ import {
 } from '../modals.ts';
 import { loadChangedFiles } from '../git-changes.ts';
 import { describeTool } from '../tool-words.ts';
-import type { doneNotice } from '../modals/notice.ts';
+import { failure, type doneNotice } from '../modals/notice.ts';
 import { PRESS_AGAIN_MS } from '../one-press.ts';
 import { WORKTREES_OVER_SSH } from '../setting-switches.ts';
 import { sessionFolder, type ActiveWorkspaceModal, type TuiSessionActions, type TuiSessionState } from '../tui-state.ts';
@@ -743,6 +743,18 @@ export function tellOutcome(
 ): void {
   if (tui.activeWorkspaceModal === wm) wm.statusNotice = mark(text);
   actions.setTransientStatus(text);
+}
+
+/** The same for a call that ended with an error. */
+export function tellFailure(
+  tui: TuiSessionState,
+  actions: Pick<TuiSessionActions, 'setTransientStatus'>,
+  wm: Extract<ActiveWorkspaceModal, { statusNotice?: string | undefined }>,
+  what: string,
+  err: unknown,
+): void {
+  if (tui.activeWorkspaceModal === wm) wm.statusNotice = failure(err, what);
+  actions.setTransientStatus(whyNotDone(what, err));
 }
 
 export function isModalInFlight(wm: ActiveWorkspaceModal, opKey: string): boolean {

@@ -17,6 +17,7 @@ import {
   stateWords,
   unofferedApprovalText,
   versionLine,
+  whyNotDone,
   type GoodVibesClient,
   type ProgramRpcCall,
   type RestoreAnswer,
@@ -2222,7 +2223,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         const writeLine = (text: string): void => ctx.write(`${sanitizeDisplayText(text)}\n`);
         if (args.length === 0) {
           // An update can wait for a long reply, and the next message must not wait for the update.
-          void writeUpdate(call, writeLine).catch((err) => writeLine(`The update failed: ${err instanceof Error ? err.message : String(err)}`));
+          void writeUpdate(call, writeLine).catch((err) => writeLine(whyNotDone('The update failed', err)));
           return;
         }
         await writeUntoldEnd(call, writeLine);

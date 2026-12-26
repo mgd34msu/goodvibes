@@ -10,6 +10,7 @@ import {
   secretEndText,
   secretPromptIn,
   unofferedApprovalText,
+  whyNotDone,
   type GoodVibesClient,
 } from '@goodvibes/client-runtime';
 import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
@@ -134,7 +135,7 @@ const MODELS_WAIT_MS = 15_000;
 const AGENTS_NOT_READ = 'The agents could not be read';
 
 /** What didn't work, and why. */
-const failedLine = (what: string, err: unknown): string => `${what}: ${sanitizeDisplayText(err instanceof Error ? err.message : String(err))}\n`;
+const failedLine = (what: string, err: unknown): string => `${sanitizeDisplayText(whyNotDone(what, err))}\n`;
 
 export interface PendingLineScopeConfirm {
   readonly approvalId: string;
@@ -432,11 +433,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         if (activeClient.getState().connection !== 'connected') writeInline('\nNo connection. Your message goes out once it is back.\n');
       },
       onFailed: (err) => {
-        const reason = stripAllAnsi(err instanceof Error ? err.message : String(err));
+        const reason = stripAllAnsi(err instanceof Error ? err.message : String(err)).replace(/\.$/, '');
         const start = sanitizeDisplayText(text.length > 80 ? `${firstChars(text, 80)}…` : text);
         writeInlineErr(unansweredMessage(activeClient, sessionId, text)
           ? `\nNo answer to "${start}": ${reason}. If it is not in the conversation, send it again.\n`
-          : `Error: ${reason}\n`);
+          : `${failureText(err)}\n`);
         repaintPromptFn?.();
       },
     };
@@ -972,7 +973,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           writeInline(value === null ? '[Refused]\n' : '[Secret sent]\n');
         } catch (err) {
           answeredSecrets.delete(prompt.id);
-          writeInlineErr(`That didn't reach the agent: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          writeInlineErr(failedLine("That didn't reach the agent", err));
         }
       }
       const next = wantedSecret();
@@ -1473,7 +1474,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               state.activeAutonomyLevel = prevAutonomy;
               state.activeModeOverride = prevMode;
               printStatus();
-              writeInline(`The autonomy level stays as it was: ${err instanceof Error ? err.message : String(err)}\n`);
+              writeInline(failedLine('The autonomy level stays as it was', err));
             }
           }
           return null;
@@ -1563,7 +1564,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
               state.activeAutonomyLevel = prevAutonomy;
               state.activeModeOverride = prevMode;
               printStatus();
-              writeInline(`The permission mode stays as it was: ${err instanceof Error ? err.message : String(err)}\n`);
+              writeInline(failedLine('The permission mode stays as it was', err));
             }
           }
           return null;
@@ -1773,7 +1774,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         .catch((err) => {
           state.activeAutonomyLevel = prevAutonomy;
           state.activeModeOverride = prevMode;
-          writeInlineErr(`\nThe autonomy level stays as it was: ${err instanceof Error ? err.message : String(err)}\n`);
+          writeInlineErr(`\n${failedLine('The autonomy level stays as it was', err)}`);
         })
         .finally(() => {
           printStatus();
@@ -1871,7 +1872,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             writeInline(`\n${exactCh === 'n' ? 'Denied' : approvedText(res?.scope)}: ${sanitizeDisplayText(candidateApproval.toolName)}\n`);
             safePrompt();
           }).catch((err) => {
-            writeInlineErr(`\nYour answer didn't arrive: ${err instanceof Error ? err.message : String(err)}\n`);
+            writeInlineErr(`\n${failedLine("Your answer didn't arrive", err)}`);
             safePrompt();
           }).finally(() => {
             spendAgain();
@@ -1905,7 +1906,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       }
       if (key.ctrl && (key.name === 'k' || key.name === 'p')) {
         void openCommandPaletteModal().catch((err) => {
-          writeInlineErr(`\nThat didn't work: ${err instanceof Error ? err.message : String(err)}\n`);
+          writeInlineErr(`\n${failedLine("That didn't work", err)}`);
           safePrompt();
         });
         return;
@@ -2042,7 +2043,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
           });
           writeInline(parsedAnswer.cancelled ? '[The plugin got no answer]\n' : '[The plugin has your answer]\n');
         } catch (err) {
-          writeInlineErr(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          writeInlineErr(failedLine("Your answer didn't arrive", err));
         }
         if (pendingPluginPrompts.length > 0) {
           writeInline(`\n${formatPluginPromptLines(pendingPluginPrompts[0]!)}\n`);
@@ -2076,7 +2077,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
             approvalShownAtById.delete(card.id);
             writeInline(step.approved ? '[Answer sent]\n' : '[Question declined]\n');
           } catch (err) {
-            writeInlineErr(`Your answer didn't arrive: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+            writeInlineErr(failedLine("Your answer didn't arrive", err));
           }
         }
         safePrompt();
@@ -2131,7 +2132,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       lineChain = lineChain
         .then(() => processTuiLine(next.line, next.askedThen))
         .catch((err) => {
-          writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          writeInlineErr(`${failureText(err)}\n`);
         })
         .finally(() => {
           processingAccessibleLine = false;
@@ -2148,7 +2149,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       lineChain = lineChain
         .then(() => processTuiLine(line, askedThen))
         .catch((err) => {
-          writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          writeInlineErr(`${failureText(err)}\n`);
           safePrompt();
         });
     };
@@ -2188,7 +2189,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       if ((!shellCommand && linesRunning === 0) || !isTyped) return false;
       if (isAnswer(line)) {
         answers = answers.then(() => processTuiLine(line, askedThen)).catch((err: unknown) => {
-          writeInlineErr(`Error: ${stripAllAnsi(err instanceof Error ? err.message : String(err))}\n`);
+          writeInlineErr(`${failureText(err)}\n`);
         });
         return true;
       }

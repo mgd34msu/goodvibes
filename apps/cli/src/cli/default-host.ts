@@ -126,8 +126,11 @@ export class DefaultHostCall {
   private async openAsLongAsDefault(): Promise<OpenHost | undefined> {
     const host = this.hostAsDefault();
     const opened = host && await openHost(this.dataDir, host);
-    if (opened && this.hostAsDefault()?.url === opened.host.url) return opened;
-    opened?.client.dispose();
+    if (!opened) return undefined;
+    const now = this.hostAsDefault();
+    if (now?.url === opened.host.url) return opened;
+    opened.client.dispose();
+    if (now) throw new Error('its address was changed just now');
     return undefined;
   }
 
@@ -172,18 +175,26 @@ export class DefaultHostCall {
   /** Says why the window isn't on the default host, and moves it there as soon as that can be reached, unless it is in use by then. */
   async follow(start: DefaultHostStart, window: WindowBeforeHost): Promise<void> {
     const { call } = this;
-    const sayWhy = (more = ''): void => window.say(`${call.whyNotThere()} This window is on this computer.${more}`);
+    const sayWhy = (): void => {
+      const more = call.problem instanceof HostNotPairedError ? ` ${window.howToChoose}` : '';
+      window.say(`${call.whyNotThere()} This window is on this computer.${more}`);
+    };
     if (!call.hasTried) {
       sayWhy();
       await Promise.race([call.firstTry, call.stopped]);
     }
     if (call.isStopped) return;
-    if (call.problem) {
-      sayWhy(call.problem instanceof HostNotPairedError ? ` ${window.howToChoose}` : '');
+    const { problem } = call;
+    if (problem) {
+      sayWhy();
       window.sendPrompt();
     }
     const opened = await call.untilOpen();
-    if (!opened) return;
+    if (!opened) {
+      // It has answered by now, but needs a new pairing code
+      if (!call.isStopped && call.problem !== problem) sayWhy();
+      return;
+    }
     this.moving = { client: opened.client, isOver: this.move(opened, start, window) };
     await this.moving.isOver;
   }

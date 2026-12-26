@@ -50,9 +50,8 @@ import {
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { withOtherText } from '@goodvibes/contracts/message-files';
+import { NAMED_FILE, sentParts, shownMessage, withOtherText } from '@goodvibes/contracts/message-files';
 import { holdsOnlyStarted } from '@goodvibes/contracts/message-parts';
-import { shownMessage } from '@goodvibes/contracts/own-turn';
 import { standsInMessage } from '@goodvibes/contracts/rpc-parts';
 import { costText, type Cost } from '@goodvibes/contracts/usage';
 import {
@@ -390,7 +389,7 @@ export function ChatView(props: {
   const { text: composer, setText: setComposer, files: attachments, setFiles: setAttachments, edited, setEdited, endEdited } = draft;
   const isSending = draft.sending.length > 0;
   useEffect(() => {
-    if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued });
+    if (activeSessionId && !isLoading) dropArrived(activeSessionId, { messages, queued }, shownMessage);
   }, [activeSessionId, isLoading, messages, queued]);
   const [capturingScreenshot, setCapturingScreenshot] = useState(false);
   const [pendingScreenshot, setPendingScreenshot] = useState<DesktopScreenshotResult | null>(null);
@@ -1212,9 +1211,11 @@ export function ChatView(props: {
   const putBack = (sessionId: string, { content, attachments }: Pick<MessageRecord, 'content' | 'attachments'>, sentAt: number, err: unknown): void => {
     // Once this page was left, the reason is inside
     const reason = isStepUpCancelledError(err) ? (err as Error).cause : err;
+    const { outputs, text } = sentParts(content);
     putInBox(sessionId, hostId, stateProp ? stateProp.serviceId : storeServiceId, {
-      text: shownMessage({ content }),
-      files: attachments,
+      // Nothing else has the outputs. The files that the text names are read again.
+      text: [...outputs.map(({ block }) => block), text].join('\n\n'),
+      files: attachments?.filter(({ id }) => !id.startsWith(NAMED_FILE)),
       failure: reason === undefined ? undefined : isPasskeyMissing(reason) ? PASSKEY_WANTED : errMsg(reason),
       sentAt,
     });
@@ -2131,7 +2132,7 @@ export function ChatView(props: {
 
           {mention.begun !== undefined && client && connection === 'connected' && slashMatches.length === 0 && closedMentionAt !== composer && (
             <Suspense fallback={null}>
-              <FileMentionList client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onPick={mention.insert} />
+              <FileMentionList client={client} folder={activeCwd || '.'} begun={mention.begun} keys={mentionKeys} onPick={mention.insert} onSend={() => void handleSend()} />
             </Suspense>
           )}
 

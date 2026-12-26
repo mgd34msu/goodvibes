@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import {
   firstChars,
-  withoutFileTexts,
+  sentParts,
   type AcpAgentRecord,
   type AttachmentRecord,
   type BranchSummaryRecord,
@@ -773,12 +773,12 @@ export function getSessionTreeInDb(db: Database, sessionId: string, previewChars
     ? db.query<RawMessageRowWithTree, [string]>(
       'SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC',
     ).all(sessionId)
-    : db.query<RawMessageRowWithTree & { readonly has_files: number }, [number, string]>(`
+    : db.query<RawMessageRowWithTree & { readonly has_more: number }, [number, string]>(`
       SELECT id, session_id, parent_id, branch_id, role, substr(content, 1, ?) AS content, delivery_state, created_at, updated_at,
-        role = 'user' AND instr(content, '<file path="') > 0 AS has_files
+        role = 'user' AND (instr(content, '<file path="') > 0 OR substr(content, 1, 14) = '<shell_context') AS has_more
       FROM messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC
-    `).all(previewChars, sessionId).map((row) => (row.has_files
-      ? { ...row, content: firstChars(withoutFileTexts(contentOf.get(row.id)?.content ?? row.content).text, previewChars) }
+    `).all(previewChars, sessionId).map((row) => (row.has_more
+      ? { ...row, content: firstChars(sentParts(contentOf.get(row.id)?.content ?? row.content).text, previewChars) }
       : row));
   const allMessages = rows.map(rowToMessageWithTree);
 

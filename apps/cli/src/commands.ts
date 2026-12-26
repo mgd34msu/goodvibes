@@ -57,6 +57,7 @@ import {
   type ScheduleList,
   type SessionRecord,
   type StageResult,
+  withOtherText,
   worktreeName,
   type WorktreeLoss,
 } from '@goodvibes/contracts';
@@ -759,7 +760,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (!turn) { ctx.write('There is no message of yours to answer again.\n'); return; }
         const replacement = args.join(' ').trim();
         const last = await asOneMessage(ctx.client, turn.typed);
-        const isSent = await sendAgain(ctx, replacement ? { ...last, content: replacement } : last, async () => {
+        const isSent = await sendAgain(ctx, replacement ? { ...last, content: withOtherText(last.content, replacement) } : last, async () => {
           const rewound = await ctx.client.call<RestoreAnswer>('session.rewind', {
             sessionId: ctx.sessionId,
             ...backToBefore(msgs, turn.start),
@@ -797,7 +798,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         if (args[0] === 'edit' && args[1] && args.length >= 3) {
-          await ctx.client.call('queue.edit', { sessionId: ctx.sessionId, itemId: args[1], content: args.slice(2).join(' ') });
+          const text = args.slice(2).join(' ');
+          const item = ctx.client.getState().queuedBySession[ctx.sessionId]?.find(({ id }) => id === args[1]);
+          await ctx.client.call('queue.edit', { sessionId: ctx.sessionId, itemId: args[1], content: item ? withOtherText(item.content, text) : text });
           ctx.write('The waiting message is changed.\n');
           return;
         }

@@ -1,7 +1,7 @@
-import { withoutFileTexts, type FileInMessage } from '@goodvibes/contracts';
+import type { FileInMessage, OutputInMessage, SentParts } from '@goodvibes/contracts';
 import { sanitizeDisplayText } from './tui/ansi-sanitize.ts';
 
-export type NamedInMessage = Omit<FileInMessage, 'block'>;
+export type NamedInMessage = Pick<FileInMessage, 'name' | 'isCut' | 'missing'>;
 
 /** Which files a message came with, and which it only names. Nothing without files. */
 export function filesNotice(files: readonly NamedInMessage[]): string {
@@ -12,8 +12,9 @@ export function filesNotice(files: readonly NamedInMessage[]): string {
   return `[${[along.length > 0 && `attached ${named(along)}`, leftOut.length > 0 && `not attached ${named(leftOut)}`].filter(Boolean).join('; ')}]`;
 }
 
-/** What was typed in a message as it was sent, apart from the output of `!` commands before it and the files it names. */
-export function readSentPrompt(content: string): { readonly text: string; readonly outputs: string; readonly files: readonly FileInMessage[] } {
-  const [before = ''] = /^(?:<shell_context command="[^"]*" exitCode="[^"]*">\n[\s\S]*?\n<\/shell_context>\n\n)+/.exec(content) ?? [];
-  return { ...withoutFileTexts(content.slice(before.length)), outputs: before.trimEnd() };
-}
+const outputsNotice = (outputs: readonly OutputInMessage[]): string =>
+  (outputs.length === 0 ? '' : `[with the output of ${outputs.map(({ command }) => `!${sanitizeDisplayText(command)}`).join(', ')}]`);
+
+/** What came with a message beside the words that were typed. */
+export const withItNotice = ({ outputs, files }: Pick<SentParts, 'outputs' | 'files'>): string =>
+  [outputsNotice(outputs), filesNotice(files)].filter(Boolean).join('\n');

@@ -1,10 +1,11 @@
 /** Files that are named with `@` in a message: their names while they are typed, and what of them goes to the agent. */
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { mentionsIn, type GoodVibesClient } from '@goodvibes/client-runtime';
-import { fileInMessage, fileLeftOut } from '@goodvibes/contracts';
+import { fileAttached, fileInMessage, fileLeftOut, standsInMessage, type AttachmentRecord } from '@goodvibes/contracts';
 import type { ProjectFiles } from '@goodvibes/daemon';
 import { amountText, newLinesIn, resolvePathThroughSymlinks, shownParts, startSizeOf } from '@goodvibes/sandbox';
-import { findNamedFile, sameFileAs, whyUnreadable } from '@goodvibes/tools-core';
+import { asAttachment, bytesOfFile, findNamedFile, sameFileAs, whyUnreadable } from '@goodvibes/tools-core';
+import type { FileToSend } from './send-message.ts';
 import { isOnThisComputer } from './session-folder.ts';
 import { stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { FILES_OVER_SSH } from './tui/setting-switches.ts';
@@ -94,9 +95,15 @@ function textOf(fd: number, size: number, shown: number, canRead: boolean): File
   return { text: `${start.replace(/\n$/, '')}\n[Left out here: ${missing}. ${rest}]\n${last.toString('utf8')}`, isCut: true, size };
 }
 
+/** A picture, a PDF or an Office file that goes along as it is, and where it lies. */
+interface NamedAttachment {
+  readonly file: AttachmentRecord;
+  readonly path: string;
+}
+
 /**
- * A message with the files behind it that are named in it. When they are longer together than `upTo` bytes, the short ones
- * go along whole and the long ones share what is left. `canRead` says whether the agent has access to them itself.
+ * A message with the files behind it that are named in it. When their texts are longer together than `upTo` bytes, the
+ * short ones go along whole and the long ones share what is left. `canRead` says whether the agent has access to them itself.
  */
 export function expandAtFileMentions(
   prompt: string,
@@ -105,6 +112,7 @@ export function expandAtFileMentions(
 ): {
   readonly expanded: string;
   readonly attachedFiles: readonly string[];
+  readonly attachments: readonly NamedAttachment[];
   readonly warnings: readonly string[];
   readonly shortened: readonly string[];
 } {
@@ -115,6 +123,9 @@ export function expandAtFileMentions(
     warnings.push(`Skipped @${name}: ${why}`);
     missing.push(fileLeftOut(name, why));
   };
+  const attachedFiles: string[] = [];
+  const attachments: NamedAttachment[] = [];
+  const blocks: string[] = [];
   /** By their paths, so that each goes along once. */
   const files = new Map<string, { readonly name: string; readonly size: number }>();
   const seen = new Set<string>();
@@ -131,17 +142,29 @@ export function expandAtFileMentions(
     }
   }
 
+  const texts = new Map(files);
+  for (const [path, { name, size }] of files) {
+    try {
+      const file = size > 0 ? asAttachment(name, path) : undefined;
+      if (!file) continue;
+      attachments.push({ file, path });
+      attachedFiles.push(name);
+      blocks.push(fileAttached(name));
+    } catch (err) {
+      leaveOut(name, whyUnreadable(err));
+    }
+    texts.delete(path);
+  }
+
   const shares = new Map<string, number>();
   let left = upTo;
-  for (const [i, [path, { size }]] of [...files].sort(([, a], [, b]) => a.size - b.size).entries()) {
-    const share = Math.floor(left / (files.size - i));
+  for (const [i, [path, { size }]] of [...texts].sort(([, a], [, b]) => a.size - b.size).entries()) {
+    const share = Math.floor(left / (texts.size - i));
     shares.set(path, share);
     left -= Math.min(size, share);
   }
 
-  const attachedFiles: string[] = [];
-  const blocks: string[] = [];
-  for (const [path, { name }] of files) {
+  for (const [path, { name }] of texts) {
     const read = textFrom(path, shares.get(path) ?? 0, canRead);
     if (typeof read === 'string') {
       leaveOut(name, read);
@@ -155,8 +178,15 @@ export function expandAtFileMentions(
     attachedFiles.push(name);
     blocks.push(fileInMessage(name, text));
   }
-  return { expanded: [prompt, ...missing, ...blocks].join('\n\n'), attachedFiles, warnings, shortened };
+  return { expanded: [prompt, ...missing, ...blocks].join('\n\n'), attachedFiles, attachments, warnings, shortened };
 }
+
+const base64From = async (path: string, from: number, to: number): Promise<string> => (await bytesOfFile(path, from, to)).toString('base64');
+
+/** The file as it goes out: whole in the message, or read from the disk piece by piece when it is too large for that. */
+const toSend = async ({ file, path }: NamedAttachment): Promise<FileToSend> => (standsInMessage(file.sizeBytes, [])
+  ? { ...file, dataBase64: await base64From(path, 0, file.sizeBytes) }
+  : { ...file, read: (from, to) => base64From(path, from, to) });
 
 /**
  * What the agent gets for a message that was typed. Without a folder, its tools work on the computer behind `--ssh`.
@@ -169,10 +199,10 @@ export async function withMentionedFiles(
   folder: string | undefined,
   say: (note: string) => void,
   isShown: boolean,
-): Promise<string> {
+): Promise<{ readonly content: string; readonly attachments: readonly FileToSend[] }> {
   if (folder === undefined) {
     if (mentionsIn(text).length > 0) say(FILES_OVER_SSH);
-    return text;
+    return { content: text, attachments: [] };
   }
   const canRead = isOnThisComputer(client);
   let result = expandAtFileMentions(text, folder, { canRead });
@@ -182,5 +212,5 @@ export async function withMentionedFiles(
     if (upTo < SHOWN_TOGETHER) result = expandAtFileMentions(text, folder, { canRead, upTo });
   }
   for (const note of [...(isShown ? [] : result.warnings), ...result.shortened]) say(stripAllAnsi(note));
-  return result.expanded;
+  return { content: result.expanded, attachments: await Promise.all(result.attachments.map(toSend)) };
 }

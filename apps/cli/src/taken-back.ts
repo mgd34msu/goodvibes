@@ -1,6 +1,6 @@
 /** Messages that were taken out of their chat with `/undo` or to be answered anew, with what was attached to them. */
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { AttachmentRecord, MessageRecord } from '@goodvibes/contracts';
+import { NAMED_FILE, sentParts, type AttachmentRecord, type MessageRecord } from '@goodvibes/contracts';
 import type { MessageHooks } from './send-message.ts';
 
 export interface TakenBackMessage {
@@ -34,9 +34,17 @@ export class TakenBackMessages {
 /** The messages of one turn as one, with the contents of their files: the service drops those together with the messages. */
 export async function asOneMessage(client: Pick<GoodVibesClient, 'wholeMessage'>, messages: readonly MessageRecord[]): Promise<TakenBackMessage> {
   const whole = await Promise.all(messages.map((message) => client.wholeMessage(message)));
-  return {
-    content: whole.map(({ content }) => content).join('\n\n'),
+  const parts = whole.map(({ content }) => sentParts(content));
+  // Two of them can name the same file.
+  const named = new Map(parts.flatMap(({ files }) => files.map(({ name, block }) => [name, block] as const)));
+  const attachments = new Map(whole.flatMap(({ attachments: files = [] }) => files.map((file) => {
+    if (file.id.startsWith(NAMED_FILE)) return [`${NAMED_FILE}${file.name}`, file] as const;
     // Pictures of two messages can have the same id.
-    attachments: whole.flatMap(({ attachments = [] }) => attachments.map((file) => ({ ...file, id: crypto.randomUUID() }))),
+    const id = crypto.randomUUID();
+    return [id, { ...file, id }] as const;
+  })));
+  return {
+    content: [...parts.flatMap(({ outputs }) => outputs.map(({ block }) => block)), ...parts.map(({ text }) => text), ...named.values()].join('\n\n'),
+    attachments: [...attachments.values()],
   };
 }

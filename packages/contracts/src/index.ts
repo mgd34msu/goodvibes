@@ -261,7 +261,14 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('session.suggested'), sessionId: z.string(), suggestion: NextMessageSuggestionSchema }),
   z.object({ type: z.literal('session.activity'), sessionId: z.string(), activity: ProgramActivitySchema }),
   z.object({ type: z.literal('queue.enqueued'), item: QueuedMessageRecordSchema }),
-  z.object({ type: z.literal('queue.edited'), sessionId: z.string(), itemId: z.string(), content: z.string() }),
+  z.object({
+    type: z.literal('queue.edited'),
+    sessionId: z.string(),
+    itemId: z.string(),
+    content: z.string(),
+    /** The files it goes out with now. Missing when they stay as they are. */
+    attachments: z.array(AttachmentRecordSchema).optional(),
+  }),
   z.object({ type: z.literal('queue.deleted'), sessionId: z.string(), itemId: z.string() }),
   z.object({ type: z.literal('queue.dequeued'), sessionId: z.string(), itemId: z.string(), turnId: z.string() }),
   z.object({

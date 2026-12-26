@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { GitBranch } from 'lucide-react';
 import type { GoodVibesClient, ProgramRpcCall } from '@goodvibes/client-runtime';
 import type { BranchSummaryRecord, MessageRecord, SessionRecord } from '@goodvibes/contracts';
-import { shownMessage } from '@goodvibes/contracts/own-turn';
+import { shownMessage } from '@goodvibes/contracts/message-files';
 import { isRead, useReadings } from '../lib/readings.ts';
 import { useAct } from '../lib/use-act.ts';
 import type { Notify } from '../lib/use-client-calls.ts';

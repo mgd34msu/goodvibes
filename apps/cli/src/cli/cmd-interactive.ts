@@ -3,7 +3,7 @@ import { formatRouteTierBadge } from '@goodvibes/client-runtime/hosts';
 import {
   firstChars,
   permissionModeToAutonomyLevel,
-  withoutFileTexts,
+  sentParts,
   type ApprovalScope,
   type AttachmentRecord,
   type AutonomyLevel,
@@ -34,7 +34,7 @@ import {
   type SlashCommandContext,
 } from '../commands.ts';
 import type { OpenHost } from '../host-connection.ts';
-import { sendMessage, type MessageHooks } from '../send-message.ts';
+import { sendMessage, type FileToSend, type MessageHooks } from '../send-message.ts';
 import { shellContext, ShellOutputs } from '../shell-outputs.ts';
 import { withMentionedFiles } from '../mentioned-files.ts';
 import { historyProblem, loadCliHistory } from '../prompt-history.ts';
@@ -539,14 +539,17 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     // A program takes a command only as it was typed; the shell output waits for the next message.
     const isProgramCommand = trimmed.startsWith('/');
     let contentToSend = trimmed;
+    let attachments: readonly FileToSend[] = hooks.attachments ?? [];
     if (!isProgramCommand) {
       // With `onSend`, the message shown says which files it came with.
       const isShown = hooks.onSend !== undefined;
-      contentToSend = await withMentionedFiles(
+      const named = await withMentionedFiles(
         activeClient, curSid, trimmed, parsed.sshTarget ? undefined : folderHereOf(curSid), (note) => hooks.errOut(`${note}\n`), isShown,
       );
-      const attached = isShown || parsed.quiet ? [] : withoutFileTexts(contentToSend).files.filter(({ missing }) => missing === undefined);
-      if (attached.length > 0) hooks.out(`${filesNotice(attached)}\n`);
+      contentToSend = named.content;
+      attachments = [...attachments, ...named.attachments];
+      const along = isShown || parsed.quiet ? [] : sentParts(contentToSend).files.filter(({ missing }) => missing === undefined);
+      if (along.length > 0) hooks.out(`${filesNotice(along)}\n`);
     }
     const canRead = canReadHere();
     const outputs = isProgramCommand ? [] : shellOutputs.take(curSid, canRead, () =>
@@ -556,7 +559,7 @@ export async function runInteractiveCliSession(input: RunInteractiveCliSessionIn
     await sendMessage(activeClient, 'turn.send', {
       sessionId: curSid,
       content,
-      ...(hooks.attachments && hooks.attachments.length > 0 ? { attachments: [...hooks.attachments] } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
     }, {
       ...hooks.messageHooks,
       onSent: (messageId) => {

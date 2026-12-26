@@ -1,12 +1,15 @@
 /** The decision model in the settings. */
 import { z } from 'zod';
-import type { DriverId, ModuleContext, PermissionMode } from '@goodvibes/contracts';
+import { DECISION_FORMATS, type DriverId, type ModuleContext, type PermissionMode } from '@goodvibes/contracts';
 import type { DaemonContext } from './daemon-context.ts';
+import { checkDecisionModel } from './decision-model-check.ts';
 import { DecisionModel } from './decision-model.ts';
+import { decisionTimeoutMs, isAllowedDecisionSecretKey, placeOf } from './judgment-wiring.ts';
 
 const TargetSchema = z.object({
   address: z.string().trim().max(2048),
   model: z.string().trim().max(256),
+  format: z.enum(DECISION_FORMATS),
   key: z.string().max(8192).nullable().optional(),
 });
 
@@ -14,8 +17,14 @@ export function registerDecisionModelRpcs(
   ctx: ModuleContext,
   daemon: Pick<DaemonContext, 'sink' | 'secrets' | 'policy' | 'notifySettingChanged' | 'syncClusterSetting' | 'refreshJudgmentAndCalibration'>,
 ): void {
-  const { sink, policy } = daemon;
-  const decisionModel = new DecisionModel(sink, daemon.secrets);
+  const { sink, policy, secrets } = daemon;
+  const decisionModel = new DecisionModel(sink, secrets);
+  const storedKey = async (address: string): Promise<string | undefined> => {
+    const named = decisionModel.settings().fallbacks.find((fallback) => fallback.keyName !== undefined && fallback.address === address)?.keyName;
+    if (named !== undefined && !isAllowedDecisionSecretKey(named)) return undefined;
+    const place = named === undefined ? decisionModel.keyFor(address) : placeOf(named);
+    return place && (await secrets.resolveRefAsync(place.name, place.isVariable ? process.env : {}))?.trim();
+  };
 
   ctx.registerRpc({
     method: 'decision.model.get',
@@ -52,5 +61,13 @@ export function registerDecisionModelRpcs(
       }]);
       return decisionModel.settings();
     },
+  });
+
+  ctx.registerRpc({
+    method: 'decision.model.test',
+    riskClass: 'admin',
+    description: 'Ask a decision model something the way it is typed, without storing it',
+    inputSchema: TargetSchema,
+    handler: (target) => checkDecisionModel({ target, decisionModel, storedKey, timeoutMs: decisionTimeoutMs(sink) }),
   });
 }

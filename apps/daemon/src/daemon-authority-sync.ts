@@ -1,6 +1,7 @@
 import {
   autonomyLevelToPermissionMode,
   DriverIdSchema,
+  isThisComputer,
   parseAutonomyLevel,
   PermissionModeSchema,
   permissionModeToAutonomyLevel,
@@ -37,6 +38,31 @@ import {
 } from './judgment-wiring.ts';
 
 type SharedConfigEntry = ReturnType<ClusterService['group']['getConfigReplica']>['entries'][string];
+
+/** The setting with the address each of these is about. */
+const DECISION_ADDRESS_OF: Readonly<Record<string, string>> = {
+  'decision.baseUrl': 'decision.baseUrl',
+  'decision.model': 'decision.baseUrl',
+  'decision.adapter': 'decision.baseUrl',
+  'decision.lowStakesBaseUrl': 'decision.lowStakesBaseUrl',
+  'decision.lowStakesModel': 'decision.lowStakesBaseUrl',
+  'decision.lowStakesAdapter': 'decision.lowStakesBaseUrl',
+};
+
+const isAddressOnThisComputer = (address: unknown): boolean =>
+  typeof address === 'string' && URL.canParse(address.trim()) && isThisComputer(new URL(address.trim()).hostname);
+
+/** Whether the address of a decision model means the same server on every computer. The usual one, which is stored as nothing, does. */
+function isForOtherComputers(address: SharedConfigEntry | undefined): boolean {
+  if (!address || address.deleted || address.value === '') return true;
+  if (typeof address.value !== 'string' || isAddressOnThisComputer(address.value)) return false;
+  try {
+    assertSafeServiceBaseUrl(address.value.trim(), address.path);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface DaemonAuthoritySync {
   readonly attachClusterTransportBridge: (svc: ClusterService) => void;
@@ -609,23 +635,23 @@ export function createDaemonAuthoritySync(deps: {
             } catch {
               continue;
             }
-            if (rec['secretKey'] !== undefined) {
-              if (typeof rec['secretKey'] !== 'string' || !isAllowedDecisionSecretKey(rec['secretKey'])) {
-                // Fail closed: drop any replicated fallback targeting a non-allowlisted local secret/env key
-                continue;
-              }
-              // Never allow cluster replication to forward a local vault secret key to a custom non-hosted endpoint
-              if (safeFallbackUrl !== HOSTED_BASE_URL) {
-                continue;
-              }
-            }
-            if (safeFallbackUrl !== HOSTED_BASE_URL && rec['authentication'] !== 'none') {
-              // Non-hosted replicated fallbacks must run keyless so cluster peers cannot exfiltrate local keys
+            if (isThisComputer(new URL(safeFallbackUrl).hostname)) continue;
+            const { secretKey, ...withoutKeyName } = rec;
+            if (secretKey === undefined) {
+              sanitizedFallbacks.push(rec);
               continue;
             }
-            sanitizedFallbacks.push(rec);
+            // Fail closed: drop any replicated fallback targeting a non-allowlisted local secret/env key
+            if (typeof secretKey !== 'string' || !isAllowedDecisionSecretKey(secretKey)) continue;
+            // Never allow cluster replication to forward a local vault secret key to a custom non-hosted endpoint
+            sanitizedFallbacks.push(safeFallbackUrl === HOSTED_BASE_URL ? rec : withoutKeyName);
           }
           const current = sink.getSetting<unknown>(entry.path, undefined);
+          // The ones on this computer are its own and stay in their places.
+          for (const [at, own] of (Array.isArray(current) ? current : []).entries()) {
+            const address = own && typeof own === 'object' ? (own as Record<string, unknown>)['baseUrl'] : undefined;
+            if (isAddressOnThisComputer(address)) sanitizedFallbacks.splice(at, 0, own as Record<string, unknown>);
+          }
           if (JSON.stringify(current) !== JSON.stringify(sanitizedFallbacks)) {
             sink.setSetting(entry.path, sanitizedFallbacks);
             notifySettingChanged(entry.path, sanitizedFallbacks);
@@ -635,16 +661,9 @@ export function createDaemonAuthoritySync(deps: {
           continue;
         }
 
-        // Block cluster replication from redirecting secret-bearing decision/embedding baseUrls to arbitrary hosts
-        if ((entry.path === 'decision.baseUrl' || entry.path === 'decision.lowStakesBaseUrl') && !entry.deleted) {
-          if (typeof entry.value !== 'string' || !entry.value.trim()) continue;
-          try {
-            const safeUrl = assertSafeServiceBaseUrl(entry.value.trim(), entry.path);
-            if (safeUrl !== HOSTED_BASE_URL) continue;
-          } catch {
-            continue;
-          }
-        }
+        // The address, model and format of a decision model come together or not at all. A key never comes with them.
+        const decisionAddress = DECISION_ADDRESS_OF[entry.path];
+        if (decisionAddress !== undefined && !isForOtherComputers(entries[decisionAddress])) continue;
 
         if (
           entry.path === 'embeddings.apiKeyOrigin'

@@ -53,7 +53,7 @@ export class PolicyGate {
   private readonly attachedFoldersOf = new Map<string, (sessionId: string) => readonly string[]>();
   private readonly ownerApprovals = new Map<string, OwnerApproval[]>();
   private jev?: JevEvaluator | undefined;
-  private modelFailing = false;
+  private modelFailure: string | undefined;
   private rawTaintPort?: JudgmentPort | undefined;
   private taintPort?: JudgmentPort | undefined;
   private taintPortEndpoint?: string | undefined;
@@ -485,7 +485,7 @@ export class PolicyGate {
 
   setJevEvaluator(jev: JevEvaluator | undefined): void {
     this.jev = jev;
-    this.modelFailing = false;
+    this.modelFailure = jev?.cannotAnswer;
     this.semanticAllowCache.clear();
   }
 
@@ -495,19 +495,24 @@ export class PolicyGate {
    */
   runsLikeMax(mode: PermissionMode): boolean {
     if (mode === 'jev-decides') {
-      return (!this.jev || this.modelFailing) && this.clampPermissionMode('just-vibes') === 'just-vibes';
+      return (!this.jev || this.isModelFailing()) && this.clampPermissionMode('just-vibes') === 'just-vibes';
     }
     return mode === 'yolo' || mode === 'just-vibes';
   }
 
   /** The decision model that is set did not answer the last time it was asked. */
   isModelFailing(): boolean {
-    return this.modelFailing;
+    return this.modelFailure !== undefined;
+  }
+
+  /** Why it did not, one of `JUDGMENT_FAILURE_REASONS` where that is known. */
+  whyModelFails(): string | undefined {
+    return this.modelFailure;
   }
 
   /** Something else than a check of an action found out whether the decision model answers. */
   noteModelAnswers(answers: boolean): void {
-    this.modelFailing = !answers;
+    this.modelFailure = answers ? undefined : 'targets-slow';
   }
 
   listRules(): readonly RememberedRule[] {
@@ -682,8 +687,8 @@ export class PolicyGate {
         policyPackNeverRun: this.policyPackNeverRun,
         managedPolicy: this.managedPolicy,
         jev: this.jev,
-        modelFailing: this.modelFailing,
-        setModelFailing: (failing) => { this.modelFailing = failing; },
+        modelFailing: this.isModelFailing(),
+        setModelFailing: (reason) => { this.modelFailure = reason; },
         semanticAllowCache: this.semanticAllowCache,
         matchMemory: (req, filterAction, precomputed) => this.matchMemory(req, filterAction, precomputed),
         matchTool: (req, action, scope) => this.matchTool(req, action, scope),

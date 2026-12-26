@@ -154,9 +154,16 @@ export class OwnReply {
         this.content = this.beforePause;
         this.listeners.onDelta?.('\n\n');
         return;
-      case 'turn.completed':
-        if (event.turnId === this.turnId) this.settle('completed', this.beforePause + event.content);
+      case 'turn.completed': {
+        if (event.turnId !== this.turnId) return;
+        const written = this.beforePause + event.content;
+        // The last part of a very long reply comes only with its end.
+        if (this.content && written.length > this.content.length && written.startsWith(this.content)) {
+          this.listeners.onDelta?.(written.slice(this.content.length));
+        }
+        this.settle('completed', written);
         return;
+      }
       case 'turn.failed':
         if (event.turnId === this.turnId) this.settle('failed', undefined, event.error);
         return;

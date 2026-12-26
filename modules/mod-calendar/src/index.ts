@@ -30,6 +30,7 @@ import {
   CaldavHttpError,
   deleteCaldavEvent,
   discoverCaldavCalendars,
+  getCaldavEtag,
   getCaldavEvent,
   isSafeAttendeeEmail,
   patchAttendeePartstatInIcs,
@@ -37,6 +38,8 @@ import {
   reportCaldavEvents,
   resolveContainedCaldavResourceUrl,
   type CaldavConfig,
+  type CaldavEvent,
+  type CaldavResource,
   type RsvpStatus,
 } from './caldav.ts';
 import {
@@ -1640,19 +1643,14 @@ export class CalendarStore {
         const putRes = await putCaldavEvent(
           caldavCfg,
           existing.remoteHref,
-          ics,
+          remote.withFiles(ics),
           remote.etag ?? existing.etag,
         );
         this.assertNotDisposed();
         let nextEtag: string | undefined = putRes.etag;
         if (!nextEtag) {
           // RFC 4791 §5.3.2.1: PUT often responds 204 without an ETag; never keep the stale pre-PUT ETag.
-          try {
-            const refreshed = await getCaldavEvent(caldavCfg, existing.remoteHref);
-            nextEtag = refreshed.etag;
-          } catch {
-            nextEtag = undefined;
-          }
+          nextEtag = await getCaldavEtag(caldavCfg, existing.remoteHref).catch(() => undefined);
           this.assertNotDisposed();
         }
         updatedEtag = nextEtag;
@@ -2242,12 +2240,10 @@ export class CalendarStore {
     mark: string | null = null,
   ): Promise<{ readonly synced: number }> {
     const safeUrl = config.baseUrl;
-    const { resources, listedHrefs, complete } = await reportCaldavEvents(
-      config,
-      { ...(input.fromIso ? { fromIso: input.fromIso } : {}), ...(input.toIso ? { toIso: input.toIso } : {}) },
-    );
-    this.assertNotDisposed();
-    if (acc) this.assertAccountStillThere(acc.id);
+    const assertStillWanted = (): void => {
+      this.assertNotDisposed();
+      if (acc) this.assertAccountStillThere(acc.id);
+    };
     const localZone = this.localTimeZone();
     const calendarId = input.calendarId ?? 'caldav';
     // M-18: One malformed/uncontained resource href never aborts syncing the rest of the batch.
@@ -2261,30 +2257,40 @@ export class CalendarStore {
     const storedIds = new Set<string>();
     const uidsByHref = new Map<string, ReadonlySet<string>>();
     let synced = 0;
-    this.db.transaction(() => {
-      for (const res of resources) {
-        const resolvedHref = resolveHref(res.href);
-        if (resolvedHref === null) continue;
-        uidsByHref.set(resolvedHref, icsUids(res.icsData));
-        const parsed = parseIcsEvents(res.icsData, calendarId, acc?.id, localZone);
-        for (const inFile of parsed) {
-          const ev = acc ? inFile : this.withoutDeleted(inFile);
-          if (!ev) continue;
-          if (ev.id) storedIds.add(ev.id);
-          try {
-            storedIds.add(this.upsert({
-              ...ev,
-              ...(res.etag ? { etag: res.etag } : {}),
-              remoteHref: resolvedHref,
-              ...(acc ? { accountId: acc.id } : {}),
-              untrustedExternal: true,
-            }).id);
-            synced += 1;
-          } catch {
-            // Isolate malformed VEVENT so remaining events in the CalDAV batch still sync cleanly
-          }
+    const store = (res: CaldavResource): void => {
+      const resolvedHref = resolveHref(res.href);
+      if (resolvedHref === null) return;
+      uidsByHref.set(resolvedHref, icsUids(res.icsData));
+      const parsed = parseIcsEvents(res.icsData, calendarId, acc?.id, localZone);
+      for (const inFile of parsed) {
+        const ev = acc ? inFile : this.withoutDeleted(inFile);
+        if (!ev) continue;
+        if (ev.id) storedIds.add(ev.id);
+        try {
+          storedIds.add(this.upsert({
+            ...ev,
+            ...(res.etag ? { etag: res.etag } : {}),
+            remoteHref: resolvedHref,
+            ...(acc ? { accountId: acc.id } : {}),
+            untrustedExternal: true,
+          }).id);
+          synced += 1;
+        } catch {
+          // Isolate malformed VEVENT so remaining events in the CalDAV batch still sync cleanly
         }
       }
+    };
+    const { listedHrefs, complete, leftOut } = await this.notice.after(() => reportCaldavEvents(
+      config,
+      // Stored as they come: what has arrived stays when the rest does not.
+      (events) => {
+        assertStillWanted();
+        this.db.transaction(() => events.forEach(store))();
+      },
+      { fromIso: input.fromIso, toIso: input.toIso },
+    ));
+    assertStillWanted();
+    this.db.transaction(() => {
       if (!complete || input.fromIso || input.toIso) return;
       const listed = new Set(listedHrefs.map(resolveHref));
       const folderOf = (href: string): string => href.slice(0, href.lastIndexOf('/') + 1);
@@ -2298,8 +2304,13 @@ export class CalendarStore {
         const uids = uidsByHref.get(row.remote_href!);
         return uids === undefined || isUnreadEvent(row, uids);
       });
-      if (calendar) this.marks.wasRead(calendar, mark);
+      if (calendar && leftOut.length === 0) this.marks.wasRead(calendar, mark);
     })();
+    const [why] = leftOut;
+    if (why) {
+      throw new CalendarSyncError('other', `${leftOut.length === 1 ? 'One event' : `${leftOut.length} events`} of this calendar could not be read. ${why.message}`);
+    }
+    if (!complete) throw new CalendarSyncError('other', 'The CalDAV server gave only a part of the events of this calendar.');
     return { synced };
   }
 
@@ -2326,8 +2337,45 @@ export class CalendarStore {
       const dateMs = ms % DAY_MS !== 0 && localMs % DAY_MS === 0 ? localMs : Math.round(ms / DAY_MS) * DAY_MS;
       return new Date(dateMs).toISOString();
     };
-    this.assertAccountStillThere(accountId);
     let synced = 0;
+    const events = listing.events.values();
+    const storeNext = (): boolean => {
+      const next = events.next();
+      if (next.done) return false;
+      const ev = next.value;
+      try {
+        this.upsert({
+          id: msgraphEventId(calendarId, ev.id, accountId),
+          calendarId,
+          title: ev.title,
+          startIso: ev.allDay ? toDateIso(ev.startIso) : ev.startIso,
+          endIso: ev.allDay ? toDateIso(ev.endIso) : ev.endIso,
+          ...(ev.allDay ? { allDay: true } : {}),
+          ...(ev.cancelled ? { cancelled: true } : {}),
+          ...(ev.timeZone ? { timeZone: ev.timeZone } : {}),
+          ...(ev.location ? { location: ev.location } : {}),
+          ...(ev.notes ? { notes: ev.notes } : {}),
+          ...(ev.organizer ? { organizer: ev.organizer } : {}),
+          ...(ev.attendees ? { attendees: ev.attendees } : {}),
+          ...(ev.etag ? { etag: ev.etag } : {}),
+          ...(ev.seriesUid ? { seriesUid: ev.seriesUid } : {}),
+          remoteUid: ev.id,
+          accountId,
+          untrustedExternal: true,
+        });
+        synced += 1;
+      } catch {
+        // Isolate individual malformed remote events
+      }
+      return true;
+    };
+    await this.notice.after(() => inSlices(storeNext, (run) => {
+      this.assertNotDisposed();
+      this.assertAccountStillThere(accountId);
+      this.db.transaction(run)();
+    }));
+    this.assertNotDisposed();
+    this.assertAccountStillThere(accountId);
     this.db.transaction(() => {
       if (listing.completeBetween) {
         // A day less on both sides: Microsoft counts an all-day event by its own calendar's clock, here it is stored by its date.
@@ -2347,32 +2395,6 @@ export class CalendarStore {
       }
       // 4.3.0 stored a series once, as an event on its first date. Its dates are stored one by one now.
       for (const seriesId of listing.seriesIds) this.remove(msgraphEventId(calendarId, seriesId, accountId));
-      for (const ev of listing.events) {
-        try {
-          this.upsert({
-            id: msgraphEventId(calendarId, ev.id, accountId),
-            calendarId,
-            title: ev.title,
-            startIso: ev.allDay ? toDateIso(ev.startIso) : ev.startIso,
-            endIso: ev.allDay ? toDateIso(ev.endIso) : ev.endIso,
-            ...(ev.allDay ? { allDay: true } : {}),
-            ...(ev.cancelled ? { cancelled: true } : {}),
-            ...(ev.timeZone ? { timeZone: ev.timeZone } : {}),
-            ...(ev.location ? { location: ev.location } : {}),
-            ...(ev.notes ? { notes: ev.notes } : {}),
-            ...(ev.organizer ? { organizer: ev.organizer } : {}),
-            ...(ev.attendees ? { attendees: ev.attendees } : {}),
-            ...(ev.etag ? { etag: ev.etag } : {}),
-            ...(ev.seriesUid ? { seriesUid: ev.seriesUid } : {}),
-            remoteUid: ev.id,
-            accountId,
-            untrustedExternal: true,
-          });
-          synced += 1;
-        } catch {
-          // Isolate individual malformed remote events
-        }
-      }
       const calendar: SyncedCalendar = { source: accountId, calendarId, address: '' };
       if (limit === undefined) this.marks.wasRead(calendar, mark ?? undefined);
     })();
@@ -2427,7 +2449,7 @@ export class CalendarStore {
       throw refusedSync('Google', resp.status, CONNECT_WITH_TOKENS);
     }
     const at = Date.parse(resp.headers.get('date') ?? '');
-    const data = await readBoundedJsonStrict(resp, 8 * 1024 * 1024, 'Google Calendar') as T;
+    const data = await readBoundedJsonStrict(resp, MAX_CALENDAR_BYTES, 'Google Calendar') as T;
     this.assertNotDisposed();
     return { data, at: Number.isNaN(at) ? undefined : at };
   }
@@ -2460,7 +2482,7 @@ export class CalendarStore {
     let lastStartMs = Number.NEGATIVE_INFINITY;
     let upcoming = 0;
     let ended = false;
-    for (let page = 0; page < MAX_GOOGLE_PAGES && !ended; page++) {
+    while (!ended) {
       if (upcoming >= 500 && lastStartMs > listToMs) break;
       const answer = await this.askGoogle<{
         nextPageToken?: string;
@@ -2672,7 +2694,7 @@ export class CalendarStore {
       if (series && !this.hasDateBesides(series, dateMs)) return this.deleteWhole(series, true);
       const caldavCfg = await this.resolveAccountCaldavConfigAsync(acc);
       this.assertNotDisposed();
-      let remote: { readonly icsData: string; readonly etag?: string | undefined } | null = null;
+      let remote: CaldavEvent | null = null;
       try {
         remote = await getCaldavEvent(caldavCfg, stored.remoteHref);
       } catch (err) {
@@ -2683,17 +2705,12 @@ export class CalendarStore {
       if (remote !== null) {
         const patch = removeDateFromIcs(remote.icsData, dateIso, stored.remoteUid, this.localTimeZone());
         if (patch.kind === 'put') {
-          const putRes = await putCaldavEvent(caldavCfg, stored.remoteHref, patch.icsData, remote.etag ?? stored.etag);
+          const putRes = await putCaldavEvent(caldavCfg, stored.remoteHref, remote.withFiles(patch.icsData), remote.etag ?? stored.etag);
           this.assertNotDisposed();
           let nextEtag: string | undefined = putRes.etag;
           if (!nextEtag) {
             // RFC 4791 §5.3.2.1: PUT returning 204 without ETag invalidates the pre-PUT ETag.
-            try {
-              const refreshed = await getCaldavEvent(caldavCfg, stored.remoteHref);
-              nextEtag = refreshed.etag;
-            } catch {
-              nextEtag = undefined;
-            }
+            nextEtag = await getCaldavEtag(caldavCfg, stored.remoteHref).catch(() => undefined);
             this.assertNotDisposed();
           }
           // M-17 / M-11: Update ETag (or clear stale pre-PUT ETag to NULL) across ALL sibling rows sharing this remote_href

@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { act, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -23,6 +21,7 @@ import { McpAppFrame } from './McpAppFrame.tsx';
 import { OidcAdminPanel, OidcSsoLoginButton } from './OidcSsoControls.tsx';
 import { PluginPanelRenderer, type RenderedPluginPanel } from './PluginPanelRenderer.tsx';
 import { PluginsManagerTab } from './PluginsManagerTab.tsx';
+import { FramedPreview } from './PreviewPage.tsx';
 import { SecretPromptCard } from './SecretPromptCard.tsx';
 import { SessionOpsPanel } from './SessionOpsPanel.tsx';
 import { SessionTreeAndWorkspacesPanel, normalizeTreeNodes } from './SessionTreeAndWorkspacesPanel.tsx';
@@ -1220,12 +1219,15 @@ describe('Strict Daemon-Schema-Validated Operator Panels & Surface Security', ()
     }, 1, new Uint8Array([1, 2, 3]))).toThrow('feed boom');
     expect(freed).toBe(1);
 
-    const inspectorSrc = readFileSync(resolve(import.meta.dir, 'InspectorPanels.tsx'), 'utf8');
-    const previewIframeMatches = inspectorSrc.match(/className="gv-preview-iframe"/g) ?? [];
-    expect(previewIframeMatches.length).toBeGreaterThanOrEqual(2);
-    expect(inspectorSrc).toContain('src={effectivePreviewUrl}\n                        sandbox="allow-scripts allow-forms"\n                        referrerPolicy="no-referrer"');
-
     const { win, rootEl } = installMiniDom();
+    const previewRoot = createRoot(toDomContainer(rootEl));
+    await act(async () => { previewRoot.render(<FramedPreview url="http://127.0.0.1:5173/" title="Dev server" viewportMode="full" />); });
+    const preview = rootEl.querySelector('iframe')!;
+    expect(preview.getAttribute('src')).toBe('http://127.0.0.1:5173/');
+    expect(preview.getAttribute('sandbox')).toBe('allow-scripts allow-forms');
+    expect(preview.referrerPolicy).toBe('no-referrer');
+    await act(async () => { previewRoot.unmount(); });
+
     const prevFetch = globalThis.fetch;
     const seenHeaders: string[] = [];
     globalThis.fetch = Object.assign(

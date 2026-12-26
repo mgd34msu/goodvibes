@@ -60,8 +60,9 @@ import {
   setSessionModel,
   SIGN_IN_ITEM,
 } from '../program-models.ts';
+import { promptsToPick, TypedHistory } from '../prompt-history.ts';
 import { SendingStoppedError, sendMessage, stopSending, type MessageHooks } from '../send-message.ts';
-import { completeAtFileCandidates, expandAtFileMentions, TypedHistory } from '../tui-helpers.ts';
+import { completeAtFileCandidates, expandAtFileMentions } from '../tui-helpers.ts';
 import { usagePeriodOf } from '../usage-text.ts';
 import type { CommandView } from '../typed-command.ts';
 import { answerSoon, failureText } from '../waiting-note.ts';
@@ -119,7 +120,7 @@ import {
 } from './modals.ts';
 import { answered, doneNotice, failedNotice, failure } from './modals/notice.ts';
 import type { DecisionModelState } from './modals/settings.ts';
-import { filterPickerItems, type PickerItem } from './palette.ts';
+import { indexInNewItems, type PickerItem } from './palette.ts';
 import {
   classifyLuminance,
   probeTerminalPalette,
@@ -358,6 +359,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   const openModalPicker = (opts: {
     readonly title: string;
     readonly items: readonly PickerItem[];
+    /** The same items with more to search in, once that is read. */
+    readonly later?: Promise<readonly PickerItem[]> | undefined;
     readonly placeholder?: string | undefined;
     readonly selectedIndex?: number | undefined;
   }): Promise<PickerItem | null> => {
@@ -382,7 +385,16 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       };
       tui.modalResolve = resolve;
       renderNow();
+      const opened = tui.modalGen;
+      void opts.later?.then((items) => showNewItems(opened, items));
     });
+  };
+
+  /** Puts items that were read again into the picker, if it is still open. */
+  const showNewItems = (opened: number, items: readonly PickerItem[]): void => {
+    if (tui.closed || tui.modalGen !== opened || tui.modal?.kind !== 'picker') return;
+    tui.modal = { ...tui.modal, items, selectedIndex: indexInNewItems(tui.modal.items, tui.modal.query, tui.modal.selectedIndex, items) };
+    renderNow();
   };
 
   /** Offers the models an outside program lists: the last list at once, then the one it gives now. */
@@ -396,14 +408,8 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       placeholder: 'Filter models...',
     });
     const opened = tui.modalGen;
-    const show = (isAsking: boolean, loadError?: string): void => {
-      if (tui.closed || tui.modalGen !== opened || tui.modal?.kind !== 'picker') return;
-      const items = programModelItems(program, session, list, isAsking, loadError);
-      const focusedId = filterPickerItems(tui.modal.items, tui.modal.query)[tui.modal.selectedIndex]?.id;
-      const kept = filterPickerItems(items, tui.modal.query).findIndex((item) => item.id === focusedId);
-      tui.modal = { ...tui.modal, items, selectedIndex: Math.max(0, kept) };
-      renderNow();
-    };
+    const show = (isAsking: boolean, loadError?: string): void =>
+      showNewItems(opened, programModelItems(program, session, list, isAsking, loadError));
     loadPrograms(tui.client, program, (next, isAsking) => {
       list = next;
       show(isAsking);
@@ -2652,19 +2658,17 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   };
 
   const typedHistory = new TypedHistory(tui.liveHistory, tui.dataDir, tui.slashMap);
-  const keepInHistory = (typed: string): void => {
-    typedHistory.add(typed);
-    tui.composer.setHistory(tui.liveHistory);
-  };
 
   const openHistorySearch = async (): Promise<void> => {
+    const prompts = [...tui.liveHistory];
     const picked = await openModalPicker({
       title: 'Reverse History Search (Ctrl+R)',
-      items: tui.liveHistory.map((h, i) => ({ id: String(i), label: h, category: 'History' })),
+      ...promptsToPick(prompts),
       placeholder: 'Search previous prompts & commands...',
     });
-    if (picked) {
-      tui.composer.setEarlier(picked.label);
+    const prompt = picked && prompts[Number(picked.id)];
+    if (prompt) {
+      tui.composer.setEarlier(prompt);
       renderNow();
     }
   };
@@ -2880,7 +2884,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         });
       return;
     }
-    keepInHistory(trimmed);
+    typedHistory.add(trimmed);
     tui.compositor.scrollToBottom();
     const isShellCommand = trimmed.startsWith('!');
     const sending = !trimmed.startsWith('/') && !isShellCommand ? showSending(trimmed) : undefined;
@@ -3284,7 +3288,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       const line = newLine();
       const { sessionId } = line;
       const { errOut } = hooksFor(line);
-      keepInHistory(promptText);
+      typedHistory.add(promptText);
       tui.compositor.scrollToBottom();
       const { sent, onSend } = showSending(promptText);
       const { onFailed } = messageHooksFor(line, { text: promptText, cursor: promptText.length, pasteBlocks: [] }, sent);

@@ -1,4 +1,5 @@
 import type { Interface } from 'node:readline';
+import type { EarlierPrompt } from '../prompt-history.ts';
 import { foldPaste, PASTE_FLOOD_WINDOW_MS, PASTE_INACTIVITY_TIMEOUT_MS, unfoldPastes, type PasteBlock } from '../tui/composer.ts';
 import { TERM_PASTE_DISABLE, TERM_PASTE_ENABLE, type TypingStdin } from '../tui/typed-ahead.ts';
 import { hasLinesTogether, UnmarkedPastes } from '../tui/unmarked-pastes.ts';
@@ -34,7 +35,6 @@ export class PastesInLine {
   private paste: { text: string; readonly isMarked: boolean } | undefined;
   private readonly unmarked = new UnmarkedPastes();
   private isTypedAhead = false;
-  private hasFoldedEarlier = false;
   /** Runs until nothing more of the paste is awaited. */
   private end: ReturnType<typeof setTimeout> | undefined;
 
@@ -44,7 +44,10 @@ export class PastesInLine {
     stdin: TypingStdin,
     private typedAheadBytes: number,
     write: (text: string) => void,
+    /** What was sent in earlier chats. The up arrow brings it back as it was typed, with a short token for a long text. */
+    earlier: readonly EarlierPrompt[] = [],
   ) {
+    rl.history?.push(...earlier.map(this.fold));
     const takeKey = rl._ttyWrite.bind(rl);
     rl._ttyWrite = (text, key) => {
       if (key?.name === 'paste-start') this.begin(true);
@@ -53,7 +56,6 @@ export class PastesInLine {
       // Before the program has the keyboard, the lines of a paste end like this, and Enter was told from them.
       else if (this.isTypedAhead && key?.name === 'enter') rl._insertString('\n');
       else if (!key || !this.removeToken(key)) {
-        if (key?.name === 'up' || (key?.ctrl && key.name === 'p')) this.foldEarlier();
         const from = rl.cursor;
         takeKey(text, key);
         this.leaveToken(from);
@@ -81,24 +83,15 @@ export class PastesInLine {
 
   /** Puts a text into the line as a paste is, a large one as a short token. */
   insert(text: string): void {
-    const { shown, block } = foldPaste(text, this.blocks.size + 1);
-    if (block) this.blocks.set(block.token, block);
+    const shown = this.fold(text);
     if (shown) this.rl._insertString(shown);
   }
 
-  /** What was sent in earlier chats comes back as it was typed, with a short token for a long text. */
-  private foldEarlier(): void {
-    const { history } = this.rl;
-    if (this.hasFoldedEarlier || !history) return;
-    this.hasFoldedEarlier = true;
-    for (const [i, line] of history.entries()) {
-      // One that was sent in this chat has its tokens already.
-      const { shown, block } = foldPaste(line, this.blocks.size + 1);
-      if (!block) continue;
-      this.blocks.set(block.token, block);
-      history[i] = shown;
-    }
-  }
+  private readonly fold = (text: EarlierPrompt): string => {
+    const { shown, block } = foldPaste(text, this.blocks.size + 1);
+    if (block) this.blocks.set(block.token, block);
+    return shown;
+  };
 
   /** A line with the texts its tokens stand for. */
   unfold(line: string): string {

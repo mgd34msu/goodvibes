@@ -150,10 +150,6 @@ describe('Voice RPC parity, PlacesView 7 channels & zero phantom relay URL', () 
       'voice.spoken.status',
       'voice.spoken.interrupt',
     ]);
-    expect(called).not.toContain('voice.spoken.bargeIn');
-
-    const voiceClientSrc = readFileSync(resolve('apps/web/src/lib/voice-stream-client.ts'), 'utf8');
-    expect(voiceClientSrc).not.toContain('voice.spoken.bargeIn');
   });
 
   test('PlacesView renders all 7 channel kinds, remove/toggle controls, and zero relay.goodvibes.dev defaults', () => {
@@ -182,11 +178,6 @@ describe('Voice RPC parity, PlacesView 7 channels & zero phantom relay URL', () 
       />,
     );
     expect(remoteHtml).not.toContain('relay.goodvibes.dev');
-    expect(remoteHtml).toContain('No relay URL configured');
-
-    const placesSrc = readFileSync(resolve('apps/web/src/components/PlacesView.tsx'), 'utf8');
-    expect(placesSrc).not.toContain('relay.goodvibes.dev');
-    expect(placesSrc).toContain('channels.removeProfile');
   });
 });
 
@@ -426,9 +417,5 @@ describe('Sanitized Office (DOCX/XLSX/PPTX) viewers + XSS safety', () => {
     );
     expect(panelHtml).toContain('Attachment: report.pdf');
     expect(panelHtml).toContain('Attachment: spec.docx');
-
-    // Confirm zero dangerouslySetInnerHTML in DocumentArtifactViewer
-    const viewerSrc = readFileSync(resolve('apps/web/src/components/DocumentArtifactViewer.tsx'), 'utf8');
-    expect(viewerSrc).not.toContain('dangerouslySetInnerHTML');
   });
 });

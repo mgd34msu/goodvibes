@@ -178,10 +178,10 @@ describe('regressions', () => {
       const delegatedDonePromise = new Promise<{ readonly type: string; readonly content?: string }>((r) => {
         resolveDelegatedDone = r;
       });
-      let childSessionId = '';
       let delegatedApprovalsRequested = 0;
       const unsubDelegated = daemon.sink.subscribe((env) => {
-        if (childSessionId && env.sessionId === childSessionId) {
+        // The child can ask before the answer with its id has arrived here.
+        if (env.sessionId && env.sessionId !== parentSessRes.result!.id) {
           if (env.event.type === 'approval.requested') {
             delegatedApprovalsRequested += 1;
             daemon.engine.resolveApproval(env.event.approval.id, true);
@@ -201,7 +201,7 @@ describe('regressions', () => {
           prompt: 'TRANSIENT_DELEGATED',
         });
         expect(spawnRes.ok).toBe(true);
-        childSessionId = spawnRes.result!.sessionId;
+        const childSessionId = spawnRes.result!.sessionId;
 
         const delegatedOutcome = await delegatedDonePromise;
         expect(delegatedOutcome).toEqual({

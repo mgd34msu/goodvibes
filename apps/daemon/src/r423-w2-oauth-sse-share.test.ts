@@ -166,9 +166,9 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
     expect(MAX_OPENAI_SSE_PENDING_EVENTS).toBe(512);
 
     const dir = mkdtempSync(join(tmpdir(), 'gv-r423-openai-sse-'));
-    let floodTurnDone!: () => void;
-    let floodDonePromise = new Promise<void>((r) => { floodTurnDone = r; });
     let emitCount = 0;
+    // The end of so long a reply is stored only together with all of it.
+    const longPiece = 'b'.repeat(60_000);
 
     const burstDriver: AgentDriver = {
       id: 'native',
@@ -197,16 +197,13 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
           async sendTurn(prompt, callbacks) {
             const isFlood = prompt.includes('FLOOD');
             const count = isFlood ? MAX_OPENAI_SSE_PENDING_EVENTS + 40 : 4;
-            const pad = isFlood ? 'a'.repeat(520) : '';
+            const pad = isFlood ? 'a'.repeat(MAX_OPENAI_SSE_PENDING_BYTES / MAX_OPENAI_SSE_PENDING_EVENTS) : longPiece;
             let content = '';
             for (let i = 0; i < count; i += 1) {
-              const part = isFlood ? `chunk-${i}-${pad}\n` : `chunk-${i}-`;
+              const part = isFlood ? `chunk-${i}-${pad}\n` : `chunk-${i}-${pad}`;
               content += part;
               callbacks.onDelta(part);
               emitCount += 1;
-            }
-            if (isFlood) {
-              floodTurnDone();
             }
             return {
               content,
@@ -260,12 +257,17 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
           return parsed.choices?.[0]?.delta?.content ?? '';
         })
         .join('');
-      expect(assembled).toBe('chunk-0-chunk-1-chunk-2-chunk-3-');
+      expect(assembled).toBe(`chunk-0-${longPiece}chunk-1-${longPiece}chunk-2-${longPiece}chunk-3-${longPiece}`);
       expect(normalBody).toContain('data: [DONE]');
 
-      // 2. Stalled reader that never drains while >512 SSE events are emitted is evicted cleanly
+      // 2. Stalled reader that never drains while more than may wait for it is written is evicted cleanly
       emitCount = 0;
-      floodDonePromise = new Promise<void>((r) => { floodTurnDone = r; });
+      const floodTurnDone = new Promise<void>((resolve) => {
+        daemon.sink.subscribe(({ event }) => {
+          // Cutting off its reader stops the turn, unless it has ended by then.
+          if ((event.type === 'turn.completed' || event.type === 'turn.cancelled') && event.sessionId === sessFlood.id) resolve();
+        });
+      });
       const stalledResp = await daemon.dispatchHttp(
         new Request(`${daemon.url}/v1/chat/completions`, {
           method: 'POST',
@@ -282,8 +284,8 @@ describe('R423-W2 daemon fixes: MCP OAuth private/HTTP opt-in, OpenAI SSE backpr
         }),
       );
       expect(stalledResp.status).toBe(200);
-      // Do NOT read stalledResp.body until the turn finishes flooding >512 SSE chunks
-      await floodDonePromise;
+      // Do NOT read stalledResp.body until the turn has written all of it
+      await floodTurnDone;
       expect(emitCount).toBe(MAX_OPENAI_SSE_PENDING_EVENTS + 40);
 
       // Reading after overflow terminates cleanly WITHOUT buffered flood tail or [DONE]

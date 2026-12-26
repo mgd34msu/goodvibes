@@ -42,6 +42,9 @@ const UNIFIED_TERMINAL_ESCAPE_RE = new RegExp(
   'g',
 );
 
+// Each of the above has one of these in it. Most texts have none, and one look through a text of megabytes is much quicker.
+const ANY_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
+
 // Strict allowlist patterns for styled terminal output:
 // - SGR color/attribute sequences without private/intermediate prefixes (excluding SGR conceal 8)
 // - Well-formed terminated OSC 8 hyperlinks (excluding ALL C0, DEL, C1 0x80-0x9f, and bidi overrides)
@@ -204,6 +207,7 @@ export function sanitizeTerminalSegment(
 
   let text = segment;
   let offsets = options.offsets ? [...options.offsets] : [];
+  if (!ANY_CONTROL_RE.test(text)) return { text, offsets };
   let previous: string;
   let osc8Open = false;
   do {

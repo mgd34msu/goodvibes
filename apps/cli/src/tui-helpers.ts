@@ -9,12 +9,9 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
-import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts';
-import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { copyToClipboard as copyToClipboardUnified, type CopyOutcome } from './tui/selection-clipboard.ts';
 
-export const MAX_HISTORY_ENTRIES = 500;
 export const MAX_AT_FILE_TOTAL_BYTES = 400 * 1024;
 const MAX_SINGLE_AT_FILE_BYTES = 128 * 1024;
 export const UNSAFE_COMPLETION_CHARS_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
@@ -194,74 +191,6 @@ export function readSentPrompt(content: string): { readonly text: string; readon
   const attachedFiles = [...typed.slice(filesAt).matchAll(/(?:^|<\/file>)\n\n<file path="([^"\n]*)">\n/g)].map((m) =>
     m[1]!.replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
   return { text: typed.slice(0, filesAt), attachedFiles };
-}
-
-/** Load persisted CLI input history (capped at 500 entries), the newest first. */
-export function loadCliHistory(dataDir: string): string[] {
-  const histPath = join(dataDir, 'cli-history.json');
-  const raw = readRegularPrivateFile(histPath);
-  if (raw === null) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-      .slice(0, MAX_HISTORY_ENTRIES);
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Persist what was typed in this run (the newest first, commands without their secrets) before what is in the CLI input history
- * already, also from other windows: atomically, with 0600 permissions, max 500 entries.
- */
-export function saveCliHistory(
-  dataDir: string,
-  typed: readonly string[],
-  slashMap: ReadonlyMap<string, SlashCommandDef>,
-): void {
-  const histPath = join(dataDir, 'cli-history.json');
-  const entries = typed
-    .map((line) => redactCommandLineForHistory(line, slashMap))
-    .filter((line) => line.trim().length > 0)
-    .concat(loadCliHistory(dataDir))
-    .slice(0, MAX_HISTORY_ENTRIES);
-  writePrivateJsonAtomic(histPath, `${JSON.stringify(entries, null, 2)}\n`, 'cli history');
-}
-
-/**
- * What is typed in one chat window. It is written down right after it was sent: windows that are closed at the same moment would
- * leave out each other's lines, and one that is ended by force would write nothing.
- */
-export class TypedHistory {
-  private readonly unsaved: string[] = [];
-
-  constructor(
-    /** All prompts, the newest first. */
-    private readonly lines: string[],
-    private readonly dataDir: string,
-    private readonly slashMap: ReadonlyMap<string, SlashCommandDef>,
-  ) {}
-
-  add(typed: string): void {
-    const line = redactCommandLineForHistory(typed, this.slashMap);
-    if (!line.trim()) return;
-    this.unsaved.unshift(line);
-    this.lines.unshift(line);
-    if (this.lines.length > MAX_HISTORY_ENTRIES) this.lines.length = MAX_HISTORY_ENTRIES;
-    setImmediate(() => this.save());
-  }
-
-  save(): void {
-    if (this.unsaved.length === 0) return;
-    try {
-      saveCliHistory(this.dataDir, this.unsaved, this.slashMap);
-      this.unsaved.length = 0;
-    } catch {
-      // Tried again with the next one, and when the window closes.
-    }
-  }
 }
 
 /**

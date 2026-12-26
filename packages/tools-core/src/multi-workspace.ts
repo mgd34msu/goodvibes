@@ -38,6 +38,15 @@ export interface ResolvedWorkspaceRoots {
   readonly extraRoBinds: readonly string[];
 }
 
+export interface InspectionOptions {
+  /** The path as the agent knows it, for what is said about it. */
+  readonly displayPath?: string | undefined;
+  readonly requireExisting?: boolean | undefined;
+  readonly requireWritable?: boolean | undefined;
+  readonly maxBytes?: number | undefined;
+  readonly actionLabel?: string | undefined;
+}
+
 /** Where a file was found just now, for `openInPlace` and `openOrMakeFolder`. */
 export interface PlaceOfFile {
   readonly fullPath: string;
@@ -76,7 +85,7 @@ function joinRawRootPath(baseDir: string, rawPath: string): string {
   return `${baseDir}${sep}${rawPath}`;
 }
 
-function canonicalizeRootBestEffort(rawRoot: string, baseDir?: string): string {
+export function canonicalizeRootBestEffort(rawRoot: string, baseDir?: string): string {
   const abs = baseDir ? resolve(baseDir, rawRoot) : resolve(rawRoot);
   const uncollapsed = isAbsolute(rawRoot)
     ? rawRoot
@@ -309,12 +318,7 @@ export function resolveMultiWorkspaceTarget(
 export function inspectWorkspacePathNoSymlinks(
   workspaceRoot: string,
   rawPath: string,
-  opts?: {
-    readonly displayPath?: string | undefined;
-    readonly requireExisting?: boolean | undefined;
-    readonly maxBytes?: number | undefined;
-    readonly actionLabel?: string | undefined;
-  },
+  opts?: Omit<InspectionOptions, 'requireWritable'>,
 ): WorkspacePathInspection {
   const label = opts?.displayPath ?? rawPath;
   const actionLabel = opts?.actionLabel ?? 'access';
@@ -557,13 +561,7 @@ export function inspectWorkspacePathNoSymlinks(
 export function inspectMultiWorkspacePathNoSymlinks(
   ctx: MultiWorkspaceContextLike,
   rawPath: string,
-  opts?: {
-    readonly displayPath?: string | undefined;
-    readonly requireExisting?: boolean | undefined;
-    readonly requireWritable?: boolean | undefined;
-    readonly maxBytes?: number | undefined;
-    readonly actionLabel?: string | undefined;
-  },
+  opts?: InspectionOptions,
 ): WorkspacePathInspection {
   const label = opts?.displayPath ?? rawPath;
   const actionLabel = opts?.actionLabel ?? (opts?.requireWritable ? 'write' : 'access');

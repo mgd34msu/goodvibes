@@ -545,6 +545,7 @@ export function LibraryView(props: {
                 <>
                   <KnowledgeMap
                     client={client}
+                    isConnected={state.connection === 'connected'}
                     refreshNonce={knowledgeNonce}
                     onNotify={onNotify}
                   />

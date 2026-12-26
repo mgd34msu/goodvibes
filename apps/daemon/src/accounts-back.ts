@@ -58,18 +58,20 @@ function changedSettings(db: Database, glob: string): { readonly key: string; re
 /** The older account with everything that was set, changed or removed between `base` and `newer`. */
 function withChanges(older: StoredAccount, base: StoredAccount, newer: StoredAccount, isClaude: boolean): StoredAccount {
   const next: Record<string, unknown> = { ...older };
-  const [before, after] = [base, newer] as readonly Readonly<Record<string, unknown>>[];
+  const before: Readonly<Record<string, unknown>> = { ...base };
+  const after: Readonly<Record<string, unknown>> = { ...newer };
   for (const key of new Set([...Object.keys(base), ...Object.keys(newer)])) {
-    if (key === 'profile' || isDeepStrictEqual(before![key], after![key])) continue;
+    if (key === 'profile' || isDeepStrictEqual(before[key], after[key])) continue;
     if (key !== 'fields' && key !== 'storedFields' && key !== 'projects') {
-      next[key] = after![key];
+      next[key] = after[key];
       continue;
     }
-    const [was, is] = [base[key] ?? {}, newer[key] ?? {}] as readonly Readonly<Record<string, unknown>>[];
+    const was: Readonly<Record<string, unknown>> = base[key] ?? {};
+    const is: Readonly<Record<string, unknown>> = newer[key] ?? {};
     const entries: Record<string, unknown> = { ...older[key] };
-    for (const id of new Set([...Object.keys(was!), ...Object.keys(is!)])) {
-      if (is![id] === undefined) delete entries[id];
-      else if (!isDeepStrictEqual(was![id], is![id])) entries[id] = is![id];
+    for (const id of new Set([...Object.keys(was), ...Object.keys(is)])) {
+      if (is[id] === undefined) delete entries[id];
+      else if (!isDeepStrictEqual(was[id], is[id])) entries[id] = is[id];
     }
     next[key] = entries;
   }

@@ -19,6 +19,8 @@ export interface GraphNode {
   readonly title: string;
   readonly revision: number;
   readonly updatedAt: number;
+  /** Always empty here: the map is read without the texts of the entries. */
+  readonly body?: string | undefined;
 }
 
 export interface GraphEdge {
@@ -153,10 +155,11 @@ function withoutRepeats<T extends { readonly id: string }>(before: readonly T[],
 
 export function KnowledgeMap(props: {
   readonly client: GoodVibesClient | null;
+  readonly isConnected: boolean;
   readonly refreshNonce: number;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, refreshNonce, onNotify } = props;
+  const { client, isConnected, refreshNonce, onNotify } = props;
   const [found, setFound] = useState(EMPTY_MAP);
   const { nodes, edges } = found;
   const foundRef = useRef(found);
@@ -298,7 +301,6 @@ export function KnowledgeMap(props: {
           />
           {showRawJson ? (
             <pre className="gv-code" style={{ maxHeight: 320, overflow: 'auto' }}>
-              {/* The map is read without the texts of the entries */}
               {JSON.stringify({ nodes: nodes.map(({ body: _, ...entry }) => entry), edges }, null, 2)}
             </pre>
           ) : (
@@ -335,7 +337,7 @@ export function KnowledgeMap(props: {
                   <span className="gv-muted" role="status" style={{ fontSize: 12 }}>No entries found for "{found.query}".</span>
                 )}
               </div>
-              {selectedId && <KnowledgeEntry client={client} id={selectedId} changes={refreshNonce} onOpen={setSelectedId} />}
+              {selectedId && <KnowledgeEntry client={client} isConnected={isConnected} id={selectedId} changes={refreshNonce} onOpen={setSelectedId} />}
             </>
           )}
         </>

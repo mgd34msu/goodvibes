@@ -185,7 +185,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
             <Fact label="Changes sent to them">{transport.ws.broadcastDeliveries}</Fact>
             {writes > 0 && (
               <Fact label="Sent on without being written out again">
-                {Math.round((transport.ws.memoizedSerializationHits / writes) * 100)} %
+                {Math.round((transport.ws.memoizedSerializationHits / writes) * 100)}%
               </Fact>
             )}
             <Fact label="Tools running">{transport.outboxWorker.runningEffects} of at most {transport.outboxWorker.maxConcurrentEffects} at a time</Fact>
@@ -211,7 +211,7 @@ function Overview({ client, connected }: { readonly client: GoodVibesClient | nu
                       <th scope="col" style={NUMBER}>Times</th>
                       <th scope="col" style={NUMBER}>Failed</th>
                       <th scope="col" style={NUMBER}>Half of them within</th>
-                      <th scope="col" style={NUMBER}>95 % within</th>
+                      <th scope="col" style={NUMBER}>95% within</th>
                       <th scope="col" style={NUMBER}>Longest</th>
                     </tr>
                   </thead>

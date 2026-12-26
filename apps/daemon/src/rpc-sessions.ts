@@ -2095,7 +2095,7 @@ export function registerSessionRpcs(ctx: ModuleContext, daemon: DaemonContext): 
       let resolvedToken: string | undefined = (p.targetBearerToken ?? p.bearerToken)?.trim() || undefined;
       if (resolvedPeerRef) {
         const directLink = live.peerLinksStore!.getLinkById(resolvedPeerRef);
-        const activeLinks = live.peerLinksStore!.listLinks(500, { includeRevoked: false });
+        const activeLinks = live.peerLinksStore!.listLinks({ includeRevoked: false });
         let matchedLink =
           directLink && directLink.enabled && directLink.revokedAt === undefined
             ? directLink

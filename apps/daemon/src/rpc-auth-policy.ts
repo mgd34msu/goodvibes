@@ -745,6 +745,7 @@ export const RPC_AUTH_POLICY_MAP: Readonly<Record<string, RpcAuthPolicy>> = Obje
   'tailscale.peers': SCOPED_READ_FORBIDDEN,
   'tailscale.serveDisable': ADMIN_FORBIDDEN,
   'tailscale.serveEnable': ADMIN_FORBIDDEN,
+  'tailscale.serveList': SCOPED_READ_FORBIDDEN,
   'tailscale.status': SCOPED_READ_FORBIDDEN,
   'templates.delete': SCOPED_WRITE_FORBIDDEN,
   'templates.list': SCOPED_READ_FORBIDDEN,

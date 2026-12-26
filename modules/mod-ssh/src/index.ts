@@ -339,13 +339,12 @@ export class SshService {
     };
   }
 
-  listHosts(limit = 200): SshHostProfile[] {
+  listHosts(): SshHostProfile[] {
     this.assertNotDisposed();
-    const clamped = Math.max(1, Math.min(500, Math.floor(Number.isFinite(limit) ? limit : 200)));
     return this.db.query<
       { id: string; label: string; host: string; port: number; username: string; identity_file: string | null; created_at: number },
-      [number]
-    >('SELECT * FROM mod_ssh_hosts ORDER BY created_at DESC LIMIT ?').all(clamped).map((r) => ({
+      []
+    >('SELECT * FROM mod_ssh_hosts ORDER BY created_at DESC').all().map((r) => ({
       id: r.id,
       label: r.label,
       host: r.host,

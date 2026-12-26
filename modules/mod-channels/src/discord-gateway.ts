@@ -6,6 +6,7 @@ import {
   type DnsLookupFn,
 } from '@goodvibes/sandbox';
 import { unrefTimer } from '@goodvibes/contracts';
+import { discordSaid, type Said } from './arrived-files.ts';
 import { movedText, refusalOf } from './refusals.ts';
 import { socketAddress } from './socket-address.ts';
 
@@ -75,32 +76,31 @@ export interface DiscordGatewayPayload {
   readonly t?: string | null | undefined;
 }
 
-export interface DiscordInboundMessage {
+export interface DiscordInboundMessage extends Said {
   readonly id: string;
   readonly channelId: string;
   readonly authorId: string;
   readonly authorName: string;
-  readonly content: string;
   readonly isBot: boolean;
   readonly isSystem?: boolean | undefined;
 }
 
-/** A message as Discord describes it; undefined when it has no text or no one wrote it. */
+/** A message as Discord describes it; undefined when there is nothing in it or no one wrote it. */
 export function discordMessageOf(raw: unknown): DiscordInboundMessage | undefined {
   const d = (raw && typeof raw === 'object' && !Array.isArray(raw))
     ? (raw as {
         id?: unknown;
         channel_id?: unknown;
-        content?: unknown;
         author?: { id?: unknown; username?: unknown; bot?: unknown; system?: unknown } | null;
       })
     : {};
   const author = (d.author && typeof d.author === 'object' && !Array.isArray(d.author)) ? d.author : undefined;
   const authorId = typeof author?.id === 'string' ? author.id.trim() : '';
+  const said = discordSaid(raw);
   if (
     typeof d.id !== 'string' || !d.id
     || typeof d.channel_id !== 'string' || !d.channel_id
-    || typeof d.content !== 'string' || !d.content.trim()
+    || (!said.content && !said.files)
     || !authorId
   ) return undefined;
   return {
@@ -108,7 +108,7 @@ export function discordMessageOf(raw: unknown): DiscordInboundMessage | undefine
     channelId: d.channel_id,
     authorId,
     authorName: typeof author?.username === 'string' && author.username.trim() ? author.username : authorId,
-    content: d.content,
+    ...said,
     isBot: Boolean(author?.bot),
     isSystem: Boolean(author?.system),
   };

@@ -516,6 +516,33 @@ describe('vcs-git hardening, worktree diff/merge/cleanup, and checkpoint GC', ()
     }
   });
 
+  test('what is committed while a branch is merged stays, also when the merge is refused', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-merge-while-'));
+    try {
+      await initRepo(dir);
+      const git = (...args: string[]): ReturnType<typeof runContained> => runContained(['git', ...args], { cwd: dir, workspaceRoot: dir });
+      await git('checkout', '-b', 'feat/new-file');
+      writeFileSync(join(dir, 'new.txt'), 'of the branch\n', 'utf8');
+      await git('add', '-A');
+      await git('commit', '-m', 'new file');
+      await git('checkout', 'main');
+      writeFileSync(join(dir, 'new.txt'), 'in the way\n', 'utf8');
+
+      let isMerging = true;
+      const merging = mergeWorktreeBranch(dir, 'feat/new-file').finally(() => { isMerging = false; });
+      const committed: string[] = [];
+      for (let i = 0; isMerging; i += 1) {
+        if ((await git('commit', '--allow-empty', '-m', `own ${i}`)).exitCode === 0) committed.push(`own ${i}`);
+      }
+      expect((await merging).ok).toBe(false);
+      const log = (await git('log', '--format=%s')).stdout.split('\n');
+      expect(committed.filter((message) => !log.includes(message))).toEqual([]);
+      expect(readFileSync(join(dir, 'new.txt'), 'utf8')).toBe('in the way\n');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('removeManagedWorktree refuses unmarked directories/worktrees and removes managed worktrees + branches cleanly', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gv-git-rmwt-'));
     try {

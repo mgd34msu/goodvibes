@@ -118,7 +118,21 @@ export interface WhatIsNamed {
   readonly isHidden: boolean;
   /** What is left out all the same. */
   readonly never: readonly string[];
+  /** Whether a folder with this name is left out when no list says anything about it. */
+  readonly isMade?: ((name: string, isInRepository: boolean) => boolean) | undefined;
 }
+
+/**
+ * Everything in a project that belongs to it, also what is hidden. In a repository its lists say what does not: a folder
+ * `dist` or `target` that they don't name is part of it. Packages that are installed never are.
+ */
+export const ALL_OF_PROJECT = {
+  isAny: false,
+  folder: '',
+  isHidden: true,
+  never: NEVER_BY_ITSELF,
+  isMade: (name: string, isInRepository: boolean): boolean => name === 'node_modules' || (!isInRepository && (IGNORE_DIRS.has(name) || name === 'dist-types')),
+} as const satisfies WhatIsNamed;
 
 export function namedBy(glob: string | undefined): WhatIsNamed {
   const pattern = glob?.startsWith('!') ? undefined : glob;
@@ -220,7 +234,8 @@ function isToSearch(name: string, path: string, isFolder: boolean, fits: boolean
   if (named.never.includes(name)) return false;
   if ((named.isAny && fits) || (isFolder && `${named.folder}/`.startsWith(`${path}/`))) return true;
   const isIgnored = ignored.leavesOut(name, isFolder);
-  return isIgnored === undefined ? named.isHidden || !name.startsWith('.') : !isIgnored;
+  if (isIgnored !== undefined) return !isIgnored;
+  return isFolder && named.isMade?.(name, ignored.isInRepository) ? false : named.isHidden || !name.startsWith('.');
 }
 
 /**

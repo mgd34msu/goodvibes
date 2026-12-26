@@ -677,8 +677,12 @@ export async function sanitizeSnapshotForPrincipal(
   principal: AuthPrincipal | undefined,
   redactionContext?: ExportRedactionContext | undefined,
 ): Promise<ShellSnapshot> {
-  const { secretPrompts: _secretPrompts, failedModules, endsAfter, ...rest } = snap;
-  let out: typeof snap = isOwnerPrincipal(principal) ? snap : { ...rest, ...(isAdminPrincipal(principal) ? { failedModules, endsAfter } : {}) };
+  const { secretPrompts: _secretPrompts, failedModules, endsAfter, computerName, ...rest } = snap;
+  let out: typeof snap = isOwnerPrincipal(principal) ? snap : {
+    ...rest,
+    ...(isAdminPrincipal(principal) ? { failedModules, endsAfter } : {}),
+    ...(isAdminPrincipal(principal) || principal?.kind === 'device' ? { computerName } : {}),
+  };
   const stripPaths = shouldStripHostPathsForPrincipal(principal);
   const isRestricted = isRestrictedDevicePrincipal(principal);
 

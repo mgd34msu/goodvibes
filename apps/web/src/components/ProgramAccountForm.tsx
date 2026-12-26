@@ -3,6 +3,7 @@ import { useRef, type ReactNode } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import {
   MAX_ACCOUNT_VALUE_CHARS,
+  SAVED_FOR_OTHER,
   type AccountField,
   type AccountVariable,
   type ProgramAccountSettings,
@@ -59,7 +60,8 @@ function FieldControl({ field, form }: { readonly field: AccountField; readonly 
   const value = touched === undefined ? account.fields[field.id] ?? '' : touched ?? '';
   const isStored = field.kind === 'secret' && account.storedFields.includes(field.id);
   const set = (next: string | null): void => onChange({ ...draft, fields: { ...draft.fields, [field.id]: next } });
-  const problem = problems.fields[field.id];
+  const problem = problems.fields[field.id]
+    ?? (account.fieldsForOther?.includes(field.id) && touched === undefined ? SAVED_FOR_OTHER : undefined);
   if (field.kind === 'choice') {
     return (
       <Row label={field.label} help={field.help} problem={problem}>
@@ -195,6 +197,7 @@ export function AccountVariables({ account, draft, problems, onChange }: Account
             known={known}
             value={typed.value ?? known.value ?? ''}
             isSecret={typed.isSecret ?? known.isSecret}
+            problem={known.isForOther && !typed.value ? SAVED_FOR_OTHER : undefined}
             onEdit={(change) => edit(known.name, change)}
           />
         );

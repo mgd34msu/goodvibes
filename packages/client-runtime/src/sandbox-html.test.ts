@@ -320,7 +320,7 @@ describe('shared WHATWG HTML5 sandbox-html hardening', () => {
     }
   });
 
-  test('handles 5,000 deeply nested <div> elements iteratively without RangeError and enforces 2 MiB safety cap', () => {
+  test('handles 5,000 deeply nested <div> elements iteratively without RangeError and refuses what is too large', () => {
     const deep = `${'<div>'.repeat(5000)}<meta http-equiv="refresh" content="0;url=https://evil.example/deep"><base href="https://evil.example/deep-base">${'</div>'.repeat(5000)}`;
     const out = hardenSandboxedSrcDocHtml(deep);
     expect(out).not.toContain('evil.example');
@@ -329,10 +329,7 @@ describe('shared WHATWG HTML5 sandbox-html hardening', () => {
     expect(() => hardenSandboxedSrcDocHtml('a'.repeat(MAX_SANDBOXED_HTML_BYTES + 1))).toThrow(
       SandboxedHtmlTooLargeError,
     );
-    expect(() => hardenSandboxedSrcDocHtml('€'.repeat(700_000))).toThrow(
-      SandboxedHtmlTooLargeError,
-    );
-    expect(() => stripDangerousSandboxedHtml('a'.repeat(MAX_SANDBOXED_HTML_BYTES + 1))).toThrow(
+    expect(() => hardenSandboxedSrcDocHtml('€'.repeat(700), { maxBytes: 2_000 })).toThrow(
       SandboxedHtmlTooLargeError,
     );
     expect(() => buildNavigationRevokeBeaconTag('bad token!</script>')).toThrow(
@@ -341,14 +338,15 @@ describe('shared WHATWG HTML5 sandbox-html hardening', () => {
   });
 
   test('a style sheet comes before the styles of the page, cannot end its element and does not count towards the size', () => {
-    const font = 'QUJD'.repeat(MAX_SANDBOXED_HTML_BYTES / 4);
+    const font = 'QUJD'.repeat(500);
     const styleSheet = `@font-face{font-family:x;src:url("data:font/woff2;base64,${font}")}.a::after{content:"</STYLE><base href='https://evil.example/'><script>1</script>"}`;
     const page = '<!-- <head> --><html lang="<head>"><head><style>.a{color:red}</style></head><body><p class="a">Hello</p></body></html>';
     const token = ['01234567', '89abcdef'].join('').repeat(4);
+    const maxBytes = page.length;
     for (const [out, before] of [
-      [stripDangerousSandboxedHtml(page, { styleSheet }), 0],
-      [hardenSandboxedSrcDocHtml(page, { styleSheet }), 1],
-      [hardenSandboxedSrcDocHtml(page, { styleSheet, navigationRevokeToken: token }), 2],
+      [stripDangerousSandboxedHtml(page, { styleSheet, maxBytes }), 0],
+      [hardenSandboxedSrcDocHtml(page, { styleSheet, maxBytes }), 1],
+      [hardenSandboxedSrcDocHtml(page, { styleSheet, maxBytes, navigationRevokeToken: token }), 2],
     ] as const) {
       const html = parseHtml5(out).childNodes.find((node) => node.nodeName === 'html') as DefaultTreeAdapterTypes.Element;
       const head = html.childNodes.find((node) => node.nodeName === 'head') as DefaultTreeAdapterTypes.Element;

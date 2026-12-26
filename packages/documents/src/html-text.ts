@@ -1,6 +1,7 @@
 /** What an HTML mail or a page of the web says, as plain text. */
 import { doAtOnce } from '@goodvibes/sandbox';
 import { decodeHTML, decodeHTMLAttribute } from 'entities/decode';
+import { saysItself, shownAddress } from './links.ts';
 
 /** What stands in them is never shown. */
 const HIDDEN = /^(?:script|style|title)$/;
@@ -48,17 +49,6 @@ function tagEnd(html: string, from: number): number {
   return -1;
 }
 
-/** Where a link goes, as it is shown; undefined for one that leads nowhere outside the mail. */
-function shownAddress(href: string): string | undefined {
-  const address = href.replace(/[\t\r\n]+/g, '').trim()
-    .replace(/[\s<>\0-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, (sign) => encodeURIComponent(sign));
-  if (/^(?:javascript|vbscript|data|cid|about|blob):/i.test(address)) return undefined;
-  if (/^mailto:[^?]+$/i.test(address)) return address.slice('mailto:'.length);
-  if (/^[a-z][a-z0-9+.-]*:./i.test(address)) return address;
-  if (address.startsWith('//')) return `https:${address}`;
-  return /^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+(?:[/?#]|$)/u.test(address) ? address : undefined;
-}
-
 /** Where a link on a page of the web goes; undefined for one that only goes to another place on it. */
 function addressOn(page: URL, href: string): string | undefined {
   const to = URL.parse(href, page.href);
@@ -69,19 +59,6 @@ function addressOn(page: URL, href: string): string | undefined {
 
 /** What stands before an entry of a list or a heading. */
 const SIGNS = /^\s*(?:(?:-|\d+\.|#+) )*/;
-
-/** Whether the text of a link is the address it goes to. */
-function saysItself(text: string, address: string): boolean {
-  const plain = (raw: string): string => {
-    const bare = raw.trim().replace(/^[<(]|[>)]$/g, '').replace(/^(?:https?:\/\/|mailto:|tel:)?(?:www\.)?/i, '').replace(/\/$/, '');
-    try {
-      return decodeURI(bare).toLowerCase();
-    } catch {
-      return bare.toLowerCase();
-    }
-  };
-  return plain(text) === plain(address) || (/^tel:/i.test(address) && text.replace(/\D/g, '') === address.replace(/%20|\D/g, ''));
-}
 
 /** A text from which marks are taken out, without the empty line or the second space they would leave. */
 export class TextWithoutMarks {

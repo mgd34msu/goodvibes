@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { detectLandlockBackend, detectSeatbeltPath, removeSessionFolder, runContained, sessionFolder } from './index.ts';
 import { detectLandlockHelper } from './landlock-helper.ts';
+import { expectSubmodulesToStay } from './submodules.testing.ts';
 import { expectWorktreesToStay } from './worktrees.testing.ts';
 
 // Where nothing can be mounted for a command: macOS, and Linux without bubblewrap.
@@ -73,6 +74,10 @@ test('Git saves the remote branch of a branch and commits in a Git folder that l
 
 test('a command uses git worktree, and no worktree of another session or of the person is changed or lost', async () => {
   if (canRun) await expectWorktreesToStay(home, (cwd, args) => Bun.spawnSync(['git', ...args], { cwd }).stdout.toString());
+});
+
+test('a command commits in a submodule, and what Git would run from its folder stays as it is', async () => {
+  if (canRun) await expectSubmodulesToStay(home, (cwd, args) => Bun.spawnSync(['git', ...args], { cwd }).stdout.toString());
 });
 
 test('files directly in the home folder can be made, replaced and deleted, and what is protected there can not', async () => {

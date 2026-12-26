@@ -434,6 +434,13 @@ export interface FillableTemplate {
   readonly variables: readonly string[];
 }
 
+export interface ListedWorkflow {
+  readonly id: string;
+  readonly name: string;
+  readonly projectId?: string | undefined;
+  readonly steps: ReadonlyArray<{ readonly id: string; readonly name: string; readonly kind?: string | undefined; readonly prompt: string }>;
+}
+
 export interface ResourceInspectorItem {
   readonly id: string;
   /** The folder of the project a skill is for; empty for all. */
@@ -452,6 +459,7 @@ export interface ResourceInspectorItem {
   readonly isNew?: boolean | undefined;
   readonly schedule?: ScheduleList['schedules'][number] | undefined;
   readonly hook?: ListedHook | undefined;
+  readonly workflow?: ListedWorkflow | undefined;
   readonly template?: FillableTemplate | undefined;
   /** Not an entry, but a hook that runs right now. */
   readonly isRunning?: boolean | undefined;

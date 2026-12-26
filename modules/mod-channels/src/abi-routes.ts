@@ -1,4 +1,5 @@
 import type { ModuleContext } from '@goodvibes/contracts';
+import { slackSaid } from './arrived-files.ts';
 import type { ChannelManager } from './index.ts';
 import { slackMessageId } from './missed-messages.ts';
 import { isDroppedInbound } from './own-accounts.ts';
@@ -115,7 +116,7 @@ export function registerChannelsAbiHandlers(
       if (payload['type'] === 'event_callback' && isRecord(payload['event'])) {
         const ev = payload['event'];
         const evType = typeof ev['type'] === 'string' ? ev['type'] : '';
-        const text = typeof ev['text'] === 'string' ? ev['text'].trim() : '';
+        const said = slackSaid(ev);
         const rawSubtype = ev['subtype'];
         const disallowedSubtype =
           rawSubtype !== undefined
@@ -123,7 +124,7 @@ export function registerChannelsAbiHandlers(
         const isBot = Boolean(ev['bot_id']) || disallowedSubtype;
         const slackChannel = typeof ev['channel'] === 'string' ? ev['channel'].trim() : '';
         const sender = typeof ev['user'] === 'string' ? ev['user'].trim() : '';
-        if (!isBot && text && slackChannel && sender && (evType === 'message' || evType === 'app_mention')) {
+        if (!isBot && (said.content || said.files) && slackChannel && sender && (evType === 'message' || evType === 'app_mention')) {
           const clientMsgId = typeof ev['client_msg_id'] === 'string' ? ev['client_msg_id'].trim() : '';
           const eventTs = typeof ev['ts'] === 'string' ? ev['ts'].trim() : '';
           const eventId = typeof payload['event_id'] === 'string' ? payload['event_id'].trim() : '';
@@ -139,7 +140,7 @@ export function registerChannelsAbiHandlers(
           const matched = profiles.find((p) => p.target.trim() === slackChannel);
           try {
             const isTaken = await activeChannels.receiveFromSlack({
-              slackChannel, sender, content: text, event: evType, id: stableExternalId, writtenAt: eventTs || undefined,
+              slackChannel, sender, ...said, event: evType, id: stableExternalId, writtenAt: eventTs || undefined,
             }, matched?.id);
             if (isTaken) accepted += 1;
           } catch (err) {

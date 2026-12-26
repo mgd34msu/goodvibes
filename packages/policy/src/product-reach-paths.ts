@@ -17,7 +17,7 @@ import {
 } from './shell-ast/fetch-write-flags.ts';
 import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
 import type { KnownFolders } from './shell-ast/temporary-folder.ts';
-import { collectProgramSameCommandWrites, resolvePathFollowSymlinks, resolvePathThroughSymlinks } from './shell-ast/walk-paths.ts';
+import { collectProgramSameCommandWrites, resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 
 export { matchesBoolLongOpt, matchesLongOpt, matchLongOpt };
 
@@ -832,14 +832,14 @@ export function resolveDefaultGoodVibesHomes(env?: Readonly<Record<string, strin
   if (home) {
     for (const p of [join(home, '.goodvibes'), join(home, '.goodvibes', 'v3'), join(home, '.goodvibes', 'v4'), join(home, '.goodvibes', 'next')]) {
       homes.add(resolve(p));
-      try { homes.add(resolvePathThroughSymlinks(p)); } catch { /* ignore */ }
+      try { homes.add(realPathOf(p)); } catch { /* ignore */ }
     }
   }
   for (const envKey of ['GOODVIBES_HOME', 'GOODVIBES_DAEMON_HOME'] as const) {
     const envHome = env?.[envKey]?.trim();
     if (envHome) {
       homes.add(resolve(envHome));
-      try { homes.add(resolvePathThroughSymlinks(envHome)); } catch { /* ignore */ }
+      try { homes.add(realPathOf(envHome)); } catch { /* ignore */ }
     }
   }
   return [...homes];
@@ -1785,7 +1785,7 @@ function recordSameCommandWriteTarget(
   const abs = resolve(norm);
   state.writtenPaths.add(abs);
   try {
-    state.writtenPaths.add(resolvePathThroughSymlinks(abs));
+    state.writtenPaths.add(realPathOf(abs));
   } catch {
     // ignore
   }
@@ -1872,7 +1872,7 @@ export function wasPathWrittenInCommand(
   const abs = resolve(resolvedPath);
   if (state.writtenPaths.has(abs)) return true;
   try {
-    const real = resolvePathThroughSymlinks(abs);
+    const real = realPathOf(abs);
     if (state.writtenPaths.has(real)) return true;
   } catch {
     // ignore
@@ -1922,7 +1922,7 @@ const isAtOrBelow = (folder: string, path: string): boolean => {
 
 const followedPath = (path: string): string => {
   try {
-    return resolvePathThroughSymlinks(path);
+    return realPathOf(path);
   } catch {
     return path;
   }
@@ -1994,7 +1994,7 @@ export const isInOwnFolder = (path: string, homes: StateHomes, followed = follow
 export function pathTouchesOrContainsHome(candidatePath: string, goodvibesHomes: StateHomes, checkAncestry: boolean): boolean {
   const abs = resolve(candidatePath);
   let real = abs;
-  try { real = resolvePathThroughSymlinks(abs); } catch { /* keep lexical path */ }
+  try { real = realPathOf(abs); } catch { /* keep lexical path */ }
   if (/\.gvbackup$/i.test(abs) || /\.gvbackup$/i.test(real)) return true;
   if (isInOwnFolder(abs, goodvibesHomes, real)) return false;
   // A mount written `<own worktree>:/app`: what stands behind the separator is judged by itself.

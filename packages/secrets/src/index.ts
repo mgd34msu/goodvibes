@@ -2233,10 +2233,10 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   /**
    * Several secrets of the service in one write, all of them or none: a token and the address it is sent to never
    * stand there with only one of them changed. `null` removes one, `undefined` leaves it as it is. What is returned puts
-   * back what stood there, for when something that belongs to them could not be saved. `isFor` is saved with each: see
-   * `savedFor`.
+   * back what stood there, for when something that belongs to them could not be saved. `isFor` is saved with each, or
+   * what it has under the name of each: see `savedFor`.
    */
-  setAll(changes: SecretChanges, isFor?: string): () => void {
+  setAll(changes: SecretChanges, isFor?: string | Readonly<Record<string, string>>): () => void {
     const given = Object.entries(changes).flatMap(([key, value]) => (value === undefined ? [] : [[key, value] as const]));
     if (given.length === 0) return () => {};
     const { before } = this.change(given, 'daemon-needed', isFor);
@@ -2325,19 +2325,19 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
   private change(
     changes: ReadonlyArray<readonly [key: string, value: string | null]>,
     requestedScope?: CredentialScopeClass,
-    isFor?: string,
+    isFor?: string | Readonly<Record<string, string>>,
   ): { readonly written: readonly SecretMetadataRecord[]; readonly hasRemoved: boolean; readonly before: StoredSecretEntries } {
     const wanted = changes.map(([keyRaw, value]) => {
       const key = validateSecretKey(keyRaw);
       if (value === '') throw new Error('Secret value cannot be empty');
       const { scope } = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
-      return { key, value, scope };
+      return { key, value, scope, note: typeof isFor === 'object' ? isFor[keyRaw] : isFor };
     });
     return this.withWriteLock(() => {
       this.syncFromDiskIfChanged(true);
       const updatedAt = Date.now();
       const after = new Map<string, StoredSecretEntry | undefined>();
-      for (const { key, value, scope } of wanted) {
+      for (const { key, value, scope, note } of wanted) {
         for (const name of [key, this.formerNames.get(key)]) {
           if (name === undefined) continue;
           const previous = Object.hasOwn(this.entries, name) ? this.entries[name] : undefined;
@@ -2347,7 +2347,7 @@ export class EncryptedSecretsStore implements ExternalSecretRefRegistry {
             value,
             scope: name !== key && previous ? previous.scope : scope,
             updatedAt,
-            ...(isFor === undefined ? {} : { isFor }),
+            ...(note === undefined ? {} : { isFor: note }),
           });
         }
       }

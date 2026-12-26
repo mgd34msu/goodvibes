@@ -41,7 +41,7 @@ import {
 } from './modal-keys/hosts.ts';
 import {
   activateSettingsEntry,
-  goToListedChat,
+  chooseListRow,
   handleAutonomyModalKey,
   handleModulesModalKey,
   handleOnboardingModalKey,
@@ -61,8 +61,8 @@ import { handleUsageKey, leaveUsagePart } from './usage-screen.ts';
 export {
   activateSettingsEntry,
   callAutoEnableRpc,
+  chooseListRow,
   getSettingsTopics,
-  goToListedChat,
   handleHostsModalHit,
   loadResourceInspector,
   openChangesModal,

@@ -14,13 +14,16 @@ import {
   isSensitiveWorkspaceFilePath,
 } from '../sensitive-files.ts';
 import {
+  breakText,
   EmbeddingProviderRegistry,
   embeddingSpaceKey,
   HASHED_EMBEDDING_PROVIDER,
+  SHORT_BREAK_MS,
+  type EmbeddingBreak,
 } from './embeddings.ts';
 import { resolveSafeNonSymlinkFile } from './file-in-place.ts';
 import { WHOLE_FILE_BYTES } from './file-pieces.ts';
-import { buildIndex, errorText, indexFile, vectorsOfProvider, type CodeIndexBuildReport } from './index-build.ts';
+import { buildIndex, errorText, indexFile, someFiles, vectorsOfProvider, type CodeIndexBuildReport, type VectorSource } from './index-build.ts';
 import { askIndex, countsOf, stateOf, wordsToFind, type FoundFiles, type FoundPiece, type IndexAnswer, type IndexQuestion, type IndexState, type PieceRow } from './index-search.ts';
 import { CODE_INDEX_SCHEMA_VERSION, IndexTables } from './index-tables.ts';
 import { askIndexInThread, buildInThread, countsInThread, indexFileInThread, openIndexInThread, stateInThread } from './index-thread.ts';
@@ -127,6 +130,10 @@ export class CodeIndexStore {
   private singles: Promise<unknown> = Promise.resolve();
   /** Ends the one that is being taken. */
   private single = new AbortController();
+  /** The provider doesn't want to be asked just now, and a build or a file waits for it. */
+  private pause: EmbeddingBreak | undefined;
+  /** Changed files that couldn't be taken in, and why. */
+  private readonly behind = new Map<string, string>();
   private lastBuild?: CodeIndexBuildReport | undefined;
   /** Known here before the index says it, which it can't when the disk is full. */
   private lacks: string | undefined;
@@ -221,8 +228,14 @@ export class CodeIndexStore {
   /** What can't be found yet, and why, in a sentence. */
   private whatIsMissing({ isComplete, isBuilt, piecesAtMost, lacks }: IndexState): string | undefined {
     const known = this.lacks ?? lacks;
-    if (isComplete) return known;
-    if (this.build) return `The index is still being built: ${this.build.files} files so far.`;
+    if (isComplete) {
+      const problem = [...this.behind.values()].at(-1);
+      const later = this.pause
+        ? `What has changed is taken in later. ${breakText(this.pause)}`
+        : problem && `${someFiles(this.behind.size)} out of date in the index: ${problem}. The next change of a file tries again, or \`codebase_build\`.`;
+      return [known, later].filter(Boolean).join(' ') || undefined;
+    }
+    if (this.build) return `The index is still being built: ${this.build.files} files so far.${this.pause ? ` ${breakText(this.pause)}` : ''}`;
     if (isBuilt) return FORMER;
     return known ?? (piecesAtMost > 0 ? NOT_DONE : NOT_MADE);
   }
@@ -241,22 +254,7 @@ export class CodeIndexStore {
     if (this.build) return 'skipped';
     const stop = this.single = new AbortController();
     const signal = AbortSignal.any([stop.signal, ...(options?.signal ? [options.signal] : [])]);
-    const provider = this.embeddings.getActive();
-    const vectors = vectorsOfProvider(provider, signal);
-    const work = {
-      workspaceRoot: this.workspaceRoot,
-      dbPath: this.dbPath,
-      vectors: {
-        ...vectors,
-        vectorsOf: async (texts: readonly string[], dims: number) => {
-          const made = await vectors.vectorsOf(texts, dims);
-          // With another model the index is built again as a whole.
-          if (embeddingSpaceKey(this.embeddings.getActive()) !== vectors.space) stop.abort();
-          return made;
-        },
-      },
-      signal,
-    };
+    const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: this.chosenVectors(signal, stop), signal };
     const isAnew = options?.forceReembed === true;
     const { outcome, path, lacks } = this.memory
       ? await indexFile({ ...work, tables: this.memory.tables }, relPathRaw, isAnew)
@@ -315,27 +313,79 @@ export class CodeIndexStore {
   async refresh(path: string): Promise<void> {
     while (this.build) await this.build.done.catch(() => undefined);
     if (this.isClosed) return;
-    if ((IGNORE_LISTS as readonly string[]).includes(basename(path))) await this.buildFull();
-    else await this.indexSingleFile(path);
+    if ((IGNORE_LISTS as readonly string[]).includes(basename(path))) {
+      await this.buildFull();
+      return;
+    }
+    for (const one of new Set([path, ...this.behind.keys()])) {
+      try {
+        await this.indexSingleFile(one);
+        this.behind.delete(one);
+      } catch (err) {
+        this.behind.set(one, errorText(err));
+        if (!(err instanceof CodeSourceChangedError)) return;
+      }
+    }
   }
 
   private async runBuild(build: Build): Promise<CodeIndexBuildReport> {
-    const { signal } = build.stop;
-    const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: vectorsOfProvider(this.embeddings.getActive(), signal), signal };
+    const say = (): void => {
+      for (const tell of build.listeners) tell(`${build.files} files so far${this.pause ? `. ${breakText(this.pause)}` : ''}`);
+    };
     const said = (files: number): void => {
       build.files = files;
-      for (const tell of build.listeners) tell(`${files} files so far`);
+      say();
     };
+    this.behind.clear();
+    const sent: NonNullable<CodeIndexBuildReport['sent']>[number][] = [];
     try {
-      const report = this.memory ? await buildIndex({ ...work, tables: this.memory.tables }, said) : await this.answered(buildInThread(work, said));
-      this.lacks = report.lacks;
-      if (!report.aborted) this.lastBuild = report;
-      return report;
+      for (;;) {
+        const otherModel = new AbortController();
+        const signal = AbortSignal.any([build.stop.signal, otherModel.signal]);
+        const work = { workspaceRoot: this.workspaceRoot, dbPath: this.dbPath, vectors: this.chosenVectors(signal, otherModel, say), signal };
+        const report = this.memory ? await buildIndex({ ...work, tables: this.memory.tables }, said) : await this.answered(buildInThread(work, said));
+        sent.push(...(report.sent ?? []));
+        if (otherModel.signal.aborted && !build.stop.signal.aborted) continue;
+        this.lacks = report.lacks;
+        if (!report.aborted) this.lastBuild = report;
+        return { ...report, ...(sent.length > 0 ? { sent } : {}) };
+      }
     } catch (err) {
       // Only the index itself knows it now.
       this.lacks = undefined;
       throw err;
     }
+  }
+
+  /**
+   * Made by the provider that is chosen when they are needed: one with another key is asked at once, also when the one before
+   * wanted a break. An index holds only vectors of one model, so for another one `otherModel` ends what is done.
+   */
+  private chosenVectors(signal: AbortSignal, otherModel: AbortController, onBreak: () => void = () => undefined): VectorSource {
+    const vectors = vectorsOfProvider(this.embeddings.getActive(), signal);
+    return {
+      ...vectors,
+      vectorsOf: async (texts, dims) => {
+        for (;;) {
+          const { inUse } = this.embeddings;
+          const asked = vectorsOfProvider(this.embeddings.getActive(), AbortSignal.any([signal, inUse]), (pause) => {
+            this.pause = pause;
+            onBreak();
+          });
+          let made: readonly Uint8Array[] | undefined;
+          try {
+            made = await asked.vectorsOf(texts, dims);
+          } catch (err) {
+            if (signal.aborted || !inUse.aborted) throw err;
+          }
+          if (embeddingSpaceKey(this.embeddings.getActive()) !== vectors.space) {
+            otherModel.abort();
+            signal.throwIfAborted();
+          }
+          if (made) return made;
+        }
+      },
+    };
   }
 
   /**
@@ -374,6 +424,9 @@ export class CodeIndexStore {
         state.space === undefined ? undefined : `Embedding space mismatch (index=${state.space}, active=${activeSpace}); degraded to lexical search.`,
       );
     }
+
+    // Why stands in what is missing.
+    if (this.pause && this.pause.until - Date.now() > SHORT_BREAK_MS) return result(await byWordsOnly(), 'Only the words were searched.');
 
     const boundedQuery = firstChars(query, MAX_EMBED_QUERY_CHARS);
     let queryVec: readonly number[] | undefined;
@@ -666,7 +719,7 @@ export function createCodebaseTools(
   const buildTool: CoreToolDefinition<Record<string, never>> = {
     name: 'codebase_build',
     riskClass: 'write',
-    description: 'Build or incrementally refresh the workspace semantic code index (reads only what has changed; leaves out what is ignored, as grep does; a build that was stopped goes on from there).',
+    description: 'Build or incrementally refresh the workspace semantic code index (reads only what has changed; leaves out what is ignored, as grep does, and node_modules, without a Git repository also dist, target and the like; a build that was stopped goes on from there).',
     inputSchema: z.object({}),
     describeActivity: () => ({ label: 'Building codebase semantic index' }),
     async execute(_input, ctx) {
@@ -683,7 +736,7 @@ export function createCodebaseTools(
   const searchTool: CoreToolDefinition<{ query: string; limit?: number | undefined }> = {
     name: 'codebase_search',
     riskClass: 'read',
-    description: 'Search the workspace semantic code index by meaning and by the words in the code. `files` names those with all the words in their path, also when they hold no text.',
+    description: 'Search the workspace semantic code index by meaning and by the words in the code. `files` names those with all the words in their path, also when they hold no text. Plain import lines are left out: find those with `grep`.',
     inputSchema: z.object({
       query: z.string().min(1).describe('Natural language or symbol query'),
       limit: z.number().int().positive().max(50).optional().describe('Maximum results (default 10)'),

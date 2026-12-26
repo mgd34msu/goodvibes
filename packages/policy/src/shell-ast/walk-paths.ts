@@ -1,7 +1,7 @@
-import { closeSync, lstatSync, openSync, readlinkSync, readSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, existsSync, lstatSync, openSync, readlinkSync, readSync, statSync } from 'node:fs';
 import { firstChars } from '@goodvibes/contracts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { resolvePathThroughSymlinks as throughSymlinks } from '@goodvibes/sandbox';
+import { isCaseInsensitivePlatform, resolvePathThroughSymlinks as throughSymlinks } from '@goodvibes/sandbox';
 import {
   collectFetchSameCommandWrites,
   matchesBoolLongOpt,
@@ -127,8 +127,22 @@ function followSymlinks(baseDir: string, rawPath: string): string {
 const segmentsFromTheEnd = (path: string): string[] => path.split('/').filter((seg) => seg.length > 0 && seg !== '.').reverse();
 
 /** The same path with every link in it followed, as the system does it. */
-export function resolvePathThroughSymlinks(path: string): string {
-  return remembered('real path of', path, () => throughSymlinks(path));
+export function realPathOf(path: string): string {
+  return remembered('real path of', path, () => realPathInFolder(path) ?? throughSymlinks(path));
+}
+
+/** From what is known of its folder, which most names of a command share. Nothing where the system has to be asked for the whole path. */
+function realPathInFolder(path: string): string | undefined {
+  const at = path.lastIndexOf('/');
+  // Where `A` and `a` are the same, only the system can tell how it is spelt there.
+  if (at < 1 || !path.startsWith('/') || isCaseInsensitivePlatform() || /\/\.{0,2}(?:\/|$)/.test(path)) return undefined;
+  if (path.length > MAX_PATH_CHARS || path.length - at > MAX_NAME_CHARS + 1) return undefined;
+  const folder = realPathOf(path.slice(0, at));
+  const isOpen = remembered('can be gone into', folder, () => {
+    try { accessSync(folder, constants.X_OK); return true; } catch { return !existsSync(folder); }
+  });
+  const real = `${folder === '/' ? '' : folder}${path.slice(at)}`;
+  return isOpen && real.startsWith('/') && typeof linkAt(real) !== 'string' ? real : undefined;
 }
 
 type ShellPathClassification =
@@ -1700,7 +1714,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
           ? classified.resolved
           : resolvePathFollowSymlinks(targetState.cwd, classified.value);
       targetState.writtenPaths.add(followed);
-      targetState.writtenPaths.add(resolvePathThroughSymlinks(resolved));
+      targetState.writtenPaths.add(realPathOf(resolved));
     } catch {
       // keep lexical path when target or parent cannot be resolved
     }
@@ -1741,9 +1755,9 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       markOpaque: () => { targetState.opaqueWrite = true; },
       resolveDirWord,
       resolveDirPath,
-      isExistingDir: (resolvedPath) => {
+      isExistingDir: (resolvedPath) => remembered('is a folder', resolvedPath, () => {
         try { return statSync(resolvedPath).isDirectory(); } catch { return false; }
-      },
+      }),
     });
   };
 
@@ -2058,6 +2072,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       return;
     }
+    ctx.isAboutScripts = true;
     if (!readScripts) {
       if (propagateCwd) { markOpaqueControlFlow(state); state.mutations += 1; }
       return;
@@ -2089,7 +2104,7 @@ export function createPathWalkHelpers(ctx: WalkContext) {
     }
     let realResolved = resolved;
     try {
-      realResolved = resolvePathThroughSymlinks(resolved);
+      realResolved = realPathOf(resolved);
     } catch {
       // keep lexical path if not yet resolvable
     }

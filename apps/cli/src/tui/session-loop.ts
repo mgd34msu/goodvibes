@@ -97,7 +97,7 @@ import { refreshContracts, showContracts } from './contract-change.ts';
 import { loadConversationTotal } from './conversation-total.ts';
 import { DECISION_MODEL_ENTRY, decisionModelEntry, refreshDecisionModel } from './decision-model-screen.ts';
 import type { EnteredLine, LineKind } from './entered-lines.ts';
-import { endLeftSearch, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
+import { endLeftSearch, firstRow, followSessions, searchMessages, sessionEntries, type SessionsModal } from './found-chats.ts';
 import { createFrameScheduler, isStreamingOnlyStateDelta, type RenderPriority } from './frame-scheduler.ts';
 import { showVersions, versionEntries } from './goodvibes-update.ts';
 import { openImportScreen } from './import-screen.ts';
@@ -214,6 +214,7 @@ import { UnmarkedPastes } from './unmarked-pastes.ts';
 import { loadContextUse } from './context-use.ts';
 import { openBoardScreen } from './board-screen.ts';
 import { openCalendarScreen } from './calendar-screen.ts';
+import { openHandoverScreen } from './chat-handover-screen.ts';
 import { openDatesScreen } from './dates-screen.ts';
 import { lookForFiles } from './file-search.ts';
 import { openForgeScreen } from './forge-screen.ts';
@@ -224,6 +225,7 @@ import { openMailScreen, refreshMails } from './mail-screen.ts';
 import { openMeasurementScreen } from './measurement-screen.ts';
 import { forgetAway, tellPages } from './pages.ts';
 import { openProposalScreen } from './proposal-screen.ts';
+import { openTriggerScreen } from './trigger-screen.ts';
 import { openRemoteScreen } from './remote-screen.ts';
 import { openSpeechScreen } from './speech-screen.ts';
 import { openTailscaleScreen } from './tailscale-screen.ts';
@@ -1106,8 +1108,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     'forges',
     'board',
     'proposals',
+    'triggers',
     'remote',
     'linked',
+    'chat-handover',
     'tailscale',
     'measurements',
     'speech',
@@ -1252,14 +1256,13 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
 
     if (kind === 'sessions') {
-      const sessions = sessionEntries(tui.client.getState());
-      const query = opts?.initialQuery ?? '';
       const list: SessionsModal = {
         kind: 'sessions',
-        sessions,
-        query,
-        selectedIndex: query ? 0 : Math.max(0, sessions.findIndex((s) => s.id === tui.activeSessionId)),
+        sessions: sessionEntries(tui.client.getState()),
+        query: opts?.initialQuery ?? '',
+        selectedIndex: 0,
       };
+      list.selectedIndex = firstRow(list, tui.activeSessionId);
       tui.activeWorkspaceModal = list;
       searchMessages(tui, actions, list);
       renderNow();
@@ -1312,8 +1315,10 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (kind === 'forges') { openForgeScreen(tui, actions); return; }
     if (kind === 'board') { openBoardScreen(tui, actions); return; }
     if (kind === 'proposals') { openProposalScreen(tui, actions); return; }
+    if (kind === 'triggers') { openTriggerScreen(tui, actions); return; }
     if (kind === 'remote') { openRemoteScreen(tui, actions); return; }
     if (kind === 'linked') { openLinkedScreen(tui, actions); return; }
+    if (kind === 'chat-handover') { openHandoverScreen(tui, actions); return; }
     if (kind === 'tailscale') { openTailscaleScreen(tui, actions); return; }
     if (kind === 'measurements') { openMeasurementScreen(tui, actions); return; }
     if (kind === 'speech') { openSpeechScreen(tui, actions); return; }
@@ -2565,6 +2570,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:forges', label: 'Pull Requests and Issues', category: 'Screen', detail: 'At GitHub, GitLab, Forgejo, Bitbucket and Azure DevOps: read, review and open them' },
       { id: '__modal:board', label: 'Board', category: 'Screen', detail: 'What is to be done, being done and finished: put work on it, move it, sort in new things' },
       { id: '__modal:proposals', label: 'Proposed Skills', category: 'Screen', detail: 'What GoodVibes would like to remember as a skill: read it, take it or turn it down' },
+      { id: '__modal:triggers', label: 'Triggers', category: 'Screen', detail: 'What starts by itself when something happens: see and stop what runs, and what it did' },
       { id: '__modal:mail', label: 'Mail', category: 'Screen', detail: 'Read, answer and write mail, open or save the files that came with it, connect mailboxes' },
       { id: '__modal:calendar', label: 'Calendar', category: 'Screen', detail: 'Your events by days: add and change them, answer invitations, connect other calendars' },
       { id: '__modal:dates', label: 'Dates, Plans & Gifts', category: 'Screen', detail: 'Birthdays and other dates GoodVibes reminds you of, the gifts for them, and your plans' },
@@ -2572,6 +2578,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       { id: '__modal:purchases', label: 'Purchases', category: 'Screen', detail: 'What the agent buys: confirm, decline or cancel it, and see what became of it' },
       { id: '__modal:mcp', label: 'MCP Servers (/mcp)', category: 'Screen', detail: 'Servers that bring tools along: add, change and remove them, and sign in' },
       { id: '__modal:sessions', label: 'Chats (/sessions)', category: 'Screen', detail: 'Open another chat, or begin a new one' },
+      { id: '__modal:chat-handover', label: 'Move or Save a Chat', category: 'Screen', detail: 'Move it to GoodVibes on another computer, save it as a file, or take in one from a file' },
       { id: '__modal:import', label: 'Import Conversations', category: 'Screen', detail: 'Go on in a conversation of Claude Code, Codex, OpenCode, Muse or an ACP agent' },
       { id: '__modal:theme', label: 'Themes (/theme)', category: 'Screen', detail: 'The colors of this app, seen while you choose' },
       { id: '__modal:modules', label: 'Modules (/modules)', category: 'Screen', detail: 'Switch parts of GoodVibes on and off' },
@@ -2609,6 +2616,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:autonomy') { await openWorkspaceModal('autonomy'); return; }
     if (picked.id === '__modal:theme') { await openWorkspaceModal('theme'); return; }
     if (picked.id === '__modal:sessions') { await openWorkspaceModal('sessions'); return; }
+    if (picked.id === '__modal:chat-handover') { await openWorkspaceModal('chat-handover'); return; }
     if (picked.id === '__modal:import') { await openWorkspaceModal('import'); return; }
     if (picked.id === '__modal:modules') { await openWorkspaceModal('modules'); return; }
     if (picked.id === '__modal:plugins') { await openWorkspaceModal('plugins'); return; }
@@ -2623,6 +2631,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     if (picked.id === '__modal:forges') { await openWorkspaceModal('forges'); return; }
     if (picked.id === '__modal:board') { await openWorkspaceModal('board'); return; }
     if (picked.id === '__modal:proposals') { await openWorkspaceModal('proposals'); return; }
+    if (picked.id === '__modal:triggers') { await openWorkspaceModal('triggers'); return; }
     if (picked.id === '__modal:context') { await openWorkspaceModal('context'); return; }
     if (picked.id === '__modal:mail') { await openWorkspaceModal('mail'); return; }
     if (picked.id === '__modal:calendar') { await openWorkspaceModal('calendar'); return; }
@@ -3504,7 +3513,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
         .add(line, async () => {
           if (tui.closed) return;
           const folder = tui.deps.sshActive ? undefined : folderOfSessionHere(tui.client, sessionId, tui.cwd);
-          const message = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`), true);
+          const message = await withMentionedFiles(tui.client, sessionId, promptText, folder, (note) => errOut(`${note}\n`));
           const { content } = message;
           onSend(content);
           await sendMessage(tui.client, 'turn.send', { sessionId, ...message }, {

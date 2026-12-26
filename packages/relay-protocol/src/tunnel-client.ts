@@ -22,7 +22,6 @@ import {
   DEFAULT_TUNNEL_FRAGMENT_CHUNK_BYTES,
   HTTP_METHOD_TOKEN_RE,
   MAX_RELAY_HANDSHAKE_FRAME_BYTES,
-  MAX_TUNNEL_FRAGMENTS,
   MIN_TUNNEL_FRAGMENT_CHARGE_BYTES,
   RELAY_CODE_HEADER,
   RELAY_FRAME_OVERHEAD_BYTES,
@@ -135,10 +134,8 @@ interface PendingTunnelRequest {
   readonly stream?: RelayTunnelStreamCallbacks | undefined;
   streamStatus?: number | undefined;
   streamHeaders?: Readonly<Record<string, string>> | undefined;
+  /** What has come of an answer that is wanted whole. */
   readonly streamChunks: Uint8Array[];
-  streamBufferedBytes: number;
-  streamChargedBytes: number;
-  streamChunkCount: number;
   overflowDropped: number;
 }
 
@@ -564,9 +561,6 @@ export class RelayTunnelSession {
         reject,
         ...(input.stream ? { stream: input.stream } : {}),
         streamChunks: [],
-        streamBufferedBytes: 0,
-        streamChargedBytes: 0,
-        streamChunkCount: 0,
         overflowDropped: 0,
       });
     });
@@ -1131,35 +1125,8 @@ export class RelayTunnelSession {
       }
       if (pending.stream?.onData) {
         try { pending.stream.onData(chunk); } catch { /* observer error */ }
-      } else {
-        const maxChunks = Math.max(
-          64,
-          Math.min(MAX_TUNNEL_FRAGMENTS, Math.ceil(this.maxBufferedStreamBytes / MIN_TUNNEL_FRAGMENT_CHARGE_BYTES)),
-        );
-        const charge = chunk.byteLength === 0
-          ? Math.min(MIN_TUNNEL_FRAGMENT_CHARGE_BYTES, this.maxBufferedStreamBytes)
-          : chunk.byteLength;
-        if (
-          pending.streamChunkCount + 1 > maxChunks
-          || pending.streamBufferedBytes + chunk.byteLength > this.maxBufferedStreamBytes
-          || pending.streamChargedBytes + charge > this.maxBufferedStreamBytes
-        ) {
-          this.pendingRequests.delete(inner.id);
-          pending.streamChunks.length = 0;
-          pending.streamBufferedBytes = 0;
-          pending.streamChargedBytes = 0;
-          pending.streamChunkCount = 0;
-          void this.sendTunnelMessage(inner.id, { kind: 'request-cancel', id: inner.id }).catch(() => {});
-          try { pending.stream?.onClose?.('stream-buffer-limit-exceeded'); } catch { /* observer error */ }
-          pending.reject(new Error(`Buffered tunnel stream exceeded ${this.maxBufferedStreamBytes} bytes`));
-          return;
-        }
-        pending.streamChunkCount += 1;
-        pending.streamBufferedBytes += chunk.byteLength;
-        pending.streamChargedBytes += charge;
-        if (chunk.byteLength > 0) {
-          pending.streamChunks.push(chunk);
-        }
+      } else if (chunk.byteLength > 0) {
+        pending.streamChunks.push(chunk);
       }
       return;
     }

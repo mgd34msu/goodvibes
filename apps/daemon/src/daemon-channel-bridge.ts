@@ -11,6 +11,7 @@ import {
 import type { FleetCoordinator } from '@goodvibes/fleet';
 import type { GitHubCheckRun } from '@goodvibes/forge-github';
 import type { EventSink, SessionEngine } from '@goodvibes/kernel';
+import type { ArrivedFile } from '@goodvibes/mod-channels';
 import type { CiFailure, CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import type { TurnInjectionHistory } from '@goodvibes/mod-knowledge';
 import type { CardMaterialRedactor } from '@goodvibes/redaction';
@@ -33,6 +34,7 @@ import {
   requestPrincipalStorage,
   withKeyedLock,
 } from './auth-principals.ts';
+import { getFiles, type GotFiles } from './channel-files.ts';
 import { chatLine, type ChannelReplies } from './channel-replies.ts';
 import type { DaemonClusterBridges } from './cluster-bridges.ts';
 import type {
@@ -45,6 +47,7 @@ import type { FinishedTurn } from './finished-turns.ts';
 import type { IdleDriverSessions } from './idle-driver-sessions.ts';
 import { ensureChannelSessionBindingsSchema } from './daemon-migrations.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
+import { attachFiles, removeFiles } from './program-messages.ts';
 import type { SharedChats } from './shared-chats.ts';
 import { TURN_HUNG, watchForHang } from './turn-hang.ts';
 
@@ -53,6 +56,15 @@ const PUSH_TITLE_CHARS = 120;
 const PUSH_BODY_CHARS = 180;
 /** How much of a text is read for that. */
 const PUSH_READ_CHARS = 4_000;
+/** What the history of a trigger says about an event. All of it stands in its chat. */
+const TRIGGER_ABOUT_CHARS = 300;
+
+/** What a session gets of a message from a chat. */
+interface Taken extends Pick<GotFiles, 'files' | 'missing'> {
+  readonly text: string;
+  /** Why it is kept away from the agent. */
+  readonly holdReason: string | undefined;
+}
 
 export interface DaemonChannelBridge {
   /** Tells devices something. Of a long text they get the beginning, and those with limited rights without the owner's details. */
@@ -77,6 +89,8 @@ export interface DaemonChannelBridge {
       readonly channelId: string;
       readonly sender: string;
       readonly content: string;
+      /** They are at the chat service until a session takes the message. */
+      readonly files?: readonly ArrivedFile[] | undefined;
       readonly sessionId?: string | undefined;
       readonly fromReview?: true | undefined;
     },
@@ -108,6 +122,7 @@ export interface DaemonChannelBridge {
 }
 
 export function createDaemonChannelBridge(deps: {
+  readonly dataDir: string;
   readonly sink: EventSink;
   readonly engine: SessionEngine;
   readonly channelReplies: ChannelReplies;
@@ -157,6 +172,7 @@ export function createDaemonChannelBridge(deps: {
   readonly clearCoreToolSession: (sessionId: string) => void;
 }): DaemonChannelBridge {
   const {
+    dataDir,
     sink,
     engine,
     channelReplies,
@@ -512,13 +528,14 @@ export function createDaemonChannelBridge(deps: {
     const fromOutside = msg.fromReview === true || msg.channelId.startsWith('plugin:');
     const outside = fromOutside ? await screenOutsideMessage(msg) : undefined;
     assertNotEnding();
-    const text = outside?.text ?? msg.content;
     const safeSender = outside?.sender ?? (msg.sender.replace(/[\r\n]+/g, ' ').trim() || 'you');
     // The second of two quick messages goes into the session that the first one begins.
     return withKeyedLock(arrivals, `${msg.channelId}\0${safeSender}`, async () => {
       assertNotEnding();
+      let got: Taken = { text: outside?.text ?? msg.content, holdReason: outside?.holdReason, files: [], missing: [] };
       try {
-        return await bringIntoSession(msg, { text, safeSender, fromOutside, holdReason: outside?.holdReason }, opts);
+        got = await withFiles(msg, got, fromOutside);
+        return await bringIntoSession(msg, { ...got, safeSender, fromOutside }, opts);
       } catch (err) {
         // The channel gives it again after the next start.
         assertNotEnding();
@@ -528,8 +545,31 @@ export function createDaemonChannelBridge(deps: {
           channelReplies.tellNotTaken({ channelId: msg.channelId, sender: safeSender }, `The message was not taken: ${err instanceof Error ? err.message : String(err)}`);
         }
         return true;
+      } finally {
+        await removeFiles(got.files);
       }
     });
+  };
+
+  /** Gets the files of a message. What is said in a voice message, and why something is missing, comes into its text. */
+  const withFiles = async (
+    msg: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
+    before: Taken,
+    fromOutside: boolean,
+  ): Promise<Taken> => {
+    if (!msg.files || before.holdReason !== undefined || (msg.id !== undefined && isInSession(msg.id))) return before;
+    const { channelManager: channels, voice } = live;
+    if (!channels) throw new Error('The channels are turned off.');
+    const { files, spoken, missing, notWritten } = await getFiles(msg.channelId, msg.files, { dataDir, channels, voice, stop: daemonShutdownAbort.signal });
+    const said = [before.text, spoken].filter(Boolean).join('\n') || (files.length > 0 ? `Attached ${files.map(({ name }) => name).join(', ')}` : '');
+    const text = [
+      said,
+      ...missing.map((sentence) => `[${sentence}${fromOutside ? '' : ' The chat was told.'}]`),
+      ...notWritten.map((sentence) => `[${sentence}]`),
+    ].filter(Boolean).join('\n');
+    if (!fromOutside) return { text, holdReason: undefined, files, missing };
+    const screened = await screenUntrustedContent(`channel:${msg.channelId}`, text);
+    return { text: screened.text, holdReason: screened.held ? screened.holdReason ?? 'protected-input' : undefined, files, missing };
   };
 
   const noteInChannelSession: DaemonChannelBridge['noteInChannelSession'] = (channelId, text) => {
@@ -548,12 +588,7 @@ export function createDaemonChannelBridge(deps: {
 
   const bringIntoSession = async (
     msg: Parameters<DaemonChannelBridge['handleChannelInbound']>[0],
-    { text, safeSender, fromOutside, holdReason }: {
-      readonly text: string;
-      readonly safeSender: string;
-      readonly fromOutside: boolean;
-      readonly holdReason: string | undefined;
-    },
+    { text, safeSender, fromOutside, holdReason, files, missing }: Taken & { readonly safeSender: string; readonly fromOutside: boolean },
     opts: Parameters<DaemonChannelBridge['handleChannelInbound']>[1],
   ): Promise<boolean> => {
     // It comes once more when GoodVibes ended before its channel knew that a session has it.
@@ -655,6 +690,7 @@ export function createDaemonChannelBridge(deps: {
         }]);
         return true;
       }
+      const attachments = await attachFiles(dataDir, lockedTargetSessionId, files);
       if (fromOutside) {
         await holdOutsideSession(lockedSess, { ...chat, text }, wasAlreadyChannelBound);
         assertNotEnding();
@@ -670,12 +706,13 @@ export function createDaemonChannelBridge(deps: {
       channelReplies.answerIn(lockedTargetSessionId, chat, () => engine.sendMessage(
         lockedTargetSessionId,
         chatLine(chat, text),
-        { explicitOwnerTurn: !fromOutside, messageId: msg.id },
+        { explicitOwnerTurn: !fromOutside, beganByItself: false, messageId: msg.id, ...(attachments.length > 0 ? { attachments } : {}) },
       ));
+      if (missing.length > 0 && !fromOutside) channelReplies.tellNotTaken(chat, missing.join('\n'));
       return true;
     });
     // The session was closed meanwhile: the user's message goes into another one.
-    return isTaken || (!fromOutside && bringIntoSession({ ...msg, sessionId: undefined }, { text, safeSender, fromOutside, holdReason }, opts));
+    return isTaken || (!fromOutside && bringIntoSession({ ...msg, sessionId: undefined }, { text, safeSender, fromOutside, holdReason, files, missing }, opts));
   };
 
   // Live `mod-triggers` EventSink evaluation handler, wired via `ModuleContext.subscribeEvents` so
@@ -701,7 +738,13 @@ export function createDaemonChannelBridge(deps: {
       } catch {
         eventProject = undefined;
       }
-      live.triggersEngine.evaluateAndExecute(ev.type, payloadText, undefined, { source: { projectId: eventProject?.id } }).catch(() => {});
+      const what = ev.type === 'turn.failed'
+        ? ev.error
+        : ev.type === 'approval.requested' ? ev.approval.summary : ev.type === 'checkpoint.created' ? ev.checkpoint.label : undefined;
+      const about = [sourceSession && `in "${sourceSession.title}"`, what].filter(Boolean).join(', ');
+      live.triggersEngine.evaluateAndExecute(ev.type, payloadText, undefined, {
+        source: { projectId: eventProject?.id, about: about ? firstChars(about, TRIGGER_ABOUT_CHARS) : undefined },
+      }).catch(() => {});
     }
   };
 
@@ -915,7 +958,7 @@ export function createDaemonChannelBridge(deps: {
         currentHash: ch.currentHash,
       });
       live.triggersEngine.evaluateAndExecute('watcher.changed', payload, undefined, {
-        source: { projectId: eventProject?.id, watcher: { id: ch.watcherId, path: resolvedChangePath } },
+        source: { projectId: eventProject?.id, about: resolvedChangePath, watcher: { id: ch.watcherId, path: resolvedChangePath } },
       }).catch(() => {});
     }
   };

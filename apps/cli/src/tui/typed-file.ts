@@ -96,6 +96,7 @@ export function entriesLike(entries: readonly FolderEntry[], start: string): rea
 export interface OpenFile {
   readonly name: string;
   readonly sizeBytes: number;
+  readonly changedAt: number;
   /** The bytes from one place up to another, in Base64. Throws when the file has changed since it was opened. */
   readonly read: (from: number, to: number) => Promise<string>;
   readonly close: () => Promise<void>;
@@ -116,6 +117,7 @@ async function openFile(path: string): Promise<OpenFile> {
     return {
       name,
       sizeBytes: info.size,
+      changedAt: info.mtimeMs,
       read: async (from, to) => (await read(from, to)).toString('base64'),
       close: () => file.close(),
     };

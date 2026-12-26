@@ -132,7 +132,7 @@ function safeDumpQuickJS(ctx: QuickJSContext, handle: QuickJSHandle, opts: SafeD
     if (err instanceof WebAssembly.RuntimeError || (err instanceof Error && /out of bounds memory access/i.test(err.message))) {
       throw err;
     }
-    opts.onMissing?.('a value that could not be read', false);
+    opts.onMissing?.('a value that could not be read');
     return `[Unserializable: ${err instanceof Error ? err.message : String(err)}]`;
   }
 }

@@ -17,7 +17,7 @@ import { Pace } from '@goodvibes/sandbox';
 import { addedIn, positionOf } from './added-turns.ts';
 import { record, records, time, words, type Json } from './fields.ts';
 import type { MuseSubprocessLike } from './index.ts';
-import { filesOfMessages } from './stored-files.ts';
+import { sentIn } from './stored-files.ts';
 import { putItem } from './stored-items.ts';
 
 /** Takes over a Muse that was just started, ready to be asked. It has ended when this throws. */
@@ -77,23 +77,24 @@ export async function openMuseConversations(program: MuseSubprocessLike, signal?
       const items = records(record(read['history'])['items']);
       const said = new StoredMessages();
       let requests = 0;
-      const filesOf = await filesOfMessages(read, items.filter(({ kind }) => kind === 'userMessage'));
+      const folder = words(about['workspaceRoot']) ?? cwd;
+      const sent = await sentIn(read, items.filter(({ kind }) => kind === 'userMessage'));
       const pace = new Pace();
       for (const item of items) {
         if (item['kind'] === 'userMessage') requests += 1;
-        await putItem(said, item, `plan-${requests}`, { filesOf, readOutput: outputsOf(id) });
+        await putItem(said, item, `plan-${requests}`, { sent, readOutput: outputsOf(id), cwd: folder });
         if (pace.isDue()) await pace.rest();
       }
       return said.finish({
         title: titleOf(about),
-        cwd: words(about['workspaceRoot']) ?? cwd,
+        cwd: folder,
         model: words(about['modelId']),
         end: positionOf(items.findLast((item) => words(item['turnId'])), readAt),
       });
     },
     readAdded: async ({ sessionId, cwd, left, known }): Promise<AddedMessages> => {
       const { read, readAt } = await readWhole(left.sessionId);
-      return addedIn(read, { sessionId, cwd, known, readAt, readOutput: outputsOf(left.sessionId) });
+      return addedIn(read, { sessionId, cwd, known, readAt, readOutput: outputsOf(left.sessionId), openCalls: left.openCalls ?? [] });
     },
     isOver: () => muse.isOver,
     close: () => muse.close(),

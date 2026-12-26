@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { networkInterfaces } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import { isAbsolute, relative, resolve } from 'node:path';
 import {
   autonomyLevelToPermissionMode,
@@ -154,9 +154,9 @@ export function validateWorkspaceInUse(rawPath: string): string {
   return folder;
 }
 
-/** For a folder that the user is adding or asks about. */
+/** For a folder that the user is adding or asks about. `~` is the user's home, as in a shell. */
 export function validateWorkspacePath(rawPath: string): string {
-  const resolved = resolve(rawPath.trim());
+  const resolved = resolve(rawPath.trim().replace(/^~(?=\/|$)/, () => homedir()));
   assertSafeNewWorkspaceDir(resolved, 'workspace/worktree path');
   const real = resolvePathThroughSymlinks(resolved);
   for (const c of [resolved, real]) {
@@ -390,6 +390,14 @@ export function isLoopbackAddress(addr: string): boolean {
 export function isLoopbackHostName(hostname: string): boolean {
   const norm = hostname.trim().toLowerCase();
   return norm === '127.0.0.1' || norm === 'localhost' || norm === '::1' || norm === '[::1]';
+}
+
+/**
+ * Whether a service that listens at `host` isn't reached at 127.0.0.1 by that. It listens there as well then: the apps on this
+ * computer look for it there, and passkeys work at localhost only.
+ */
+export function needsLocalAddress(host: string): boolean {
+  return !isLoopbackHostName(host) && !['0.0.0.0', '::', '[::]'].includes(host.trim());
 }
 
 export const requestPrincipalStorage = new AsyncLocalStorage<AuthPrincipal>();

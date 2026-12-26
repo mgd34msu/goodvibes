@@ -21,6 +21,7 @@ import { useActiveClientStore } from '../lib/client-store.ts';
 import { detectDocumentKind, type DocumentArtifactKind } from '../lib/document-parsers.ts';
 import { lazy } from '../lib/lazy-part.ts';
 import type { OwnTurnPlace } from '../lib/own-turns.ts';
+import { inOrder, wordsOf } from '../lib/reply-order.ts';
 import { safeCopyText } from '../lib/safe-browser.ts';
 import { pdfOfMessage, storedFileOf } from '../lib/shown-pdf.ts';
 import { AttachedPicture, attachedPictureType } from './AttachedPicture.tsx';
@@ -266,6 +267,9 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
     () => (m.role === 'user' ? sentParts(content) : { text: content, files: [], outputs: [] }),
     [m.role, content],
   );
+  const isStreaming = m.deliveryState === 'streaming';
+  const items = useMemo(() => (m.role === 'user' ? [] : inOrder(m, content)), [m, content]);
+  const words = (): string => (m.role === 'user' ? displayContent : wordsOf(m, content));
 
   const actionButtons = (
     <div className="gv-msg-actions">
@@ -274,7 +278,7 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         className="gv-icon-btn"
         title="Copy message"
         onClick={() => {
-          void safeCopyText(displayContent).then((ok) => {
+          void safeCopyText(words()).then((ok) => {
             onNotify(
               ok ? 'Copied' : "The browser doesn't let this page copy. Select the text and copy it yourself.",
               ok ? 'info' : 'error',
@@ -322,13 +326,13 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
       >
         <RotateCcw size={13} />
       </button>
-      {m.role === 'assistant' && displayContent && (
+      {m.role === 'assistant' && items.some(({ kind }) => kind === 'text') && (
         <button
           type="button"
           className="gv-icon-btn"
           title="Read aloud"
           aria-label="Read aloud"
-          onClick={() => onSpeak(displayContent)}
+          onClick={() => onSpeak(words())}
         >
           <Volume2 size={13} />
         </button>
@@ -414,18 +418,29 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
         </div>
       )}
 
-      {(m.tools ?? []).map((t) => (
-        <ToolCallCard
-          key={t.callId}
-          tool={t}
-          expanded={Boolean(expandedTools[t.callId])}
-          onToggle={onToggleTool}
-          client={client}
-          sessionId={m.sessionId}
-          turnId={m.turnId}
-          onNotify={onNotify}
-        />
-      ))}
+      {items.map((item) => {
+        if (item.kind === 'call') {
+          return (
+            <ToolCallCard
+              key={item.key}
+              tool={item.tool}
+              expanded={Boolean(expandedTools[item.key])}
+              onToggle={onToggleTool}
+              client={client}
+              sessionId={m.sessionId}
+              turnId={m.turnId}
+              onNotify={onNotify}
+            />
+          );
+        }
+        const isWritten = isStreaming && item === items.at(-1);
+        return (
+          <div key={item.key} className="gv-markdown">
+            <MarkdownMessage content={item.text} streaming={isWritten} />
+            {isWritten && <span className="gv-streaming-cursor" />}
+          </div>
+        );
+      })}
 
       {editingText !== undefined ? (
         <div className="gv-dest-stack" style={{ marginTop: 6 }}>
@@ -451,13 +466,14 @@ export const MessageRow = memo(function MessageRow(props: MessageRowProps) {
             </button>
           </div>
         </div>
-      ) : (displayContent.trim().length > 0 || m.deliveryState === 'streaming' || m.role === 'user') ? (
+      ) : m.role === 'user' ? (
         <div className="gv-markdown">
-          <MarkdownMessage content={displayContent} streaming={m.deliveryState === 'streaming'} />
-          {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
+          <MarkdownMessage content={displayContent} />
           <NamedFiles files={namedFiles} />
           <CommandOutputs outputs={outputs} />
         </div>
+      ) : isStreaming && items.at(-1)?.kind !== 'text' ? (
+        <div className="gv-markdown"><span className="gv-streaming-cursor" /></div>
       ) : null}
 
       {m.role === 'assistant' && m.deliveryState === 'sent' && (

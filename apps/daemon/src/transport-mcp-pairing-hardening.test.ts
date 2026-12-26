@@ -589,6 +589,7 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
     const syntheticToken = 'gv_tok_synthetic_never_print_me_987654321';
     const linesWithWeb = formatDaemonStartupLines({
       url: 'http://127.0.0.1:4878',
+      localUrl: 'http://127.0.0.1:4878',
       wsUrl: 'ws://127.0.0.1:4878/ws',
       webDistDir: '/opt/goodvibes/web-dist',
     });
@@ -600,6 +601,7 @@ describe('HTTP /mcp workspace pinning, relayed cold pairing, stdout redaction, w
 
     const linesNoWeb = formatDaemonStartupLines({
       url: 'http://127.0.0.1:4878',
+      localUrl: 'http://127.0.0.1:4878',
       wsUrl: 'ws://127.0.0.1:4878/ws',
     });
     expect(linesNoWeb.length).toBe(1);

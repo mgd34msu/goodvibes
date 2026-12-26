@@ -443,6 +443,8 @@ export interface SessionProvenanceTracker {
   readonly releaseDelegatedChild: (sessionId: string) => void;
   readonly markTriggerOrigin: (sessionId: string, parentSessionId?: string) => void;
   readonly isTriggerOrigin: (sessionId: string) => boolean;
+  /** Whether a schedule, a trigger, a workflow or an agent began the session, and not a person, here or in a channel. */
+  readonly worksByItself: (sessionId: string) => boolean;
   /** Settles when the reply that a trigger began in this session has ended. */
   readonly whenTriggerReplyEnded: (sessionId: string) => Promise<void>;
   readonly triggerReplyEnded: (sessionId: string) => void;
@@ -452,8 +454,10 @@ export function createSessionProvenanceTracker(deps: {
   readonly sink: EventSink;
   readonly live: DaemonLiveServices;
   readonly isCutOffByPause: (sessionId: string) => boolean;
+  /** Whether somebody else writes in it, through a channel. */
+  readonly hasOtherParty: (sessionId: string) => boolean;
 }): SessionProvenanceTracker {
-  const { sink, live, isCutOffByPause } = deps;
+  const { sink, live, isCutOffByPause, hasOtherParty } = deps;
   const delegatedChildSessions = new Set<string>();
   const delegationDepth = new Map<string, number>();
   const triggerOriginSessions = new Set<string>();
@@ -592,6 +596,7 @@ export function createSessionProvenanceTracker(deps: {
     releaseDelegatedChild,
     markTriggerOrigin,
     isTriggerOrigin,
+    worksByItself: (sessionId) => delegationDepth.has(sessionId) || (isTriggerOrigin(sessionId) && !hasOtherParty(sessionId)),
     whenTriggerReplyEnded,
     triggerReplyEnded,
   };

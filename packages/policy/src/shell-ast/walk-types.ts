@@ -108,6 +108,48 @@ export interface StoredFunction {
   readonly redirects: readonly ShellRedirect[];
 }
 
+/**
+ * Paths that only become more. A state is copied for every command and hardly ever goes another way than its copy, so both keep
+ * one list for as long as they don't, each up to its own length.
+ */
+export class WrittenPaths {
+  private shared: { readonly list: string[]; readonly places: Map<string, number> };
+
+  constructor(shared?: WrittenPaths['shared'], private length = 0) {
+    this.shared = shared ?? { list: [], places: new Map() };
+  }
+
+  has(path: string): boolean {
+    return (this.shared.places.get(path) ?? this.length) < this.length;
+  }
+
+  add(path: string): void {
+    if (this.has(path)) return;
+    const { list } = this.shared;
+    if (this.length < list.length && list[this.length] !== path) {
+      const own = list.slice(0, this.length);
+      this.shared = { list: own, places: new Map(own.map((each, i) => [each, i])) };
+    }
+    if (this.length === this.shared.list.length) {
+      this.shared.places.set(path, this.length);
+      this.shared.list.push(path);
+    }
+    this.length += 1;
+  }
+
+  addAll(other: WrittenPaths): void {
+    if (other.shared === this.shared) {
+      this.length = Math.max(this.length, other.length);
+    } else {
+      for (const path of other.shared.list.slice(0, other.length)) this.add(path);
+    }
+  }
+
+  copy(): WrittenPaths {
+    return new WrittenPaths(this.shared, this.length);
+  }
+}
+
 export interface WalkState {
   cwd: string;
   /** Logical shell PWD tracked for Bash default `cd -L` symlink divergence detection. */
@@ -173,7 +215,7 @@ export interface WalkState {
   /** True while `set -a` / `set -o allexport` is active so every subsequent variable assignment is marked exported. */
   allexport: boolean;
   /** Canonical/lexical paths written earlier in this command so `inspectScriptFile` never trusts stale disk content. */
-  writtenPaths: Set<string>;
+  writtenPaths: WrittenPaths;
   /** True when an earlier command/redirect wrote to a dynamic, globbed, archive-extracted, or unresolvable path. */
   opaqueWrite: boolean;
 }
@@ -223,6 +265,8 @@ export interface WalkContext {
   budgetExhausted: boolean;
   tooDeep: boolean;
   scriptTooLarge: boolean;
+  /** Whether it came to a script, so that it counts whether scripts are read, and with which folders for temporary files. */
+  isAboutScripts: boolean;
   noteUnread(reason: string): void;
   noteTooDeep(reason: string): void;
   consumeWalkStep(reason?: string): boolean;
@@ -305,7 +349,7 @@ export const cloneWalkState = (state: WalkState): WalkState => ({
   varTrackingOverflowed: state.varTrackingOverflowed,
   exportedVars: new Set(state.exportedVars),
   allexport: state.allexport,
-  writtenPaths: new Set(state.writtenPaths),
+  writtenPaths: state.writtenPaths.copy(),
   opaqueWrite: state.opaqueWrite,
 });
 
@@ -360,14 +404,14 @@ export const cloneChildProcessState = (state: WalkState): WalkState => {
     varTrackingOverflowed: state.varTrackingOverflowed,
     exportedVars: new Set(state.exportedVars),
     allexport: false,
-    writtenPaths: new Set(state.writtenPaths),
+    writtenPaths: state.writtenPaths.copy(),
     opaqueWrite: state.opaqueWrite,
   };
 };
 
 export const mergeFilesystemWrites = (parent: WalkState, child: WalkState): void => {
   if (child.opaqueWrite) parent.opaqueWrite = true;
-  for (const wp of child.writtenPaths) parent.writtenPaths.add(wp);
+  parent.writtenPaths.addAll(child.writtenPaths);
 };
 
 /** Apply shell `declare`/`typeset`/`local` `-l`/`-u`/`-c` case-conversion attributes. */

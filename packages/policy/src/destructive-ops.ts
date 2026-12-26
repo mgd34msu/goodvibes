@@ -33,7 +33,7 @@ import {
   type WalkedProgram,
 } from './shell-ast/index.ts';
 import { remembered } from './shell-ast/remembered.ts';
-import { resolvePathFollowSymlinks, resolvePathThroughSymlinks } from './shell-ast/walk-paths.ts';
+import { resolvePathFollowSymlinks, realPathOf } from './shell-ast/walk-paths.ts';
 
 /**
  * Catastrophic never-run patterns enforced EVEN in `yolo` mode.
@@ -562,6 +562,7 @@ export function hasCatastrophicRmInPrograms(
 }
 
 export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): boolean {
+  if (!command.includes('rm')) return false;
   const homeDir = process.env['HOME']?.trim() || homedir();
   const savedParams: string[] = [];
   const withSavedParams = command.includes('${') && command.includes('}')
@@ -576,6 +577,7 @@ export function hasCatastrophicRm(command: string, defaultCwd = process.cwd()): 
     .replace(/[()`{}]/g, ' ; ')
     .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '');
   for (const seg of normalized.split(/(?:&&|\|\||[;|\r\n])/)) {
+    if (!seg.includes('rm')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const rmIdx = tokens.findIndex((t) => t === 'rm' || t === '/bin/rm' || t === '/usr/bin/rm');
     if (rmIdx < 0) continue;
@@ -624,7 +626,7 @@ function isRawBlockDeviceTarget(rawTarget: string, cwd: string): boolean {
     const norm = resolve(dir);
     if (norm === '/dev' || norm.startsWith('/dev/')) return true;
     try {
-      const real = resolvePathThroughSymlinks(norm);
+      const real = realPathOf(norm);
       return real === '/dev' || real.startsWith('/dev/');
     } catch {
       return false;
@@ -683,7 +685,7 @@ function isRawBlockDeviceTargetOrDynamic(
       const norm = resolve(dir);
       if (norm === '/dev' || norm.startsWith('/dev/')) return true;
       try {
-        const real = resolvePathThroughSymlinks(norm);
+        const real = realPathOf(norm);
         return real === '/dev' || real.startsWith('/dev/');
       } catch {
         return false;
@@ -838,6 +840,7 @@ function isChmodReferenceFlag(tok: string): 'eq' | 'sep' | null {
 }
 
 export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()): string | undefined {
+  if (!command.includes('chmod')) return undefined;
   const homeDir = process.env['HOME']?.trim() || homedir();
   const savedParams: string[] = [];
   const withSavedParams = command.includes('${') && command.includes('}')
@@ -852,6 +855,7 @@ export function hasCatastrophicChmod(command: string, defaultCwd = process.cwd()
     .replace(/[()`{}]/g, ' ; ')
     .replace(/__GV_PARAM_(\d+)__/g, (_, idx: string) => savedParams[Number.parseInt(idx, 10)] ?? '');
   for (const seg of normalized.split(/(?:&&|\|\||[;|\r\n])/)) {
+    if (!seg.includes('chmod')) continue;
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const chmodIdx = tokens.findIndex((t) => t === 'chmod' || t === '/bin/chmod' || t === '/usr/bin/chmod');
     if (chmodIdx < 0) continue;
@@ -1147,7 +1151,7 @@ export function hasCatastrophicSystemOpInPrograms(
         const norm = resolve(cwd);
         if (norm === '/dev' || norm.startsWith('/dev/')) return true;
         try {
-          const real = resolvePathThroughSymlinks(norm);
+          const real = realPathOf(norm);
           return real === '/dev' || real.startsWith('/dev/');
         } catch {
           return false;
@@ -1414,7 +1418,7 @@ export function hasCatastrophicSystemOpInPrograms(
                 const normSp = resolvedSp.length > 1 ? resolvedSp.replace(/\/+$/, '') : resolvedSp;
                 let realSp = normSp;
                 try {
-                  realSp = resolvePathThroughSymlinks(normSp);
+                  realSp = realPathOf(normSp);
                 } catch {
                   // keep lexical path
                 }

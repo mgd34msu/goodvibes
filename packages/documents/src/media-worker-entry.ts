@@ -1,5 +1,6 @@
-/** Reads pictures and PDFs, in the process that `media-worker.ts` starts for it. */
+/** Reads pictures, PDFs and web pages, in the process that `media-worker.ts` starts for it. */
 import { takePart } from './packed-files.ts';
+import { cleanedPage, type CleanedPage, type UnsafePage } from './page-cleaner.ts';
 import type { PagePictures, PdfPage, PdfPagePart, PdfWords } from './pdf.ts';
 import { pagesOfPdf, partOfPdf, picturesOfPdf } from './pdf-reader.ts';
 import { pageSizesOfPdf, pictureOfPart, wordsOfPdf } from './pdf-view-reader.ts';
@@ -15,6 +16,7 @@ export interface MediaTasks {
   readonly pdfSizes: { readonly given: { readonly path: string } | { readonly bytes: Uint8Array }; readonly result: ReadonlyArray<readonly [number, number]> };
   readonly pdfPart: { readonly given: PdfPagePart & { readonly path: string }; readonly result: Picture };
   readonly pdfWords: { readonly given: { readonly path: string; readonly first: number; readonly last: number }; readonly result: ReadonlyArray<readonly PdfWords[]> };
+  readonly page: { readonly given: UnsafePage; readonly result: CleanedPage };
 }
 
 export type MediaTask = keyof MediaTasks;
@@ -38,6 +40,7 @@ async function done(request: MediaRequest): Promise<MediaTasks[MediaTask]['resul
     case 'pdfSizes': return pageSizesOfPdf('bytes' in request.given ? request.given.bytes : await fileAt(request.given.path));
     case 'pdfPart': return pictureOfPart(await fileAt(request.given.path), request.given);
     case 'pdfWords': return wordsOfPdf(await fileAt(request.given.path), request.given.first, request.given.last);
+    case 'page': return cleanedPage(request.given);
   }
 }
 

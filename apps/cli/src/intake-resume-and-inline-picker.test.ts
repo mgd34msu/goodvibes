@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { AgentDriver, DriverSession } from '@goodvibes/driver-core';
+import { processName } from '@goodvibes/sandbox';
 import { parseCliArgs, runCli } from './cli.ts';
 import {
   NativeConversationIntakeJournal,
-  NativeIntakeJournalError,
   validateIntakeBinding,
   type IntakeBinding,
 } from './intake-journal.ts';
@@ -620,7 +620,7 @@ describe('intake resume and inline picker', () => {
     }
   });
 
-  test('#4: NativeConversationIntakeJournal.load() rejects duplicate binding records with NativeIntakeJournalError(mismatch)', () => {
+  test('several runs of one folder are kept beside each other, and one that another process works on is not cut off', () => {
     const dir = makeTmpDir('gv-r12-dup-journal-');
     const journalPath = join(dir, 'headless-intake-journal.json');
     const journal = new NativeConversationIntakeJournal(journalPath);
@@ -636,40 +636,33 @@ describe('intake resume and inline picker', () => {
       records: [
         {
           binding,
-          command: { requestId: 'req-1', inputId: 'inp-1', text: 'first record' },
+          // As 4.4.0 wrote it: without the process.
+          command: { requestId: 'req-1', inputId: 'inp-1', text: 'the oldest' },
           state: 'captured',
-          updatedAt: new Date().toISOString(),
+          updatedAt: '2026-12-24T10:00:00.000Z',
         },
         {
           binding: { ...binding, endpoint: 'http://127.0.0.1:4878/' },
-          command: { requestId: 'req-2', inputId: 'inp-2', text: 'duplicate binding record' },
+          command: { requestId: 'req-2', inputId: 'inp-2', text: 'its process has ended' },
           state: 'processing',
-          updatedAt: new Date().toISOString(),
+          updatedAt: '2026-12-24T11:00:00.000Z',
+          process: `${process.pid}-1`,
+        },
+        {
+          binding,
+          command: { requestId: 'req-3', inputId: 'inp-3', text: 'its process still works' },
+          state: 'processing',
+          updatedAt: '2026-12-24T12:00:00.000Z',
+          process: processName(process.ppid),
         },
       ],
     };
     writeFileSync(journalPath, JSON.stringify(dupPayload, null, 2), 'utf8');
+    expect(journal.cutOff(binding).map((record) => record.command.requestId)).toEqual(['req-2', 'req-1']);
 
-    let getErr: unknown;
-    try {
-      journal.get(binding);
-    } catch (err) {
-      getErr = err;
-    }
-    expect(getErr).toBeInstanceOf(NativeIntakeJournalError);
-    expect((getErr as NativeIntakeJournalError).code).toBe('mismatch');
-    expect((getErr as NativeIntakeJournalError).message).toContain('duplicate record for the same binding');
-
-    let saveErr: unknown;
-    try {
-      journal.save(binding, {
-        command: { requestId: 'req-3', inputId: 'inp-3', text: 'should not overwrite corrupt duplicate journal' },
-        state: 'captured',
-      }, null);
-    } catch (err) {
-      saveErr = err;
-    }
-    expect(saveErr).toBeInstanceOf(NativeIntakeJournalError);
-    expect((saveErr as NativeIntakeJournalError).code).toBe('mismatch');
+    journal.save(binding, { command: { requestId: 'req-4', inputId: 'inp-4', text: 'the next' }, state: 'captured' }, null);
+    expect(journal.inspectStatus(binding)).toMatchObject({ runs: 3, record: { command: { requestId: 'req-4' } } });
+    expect(journal.remove(binding, 'req-4', 'inp-4')).toBe(true);
+    expect(journal.get(binding)?.command.requestId).toBe('req-2');
   });
 });

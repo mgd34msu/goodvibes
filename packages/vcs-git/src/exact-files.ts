@@ -179,6 +179,15 @@ async function readOnDisk(worktree: Worktree, names: readonly string[], known?: 
   return found;
 }
 
+/** The same, but with the names of the contents that Git would store of them. */
+export async function readAsStored(worktree: Worktree, names: readonly string[], options: GitExecOptions): Promise<Map<string, string>> {
+  const onDisk = await readOnDisk(worktree, names, () => '');
+  const regular = [...onDisk].flatMap(([name, content]) => (content.startsWith(LINK) ? [] : [name]));
+  const shas = regular.length === 0 ? [] : await hashObjects(worktree.top, [], regular, options);
+  regular.forEach((name, i) => onDisk.set(name, `${onDisk.get(name)!}${shas[i] ?? ''}`));
+  return onDisk;
+}
+
 /** Stores these files as they are on disk. Those that are gone by now are missing in what it returns. */
 export async function storeAsTheyAre(worktree: Worktree, names: readonly string[]): Promise<Map<string, string>> {
   const onDisk = await readOnDisk(worktree, names, () => '');
@@ -270,7 +279,7 @@ async function findClosed(worktree: Worktree, changed: ChangedFiles['changed']):
 const isInLfs = (content: string): boolean => content.endsWith(IN_LFS);
 
 /** The two alike for a disk that doesn't keep the executable bit. */
-const comparable = (content: string | null | undefined, keepsBit: boolean): string | null =>
+export const comparable = (content: string | null | undefined, keepsBit: boolean): string | null =>
   (keepsBit || !content?.startsWith(EXECUTABLE) ? content ?? null : FILE + content.slice(FILE.length));
 
 /**
@@ -432,10 +441,7 @@ export async function putFilesBack(worktree: Worktree, files: ReadonlyMap<string
     if (attributes.length > 0) {
       await write(attributes, asGitWritesIt);
       // By what these say now, others can be right already.
-      const onDisk = await readOnDisk(worktree, others.map(([name]) => name), () => '');
-      const regular = [...onDisk].flatMap(([name, content]) => (content.startsWith(LINK) ? [] : [name]));
-      const shas = await hashObjects(top, [], regular, optionsFor(worktree));
-      const asStored = new Map(regular.map((name, i) => [name, `${onDisk.get(name)!}${shas[i] ?? ''}`]));
+      const asStored = await readAsStored(worktree, others.map(([name]) => name), optionsFor(worktree));
       others = others.filter(([name, content]) => comparable(asStored.get(name), keepsBit) !== comparable(content, keepsBit));
     }
     await write(others, asGitWritesIt);

@@ -136,8 +136,15 @@ function typedLines({ text: typed, cursor = 0 }: PageEditorView, width: number, 
   return { lines: lines.slice(above, above + shown), above, below: Math.max(0, lines.length - above - shown) };
 }
 
-/** Where everything of a page goes. The window grows for a code to scan that needs more room. */
+/** Where everything of a page goes. The key to scroll is named only where something is out of sight. */
 function layOut(page: PageToMeasure, tokens: TuiThemeTokens) {
+  const laidOut = layOutToFit(page, tokens);
+  const { height, lacksPicture, isTight, isScrolled, longestScroll } = laidOut;
+  return isScrolled && longestScroll === 0 ? layOutAs(page, tokens, { height, lacksPicture, isTight, isAllShown: true }) : laidOut;
+}
+
+/** The window grows for a code to scan that needs more room. */
+function layOutToFit(page: PageToMeasure, tokens: TuiThemeTokens) {
   const usual = layOutAs(page, tokens);
   if (page.editor) return usual;
   const lacksPicture = usual.pictureRows > 0 && !usual.isPicture;
@@ -157,15 +164,17 @@ interface Layout {
   readonly lacksPicture?: boolean;
   /** There is no room for what stands above the rows: it is read below them, before the longer text, and scrolls with it. */
   readonly isTight?: boolean;
+  /** The longer text fits: there is nothing to scroll. */
+  readonly isAllShown?: boolean;
 }
 
-function layOutAs(page: PageToMeasure, tokens: TuiThemeTokens, { height: wanted, lacksPicture = false, isTight = false }: Layout = {}) {
+function layOutAs(page: PageToMeasure, tokens: TuiThemeTokens, { height: wanted, lacksPicture = false, isTight = false, isAllShown = false }: Layout = {}) {
   const { view, editor, notice } = page;
   const isScrolled = !editor && (isTight || hasLongText(view));
   const isLong = isScrolled || editor?.cursor !== undefined;
   const height = wanted ?? fitModalPresetHeight(page.rows, isLong ? 'tall' : 'standard');
   const frameWith = (some: readonly KitHint[]) => ({ hints: some, frame: computeModalFrameLayout(page.cols, page.rows, { hints: some, height, center: true }) });
-  const allHints = hintsOf(page, isScrolled);
+  const allHints = hintsOf(page, isScrolled && !isAllShown);
   const all = frameWith(allHints);
   // The page itself comes before the keys, of which the most needed one goes last
   const { hints, frame } = isTight && roomIn(all.frame) < TIGHT_ROOM
@@ -231,7 +240,7 @@ function layOutAs(page: PageToMeasure, tokens: TuiThemeTokens, { height: wanted,
   const longRows = before.length + (diff ? maxDiffScroll(diff, width, 1, false) + 1 : written.length);
   return {
     hints, height, width, lines, above, below, noteRows, searchLine, searchTop: frame.top, top, listBottom,
-    before, written, diff, isPicture, pictureRows: picture.length, writtenTop, writtenRoom, isTight, isScrolled,
+    before, written, diff, isPicture, pictureRows: picture.length, writtenTop, writtenRoom, lacksPicture, isTight, isScrolled,
     isWhole: noteRows === neededRows && (view.rows.length === 0 || frame.bottom >= top) && (!isScrolled || frame.bottom >= writtenTop),
     longestScroll: Math.max(0, longRows - writtenRoom),
   };

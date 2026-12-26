@@ -594,6 +594,7 @@ export function populateOptInCatalog(deps: {
       channelReplies,
       cutOffWork: daemonCtx.cutOffWork,
       isTriggerOrigin: daemonCtx.isTriggerOrigin,
+      worksByItself: daemonCtx.worksByItself,
       subscribeSetting,
       started: () => daemonCtx.whenToolsReady([]),
       isOtherMachineWaiting: async () => await messageSharing?.isReplyAwaitedElsewhere() === true,
@@ -755,7 +756,7 @@ export function populateOptInCatalog(deps: {
       // Also for a device that may only chat: it dictates, and reads this list
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: RECORDINGS_CHANGED, recordings });
     },
-    onRecordingsReady: (recordings) => { live.recordings = recordings; },
+    onVoiceReady: (voice) => { live.voice = voice; },
     onSshRuns: (areRunning) => {
       live.areSshCommandsRunning = areRunning;
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: SSH_RUNS_CHANGED }, { adminOnly: true });
@@ -1070,6 +1071,7 @@ export function populateOptInCatalog(deps: {
       if (!live.daemonStopped) auth.broadcastCustomEvent({ type: 'occasions.updated' }, { adminOnly: true });
     },
     whenStarted: () => daemonCtx.whenToolsReady([]),
+    isServiceStarting: () => !daemonCtx.cutOffWork.hasStarted,
     isEnding: () => live.daemonStopped,
     onSecretChanged: (listener) => {
       live.secretListeners.add(listener);

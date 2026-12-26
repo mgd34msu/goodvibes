@@ -185,5 +185,4 @@ export {
   WorkTreeFocusController,
   WorkTreeFoldStore,
 } from './tui/work-tree.ts';
-export { expandAtFileMentions } from './mentioned-files.ts';
 export { loadCliHistory, TypedHistory } from './prompt-history.ts';

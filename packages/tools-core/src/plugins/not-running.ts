@@ -2,6 +2,7 @@
 import type { ResolvedPluginTrust } from './trust.ts';
 
 export const UNLOADED = 'It was stopped. It runs again when you load it, load all plugins again or start the service again.';
+export const SAVING = 'It was stopped, and is still saving what it wants to keep.';
 export const ALL_REFUSED_BY_POLICY = 'The managed policy of this computer allows no plugins.';
 export const REFUSED_BY_POLICY = 'The managed policy of this computer does not allow it.';
 export const FOLDER_ELSEWHERE = 'Its folder is not in the folder for installed plugins. Install it again.';

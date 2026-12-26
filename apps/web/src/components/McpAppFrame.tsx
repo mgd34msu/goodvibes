@@ -10,11 +10,12 @@ import { isFields, newPageToken, PageBridge, PageRequestError } from '../lib/mcp
 import { highestPage, pageLooks, pageSurroundings } from '../lib/mcp-app-context.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { safeAtob } from '../lib/safe-browser.ts';
-import { MAX_SANDBOXED_HTML_BYTES, SandboxedHtmlTooLargeError, hardenSandboxedSrcDocHtml } from '../lib/sandbox-html-csp.ts';
+import { makePageSafe } from '../lib/safe-page.ts';
 import { isStepUpCancelledError, isStepUpRequiredError, quietly } from '../lib/step-up-rpc.ts';
 import { useStepUpRpc } from '../lib/use-step-up-rpc.ts';
 import { StepUpVerificationModal } from './Overlays.tsx';
 import { PageFrame } from './PageFrame.tsx';
+import { TextInBlocks } from './TextInBlocks.tsx';
 
 type Fields = Readonly<Record<string, unknown>>;
 type Call = ReturnType<typeof useStepUpRpc>['callWithStepUp'];
@@ -78,11 +79,11 @@ function htmlOf(answer: unknown): string | undefined {
   const items = contents.filter(isFields).filter(({ text, blob }) => typeof text === 'string' || typeof blob === 'string');
   const item = items.find(({ mimeType }) => typeof mimeType === 'string' && mimeType.toLowerCase().includes('html')) ?? items[0];
   if (typeof item?.['text'] === 'string') return item['text'];
-  const encoded = typeof item?.['blob'] === 'string' ? item['blob'].replace(/\s+/g, '') : '';
-  const bytes = Math.floor((encoded.length * 3) / 4);
-  if (bytes > MAX_SANDBOXED_HTML_BYTES + 4) throw new SandboxedHtmlTooLargeError(bytes, MAX_SANDBOXED_HTML_BYTES);
-  const decoded = encoded ? safeAtob(encoded) : null;
-  return decoded === null ? undefined : new TextDecoder().decode(Uint8Array.from(decoded, (char) => char.charCodeAt(0)));
+  const decoded = typeof item?.['blob'] === 'string' ? safeAtob(item['blob']) : null;
+  if (!decoded) return undefined;
+  const bytes = new Uint8Array(decoded.length);
+  for (let at = 0; at < decoded.length; at += 1) bytes[at] = decoded.charCodeAt(at);
+  return new TextDecoder().decode(bytes);
 }
 
 function shownJson(value: unknown): string {
@@ -125,6 +126,8 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   const frame = useRef<HTMLIFrameElement | null>(null);
   const room = useRef<HTMLDivElement | null>(null);
   const [html, setHtml] = useState<string>();
+  /** Whether what is at the address has come. */
+  const [isThere, setThere] = useState(false);
   const [problem, setProblem] = useState<string>();
   /** Why it isn't there until the person opens it again. */
   const [unopened, setUnopened] = useState<string>();
@@ -306,19 +309,21 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
 
   useEffect(() => {
     if (!mustFetch) return undefined;
-    let isGone = false;
+    const gone = new AbortController();
     const call: ProgramRpcCall = client && !isByPerson ? quietly(client) : callWithStepUp;
-    void call('mcp.apps.readResource', { ...at, uri }).then((answer) => {
+    void call('mcp.apps.readResource', { ...at, uri }).then(async (answer) => {
+      if (gone.signal.aborted) return;
       const found = htmlOf(answer);
       if (found === undefined) throw new Error('The MCP server gave no page that can be shown.');
-      if (!isGone) setHtml(hardenSandboxedSrcDocHtml(found, { navigationRevokeToken: token }));
+      const safe = await makePageSafe(found, { navigationRevokeToken: token }, gone.signal);
+      if (!gone.signal.aborted) setHtml(safe);
     }).catch((error: unknown) => {
-      if (isGone) return;
+      if (gone.signal.aborted) return;
       if (isStepUpCancelledError(error)) setUnopened('You closed the question for your passkey, so the page was not opened.');
       else if (isStepUpRequiredError(error)) setUnopened('Over this connection, the page is only opened with your passkey.');
       else setProblem(errMsg(error));
     });
-    return () => { isGone = true; };
+    return () => gone.abort();
     // What a page is made of does not change while it is open.
   }, [mustFetch]);
 
@@ -326,6 +331,7 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
   const onAddressLoad = (): void => {
     const made = bridge.current;
     made?.loaded();
+    setThere(true);
     setTimeout(() => { if (made?.isWithoutPage) setMustFetch(true); }, NO_PAGE_AFTER_MS);
   };
 
@@ -433,15 +439,18 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
       ) : (
         <div ref={room} style={{ border: '1px solid var(--line)', borderRadius: 6, overflow: 'hidden' }} hidden={problem !== undefined && html === undefined && mustFetch}>
           {!mustFetch ? (
-            <iframe
-              ref={frame}
-              title={title}
-              sandbox="allow-scripts"
-              src={address}
-              referrerPolicy="no-referrer"
-              onLoad={onAddressLoad}
-              style={style}
-            />
+            <>
+              {!isThere && <div className="gv-muted" style={{ fontSize: 12, padding: 8 }}>Loading the page…</div>}
+              <iframe
+                ref={frame}
+                title={title}
+                sandbox="allow-scripts"
+                src={address}
+                referrerPolicy="no-referrer"
+                onLoad={onAddressLoad}
+                style={style}
+              />
+            </>
           ) : html === undefined ? (
             <div className="gv-muted" style={{ fontSize: 12, padding: 8 }}>Loading the page…</div>
           ) : (
@@ -459,7 +468,7 @@ function Page({ client, place, sessionId, httpBaseUrl, told, callId, isClosing, 
           )}
         </div>
       )}
-      {source && <pre className="gv-code" style={{ maxHeight: 240, overflow: 'auto', fontSize: 11 }}>{source}</pre>}
+      {source && <TextInBlocks text={source} maxHeight={240} />}
     </div>
   );
 }

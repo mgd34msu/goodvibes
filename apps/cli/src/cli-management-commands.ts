@@ -35,9 +35,11 @@ import {
 import {
   acpSelection,
   autonomyLevelToPermissionMode,
+  CALL_TOO_LARGE,
   DRIVER_IDS,
   DriverIdSchema,
   keyHoldLine,
+  MAX_RPC_CALL_BYTES,
   modelSettingKey,
   programVersionLine,
   readListPage,
@@ -67,10 +69,7 @@ import {
   readLiveDiscovery,
   type PersistedPolicyState,
 } from './cli-daemon-bootstrap.ts';
-import {
-  createBoundedStdioLineReader,
-  DEFAULT_MAX_STDIO_LINE_CHARS,
-} from './cli-mcp-commands.ts';
+import { createBoundedStdioLineReader } from './cli-mcp-commands.ts';
 import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import { loadPrograms } from './program-models.ts';
 import { inStartFolder, projectToStartIn } from './session-folder.ts';
@@ -1178,7 +1177,7 @@ export async function handleAcpCommand(input: {
   readonly out: (s: string) => void;
 }): Promise<number> {
   const { parsed, client, stdin, out } = input;
-  const maxLineChars = input.maxLineChars ?? DEFAULT_MAX_STDIO_LINE_CHARS;
+  const maxLineChars = input.maxLineChars ?? MAX_RPC_CALL_BYTES;
   // Protect ACP JSON-RPC stdout framing by diverting stray console logs to stderr
   const origLog = console.log;
   const origInfo = console.info;
@@ -1537,12 +1536,12 @@ export async function handleAcpCommand(input: {
         });
         inflightLines.add(p);
       },
-      onOversizedLine: (limit) => {
+      onOversizedLine: () => {
         if (acpShuttingDown) return;
         out(`${JSON.stringify({
           jsonrpc: '2.0',
           id: null,
-          error: { code: -32600, message: `Line exceeds ${limit} character limit` },
+          error: { code: -32600, message: CALL_TOO_LARGE },
         })}\n`);
       },
       onClose: () => {

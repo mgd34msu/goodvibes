@@ -82,6 +82,9 @@ export interface ClusterTransport {
   waitingBytes?(peerId: string | '*'): number | undefined;
 }
 
+/** Something answers at the address, but no GoodVibes that listens for other machines. */
+export class OtherProgramError extends Error {}
+
 export interface WsMeshPeerConfig {
   readonly peerId: string;
   readonly url: string;

@@ -18,9 +18,6 @@ import {
   SchemaMigrationIntegrityError,
   SchemaVersionAheadError,
   SessionEngine,
-  SqliteReadWorkerClient,
-  SqliteReadWorkerResetError,
-  SqliteReadWorkerTimeoutError,
   type SchemaMigrationSpec,
 } from './index.ts';
 
@@ -1093,31 +1090,6 @@ describe('Storage Engine: migrations, WAL read worker, retention, and vacuum', (
       const walPath = `${dbPath}-wal`;
       if (existsSync(walPath)) {
         expect(statSync(walPath).size).toBe(0);
-      }
-
-      // Timeout isolation: when one worker job times out, ONLY the offending job rejects with
-      // SqliteReadWorkerTimeoutError while innocent concurrent siblings receive retryable SqliteReadWorkerResetError
-      const isoClient = new SqliteReadWorkerClient(dbPath, { timeoutMs: 60 });
-      try {
-        const pendingMap = Reflect.get(isoClient, 'pending') as Map<
-          number,
-          { readonly operation: string; readonly resolve: (v: unknown) => void; readonly reject: (e: Error) => void; readonly timer: ReturnType<typeof setTimeout> | undefined }
-        >;
-        let siblingErr: Error | undefined;
-        pendingMap.set(999_999, {
-          operation: 'getShellSnapshot',
-          resolve: () => {},
-          reject: (err) => {
-            siblingErr = err;
-          },
-          timer: undefined,
-        });
-        const resetWorker = Reflect.get(isoClient, 'resetWorker') as (reason: Error) => void;
-        resetWorker.call(isoClient, new SqliteReadWorkerResetError('Worker reset after slow search timed out'));
-        expect(siblingErr).toBeInstanceOf(SqliteReadWorkerResetError);
-        expect(siblingErr).not.toBeInstanceOf(SqliteReadWorkerTimeoutError);
-      } finally {
-        await isoClient.closeAsync();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

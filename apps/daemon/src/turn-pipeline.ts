@@ -637,7 +637,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         markDelegatedChild(child.id, parentDepth + 1);
         fleet.upsertNode({
           id: `sub_${child.id}`,
-          ...(req.parentSessionId ? { parentId: `session:${req.parentSessionId}` } : {}),
+          ...(child.parentSessionId ? { parentId: `session:${child.parentSessionId}` } : {}),
           sessionId: child.id,
           kind: 'subagent',
           driverId: child.driverId,

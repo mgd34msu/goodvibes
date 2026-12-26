@@ -465,11 +465,12 @@ describe('Zero-jitter ModalSizePreset & 16-modal geometry invariants', () => {
     {
       name: 'sessions',
       states: [
-        { stateLabel: 'empty', build: (cols, rows) => buildSessionPickerModal({ sessions: [], activeSessionId: 's1', query: '', selectedIndex: 0, cols, rows }) },
+        { stateLabel: 'empty', build: (cols, rows) => buildSessionPickerModal({ sessions: [], count: '0 sessions', activeSessionId: 's1', query: '', selectedIndex: 0, cols, rows }) },
         {
           stateLabel: 'populated+query',
           build: (cols, rows) => buildSessionPickerModal({
             sessions: Array.from({ length: 18 }, (_, i) => ({ id: `s${i}`, title: `Session 日本語 🚀 ${i}`, driverId: 'native', model: 'claude-sonnet-4', status: 'idle', branchName: 'main', messageCount: i * 2 })),
+            count: '18 sessions',
             activeSessionId: 's1',
             query: '日本語',
             selectedIndex: 0,

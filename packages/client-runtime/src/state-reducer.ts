@@ -102,6 +102,8 @@ export interface ClientRuntimeState {
   readonly lastSignalBySession?: Readonly<Record<string, SessionSignalSummary>> | undefined;
   readonly rewindBySession?: Readonly<Record<string, SessionRewindWatermark>> | undefined;
   readonly deletedAtCursorBySession?: Readonly<Record<string, number>> | undefined;
+  /** When a session last changed to another branch of its tree. What was loaded before that is not what it shows now. */
+  readonly switchedAtCursorBySession?: Readonly<Record<string, number>> | undefined;
   readonly messageCursorById?: Readonly<Record<string, number>> | undefined;
   readonly needsResync?: boolean | undefined;
   readonly resyncSessionIds?: readonly string[] | undefined;
@@ -390,6 +392,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
   const {
     olderMessagesBySession: prevOlderMessages,
     loadedSessions: prevLoadedSessions,
+    switchedAtCursorBySession: prevSwitchedAt,
     suspendedBySession: _prevSuspended,
     lastSignalBySession: _prevSignal,
     rewindBySession: _prevRewind,
@@ -417,6 +420,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     messagesBySession,
     ...(prevLoadedSessions && !clearDetailCaches ? { loadedSessions: prevLoadedSessions } : {}),
     ...(prevOlderMessages && !clearDetailCaches ? { olderMessagesBySession: prevOlderMessages } : {}),
+    ...(prevSwitchedAt && !clearDetailCaches ? { switchedAtCursorBySession: prevSwitchedAt } : {}),
     queuedBySession,
     checkpointsBySession,
     ptyOutputById: {},
@@ -437,6 +441,11 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   if (deletedAt !== undefined && detail.cursor <= deletedAt) {
     return state;
   }
+  const switchedAt = getOwn(state.switchedAtCursorBySession, sid);
+  if (switchedAt !== undefined && detail.cursor < switchedAt) return state;
+  /** Whether the messages that came with events belong to the branch of the detail. */
+  const isOfBranch = (messageId: string): boolean =>
+    switchedAt === undefined || (getOwn(state.messageCursorById, messageId) ?? -1) > switchedAt;
   const isStaleSnapshot = typeof detail.cursor === 'number' && state.cursor > 0 && detail.cursor < state.cursor;
   const existingMessages = getOwn(state.messagesBySession, sid) ?? [];
   const existingById = new Map<string, MessageRecord>();
@@ -554,7 +563,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   if (isStaleSnapshot) {
     const newestAt = isPart ? incomingMessages.at(-1)!.createdAt : 0;
     for (const existing of existingMessages) {
-      if (!detailIds.has(existing.id) && !olderIds.has(existing.id) && existing.createdAt >= newestAt) {
+      if (!detailIds.has(existing.id) && !olderIds.has(existing.id) && existing.createdAt >= newestAt && isOfBranch(existing.id)) {
         mergedMessages.push(existing);
       }
     }
@@ -575,7 +584,7 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   const existingSession = state.sessions.find((s) => s.id === sid);
   const nextSessions = isStaleSnapshot && existingSession
     ? state.sessions
-    : upsertById(state.sessions, detail.session);
+    : putSession(state.sessions, detail.session);
   const lastUsageBySession = detail.session.lastUsage && !(isStaleSnapshot && hasOwn(state.lastUsageBySession, sid))
     ? setOwnRecordEntry(state.lastUsageBySession, sid, detail.session.lastUsage)
     : state.lastUsageBySession;
@@ -585,7 +594,9 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
   const resyncPatch = removeResyncSessionId(state, sid);
   const messages = keepsOlder ? [...olderKept, ...mergedMessages] : mergedMessages;
   const knownRuns = getOwn(state.agentRunsBySession, sid) ?? [];
-  const knownNotes = getOwn(state.notesBySession, sid) ?? [];
+  const shownIds = new Set(messages.map((m) => m.id));
+  const knownNotes = (getOwn(state.notesBySession, sid) ?? [])
+    .filter((note) => switchedAt === undefined || note.afterMessageId === undefined || shownIds.has(note.afterMessageId));
   const {
     messageCursorById: _prevMsgCursors,
     olderMessagesBySession: _prevOlder,
@@ -762,18 +773,48 @@ function upsertById<T extends { readonly id: string }>(list: readonly T[], item:
   return copy;
 }
 
+/** The sessions in the order of the service: the one changed last comes first. */
+const isListedBefore = (a: SessionRecord, b: SessionRecord): boolean =>
+  (b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || (a.id < b.id ? -1 : 1)) < 0;
+
+function putSession(sessions: readonly SessionRecord[], session: SessionRecord): readonly SessionRecord[] {
+  const others = sessions.filter(({ id }) => id !== session.id);
+  const at = others.findIndex((other) => isListedBefore(session, other));
+  return at === -1 ? [...others, session] : [...others.slice(0, at), session, ...others.slice(at)];
+}
+
+function changeSession(
+  sessions: readonly SessionRecord[], sessionId: string, change: (session: SessionRecord) => SessionRecord,
+): readonly SessionRecord[] {
+  const session = sessions.find(({ id }) => id === sessionId);
+  const changed = session && change(session);
+  return changed && changed !== session ? putSession(sessions, changed) : sessions;
+}
+
+/** A session as the service stores it: its parent and its usage stay as they were when `told` leaves them out. */
+function putToldSession(sessions: readonly SessionRecord[], told: SessionRecord): readonly SessionRecord[] {
+  const before = sessions.find(({ id }) => id === told.id);
+  return putSession(sessions, {
+    ...(before?.parentSessionId ? { parentSessionId: before.parentSessionId } : {}),
+    ...(before?.lastUsage ? { lastUsage: before.lastUsage } : {}),
+    ...told,
+  });
+}
+
+const isAtRest = ({ status }: SessionRecord): boolean => status === 'closed' || status === 'suspended';
+
+const endTurn = (sessions: readonly SessionRecord[], sessionId: string, turnId: string, at: number): readonly SessionRecord[] =>
+  changeSession(sessions, sessionId, (s) => (s.activeTurnId === turnId
+    ? { ...s, status: isAtRest(s) ? s.status : 'idle', activeTurnId: null, updatedAt: at }
+    : s));
+
+/** A message as the service stores it: what is left out in `item` stays as it was. */
 function upsertMessage(list: readonly MessageRecord[], item: MessageRecord): MessageRecord[] {
   const idx = list.findIndex((x) => x.id === item.id);
   if (idx === -1) return [...list, item];
   const copy = [...list];
-  const { parts, usage, model, error } = list[idx]!;
-  copy[idx] = {
-    ...(parts ? { parts } : {}),
-    ...(usage ? { usage } : {}),
-    ...(model ? { model } : {}),
-    ...(error ? { error } : {}),
-    ...item,
-  };
+  const { tools: _tools, ...before } = list[idx]!;
+  copy[idx] = { ...before, ...item };
   return copy;
 }
 
@@ -838,14 +879,18 @@ export function applySessionEvent(
         const { deletedAtCursorBySession: _prevDel, ...baseState } = state;
         return {
           ...baseState,
-          sessions: upsertById(state.sessions, ev.session),
+          sessions: putToldSession(state.sessions, ev.session),
           ...(Object.keys(restDeleted).length > 0 ? { deletedAtCursorBySession: restDeleted } : {}),
         };
       }
-      return { ...state, sessions: upsertById(state.sessions, ev.session) };
+      return { ...state, sessions: putToldSession(state.sessions, ev.session) };
     }
     case 'session.updated':
-      return { ...state, sessions: upsertById(state.sessions, ev.session) };
+      return {
+        ...state,
+        sessions: putToldSession(state.sessions, ev.session),
+        ...(ev.branchSwitched ? { switchedAtCursorBySession: setOwnRecordEntry(state.switchedAtCursorBySession, ev.session.id, eventSeq ?? state.cursor) } : {}),
+      };
     case 'session.deleted': {
       const deletedMessages = getOwn(state.messagesBySession, ev.sessionId) ?? [];
       const restMessages = deleteOwnRecordEntry(state.messagesBySession, ev.sessionId);
@@ -903,7 +948,12 @@ export function applySessionEvent(
       } = state;
       return {
         ...baseState,
-        sessions: state.sessions.filter((s) => s.id !== ev.sessionId),
+        // Its branches go on as conversations of their own.
+        sessions: state.sessions.filter((s) => s.id !== ev.sessionId).map((s) => {
+          if (s.parentSessionId !== ev.sessionId) return s;
+          const { parentSessionId: _parent, ...branch } = s;
+          return branch;
+        }),
         approvals: state.approvals.filter((a) => a.sessionId !== ev.sessionId),
         pendingSecretPrompts: state.pendingSecretPrompts.filter((p) => p.sessionId !== ev.sessionId),
         fleet: state.fleet.filter((f) => f.sessionId !== ev.sessionId),
@@ -989,10 +1039,10 @@ export function applySessionEvent(
         return state;
       }
 
-      // Rewound to a message that is not loaded: what the session holds now has to be loaded.
+      // Rewound to a message that is not loaded, or is on another branch: what the session shows now has to be loaded.
       const olderMessages = getOwn(state.olderMessagesBySession, ev.sessionId) ?? 0;
       const isTargetLoaded = ev.clearAll || !existing || existing.some((m) => m.id === ev.upToMessageId);
-      const resyncPatch = olderMessages > 0 && !isTargetLoaded
+      const resyncPatch = (olderMessages > 0 || ev.activeLeafId !== undefined) && !isTargetLoaded
         ? { needsResync: true, resyncSessionIds: addResyncSessionId(state.resyncSessionIds, ev.sessionId) }
         : removeResyncSessionId(state, ev.sessionId);
       const notes = getOwn(state.notesBySession, ev.sessionId);
@@ -1005,6 +1055,10 @@ export function applySessionEvent(
       } = state;
       return {
         ...baseState,
+        sessions: changeSession(state.sessions, ev.sessionId, ({ activeLeafId, ...s }) => {
+          const leafId = ev.clearAll ? undefined : ev.activeLeafId ?? activeLeafId;
+          return { ...s, ...(leafId ? { activeLeafId: leafId } : {}), updatedAt: effectiveTs };
+        }),
         ...(notes ? {
           notesBySession: setOwnRecordEntry(
             state.notesBySession ?? {},
@@ -1096,30 +1150,43 @@ export function applySessionEvent(
       };
     }
     case 'turn.started': {
-      const prev = (getOwn(state.messagesBySession, ev.sessionId) ?? []).filter((m) => m.id !== ev.assistantMessageId);
-      const model = state.sessions.find((s) => s.id === ev.sessionId)?.model;
-      const placeholder: MessageRecord = {
+      const session = state.sessions.find((s) => s.id === ev.sessionId);
+      if (session && isAtRest(session)) return state;
+      const prev = getOwn(state.messagesBySession, ev.sessionId) ?? [];
+      const restarted = prev.find((m) => m.id === ev.assistantMessageId);
+      const branchId = ev.branchId ?? restarted?.branchId;
+      const reply: MessageRecord = {
         id: ev.assistantMessageId,
         sessionId: ev.sessionId,
         turnId: ev.turnId,
+        parentId: ev.userMessageId,
+        ...(branchId ? { branchId } : {}),
         role: 'assistant',
         content: '',
         driverId: ev.driverId,
         deliveryState: 'streaming',
         tools: [],
         parts: [],
-        ...(model ? { model } : {}),
-        createdAt: effectiveTs,
+        ...(session?.model ? { model: session.model } : {}),
+        createdAt: restarted?.createdAt ?? effectiveTs,
         updatedAt: effectiveTs,
       };
       const nextThinking = deleteOwnRecordEntry(state.thinkingByMessage, ev.assistantMessageId);
       const nextMsgCursors = recordMessageCursors(state.messageCursorById, [ev.assistantMessageId], eventSeq);
       return {
         ...state,
-        sessions: state.sessions.map((s) =>
-          s.id === ev.sessionId ? { ...s, status: 'running', activeTurnId: ev.turnId, updatedAt: Math.max(s.updatedAt, effectiveTs) } : s,
+        sessions: changeSession(state.sessions, ev.sessionId, (s) => ({
+          ...s,
+          status: 'running',
+          activeTurnId: ev.turnId,
+          ...(s.activeLeafId || ev.branchId ? { activeLeafId: ev.assistantMessageId } : {}),
+          updatedAt: effectiveTs,
+        })),
+        messagesBySession: setOwnRecordEntry(
+          state.messagesBySession,
+          ev.sessionId,
+          restarted ? prev.map((m) => (m === restarted ? reply : m)) : [...prev, reply],
         ),
-        messagesBySession: setOwnRecordEntry(state.messagesBySession, ev.sessionId, upsertMessage(prev, placeholder)),
         thinkingByMessage: nextThinking,
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
       };
@@ -1225,7 +1292,10 @@ export function applySessionEvent(
               ? { ...m, usage: ev.usage, ...(ev.usage.model ? { model: ev.usage.model } : {}) }
               : m))),
         } : {}),
-        ...(ev.isOfEarlierTurn ? {} : { lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage) }),
+        ...(ev.isOfEarlierTurn ? {} : {
+          sessions: changeSession(state.sessions, ev.sessionId, (s) => ({ ...s, lastUsage: ev.usage, updatedAt: effectiveTs })),
+          lastUsageBySession: setOwnRecordEntry(state.lastUsageBySession, ev.sessionId, ev.usage),
+        }),
       };
     }
     case 'turn.tool_call': {
@@ -1317,11 +1387,7 @@ export function applySessionEvent(
       const { suspendedBySession: _prevSus, needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
       return {
         ...baseState,
-        sessions: state.sessions.map((s) =>
-          s.id === ev.sessionId && s.activeTurnId === ev.turnId
-            ? { ...s, status: 'idle', activeTurnId: null, updatedAt: Math.max(s.updatedAt, effectiveTs) }
-            : s,
-        ),
+        sessions: endTurn(state.sessions, ev.sessionId, ev.turnId, effectiveTs),
         messagesBySession: nextMessagesBySession,
         ...(nextSuspended ? { suspendedBySession: nextSuspended } : {}),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
@@ -1351,11 +1417,7 @@ export function applySessionEvent(
       const { suspendedBySession: _prevSus, needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
       return {
         ...baseState,
-        sessions: state.sessions.map((s) =>
-          s.id === ev.sessionId && s.activeTurnId === ev.turnId
-            ? { ...s, status: 'idle', activeTurnId: null, updatedAt: Math.max(s.updatedAt, effectiveTs) }
-            : s,
-        ),
+        sessions: endTurn(state.sessions, ev.sessionId, ev.turnId, effectiveTs),
         messagesBySession: nextMessagesBySession,
         ...(nextSuspended ? { suspendedBySession: nextSuspended } : {}),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
@@ -1393,11 +1455,7 @@ export function applySessionEvent(
       const { suspendedBySession: _prevSus, needsResync: _prevNeedsResync, resyncSessionIds: _prevResyncSessions, ...baseState } = state;
       return {
         ...baseState,
-        sessions: state.sessions.map((s) =>
-          s.id === ev.sessionId && s.activeTurnId === ev.turnId
-            ? { ...s, status: 'idle', activeTurnId: null, updatedAt: Math.max(s.updatedAt, effectiveTs) }
-            : s,
-        ),
+        sessions: endTurn(state.sessions, ev.sessionId, ev.turnId, effectiveTs),
         messagesBySession: nextMessagesBySession,
         ...(nextSuspended ? { suspendedBySession: nextSuspended } : {}),
         ...(nextMsgCursors ? { messageCursorById: nextMsgCursors } : {}),
@@ -1415,21 +1473,12 @@ export function applySessionEvent(
       };
       return {
         ...state,
-        sessions: state.sessions.map((s) =>
-          s.id === ev.sessionId
-            ? {
-                ...s,
-                status: 'suspended',
-                ...(ev.turnId !== undefined ? { activeTurnId: ev.turnId } : {}),
-                updatedAt: Math.max(s.updatedAt, suspendedAt),
-              }
-            : s,
-        ),
+        sessions: changeSession(state.sessions, ev.sessionId, (s) => (s.status === 'closed' ? s
+          : { ...s, status: 'suspended', activeTurnId: null, updatedAt: effectiveTs })),
         suspendedBySession: setOwnRecordEntry(state.suspendedBySession, ev.sessionId, summary),
       };
     }
     case 'turn.resumed': {
-      const resumedAt = typeof ev.at === 'number' && Number.isFinite(ev.at) ? ev.at : effectiveTs;
       let nextSuspended: Record<string, SessionSuspensionSummary> | undefined;
       if (state.suspendedBySession) {
         const rest = deleteOwnRecordEntry(state.suspendedBySession, ev.sessionId);
@@ -1438,16 +1487,12 @@ export function applySessionEvent(
       const { suspendedBySession: _prevSus, ...baseState } = state;
       return {
         ...baseState,
-        sessions: state.sessions.map((s) => {
-          if (s.id !== ev.sessionId) return s;
-          const nextTurnId = ev.turnId ?? s.activeTurnId;
-          return {
-            ...s,
-            status: nextTurnId ? 'running' : 'idle',
-            activeTurnId: nextTurnId,
-            updatedAt: Math.max(s.updatedAt, resumedAt),
-          };
-        }),
+        // The turn that goes on starts by itself after this.
+        sessions: changeSession(state.sessions, ev.sessionId, (s) => ({
+          ...s,
+          status: s.status === 'closed' ? s.status : s.activeTurnId ? 'running' : 'idle',
+          updatedAt: effectiveTs,
+        })),
         ...(nextSuspended ? { suspendedBySession: nextSuspended } : {}),
       };
     }
@@ -1461,11 +1506,6 @@ export function applySessionEvent(
       };
       return {
         ...state,
-        sessions: state.sessions.map((s) =>
-          s.id === ev.sessionId
-            ? { ...s, updatedAt: Math.max(s.updatedAt, deliveredAt) }
-            : s,
-        ),
         lastSignalBySession: setOwnRecordEntry(state.lastSignalBySession, ev.sessionId, summary),
       };
     }
@@ -1495,24 +1535,17 @@ export function applySessionEvent(
         ...state,
         approvals: upsertById(state.approvals, ev.approval),
         // Only a card of the running turn holds the session, as the daemon keeps it.
-        sessions: state.sessions.map((s) =>
-          s.id === ev.approval.sessionId && s.activeTurnId === ev.approval.turnId
-            ? { ...s, status: 'waiting_approval' }
-            : s,
-        ),
+        sessions: changeSession(state.sessions, ev.approval.sessionId, (s) => (s.activeTurnId !== ev.approval.turnId || isAtRest(s) ? s
+          : { ...s, status: 'waiting_approval', updatedAt: effectiveTs })),
       };
     case 'approval.resolved': {
       const remaining = state.approvals.filter((a) => a.id !== ev.approval.id);
-      const activeTurnId = state.sessions.find((s) => s.id === ev.approval.sessionId)?.activeTurnId;
-      const stillWaiting = remaining.some((a) => a.sessionId === ev.approval.sessionId && a.turnId === activeTurnId);
       return {
         ...state,
         approvals: remaining,
-        sessions: state.sessions.map((s) =>
-          s.id === ev.approval.sessionId && s.status === 'waiting_approval'
-            ? { ...s, status: stillWaiting ? 'waiting_approval' : (s.activeTurnId ? 'running' : 'idle') }
-            : s,
-        ),
+        sessions: changeSession(state.sessions, ev.approval.sessionId, (s) => (
+          s.status !== 'waiting_approval' || remaining.some((a) => a.sessionId === s.id && a.turnId === s.activeTurnId) ? s
+            : { ...s, status: s.activeTurnId ? 'running' : 'idle', updatedAt: effectiveTs })),
       };
     }
     case 'checkpoint.created': {

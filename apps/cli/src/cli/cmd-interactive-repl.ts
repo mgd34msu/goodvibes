@@ -452,6 +452,9 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       const { userMessageId } = env.event;
       const asked = activeClient.getState().messagesBySession[state.activeSessionId]?.findLast((m) => m.id === userMessageId);
       if (asked?.ownTurn) writeInline(`\n${ansiWrap(theme.muted, sanitizeDisplayText(shownMessage(asked)))}\n`);
+    } else if (env.event.type === 'session.updated' && env.event.branchSwitched) {
+      writeInline(`\n${ansiWrap(theme.muted, 'Switched to another branch of this session.')}\n`);
+      repaintPromptFn?.();
     } else if (env.event.type === 'session.noted' && env.event.note.id.startsWith(MISSING_OWN_TURN_NOTE)) {
       writeInline(`\n${ansiWrap(theme.danger, sanitizeDisplayText(env.event.note.text))}\n`);
     } else if (env.event.type === 'turn.thinking_delta') {
@@ -991,7 +994,7 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
       } else if (kind === 'theme') {
         const lines = getAllTuiThemes(dataDir).map((t) => `  ${sanitizeDisplayText(t.id).padEnd(18)} ${sanitizeDisplayText(t.name)}`);
         writeInline(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
-      } else if (kind === 'sessions') {
+      } else if (kind === 'sessions' && !opts?.initialQuery) {
         const { sessions, pendingSecretPrompts } = activeClient.getState();
         writeInline(sessions.length === 0 ? 'No sessions found.\n' : `Sessions:\n${sessions.map((s) => `  ${s.id === state.activeSessionId ? '▸' : ' '} ${sanitizeDisplayText(s.id)} [${sanitizeDisplayText(s.driverId)}] ${sanitizeDisplayText(s.title)}${secretPromptIn(pendingSecretPrompts, s.id) ? ` · ${SECRET_WANTED}` : ''}`).join('\n')}\n`);
       } else if (kind === 'modules') {
@@ -1010,9 +1013,11 @@ export async function runInlineReplSession(input: InlineReplSessionInput): Promi
         const cmdName =
           kind === 'checkpoints'
             ? 'checkpoint'
-            : kind === 'permissions' && opts?.initialTab === 'exposure'
-              ? 'exposure'
-              : kind;
+            : kind === 'sessions'
+              ? 'search'
+              : kind === 'permissions' && opts?.initialTab === 'exposure'
+                ? 'exposure'
+                : kind;
         const cmd = slashMap.get(cmdName);
         if (cmd) {
           const fallbackArgs =

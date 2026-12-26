@@ -132,6 +132,9 @@ export interface SessionModalEntry {
   readonly branchName?: string | undefined;
   readonly messageCount?: number | undefined;
   readonly updatedAt?: number | undefined;
+  /** How often its messages hold the words of the search, and the text around the best place. */
+  readonly matches?: string | undefined;
+  readonly excerpt?: string | undefined;
 }
 
 export function filterSessionModalEntries(
@@ -162,7 +165,11 @@ export function filterSessionModalEntries(
 }
 
 export function buildSessionPickerModal(input: {
+  /** Only those that fit the search. */
   readonly sessions: readonly SessionModalEntry[];
+  /** How many there are, or how the search is doing. */
+  readonly count: string;
+  readonly isSearching?: boolean | undefined;
   /** The secrets agents wait for now. */
   readonly secretPrompts?: readonly OneUseSecretPromptRecord[] | undefined;
   readonly activeSessionId: string;
@@ -174,7 +181,7 @@ export function buildSessionPickerModal(input: {
   readonly tokens?: TuiThemeTokens | undefined;
 }): SurfaceLayer {
   const tokens = resolveKitTokens(input.tokens, input.isLight);
-  const filtered = filterSessionModalEntries(input.sessions, input.query);
+  const filtered = input.sessions;
   const clamped = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, input.selectedIndex)) : 0;
   const focused = filtered[clamped];
   const waitsForSecret = (s: SessionModalEntry): boolean => secretPromptIn(input.secretPrompts ?? [], s.id) !== undefined;
@@ -187,18 +194,18 @@ export function buildSessionPickerModal(input: {
     tokens,
     isLight: input.isLight,
   });
-  searchRow(frame, frame.top, input.query, 'Search sessions by title, driver, or model', `${filtered.length} sessions`);
+  searchRow(frame, frame.top, input.query, 'Search sessions by title, model or message', input.count);
 
   const bodyTop = frame.top + 2;
   const rows: KitRow[] = filtered.length === 0
-    ? [{ label: 'No sessions found. Press Ctrl+N to start a new session.', muted: true }]
+    ? [{ label: input.isSearching ? 'Searching…' : 'No sessions found. Press Ctrl+N to start a new session.', muted: true }]
     : filtered.map((s, idx) => ({
         mark: s.id === input.activeSessionId ? '●' : undefined,
         markFg: tokens.success,
         label: s.title,
         ...(waitsForSecret(s)
           ? { right: SECRET_WANTED, rightFg: tokens.warning }
-          : { right: `${s.driverId}${s.model ? `:${s.model}` : ''}` }),
+          : { right: s.matches ?? `${s.driverId}${s.model ? `:${s.model}` : ''}` }),
         selected: idx === clamped,
         current: s.id === input.activeSessionId,
         hitId: `session:${idx}`,
@@ -222,6 +229,8 @@ export function buildSessionPickerModal(input: {
           { text: `Status: ${focused.status}`, style: { fg: focused.status === 'running' ? tokens.success : tokens.textMuted } },
           ...(waitsForSecret(focused) ? [{ text: SECRET_WANTED, style: { fg: tokens.warning } }] : []),
           ...(focused.updatedAt ? [{ text: `Updated: ${new Date(focused.updatedAt).toLocaleString()}`, style: { fg: tokens.textFaint } }] : []),
+          ...(focused.matches ? [{ text: '' }, { text: `${focused.matches} in messages`, style: { fg: tokens.brand } }] : []),
+          ...(focused.excerpt ? [{ text: focused.excerpt, style: { fg: tokens.textMuted } }] : []),
         ]
       : [{ text: 'Select a session to switch to it, or press Ctrl+N to start a new one.', style: { fg: tokens.textFaint } }];
     insetLines(frame.canvas, p, p.l, p.top, lines);

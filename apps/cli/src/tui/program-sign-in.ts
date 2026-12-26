@@ -253,7 +253,7 @@ class LoginVisit extends SignInVisit {
   private showAccount(account: ProgramRef, status: ProgramAccountStatus, models: readonly string[]): void {
     const { login, tui } = this;
     tui.programAccounts.set(keyOf(account), accountEntries(account, status, models));
-    const focused = filterProviderModalEntries(login.providers, login.query, login.filter)[login.selectedIndex]?.id;
+    const focused = this.selectedId;
     login.providers = [
       ...login.providers.filter(({ program }) => !program),
       ...[...tui.programAccounts.values()].flat(),
@@ -282,11 +282,26 @@ class LoginVisit extends SignInVisit {
     }
   }
 
+  private get selectedId(): string | undefined {
+    const { login } = this;
+    return filterProviderModalEntries(login.providers, login.query, login.filter)[login.selectedIndex]?.id;
+  }
+
   begin(name: string, account: ProgramRef, method: string | undefined): void {
+    const opKey = `sign-in:start:${keyOf(account)}`;
+    if (isModalInFlight(this.login, opKey)) return;
+    setModalInFlight(this.login, opKey, true);
+    const chosen = this.selectedId;
     this.say(`Starting the sign-in to ${name}…`);
     void startProgramSignIn(this.call, account, { method, remote: this.isRemote })
+      .finally(() => setModalInFlight(this.login, opKey, false))
       .then(async (begun) => {
         if (begun.isElsewhere) await this.read(account);
+        else if (this.login.mode !== 'browse' || this.selectedId !== chosen) {
+          // What is typed for something else mustn't end up in this sign-in.
+          this.say(`The sign-in to ${name} can begin. Press Enter on it to go on.`);
+          return;
+        }
         await this.show(name, account, begun, true);
       })
       .catch(this.sayError);
@@ -434,10 +449,13 @@ export function handleProgramServerKey(tui: TuiSessionState, actions: Actions, s
     const visit = new SignInVisit(tui, actions, screen);
     const { server } = screen;
     if (choice.id === 'sign-in') {
+      if (isModalInFlight(screen, 'sign-in')) return;
+      setModalInFlight(screen, 'sign-in', true);
       visit.say(`Starting the sign-in to ${server.name}…`);
       void signInToProgramServer(visit.call, screen.sessionId, server, visit.isRemote)
         .then((begun) => visit.follow(server.name, begun, true))
-        .catch(visit.sayError);
+        .catch(visit.sayError)
+        .finally(() => setModalInFlight(screen, 'sign-in', false));
       return;
     }
     screen.selectedIndex = 0;

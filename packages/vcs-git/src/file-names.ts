@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, futimesSync, lstatSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
 import { copyFile, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
-import { carryOver, makeWorkFolder, openFolder, openInPlace, removeTreeSync } from '@goodvibes/sandbox';
+import { carryOver, makeWorkFolder, openFolder, openInPlace, removeTreeSync, writeAllSync, type HeldFolder } from '@goodvibes/sandbox';
 import { execHardenedGit, type GitExecOptions, type VcsContainmentOptions } from './index.ts';
 import { fileStamp } from './index-file.ts';
 
@@ -235,34 +235,99 @@ export async function takeIndex(gitDir: string, folder: string): Promise<TakenIn
     const isStillThat = (): boolean => fileStamp(lstatSync(join(gitDir, 'index'), { bigint: true })) === fileStamp(taken);
     if (!made || (made.ino === copy.ino && made.ctimeMs === copy.ctimeMs) || !isStillThat()) return;
     const git = openFolder(gitDir);
-    // `clearLeftovers` knows it.
-    const name = `gv-index-${randomUUID()}`;
-    const lock = 'index.lock';
-    let left: string[] = [name];
+    const left: string[] = [];
     try {
-      await git.copyIn(path, name);
-      const old = git.open('index', constants.O_RDONLY);
-      try {
-        const fd = git.open(name, constants.O_RDWR);
-        try {
-          carryOver(old, fd);
-          const time = Math.floor(made.mtimeMs) / 1000;
-          futimesSync(fd, time, time);
-        } finally {
-          closeSync(fd);
-        }
-      } finally {
-        closeSync(old);
-      }
-      // This is how Git locks it. When somebody else has the lock, the index is about to be another one.
-      closeSync(git.open(lock, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL));
-      left = [lock, name];
+      const name = await copyBeside(git, path, made);
+      left.push(name);
+      // When somebody else has the lock, the index is about to be another one.
+      lockIndex(git);
+      left.push(LOCK);
       if (isStillThat()) git.rename(name, 'index');
     } finally {
-      for (const one of left) if (git.has(one)) git.remove(one);
+      for (const one of left.reverse()) if (git.has(one)) git.remove(one);
       git.close();
     }
   };
   // It only saves Git some work the next time.
   return { path, putBack: () => putBack().catch(() => {}) };
+}
+
+const LOCK = 'index.lock';
+
+/** Locks the index as Git does it. `clearLeftovers` goes by what is in there. */
+function lockIndex(git: HeldFolder): void {
+  const fd = git.open(LOCK, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+  try {
+    writeAllSync(fd, Buffer.from(`GoodVibes ${process.pid}\n`));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** An index that Git has made, in the Git folder and with the rights of the one there. Returns its name, which `clearLeftovers` knows. */
+async function copyBeside(git: HeldFolder, path: string, { mtimeMs }: Stats): Promise<string> {
+  const name = `gv-index-${randomUUID()}`;
+  try {
+    await git.copyIn(path, name);
+    const fd = git.open(name, constants.O_RDWR);
+    try {
+      if (git.has('index')) {
+        const old = git.open('index', constants.O_RDONLY);
+        try {
+          carryOver(old, fd);
+        } finally {
+          closeSync(old);
+        }
+      }
+      const time = Math.floor(mtimeMs) / 1000;
+      futimesSync(fd, time, time);
+    } finally {
+      closeSync(fd);
+    }
+    return name;
+  } catch (err) {
+    if (git.has(name)) git.remove(name);
+    throw err;
+  }
+}
+
+/** The index of a project, held like Git does it while it changes something: until it is let go, no other Git commits or checks out anything. */
+export interface HeldIndex {
+  /** The copy that Git works with. */
+  readonly path: string;
+  /** Puts what Git has made of the copy in the place of the index. */
+  readonly put: () => Promise<void>;
+  readonly letGo: () => void;
+}
+
+/** Undefined when another Git has it. `folder` is for this copy alone, and out of reach for commands. */
+export async function holdIndex(gitDir: string, folder: string): Promise<HeldIndex | undefined> {
+  const path = join(folder, 'index');
+  const git = openFolder(gitDir);
+  try {
+    lockIndex(git);
+  } catch (err) {
+    git.close();
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') return undefined;
+    throw err;
+  }
+  const letGo = (): void => {
+    try {
+      if (git.has(LOCK)) git.remove(LOCK);
+    } finally {
+      git.close();
+    }
+  };
+  try {
+    await copyWithTime(join(gitDir, 'index'), path);
+  } catch (err) {
+    letGo();
+    throw err;
+  }
+  const put = async (): Promise<void> => {
+    const made = look(path);
+    if (!made) throw new Error(`Git has made no index at "${path}".`);
+    git.rename(await copyBeside(git, path, made), 'index');
+  };
+  return { path, put, letGo };
 }

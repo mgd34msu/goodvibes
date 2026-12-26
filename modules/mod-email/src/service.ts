@@ -191,6 +191,7 @@ import { appendDraftViaImap, withSentFolder } from './imap-session.ts';
 import type { ImapFetchedMessage, ImapMailbox } from './imap.ts';
 import { extractCanonicalEmailAddress, InboundMailSupervisor } from './inbound-supervisor.ts';
 import { FILE_PIECES_MIGRATION, KeptFiles } from './kept-files.ts';
+import { sameForAddress } from './mail-address.ts';
 import { assertFileFits, MailEndUnknownError, sendWithGmail, type Sending } from './mail-handover.ts';
 import { MAIL_LIST_MIGRATION, pageOfMails } from './mail-list.ts';
 import {
@@ -1669,7 +1670,8 @@ export class EmailService {
          AND flags_json IS ${isFirstLook ? 'NULL' : 'NOT NULL'}`,
     ).all(input.accountId);
     if (rows.length === 0) return;
-    const own = new Set([extractCanonicalEmailAddress(input.ownAddress ?? '')]);
+    const addressIn = (header: string): string => sameForAddress(extractCanonicalEmailAddress(header));
+    const own = new Set([addressIn(input.ownAddress ?? '')]);
     const after = input.ignoreDates
       ? undefined
       : rows.reduce((min, r) => Math.min(min, r.received_at), Number.MAX_SAFE_INTEGER) - 24 * 3600_000;
@@ -1687,10 +1689,10 @@ export class EmailService {
     });
     // The person can write under more than one address
     for (const row of rows) {
-      if (found.get(row.id)?.some((label) => label !== 'INBOX')) own.add(extractCanonicalEmailAddress(row.from_addr));
+      if (found.get(row.id)?.some((label) => label !== 'INBOX')) own.add(addressIn(row.from_addr));
     }
     own.delete('');
-    const isOwn = (row: { readonly from_addr: string }): boolean => own.has(extractCanonicalEmailAddress(row.from_addr));
+    const isOwn = (row: { readonly from_addr: string }): boolean => own.has(addressIn(row.from_addr));
     this.db.transaction(() => {
       for (const row of rows) {
         const before = this.storedGmailLabels(row.flags_json);
@@ -2493,7 +2495,7 @@ export class EmailService {
   private accountToSendFrom(fromAddr?: string): EmailAccountRecord {
     const accounts = this.accounts.listAccounts();
     const able = accounts.filter(canSendMail);
-    const named = able.filter((a) => a.emailAddress.toLowerCase() === fromAddr?.toLowerCase());
+    const named = able.filter((a) => sameForAddress(a.emailAddress) === sameForAddress(fromAddr ?? ''));
     if (named[0]) return named[0];
     if (able.length === 1) return able[0]!;
     if (able.length > 1) {
@@ -2509,12 +2511,13 @@ export class EmailService {
   async senderNamed(name: string): Promise<string | undefined> {
     const wanted = name.trim().toLowerCase();
     const accounts = this.accounts.listAccounts();
-    const byAddress = accounts.filter((a) => a.emailAddress.toLowerCase() === wanted);
+    const isWanted = (address: string): boolean => sameForAddress(address) === sameForAddress(wanted);
+    const byAddress = accounts.filter((a) => isWanted(a.emailAddress));
     const matches = byAddress.length > 0 ? byAddress : accounts.filter((a) => a.label.toLowerCase() === wanted || a.id === name.trim());
     const match = matches.find(canSendMail) ?? matches[0];
     if (match && (byAddress.length > 0 || matches.length === 1)) return match.id;
     const configured = await this.configuredSender();
-    if (!match && configured?.address?.toLowerCase() === wanted) return undefined;
+    if (!match && configured?.address && isWanted(configured.address)) return undefined;
     const known = [...(configured?.address ? [configured.address] : []), ...accounts.map(describeAccount)];
     throw new Error(
       `${match ? 'Several email accounts are' : 'No email account is'} named "${name}". ${known.length > 0 ? `Use one of these addresses: ${known.join(', ')}.` : 'None is connected.'}`,

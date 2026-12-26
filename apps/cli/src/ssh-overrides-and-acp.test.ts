@@ -767,9 +767,13 @@ describe('ssh overrides and acp', () => {
     // 2. plugin trust setTrust when trust store path is a directory (EISDIR on write) -> caught cleanly!
     const brokenTrustDataDir = makeTmp('gv-plug-r3-badtrust-');
     mkdirSync(join(brokenTrustDataDir, 'plugin-trust.json'), { recursive: true });
+    const pluginDir = join(workspace, 'demo-plug');
+    mkdirSync(pluginDir);
+    writeFileSync(join(pluginDir, 'manifest.json'), JSON.stringify({ name: 'demo-plug', version: '1.0.0', description: 'A plugin', main: 'index.js' }), 'utf8');
+    writeFileSync(join(pluginDir, 'index.js'), 'export default () => {};\n', 'utf8');
     const trustOut: string[] = [];
     const trustCode = await runCli({
-      argv: ['plugin', 'trust', 'demo-plug', 'limited', '--json'],
+      argv: ['plugin', 'trust', 'demo-plug', 'limited', '--dir', pluginDir, '--json'],
       cwd: workspace,
       stdout: (s) => { trustOut.push(s); },
       stderr: () => {},

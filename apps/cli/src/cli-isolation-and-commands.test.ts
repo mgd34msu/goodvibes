@@ -529,10 +529,14 @@ describe('CLI surface hardening regressions (H1, H2, M1-M3, L1-L3, L10)', () => 
       }
 
       // Global --yes BEFORE `plugin` is forwarded so `goodvibes --yes plugin trust acme trusted` succeeds
+      const pluginDir = join(dir, 'acme');
+      mkdirSync(pluginDir);
+      writeFileSync(join(pluginDir, 'manifest.json'), JSON.stringify({ name: 'acme', version: '1.0.0', description: 'A plugin', main: 'index.js' }), 'utf8');
+      writeFileSync(join(pluginDir, 'index.js'), 'export default () => {};\n', 'utf8');
       let trustOut = '';
       let trustErr = '';
       const trustCode = await runCli({
-        argv: ['--yes', 'plugin', 'trust', 'acme', 'trusted', '--json'],
+        argv: ['--yes', 'plugin', 'trust', 'acme', 'trusted', '--dir', pluginDir, '--json'],
         cwd: dir,
         standaloneDaemonOptions: { dataDir: dir, managedPolicy: null },
         stdout: (s) => { trustOut += s; },

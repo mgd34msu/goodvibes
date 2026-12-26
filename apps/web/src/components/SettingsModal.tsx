@@ -54,6 +54,7 @@ import {
   type SettingsSection,
 } from './settings-sections.ts';
 import { SubscriptionCard } from './SubscriptionCard.tsx';
+import { SwitchedOff } from './SwitchedOff.tsx';
 
 export type { SettingsSection };
 
@@ -342,6 +343,9 @@ export function SettingsModal(props: {
     );
   }, [open, client, state.connection]);
 
+  const readModules = (): void => {
+    void read<{ modules: ModuleEntry[] }>('modules', 'modules.list', {}, (r) => setModules(r.modules));
+  };
   const readRules = (isByPerson = false): void => {
     void read<{ rules: PolicyRuleEntry[] }>('rules', 'permissions.rules.list', {}, (r) => setRules(r.rules), { isByPerson });
   };
@@ -387,7 +391,7 @@ export function SettingsModal(props: {
         cancelled = true;
       };
     }
-    void read<{ modules: ModuleEntry[] }>('modules', 'modules.list', {}, (r) => setModules(r.modules));
+    readModules();
     const readProviders = (): void => {
       void read<{ providers: ProviderEntry[] }>('providers', 'providers.list', { waitForPlugins: false }, (r) => setProviders(r.providers));
     };
@@ -436,6 +440,7 @@ export function SettingsModal(props: {
   };
 
   const isVoiceOff = readings['voiceProviders']?.isOff === true;
+  const isPairingOff = isRead(readings['modules']) && modules.some(({ id, enabled }) => id === 'mod-remote-access' && !enabled);
   const voiceChoiceProblem = [readings['voiceProvider'], readings['voiceName']].find((reading) => reading?.problem !== undefined);
   const q = search.trim().toLowerCase();
   const filteredModules = modules.filter((m) => !q || m.name.toLowerCase().includes(q) || m.description.toLowerCase().includes(q) || m.id.includes(q));
@@ -1344,7 +1349,13 @@ export function SettingsModal(props: {
               </div>
             )}
 
-            {section === 'remote' && (
+            {section === 'remote' && isPairingOff && (
+              <SwitchedOff client={client} call={callWithStepUp} moduleId="mod-remote-access" onOn={readModules} onError={notifyRpcErr}>
+                Switch this on to reach GoodVibes from your phone or another computer.
+              </SwitchedOff>
+            )}
+
+            {section === 'remote' && !isPairingOff && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
                   <strong>Remote Device Pairing &amp; QR Code</strong>
@@ -1402,7 +1413,7 @@ export function SettingsModal(props: {
                           setPairQrSvg(qr.svg);
                           onNotify('Generated pairing QR code', 'success');
                         } catch (err) {
-                          if (isCurrentHost(reqClient, reqHostGen)) notifyRpcErr(err);
+                          if (isCurrentHost(reqClient, reqHostGen) && pairingAsked.current === turn) notifyRpcErr(err);
                         }
                       }}
                     >

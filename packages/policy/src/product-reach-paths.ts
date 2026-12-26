@@ -16,6 +16,7 @@ import {
   type FetchArgWordLike,
 } from './shell-ast/fetch-write-flags.ts';
 import { SSH_VALUE_FLAG_CHARS } from './shell-ast/ssh-recipients.ts';
+import type { KnownFolders } from './shell-ast/temporary-folder.ts';
 import { collectProgramSameCommandWrites, resolvePathFollowSymlinks } from './shell-ast/walk-paths.ts';
 
 export { matchesBoolLongOpt, matchesLongOpt, matchLongOpt };
@@ -119,6 +120,8 @@ export interface ProductReachInput {
   readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
   readonly goodvibesHomes?: readonly string[] | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /** What the scripts of the command find in TMPDIR, TEMP and TMP. */
+  readonly knownFolders?: KnownFolders | undefined;
   /** Whether the command runs inside a verified OS sandbox (`bwrap`/`seatbelt`). When not `true`, unsandboxed build/run/binary guards fail closed. */
   readonly sandboxed?: boolean | undefined;
 }
@@ -1590,12 +1593,36 @@ export function expandShellAssignedVars(
 export function shellPathCandidateReachesHomes(
   raw: string,
   baseDir: string,
-  gvHomes: readonly string[],
+  gvHomes: StateHomes,
   homeDir: string,
   enclosingAncestorCounts: boolean,
   isBuilt?: boolean,
   assignedValues?: ReadonlyMap<string, readonly string[]>,
   failClosedOnDynamicBase = true,
+): boolean {
+  const reaches = (path: string, isPathBuilt: boolean | undefined): boolean =>
+    pathReachesHomes(path, baseDir, gvHomes, homeDir, enclosingAncestorCounts, isPathBuilt, assignedValues, failClosedOnDynamicBase);
+  if (!reaches(raw, isBuilt)) return false;
+  const isNamed = GOODVIBES_HOME_VAR_RE.test(raw) || PRODUCT_HOME_LITERAL_RE.test(maskOwnFolders(raw, gvHomes));
+  if (gvHomes.unclear && !isNamed && isBuilt !== false && /[$`]/.test(raw)) {
+    const values = assignedValues ?? EMPTY_ASSIGNED_VAR_MAP;
+    const withoutUnknown = raw.replace(/\$(?:(\w+)|\{(\w+)\})/g, (piece) =>
+      (expandShellAssignedVars(piece, values, homeDir, baseDir).hasUnresolvedVar ? 'x' : piece));
+    const { values: known } = expandShellAssignedVars(withoutUnknown, values, homeDir, baseDir);
+    if (!known.some((path) => reaches(path.replace(/\$\([\s\S]*\)|`[^`]*`|\$\{[^}]*\}|\$\w+/g, 'x'), false))) gvHomes.unclear.add(raw.trim());
+  }
+  return true;
+}
+
+function pathReachesHomes(
+  raw: string,
+  baseDir: string,
+  gvHomes: StateHomes,
+  homeDir: string,
+  enclosingAncestorCounts: boolean,
+  isBuilt: boolean | undefined,
+  assignedValues: ReadonlyMap<string, readonly string[]> | undefined,
+  failClosedOnDynamicBase: boolean,
 ): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
@@ -1880,6 +1907,8 @@ export interface StateHomes extends ReadonlyArray<string> {
   readonly ownWorktree?: readonly [written: string, followed: string] | undefined;
   /** The folder for the temporary files of its session, likewise. */
   readonly ownTemp?: readonly [written: string, followed: string] | undefined;
+  /** Collects the paths that count as leading there only because something in them isn't known before the command runs. */
+  readonly unclear?: Set<string> | undefined;
 }
 
 export const ownFolders = ({ ownWorktree, ownTemp }: StateHomes): readonly (readonly [written: string, followed: string])[] =>

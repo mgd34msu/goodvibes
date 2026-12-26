@@ -529,6 +529,7 @@ export async function handleMcpServeCommand(input: {
           mode: mcpMode,
           goodvibesHomes: [dataDir],
           sandboxed: hasOsContainmentBackend(),
+          temporaryFolders: req.temporaryFolders,
           rawInput: argsRec,
           ...(cmd ? { command: cmd } : {}),
           ...(targetPaths.length > 0 ? { targetPaths } : {}),

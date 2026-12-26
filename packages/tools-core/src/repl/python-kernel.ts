@@ -913,6 +913,7 @@ export class PythonPtcKernelManager {
       summary: activity.label,
       ...(activity.command !== undefined ? { command: activity.command } : {}),
       ...(activity.targetPaths !== undefined ? { targetPaths: activity.targetPaths } : {}),
+      temporaryFolders: activity.temporaryFolders,
       rawInput: args,
       sandboxed: containment.hasOsContainment && containment.useSandbox,
       mode,

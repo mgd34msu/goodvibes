@@ -117,7 +117,7 @@ export function walkShellCommand(
   const reconstructedCommands: string[] = [];
   const allAssignments: string[] = [];
   const binaryExecutables: string[] = [];
-  const visitedScripts = new Set<string>();
+  const visitedScripts: WalkContext['visitedScripts'] = new Map();
   const activeScripts = new Set<string>();
 
   const noteUnread = (reason: string): void => {
@@ -152,6 +152,7 @@ export function walkShellCommand(
     allAssignments,
     binaryExecutables,
     visitedScripts,
+    knownFolders: options.knownFolders,
     activeScripts,
     totalScriptReads: 0,
     totalWalkSteps: 0,

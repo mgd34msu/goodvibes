@@ -39,6 +39,9 @@ export const SUBSCRIPTION_PROVIDERS: ReadonlySet<string> = new Set([
   'opencode-go',
 ]);
 
+/** What is signed in to rather than given a key. */
+export const SIGN_IN_PROVIDERS: ReadonlySet<string> = new Set(['openai-codex', 'github-copilot']);
+
 export const REASONING_BUDGET_TOKENS: Readonly<Record<ReasoningEffort, number>> = {
   none: 0,
   low: 2_048,

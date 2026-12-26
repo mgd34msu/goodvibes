@@ -131,7 +131,7 @@ describe('NativeAgentDriver async op:// secrets, message IDs, empty tierModels g
           },
           new AbortController().signal,
         ),
-      ).rejects.toThrow(/credentials not configured/i);
+      ).rejects.toThrow('There is no API key for Anthropic yet');
       expect(fetchCalled).toBe(false);
       await session.stop();
     } finally {

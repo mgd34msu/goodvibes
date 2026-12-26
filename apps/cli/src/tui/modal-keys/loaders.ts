@@ -3,6 +3,7 @@ import { channelListener, contractRounds, isUnknownMethod, missingSecretsText, r
 import {
   hookEndText,
   parseDiffLines,
+  hookText,
   SCHEDULES_AND_WATCHERS,
   scheduleTimeText,
   takesTime,
@@ -435,16 +436,12 @@ async function readResourceInspector(
         deleteHint: 'remove',
         items: rules.map((h) => ({
           id: h.id,
-          label: `${h.stage}: ${h.toolPattern}`,
-          desc: `${h.action} · ${h.name}`,
-          right: h.stage,
+          label: h.name,
+          desc: hookText(h),
           status: 'ok' as const,
           hook: h,
           detailLines: [
-            `Name: ${h.name}`,
-            `Stage: ${h.stage}`,
-            `Tool pattern: ${h.toolPattern}`,
-            `Action: ${h.action}`,
+            hookText(h),
             `Message: ${h.message}`,
             ...(h.command ? [`Command: ${h.command}`] : []),
             ...(h.url ? [`Address: ${h.url}`] : []),

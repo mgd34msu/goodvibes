@@ -9,6 +9,7 @@ import {
   HOOK_STAGES,
   HOOK_TIMEOUT_HELP,
   hookEndText,
+  hookText,
   hookTimeoutOf,
   newHookOf,
   runningHookText,
@@ -19,7 +20,7 @@ import {
   type RunningHook,
   type RunningHooksAnswer,
 } from '@goodvibes/contracts/hook-runs';
-import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { countOf, isRead, useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
 import { quietly } from '../lib/step-up-rpc.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { AS_TYPED, Field } from './FormField.tsx';
@@ -156,12 +157,12 @@ function NewHook({ onMake }: {
       <Field label="Name">
         <input className="gv-input" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
       </Field>
-      <div className="gv-row">
-        <select aria-label="When it runs" className="gv-select" value={draft.stage} onChange={(e) => change({ stage: e.target.value })}>
-          {HOOK_STAGES.map((stage) => <option key={stage} value={stage}>{stage}</option>)}
+      <div className="gv-row-wrap">
+        <select aria-label="When it runs" className="gv-select" value={draft.stage} onChange={(e) => change({ stage: e.target.value as HookDraft['stage'] })}>
+          {Object.entries(HOOK_STAGES).map(([stage, label]) => <option key={stage} value={stage}>{label}</option>)}
         </select>
-        <select aria-label="What it does with the tool" className="gv-select" value={draft.action} onChange={(e) => change({ action: e.target.value })}>
-          {HOOK_ACTIONS.map((action) => <option key={action} value={action}>{action}</option>)}
+        <select aria-label="What it does with the tool" className="gv-select" value={draft.action} onChange={(e) => change({ action: e.target.value as HookDraft['action'] })}>
+          {Object.entries(HOOK_ACTIONS).map(([action, label]) => <option key={action} value={action}>{label}</option>)}
         </select>
         <select aria-label="How it decides" className="gv-select" value={draft.runner} onChange={(e) => change({ runner: e.target.value as HookDraft['runner'] })}>
           {Object.entries(HOOK_RUNNERS).map(([runner, label]) => <option key={runner} value={runner}>{label}</option>)}
@@ -232,13 +233,14 @@ export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff
         })}
       />
       <div className="gv-card">
-        <strong>Hooks{reading?.isShown && ` (${hooks.length})`}</strong>
+        <strong>Hooks{countOf(hooks.length)}</strong>
         <ReadingLine reading={reading} what="Your hooks" onLoad={() => void load({ isByPerson: true })} />
+        {isRead(reading) && hooks.length === 0 && <div className="gv-muted">There are no hooks yet.</div>}
         {hooks.map((h) => (
           <div key={h.id} className="gv-row-between">
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-              <strong>{h.name}</strong> · <code>{h.stage}</code> · <code>{h.toolPattern}</code> → <span className="gv-pill">{h.action}</span>
-              {h.runner && <span className="gv-pill" style={{ marginLeft: 4 }}>{h.runner}</span>}
+              <strong>{h.name}</strong>
+              <div>{hookText(h)}{(h.command ?? h.url) && <>: <code>{h.command ?? h.url}</code></>}</div>
               <div className="gv-muted" style={{ fontSize: 12 }}>{h.message}</div>
               {takesTime(h) && <HookEnd hook={h} onSet={(timeout) => run((c) => c.call('hooks.update', { id: h.id, timeout }), () => load())} />}
             </div>

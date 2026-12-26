@@ -305,7 +305,7 @@ function formatActiveHostChrome(s: TuiSessionState): string {
   }
   const route = s.client.getActiveRoute?.();
   return formatHostChromeBadge({
-    label: route?.label || route?.id || 'Local Daemon',
+    label: route?.label || route?.id || 'This computer',
     routeTier: route?.kind ?? (route?.url ? inferRouteKindFromUrl(route.url) : 'loopback'),
     powerState: st.connection === 'connected' ? 'online' : 'offline',
     connection: st.connection,

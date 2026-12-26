@@ -126,7 +126,7 @@ describe('CLI slash commands audit fixes (/delete, /undo, /hooks)', () => {
     const out: string[] = [];
     await cmds.get('undo')!.run([], makeCtx(client, out));
     const rendered = out.join('');
-    expect(rendered).toContain('files were not restored because no git checkpoint exists');
+    expect(rendered).toContain('The files stayed as they are: there is no checkpoint from before it.');
   });
 
   test('/hooks add supports --command, --http, --allow-internal, --async, and pattern hooks', async () => {

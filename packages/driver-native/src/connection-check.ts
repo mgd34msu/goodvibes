@@ -4,6 +4,7 @@
  */
 import { readableErrorBody } from '@goodvibes/contracts';
 import { CONNECTION_FORMATS, type ConnectionCheck, type ConnectionFormat } from '@goodvibes/contracts/connections';
+import { orAborted } from '@goodvibes/driver-core';
 import {
   isRestrictedHost,
   NoAnswerError,
@@ -24,6 +25,8 @@ const MAX_BODY_BYTES = 16 * 1024 * 1024;
 export interface ConnectionNet {
   readonly fetchImpl?: FetchLike | undefined;
   readonly dnsLookupFn?: DnsLookupFn | undefined;
+  /** Ends the questions to the server. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 export interface ListedModel {
@@ -138,15 +141,18 @@ async function send(
   net: ConnectionNet,
   { body, seconds = LIST_TIMEOUT_SECONDS }: { readonly body?: unknown; readonly seconds?: number } = {},
 ): Promise<Response> {
+  net.signal?.throwIfAborted();
+  const inTime = AbortSignal.timeout(seconds * 1000);
   const init = {
     method: body === undefined ? 'GET' : 'POST',
     headers: { accept: 'application/json', ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    signal: AbortSignal.timeout(seconds * 1000),
+    signal: net.signal ? AbortSignal.any([inTime, net.signal]) : inTime,
   };
   if (net.fetchImpl && net.fetchImpl !== fetch) return net.fetchImpl(url, { ...init, redirect: 'manual' });
   const target = new URL(url);
-  const { addresses } = await resolveSafeServiceDestination(target.origin, 'The address', { dnsLookupFn: net.dnsLookupFn });
+  // Without a connection it takes a while until a lookup gives up, and it can't be ended.
+  const { addresses } = await orAborted(resolveSafeServiceDestination(target.origin, 'The address', { dnsLookupFn: net.dnsLookupFn }), net.signal);
   return pinnedHttpRequestAnyAddress(target, addresses, init);
 }
 
@@ -175,6 +181,7 @@ async function readList(url: string, headers: Record<string, string>, net: Conne
     text = read.text;
     isWhole = !read.truncated;
   } catch (error) {
+    net.signal?.throwIfAborted();
     return { kind: 'silent', why: whySilent(error, url) };
   }
   if (status === 401 || status === 403) return { kind: 'refused' };
@@ -279,11 +286,23 @@ export interface ConnectionQuestion {
   readonly key?: string | ((address: string) => Promise<string | undefined>) | undefined;
 }
 
-/** Reads the list of an address as it was typed. Throws when it isn't an address at all. */
-export async function checkConnection({ address, format, key }: ConnectionQuestion, net: ConnectionNet): Promise<CheckedConnection> {
-  const { candidates: [written = '', secure], hint } = tidyAddress(address);
+/** `tidyAddress` of something that may be asked. Throws when it isn't an address at all. */
+function usableAddress(typed: string): TidyAddress & { readonly candidates: readonly [string, string?] } {
+  const { candidates: [written = '', secure], hint } = tidyAddress(typed);
   const problem = addressProblem(written);
   if (problem) throw new Error(problem);
+  return { candidates: secure === undefined ? [written] : [written, secure], hint };
+}
+
+/** How a typed address is kept until its server has been asked. Throws when it isn't an address at all. */
+export function uncheckedAddress({ address, format }: Pick<ConnectionQuestion, 'address' | 'format'>): Pick<ConnectionAddress, 'address' | 'format'> {
+  const { candidates: [written], hint } = usableAddress(address);
+  return settle(written, format ?? hint ?? 'openai');
+}
+
+/** Reads the list of an address as it was typed. Throws when it isn't an address at all, or when `net.signal` ends it. */
+export async function checkConnection({ address, format, key }: ConnectionQuestion, net: ConnectionNet): Promise<CheckedConnection> {
+  const { candidates: [written, secure], hint } = usableAddress(address);
   const choiceAt = async (at: string): Promise<FormatChoice> => ({ format, hint, key: typeof key === 'function' ? await key(at) : key });
   const first = await checkBase(written, await choiceAt(written), net);
   if (!first.isWrongScheme || !secure) return first.found;
@@ -315,7 +334,9 @@ async function checkBase(
       const answer = await readListAs({ address: at, format: tried, key }, net);
       if (answer.kind === 'list') {
         const problem = answer.models.length === 0 ? { problem: problemIn(answer, at, key) } : {};
-        return { found: { address: at, format: format ?? (tried === hint ? tried : answer.format), models: answer.models, ...problem } };
+        // Where the key was refused before, only this format sends it as the server takes it.
+        const isSpoken = tried === hint || before !== undefined;
+        return { found: { address: at, format: format ?? (isSpoken ? tried : answer.format), models: answer.models, ...problem } };
       }
       answers.set(url, answer);
       if (answer.kind === 'silent') {

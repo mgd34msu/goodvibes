@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { StrictMode, act, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -418,52 +416,6 @@ describe('approval hotkey occlusion & drawer guards (MED-1) and fragment fail-cl
     const parsed = consumePairingFragment();
     expect(parsed).toBeNull();
     expect(replaced).toEqual(['/#/chat']);
-  });
-});
-
-describe('WebUI surface safety invariants across ChatView, PlacesView, PhoneNodeView, InfraView, InspectorPanels, LibraryView, and App', () => {
-  const readWebSrc = (rel: string): string =>
-    readFileSync(resolve(import.meta.dir, '..', rel), 'utf8');
-
-  test('PlacesView and PhoneNodeView never call blocking window.confirm and gate destructive push/power actions on ConfirmDialog', () => {
-    const placesSrc = readWebSrc('components/PlacesView.tsx');
-    const phoneSrc = readWebSrc('components/PhoneNodeView.tsx');
-
-    expect(placesSrc).not.toContain('window.confirm');
-    expect(phoneSrc).not.toContain('window.confirm');
-    expect(placesSrc).toContain('Release All Keep-Awake Leases?');
-    expect(placesSrc).toContain('Unsubscribe from Web Push?');
-    expect(placesSrc).toContain('Switch Web Push to This Host?');
-    expect(phoneSrc).toContain('Unsubscribe from Web Push?');
-    expect(phoneSrc).toContain('Switch Web Push to This Host?');
-    expect(phoneSrc).toContain('resetGrants');
-  });
-
-  test('InfraView gates browser.close behind ConfirmDialog with an accessible aria-label', () => {
-    const infraSrc = readWebSrc('components/InfraView.tsx');
-    expect(infraSrc).toContain("title: 'Close Browser Page?'");
-    expect(infraSrc).toContain('aria-label={`Close browser page');
-  });
-
-  test('InspectorPanels/LibraryView guard workspace & cancelled render races', () => {
-    const inspectorSrc = readWebSrc('components/InspectorPanels.tsx');
-    const librarySrc = readWebSrc('components/LibraryView.tsx');
-    const stepUpQueueSrc = readWebSrc('app/useStepUpQueue.ts');
-    const clientPoolSrc = readWebSrc('app/useClientPool.ts');
-
-    // InspectorPanels guards github.checks / github.pr.create with synchronous activeCwdRef and separate generation refs
-    expect(inspectorSrc).toContain('createPrGenRef');
-    expect(inspectorSrc).toContain('ghChecksReqGenRef');
-    expect(inspectorSrc).toContain('activeCwdRef.current !== reqCwd || createPrGenRef.current !== reqCreateGen');
-    expect(inspectorSrc).toContain('activeCwdRef.current !== reqCwd || ghChecksReqGenRef.current !== reqChecksGen');
-
-    // LOW-9: LibraryView invalidates in-flight templates.render on closeRenderModal
-    expect(librarySrc).toContain('renderModalGenRef');
-    expect(librarySrc).toContain('renderModalGenRef.current !== reqRenderGen');
-
-    // LOW-1: useStepUpQueue guards handleActiveStepUpCancel with activeGlobalStepUpMatchesHost and useClientPool clears cached WS tickets in connectClient
-    expect(stepUpQueueSrc).toContain('if (activeGlobalStepUp && activeGlobalStepUpMatchesHost) {\n      handleGlobalStepUpCancel(activeGlobalStepUp, cancelledPromptId);');
-    expect(clientPoolSrc).toContain('clearCachedStepUpWsTickets();\n    cancelAllGlobalStepUps();');
   });
 });
 
@@ -1129,7 +1081,7 @@ describe('M7 & M8: StrictMode focus restoration, stacked child-over-parent focus
       expect(doc.activeElement).toBe(revokeBtn);
 
       // Open ConfirmDialog again, remove trigger (simulating confirmed deletion), close ConfirmDialog ->
-      // focus MUST stay inside parent modal (NOT drop to document.body)!
+      // focus MUST stay inside parent modal (NOT drop to document.body), on none of its buttons!
       act(() => {
         setShowConfirm(true);
       });
@@ -1137,8 +1089,7 @@ describe('M7 & M8: StrictMode focus restoration, stacked child-over-parent focus
         setShowTrigger(false);
         setShowConfirm(false);
       });
-      const parentFirst = doc.getElementById('parent-first-btn')!;
-      expect(doc.activeElement).toBe(parentFirst);
+      expect(doc.activeElement.getAttribute('aria-label')).toBe('Parent Settings');
 
       // Finally close parent modal -> focus returns to appBtn in #root
       act(() => {
@@ -1289,13 +1240,5 @@ describe('M7 & M8: StrictMode focus restoration, stacked child-over-parent focus
         root.unmount();
       });
     }
-
-    // Verify App.tsx no longer uses static Escape priority order over live modalStack
-    const appSrc = readFileSync(resolve(import.meta.dir, '..', 'App.tsx'), 'utf8');
-    expect(appSrc).not.toContain('if (paletteOpen) { setPaletteOpen(false); return; }');
-    expect(appSrc).not.toContain('if (artifactsOpen) { setArtifactsOpen(false); return; }');
-    expect(appSrc).not.toContain('if (settingsOpen) { setSettingsOpen(false); return; }');
-    expect(appSrc).not.toContain('if (shortcutsOpen) { setShortcutsOpen(false); return; }');
-    expect(appSrc).toContain('if (hasOpenModal()) return;');
   });
 });

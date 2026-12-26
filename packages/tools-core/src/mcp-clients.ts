@@ -5,9 +5,10 @@ import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { fileSizeText, unrefTimer } from '@goodvibes/contracts';
 import { GOODVIBES_VERSION } from '@goodvibes/contracts/version';
-import { endWholeProgram, markedLaunch } from '@goodvibes/driver-core';
+import { endWholeProgram, markedLaunch, type NotEnded } from '@goodvibes/driver-core';
 import { isLongNumber, parseJsonExactly, redactKnownValues, roundLongNumbers, secretValuesIn } from '@goodvibes/redaction';
 import {
+  assertLeadsWhereAdded,
   assertNotGoodVibesProductHome,
   buildSanitizedEnv,
   IncomingMessage,
@@ -132,6 +133,8 @@ export interface McpServerConfig {
   readonly onToolsChanged?: (() => void) | undefined;
   /** The server ended by itself, cannot be reached or no longer answers. */
   readonly onEnded?: ((why: string) => void) | undefined;
+  /** Its program was stopped, and something of it is still there that can't be ended any sooner. */
+  readonly onLeft?: ((left: NotEnded) => void) | undefined;
   /** Optional OAuth 2.1 Bearer token record bound to this server URL. */
   readonly oauthToken?: McpOAuthTokenRecord | undefined;
   readonly onOAuthTokenRefreshed?: ((token: McpOAuthTokenRecord) => Promise<void> | void) | undefined;
@@ -1065,6 +1068,7 @@ export class McpStdioPluginClient extends McpClientBase {
     if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
     assertNotGoodVibesProductHome(resolve(this.config.cwd), `MCP server "${this.config.id}" working directory`);
     const cwd = resolvePathThroughSymlinks(resolve(this.config.cwd));
+    assertLeadsWhereAdded(this.config.cwd, cwd);
     const { sessionFolder } = this.config;
     const makeTmpDir = (): string => mkdtempSync(join(tmpdir(), 'gv-mcp-'));
     let mcpTmpDir = sessionFolder ? undefined : makeTmpDir();
@@ -1108,8 +1112,12 @@ export class McpStdioPluginClient extends McpClientBase {
       const { pid, exited } = proc;
       this.endProgram = async () => {
         try { proc.stdin.end(); } catch { /* ignore */ }
-        await endWholeProgram({ id, pid, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) }, STOP_GRACE_MS);
-        // Only now is nothing left that uses these.
+        const left = await endWholeProgram(
+          { id, pid, exited, signal: (signal) => signalCommand(proc, signal, sandboxedWithBwrap) },
+          STOP_GRACE_MS,
+        );
+        if (left) this.config.onLeft?.(left);
+        // Only now is nothing left that uses these: what was killed does nothing any more.
         for (const note of release?.() ?? []) console.warn(`[goodvibes:sandbox] ${note}`);
         removeTmpDir();
       };

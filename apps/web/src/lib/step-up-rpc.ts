@@ -47,6 +47,8 @@ export interface StepUpChallengePrompt {
   readonly nextAction?: string | undefined;
   readonly next?: readonly string[] | undefined;
   readonly stepUpChallenge?: StepUpChallengeData | undefined;
+  /** The name of the machine it is for, when that isn't the open one. */
+  readonly machine?: string | undefined;
 }
 
 let stepUpPromptSeq = 0;
@@ -895,22 +897,29 @@ export type Asker = Pick<GoodVibesClient, 'call'>;
 
 /**
  * Reads what one press asked for. When several of its calls need the passkey they ask one after the other, and no more
- * once the person closed the question.
+ * once the person closed the question. `onStartedOver` is called when all of it is asked for anew with the passkey, so
+ * that the answers hold what changed until then.
  */
-export function askingInTurn(client: GoodVibesClient): Asker {
+export function askingInTurn(client: GoodVibesClient, onStartedOver?: () => void): Asker {
   const raw = unwrapStepUpRawClient(client);
   let closed: unknown;
   let before: Promise<unknown> = Promise.resolve();
+  let isAnswered = false;
   return {
     call: async <T>(...args: Parameters<GoodVibesClient['call']>): Promise<T> => {
       try {
-        return await raw.call<T>(...args);
+        const answer = await raw.call<T>(...args);
+        isAnswered = true;
+        return answer;
       } catch (err) {
         if (!isStepUpRequiredError(err)) throw err;
+        if (!isAnswered) onStartedOver?.();
       }
-      const asked = before.then(() => {
+      const asked = before.then(async () => {
         if (closed !== undefined) throw closed;
-        return client.call<T>(...args);
+        const answer = await client.call<T>(...args);
+        isAnswered = true;
+        return answer;
       });
       before = asked.catch((err: unknown) => {
         if (isStepUpCancelledError(err)) closed = err;

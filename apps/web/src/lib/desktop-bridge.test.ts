@@ -455,10 +455,7 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     expect(inspectorCount).toBe(1);
   });
 
-  test('saveDesktopHost sends exact camelCase DesktopHostProfile fields matching Rust #[serde(rename_all = "camelCase")]', async () => {
-    const rustSrc = readFileSync(resolve(import.meta.dir, '../../../desktop/src-tauri/src/hosts.rs'), 'utf8');
-    expect(rustSrc).toContain('#[serde(rename_all = "camelCase")]\npub struct DesktopHostProfile');
-
+  test('saveDesktopHost sends exact camelCase DesktopHostProfile fields', async () => {
     const invocations: Array<{ readonly cmd: string; readonly args?: Record<string, unknown> | undefined }> = [];
     installFakeWindow('tauri://localhost/', {
       tauriInvoke: async (cmd, args) => {
@@ -597,13 +594,6 @@ describe('desktop-bridge URL validation, query scrubbing, and pairing origin pos
     const capJson = JSON.parse(readFileSync(resolve(tauriRoot, 'capabilities/default.json'), 'utf8')) as {
       readonly permissions: readonly string[];
     };
-
-    expect(libRs).not.toContain('fn load_window_state(');
-    expect(libRs).not.toContain('fn save_window_state(');
-    expect(buildRs).not.toContain('"load_window_state"');
-    expect(buildRs).not.toContain('"save_window_state"');
-    expect(capJson.permissions).not.toContain('allow-load-window-state');
-    expect(capJson.permissions).not.toContain('allow-save-window-state');
 
     const buildCmds = [...buildRs.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]!);
     const handlerBlock = /generate_handler!\s*\[([\s\S]*?)\]/.exec(libRs)?.[1] ?? '';

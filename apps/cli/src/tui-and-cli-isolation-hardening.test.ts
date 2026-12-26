@@ -16,7 +16,7 @@ import { buildSlashCommandMap, createBuiltinSlashCommands, type SlashCommandCont
 import { NativeConversationIntakeJournal } from './intake-journal.ts';
 import { installSshToolOverrides, type SshToolShimClient } from './ssh-remote.ts';
 import { handleExtendedSubcommand, handleServiceSubcommand, readHiddenSecretFromTty } from './subcommands.ts';
-import { loadCliHistory, saveCliHistory } from './tui-helpers.ts';
+import { loadCliHistory, saveCliHistory } from './prompt-history.ts';
 import { appendZeroWidthCluster, MAX_TERMINAL_DIMENSION } from './tui/cell-grid.ts';
 import { ComposerBuffer } from './tui/composer.ts';
 import { TerminalInputDecoder, TuiCompositor } from './tui/compositor.ts';
@@ -224,10 +224,13 @@ describe('CLI & TUI surface hardening and isolation', () => {
       await flushMicrotasks();
       expect(calls.some((c) => c.method === 'approval.resolve')).toBe(false);
 
-      // Second `w` after >= 250ms confirms persistent workspace scope
+      // Second `w` after >= 250ms confirms persistent workspace scope, once no more of it comes as from a key held down
       fakeNow += 200;
       ctrl!.feedInput('w');
-      await flushMicrotasks();
+      const givenUpAt = performance.now() + 5_000;
+      while (!calls.some((c) => c.method === 'approval.resolve') && performance.now() < givenUpAt) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
       const resolveCall = calls.find((c) => c.method === 'approval.resolve');
       expect(resolveCall?.params).toEqual({
         approvalId: 'app-burst-1',

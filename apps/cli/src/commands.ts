@@ -64,6 +64,7 @@ import {
 } from './cli-hosts.ts';
 import { readKnowledge } from './knowledge-entries.ts';
 import { mcpImportText, mcpServerListText, type ListedMcpServer, type McpImport } from './mcp-server-lines.ts';
+import { moduleMark, moduleText, type ListedModule } from './module-list.ts';
 import {
 runPluginsSlashCommand,
   summarizePluginsReloadResponse,
@@ -344,13 +345,11 @@ export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<
   const flagRedacted = trimmed.replace(SENSITIVE_FLAG_INLINE_RE, (_m, flag: string, sep: string) =>
     sep.includes('=') ? `${flag}=[REDACTED]` : `${flag} [REDACTED]`,
   );
-  const tokens = flagRedacted.split(/\s+/);
-  const name = tokens[0]!.slice(1).toLowerCase();
-  const def = registry.get(name);
+  const def = registry.get(/^\/(\S*)/.exec(flagRedacted)![1]!.toLowerCase());
   if (!def?.secretArgIndices || def.secretArgIndices.length === 0) {
     return flagRedacted;
   }
-  const masked = [...tokens];
+  const masked = flagRedacted.split(/\s+/);
   const minSecretPos = Math.min(...def.secretArgIndices) + 1;
   for (let pos = minSecretPos; pos < masked.length; pos += 1) {
     masked[pos] = '[REDACTED]';
@@ -1505,8 +1504,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           await ctx.openWorkspaceModal('modules');
           return;
         }
-        const res = await ctx.client.call<{ modules: Array<{ id: string; name: string; enabled: boolean }> }>('modules.list', {});
-        const lines = res.modules.map((m) => `  [${m.enabled ? 'on ' : 'off'}] ${sanitizeDisplayText(m.id)} — ${sanitizeDisplayText(m.name)}`);
+        const res = await ctx.client.call<{ modules: ListedModule[] }>('modules.list', {});
+        const lines = res.modules.map((m) => `  ${moduleMark(m)} ${sanitizeDisplayText(m.id)} — ${moduleText(m)}`);
         ctx.write(`Modules:\n${lines.join('\n')}\n`);
       },
     }),

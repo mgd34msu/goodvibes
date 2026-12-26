@@ -2,12 +2,14 @@
  * Files for a message that are too large to stand in it. They come in pieces, which are added to a file in the session's
  * folder, so that nothing of them stays in memory and a broken connection costs only the piece that was on its way.
  */
-import { createHash, type Hash } from 'node:crypto';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { appendFile, open, readdir, realpath, rm, stat, statfs } from 'node:fs/promises';
+import { appendFile, mkdir, open, readdir, realpath, rm, stat, statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileSizeText, type AttachmentRecord } from '@goodvibes/contracts';
 import { mediaTypeOf } from '@goodvibes/documents/picture-types';
+import { unfinishedPath } from '@goodvibes/documents/whole-files';
+import { freeSpaceIn } from '@goodvibes/sandbox';
 import { beginningOfFile } from '@goodvibes/tools-core';
 import { attachmentFilesDir, isPictureOrPdf } from './attachment-files.ts';
 import { withKeyedLock } from './auth-principals.ts';
@@ -90,6 +92,45 @@ export async function addPiece(dataDir: string, sessionId: string, piece: FilePi
     finished.set(path, storedAs);
     return { received, storedAs };
   });
+}
+
+/** A file for a message whose conversation may not be there yet. */
+export interface LooseFile {
+  readonly path: string;
+  /** For `AttachmentRecord`, once `keepWholeFile` has given it to the conversation. */
+  readonly storedAs: string;
+  /** What it is by its first bytes, if they say so. */
+  readonly mediaType: string | undefined;
+}
+
+/** Writes a file as it comes. Whoever asks for it removes what is not kept in the end; the next start does so too. */
+export async function writeLoose(
+  dataDir: string,
+  name: string,
+  pieces: Iterable<Uint8Array> | AsyncIterable<Uint8Array>,
+): Promise<LooseFile> {
+  const dir = join(dataDir, 'attachments');
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const path = unfinishedPath(join(dir, randomUUID()));
+  const hash = createHash('sha256');
+  let sizeBytes = 0;
+  const file = await open(path, 'wx', 0o600);
+  try {
+    for await (const piece of pieces) {
+      sizeBytes += piece.length;
+      // One that never ends must not fill the disk: it may only take up as much as it leaves free.
+      const free = freeSpaceIn(dir) ?? Infinity;
+      if (sizeBytes > free) throw noRoom(name, sizeBytes, free);
+      hash.update(piece);
+      await file.appendFile(piece);
+    }
+  } catch (err) {
+    await rm(path, { force: true });
+    throw err;
+  } finally {
+    await file.close();
+  }
+  return { path, storedAs: hash.digest('hex'), mediaType: mediaTypeOf(beginningOfFile(await realpath(path)).head) };
 }
 
 /**

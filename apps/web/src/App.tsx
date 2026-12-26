@@ -1,6 +1,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { newIdempotencyKey, type GoodVibesClient } from '@goodvibes/client-runtime';
 import type { AutonomyLevel, PermissionMode, ReasoningEffort, SessionRecord } from '@goodvibes/contracts';
+import { failedModuleText } from '@goodvibes/contracts/failed-modules';
 import { foldSearchText, foldedSearchTerms, holdsEveryTerm } from '@goodvibes/contracts/search-text';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/AppChromeOverlays.tsx';
 import { OpenImport } from './components/ImportButton.tsx';
@@ -252,6 +253,7 @@ const ImportConversations = lazy(() => import('./components/ImportConversations.
 const LibraryView = lazy(() => import('./components/LibraryView.tsx').then((m) => ({ default: m.LibraryView })));
 const PersonalView = lazy(() => import('./components/PersonalView.tsx').then((m) => ({ default: m.PersonalView })));
 const PlacesView = lazy(() => import('./components/PlacesView.tsx').then((m) => ({ default: m.PlacesView })));
+const PhoneAnswers = lazy(() => import('./components/PhoneAnswers.tsx').then((m) => ({ default: m.PhoneAnswers })));
 const PluginPageView = lazy(() => import('./components/PluginPageView.tsx').then((m) => ({ default: m.PluginPageView })));
 const SettingsModal = lazy(() => import('./components/SettingsModal.tsx').then((m) => ({ default: m.SettingsModal })));
 const WorkView = lazy(() => import('./components/WorkView.tsx').then((m) => ({ default: m.WorkView })));
@@ -421,8 +423,6 @@ export function App() {
     rawClientRef,
     activeEnvIdRef,
     hostEpochRef,
-    activeEnvId,
-    hostEpoch,
   });
 
   const onConnectResetUi = useCallback((opts: {
@@ -515,6 +515,7 @@ export function App() {
     clientStore,
     poolEnvironments,
     poolRef,
+    clientOfMachine,
     signedOut,
     activePhoneExecutor,
     pluginStatuses,
@@ -569,6 +570,7 @@ export function App() {
   const approvals = usePendingApprovals(clientStore);
   const pendingSecretPrompts = usePendingSecretPrompts(clientStore);
   useEffect(() => forgetEndedSecretDrafts(activeEnvId, pendingSecretPrompts), [activeEnvId, pendingSecretPrompts]);
+  const failedModules = useClientStore(clientStore, (state) => state.failedModules);
   const fleet = useFleet(clientStore);
   const { permissionMode, autonomyLevel } = usePermissionState(clientStore);
   const { defaultDriver, drivers } = useDriverState(clientStore);
@@ -1591,6 +1593,13 @@ export function App() {
 
           {shareBanners}
 
+          {connection === 'connected' && failedModules !== undefined && failedModules.length > 0 && (
+            <div className="gv-banner-warn gv-row-between" role="alert" style={{ fontSize: 12 }}>
+              <div>{failedModules.map((failed) => <div key={failed.id}>{failedModuleText(failed)}</div>)}</div>
+              <button type="button" className="gv-btn" onClick={() => openSettingsTab('modules')}>Open Modules</button>
+            </div>
+          )}
+
           {workspaceTrustPrompt && connection === 'connected' && (
             <div
               className="gv-banner"
@@ -1713,8 +1722,7 @@ export function App() {
                     focusApprovalId={focusApprovalId}
                     onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
                     usageMachines={poolEnvironments.flatMap(({ environmentId, label, connected }) => {
-                      // The one that is open can ask for the passkey, which a price and a model that is left out need over a relay
-                      const machine = environmentId === activeEnvId ? clientRef.current : poolRef.current?.getClient(environmentId);
+                      const machine = clientOfMachine(environmentId);
                       return machine ? [{ id: environmentId, name: label ?? environmentId, client: machine, isReachable: connected }] : [];
                     })}
                     onOpenConversation={(id, environmentId) => {
@@ -2130,7 +2138,13 @@ export function App() {
         </Suspense>
       )}
 
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      <ToastStack toasts={toasts} onDismiss={dismissToast}>
+        {activePhoneExecutor && clientRef.current && (
+          <Suspense fallback={null}>
+            <PhoneAnswers client={clientRef.current} executor={activePhoneExecutor} onNotify={notify} />
+          </Suspense>
+        )}
+      </ToastStack>
       </OpenImport.Provider>
       </ClientStoreContext.Provider>
     </ErrorBoundary>

@@ -107,7 +107,13 @@ async function readProcesses(): Promise<ReadonlyMap<number, SeenProcess>> {
   }
   const { stdout } = await runContained(
     ['/bin/ps', '-ww', '-x', '-o', 'pid=,ppid=,command='],
-    { cwd: ensurePrivateSafeTmpCwd('goodvibes-browser'), timeoutMs: 5_000, maxOutputBytes: MAX_LISTING },
+    {
+      cwd: ensurePrivateSafeTmpCwd('goodvibes-browser'),
+      // Without this `ps` writes the letters of other languages in a path as `M-C`. launchd gives no language.
+      env: { LC_CTYPE: 'UTF-8' },
+      exactEnv: true,
+      maxOutputBytes: MAX_LISTING,
+    },
   );
   for (const [, pid, parent, command] of stdout.matchAll(/^\s*(\d+)\s+(\d+)\s+(.*)$/gm)) {
     seen.set(Number(pid), { parentPid: Number(parent), command: ` ${command} ` });

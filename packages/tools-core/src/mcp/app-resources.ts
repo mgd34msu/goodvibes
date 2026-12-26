@@ -46,7 +46,10 @@ export interface McpReadResourceResult {
 export interface McpReadResourceOptions {
   /** Permitted URI schemes (default `['ui', 'mcp', 'resource', 'goodvibes']`). Dangerous schemes are always refused. */
   readonly allowedSchemes?: readonly string[] | undefined;
-  /** Maximum total payload bytes across all content items (default 2 MiB, hard cap 8 MiB). */
+  /**
+   * Maximum total payload bytes across all content items (default 2 MiB, hard cap 8 MiB). With `Infinity` neither size
+   * nor number matter: what arrived had room in memory.
+   */
   readonly maxBytes?: number | undefined;
 }
 
@@ -218,7 +221,8 @@ export function parseMcpReadResourceResult(
 ): McpReadResourceResult {
   const allowedSchemes = options?.allowedSchemes ?? DEFAULT_ALLOWED_MCP_RESOURCE_SCHEMES;
   const safeRequestedUri = validateMcpResourceUri(requestedUri, allowedSchemes);
-  const maxBytes = Math.max(
+  const isAnySize = options?.maxBytes === Infinity;
+  const maxBytes = isAnySize ? Infinity : Math.max(
     1_024,
     Math.min(MAX_MCP_RESOURCE_BYTES, Math.floor(options?.maxBytes ?? DEFAULT_MAX_MCP_RESOURCE_BYTES)),
   );
@@ -229,7 +233,7 @@ export function parseMcpReadResourceResult(
   if (!Array.isArray(contentsRaw)) {
     throw new Error('MCP resources/read response is missing a "contents" array.');
   }
-  if (contentsRaw.length > MAX_MCP_RESOURCE_ITEMS) {
+  if (!isAnySize && contentsRaw.length > MAX_MCP_RESOURCE_ITEMS) {
     throw new Error(`MCP resources/read returned too many content items (max ${MAX_MCP_RESOURCE_ITEMS}).`);
   }
 

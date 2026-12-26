@@ -698,11 +698,13 @@ export class VoiceService {
         });
       }
       const { host } = openaiDest.url;
-      const resp = await requestUntilSilent(host, (within) => this.postServiceEndpoint(openaiDest, '/audio/speech', {
+      // A server of one's own may be slow, and sends nothing before it has read the text.
+      const resp = await this.postServiceEndpoint(openaiDest, '/audio/speech', {
         headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-        signal: within,
+        signal: opSignal,
+        isOpenEnded: true,
         body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: voice.name ?? 'alloy', input: text }),
-      }), opSignal);
+      });
       return await readSound(host, resp, 'audio/mpeg', text);
     } catch (err) {
       throw new Error(this.scrub(err instanceof Error ? err.message : String(err), apiKey));

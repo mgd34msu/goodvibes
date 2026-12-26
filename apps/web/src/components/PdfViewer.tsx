@@ -29,7 +29,7 @@ function readOf(file: object): ReadPdf {
   return known;
 }
 
-const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part, words, problem }: {
+const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part, words, problem, onShow }: {
   readonly number: number;
   readonly width: number;
   readonly height: number;
@@ -37,6 +37,8 @@ const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part
   readonly part: PagePicture | undefined;
   readonly words: readonly PdfWords[] | undefined;
   readonly problem: string | undefined;
+  /** For a page that is only shown with the passkey. */
+  readonly onShow: (() => void) | undefined;
 }) {
   const layer = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
@@ -55,6 +57,11 @@ const PageOfPdf = memo(function PageOfPdf({ number, width, height, picture, part
         />
       )}
       {problem !== undefined && <p className="gv-pdf-problem">This page can't be shown here: {problem}</p>}
+      {onShow && !picture && problem === undefined && (
+        <p className="gv-pdf-problem">
+          Over this connection, each page is only shown with your passkey. <button type="button" className="gv-btn" onClick={onShow}>Show page {number}</button>
+        </p>
+      )}
       <div ref={layer} className="gv-pdf-words" style={{ width: WORDS_WIDTH, height: WORDS_WIDTH * height / width, transform: `scale(${width / WORDS_WIDTH})` }} />
     </section>
   );
@@ -90,9 +97,16 @@ export function PdfViewer({ name, file, ask }: ShownPdf) {
   const newestAsk = useRef(ask);
   newestAsk.current = ask;
   const canAsk = ask !== undefined && isConnected;
+  const showIt = useCallback((): void => {
+    if (newestAsk.current) pdf.press(newestAsk.current.byPress());
+  }, [pdf]);
+  const isOpening = useRef(true);
   useEffect(() => {
     if (!canAsk) return undefined;
-    pdf.connect((question) => newestAsk.current?.(question) ?? Promise.reject(new Error('there is no connection.')));
+    // It was opened with a press.
+    if (isOpening.current) showIt();
+    isOpening.current = false;
+    pdf.connect((question) => newestAsk.current?.quietly(question) ?? Promise.reject(new Error('there is no connection.')));
     return () => pdf.connect(undefined);
   }, [canAsk, pdf]);
 
@@ -177,6 +191,7 @@ export function PdfViewer({ name, file, ask }: ShownPdf) {
       part={pdf.parts.get(i + 1)}
       words={pdf.read.words.get(i + 1)}
       problem={pdf.problems.get(i + 1)}
+      onShow={pdf.waits ? showIt : undefined}
     />
   )), [pdf, layout, version]);
 
@@ -190,12 +205,18 @@ export function PdfViewer({ name, file, ask }: ShownPdf) {
   const zoomAt = ZOOMS.indexOf(zoom);
   return (
     <div className="gv-dest-stack" style={{ gap: 8 }}>
+      {pdf.waits && count === undefined && (
+        <div className="gv-row-wrap" role="status" style={{ fontSize: 12 }}>
+          <span>Over this connection, this PDF is only shown with your passkey.</span>
+          <button type="button" className="gv-btn" onClick={showIt}>Show it</button>
+        </div>
+      )}
       <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 6 }}>
         <div className="gv-row" style={{ gap: 6 }}>
           <button type="button" className="gv-btn" aria-label="Previous PDF page" disabled={current <= 1} onClick={() => goTo(current - 1)}>
             <ChevronLeft size={12} /> Prev
           </button>
-          <span className="gv-pill gv-mono">{count === undefined ? 'Opening…' : `Page ${current} of ${count}`}</span>
+          <span className="gv-pill gv-mono">{count !== undefined ? `Page ${current} of ${count}` : pdf.waits ? 'Not opened' : 'Opening…'}</span>
           <button type="button" className="gv-btn" aria-label="Next PDF page" disabled={current >= (count ?? 1)} onClick={() => goTo(current + 1)}>
             Next <ChevronRight size={12} />
           </button>

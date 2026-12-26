@@ -28,7 +28,7 @@ import {
 import type { DaemonContext, McpClientEntry } from './daemon-context.ts';
 import { GatewayCalls, type GatewayCallContext } from './mcp-gateway-calls.ts';
 import type { HttpRequestContext } from './http/loopback-uid.ts';
-import { BodyTooLargeError, readBoundedRequestText, type HttpRequestHelpers } from './http/shared.ts';
+import { BodyTooLargeError, readRequestText, UnreadPieces, type HttpRequestHelpers } from './http/shared.ts';
 import {
   hardenMcpAppServedHtml,
   MAX_SANDBOXED_HTML_BYTES,
@@ -45,10 +45,7 @@ import { projectFolderOf } from './work-project.ts';
 
 export const MCP_GATEWAY_TOKEN_PREFIX = 'gv_mcpgw_';
 export { MCP_APPS_OPAQUE_CSP };
-const MAX_GATEWAY_BODY_BYTES = 1024 * 1024;
 export const MAX_APP_HTML_BYTES = MAX_SANDBOXED_HTML_BYTES;
-export const MAX_MCP_SSE_PENDING_EVENTS = 256;
-export const MAX_MCP_SSE_PENDING_BYTES = 4 * 1024 * 1024;
 export const MAX_MCP_SSE_STREAMS_PER_SESSION = 16;
 const VALID_SERVER_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -70,7 +67,7 @@ export interface ReadBoundedMcpResourceErr {
  * - Opaque-origin MCP Apps HTML route (`GET /api/mcp/apps/:name`)
  * - `mcp.apps.readResource` RPC handler
  *
- * Enforces the 2 MiB cumulative payload cap across text and base64-decoded blobs
+ * Enforces `maxBytes`, 2 MiB when it is missing, across text and base64-decoded blobs
  * (with pre-decode size estimation), and returns all text segments, decoded blobs
  * among them, for untrusted taint tracking. `cleanText` is for callers that give the
  * resource to a device which may not see the owner's identity.
@@ -713,14 +710,12 @@ export class McpUpstreamGateway {
           effectiveUri = rewrittenUri.trim();
         }
       }
-      const readOut = await readBoundedMcpResource({ client: resourcesOf(this.daemon, record.serverName, signal), uri: effectiveUri });
-      if (!readOut.ok) {
-        return jsonRpcError(
-          id,
-          readOut.code === 'PAYLOAD_TOO_LARGE' ? -32002 : -32000,
-          readOut.message,
-        );
-      }
+      const readOut = await readBoundedMcpResource({
+        client: resourcesOf(this.daemon, record.serverName, signal),
+        uri: effectiveUri,
+        maxBytes: Infinity,
+      });
+      if (!readOut.ok) return jsonRpcError(id, -32000, readOut.message);
       const sourceRef = `mcp:${record.serverName}:${effectiveUri}`;
       this.daemon.exposure.record(record.sessionId, 'mcp', sourceRef);
       const joinedText = readOut.decodedTexts.join('\n');
@@ -814,25 +809,18 @@ export class McpUpstreamGateway {
       const streamId = randomBytes(12).toString('hex');
       const encoder = new TextEncoder();
       let closed = false;
-      const pendingChunks: Uint8Array[] = [];
-      let pendingBytes = 0;
+      const unread = new UnreadPieces();
       let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
       let closeStream: () => void = () => {
         closed = true;
-        pendingChunks.length = 0;
-        pendingBytes = 0;
+        unread.clear();
         this.activeSseStreams.delete(streamId);
       };
       const flushPending = (): void => {
         if (closed || !streamController) return;
-        while (
-          pendingChunks.length > 0
-          && (streamController.desiredSize === null || streamController.desiredSize > 0)
-        ) {
-          const next = pendingChunks.shift()!;
-          pendingBytes = Math.max(0, pendingBytes - next.byteLength);
+        while (!unread.isEmpty && (streamController.desiredSize === null || streamController.desiredSize > 0)) {
           try {
-            streamController.enqueue(next);
+            streamController.enqueue(unread.take()!);
           } catch {
             closeStream();
             return;
@@ -846,8 +834,7 @@ export class McpUpstreamGateway {
             const close = (): void => {
               if (closed) return;
               closed = true;
-              pendingChunks.length = 0;
-              pendingBytes = 0;
+              unread.clear();
               this.activeSseStreams.delete(streamId);
               req.signal.removeEventListener('abort', close);
               try { controller.close(); } catch { /* already closed */ }
@@ -859,31 +846,8 @@ export class McpUpstreamGateway {
             }
             const enqueue = (event: string, data: string): void => {
               if (closed) return;
-              const chunk = encoder.encode(`event: ${event}\ndata: ${data}\n\n`);
-              // Enforce strict per-stream pending event count and byte caps; close & evict slow/dead
-              // subscribers on overflow so an authenticated client cannot exhaust daemon memory.
-              if (chunk.byteLength > MAX_MCP_SSE_PENDING_BYTES) {
-                close();
-                return;
-              }
-              if (pendingChunks.length === 0 && (controller.desiredSize === null || controller.desiredSize > 0)) {
-                try {
-                  controller.enqueue(chunk);
-                  return;
-                } catch {
-                  close();
-                  return;
-                }
-              }
-              if (
-                pendingChunks.length >= MAX_MCP_SSE_PENDING_EVENTS
-                || pendingBytes + chunk.byteLength > MAX_MCP_SSE_PENDING_BYTES
-              ) {
-                close();
-                return;
-              }
-              pendingChunks.push(chunk);
-              pendingBytes += chunk.byteLength;
+              if (unread.add(encoder.encode(`event: ${event}\ndata: ${data}\n\n`))) flushPending();
+              else close();
             };
             this.activeSseStreams.set(streamId, {
               streamId,
@@ -921,10 +885,10 @@ export class McpUpstreamGateway {
     }
     let rawBody: string;
     try {
-      rawBody = await readBoundedRequestText(req, MAX_GATEWAY_BODY_BYTES);
+      rawBody = await readRequestText(req);
     } catch (err) {
       if (err instanceof BodyTooLargeError) {
-        return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'MCP gateway request too large' }, { status: 413, headers: { connection: 'close' } });
+        return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: err.message }, { status: 413, headers: { connection: 'close' } });
       }
       return Response.json({ ok: false, code: 'INVALID_BODY', message: 'Failed to read request body' }, { status: 400 });
     }

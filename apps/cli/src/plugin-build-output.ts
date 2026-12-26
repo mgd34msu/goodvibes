@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { removeUnfinishedFiles, unfinishedName } from '@goodvibes/sandbox';
 import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 
 /** Bun names the module each part of `index.js` came from, so every built plugin carries this. */
@@ -126,11 +127,15 @@ export function publishPluginBuild(input: {
     }
   }
   const written: Record<string, string> = {};
+  for (const folder of new Set(newFiles.map(dirname))) {
+    mkdirSync(join(outDir, folder), { recursive: true });
+    // What a build that was ended by force has left.
+    removeUnfinishedFiles(join(outDir, folder), 'project');
+  }
   for (const file of newFiles) {
     const bytes = readFileSync(join(stagedDir, file));
     const target = join(outDir, file);
-    mkdirSync(dirname(target), { recursive: true });
-    const partial = `${target}.${process.pid}.tmp`;
+    const partial = join(dirname(target), unfinishedName(basename(target)));
     writeFileSync(partial, bytes, { flag: 'wx' });
     renameSync(partial, target);
     written[file] = digestOf(bytes);

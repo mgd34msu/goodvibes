@@ -148,8 +148,8 @@ export class JobsElsewhere {
     this.detach.push(
       leases.onDelta((frame) => this.applyDelta(frame)),
       leases.onResult((frame) => {
-        this.applyResult(frame);
         this.applyStepResult(frame);
+        return this.applyResult(frame);
       }),
       leases.onHeartbeat((beat) => this.applyHeartbeat(beat)),
       leases.onExpired((lease) => {
@@ -708,9 +708,10 @@ export class JobsElsewhere {
     });
   }
 
-  private applyResult(frame: JobResultFrame): void {
+  /** Whether an agent was given the result, whose session has all of it then. */
+  private applyResult(frame: JobResultFrame): boolean {
     const agent = this.current(frame);
-    if (!agent) return;
+    if (!agent) return false;
     const { daemon } = this;
     const result = frame.result && typeof frame.result === 'object' && !Array.isArray(frame.result)
       ? (frame.result as Record<string, unknown>)
@@ -739,6 +740,7 @@ export class JobsElsewhere {
         tone: 'error',
       });
     }
+    return true;
   }
 
   private applyExpiry(lease: JobLeaseRecord): void {

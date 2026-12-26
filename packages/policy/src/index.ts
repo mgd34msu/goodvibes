@@ -188,6 +188,7 @@ export {
   SHELL_METACHAR_RE,
   expandShellCommandCandidates,
   isSafeRememberedCommandPrefix,
+  pathMatchesSensitivePattern,
 } from './command-expansion.ts';
 
 export { keptAnswerFor, type KeptAnswer } from './kept-answers.ts';

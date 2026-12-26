@@ -1,23 +1,27 @@
+import { freemem } from 'node:os';
 import { redactKnownValues } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrl,
+  boundedPieces,
   isCloudMetadataHost,
   isRestrictedHost,
   pinnedHttpRequestAnyAddress,
   readBoundedTextStream,
-  readBoundedTextStrict,
   requestUntilSilent,
   resolveSafeServiceDestination,
+  TooLargeError,
   type DnsLookupFn,
   type ResolvedDestination,
 } from '@goodvibes/sandbox';
+import { FilesTakenOut } from './ics-files.ts';
+import { inMegabytes, MAX_CALENDAR_BYTES } from './ics-parts.ts';
 import { createIcsTimeReader } from './ics-times.ts';
-import { asSyncError, refusedSync } from './sync-errors.ts';
+import { asSyncError, refusedSync, whyRequestFailed, type CalendarSyncError } from './sync-errors.ts';
 
 /**
  * Full CalDAV gateway (RFC 4791 / WebDAV RFC 4918) lifted from v3 `platform/calendar/caldav.ts`:
  * - `PROPFIND` calendar collection discovery
- * - `REPORT calendar-query` time-range sync returning raw ICS payloads + ETags + hrefs, and `calendar-multiget` in parts for a large calendar
+ * - `REPORT calendar-query` time-range sync handing over ICS text + ETags + hrefs as they arrive, and `calendar-multiget` for what did not
  * - `PUT` upsert with optional `If-Match` ETag optimistic concurrency
  * - `DELETE` with optional `If-Match`
  * - `rsvpCaldavEvent`: updates matching `ATTENDEE` `PARTSTAT` inside the remote VEVENT and `PUT`s back
@@ -116,7 +120,7 @@ function findXmlTagEnd(xml: string, ltPos: number): number {
 /**
  * Scan XML linearly while skipping `<![CDATA[...]]>`, `<!--...-->`, `<?...?>`, and `<!...>` declarations.
  * Invokes `onTag` for every real XML element tag outside CDATA/comments.
- * Stops cleanly (fail-closed) on unclosed CDATA/comment/PI/tag constructs.
+ * Stops cleanly (fail-closed) on unclosed CDATA/comment/PI/tag constructs, and gives where, to go on from there when more arrives.
  */
 function scanXmlTags(
   xml: string,
@@ -127,38 +131,39 @@ function scanXmlTags(
     readonly isClosing: boolean;
     readonly isSelfClosing: boolean;
   }) => boolean | void,
-): void {
-  let pos = 0;
+  from = 0,
+): number {
+  let pos = from;
   const len = xml.length;
   while (pos < len) {
     const lt = xml.indexOf('<', pos);
-    if (lt === -1) break;
+    if (lt === -1) return len;
     if (xml.startsWith('<![CDATA[', lt)) {
       const cdataEnd = xml.indexOf(']]>', lt + 9);
-      if (cdataEnd === -1) break;
+      if (cdataEnd === -1) return lt;
       pos = cdataEnd + 3;
       continue;
     }
     if (xml.startsWith('<!--', lt)) {
       const commentEnd = xml.indexOf('-->', lt + 4);
-      if (commentEnd === -1) break;
+      if (commentEnd === -1) return lt;
       pos = commentEnd + 3;
       continue;
     }
     if (xml.startsWith('<?', lt)) {
       const piEnd = xml.indexOf('?>', lt + 2);
-      if (piEnd === -1) break;
+      if (piEnd === -1) return lt;
       pos = piEnd + 2;
       continue;
     }
     if (xml.startsWith('<!', lt)) {
       const declEnd = findXmlTagEnd(xml, lt);
-      if (declEnd === -1) break;
+      if (declEnd === -1) return lt;
       pos = declEnd + 1;
       continue;
     }
     const tagEnd = findXmlTagEnd(xml, lt);
-    if (tagEnd === -1) break;
+    if (tagEnd === -1) return lt;
     const isClosing = xml[lt + 1] === '/';
     const nameStart = isClosing ? lt + 2 : lt + 1;
     let nameEnd = nameStart;
@@ -188,10 +193,11 @@ function scanXmlTags(
         isSelfClosing = p >= nameEnd && xml[p] === '/';
       }
       const stop = onTag({ start: lt, end: tagEnd, localNameLower, isClosing, isSelfClosing });
-      if (stop === true) break;
+      if (stop === true) return tagEnd + 1;
     }
     pos = tagEnd + 1;
   }
+  return pos;
 }
 
 function extractXmlElements(xml: string, localTag: string, maxCount = Number.POSITIVE_INFINITY): string[] {
@@ -274,8 +280,67 @@ function extractXmlTag(block: string, localTag: string): string | undefined {
   return decodeXmlContent(first).trim();
 }
 
-function splitXmlResponses(xml: string): string[] {
-  return extractXmlElements(xml, 'response');
+/** Only an answer that never stops is longer. */
+const MAX_ANSWER_BYTES = 4 * 1024 ** 3;
+
+/**
+ * The `response` elements of a multistatus answer, each as soon as it has arrived, so that none of the others has to be kept.
+ * The files in the events are left out: nothing here reads them.
+ */
+class ArrivingAnswer {
+  /** Whether it is such an answer at all. */
+  hasBegun = false;
+  /** Whether it came to its proper end. */
+  hasEnded = false;
+  /** Why the rest of it never came. */
+  problem: unknown;
+  private text = '';
+  /** How far `text` is read. */
+  private at = 0;
+  private depth = 0;
+
+  constructor(private readonly resp: Response) {}
+
+  async *responses(): AsyncGenerator<readonly string[], void, undefined> {
+    const files = new FilesTakenOut('dropped');
+    const decoder = new TextDecoder();
+    try {
+      for await (const bytes of boundedPieces(this.resp, MAX_ANSWER_BYTES, 'The answer of the CalDAV server')) {
+        yield this.take(files.take(decoder.decode(bytes, { stream: true })));
+      }
+      yield this.take(files.take(decoder.decode()) + files.end());
+    } catch (err) {
+      this.problem = err;
+    } finally {
+      await this.resp.body?.cancel().catch(() => {});
+    }
+  }
+
+  private take(piece: string): readonly string[] {
+    const text = this.text + piece;
+    const whole: string[] = [];
+    let from = 0;
+    this.at = scanXmlTags(text, ({ start, end, localNameLower, isClosing, isSelfClosing }) => {
+      if (localNameLower === 'multistatus') {
+        this.hasBegun = true;
+        this.hasEnded ||= isClosing || isSelfClosing;
+      }
+      if (localNameLower !== 'response' || isSelfClosing) return;
+      if (!isClosing) {
+        if (this.depth === 0) from = end + 1;
+        this.depth += 1;
+      } else if (this.depth > 0) {
+        this.depth -= 1;
+        if (this.depth === 0) whole.push(text.slice(from, start));
+      }
+    }, this.at);
+    const rest = this.depth > 0 ? from : this.at;
+    this.text = text.slice(rest);
+    this.at -= rest;
+    // One event takes more than a whole calendar may, even without its files.
+    if (this.text.length > MAX_CALENDAR_BYTES) throw new Error(`It has more than ${inMegabytes(MAX_CALENDAR_BYTES)} of text.`);
+    return whole;
+  }
 }
 
 export function assertSafeCaldavBaseUrl(
@@ -323,6 +388,8 @@ async function resolveCaldavDestination(
   return dest;
 }
 
+const LARGE_BODY_CHARS = 64 * 1024;
+
 async function caldavRequest(
   dest: ResolvedDestination,
   fetchImpl: typeof fetch,
@@ -334,20 +401,24 @@ async function caldavRequest(
   { password, signal: stop }: Pick<CaldavConfig, 'password' | 'signal'>,
 ): Promise<Response> {
   const { method, headers, body } = init;
+  // How much of an event with files has gone out does not show, so it may take as long as the connection stands.
+  const isOpenEnded = (body?.length ?? 0) > LARGE_BODY_CHARS;
+  const ask = async (signal: AbortSignal | undefined): Promise<Response> => {
+    const request = { method, headers, ...(body !== undefined ? { body } : {}), ...(signal ? { signal } : {}) };
+    if (fetchImpl !== fetch || dest.addresses.length === 0) return fetchImpl(dest.url.toString(), { ...request, redirect: 'error' });
+    // The ETag of a single event can be another one when it comes compressed, and would not fit any more when it is changed.
+    const isPacked = method === 'REPORT' || method === 'PROPFIND';
+    const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, { ...request, isPacked, isOpenEnded });
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`CalDAV redirect rejected (HTTP ${resp.status})`);
+    }
+    return resp;
+  };
   try {
-    return await requestUntilSilent('The CalDAV server', async (signal) => {
-      const request = { method, headers, ...(body !== undefined ? { body } : {}), signal };
-      if (fetchImpl !== fetch || dest.addresses.length === 0) return fetchImpl(dest.url.toString(), { ...request, redirect: 'error' });
-      const resp = await pinnedHttpRequestAnyAddress(dest.url, dest.addresses, request);
-      if (resp.status >= 300 && resp.status < 400) {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(`CalDAV redirect rejected (HTTP ${resp.status})`);
-      }
-      return resp;
-    }, stop);
+    return await (isOpenEnded ? ask(stop) : requestUntilSilent('The CalDAV server', ask, stop));
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    throw asSyncError(err, redactKnownValues(rawMsg, [password]));
+    throw asSyncError(err, redactKnownValues(whyRequestFailed(err, method), [password]));
   }
 }
 
@@ -414,16 +485,19 @@ export async function discoverCaldavCalendars(cfg: CaldavConfig): Promise<Caldav
     await resp.body?.cancel().catch(() => {});
     throw new Error(`CalDAV PROPFIND failed: HTTP ${resp.status}`);
   }
-  const xml = await readBoundedTextStrict(resp, 512 * 1024, 'CalDAV PROPFIND');
+  const answer = new ArrivingAnswer(resp);
   const out: CaldavCollection[] = [];
-  for (const block of splitXmlResponses(xml)) {
-    if (!hasXmlElement(block, 'calendar')) continue;
-    const rawHref = extractXmlTag(block, 'href');
-    if (!rawHref) continue;
-    const validated = validateDiscoveredCaldavHref(dest.url, rawHref);
-    if (!validated) continue;
-    out.push({ href: validated.pathname, displayName: extractXmlTag(block, 'displayname') || validated.pathname });
+  for await (const blocks of answer.responses()) {
+    for (const block of blocks) {
+      if (!hasXmlElement(block, 'calendar')) continue;
+      const rawHref = extractXmlTag(block, 'href');
+      if (!rawHref) continue;
+      const validated = validateDiscoveredCaldavHref(dest.url, rawHref);
+      if (!validated) continue;
+      out.push({ href: validated.pathname, displayName: extractXmlTag(block, 'displayname') || validated.pathname });
+    }
   }
+  if (answer.problem !== undefined) throw answer.problem;
   return out;
 }
 
@@ -454,89 +528,135 @@ export async function caldavCalendarMark(cfg: CaldavConfig): Promise<string | nu
   }
   const { text: xml, truncated } = await readBoundedTextStream(resp, 64 * 1024);
   if (truncated) return null;
-  const marks = splitXmlResponses(xml).slice(0, 1).flatMap((block) => ['sync-token', 'getctag'].map((name) => extractXmlTag(block, name)?.trim() ?? ''));
+  const marks = extractXmlElements(xml, 'response', 1).flatMap((block) => ['sync-token', 'getctag'].map((name) => extractXmlTag(block, name)?.trim() ?? ''));
   return marks.some(Boolean) ? marks.join(' ') : null;
 }
 
+/** Is handed the events of a calendar as they arrive. */
+export type OnCaldavEvents = (events: readonly CaldavResource[]) => void;
+
 export interface CaldavListing {
-  /** The events with their contents. */
-  readonly resources: readonly CaldavResource[];
   /** The address of every event the server listed, also of one it gave no contents for. */
   readonly listedHrefs: readonly string[];
-  /** Whether the server's list was whole: it ended properly, and the server did not cut it short. */
+  /** Whether the server listed all of them and did not cut the list short. */
   readonly complete: boolean;
+  /** Why single events of them could not be read, a reason for each. */
+  readonly leftOut: readonly CalendarSyncError[];
 }
 
-const CALDAV_REPORT_BYTES = 2 * 1024 * 1024;
-const CALDAV_PART_BYTES = 8 * 1024 * 1024;
 const CALDAV_PART_EVENTS = 100;
 const CALDAV_PARTS_AT_ONCE = 4;
+/** What a server answers that had to do too much for one request. It can well do less. */
+const ASKED_TOO_MUCH: ReadonlySet<number> = new Set([500, 502, 504]);
 
-/** One `REPORT` on a calendar. `null` when the answer is larger than `maxBytes`. */
-async function sendCaldavReport(cfg: CaldavConfig, dest: ResolvedDestination, body: string, maxBytes: number): Promise<CaldavListing | null> {
-  const resp = await caldavRequest(dest, cfg.fetchImpl ?? fetch, {
-    method: 'REPORT',
-    headers: authHeaders(cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
-    body,
-  }, cfg);
-  if (!resp.ok && resp.status !== 207) {
-    await resp.body?.cancel().catch(() => {});
-    throw refusedSync('The CalDAV server', resp.status, CHECK_SIGN_IN);
-  }
-  const { text: xml, truncated } = await readBoundedTextStream(resp, maxBytes);
-  if (truncated) return null;
-  const resources: CaldavResource[] = [];
-  const listedHrefs: string[] = [];
-  let ended = false;
-  scanXmlTags(xml, (tag) => {
-    if (tag.localNameLower === 'multistatus' && (tag.isClosing || tag.isSelfClosing)) ended = true;
-  });
-  let cutShort = false;
-  for (const block of splitXmlResponses(xml)) {
-    // RFC 6578 §3.6: a server that does not list everything says so with status 507 for the calendar itself.
-    if (block.includes('507') && / 507\b/.test(extractXmlTag(block, 'status') ?? '')) {
-      cutShort = true;
-      continue;
-    }
-    const href = extractXmlTag(block, 'href')?.trim();
-    if (!href) continue;
-    listedHrefs.push(href);
-    const icsData = extractXmlTag(block, 'calendar-data');
-    if (!icsData) continue;
-    const etag = sanitizeHttpHeaderValue(extractXmlTag(block, 'getetag'));
-    resources.push({
-      href,
-      ...(etag ? { etag } : {}),
-      icsData,
-    });
-  }
-  return { resources, listedHrefs, complete: ended && !cutShort };
+interface CaldavReport {
+  readonly listedHrefs: readonly string[];
+  readonly complete: boolean;
+  /** Why the rest of the answer never came. */
+  readonly problem?: CalendarSyncError | undefined;
 }
 
-/** Get the contents of these events, in as many requests as their size takes (RFC 4791 §7.9 `calendar-multiget`). */
-async function fetchCaldavEvents(cfg: CaldavConfig, dest: ResolvedDestination, hrefs: readonly string[]): Promise<readonly CaldavResource[]> {
-  const escapeXml = (raw: string): string => raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const part = await sendCaldavReport(cfg, dest, `<?xml version="1.0" encoding="utf-8"?>
+/** One reading of a calendar, in as many requests as it takes. */
+class CaldavReading {
+  readonly leftOut: CalendarSyncError[] = [];
+  private arrived = 0;
+
+  constructor(
+    private readonly cfg: CaldavConfig,
+    private readonly dest: ResolvedDestination,
+    private readonly onEvents: OnCaldavEvents,
+  ) {}
+
+  /** One `REPORT`. An answer that is none at all is an error. */
+  async report(body: string): Promise<CaldavReport> {
+    const resp = await caldavRequest(this.dest, this.cfg.fetchImpl ?? fetch, {
+      method: 'REPORT',
+      headers: authHeaders(this.cfg, { depth: '1', 'content-type': 'application/xml; charset=utf-8' }),
+      body,
+    }, this.cfg);
+    if (!resp.ok && resp.status !== 207) {
+      await resp.body?.cancel().catch(() => {});
+      const problem = refusedSync('The CalDAV server', resp.status, CHECK_SIGN_IN);
+      if (ASKED_TOO_MUCH.has(resp.status)) return { listedHrefs: [], complete: false, problem };
+      throw problem;
+    }
+    const answer = new ArrivingAnswer(resp);
+    const listedHrefs: string[] = [];
+    let cutShort = false;
+    for await (const blocks of answer.responses()) {
+      const events: CaldavResource[] = [];
+      for (const block of blocks) {
+        // RFC 6578 §3.6: a server that does not list everything says so with status 507 for the calendar itself.
+        if (block.includes('507') && / 507\b/.test(extractXmlTag(block, 'status') ?? '')) {
+          cutShort = true;
+          continue;
+        }
+        const href = extractXmlTag(block, 'href')?.trim();
+        if (!href) continue;
+        listedHrefs.push(href);
+        const icsData = extractXmlTag(block, 'calendar-data');
+        if (!icsData) continue;
+        const etag = sanitizeHttpHeaderValue(extractXmlTag(block, 'getetag'));
+        events.push({ href, ...(etag ? { etag } : {}), icsData });
+      }
+      this.arrived += events.length;
+      if (events.length > 0) this.onEvents(events);
+    }
+    const { hasBegun, hasEnded, problem } = answer;
+    if (problem === undefined && hasEnded) return { listedHrefs, complete: !cutShort };
+    const why = asSyncError(problem ?? new Error(hasBegun
+      ? 'The CalDAV server stopped in the middle of its answer.'
+      : 'The CalDAV server answered with something other than a list of events.'));
+    if (!hasBegun || this.cfg.signal?.aborted) throw why;
+    return { listedHrefs, complete: false, problem: why };
+  }
+
+  /** Gets the contents of these events (RFC 4791 §7.9 `calendar-multiget`), those that do not come in ever smaller parts. */
+  async fetch(hrefs: readonly string[]): Promise<void> {
+    const escapeXml = (raw: string): string => raw.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const { listedHrefs, problem } = await this.report(`<?xml version="1.0" encoding="utf-8"?>
 <c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop>
     <d:getetag/>
     <c:calendar-data/>
   </d:prop>
 ${hrefs.map((href) => `  <d:href>${escapeXml(href)}</d:href>`).join('\n')}
-</c:calendar-multiget>`, CALDAV_PART_BYTES);
-  if (part) return part.resources;
-  // A single event this large holds an attachment. It is left as it is.
-  if (hrefs.length === 1) return [];
-  const half = Math.ceil(hrefs.length / 2);
-  return [
-    ...await fetchCaldavEvents(cfg, dest, hrefs.slice(0, half)),
-    ...await fetchCaldavEvents(cfg, dest, hrefs.slice(half)),
-  ];
+</c:calendar-multiget>`);
+    const missing = problem ? this.without(listedHrefs, hrefs) : [];
+    if (!problem || missing.length === 0) return;
+    if (hrefs.length === 1) {
+      this.leftOut.push(problem);
+      // When more fail than arrive, it is not the events.
+      if (this.leftOut.length > 1 && this.leftOut.length > this.arrived) throw problem;
+      return;
+    }
+    if (missing.length < hrefs.length) return this.fetch(missing);
+    const half = Math.ceil(missing.length / 2);
+    await this.fetch(missing.slice(0, half));
+    await this.fetch(missing.slice(half));
+  }
+
+  /** Those of `hrefs` that are events of this calendar and not in `known`, however the server writes them. */
+  without(known: readonly string[], hrefs: readonly string[]): string[] {
+    const addressOf = (href: string): string | null => {
+      try {
+        return decodeURIComponent(resolveContainedCaldavResourceUrl(this.dest.url.toString(), href).pathname);
+      } catch {
+        return null;
+      }
+    };
+    const addresses = new Set([null, ...known.map(addressOf)]);
+    return hrefs.filter((href) => !addresses.has(addressOf(href)));
+  }
 }
 
-/** The events of a calendar: in one request when they fit, otherwise first the list of them and then their contents in parts. */
+/**
+ * Hands over the events of a calendar without the files in them. One request gives them all. What does not come with it is
+ * asked for in parts, so that a line that breaks off, or one event that is too large, does not keep back the others.
+ */
 export async function reportCaldavEvents(
   cfg: CaldavConfig,
+  onEvents: OnCaldavEvents,
   params?: { readonly fromIso?: string | undefined; readonly toIso?: string | undefined },
 ): Promise<CaldavListing> {
   const dest = await resolveCaldavDestination(cfg.baseUrl, cfg.fetchImpl ?? fetch, cfg.dnsLookupFn);
@@ -563,35 +683,28 @@ export async function reportCaldavEvents(
   </c:filter>
 </c:calendar-query>`;
 
-  const whole = await sendCaldavReport(cfg, dest, query('\n    <c:calendar-data/>'), CALDAV_REPORT_BYTES);
-  if (whole) return whole;
-  const list = await sendCaldavReport(cfg, dest, query(''), CALDAV_PART_BYTES);
-  if (!list) throw new Error(`CalDAV REPORT exceeded ${CALDAV_PART_BYTES} byte limit`);
-  const hrefs = list.listedHrefs.filter((href) => {
-    try {
-      resolveContainedCaldavResourceUrl(dest.url.toString(), href);
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  const reading = new CaldavReading(cfg, dest, onEvents);
+  const whole = await reading.report(query('\n    <c:calendar-data/>'));
+  if (whole.complete) return { listedHrefs: whole.listedHrefs, complete: true, leftOut: [] };
+  const list = await reading.report(query(''));
+  const hrefs = reading.without(whole.listedHrefs, list.listedHrefs);
   const parts: string[][] = [];
   for (let i = 0; i < hrefs.length; i += CALDAV_PART_EVENTS) parts.push(hrefs.slice(i, i + CALDAV_PART_EVENTS));
-  const fetched: (readonly CaldavResource[])[] = [];
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(CALDAV_PARTS_AT_ONCE, parts.length) }, async () => {
     while (next < parts.length) {
-      const index = next;
+      const part = parts[next]!;
       next += 1;
       try {
-        fetched[index] = await fetchCaldavEvents(cfg, dest, parts[index]!);
+        await reading.fetch(part);
       } catch (err) {
         next = parts.length;
         throw err;
       }
     }
   }));
-  return { ...list, resources: fetched.flat() };
+  if (list.problem) throw list.problem;
+  return { listedHrefs: list.listedHrefs, complete: list.complete, leftOut: reading.leftOut };
 }
 
 /**
@@ -691,23 +804,55 @@ export class CaldavHttpError extends Error {
   }
 }
 
-export async function getCaldavEvent(
-  cfg: CaldavConfig,
-  resourceUrl: string,
-): Promise<{ readonly icsData: string; readonly etag?: string | undefined }> {
+async function askForCaldavEvent(cfg: CaldavConfig, resourceUrl: string): Promise<Response> {
   const fetchImpl = cfg.fetchImpl ?? fetch;
   const dest = await resolveSameOriginCaldavResourceDest(cfg.baseUrl, resourceUrl, fetchImpl, cfg.dnsLookupFn);
   const resp = await caldavRequest(dest, fetchImpl, {
     method: 'GET',
     headers: authHeaders(cfg, { accept: 'text/calendar, */*' }),
   }, cfg);
-  if (!resp.ok) {
+  if (resp.ok) return resp;
+  await resp.body?.cancel().catch(() => {});
+  throw new CaldavHttpError(resp.status, `CalDAV GET failed: HTTP ${resp.status}`);
+}
+
+const etagOf = (resp: Response): string | undefined => sanitizeHttpHeaderValue(resp.headers.get('etag') ?? undefined);
+
+export interface CaldavEvent {
+  /** Its text, with a line in the place of each file in it. */
+  readonly icsData: string;
+  readonly etag?: string | undefined;
+  /** Puts the files back into this text, for it goes to the server as a whole. */
+  readonly withFiles: (icsData: string) => string;
+}
+
+/** What the text of an event takes while it is changed and sent, times its size. */
+const EVENT_MEMORY = 4;
+
+/** An event of the server, to be changed there. */
+export async function getCaldavEvent(cfg: CaldavConfig, resourceUrl: string): Promise<CaldavEvent> {
+  const resp = await askForCaldavEvent(cfg, resourceUrl);
+  const files = new FilesTakenOut('kept');
+  const decoder = new TextDecoder();
+  const text: string[] = [];
+  try {
+    for await (const bytes of boundedPieces(resp, Math.floor(freemem() / EVENT_MEMORY), 'The event')) {
+      text.push(files.take(decoder.decode(bytes, { stream: true })));
+    }
+  } catch (err) {
     await resp.body?.cancel().catch(() => {});
-    throw new CaldavHttpError(resp.status, `CalDAV GET failed: HTTP ${resp.status}`);
+    throw err instanceof TooLargeError ? new Error('This event and the files in it need more memory than this computer has free.') : err;
   }
-  const icsData = await readBoundedTextStrict(resp, 2 * 1024 * 1024, 'CalDAV GET');
-  const etag = sanitizeHttpHeaderValue(resp.headers.get('etag') ?? undefined);
-  return { icsData, ...(etag ? { etag } : {}) };
+  text.push(files.take(decoder.decode()), files.end());
+  const etag = etagOf(resp);
+  return { icsData: text.join(''), ...(etag ? { etag } : {}), withFiles: (icsData) => files.putBack(icsData) };
+}
+
+/** Which version of an event the server has now. */
+export async function getCaldavEtag(cfg: CaldavConfig, resourceUrl: string): Promise<string | undefined> {
+  const resp = await askForCaldavEvent(cfg, resourceUrl);
+  await resp.body?.cancel().catch(() => {});
+  return etagOf(resp);
 }
 
 export async function putCaldavEvent(
@@ -728,7 +873,7 @@ export async function putCaldavEvent(
     headers,
     body: icsBody,
   }, cfg);
-  const etag = sanitizeHttpHeaderValue(resp.headers.get('etag') ?? undefined);
+  const etag = etagOf(resp);
   await resp.body?.cancel().catch(() => {});
   if (!resp.ok) {
     throw new Error(`CalDAV PUT failed: HTTP ${resp.status}`);

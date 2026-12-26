@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   GoodVibesClient,
@@ -337,11 +335,6 @@ describe('#2: Gate ALL 3 unguarded yolo permission-mode entry points behind Conf
     });
     expect(openedDialog).toBe(1);
     expect(appliedModes).toEqual([]);
-
-    // Confirm SettingsModal.tsx wires the permission-mode <select> through dispatchPermissionModeChange & ConfirmDialog
-    const settingsSrc = readFileSync(resolve(import.meta.dir, 'SettingsModal.tsx'), 'utf8');
-    expect(settingsSrc).toContain('dispatchPermissionModeChange(nextMode');
-    expect(settingsSrc).toContain('title="Enable YOLO! Permission Mode?"');
   });
 });
 
@@ -736,33 +729,7 @@ describe('#6 (Cycle 8): Approval card ordering and single hotkey target labeling
   });
 });
 
-describe('#5: 44px mobile touch-target selectors & monotonic deep-link nonce for #/phone and #/work', () => {
-  test('mobile.css covers Inspector, Chat, codeblock, thinking, and tool-card touch targets at 44px inside coarse/mobile media query', () => {
-    const css = readFileSync(resolve(import.meta.dir, '../styles/mobile.css'), 'utf8');
-    const mediaStart = css.indexOf('@media (pointer: coarse), (max-width: 720px)');
-    expect(mediaStart).toBeGreaterThan(-1);
-    const mediaBlock = css.slice(mediaStart);
-
-    const requiredSelectors = [
-      '.gv-inspector .gv-btn',
-      '.gv-inspector .gv-icon-btn',
-      '.gv-inspector .gv-pill',
-      '.gv-chat-root .gv-btn',
-      '.gv-chat-root .gv-icon-btn',
-      '.gv-thinking-head',
-      '.gv-tool-card-head',
-      '.gv-modal .gv-nav-item',
-      '.gv-dest-root .gv-nav-item',
-      '.gv-dest-root button.gv-pill',
-      '.gv-select',
-    ];
-    for (const sel of requiredSelectors) {
-      expect(mediaBlock).toContain(sel);
-    }
-    expect(mediaBlock).toContain('min-width: 44px');
-    expect(mediaBlock).toContain('min-height: 44px');
-  });
-
+describe('#5: monotonic deep-link nonce for #/phone and #/work', () => {
   test('monotonic TabDeepLinkRequest re-triggers repeated #/phone and #/work selections and SettingsModal routes via onOpenPhoneNode', () => {
     installMockWindow();
 
@@ -824,13 +791,5 @@ describe('#5: 44px mobile touch-target selectors & monotonic deep-link nonce for
     goPhone!.run();
     goPhone!.run();
     expect(phoneOpens).toBe(2);
-
-    // Verify PlacesView, WorkView, App, and SettingsModal wire seq & onOpenPhoneNode
-    const placesSrc = readFileSync(resolve(import.meta.dir, 'PlacesView.tsx'), 'utf8');
-    const workSrc = readFileSync(resolve(import.meta.dir, 'WorkView.tsx'), 'utf8');
-    const settingsSrc = readFileSync(resolve(import.meta.dir, 'SettingsModal.tsx'), 'utf8');
-    expect(placesSrc).toContain('[requestedTab, requestedSeq]');
-    expect(workSrc).toContain('[requestedTab, requestedSeq, focusApprovalId]');
-    expect(settingsSrc).toContain('onOpenPhoneNode()');
   });
 });

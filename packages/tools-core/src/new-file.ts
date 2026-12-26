@@ -1,6 +1,7 @@
 import { basename, dirname } from 'node:path';
 import { openOrMakeFolder, writeWholeIn } from '@goodvibes/sandbox';
-import { inspectMultiWorkspacePathNoSymlinks, type MultiWorkspaceContextLike } from './multi-workspace.ts';
+import { inspectWorkspacePath } from './behind-links.ts';
+import type { MultiWorkspaceContextLike } from './multi-workspace.ts';
 
 /** Put a file into the project under a name that is still free, wherever `write` may write as well. */
 export function writeNewFile(
@@ -9,7 +10,7 @@ export function writeNewFile(
   bytes: Uint8Array,
 ): { readonly ok: true } | { readonly ok: false; readonly error: string } {
   const isTaken = { ok: false, error: `"${path}" exists already. Choose another name.` } as const;
-  const target = inspectMultiWorkspacePathNoSymlinks(ctx, path, { actionLabel: 'write', requireWritable: true });
+  const target = inspectWorkspacePath(ctx, path, { actionLabel: 'write', requireWritable: true });
   if (!target.ok) return { ok: false, error: target.error };
   if (target.stat) return isTaken;
   const folder = openOrMakeFolder(dirname(target.fullPath), dirname(target.realPath));

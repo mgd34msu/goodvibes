@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import {
   acpSelection,
@@ -23,7 +23,6 @@ import {
   sameValues,
   unrefTimer,
   waitRowId,
-  withoutMiddle,
 } from '@goodvibes/contracts';
 import {
   detectUnverifiableCommand,
@@ -60,7 +59,9 @@ import {
   toolAttachments,
   toolFailureText,
 } from '@goodvibes/tools-core';
-import { removeOldSessionFolders, removeSessionFolder, sessionFolder, shareSessionFolder } from '@goodvibes/sandbox';
+import {
+  assertLeadsWhereAdded, removeOldSessionFolders, removeSessionFolder, resolvePathThroughSymlinks, rest, sessionFolder, shareSessionFolder,
+} from '@goodvibes/sandbox';
 import {
   createWorktree,
   removeManagedWorktree,
@@ -91,6 +92,7 @@ import { MCP_RESTART_WAIT_MS } from './mcp-manager.ts';
 import { PagesOfTurn } from './mcp-pages.ts';
 import { asDriverChoice } from './model-choices.ts';
 import { keepConversation, storedConversation, withFileTexts } from './model-conversation.ts';
+import { folderInWorktree } from './project-places.ts';
 import { removeUnheldFiles } from './seen-files.ts';
 import { noteSignOfLife, TURN_HUNG, watchForHang } from './turn-hang.ts';
 import { projectFolderOf, projectOfFolder } from './work-project.ts';
@@ -103,15 +105,15 @@ import {
 } from './attachment-files.ts';
 import { removeGivenUpFiles } from './arriving-files.ts';
 import { UndeliveredMessages } from './undelivered-messages.ts';
-import { noteReadOutside, workflowSources } from './workflow-sources.ts';
+import { noteReadOutside, readableOutputs, workflowSources } from './workflow-sources.ts';
 import { removeOldWorkingCopies, removeWorkingCopies, workingCopiesDir } from './working-copies.ts';
 
 const MAX_DELEGATE_DEPTH = 3;
 const MAX_CONCURRENT_SUBAGENTS = 8;
-/** So much a workflow step is told of all the steps before it together. */
-const MAX_PRIOR_OUTPUT_CHARS = 32_000;
 /** A program that starts faster is not worth a line in the chat. */
 const SHOW_START_AFTER_MS = 3_000;
+/** Everything else has its turn between the steps that end a longer reply. */
+const LONG_REPLY_CHARS = 100_000;
 
 export interface PausableTimerClock<THandle = unknown> {
   readonly now: () => number;
@@ -558,6 +560,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
       let provisionedWorktree = false;
       let provisionedRepoRoot: string | undefined;
       let provisionedWorktreeRoot: string | undefined;
+      let folderInRepository: string | undefined;
       let worktreeWarning: string | undefined;
       const wantsWorktree =
         !callerIsPeer
@@ -591,9 +594,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
             provisionedRepoRoot = resolvedRepoRoot;
             provisionedWorktreeRoot = wt.path;
-            effectiveWorktreePath = hasSubdir ? join(wt.path, relSubdir) : wt.path;
-            // A project's folder that is not in the last commit yet is missing in the worktree.
-            if (hasSubdir) mkdirSync(effectiveWorktreePath, { recursive: true });
+            effectiveWorktreePath = wt.path;
+            folderInRepository = hasSubdir ? relSubdir : undefined;
             effectiveBranchName = wt.branch;
             provisionedWorktree = true;
           } catch (err) {
@@ -609,6 +611,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
 
       let createdChildId: string | undefined;
       try {
+        if (provisionedWorktreeRoot && folderInRepository) effectiveWorktreePath = folderInWorktree(provisionedWorktreeRoot, folderInRepository);
         const tellWarnings = await runPreSessionHooks({
           projectId,
           title: req.title,
@@ -1605,6 +1608,12 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
             });
         recordedModel = effectiveModel;
         resolvedDriverId = driver.id;
+        if (!ctx.ownTurn) {
+          for (const folder of [cwd, ...(daemon.execution?.getSessionWorkspaceContext(ctx.session.id)?.additionalWorkspaceRoots ?? [])]) {
+            // Other programs are always in a sandbox where there is one.
+            assertLeadsWhereAdded(folder, resolvePathThroughSymlinks(folder), driver.id === 'native' ? undefined : hasOsContainment());
+          }
+        }
         const written = !goesOn && driver.id !== 'native' && driver.id === ctx.session.driverId ? ctx.options ?? [] : [];
         const lost = written.length > 0 ? modelChoices.lost(ctx.session, ctx.session.model, written) : [];
         /** What the user has set for the program's model, without what it no longer has. */
@@ -2671,6 +2680,8 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
                   runDriverTurn,
                 )
               : await runDriverTurn();
+          // Keeping a very long reply for the model and storing it are two long steps.
+          if (result.content.length > LONG_REPLY_CHARS) await rest();
           // A reply that came through shows it too.
           if (!result.cancelled) onPromptSent();
           if (isCurrentTurnActive() && !result.cancelled && !ctx.signal.aborted && pendingToolResultHooks.size > 0) {
@@ -2881,9 +2892,7 @@ export function createDaemonTurnPipeline(daemon: DaemonContext): DaemonTurnPipel
         ? Math.floor(rawStepTimeout)
         : undefined;
     const project = resolveTargetProject(context?.projectId, `run workflow step "${step.name}"`);
-    const prior = Object.entries(priorOutputs);
-    const maxEach = Math.min(8_000, Math.max(800, Math.floor(MAX_PRIOR_OUTPUT_CHARS / prior.length)));
-    const priorSummary = prior.map(([k, v]) => `[${k}]: ${withoutMiddle(v, maxEach)}`).join('\n');
+    const priorSummary = Object.entries(readableOutputs(priorOutputs)).map(([k, v]) => `[${k}]: ${v}`).join('\n');
     const fullPrompt = priorSummary ? `Previous step outputs:\n${priorSummary}\n\nTask (${step.name}):\n${step.prompt}` : step.prompt;
     const earlier = context?.continueIn ? sink.getSession(context.continueIn) : undefined;
     const interrupted = earlier && earlier.status !== 'closed' ? earlier : undefined;

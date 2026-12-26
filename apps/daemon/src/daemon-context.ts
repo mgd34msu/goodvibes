@@ -96,6 +96,7 @@ import type { ProgramServers } from './program-servers.ts';
 import type { PhoneCommandStore } from './phone-command-store.ts';
 import type { DaemonPluginHost } from './plugin-loader.ts';
 import type { PreviewTunnelSession } from './preview-tunnel.ts';
+import type { ProjectPlaces } from './project-places.ts';
 import type { RunningHooks } from './running-hooks.ts';
 import type { DaemonShareAndRoomsService } from './share-and-rooms.ts';
 import type { SharedChats } from './shared-chats.ts';
@@ -582,6 +583,7 @@ export interface DaemonContext {
   readonly hasOsContainment: () => boolean;
   /** Whether the user has switched the sandbox off for the commands of GoodVibes' own agent. */
   readonly isSandboxOff: () => boolean;
+  readonly projectPlaces: ProjectPlaces;
   readonly secretValuesProvider: () => readonly string[];
   readonly assertDriverAllowedByManagedPolicy: (driverId: DriverId) => void;
   readonly assertModuleAllowedByManagedPolicy: (moduleId: string) => void;
@@ -679,6 +681,8 @@ export interface DaemonContext {
   ) => Promise<T>;
   /** Stops a connection that is not used any more, once its calls have ended. */
   stopMcpClient: (client: McpClientEntry['client']) => Promise<void>;
+  /** Why a program of the server is still there after it was stopped; nothing when none is. */
+  whyMcpProgramIsLeft: (id: string) => string | undefined;
   cancelMcpReconnect: (id: string) => void;
   /** Settles once the daemon has started and what has these tools is there, a plugin or a server, or the limit is reached. */
   whenToolsReady: (toolNames: readonly string[], limit?: AbortSignal) => Promise<void>;

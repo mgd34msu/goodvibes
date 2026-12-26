@@ -2,16 +2,21 @@
  * Files and folders on another computer, for the agent's tool for reading: the lines of a text are looked for there, and
  * everything else is fetched in pieces and shown by the same functions as a file on this computer.
  */
+import { relative } from 'node:path/posix';
 import { fileSizeText, unrefTimer } from '@goodvibes/contracts';
 import {
   fromColumn,
   HEAD_BYTES,
   MAX_READ_OUTPUT_CHARS,
+  NO_TEMPORARY_FILE,
   paceProgress,
   rangeOf,
+  realPathOf,
   showFile,
   showFolder,
+  whyNotBehindLinks,
   wholeSize,
+  type BehindLinks,
   type ReadInput,
   type ToolExecutionContext,
   type ToolRunOutput,
@@ -24,7 +29,6 @@ export const PYTHON_SSH_FILES = String.raw`
 PIECE = 1024 * 1024
 CONTROLS = re.compile(rb"[\x01-\x08\x0e-\x1a\x1c-\x1f]")
 UTF_16 = {b"\xff\xfe": "utf-16-le", b"\xfe\xff": "utf-16-be"}
-LINE_COUNTS = {}
 # The requests that read just now, and whether each of them was stopped
 READS = {}
 THIS_READ = threading.local()
@@ -36,21 +40,81 @@ def go_on_reading():
   if READS.get(getattr(THIS_READ, "rid", None)):
     raise NotRead("Stopped.")
 
-def why_not_read(path, err):
+class Behind(Exception):
+  """Where a path leads that goes through a link. Nothing was done there yet."""
+
+def behind_links(path):
+  # Goes along a path as the system does, so that "link/.." is the folder above the one the link leads to.
+  is_full = path == ROOT or path.startswith(ROOT.rstrip("/") + "/")
+  left = path[len(ROOT):].split("/") if is_full else path.split("/")
+  if path.startswith("/") and not is_full:
+    return None
+  left.reverse()
+  at = ROOT
+  has_links = False
+  while left:
+    name = left.pop()
+    if name in ("", "."):
+      continue
+    if name == "..":
+      at = os.path.dirname(at)
+      continue
+    nxt = os.path.join(at, name)
+    if not os.path.islink(nxt):
+      at = nxt
+      continue
+    try:
+      os.stat(nxt)
+    except OSError as err:
+      if err.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+        return {"real": nxt, "isDead": True}
+    has_links = True
+    target = os.readlink(nxt)
+    left.extend(reversed(target.split("/")))
+    if target.startswith("/"):
+      at = "/"
+  return {"real": at, "isDead": False} if has_links else None
+
+def place_of(params):
+  # The file or folder of a tool. For a path with a link in it the computer of the session decides whether the tool goes
+  # there, and then asks again with the real path.
+  path = params["path"]
+  if params.get("asksBehindLinks") and isinstance(path, str) and "\x00" not in path:
+    behind = behind_links(path)
+    if behind:
+      if is_prot_gv(behind["real"]):
+        raise PermissionError("Refused symlink escape into .goodvibes/")
+      raise Behind(behind)
+  full = check_gv_path(path)
+  if params.get("isReal") and os.path.realpath(full) != full:
+    raise PermissionError(called(params) + " leads somewhere else since a moment ago.")
+  up = re.match(r"(?:.*/)?\.\.(?=/|$)", path, re.S)
+  if up:
+    # A folder that isn't there can't be left again.
+    os.stat(os.path.join(ROOT, up.group()))
+  return full
+
+def called(params):
+  return '"' + str(params.get("calledAs") or params.get("path")) + '"'
+
+def why_not_read(params, err):
   # In the words the tool has on the computer of the session.
-  name = '"' + str(path) + '"'
+  path = str(params.get("path"))
+  name = called(params)
   if err.errno == errno.ENOENT:
-    return "File not found: " + name + ". " + ${JSON.stringify(NOT_THERE)}
+    in_tmp = re.match(r"\$(?:TMPDIR|\{TMPDIR\})/(.+)", path)
+    if not in_tmp:
+      return "File not found: " + name + ". " + ${JSON.stringify(NOT_THERE)}
+    if not os.path.lexists(os.path.join(os.environ.get("TMPDIR") or "/", in_tmp.group(1))):
+      return name + ${JSON.stringify(` ${NO_TEMPORARY_FILE}`)}
+    return "Path " + name + ' escapes workspace root "' + ROOT + '"'
   if err.errno == errno.ENOTDIR:
     return name + " has a non-directory parent component."
   if err.errno is not None:
     return "Unable to open " + name + ": " + errno.errorcode.get(err.errno, "EIO") + ": " + os.strerror(err.errno).lower()
-  full = os.path.abspath(os.path.join(ROOT, str(path)))
-  if "\x00" in str(path) or is_prot_gv(full):
-    return str(err)
-  if not is_within_root(full):
+  if "\x00" not in path and not is_within_root(os.path.abspath(os.path.join(ROOT, path))):
     return "Path " + name + ' escapes workspace root "' + ROOT + '"'
-  return name + " traverses or targets a symbolic link; refusing to read through symlinks."
+  return str(err)
 
 def text_of(data):
   try:
@@ -109,28 +173,24 @@ def lines_of_text(text, start, column, end, room):
         break
   return lines, total
 
-def content_of(fd):
-  decoder = None
-  is_first = True
-  while True:
-    piece = os.read(fd, PIECE)
-    if not piece:
-      return
-    if is_first and piece[:2] in UTF_16:
-      decoder = codecs.getincrementaldecoder(UTF_16[piece[:2]])("replace")
-      piece = piece[2:]
-    is_first = False
-    yield decoder.decode(piece).encode("utf-8") if decoder else piece
-
 def text_pieces(fd):
   # Whole lines, or a part of a line that is longer than a piece: the bytes, the number of the first line, how many line
   # ends there are, and how many bytes of the first line came before.
   line = 1
   before = 0
   rest = b""
-  for more in content_of(fd):
+  decoder = None
+  is_first = True
+  while True:
     go_on_reading()
-    data = rest + more
+    more = os.read(fd, PIECE if decoder else PIECE - len(rest))
+    if not more:
+      break
+    if is_first and more[:2] in UTF_16:
+      decoder = codecs.getincrementaldecoder(UTF_16[more[:2]])("replace")
+      more = more[2:]
+    is_first = False
+    data = rest + (decoder.decode(more).encode("utf-8") if decoder else more)
     size = data.rfind(b"\n") + 1
     if size == 0 and len(data) >= PIECE:
       size = len(data) - 1
@@ -149,19 +209,20 @@ def text_pieces(fd):
     yield rest, line, 0, before
 
 def lines_of_file(fd, start, column, end, room):
-  st = os.fstat(fd)
-  if not begins_as_text(os.pread(fd, 65536, 0), st.st_size <= 65536):
-    return None, 0
-  key = state_of(st)
-  counted = LINE_COUNTS.get(key)
+  # And how many lines there are, if it was read to its end: it is read no further than to the lines asked for.
+  if not begins_as_text(os.pread(fd, 65536, 0), os.fstat(fd).st_size <= 65536):
+    return None, None
   lines = []
   chars = 0
   skipped = column - 1
   last = 1
   ends_with_break = False
+  is_enough = False
+  is_at_end = True
   for data, line, count, before in text_pieces(fd):
-    if b"\0" in data:
-      return None, 0
+    if is_enough:
+      is_at_end = False
+      break
     last = line + count
     ends_with_break = data.endswith(b"\n")
     if last >= start and line <= end and chars <= room:
@@ -183,14 +244,9 @@ def lines_of_file(fd, start, column, end, room):
         chars += len(part)
         if chars > room:
           break
-    if counted is not None and (last > end or chars > room):
-      break
-  if counted is None:
-    counted = last - (1 if ends_with_break and last > 1 else 0)
-    if len(LINE_COUNTS) >= 256:
-      LINE_COUNTS.clear()
-    LINE_COUNTS[key] = counted
-  return [line[:-1] if line.endswith("\r") else line for line in lines], counted
+    is_enough = last > end or chars > room
+  total = last - (1 if ends_with_break and last > 1 else 0) if is_at_end else None
+  return [line[:-1] if line.endswith("\r") else line for line in lines], total
 
 def state_of(st):
   return " ".join(str(one) for one in (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
@@ -225,9 +281,9 @@ def read_path(full, given):
   try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
-      raise NotRead('"' + params["path"] + '" is not a regular file.')
+      raise NotRead(called(params) + " is not a regular file.")
     if params["path"].endswith("/"):
-      raise NotRead('"' + params["path"] + '" has a trailing slash on a non-directory path.')
+      raise NotRead(called(params) + " has a trailing slash on a non-directory path.")
     if "from" in params:
       data = b"" if state_of(st) != params["state"] else bytes_at(fd, int(params["from"]), int(params["length"]))
       return {"data": encoded(data)} if state_of(os.fstat(fd)) == params["state"] else {"isChanged": True}
@@ -238,10 +294,11 @@ def read_path(full, given):
     wanted = [int(params[name]) for name in ("startLine", "startColumn", "endLine", "maxChars")]
     if st.st_size <= int(params["wholeSize"]):
       data = bytes_at(fd, 0, int(params["wholeSize"]))
-      lines, total = lines_of_text(text_of(data), *wanted) if holds_text(data) else (None, 0)
+      lines, total = lines_of_text(text_of(data), *wanted) if holds_text(data) else (None, None)
     else:
       lines, total = lines_of_file(fd, *wanted)
-    return {"head": encoded(head), "sizeBytes": st.st_size, "state": state_of(st), "lines": lines, "totalLines": total}
+    found = {"head": encoded(head), "sizeBytes": st.st_size, "state": state_of(st), "lines": lines}
+    return found if total is None else dict(found, totalLines=total)
   finally:
     os.close(fd)
 `.trim();
@@ -263,6 +320,7 @@ interface FoundFile {
   readonly state: string;
   /** Missing when they were not looked for, `null` when it holds no text. */
   readonly lines?: readonly string[] | null | undefined;
+  /** Missing when the file was read no further than to the lines asked for. */
   readonly totalLines?: number | undefined;
 }
 
@@ -272,12 +330,31 @@ interface FoundFolder {
   readonly totalLines: number;
 }
 
-type ReadThere = (params: Record<string, unknown>, signal: AbortSignal | undefined) => Promise<unknown>;
+interface FileParams extends Record<string, unknown> {
+  readonly path: string;
+}
+
+/**
+ * Asks the program on the other computer to do something with a file. Of a path with a link in it that program only says
+ * where it leads, and is asked again for the real path if the tools go there. `params`: what was asked in the end.
+ */
+export async function throughLinks<Params extends FileParams>(ask: (params: FileParams) => Promise<unknown>, params: Params): Promise<{ readonly answer: unknown; readonly params: FileParams & Params }> {
+  const answer = await ask({ ...params, asksBehindLinks: true });
+  const { behind, root } = answer as { readonly behind?: BehindLinks | undefined; readonly root: string };
+  if (!behind) return { answer, params };
+  const { path } = params;
+  const why = whyNotBehindLinks(path, behind, [root]);
+  if (why !== undefined) throw new Error(why);
+  const real = { ...params, path: realPathOf(path, relative(root, behind.real) || '.'), isReal: true, calledAs: path };
+  return { answer: await ask(real), params: real };
+}
+
+type ReadThere = (params: FileParams, signal: AbortSignal | undefined) => Promise<unknown>;
 
 class ChangedFile extends Error {}
 
 /** All of a file, or a `ChangedFile` when it is written to meanwhile. */
-async function fetchFile(readThere: ReadThere, path: string, { head, sizeBytes, state }: FoundFile, onFetched: (count: number) => void, signal: AbortSignal | undefined): Promise<Buffer> {
+async function fetchFile(ask: (part: { readonly from: number; readonly length: number }) => Promise<unknown>, { head, sizeBytes }: FoundFile, onFetched: (count: number) => void): Promise<Buffer> {
   const bytes = Buffer.allocUnsafe(sizeBytes);
   let next = Math.min(bytes.write(head, 'base64'), sizeBytes);
   let fetched = next;
@@ -288,7 +365,7 @@ async function fetchFile(readThere: ReadThere, path: string, { head, sizeBytes, 
       const length = Math.min(size, sizeBytes - from);
       next += length;
       const askedAt = performance.now();
-      const { data } = await readThere({ path, state, from, length }, signal) as { readonly data?: string | undefined };
+      const { data } = await ask({ from, length }) as { readonly data?: string | undefined };
       if (data === undefined || Buffer.byteLength(data, 'base64') !== length) throw new ChangedFile();
       bytes.write(data, from, 'base64');
       const tookMs = performance.now() - askedAt;
@@ -325,11 +402,11 @@ export function createRemoteReader(readThere: ReadThere, destination: string): R
   const read: RemoteReader = async (input, { signal, onProgress }) => {
     const { path } = input;
     const range = rangeOf(input);
-    const params = {
-      path, startLine: range.start, startColumn: range.column, endLine: range.end, maxChars: MAX_READ_OUTPUT_CHARS, wholeSize: wholeSize(path), length: SMALLEST_PIECE,
-    };
     for (let tries = 1; ; tries += 1) {
-      const found = await readThere(params, signal) as FoundFile | FoundFolder;
+      const { answer, params } = await throughLinks((wanted) => readThere(wanted, signal), {
+        path, startLine: range.start, startColumn: range.column, endLine: range.end, maxChars: MAX_READ_OUTPUT_CHARS, wholeSize: wholeSize(path), length: SMALLEST_PIECE,
+      });
+      const found = answer as FoundFile | FoundFolder;
       if (found.isFolder) return showFolder(input, { lines: fromColumn(found.lines, range.column), total: found.totalLines });
       const { sizeBytes, state } = found;
       let isChanged = false;
@@ -339,7 +416,7 @@ export function createRemoteReader(readThere: ReadThere, destination: string): R
           const progress = onProgress && paceProgress(onProgress);
           const say = (count: number): void => progress?.said(`Fetched ${fileSizeText(count)} of ${fileSizeText(sizeBytes)} from ${destination}`);
           try {
-            keep(key, await fetchFile(readThere, path, found, say, signal));
+            keep(key, await fetchFile((part) => readThere({ ...params, ...part, state }, signal), found, say));
           } catch (err) {
             isChanged = err instanceof ChangedFile;
             throw isChanged ? new Error(`It was written to on ${destination} each time it was fetched. Read it again when nothing writes to it any more.`) : err;
@@ -355,8 +432,8 @@ export function createRemoteReader(readThere: ReadThere, destination: string): R
         fitsWhole: sizeBytes <= wholeSize(path),
         whole,
         lines: async () => {
-          const { lines, totalLines = 0 } = found.lines === undefined ? await readThere({ ...params, asText: true }, signal) as FoundFile : found;
-          return lines ? { lines, total: totalLines } : undefined;
+          const { lines, totalLines: total } = found.lines === undefined ? await readThere({ ...params, asText: true }, signal) as FoundFile : found;
+          return lines ? { lines, total, sizeBytes } : undefined;
         },
       }, signal);
       if (!isChanged || tries === MOST_TRIES) return shown;

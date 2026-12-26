@@ -2,6 +2,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type React
 import { AlertTriangle, Camera, KeyRound, Keyboard, Play, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
 import { lazy } from '../lib/lazy-part.ts';
 import { isTopmostModal, renderInModalPortal, useModalFocusTrap, useModalPortalTarget } from '../lib/modal-portal.ts';
+import { noteNewPlace } from '../lib/one-press.ts';
 import { SHORTCUT_REGISTRY } from '../lib/shortcut-registry.ts';
 import { ErrorBoundary, ToastStack, type ToastItem } from './AppChromeOverlays.tsx';
 import { OidcSsoLoginButton } from './OidcSsoControls.tsx';
@@ -486,6 +487,7 @@ export function StepUpVerificationModal(props: {
         <p className="gv-muted" style={{ margin: '0 0 10px', fontSize: 13 }}>
           {prompt.reason ?? 'This relayed action requires hardware passkey confirmation (WebAuthn STEP_UP_REQUIRED).'}
         </p>
+        {prompt.machine && <p style={{ margin: '0 0 10px', fontSize: 13 }}>For the machine <strong>{prompt.machine}</strong></p>}
         <div className="gv-row-wrap" style={{ gap: 6, marginBottom: 10, fontSize: 11 }}>
           <span className="gv-pill"><code>{prompt.method}</code></span>
           <span className="gv-pill"><code>{prompt.path}</code></span>
@@ -1361,6 +1363,9 @@ export function PluginPromptModal(props: {
     setInputValue('');
     setSelectedChoice(props.prompt?.kind === 'select' ? (props.prompt.choices?.[0] ?? '') : '');
     setSubmitting(false);
+    // The next question stands where the last one was answered.
+    if (props.prompt?.kind !== 'input') dialogRef.current?.focus();
+    noteNewPlace();
   }, [props.prompt]);
 
   const submitForPrompt = async (
@@ -1404,6 +1409,7 @@ export function PluginPromptModal(props: {
         className="gv-modal"
         role="dialog"
         aria-modal="true"
+        data-modal-initial-focus="true"
         aria-label={`Plugin prompt from ${active.pluginId}`}
         style={{ maxWidth: 460, padding: 18 }}
         onClick={(e) => e.stopPropagation()}

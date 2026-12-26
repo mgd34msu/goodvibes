@@ -45,7 +45,7 @@ import {
   stepCallStorage,
   toPrincipalIdempotencyScope,
   toPrincipalKey,
-  validateWorkspacePath,
+  validateWorkspaceInUse,
   type ActiveSseClient,
   type AuthPrincipal,
   type DeviceAuthKind,
@@ -128,7 +128,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
 
     const validateRegisteredProject = (project: ProjectRecord): McpWorkspaceResolution => {
       try {
-        const safeRoot = validateWorkspacePath(project.path);
+        const safeRoot = validateWorkspaceInUse(project.path);
         return { ok: true, workspaceRoot: safeRoot, projectId: project.id };
       } catch (err) {
         return {
@@ -149,7 +149,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
     } => {
       let safeWorkspace: string;
       try {
-        safeWorkspace = validateWorkspacePath(rawWorkspace);
+        safeWorkspace = validateWorkspaceInUse(rawWorkspace);
       } catch (err) {
         return {
           ok: false,
@@ -214,7 +214,7 @@ export function createRpcSseWsHandlers(daemon: DaemonContext, state: HttpRouterS
       const addExtra = (rawPath: string, isRo?: boolean): McpWorkspaceResolution | null => {
         let safeExtra: string;
         try {
-          safeExtra = validateWorkspacePath(rawPath);
+          safeExtra = validateWorkspaceInUse(rawPath);
         } catch (err) {
           return {
             ok: false,

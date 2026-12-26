@@ -9,12 +9,9 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { assertWithinWorkspace } from '@goodvibes/sandbox';
-import { redactCommandLineForHistory, type SlashCommandDef } from './commands.ts';
-import { readRegularPrivateFile, writePrivateJsonAtomic } from './private-state-file.ts';
 import { sanitizeDisplayText, stripAllAnsi } from './tui/ansi-sanitize.ts';
 import { copyToClipboard as copyToClipboardUnified, type CopyOutcome } from './tui/selection-clipboard.ts';
 
-export const MAX_HISTORY_ENTRIES = 500;
 export const MAX_AT_FILE_TOTAL_BYTES = 400 * 1024;
 const MAX_SINGLE_AT_FILE_BYTES = 128 * 1024;
 export const UNSAFE_COMPLETION_CHARS_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
@@ -196,36 +193,6 @@ export function readSentPrompt(content: string): { readonly text: string; readon
   return { text: typed.slice(0, filesAt), attachedFiles };
 }
 
-/** Load persisted CLI input history (capped at 500 entries). */
-export function loadCliHistory(dataDir: string): string[] {
-  const histPath = join(dataDir, 'cli-history.json');
-  const raw = readRegularPrivateFile(histPath, 2 * 1024 * 1024);
-  if (raw === null) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-      .slice(0, MAX_HISTORY_ENTRIES);
-  } catch {
-    return [];
-  }
-}
-
-/** Persist CLI input history atomically with 0600 permissions (max 500 entries), commands without their secrets. */
-export function saveCliHistory(
-  dataDir: string,
-  entries: readonly string[],
-  slashMap: ReadonlyMap<string, SlashCommandDef>,
-): void {
-  const histPath = join(dataDir, 'cli-history.json');
-  const sanitized = entries
-    .map((line) => redactCommandLineForHistory(line, slashMap))
-    .filter((line) => line.trim().length > 0)
-    .slice(0, MAX_HISTORY_ENTRIES);
-  writePrivateJsonAtomic(histPath, `${JSON.stringify(sanitized, null, 2)}\n`, 'cli history');
-}
-
 /**
  * Unified clipboard copy delegating to `selection-clipboard.ts` (native OS utilities
  * with SSH-aware OSC 52 fallback and zero `sh -c` shell spawning).
@@ -235,9 +202,8 @@ export async function copyToClipboard(
   cwd: string,
   options?: { readonly writeTerminal?: ((seq: string) => void) | undefined },
 ): Promise<{ readonly ok: boolean; readonly outcome: CopyOutcome; readonly backend: string }> {
-  const payload = text.slice(0, 256 * 1024);
   const writeTerminal = options?.writeTerminal ?? (process.stdout.isTTY ? (seq: string) => { process.stdout.write(seq); } : undefined);
-  const outcome = await copyToClipboardUnified(payload, { cwd, writeTerminal });
+  const outcome = await copyToClipboardUnified(text, { cwd, writeTerminal });
   return {
     ok: outcome !== 'failed',
     outcome,

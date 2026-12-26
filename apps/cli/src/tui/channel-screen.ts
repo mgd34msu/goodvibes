@@ -57,7 +57,7 @@ export interface ChannelScreen extends Pages<ChannelPage, ChannelVisit> {
   readonly channelId: string;
   readonly undelivered: PagedRows<UndeliveredMessage>;
   readonly held: PagedRows<HeldMessage>;
-  /** One of these messages is being sent or decided. */
+  /** Something is being sent, decided or saved. */
   isBusy?: boolean | undefined;
 }
 
@@ -107,11 +107,18 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
 
   /** What is typed stays open until the service has taken it. */
   private save(work: () => Promise<unknown>, saving: string, said: string): void {
+    const { screen } = this;
+    if (screen.isBusy) return;
+    screen.isBusy = true;
     this.say(saving);
     this.attempt(async () => {
-      await work();
-      this.screen.editor = undefined;
-      await reload(this.tui, this.screen.list);
+      try {
+        await work();
+        screen.editor = undefined;
+        await reload(this.tui, screen.list);
+      } finally {
+        screen.isBusy = false;
+      }
     }, said);
   }
 
@@ -139,9 +146,9 @@ class ChannelVisit extends PagesVisit<ChannelPage, ChannelVisit, ChannelScreen> 
   /** Does something with the message that is open. Its list is shown again when that worked. */
   private settle(doing: string, pages: number, work: () => Promise<string | undefined>): void {
     const { screen } = this;
-    this.say(doing);
     if (screen.isBusy) return;
     screen.isBusy = true;
+    this.say(doing);
     const page = screen.path.at(-1)?.page;
     void work().then(async (said) => {
       if (said === undefined) return;
@@ -324,7 +331,7 @@ function undeliveredView(message: UndeliveredMessage | undefined, label: string)
       { text: message.errorReason, isWarning: true },
       { text: `To ${message.originalTarget} · ${writtenAt(message.createdAt)}` },
     ],
-    rows: [{ id: 'again', label: 'Send again', run: (visit) => visit.sendAgain(message, label) }],
+    rows: [{ id: 'again', label: 'Send again', decides: true, run: (visit) => visit.sendAgain(message, label) }],
     written: message,
   };
 }
@@ -336,7 +343,7 @@ function newAddressView(message: UndeliveredMessage | undefined, { label, target
     lines: [{ text: newAddressText(label) }, { text: `Then: ${message.originalTarget}` }, { text: `Now: ${target}` }],
     rows: [
       { id: 'leave', label: 'Leave it as it is', run: (visit) => visit.back() },
-      { id: 'there', label: 'Send there', run: (visit) => visit.sendAgain(message, label, true) },
+      { id: 'there', label: 'Send there', decides: true, run: (visit) => visit.sendAgain(message, label, true) },
     ],
   };
 }
@@ -351,8 +358,8 @@ function heldView(message: HeldMessage | undefined, label: string): View {
         { text: 'The agent had not begun with it when the backup was made. It may have been answered since, so the agent does not begin by itself.' },
       ],
       rows: [
-        { id: 'answer', label: 'Have it answered', run: (visit) => visit.decide(message, 'approved') },
-        { id: 'remove', label: 'Remove it', run: (visit) => visit.decide(message, 'denied') },
+        { id: 'answer', label: 'Have it answered', decides: true, run: (visit) => visit.decide(message, 'approved') },
+        { id: 'remove', label: 'Remove it', decides: true, run: (visit) => visit.decide(message, 'denied') },
       ],
       written: message,
     };
@@ -364,8 +371,8 @@ function heldView(message: HeldMessage | undefined, label: string): View {
       { text: 'If you approve it, the agent gets it as text from outside, and the session it goes to can only read.' },
     ],
     rows: [
-      { id: 'approve', label: 'Approve', run: (visit) => visit.decide(message, 'approved') },
-      { id: 'reject', label: 'Reject', isDanger: true, run: (visit) => visit.decide(message, 'denied') },
+      { id: 'approve', label: 'Approve', decides: true, run: (visit) => visit.decide(message, 'approved') },
+      { id: 'reject', label: 'Reject', isDanger: true, decides: true, run: (visit) => visit.decide(message, 'denied') },
     ],
     written: message,
   };
@@ -463,7 +470,7 @@ export function leaveChannel(tui: TuiSessionState, actions: Actions, screen: Cha
 
 export function handleChannelKey(tui: TuiSessionState, actions: Actions, screen: ChannelScreen, ev: ModalKeyEvent, nav: ModalNav): void {
   const before = screen.path.at(-1)?.page;
-  if (!pressOnPage(screen, shownView(screen, tui), new ChannelVisit(tui, actions.renderNow, screen), ev, nav)) return;
+  if (!pressOnPage(screen, () => shownView(screen, tui), new ChannelVisit(tui, actions.renderNow, screen), ev, nav)) return;
   const page = screen.path.at(-1)?.page;
   if (page === before && page?.at === 'undelivered') screen.undelivered.select(screen.selectedIndex);
   if (page === before && page?.at === 'held') screen.held.select(screen.selectedIndex);

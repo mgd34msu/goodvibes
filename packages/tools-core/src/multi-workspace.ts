@@ -1,6 +1,7 @@
 import { closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
+  assertLeadsWhereAdded,
   assertSafeWorkspaceDir,
   assertWithinAnyWorkspace,
   assertWithinWorkspace,
@@ -35,6 +36,15 @@ export interface ResolvedWorkspaceRoots {
   readonly readOnlyRoots: readonly string[];
   readonly extraRwBinds: readonly string[];
   readonly extraRoBinds: readonly string[];
+}
+
+export interface InspectionOptions {
+  /** The path as the agent knows it, for what is said about it. */
+  readonly displayPath?: string | undefined;
+  readonly requireExisting?: boolean | undefined;
+  readonly requireWritable?: boolean | undefined;
+  readonly maxBytes?: number | undefined;
+  readonly actionLabel?: string | undefined;
 }
 
 /** Where a file was found just now, for `openInPlace` and `openOrMakeFolder`. */
@@ -75,7 +85,7 @@ function joinRawRootPath(baseDir: string, rawPath: string): string {
   return `${baseDir}${sep}${rawPath}`;
 }
 
-function canonicalizeRootBestEffort(rawRoot: string, baseDir?: string): string {
+export function canonicalizeRootBestEffort(rawRoot: string, baseDir?: string): string {
   const abs = baseDir ? resolve(baseDir, rawRoot) : resolve(rawRoot);
   const uncollapsed = isAbsolute(rawRoot)
     ? rawRoot
@@ -136,6 +146,7 @@ export function resolveWorkspaceRoots(ctx: MultiWorkspaceContextLike): ResolvedW
   const primaryRoot = ctx.workspaceRoot;
   const baseDir = resolve(primaryRoot);
   const primaryCanonical = canonicalizeRootBestEffort(primaryRoot);
+  assertLeadsWhereAdded(baseDir, primaryCanonical);
   const primaryKey = normalizeComparePath(primaryCanonical);
   const isReadOnlySession = ctx.isReadOnlySession === true;
   const primaryReadOnly = isReadOnlySession || isPathInsideReadOnlyRoot(primaryRoot, ctx);
@@ -149,6 +160,7 @@ export function resolveWorkspaceRoots(ctx: MultiWorkspaceContextLike): ResolvedW
     const trimmedRo = rawRo.trim();
     const resolvedEntry = normalizeEntry(trimmedRo);
     const canon = canonicalizeRootBestEffort(trimmedRo, baseDir);
+    assertLeadsWhereAdded(resolvedEntry, canon);
     const key = normalizeComparePath(canon);
     if (!readOnlyKeySet.has(key)) {
       readOnlyKeySet.add(key);
@@ -167,6 +179,7 @@ export function resolveWorkspaceRoots(ctx: MultiWorkspaceContextLike): ResolvedW
     const trimmedAdd = rawAdd.trim();
     const resolvedEntry = normalizeEntry(trimmedAdd);
     const canon = canonicalizeRootBestEffort(trimmedAdd, baseDir);
+    assertLeadsWhereAdded(resolvedEntry, canon);
     const key = normalizeComparePath(canon);
     if (seenAll.has(key)) continue;
     seenAll.add(key);
@@ -305,12 +318,7 @@ export function resolveMultiWorkspaceTarget(
 export function inspectWorkspacePathNoSymlinks(
   workspaceRoot: string,
   rawPath: string,
-  opts?: {
-    readonly displayPath?: string | undefined;
-    readonly requireExisting?: boolean | undefined;
-    readonly maxBytes?: number | undefined;
-    readonly actionLabel?: string | undefined;
-  },
+  opts?: Omit<InspectionOptions, 'requireWritable'>,
 ): WorkspacePathInspection {
   const label = opts?.displayPath ?? rawPath;
   const actionLabel = opts?.actionLabel ?? 'access';
@@ -553,13 +561,7 @@ export function inspectWorkspacePathNoSymlinks(
 export function inspectMultiWorkspacePathNoSymlinks(
   ctx: MultiWorkspaceContextLike,
   rawPath: string,
-  opts?: {
-    readonly displayPath?: string | undefined;
-    readonly requireExisting?: boolean | undefined;
-    readonly requireWritable?: boolean | undefined;
-    readonly maxBytes?: number | undefined;
-    readonly actionLabel?: string | undefined;
-  },
+  opts?: InspectionOptions,
 ): WorkspacePathInspection {
   const label = opts?.displayPath ?? rawPath;
   const actionLabel = opts?.actionLabel ?? (opts?.requireWritable ? 'write' : 'access');

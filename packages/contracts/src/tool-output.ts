@@ -39,7 +39,7 @@ function cutBefore(text: string, at: number, near: number): number {
 }
 
 /** A text of at most about `maxChars`. A command's end says how it went, so a longer one loses its middle, and says so. */
-export function withoutMiddle(text: string, maxChars: number, fate: 'left out' | 'not kept' = 'left out'): string {
+export function withoutMiddle(text: string, maxChars: number, fate: 'left out' | 'not kept' | 'not shown' = 'left out'): string {
   if (text.length <= maxChars) return text;
   const near = Math.min(4_096, Math.floor(maxChars / 8));
   const head = text.slice(0, cutBefore(text, Math.floor(maxChars * 0.6), near));

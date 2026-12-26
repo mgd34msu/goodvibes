@@ -499,6 +499,8 @@ export function registerProviderRpcs(
         readonly afterCalls?: 'change' | 'reconnect' | undefined;
         /** It is being started, or tried with changed settings while it is connected. */
         readonly isStarting?: true | undefined;
+        /** It was stopped, but a program of it is still there: why. */
+        readonly notEnded?: string | undefined;
         readonly toolCount: number;
         readonly tools: readonly string[];
         /** The pages its tools have; absent when it has none. */
@@ -523,6 +525,7 @@ export function registerProviderRpcs(
         const entry = mcpClients.get(id);
         const row = saved.get(id);
         const connState = daemon.mcpServerStates?.get(id);
+        const notEnded = daemon.whyMcpProgramIsLeft?.(id);
         entry?.client.checkIsAlive(30_000);
         // The running connection may still have the settings from before a change.
         const url = row ? row.url : entry?.client.config.url;
@@ -544,6 +547,7 @@ export function registerProviderRpcs(
           ...(connState?.changedTools ? { changedTools: connState.changedTools } : {}),
           ...(connState?.afterCalls ? { afterCalls: connState.afterCalls } : {}),
           ...(connState?.isStarting ? { isStarting: true } : {}),
+          ...(notEnded ? { notEnded } : {}),
           ...(url ? signInOf(id, connState) : {}),
           ...(key ? { key } : {}),
           ...(Object.keys(env).length > 0 ? { variables: shownVariables(env, shownNames(row?.shown_variables_json, env)) } : {}),
@@ -1095,7 +1099,7 @@ export function registerProviderRpcs(
     method: 'plugins.listPanels',
     riskClass: 'read',
     exposure: 'ui',
-    authPolicy: { access: 'scoped', requiredScopes: ['session:read'], peerAllowed: false, sessionScoped: 'forbidden', stepUp: 'never' },
+    authPolicy: { access: 'scoped', requiredScopes: ['session:read'], peerAllowed: false, sessionScoped: 'forbidden' },
     description: 'List sanitized read-only descriptors for sandboxed plugin-registered UI panels',
     inputSchema: z.object({}).optional(),
     handler: async () => {

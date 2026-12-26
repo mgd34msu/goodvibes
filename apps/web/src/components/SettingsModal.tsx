@@ -11,6 +11,7 @@ import {
   type PermissionMode,
   type ReasoningEffort,
 } from '@goodvibes/contracts';
+import { isSwitchedOn, START_AGAIN } from '@goodvibes/contracts/failed-modules';
 import { keyHoldLine } from '@goodvibes/contracts/key-hold';
 import { PROGRAM_SWITCHES } from '@goodvibes/contracts/programs';
 import { SPEECH_LANGUAGE_SETTING, speechLanguage, speechLanguageChoices, speechLanguageName } from '@goodvibes/contracts/speech-language';
@@ -396,7 +397,6 @@ export function SettingsModal(props: {
         cancelled = true;
       };
     }
-    readModules();
     const readProviders = (): void => {
       void read<{ providers: ProviderEntry[] }>('providers', 'providers.list', { waitForPlugins: false }, (r) => setProviders(r.providers));
     };
@@ -426,6 +426,11 @@ export function SettingsModal(props: {
       usageReqGenRef.current += 1;
     };
   }, [open, client, state.connection]);
+
+  // Again when one does not start, or was switched off or repaired somewhere else.
+  useEffect(() => {
+    if (open && client && state.connection === 'connected') readModules();
+  }, [open, client, state.connection, state.failedModules]);
 
   useEffect(() => {
     if (!open || state.connection !== 'connected' || !activeSessionId) return;
@@ -810,7 +815,7 @@ export function SettingsModal(props: {
                   onSignOut={() => void signOutOf('github-copilot', 'GitHub Copilot')}
                 />
                 {client && (
-                  <Connections client={client} onNotify={onNotify} onChanged={() => void refreshProviders().catch(notifyRpcErr)} />
+                  <Connections client={client} state={state} onNotify={onNotify} onChanged={() => void refreshProviders().catch(notifyRpcErr)} />
                 )}
                 <div className="gv-card">
                   <strong>Built-In Native Providers{isRead(readings['providers']) ? ` (${filteredProviders.length})` : ''}</strong>
@@ -1466,7 +1471,7 @@ export function SettingsModal(props: {
                       <input
                         type="checkbox"
                         aria-label={`Toggle module ${m.name}`}
-                        checked={m.enabled}
+                        checked={isSwitchedOn(m)}
                         disabled={m.builtIn}
                         onChange={async (e) => {
                           const reqClient = client;
@@ -1487,6 +1492,12 @@ export function SettingsModal(props: {
                         }}
                       />
                     </div>
+                    {m.bootError !== undefined && (
+                      <div className="gv-banner-warn" role="alert" style={{ fontSize: 12, marginTop: 8 }}>
+                        Does not start: {m.bootError}
+                        <div>{START_AGAIN}</div>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>

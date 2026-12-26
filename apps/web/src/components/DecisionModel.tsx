@@ -27,6 +27,7 @@ import {
   type DecisionModelSettings,
   type DecisionTargetInput,
 } from '@goodvibes/contracts/decision-model';
+import { useRowKeys } from '../lib/row-keys.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { isStepUpCancelledError } from '../lib/step-up-rpc.ts';
 import { AS_TYPED, Field, KeyField, WARNING } from './FormField.tsx';
@@ -227,6 +228,7 @@ function TargetKeyField({ draft, settings, onChange }: TargetFieldProps & { read
 }
 
 export function DecisionModel({ settings, problem, typed, isSaving, type, save, test }: DecisionModelForm) {
+  const rows = useRowKeys((typed.fallbacks ?? settings?.fallbacks ?? []).length);
   if (!settings) {
     return (
       <div className="gv-card">
@@ -291,13 +293,23 @@ export function DecisionModel({ settings, problem, typed, isSaving, type, save, 
       <strong style={{ fontSize: 13, marginTop: 6 }}>Fallbacks</strong>
       <span className="gv-muted" style={{ fontSize: 12 }}>Asked in this order when the decision model does not answer.</span>
       {fallbacks.map((fallback, at) => (
-        <fieldset key={at} style={{ display: 'flex', flexDirection: 'column', gap: 6, border: 0, margin: 0, padding: 0, minWidth: 0 }}>
+        <fieldset key={rows.keys[at]} style={{ display: 'flex', flexDirection: 'column', gap: 6, border: 0, margin: 0, padding: 0, minWidth: 0 }}>
           <div className="gv-row-between">
             <span>Fallback {at + 1}</span>
             <div className="gv-row">
               <button type="button" className="gv-icon-btn" aria-label={`Move fallback ${at + 1} up`} disabled={at === 0} onClick={() => move(at, -1)}><ArrowUp size={12} /></button>
               <button type="button" className="gv-icon-btn" aria-label={`Move fallback ${at + 1} down`} disabled={at === fallbacks.length - 1} onClick={() => move(at, 1)}><ArrowDown size={12} /></button>
-              <button type="button" className="gv-icon-btn" aria-label={`Remove fallback ${at + 1}`} onClick={() => type({ fallbacks: fallbacks.filter((_, index) => index !== at) })}><Trash2 size={12} /></button>
+              <button
+                type="button"
+                className="gv-icon-btn"
+                aria-label={`Remove fallback ${at + 1}`}
+                onClick={() => {
+                  rows.drop(at);
+                  type({ fallbacks: fallbacks.filter((_, index) => index !== at) });
+                }}
+              >
+                <Trash2 size={12} />
+              </button>
             </div>
           </div>
           <AddressField draft={fallback} placeholder="http://localhost:8080" onChange={(change) => changeFallback(at, change)} />

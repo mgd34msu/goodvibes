@@ -2,10 +2,12 @@ import type {
   AgentRunRecord,
   ApprovalRecord,
   AutonomyLevel,
+  ChangingList,
   CheckpointRecord,
   DriverId,
   DriverStatusRecord,
   EventEnvelope,
+  FailedModule,
   FleetNodeRecord,
   MessagePart,
   MessageRecord,
@@ -68,6 +70,7 @@ export interface ClientRuntimeState {
   readonly sessions: readonly SessionRecord[];
   readonly approvals: readonly ApprovalRecord[];
   readonly pendingSecretPrompts: readonly OneUseSecretPromptRecord[];
+  readonly failedModules?: readonly FailedModule[] | undefined;
   readonly fleet: readonly FleetNodeRecord[];
   readonly previews: readonly PreviewTargetRecord[];
   readonly messagesBySession: Readonly<Record<string, readonly MessageRecord[]>>;
@@ -102,6 +105,12 @@ export interface ClientRuntimeState {
   readonly boardChanges?: number | undefined;
   /** The same for the proposed skills. */
   readonly skillProposalChanges?: number | undefined;
+  /** The same for the connections to proxies and model servers. */
+  readonly connectionChanges?: number | undefined;
+  /** The same for the rooms, whichever one it was. */
+  readonly roomChanges?: number | undefined;
+  /** The same for each list of a module. */
+  readonly listChanges?: Readonly<Partial<Record<ChangingList, number>>> | undefined;
   /** What came of the sign-ins that MCP servers of the programs needed. */
   readonly programServers?: readonly ProgramServer[] | undefined;
   /** The accounts of the outside programs; missing until a session or the list of them was opened. */
@@ -423,6 +432,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     sessions: snap.sessions,
     approvals: snap.approvals,
     pendingSecretPrompts,
+    failedModules: snap.failedModules,
     fleet: snap.fleet,
     previews: snap.previews,
     messagesBySession,
@@ -1112,6 +1122,14 @@ export function applySessionEvent(
       return { ...state, boardChanges: (state.boardChanges ?? 0) + 1 };
     case 'skill-proposals.updated':
       return { ...state, skillProposalChanges: (state.skillProposalChanges ?? 0) + 1 };
+    case 'connections.updated':
+      return { ...state, connectionChanges: (state.connectionChanges ?? 0) + 1 };
+    case 'list.updated':
+      return { ...state, listChanges: { ...state.listChanges, [ev.list]: (state.listChanges?.[ev.list] ?? 0) + 1 } };
+    case 'room.created':
+    case 'room.message':
+    case 'room.participant.updated':
+      return { ...state, roomChanges: (state.roomChanges ?? 0) + 1 };
     case 'message.upserted': {
       const prev = getOwn(state.messagesBySession, ev.message.sessionId) ?? [];
       // A message from before the loaded ones comes with its part when that is loaded.
@@ -1629,6 +1647,8 @@ export function applySessionEvent(
       return { ...state, programServers: ev.programServers };
     case 'settings.program_accounts':
       return { ...state, programAccounts: ev.programAccounts };
+    case 'settings.failed_modules':
+      return { ...state, failedModules: ev.failedModules };
     default:
       // Custom broadcast events (e.g. phone.command, plugin.notify, plugin.prompt, plugin.event)
       // or unknown future event variants leave core ClientRuntimeState intact.

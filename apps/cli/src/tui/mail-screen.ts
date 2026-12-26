@@ -28,6 +28,7 @@ import {
   type OlderMails,
   type OpenedMail,
 } from './modals/mail.ts';
+import { saysAway } from './modals/notice.ts';
 import { PagedRows, READ_AHEAD } from './paged-rows.ts';
 import { placeToOpen, saveToDownloads } from './received-files.ts';
 import { collapseHome } from './splash.ts';
@@ -140,6 +141,7 @@ export function refreshMails(tui: TuiSessionState, actions: TuiSessionActions): 
   const screen = tui.activeWorkspaceModal;
   if (screen?.kind !== 'mail') return;
   if (screen.older) screen.older.error = undefined;
+  if (saysAway(screen.notice?.text)) screen.notice = undefined;
   void readMails(tui, actions, screen);
 }
 

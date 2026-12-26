@@ -1,5 +1,5 @@
 /** The hooks the user has set up, with the time each may take, and those that run right now. */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { followRunningHooks, type GoodVibesClient } from '@goodvibes/client-runtime';
 import {
@@ -17,9 +17,11 @@ import {
   type ListedHook,
   type RunningHook,
 } from '@goodvibes/contracts/hook-runs';
-import { isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { useReadingByItself, useReadings, type WhyRead } from '../lib/readings.ts';
+import { quietly } from '../lib/step-up-rpc.ts';
 import { useClientCalls, type Notify } from '../lib/use-client-calls.ts';
 import { ConfirmDialog } from './Overlays.tsx';
+import { ReadingLine } from './ReadingLine.tsx';
 
 /** The hooks that run right now, those of plugins too, each with a way to stop it. Nothing while there is none. */
 export function RunningHooks({ client, isConnected, onNotify }: {
@@ -29,16 +31,21 @@ export function RunningHooks({ client, isConnected, onNotify }: {
 }) {
   const [hooks, setHooks] = useState<readonly RunningHook[]>([]);
   const [now, setNow] = useState(Date.now);
-  const { run, tellError } = useClientCalls(client, onNotify, () => setHooks([]));
+  const { run } = useClientCalls(client, onNotify, () => setHooks([]));
+  const { readings, read, note } = useReadings(client);
+  const show = (next: readonly RunningHook[]): void => {
+    setNow(Date.now());
+    setHooks(next);
+  };
 
   useEffect(() => {
     if (!client || !isConnected) return;
-    return followRunningHooks(client, (method, params) => client.call(method, params), {
+    return followRunningHooks(client, quietly(client), {
       onHooks: (next) => {
-        setNow(Date.now());
-        setHooks(next);
+        show(next);
+        note('running');
       },
-      onProblem: tellError,
+      onProblem: (err) => note('running', err),
     });
   }, [client, isConnected]);
   const isAnyRunning = hooks.length > 0;
@@ -48,10 +55,19 @@ export function RunningHooks({ client, isConnected, onNotify }: {
     return () => clearInterval(timer);
   }, [isAnyRunning]);
 
-  if (!isAnyRunning) return null;
+  const reading = readings['running'];
+  const line = reading && (
+    <ReadingLine
+      reading={reading}
+      what="The hooks that run now"
+      onLoad={() => void read<{ readonly hooks: readonly RunningHook[] }>('running', 'hooks.running', {}, (answer) => show(answer.hooks), { isByPerson: true })}
+    />
+  );
+  if (!isAnyRunning) return line;
   return (
     <div className="gv-card">
       <strong>Running now ({hooks.length})</strong>
+      {line}
       {hooks.map((hook) => (
         <div key={hook.id} className="gv-row-between">
           <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
@@ -109,27 +125,28 @@ function NewHook({ onMake }: {
 
   return (
     <div className="gv-card">
-      <strong>Register Lifecycle Hook</strong>
-      <input className="gv-input" placeholder="Hook name" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
+      <strong>New Hook</strong>
+      <div className="gv-muted" style={{ fontSize: 12 }}>It runs by itself before or after a tool or a reply, and can warn, refuse or ask.</div>
+      <input className="gv-input" aria-label="Name of the hook" placeholder="Name" value={draft.name} onChange={(e) => change({ name: e.target.value })} />
       <div className="gv-row">
-        <select aria-label="Hook stage" className="gv-select" value={draft.stage} onChange={(e) => change({ stage: e.target.value })}>
+        <select aria-label="When it runs" className="gv-select" value={draft.stage} onChange={(e) => change({ stage: e.target.value })}>
           {HOOK_STAGES.map((stage) => <option key={stage} value={stage}>{stage}</option>)}
         </select>
-        <select aria-label="Hook action" className="gv-select" value={draft.action} onChange={(e) => change({ action: e.target.value })}>
+        <select aria-label="What it does with the tool" className="gv-select" value={draft.action} onChange={(e) => change({ action: e.target.value })}>
           {HOOK_ACTIONS.map((action) => <option key={action} value={action}>{action}</option>)}
         </select>
-        <select aria-label="Hook runner type" className="gv-select" value={draft.runner} onChange={(e) => change({ runner: e.target.value as HookDraft['runner'] })}>
+        <select aria-label="How it decides" className="gv-select" value={draft.runner} onChange={(e) => change({ runner: e.target.value as HookDraft['runner'] })}>
           {Object.entries(HOOK_RUNNERS).map(([runner, label]) => <option key={runner} value={runner}>{label}</option>)}
         </select>
       </div>
-      <input className="gv-input" placeholder="Tool pattern (* or exec)" value={draft.toolPattern} onChange={(e) => change({ toolPattern: e.target.value })} />
+      <input className="gv-input" aria-label="For which tools" placeholder="For which tools: * for all, or a name such as exec" value={draft.toolPattern} onChange={(e) => change({ toolPattern: e.target.value })} />
       {draft.runner === 'command' && (
-        <input className="gv-input gv-mono" aria-label="Hook runner command" placeholder="Shell command to execute (e.g. ./scripts/check-hook.sh)" value={draft.command} onChange={(e) => change({ command: e.target.value })} />
+        <input className="gv-input gv-mono" aria-label="Command" placeholder="Command, such as ./scripts/check-hook.sh" value={draft.command} onChange={(e) => change({ command: e.target.value })} />
       )}
       {draft.runner === 'http' && (
-        <input className="gv-input gv-mono" aria-label="Hook runner HTTP URL" placeholder="Webhook URL (https://hooks.example.com/policy)" value={draft.url} onChange={(e) => change({ url: e.target.value })} />
+        <input className="gv-input gv-mono" aria-label="Address" placeholder="Address, such as https://hooks.example.com/policy" value={draft.url} onChange={(e) => change({ url: e.target.value })} />
       )}
-      <input className="gv-input" placeholder="Hook message" value={draft.message} onChange={(e) => change({ message: e.target.value })} />
+      <input className="gv-input" aria-label="Message" placeholder="What it says when it warns, refuses or asks" value={draft.message} onChange={(e) => change({ message: e.target.value })} />
       {takesTime(draft) && (
         <>
           <input className="gv-input" inputMode="decimal" aria-label="Seconds after which the hook is ended" placeholder="Seconds after which it is ended (optional)" value={draft.timeout} onChange={(e) => change({ timeout: e.target.value })} />
@@ -137,15 +154,17 @@ function NewHook({ onMake }: {
         </>
       )}
       <button type="button" className="gv-btn gv-btn-accent" disabled={!input} onClick={() => void make()}>
-        Register Hook
+        Add Hook
       </button>
     </div>
   );
 }
 
-export function HooksPanel({ client, isConnected, onNotify, onModuleOff }: {
+export function HooksPanel({ client, isConnected, changes, onNotify, onModuleOff }: {
   readonly client: GoodVibesClient | null;
   readonly isConnected: boolean;
+  /** Another number whenever a hook came, changed or went. */
+  readonly changes: number | undefined;
   readonly onNotify: Notify;
   /** The part of the service that this page needs is turned off. */
   readonly onModuleOff: () => void;
@@ -156,42 +175,34 @@ export function HooksPanel({ client, isConnected, onNotify, onModuleOff }: {
     setHooks([]);
     setRemoving(undefined);
   });
-  const reads = useRef(0);
-  const load = async (): Promise<void> => {
-    const read = ++reads.current;
-    await run(
-      (c) => c.call<{ rules: readonly ListedHook[] }>('hooks.list', {}).catch((err: unknown) => {
-        if (isRpcNotFound(err)) return undefined;
-        throw err;
-      }),
-      (answer) => {
-        if (read !== reads.current) return;
-        if (answer) setHooks(answer.rules);
-        else onModuleOff();
-      },
-    );
-  };
+  const { readings, read } = useReadings(client);
+  const reading = readings['hooks'];
+  const load = (why: WhyRead = { isChanged: true }): Promise<void> => read<{ rules: readonly ListedHook[] }>(
+    'hooks', 'hooks.list', {}, ({ rules }) => setHooks(rules), why,
+  );
+  useReadingByItself(client, isConnected, changes, (why) => void load(why));
   useEffect(() => {
-    if (isConnected) void load();
-  }, [client, isConnected]);
+    if (reading?.isOff) onModuleOff();
+  }, [reading]);
 
   return (
     <div className="gv-dest-grid">
       <NewHook
         onMake={(input) => run((c) => c.call('hooks.register', input), async () => {
           await load();
-          onNotify('Registered lifecycle hook', 'success');
+          onNotify('Added the hook', 'success');
         })}
       />
       <div className="gv-card">
-        <strong>Lifecycle Hooks ({hooks.length})</strong>
+        <strong>Hooks{reading?.isShown && ` (${hooks.length})`}</strong>
+        {isConnected && <ReadingLine reading={reading} what="Your hooks" onLoad={() => void load({ isByPerson: true })} />}
         {hooks.map((h) => (
           <div key={h.id} className="gv-row-between">
             <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
               <strong>{h.name}</strong> · <code>{h.stage}</code> · <code>{h.toolPattern}</code> → <span className="gv-pill">{h.action}</span>
               {h.runner && <span className="gv-pill" style={{ marginLeft: 4 }}>{h.runner}</span>}
               <div className="gv-muted" style={{ fontSize: 12 }}>{h.message}</div>
-              {takesTime(h) && <HookEnd hook={h} onSet={(timeout) => run((c) => c.call('hooks.update', { id: h.id, timeout }), load)} />}
+              {takesTime(h) && <HookEnd hook={h} onSet={(timeout) => run((c) => c.call('hooks.update', { id: h.id, timeout }), () => load())} />}
             </div>
             <button type="button" className="gv-icon-btn" aria-label={`Remove hook ${h.name}`} onClick={() => setRemoving(h)}>
               <Trash2 size={13} />
@@ -201,16 +212,14 @@ export function HooksPanel({ client, isConnected, onNotify, onModuleOff }: {
       </div>
       <ConfirmDialog
         open={removing !== undefined}
-        title={removing?.action === 'deny' ? 'Remove Security Deny Hook?' : 'Remove Lifecycle Hook?'}
-        message={!removing ? '' : removing.action === 'deny'
-          ? `Permanently remove active "${removing.stage}" DENY security hook "${removing.name}" matching "${removing.toolPattern}"? Tools previously blocked by this rule will no longer be denied.`
-          : `Permanently remove "${removing.stage}" lifecycle hook "${removing.name}" (${removing.action} on "${removing.toolPattern}")?`}
+        title="Remove Hook?"
+        message={!removing ? '' : `Permanently remove the hook "${removing.name}"?${removing.action === 'deny' ? ` The tools it refuses (${removing.toolPattern}) are then allowed again.` : ''}`}
         confirmLabel="Remove Hook"
         danger
         onCancel={() => setRemoving(undefined)}
         onConfirm={() => {
           setRemoving(undefined);
-          if (removing) void run((c) => c.call('hooks.remove', { id: removing.id }), load);
+          if (removing) void run((c) => c.call('hooks.remove', { id: removing.id }), () => load());
         }}
       />
     </div>

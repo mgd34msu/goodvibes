@@ -23,6 +23,7 @@ import {
   type SessionScopeLookup,
 } from './auth-principals.ts';
 import type { DaemonLiveServices } from './daemon-context.ts';
+import { PREVIEW_HTTP_PATH } from './http/preview-proxy.ts';
 import { rpcParts } from './http/rpc-parts.ts';
 import { authorizeModuleHttpRouteDeviceScopes } from './http/shared.ts';
 import { needsPasskey, passkeyHolder } from './passkey-gate.ts';
@@ -220,6 +221,7 @@ export function createDaemonRelayManager(deps: RelayReachabilityDeps): DaemonRel
           || contentType.includes('application/x-ndjson')
           || contentType.includes('application/octet-stream')
           || transferEncoding.includes('chunked')
+          || pathnameOnly === PREVIEW_HTTP_PATH
         ),
       );
       if (isStreaming && resp.body) {

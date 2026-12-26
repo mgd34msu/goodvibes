@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { splitCommandLine, type AttachmentRecord } from '@goodvibes/contracts';
 import { removeTreeSync, runInteractiveTtyCommand } from '@goodvibes/sandbox';
+import type { EarlierPrompt } from '../prompt-history.ts';
 import { stripAllAnsi } from './ansi-sanitize.ts';
 import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
 import { expandTabs, getDisplayWidth, graphemeDisplayWidth, segmentGraphemes, TAB_WIDTH } from './width.ts';
@@ -192,9 +193,13 @@ function offsetForDisplayCol(line: string, targetCol: number): number {
 
 const UNDO_COALESCE_MS = 500;
 const MAX_UNDO_DEPTH = 100;
-/** So much is kept of what was pasted and taken out again, for undo. What still stands in the text always stays. */
-const MAX_PASTE_BLOCKS = 32;
-const MAX_PASTE_TOTAL_CHARS = 4 * 1024 * 1024;
+const tokenFor = (lines: number, id: number): string => `[Pasted ${lines} lines #${id}]`;
+/** Such tokens, and those that `insertImage` writes. */
+const PASTE_TOKENS = /\[(?:Pasted \d+ lines|Image) #\d+\]/g;
+/** No token is as long as this. */
+const PASTE_TOKEN_REACH = 64;
+/** A longer text from before is shown as a token. */
+const MAX_SHOWN_CHARS = 20_000;
 
 export interface ComposerDraft {
   readonly text: string;
@@ -202,22 +207,42 @@ export interface ComposerDraft {
   readonly pasteBlocks: readonly PasteBlock[];
 }
 
-/** A paste as it is shown where it is written: a large one (4 lines or 400 characters) as a token for its text. */
-export function foldPaste(rawContent: string, id: number): { readonly shown: string; readonly block?: PasteBlock } {
-  const normalized = stripAllAnsi(rawContent.replace(/\r\n?/g, '\n'));
-  const lineCount = normalized.split('\n').length;
-  if (lineCount < 4 && normalized.length < 400) return { shown: normalized };
-  const token = `[Pasted ${lineCount} lines #${id}]`;
-  return { shown: token, block: { token, content: normalized, lineCount } };
+const cleanText = (raw: string): string => stripAllAnsi(raw.replace(/\r\n?/g, '\n'));
+
+/**
+ * A paste or an earlier prompt as it is shown where it is written: a large one (4 lines or 400 characters) as a token for its text.
+ * A long earlier prompt is read when it is sent.
+ */
+export function foldPaste(raw: EarlierPrompt, id: number): { readonly shown: string; readonly block?: PasteBlock } {
+  if (typeof raw !== 'string') {
+    const token = tokenFor(raw.lines, id);
+    return { shown: token, block: { token, lineCount: raw.lines, get content() { return cleanText(raw.read()); } } };
+  }
+  const content = cleanText(raw);
+  const lineCount = content.split('\n').length;
+  if (lineCount < 4 && content.length < 400) return { shown: content };
+  const token = tokenFor(lineCount, id);
+  return { shown: token, block: { token, content, lineCount } };
+}
+
+const pasteIdOf = ({ token }: PasteBlock): number => Number(/\d+(?=\]$)/.exec(token)?.[0] ?? 0);
+
+/** A text from before with its images. When it is very long, it is shown as a paste is. */
+export function foldDraft(text: string, images: readonly PasteBlock[]): ComposerDraft {
+  if (text.length <= MAX_SHOWN_CHARS) return { text, cursor: text.length, pasteBlocks: images };
+  const pasteBlocks = [...images];
+  const shown = text.split(/(\[Image #\d+\])/).map((part) => {
+    if (images.some(({ token }) => token === part)) return part;
+    const { shown: folded, block } = foldPaste(part, Math.max(0, ...pasteBlocks.map(pasteIdOf)) + 1);
+    if (block) pasteBlocks.push(block);
+    return folded;
+  }).join('');
+  return { text: shown, cursor: shown.length, pasteBlocks };
 }
 
 /** The text with everything that was pasted, in place of the tokens. */
 export function unfoldPastes(text: string, blocks: ReadonlyMap<string, PasteBlock>): string {
-  if (blocks.size === 0) return text;
-  const escapedTokens = [...blocks.keys()]
-    .map((token) => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .sort((a, b) => b.length - a.length);
-  return text.replace(new RegExp(escapedTokens.join('|'), 'g'), (token) => blocks.get(token)?.content ?? token);
+  return blocks.size === 0 ? text : text.replace(PASTE_TOKENS, (token) => blocks.get(token)?.content ?? token);
 }
 
 /**
@@ -232,18 +257,11 @@ export class ComposerBuffer {
   private readonly pasteBlocks = new Map<string, PasteBlock>();
   readonly killRing = new KillRing();
   private nextPasteId = 1;
-  private history: string[] = [];
   private historyIdx = -1;
   private historyDraft = '';
 
-  constructor(initialHistory: readonly string[] = []) {
-    this.history = [...initialHistory];
-  }
-
-  setHistory(entries: readonly string[]): void {
-    this.history = [...entries];
-    this.historyIdx = -1;
-  }
+  /** `history` has the newest first, and what is sent is added to it. */
+  constructor(private readonly history: readonly EarlierPrompt[] = []) {}
 
   getDisplayText(): string {
     return this.text;
@@ -288,7 +306,8 @@ export class ComposerBuffer {
     this.killRing.clearYankState();
     this.text = '';
     this.cursor = 0;
-    this.pasteBlocks.clear();
+    // A paste that was cut can still be put into the next message.
+    for (const token of [...this.pasteBlocks.keys()]) if (!this.killRing.holds(token)) this.pasteBlocks.delete(token);
     this.undoStack.length = 0;
     this.redoStack.length = 0;
     this.historyIdx = -1;
@@ -334,7 +353,7 @@ export class ComposerBuffer {
 
   /** Emacs `Ctrl+W`: kill word backward using Unicode word boundaries and push to kill ring. */
   killWordBackward(now = Date.now()): string {
-    const start = wordBoundaryBack(this.text, this.cursor);
+    const start = this.outsideTokens(wordBoundaryBack(this.text, this.cursor), true);
     if (start >= this.cursor) return '';
     const killed = this.text.slice(start, this.cursor);
     this.pushUndo(now, false);
@@ -347,7 +366,7 @@ export class ComposerBuffer {
 
   /** Emacs `Alt+D`: kill word forward using Unicode word boundaries and push to kill ring. */
   killWordForward(now = Date.now()): string {
-    const end = wordBoundaryForward(this.text, this.cursor);
+    const end = this.outsideTokens(wordBoundaryForward(this.text, this.cursor), false);
     if (end <= this.cursor) return '';
     const killed = this.text.slice(this.cursor, end);
     this.pushUndo(now, false);
@@ -386,19 +405,40 @@ export class ComposerBuffer {
     this.insert('\n', now);
   }
 
+  /** A paste as it is shown here, with a large one kept for its token. */
+  private fold(content: string): string {
+    const { shown, block } = foldPaste(content, this.nextPasteId);
+    if (block) {
+      this.nextPasteId += 1;
+      this.pasteBlocks.set(block.token, block);
+    }
+    return shown;
+  }
+
+  /** An earlier text in place of what is there. One that is very long is shown as a paste is: the box is drawn anew with every key. */
+  private take(earlier: EarlierPrompt): void {
+    const text = cleanText(typeof earlier === 'string' ? earlier : earlier.read());
+    const kept = [...this.pasteBlocks.values()].find((block) => block.content === text);
+    this.text = text.length <= MAX_SHOWN_CHARS ? text : kept?.token ?? this.fold(text);
+    this.cursor = this.text.length;
+  }
+
+  /** Go on with an earlier text, in place of what is there. */
+  setEarlier(earlier: EarlierPrompt, now = Date.now()): void {
+    this.killRing.clearYankState();
+    this.pushUndo(now, false);
+    this.take(earlier);
+    this.historyIdx = -1;
+  }
+
   /**
    * Insert bracketed paste content. Large pastes (>= 4 lines or >= 400 chars) are
    * collapsed into a compact `[Pasted N lines #k]` token that expands cleanly on submit.
    */
   insertPaste(rawContent: string, now = Date.now()): void {
-    const { shown, block } = foldPaste(rawContent, this.nextPasteId);
+    const shown = this.fold(rawContent);
     if (!shown) return;
     this.killRing.clearYankState();
-    if (block) {
-      this.nextPasteId += 1;
-      this.pasteBlocks.set(block.token, block);
-      this.prunePasteBlocks(block.token);
-    }
     this.pushUndo(now, false);
     this.text = this.text.slice(0, this.cursor) + shown + this.text.slice(this.cursor);
     this.cursor += shown.length;
@@ -407,7 +447,7 @@ export class ComposerBuffer {
 
   /** What is being written, with its pasted text and images. */
   getDraft(): ComposerDraft {
-    return { text: this.text, cursor: this.cursor, pasteBlocks: [...this.pasteBlocks.values()] };
+    return { text: this.text, cursor: this.cursor, pasteBlocks: [...this.pasteBlocks.values()].filter((block) => this.text.includes(block.token)) };
   }
 
   /** Go on with something written earlier, in place of what is there. */
@@ -417,7 +457,7 @@ export class ComposerBuffer {
     this.cursor = draft.cursor;
     for (const block of draft.pasteBlocks) {
       this.pasteBlocks.set(block.token, block);
-      this.nextPasteId = Math.max(this.nextPasteId, Number(/#(\d+)\]$/.exec(block.token)?.[1]) + 1 || 0);
+      this.nextPasteId = Math.max(this.nextPasteId, pasteIdOf(block) + 1);
     }
   }
 
@@ -438,7 +478,6 @@ export class ComposerBuffer {
         dataBase64: Buffer.from(bytes).toString('base64'),
       },
     });
-    this.prunePasteBlocks(token);
     this.pushUndo(now, false);
     this.text = this.text.slice(0, this.cursor) + token + this.text.slice(this.cursor);
     this.cursor += token.length;
@@ -453,44 +492,37 @@ export class ComposerBuffer {
       .map((e) => e.image);
   }
 
-  private prunePasteBlocks(keepToken?: string): void {
-    const totalChars = (): number => {
-      let sum = 0;
-      for (const b of this.pasteBlocks.values()) sum += b.content.length;
-      return sum;
-    };
-    if (this.pasteBlocks.size <= MAX_PASTE_BLOCKS && totalChars() <= MAX_PASTE_TOTAL_CHARS) {
-      return;
-    }
-    for (const key of [...this.pasteBlocks.keys()]) {
-      if (key === keepToken) continue;
-      if (this.pasteBlocks.size <= MAX_PASTE_BLOCKS && totalChars() <= MAX_PASTE_TOTAL_CHARS) return;
-      if (!this.text.includes(key)) {
-        this.pasteBlocks.delete(key);
-      }
-    }
-  }
-
   private prevNewlineBefore(pos: number): number {
     return pos <= 0 ? -1 : this.text.lastIndexOf('\n', pos - 1);
+  }
+
+  /** A place in the text, moved out of the token it would split: a part of one would be sent as it is, without what was pasted. */
+  private outsideTokens(pos: number, isBack: boolean): number {
+    const from = Math.max(0, pos - PASTE_TOKEN_REACH);
+    for (const { 0: token, index } of this.text.slice(from, pos + PASTE_TOKEN_REACH).matchAll(PASTE_TOKENS)) {
+      const start = from + index;
+      const end = start + token.length;
+      if (start < pos && pos < end && this.pasteBlocks.has(token)) return isBack ? start : end;
+    }
+    return pos;
+  }
+
+  /** Before the character or the whole token that ends at the cursor. */
+  private previous(): number {
+    return this.outsideTokens(prevGraphemeIndex(this.text, this.cursor), true);
+  }
+
+  /** Behind the character or the whole token that begins at the cursor. */
+  private next(): number {
+    return this.outsideTokens(nextGraphemeIndex(this.text, this.cursor), false);
   }
 
   backspace(now = Date.now()): void {
     this.killRing.clearYankState();
     if (this.cursor <= 0) return;
-    // If cursor sits right after a collapsed paste token, delete the whole token atomically
-    // and retain pasteBlocks entry so Ctrl+Z restores full expandable content.
-    for (const token of this.pasteBlocks.keys()) {
-      if (this.cursor >= token.length && this.text.slice(this.cursor - token.length, this.cursor) === token) {
-        this.pushUndo(now, false);
-        this.text = this.text.slice(0, this.cursor - token.length) + this.text.slice(this.cursor);
-        this.cursor -= token.length;
-        this.historyIdx = -1;
-        return;
-      }
-    }
-    this.pushUndo(now, true);
-    const prev = prevGraphemeIndex(this.text, this.cursor);
+    const prev = this.previous();
+    // A whole token comes back by itself.
+    this.pushUndo(now, prev === prevGraphemeIndex(this.text, this.cursor));
     this.text = this.text.slice(0, prev) + this.text.slice(this.cursor);
     this.cursor = prev;
     this.historyIdx = -1;
@@ -499,18 +531,8 @@ export class ComposerBuffer {
   deleteForward(now = Date.now()): void {
     this.killRing.clearYankState();
     if (this.cursor >= this.text.length) return;
-    // If cursor sits right before a collapsed paste token, delete the whole token atomically
-    // and retain pasteBlocks entry so Ctrl+Z restores full expandable content.
-    for (const token of this.pasteBlocks.keys()) {
-      if (this.text.startsWith(token, this.cursor)) {
-        this.pushUndo(now, false);
-        this.text = this.text.slice(0, this.cursor) + this.text.slice(this.cursor + token.length);
-        this.historyIdx = -1;
-        return;
-      }
-    }
-    this.pushUndo(now, true);
-    const next = nextGraphemeIndex(this.text, this.cursor);
+    const next = this.next();
+    this.pushUndo(now, next === nextGraphemeIndex(this.text, this.cursor));
     this.text = this.text.slice(0, this.cursor) + this.text.slice(next);
     this.historyIdx = -1;
   }
@@ -521,12 +543,12 @@ export class ComposerBuffer {
 
   moveLeft(): void {
     this.killRing.clearYankState();
-    this.cursor = prevGraphemeIndex(this.text, this.cursor);
+    this.cursor = this.previous();
   }
 
   moveRight(): void {
     this.killRing.clearYankState();
-    this.cursor = nextGraphemeIndex(this.text, this.cursor);
+    this.cursor = this.next();
   }
 
   moveWordLeft(): void {
@@ -538,7 +560,7 @@ export class ComposerBuffer {
     while (idx > 0 && !/\s/.test(this.text[idx - 1]!)) {
       idx -= 1;
     }
-    this.cursor = snapToGraphemeBoundary(this.text, idx);
+    this.cursor = this.outsideTokens(snapToGraphemeBoundary(this.text, idx), true);
   }
 
   moveWordRight(): void {
@@ -550,7 +572,7 @@ export class ComposerBuffer {
     while (idx < this.text.length && !/\s/.test(this.text[idx]!)) {
       idx += 1;
     }
-    this.cursor = snapToGraphemeBoundary(this.text, idx);
+    this.cursor = this.outsideTokens(snapToGraphemeBoundary(this.text, idx), false);
   }
 
   moveLineStart(): void {
@@ -576,7 +598,7 @@ export class ComposerBuffer {
     const targetDisplayCol = getDisplayWidth(this.text.slice(prevNl + 1, this.cursor));
     const prevLineStart = this.prevNewlineBefore(prevNl) + 1;
     const prevLine = this.text.slice(prevLineStart, prevNl);
-    this.cursor = prevLineStart + offsetForDisplayCol(prevLine, targetDisplayCol);
+    this.cursor = this.outsideTokens(prevLineStart + offsetForDisplayCol(prevLine, targetDisplayCol), true);
   }
 
   /** Move cursor down a line, or step forward in prompt history if already on the last line. */
@@ -592,7 +614,7 @@ export class ComposerBuffer {
     const afterNl = this.text.indexOf('\n', nextNl + 1);
     const nextLineEnd = afterNl === -1 ? this.text.length : afterNl;
     const nextLine = this.text.slice(nextNl + 1, nextLineEnd);
-    this.cursor = nextNl + 1 + offsetForDisplayCol(nextLine, targetDisplayCol);
+    this.cursor = this.outsideTokens(nextNl + 1 + offsetForDisplayCol(nextLine, targetDisplayCol), true);
   }
 
   historyPrev(): void {
@@ -605,11 +627,7 @@ export class ComposerBuffer {
       this.historyIdx += 1;
     }
     const entry = this.history[this.historyIdx];
-    if (entry !== undefined) {
-      const sanitized = stripAllAnsi(entry.replace(/\r\n?/g, '\n'));
-      this.text = sanitized;
-      this.cursor = sanitized.length;
-    }
+    if (entry !== undefined) this.take(entry);
   }
 
   historyNext(): void {
@@ -623,11 +641,7 @@ export class ComposerBuffer {
     }
     this.historyIdx -= 1;
     const entry = this.history[this.historyIdx];
-    if (entry !== undefined) {
-      const sanitized = stripAllAnsi(entry.replace(/\r\n?/g, '\n'));
-      this.text = sanitized;
-      this.cursor = sanitized.length;
-    }
+    if (entry !== undefined) this.take(entry);
   }
 
   undo(): boolean {

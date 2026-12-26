@@ -1,3 +1,4 @@
+import type { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import type {
   ApprovalRecord,
@@ -12,10 +13,8 @@ import type {
   AutonomyLevel,
 } from '@goodvibes/contracts';
 import { foldedSearchTerms, foldSearchText, holdsEveryTerm } from '@goodvibes/contracts/search-text';
-import { unrefTimer } from '@goodvibes/sandbox';
+import { endWithout, unrefTimer } from '@goodvibes/sandbox';
 import type { SessionPart } from './session-tree-and-durable.ts';
-
-export const DEFAULT_READ_WORKER_TIMEOUT_MS = 5_000;
 
 export interface SearchSessionsAndMessagesResult {
   readonly sessions: SessionRecord[];
@@ -53,7 +52,6 @@ export type ReadWorkerRequest =
       readonly query: string;
       readonly limit: number;
       readonly fts5Enabled: boolean;
-      readonly timeoutMs: number;
     }
   | {
       readonly kind: 'readEventsSince';
@@ -61,13 +59,6 @@ export type ReadWorkerRequest =
       readonly dbPath: string;
       readonly sinceSeq: number;
       readonly sessionId?: string | undefined;
-      readonly timeoutMs: number;
-    }
-  | {
-      readonly kind: 'shellSnapshot';
-      readonly id: number;
-      readonly dbPath: string;
-      readonly timeoutMs: number;
     }
   | {
       readonly kind: 'sessionDetail';
@@ -75,9 +66,8 @@ export type ReadWorkerRequest =
       readonly dbPath: string;
       readonly sessionId: string;
       readonly part: SessionPart | undefined;
-      readonly timeoutMs: number;
     }
-  | { readonly kind: 'syncLog' | 'checkpoint'; readonly id: number; readonly dbPath: string };
+  | { readonly kind: 'shellSnapshot' | 'syncLog' | 'checkpoint' | 'quickCheck'; readonly id: number; readonly dbPath: string };
 
 export type ReadWorkerResponse =
   | {
@@ -107,6 +97,12 @@ export type ReadWorkerResponse =
     }
   | { readonly kind: 'syncLog' | 'checkpoint'; readonly id: number; readonly ok: true }
   | {
+      readonly kind: 'quickCheck';
+      readonly id: number;
+      readonly ok: true;
+      readonly result: string;
+    }
+  | {
       readonly kind: 'closed';
     }
   | {
@@ -114,23 +110,7 @@ export type ReadWorkerResponse =
       readonly id: number;
       readonly ok: false;
       readonly error: string;
-      readonly timedOut?: boolean | undefined;
     };
-
-export class SqliteReadWorkerTimeoutError extends Error {
-  constructor(operation: string, timeoutMs: number) {
-    super(`SQLite read worker timed out during "${operation}" after ${timeoutMs}ms`);
-    this.name = 'SqliteReadWorkerTimeoutError';
-  }
-}
-
-export class SqliteReadWorkerResetError extends Error {
-  readonly retryable = true;
-  constructor(message = 'SQLite read worker was reset while request was in flight') {
-    super(message);
-    this.name = 'SqliteReadWorkerResetError';
-  }
-}
 
 export class SqliteReadWorkerClosedError extends Error {
   constructor(message = 'SQLite read worker is closed') {
@@ -225,11 +205,18 @@ export function sessionsWithTitle(
   return sessions.filter((s) => holdsEveryTerm(foldSearchText(s.title), terms)).slice(0, limit).map((s) => s.id);
 }
 
+/** Reads the whole file and says "ok", or the first thing that is damaged. */
+export function quickCheck(db: Database): string {
+  try {
+    return db.query<{ quick_check: string | null }, []>('PRAGMA quick_check(1)').get()?.quick_check?.trim() || 'ok';
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
 interface PendingJob {
-  readonly operation: string;
   readonly resolve: (resp: ReadWorkerResponse) => void;
   readonly reject: (err: Error) => void;
-  readonly timer: ReturnType<typeof setTimeout>;
 }
 
 function setWorkerRef(worker: Worker, ref: boolean): void {
@@ -240,19 +227,6 @@ function setWorkerRef(worker: Worker, ref: boolean): void {
   }
 }
 
-export interface SqliteReadWorkerOptions {
-  readonly timeoutMs?: number | undefined;
-}
-
-/**
- * Main-thread client managing a dedicated readonly Bun Worker for WAL SQLite queries.
- *
- * Safety invariants:
- * - Only instantiated for file-backed WAL databases (never `:memory:` or `DELETE` mode).
- * - Enforces bounded per-query timeout and immediately terminates any wedged worker so
- *   read snapshots can never pin WAL checkpoints.
- * - `close()` terminates the worker cleanly and rejects any pending calls before DB close.
- */
 const BUNDLED_READ_WORKER_PATH = '/$bunfs/root/packages/kernel/src/sqlite-read-worker-entry.js';
 
 function resolveReadWorkerSpecifier(): string | URL {
@@ -266,23 +240,18 @@ function resolveReadWorkerSpecifier(): string | URL {
   return new URL('./sqlite-read-worker-entry.ts', import.meta.url);
 }
 
+/**
+ * A thread that reads a WAL database, one request after the other. It is only for a database in a file, and it starts with
+ * the first request. How long one takes depends on the size of the database and on the disk, so there is no limit.
+ */
 export class SqliteReadWorkerClient {
   private worker: Worker | null = null;
   private nextId = 1;
   private readonly pending = new Map<number, PendingJob>();
   private closed = false;
-  private readonly timeoutMs: number;
   private closeAckResolvers: Array<() => void> = [];
 
-  constructor(
-    private readonly dbPath: string,
-    opts?: SqliteReadWorkerOptions,
-  ) {
-    const rawTimeout = opts?.timeoutMs ?? DEFAULT_READ_WORKER_TIMEOUT_MS;
-    this.timeoutMs = Number.isFinite(rawTimeout) && rawTimeout >= 50
-      ? Math.floor(rawTimeout)
-      : DEFAULT_READ_WORKER_TIMEOUT_MS;
-  }
+  constructor(private readonly dbPath: string) {}
 
   isRunning(): boolean {
     return !this.closed && this.worker !== null;
@@ -315,16 +284,11 @@ export class SqliteReadWorkerClient {
       const job = this.pending.get(resp.id);
       if (!job) return;
       this.pending.delete(resp.id);
-      clearTimeout(job.timer);
       if (this.pending.size === 0 && this.worker === worker) {
         setWorkerRef(worker, false);
       }
       if (!resp.ok) {
-        job.reject(
-          resp.timedOut
-            ? new SqliteReadWorkerTimeoutError(job.operation, this.timeoutMs)
-            : new Error(resp.error),
-        );
+        job.reject(new Error(resp.error));
         return;
       }
       job.resolve(resp);
@@ -344,11 +308,9 @@ export class SqliteReadWorkerClient {
     this.worker = null;
     const jobs = [...this.pending.values()];
     this.pending.clear();
-    for (const job of jobs) {
-      clearTimeout(job.timer);
-      job.reject(reason);
-    }
+    for (const job of jobs) job.reject(reason);
     if (active !== null) {
+      if (jobs.length > 0) endWithout(active);
       try {
         active.postMessage({ kind: 'close' } satisfies ReadWorkerRequest);
       } catch {
@@ -362,10 +324,7 @@ export class SqliteReadWorkerClient {
     }
   }
 
-  private dispatch(
-    operation: string,
-    buildRequest: (id: number) => ReadWorkerRequest,
-  ): Promise<ReadWorkerResponse> {
+  private dispatch(buildRequest: (id: number) => ReadWorkerRequest): Promise<ReadWorkerResponse> {
     if (this.closed) {
       return Promise.reject(new SqliteReadWorkerClosedError());
     }
@@ -374,24 +333,12 @@ export class SqliteReadWorkerClient {
     const req = buildRequest(id);
 
     return new Promise<ReadWorkerResponse>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const job = this.pending.get(id);
-        if (!job) return;
-        this.pending.delete(id);
-        const timeoutErr = new SqliteReadWorkerTimeoutError(operation, this.timeoutMs);
-        // Isolate timeout to ONLY the offending job; innocent in-flight siblings get a retryable reset error.
-        this.resetWorker(new SqliteReadWorkerResetError(`Worker reset after "${operation}" timed out`));
-        job.reject(timeoutErr);
-      }, this.timeoutMs);
-      unrefTimer(timer);
-
-      this.pending.set(id, { operation, resolve, reject, timer });
+      this.pending.set(id, { resolve, reject });
       setWorkerRef(worker, true);
       try {
         worker.postMessage(req);
       } catch (err) {
         this.pending.delete(id);
-        clearTimeout(timer);
         if (this.pending.size === 0 && this.worker === worker) {
           setWorkerRef(worker, false);
         }
@@ -405,14 +352,13 @@ export class SqliteReadWorkerClient {
     limit: number,
     fts5Enabled: boolean,
   ): Promise<{ readonly result: SearchSessionsAndMessagesResult; readonly ftsCorrupt: boolean }> {
-    const resp = await this.dispatch('searchSessionsAndMessages', (id) => ({
+    const resp = await this.dispatch((id) => ({
       kind: 'search',
       id,
       dbPath: this.dbPath,
       query,
       limit,
       fts5Enabled,
-      timeoutMs: this.timeoutMs,
     }));
     if (resp.kind !== 'search') {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
@@ -421,13 +367,12 @@ export class SqliteReadWorkerClient {
   }
 
   async readEventsSince(sinceSeq: number, sessionId?: string): Promise<ReadEventsSinceResult> {
-    const resp = await this.dispatch('readEventsSince', (id) => ({
+    const resp = await this.dispatch((id) => ({
       kind: 'readEventsSince',
       id,
       dbPath: this.dbPath,
       sinceSeq,
       ...(sessionId !== undefined ? { sessionId } : {}),
-      timeoutMs: this.timeoutMs,
     }));
     if (resp.kind !== 'readEventsSince') {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
@@ -436,12 +381,7 @@ export class SqliteReadWorkerClient {
   }
 
   async getShellSnapshotData(): Promise<WorkerShellSnapshotData> {
-    const resp = await this.dispatch('getShellSnapshot', (id) => ({
-      kind: 'shellSnapshot',
-      id,
-      dbPath: this.dbPath,
-      timeoutMs: this.timeoutMs,
-    }));
+    const resp = await this.dispatch((id) => ({ kind: 'shellSnapshot', id, dbPath: this.dbPath }));
     if (resp.kind !== 'shellSnapshot') {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
     }
@@ -449,13 +389,12 @@ export class SqliteReadWorkerClient {
   }
 
   async getSessionDetail(sessionId: string, part?: SessionPart): Promise<SessionDetailSnapshot | undefined> {
-    const resp = await this.dispatch('getSessionDetail', (id) => ({
+    const resp = await this.dispatch((id) => ({
       kind: 'sessionDetail',
       id,
       dbPath: this.dbPath,
       sessionId,
       part,
-      timeoutMs: this.timeoutMs,
     }));
     if (resp.kind !== 'sessionDetail') {
       throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
@@ -465,12 +404,20 @@ export class SqliteReadWorkerClient {
 
   /** Has the disk write what is in the log. */
   async syncLog(): Promise<void> {
-    await this.dispatch('syncLog', (id) => ({ kind: 'syncLog', id, dbPath: this.dbPath }));
+    await this.dispatch((id) => ({ kind: 'syncLog', id, dbPath: this.dbPath }));
   }
 
   /** Moves what is in the log to the database file. Only that waits for the disk, and here nobody waits with it. */
   async checkpoint(): Promise<void> {
-    await this.dispatch('checkpoint', (id) => ({ kind: 'checkpoint', id, dbPath: this.dbPath }));
+    await this.dispatch((id) => ({ kind: 'checkpoint', id, dbPath: this.dbPath }));
+  }
+
+  async quickCheck(): Promise<string> {
+    const resp = await this.dispatch((id) => ({ kind: 'quickCheck', id, dbPath: this.dbPath }));
+    if (resp.kind !== 'quickCheck') {
+      throw new Error(`Unexpected read worker response kind: ${resp.kind}`);
+    }
+    return resp.result;
   }
 
   close(): void {
@@ -479,40 +426,37 @@ export class SqliteReadWorkerClient {
     this.resetWorker(new SqliteReadWorkerClosedError());
   }
 
-  async closeAsync(ackTimeoutMs = 500): Promise<void> {
-    if (this.closed) return;
+  /** Says whether the thread has let go of the database. One that is in a long read does that when it is done with it. */
+  async closeAsync(ackTimeoutMs = 500): Promise<boolean> {
+    if (this.closed) return true;
     this.closed = true;
     const active = this.worker;
     this.worker = null;
     const closedErr = new SqliteReadWorkerClosedError();
     const jobs = [...this.pending.values()];
     this.pending.clear();
-    for (const job of jobs) {
-      clearTimeout(job.timer);
-      job.reject(closedErr);
-    }
-    if (active === null) return;
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = (): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(ackTimer);
-        resolve();
-      };
-      const ackTimer = setTimeout(done, Math.max(20, ackTimeoutMs));
+    for (const job of jobs) job.reject(closedErr);
+    if (active === null) return true;
+    const hasLetGo = await new Promise<boolean>((resolve) => {
+      const ackTimer = setTimeout(() => resolve(false), Math.max(20, ackTimeoutMs));
       unrefTimer(ackTimer);
-      this.closeAckResolvers.push(done);
+      this.closeAckResolvers.push(() => {
+        clearTimeout(ackTimer);
+        resolve(true);
+      });
       try {
         active.postMessage({ kind: 'close' } satisfies ReadWorkerRequest);
       } catch {
-        done();
+        clearTimeout(ackTimer);
+        resolve(true);
       }
     });
+    if (!hasLetGo) endWithout(active);
     try {
       active.terminate();
     } catch {
       // ignore terminate failure
     }
+    return hasLetGo;
   }
 }

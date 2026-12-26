@@ -507,7 +507,7 @@ export class CheckoutUpdate {
     const { exitCode, stderr, stopped } = await this.run(startCommand, {
       env: this.env({ [CHECK_START_ENV]: '1', GOODVIBES_HOME: dataDir }),
       cwd: existsSync(cwd) ? cwd : this.root,
-      timeoutMs: CRASH_LOOP_WINDOW_MS,
+      stuckAfterMs: CRASH_LOOP_WINDOW_MS,
     });
     if (stopped) return 'the new version does not come up';
     return exitCode === 0 ? undefined : `the new version does not start: ${reasonIn(stderr) ?? `it ended with ${exitCode}`}`;

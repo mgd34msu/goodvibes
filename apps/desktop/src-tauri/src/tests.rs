@@ -545,7 +545,7 @@ fn verifies_async_daemon_commands_avoid_blocking_ui_thread() {
         "discover_daemon must be async so blocking health/PID probes run off the UI thread"
     );
     assert!(
-        lib_src.contains("async fn start_local_daemon()"),
+        lib_src.contains("async fn start_local_daemon("),
         "start_local_daemon must be async so binary spawning runs off the UI thread"
     );
     assert!(
@@ -1391,13 +1391,23 @@ fn validates_plugins_routes_rejects_symlinks_and_hardens_window_state() {
 
 #[cfg(unix)]
 #[test]
-fn terminates_verified_live_local_daemon_pid_before_restart() {
+fn ends_a_starting_daemon_and_waits_until_it_has_stored_everything() {
     let dir = temp_test_dir("restart-terminate-pid");
-    // Spawn a benign bun/node child so `is_daemon_pid_alive` recognizes the runtime process name
+    // Has the data folder like a daemon that starts, and takes a moment to end.
+    let script = r#"
+        const { Database } = require("bun:sqlite");
+        const lock = new Database("owner.writer.sqlite");
+        lock.exec("BEGIN IMMEDIATE");
+        require("fs").writeFileSync("owner.json", JSON.stringify({ pid: process.pid, service: "starting" }));
+        process.on("SIGTERM", () => setTimeout(() => process.exit(0), 300));
+        setInterval(() => {}, 10000);
+        console.log("ready");
+    "#;
     let mut child = match Command::new("bun")
-        .args(["-e", "setInterval(() => {}, 10000)"])
+        .args(["-e", script])
+        .current_dir(&dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
     {
@@ -1408,26 +1418,21 @@ fn terminates_verified_live_local_daemon_pid_before_restart() {
         }
     };
     let pid = child.id();
-    // Reap in a background thread so the process does not linger as a zombie when terminated
-    let reaper = std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    assert!(is_daemon_pid_alive(pid), "spawned bun child must register as live daemon pid");
+    let mut ready = [0u8; 5];
+    let mut stdout = child.stdout.take().expect("stdout of the child");
+    stdout.read_exact(&mut ready).expect("child says that it is ready");
+    let holder = home_holder(&dir).expect("the child has the data folder");
+    assert_eq!((holder.pid, holder.service.as_deref()), (pid, Some("starting")));
 
-    let disc = serde_json::json!({
-        "host": "127.0.0.1",
-        "port": 49991,
-        "pid": pid,
-        "url": "http://127.0.0.1:49991",
-        "wsUrl": "ws://127.0.0.1:49991/ws",
-        "token": "test-restart-token"
-    });
-    fs::write(dir.join("daemon.json"), disc.to_string()).unwrap();
-
-    let stopped = terminate_live_local_daemon_in(&dir).expect("terminate live daemon");
+    // Reap in a background thread so the process does not linger as a zombie when it has ended
+    let reaper = std::thread::spawn(move || child.wait().expect("child has ended"));
+    let mut said = Vec::new();
+    let stopped = terminate_live_local_daemon_in(&dir, &mut |why| said.push(why))
+        .expect("end the live daemon");
     assert_eq!(stopped, Some(pid));
-    let _ = reaper.join();
-    assert!(!is_daemon_pid_alive(pid), "daemon pid must be terminated after restart stop");
+    assert_eq!(reaper.join().expect("reaper").code(), Some(0), "it must end by itself");
+    assert!(said.iter().all(|why| why.contains("is ending")) && !said.is_empty());
+    assert_eq!(home_holder(&dir), None);
 
     let _ = fs::remove_dir_all(&dir);
 }

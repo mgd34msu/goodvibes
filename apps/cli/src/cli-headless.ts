@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline';
 import { approvalChoices, type GoodVibesClient } from '@goodvibes/client-runtime';
 import { ApprovalAnswerSchema, PURCHASE_TOOL, type ApprovalAnswer, type ApprovalRecord, type EventEnvelope, type SessionRecord, type TurnUsage } from '@goodvibes/contracts';
 import { emitUsageError, formatHostForUrl, type ParsedCliArgs } from './cli-args.ts';
-import { readLiveDiscovery } from './cli-daemon-bootstrap.ts';
+import { runningService } from './cli-daemon-bootstrap.ts';
 import {
   exitCodeForStopReason,
   HEADLESS_SCHEMA_VERSION,
@@ -99,7 +99,7 @@ export async function prepareHeadlessIntakeAndPrompt(input: {
   const resolveIntakeEndpoint = async (explicitEndpoint?: string): Promise<string> => {
     if (explicitEndpoint) return explicitEndpoint;
     if (!parsed.standalone && parsed.port === undefined && parsed.hostname === undefined) {
-      const disc = await readLiveDiscovery(dataDir);
+      const disc = await runningService(dataDir);
       if (disc) {
         return disc.url ?? disc.wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '');
       }

@@ -5,12 +5,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 use crate::discovery::{
-    is_daemon_pid_alive, is_daemon_reachable, resolve_daemon_discovery, resolve_v4_home,
+    home_holder, is_daemon_pid_alive, is_daemon_reachable, resolve_daemon_discovery,
+    DaemonDiscovery, HomeHolder,
 };
 use crate::emit_webview_app_event;
 use crate::hosts::ensure_safe_state_dir;
@@ -37,11 +39,19 @@ pub struct DaemonBootErrorPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct DaemonWaitingPayload {
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct DaemonBootDiagnostics {
     pub log_path: String,
     pub last_error: Option<String>,
     pub tail_lines: Vec<String>,
     pub daemon_alive: bool,
+    /// What is waited for while the daemon does not answer yet.
+    pub waiting: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -275,15 +285,29 @@ pub fn collect_daemon_boot_diagnostics_in(
         .ok()
         .filter(is_daemon_reachable)
         .is_some();
+    let holder = if daemon_alive { None } else { home_holder(data_dir) };
     DaemonBootDiagnostics {
         log_path: daemon_boot_log_path(data_dir).display().to_string(),
         last_error,
         tail_lines: read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES),
         daemon_alive,
+        waiting: holder.map(|h| h.describe()),
     }
 }
 
-fn spawn_daemon_with_log(cmd: &mut Command, data_dir: &Path, label: &str) -> Result<u32, String> {
+/// A daemon that this app has started.
+struct StartedDaemon {
+    pid: u32,
+    message: String,
+    /// Its exit code, once it has ended.
+    end: Arc<OnceLock<Option<i32>>>,
+}
+
+fn spawn_daemon_with_log(
+    cmd: &mut Command,
+    data_dir: &Path,
+    label: &str,
+) -> Result<StartedDaemon, String> {
     let (_, mut log_file) = prepare_daemon_boot_log(data_dir)?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -300,13 +324,19 @@ fn spawn_daemon_with_log(cmd: &mut Command, data_dir: &Path, label: &str) -> Res
         .spawn()
         .map_err(|e| format!("Failed to spawn {label}: {e}"))?;
     let pid = child.id();
+    let end = Arc::new(OnceLock::new());
+    let noted = Arc::clone(&end);
     std::thread::spawn(move || {
-        let _ = child.wait();
+        let _ = noted.set(child.wait().ok().and_then(|status| status.code()));
     });
-    Ok(pid)
+    Ok(StartedDaemon {
+        pid,
+        message: format!("Started {label} (pid {pid})"),
+        end,
+    })
 }
 
-fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<String, String> {
+fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<StartedDaemon, String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -327,8 +357,8 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<String, String> {
         } else {
             bin.display().to_string()
         };
-        if let Ok(pid) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
-            return Ok(format!("Started {} (pid {pid})", bin.display()));
+        if let Ok(started) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
+            return Ok(started);
         }
     }
 
@@ -349,8 +379,8 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<String, String> {
             cmd.arg("--no-env-file");
             cmd.arg(&entry);
             let label = format!("{} {}", bun.display(), entry.display());
-            if let Ok(pid) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
-                return Ok(format!("Started {} {} (pid {pid})", bun.display(), entry.display()));
+            if let Ok(started) = spawn_daemon_with_log(&mut cmd, data_dir, &label) {
+                return Ok(started);
             }
         }
     }
@@ -358,10 +388,6 @@ fn start_local_daemon_blocking_in(data_dir: &Path) -> Result<String, String> {
     let err = "Could not find `goodvibes-daemon` or `goodvibes` in sibling dir, ~/.goodvibes/bin, ~/.local/bin, or PATH".to_string();
     append_daemon_boot_log_line(data_dir, &format!("Boot error: {err}"));
     Err(err)
-}
-
-pub(crate) fn start_local_daemon_blocking() -> Result<String, String> {
-    start_local_daemon_blocking_in(&resolve_v4_home())
 }
 
 fn set_last_boot_error(app: &tauri::AppHandle, err: Option<String>) {
@@ -378,86 +404,52 @@ pub(crate) fn get_last_boot_error(app: &tauri::AppHandle) -> Option<String> {
         .and_then(|g| g.clone())
 }
 
-pub(crate) fn ensure_local_daemon_and_notify(
+/// Tells every window why nothing happens yet, once for each reason.
+struct WaitingNotice<'a> {
+    app: &'a tauri::AppHandle,
+    said: String,
+}
+
+impl<'a> WaitingNotice<'a> {
+    fn new(app: &'a tauri::AppHandle) -> Self {
+        Self { app, said: String::new() }
+    }
+
+    fn tell(&mut self, message: String) {
+        if message == self.said {
+            return;
+        }
+        let payload = DaemonWaitingPayload { message };
+        emit_webview_app_event(self.app, "goodvibes:daemon-waiting", &payload);
+        self.said = payload.message;
+    }
+}
+
+fn report_ready(
     app: &tauri::AppHandle,
     data_dir: &Path,
-    wait_attempts: usize,
+    disc: DaemonDiscovery,
+    message: String,
 ) -> DaemonRestartResult {
-    if let Ok(disc) = resolve_daemon_discovery(data_dir) {
-        if is_daemon_reachable(&disc) {
-            set_last_boot_error(app, None);
-            let ready = DaemonReadyPayload {
-                url: disc.url.clone(),
-                ws_url: disc.ws_url.clone(),
-            };
-            emit_webview_app_event(app, "goodvibes:daemon-ready", &ready);
-            let diag = collect_daemon_boot_diagnostics_in(data_dir, None);
-            return DaemonRestartResult {
-                ok: true,
-                message: format!("Local daemon is running at {}", disc.url),
-                url: Some(disc.url),
-                ws_url: Some(disc.ws_url),
-                log_path: diag.log_path,
-                last_error: diag.last_error,
-                tail_lines: diag.tail_lines,
-                daemon_alive: true,
-            };
-        }
-    }
-
-    let spawn_msg = match start_local_daemon_blocking_in(data_dir) {
-        Ok(msg) => msg,
-        Err(err) => {
-            set_last_boot_error(app, Some(err.clone()));
-            let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
-            let payload = DaemonBootErrorPayload {
-                message: err.clone(),
-                log_tail: tail_lines.join("\n"),
-            };
-            emit_webview_app_event(app, "goodvibes:daemon-boot-error", &payload);
-            return DaemonRestartResult {
-                ok: false,
-                message: err.clone(),
-                url: None,
-                ws_url: None,
-                log_path: daemon_boot_log_path(data_dir).display().to_string(),
-                last_error: Some(err),
-                tail_lines,
-                daemon_alive: false,
-            };
-        }
+    set_last_boot_error(app, None);
+    let ready = DaemonReadyPayload {
+        url: disc.url.clone(),
+        ws_url: disc.ws_url.clone(),
     };
-
-    for _ in 0..wait_attempts {
-        if let Ok(disc) = resolve_daemon_discovery(data_dir) {
-            if is_daemon_reachable(&disc) {
-                set_last_boot_error(app, None);
-                let ready = DaemonReadyPayload {
-                    url: disc.url.clone(),
-                    ws_url: disc.ws_url.clone(),
-                };
-                emit_webview_app_event(app, "goodvibes:daemon-ready", &ready);
-                let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
-                return DaemonRestartResult {
-                    ok: true,
-                    message: spawn_msg,
-                    url: Some(disc.url),
-                    ws_url: Some(disc.ws_url),
-                    log_path: daemon_boot_log_path(data_dir).display().to_string(),
-                    last_error: None,
-                    tail_lines,
-                    daemon_alive: true,
-                };
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
+    emit_webview_app_event(app, "goodvibes:daemon-ready", &ready);
+    DaemonRestartResult {
+        ok: true,
+        message,
+        url: Some(disc.url),
+        ws_url: Some(disc.ws_url),
+        log_path: daemon_boot_log_path(data_dir).display().to_string(),
+        last_error: None,
+        tail_lines: read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES),
+        daemon_alive: true,
     }
+}
 
-    let err = format!(
-        "Local daemon process was started ({spawn_msg}) but did not become reachable. Inspect {}",
-        daemon_boot_log_path(data_dir).display()
-    );
-    append_daemon_boot_log_line(data_dir, &format!("Boot timeout: {err}"));
+fn report_boot_error(app: &tauri::AppHandle, data_dir: &Path, err: String) -> DaemonRestartResult {
     set_last_boot_error(app, Some(err.clone()));
     let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
     let payload = DaemonBootErrorPayload {
@@ -477,94 +469,142 @@ pub(crate) fn ensure_local_daemon_and_notify(
     }
 }
 
-#[cfg(unix)]
-fn send_posix_signal(pid: u32, sig: i32) -> bool {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+/// A daemon ends with this code when it went back to the version before, and wants to be started again.
+const START_AGAIN: i32 = 75;
+
+/// Counts the requests to start the daemon. Only the newest goes on: a restart ends the daemon that
+/// an earlier one waits for.
+static START_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+/// Waits until the local daemon can be reached, and starts it when nothing has its data folder. A
+/// start takes as long as the database needs, so this waits for as long as the process lives.
+pub(crate) fn ensure_local_daemon_and_notify(
+    app: &tauri::AppHandle,
+    data_dir: &Path,
+) -> DaemonRestartResult {
+    let request = START_REQUESTS.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut notice = WaitingNotice::new(app);
+    let mut started: Option<StartedDaemon> = None;
+    loop {
+        if START_REQUESTS.load(Ordering::SeqCst) != request {
+            let diag = collect_daemon_boot_diagnostics_in(data_dir, None);
+            return DaemonRestartResult {
+                ok: diag.daemon_alive,
+                message: "The local daemon is being started again".to_string(),
+                url: None,
+                ws_url: None,
+                log_path: diag.log_path,
+                last_error: None,
+                tail_lines: diag.tail_lines,
+                daemon_alive: diag.daemon_alive,
+            };
+        }
+        // Looked at before the daemon is, so that one that has just become ready is not missed.
+        let end = started.as_ref().and_then(|s| s.end.get().copied());
+        if let Some(disc) = resolve_daemon_discovery(data_dir)
+            .ok()
+            .filter(is_daemon_reachable)
+        {
+            let message = match started {
+                Some(s) => s.message,
+                None => format!("Local daemon is running at {}", disc.url),
+            };
+            return report_ready(app, data_dir, disc, message);
+        }
+        if let Some(holder) = home_holder(data_dir) {
+            notice.tell(holder.describe());
+            if end.is_some() {
+                // Another program was faster. When it ends, there is one to start again.
+                started = None;
+            }
+        } else {
+            match (&started, end) {
+                (Some(s), None) => notice.tell(
+                    HomeHolder {
+                        pid: s.pid,
+                        service: Some("starting".to_string()),
+                    }
+                    .describe(),
+                ),
+                (Some(s), Some(code)) if code != Some(START_AGAIN) => {
+                    let err = format!(
+                        "The local daemon ended before it could be reached ({}). Its log: {}",
+                        s.message,
+                        daemon_boot_log_path(data_dir).display()
+                    );
+                    append_daemon_boot_log_line(data_dir, &format!("Boot error: {err}"));
+                    return report_boot_error(app, data_dir, err);
+                }
+                _ => match start_local_daemon_blocking_in(data_dir) {
+                    Ok(s) => started = Some(s),
+                    Err(err) => return report_boot_error(app, data_dir, err),
+                },
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
-    let Ok(raw_pid) = i32::try_from(pid) else {
-        return false;
-    };
-    if raw_pid <= 0 {
-        return false;
-    }
-    // SAFETY: Caller has verified `pid` is a live user-owned daemon PID distinct from self.
-    unsafe { kill(raw_pid, sig) == 0 }
 }
 
-/// Terminate the currently discovered live local daemon PID (SIGTERM -> wait -> SIGKILL / taskkill)
-/// so `restart_local_daemon` actually restarts a running daemon instead of returning a no-op.
-pub fn terminate_live_local_daemon_in(data_dir: &Path) -> Result<Option<u32>, String> {
-    let Ok(disc) = resolve_daemon_discovery(data_dir) else {
+/// The caller has verified that `pid` is a live daemon of this user, and not this process.
+#[cfg(unix)]
+fn ask_to_end(pid: u32) -> bool {
+    let Some(raw_pid) = i32::try_from(pid).ok().filter(|raw_pid| *raw_pid > 0) else {
+        return false;
+    };
+    // SAFETY: `kill` has no memory safety preconditions.
+    unsafe { libc::kill(raw_pid, libc::SIGTERM) == 0 }
+}
+
+#[cfg(not(unix))]
+fn ask_to_end(_pid: u32) -> bool {
+    false
+}
+
+/// Ends the local daemon, also one that is only starting, and waits for as long as it needs to store
+/// everything and to end the programs it runs. `on_wait` hears about it all the while.
+pub fn terminate_live_local_daemon_in(
+    data_dir: &Path,
+    on_wait: &mut dyn FnMut(String),
+) -> Result<Option<u32>, String> {
+    let known = home_holder(data_dir)
+        .filter(|holder| holder.service.is_some())
+        .map(|holder| holder.pid)
+        .or_else(|| resolve_daemon_discovery(data_dir).ok().map(|disc| disc.pid));
+    let Some(pid) = known.filter(|pid| *pid != std::process::id() && is_daemon_pid_alive(*pid))
+    else {
         return Ok(None);
     };
-    let pid = disc.pid;
-    if pid == 0 || pid == std::process::id() || !is_daemon_pid_alive(pid) {
-        return Ok(None);
-    }
     append_daemon_boot_log_line(
         data_dir,
         &format!("Stopping existing local daemon pid {pid} before restart"),
     );
 
-    #[cfg(unix)]
-    {
-        let _ = send_posix_signal(pid, 15); // SIGTERM
+    if !ask_to_end(pid) && is_daemon_pid_alive(pid) {
+        return Err(format!("The local daemon (process {pid}) could not be asked to end"));
     }
-
-    // A stopping daemon first ends the agent programs it runs, which can take some seconds each.
-    for _ in 0..200 {
-        if !is_daemon_pid_alive(pid) && !is_daemon_reachable(&disc) {
-            return Ok(Some(pid));
-        }
+    let ending = HomeHolder {
+        pid,
+        service: Some("ending".to_string()),
+    };
+    while is_daemon_pid_alive(pid) {
+        on_wait(ending.describe());
         std::thread::sleep(Duration::from_millis(100));
     }
-
-    append_daemon_boot_log_line(
-        data_dir,
-        &format!("Local daemon pid {pid} did not exit after SIGTERM; escalating to force kill"),
-    );
-    #[cfg(unix)]
-    {
-        let _ = send_posix_signal(pid, 9); // SIGKILL
-    }
-
-    for _ in 0..15 {
-        if !is_daemon_pid_alive(pid) && !is_daemon_reachable(&disc) {
-            return Ok(Some(pid));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-
-    Err(format!(
-        "Timed out waiting for local daemon pid {pid} to stop before restart"
-    ))
+    Ok(Some(pid))
 }
 
 pub(crate) fn restart_local_daemon_and_notify(
     app: &tauri::AppHandle,
     data_dir: &Path,
-    wait_attempts: usize,
 ) -> DaemonRestartResult {
-    if let Err(err) = terminate_live_local_daemon_in(data_dir) {
+    START_REQUESTS.fetch_add(1, Ordering::SeqCst);
+    let mut notice = WaitingNotice::new(app);
+    if let Err(err) = terminate_live_local_daemon_in(data_dir, &mut |why| notice.tell(why)) {
         append_daemon_boot_log_line(data_dir, &format!("Restart stop error: {err}"));
-        set_last_boot_error(app, Some(err.clone()));
-        let tail_lines = read_daemon_boot_log_tail(data_dir, DAEMON_BOOT_LOG_TAIL_LINES);
-        let payload = DaemonBootErrorPayload {
-            message: err.clone(),
-            log_tail: tail_lines.join("\n"),
-        };
-        emit_webview_app_event(app, "goodvibes:daemon-boot-error", &payload);
         return DaemonRestartResult {
-            ok: false,
-            message: err.clone(),
-            url: None,
-            ws_url: None,
-            log_path: daemon_boot_log_path(data_dir).display().to_string(),
-            last_error: Some(err),
-            tail_lines,
             daemon_alive: true,
+            ..report_boot_error(app, data_dir, err)
         };
     }
-    ensure_local_daemon_and_notify(app, data_dir, wait_attempts)
+    ensure_local_daemon_and_notify(app, data_dir)
 }

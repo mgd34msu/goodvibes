@@ -2,9 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { ExternalLink, Play, Plus, RefreshCw, Server, SquarePlus } from 'lucide-react';
 import {
   openDeepLink,
-  restartLocalDaemon,
+  runLocalDaemon,
   saveDesktopHost,
-  startLocalDaemon,
   switchDesktopHost,
   type DesktopInfo,
 } from '../lib/desktop-actions.ts';
@@ -83,6 +82,13 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
     }
   };
 
+  const runDaemon = async (command: Parameters<typeof runLocalDaemon>[0]): Promise<void> => {
+    setDaemonBusy(true);
+    const res = await runLocalDaemon(command);
+    setDaemonBusy(false);
+    onNotify(res?.message || 'The local daemon could not be started', res?.ok ? 'success' : 'error');
+  };
+
   const handleSwitchHost = async (targetId: string): Promise<void> => {
     if (!targetId || switchingHostId !== null) return;
     setSwitchingHostId(targetId);
@@ -127,17 +133,7 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
               type="button"
               className="gv-btn"
               disabled={daemonBusy}
-              onClick={async () => {
-                setDaemonBusy(true);
-                try {
-                  const msg = await startLocalDaemon();
-                  onNotify(msg, 'success');
-                } catch (err) {
-                  onNotify(errMsg(err), 'error');
-                } finally {
-                  setDaemonBusy(false);
-                }
-              }}
+              onClick={() => void runDaemon('start_local_daemon')}
             >
               <Play size={12} /> Start Daemon
             </button>
@@ -145,20 +141,7 @@ export function DesktopShellSettings(props: DesktopShellSettingsProps) {
               type="button"
               className="gv-btn"
               disabled={daemonBusy}
-              onClick={async () => {
-                setDaemonBusy(true);
-                try {
-                  const res = await restartLocalDaemon();
-                  onNotify(
-                    res?.message || (res?.ok ? 'Local daemon restarted' : 'Local daemon restart failed'),
-                    res?.ok ? 'success' : 'error',
-                  );
-                } catch (err) {
-                  onNotify(errMsg(err), 'error');
-                } finally {
-                  setDaemonBusy(false);
-                }
-              }}
+              onClick={() => void runDaemon('restart_local_daemon')}
             >
               <RefreshCw size={12} /> Restart Daemon
             </button>

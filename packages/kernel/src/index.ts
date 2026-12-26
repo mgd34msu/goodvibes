@@ -90,15 +90,12 @@ export {
   type EventRetentionPolicy,
 } from './event-retention.ts';
 export {
-  DEFAULT_READ_WORKER_TIMEOUT_MS,
   isFts5StructuralCorruptionError,
+  quickCheck,
   SqliteReadWorkerClient,
   SqliteReadWorkerClosedError,
-  SqliteReadWorkerResetError,
-  SqliteReadWorkerTimeoutError,
   type ReadWorkerRequest,
   type ReadWorkerResponse,
-  type SqliteReadWorkerOptions,
   type WorkerShellSnapshotData,
 } from './sqlite-read-worker.ts';
 export {
@@ -106,6 +103,7 @@ export {
   detectFilesystemTypeForPath,
   HomeLockBusyError,
   HomeLockUnavailableError,
+  homeHolder,
   isWalUnsafeFilesystem,
   parseProcMountInfo,
   type AcquireHomeLockOptions,
@@ -113,6 +111,7 @@ export {
   type HeldHomeLock,
   type HomeOwnerClaim,
   type MountInfoEntry,
+  type ServiceState,
 } from './home-lock.ts';
 export {
   SessionEngine,

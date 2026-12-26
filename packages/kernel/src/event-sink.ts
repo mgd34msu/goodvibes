@@ -27,9 +27,10 @@ import {
 import {
   buildFts5MatchQuery,
   isFts5StructuralCorruptionError,
+  quickCheck,
   sessionsWithTitle,
   SqliteReadWorkerClient,
-  SqliteReadWorkerTimeoutError,
+  SqliteReadWorkerClosedError,
   type ReadEventsSinceResult,
   type SearchSessionsAndMessagesResult,
 } from './sqlite-read-worker.ts';
@@ -176,8 +177,6 @@ export interface EventSinkOptions {
   readonly retentionPolicy?: Partial<EventRetentionPolicy> | undefined;
   /** Optional provider returning active secret values to redact from archived event logs. */
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
-  /** Optional per-query timeout in milliseconds for the WAL read worker (default 5000). */
-  readonly readWorkerTimeoutMs?: number | undefined;
 }
 
 export interface EventSinkDiagnostics {
@@ -188,6 +187,19 @@ export interface EventSinkDiagnostics {
   readonly checkpointFullfsync: boolean;
   readonly fts5Enabled: boolean;
   readonly integrityWarning: string | null;
+  /** The run before did not close the file, and it has not been read through for damage yet. */
+  readonly isToBeChecked: boolean;
+}
+
+/** Under this key a database says in which run it was closed at the end. The next run then needs no look at the whole file. */
+const CLOSED_IN_RUN = 'closed_in_run';
+
+/** Whether the last one that wrote to a `goodvibes.db` also closed it. */
+function wasClosedAtTheEnd(db: Database): boolean {
+  return db.query(`
+    SELECT 1 FROM runtime_meta AS closed JOIN runtime_meta AS run ON run.key = 'runtime_epoch' AND run.value_int = closed.value_int
+    WHERE closed.key = ?
+  `).get(CLOSED_IN_RUN) !== null;
 }
 
 export type QueuedMessageWithAttachments = QueuedMessageRecord & {
@@ -204,11 +216,15 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   private readonly dataDir: string | undefined;
   private readonly checkpointFullfsync: boolean;
   private integrityWarning: string | null = null;
+  private isToBeChecked = false;
   private runtimeEpoch = 0;
   private fts5Enabled = false;
   private retentionPolicy: EventRetentionPolicy;
   private secretValuesProvider: (() => readonly string[]) | undefined;
   private readonly readWorker: SqliteReadWorkerClient | null;
+  /** What can take long with a large database has threads of its own, so that nothing else waits for it. */
+  private readonly searchWorker: SqliteReadWorkerClient | null;
+  private readonly checkWorker: SqliteReadWorkerClient | null;
   private readonly subscribers = new Set<EventSubscriber>();
   private readonly fanoutQueue: EventEnvelope[] = [];
   private fanningOut = false;
@@ -285,13 +301,16 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     this.synchronousMode = this.journalMode === 'delete' ? 'FULL' : 'NORMAL';
     this.db.exec(`PRAGMA synchronous = ${this.synchronousMode};`);
     this.db.exec('PRAGMA foreign_keys = ON;');
-    this.runBoundedQuickCheck(dbPath);
     this.initSchema();
+    this.isToBeChecked = dbAlreadyExists && !wasClosedAtTheEnd(this.db);
     this.bumpRuntimeEpoch();
     this.initFts5();
-    this.readWorker = dbPath !== ':memory:' && this.journalMode === 'wal'
-      ? new SqliteReadWorkerClient(dbPath, { timeoutMs: options?.readWorkerTimeoutMs })
-      : null;
+    const isRead = dbPath !== ':memory:' && this.journalMode === 'wal';
+    this.readWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
+    this.searchWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
+    this.checkWorker = isRead ? new SqliteReadWorkerClient(dbPath) : null;
+    // Without a log nothing can be written while another thread reads the file, so there the start waits for it.
+    if (this.isToBeChecked && !isRead) this.noteCheck(quickCheck(this.db));
     this.stepwise = new StepwiseWrites(this.db, () => this.closed, this.readWorker);
     if (dbPath !== ':memory:') {
       chmodPrivateFile(dbPath);
@@ -317,21 +336,42 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       checkpointFullfsync: this.checkpointFullfsync,
       fts5Enabled: this.fts5Enabled,
       integrityWarning: this.integrityWarning,
+      isToBeChecked: this.isToBeChecked && this.integrityWarning === null,
     };
   }
 
-  private runBoundedQuickCheck(dbPath: string): void {
+  /**
+   * Reads the whole file to see whether it is damaged, unless the run before has closed it. That takes a minute for a few
+   * GB, so it goes on beside everything else.
+   */
+  async checkIntegrity(): Promise<void> {
+    if (!this.isToBeChecked || !this.checkWorker || this.closed) return;
     try {
-      const row = this.db.query<{ quick_check: string }, []>('PRAGMA quick_check(1)').get();
-      const status = row?.quick_check?.trim();
-      if (status && status.toLowerCase() !== 'ok') {
-        this.integrityWarning = status;
-        console.error(`[goodvibes:event-sink] SQLite quick_check(1) reported integrity issue on ${dbPath}: ${status}`);
-      }
+      this.noteCheck(await this.checkWorker.quickCheck());
+      this.checkWorker.close();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.integrityWarning = msg;
-      console.error(`[goodvibes:event-sink] SQLite quick_check(1) failed on ${dbPath}: ${msg}`);
+      if (err instanceof SqliteReadWorkerClosedError) return;
+      console.error(`[goodvibes:event-sink] The database ${this.db.filename} could not be checked: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private noteCheck(found: string): void {
+    if (found.toLowerCase() === 'ok') {
+      this.isToBeChecked = false;
+      return;
+    }
+    this.integrityWarning = found;
+    console.error(`[goodvibes:event-sink] The database ${this.db.filename} is damaged: ${found}`);
+  }
+
+  /** The last thing that is written. A database that is damaged, or may be, is looked at again by the next run. */
+  private noteClosing(): void {
+    if (this.isToBeChecked) return;
+    try {
+      this.db.query('INSERT OR REPLACE INTO runtime_meta (key, value_int, updated_at) VALUES (?, ?, ?)')
+        .run(CLOSED_IN_RUN, this.runtimeEpoch, Date.now());
+    } catch {
+      // The next run looks at the file then.
     }
   }
 
@@ -870,7 +910,8 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       // Best-effort flush; always clear timer and close DB handle to avoid FD leaks
     } finally {
       this.deltaCoalescer.clearTimers();
-      this.readWorker?.close();
+      for (const worker of [this.readWorker, this.searchWorker, this.checkWorker]) worker?.close();
+      this.noteClosing();
       if (this.journalMode === 'wal') {
         try {
           this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
@@ -892,12 +933,13 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       // Best-effort flush
     } finally {
       this.deltaCoalescer.clearTimers();
-      if (this.readWorker) {
-        await this.readWorker.closeAsync(workerAckTimeoutMs);
-      }
+      const haveLetGo = await Promise.all([this.readWorker, this.searchWorker, this.checkWorker]
+        .map((worker) => worker?.closeAsync(workerAckTimeoutMs) ?? true));
+      this.noteClosing();
       if (this.journalMode === 'wal') {
         try {
-          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+          // The log can only be emptied when nobody reads from it, and SQLite would wait for that.
+          this.db.exec(`PRAGMA wal_checkpoint(${haveLetGo.every(Boolean) ? 'TRUNCATE' : 'PASSIVE'});`);
         } catch {
           // Best-effort WAL truncate on close
         }
@@ -2627,11 +2669,11 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
   async searchSessionsAndMessagesAsync(query: string, limit = 50): Promise<SearchSessionsAndMessagesResult> {
     if (this.closed) throw new Error('EventSink is closed');
     this.flushStreamingDeltas();
-    if (!this.readWorker) {
+    if (!this.searchWorker) {
       return this.searchSessionsAndMessages(query, limit);
     }
     try {
-      const { result, ftsCorrupt } = await this.readWorker.searchSessionsAndMessages(
+      const { result, ftsCorrupt } = await this.searchWorker.searchSessionsAndMessages(
         query,
         limit,
         this.fts5Enabled,
@@ -2642,7 +2684,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
       }
       return result;
     } catch (err) {
-      if (err instanceof SqliteReadWorkerTimeoutError) throw err;
       if (this.closed) throw err;
       return this.searchSessionsAndMessages(query, limit);
     }
@@ -2661,7 +2702,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     try {
       return await this.readWorker.readEventsSince(sinceSeq, sessionId);
     } catch (err) {
-      if (err instanceof SqliteReadWorkerTimeoutError) throw err;
       if (this.closed) throw err;
       return this.readEventsSince(sinceSeq, sessionId);
     }
@@ -2686,7 +2726,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
         secretPrompts: [...this.openSecretPrompts.values()],
       };
     } catch (err) {
-      if (err instanceof SqliteReadWorkerTimeoutError) throw err;
       if (this.closed) throw err;
       return this.getShellSnapshot();
     }
@@ -2972,7 +3011,6 @@ export class EventSink implements treeDurable.CodemodeJournalStore {
     try {
       return await this.readWorker.getSessionDetail(sessionId, part);
     } catch (err) {
-      if (err instanceof SqliteReadWorkerTimeoutError) throw err;
       if (this.closed) throw err;
       return this.getSessionDetail(sessionId, part);
     }
